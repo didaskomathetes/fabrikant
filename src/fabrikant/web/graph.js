@@ -273,29 +273,35 @@ function graphElements(name, g) {
   return { nodes, edges };
 }
 
-// Cytoscape stylesheet: literal hex (Cytoscape does not resolve CSS var()).
+// Cytoscape stylesheet: the shared card look (cardstyle.js) with the editor's kinds on top. Literal hex: Cytoscape
+// does not resolve CSS var().
+const GC = CARD_COLORS;
 const GRAPH_STYLE = [
-  { selector: "node", style: { "label": "data(label)", "color": "#d8dee7", "font-size": 11, "text-valign": "bottom", "text-halign": "center", "text-margin-y": 4, "text-background-color": "#15181d", "text-background-opacity": 0.85, "text-background-padding": 3, "text-wrap": "ellipsis", "text-max-width": "140px" } },
-  { selector: 'node[kind="project"]', style: { "background-color": "#4a90d9", "shape": "ellipse", "width": 46, "height": 46, "font-size": 13, "font-weight": "bold" } },
-  { selector: 'node[kind="loop"]', style: { "background-color": "#50b867", "shape": "round-rectangle", "width": 36, "height": 36 } },
-  // Generated loops (e.g. from `relay:`): read-only, faded + dashed.
-  { selector: 'node[kind="gloop"]', style: { "background-color": "#50b867", "background-opacity": 0.35, "border-color": "#50b867", "border-width": 1.5, "border-style": "dashed", "shape": "round-rectangle", "width": 36, "height": 36 } },
-  { selector: 'node[kind="step"]', style: { "background-color": "#e0a030", "shape": "rectangle", "width": 28, "height": 28, "font-size": 10 } },
-  { selector: 'node[kind="trigger"]', style: { "background-color": "#9b59b6", "shape": "diamond", "width": 20, "height": 20, "font-size": 9 } },
-  { selector: 'node[kind="template"]', style: { "background-color": "#e05561", "shape": "hexagon", "width": 30, "height": 30 } },
-  // Steps inherited from the template (read-only): faded + dashed.
-  { selector: 'node[kind="tstep"]', style: { "background-color": "#e0a030", "background-opacity": 0.35, "border-color": "#e0a030", "border-width": 1.5, "border-style": "dashed", "shape": "rectangle", "width": 28, "height": 28, "font-size": 10, "color": "#7d8899" } },
-  { selector: 'node[kind="ghost"]', style: { "background-opacity": 0, "border-color": "#5a6472", "border-width": 1.5, "border-style": "dashed", "color": "#7d8899", "shape": "round-rectangle", "width": 40, "height": 30, "font-size": 10, "cursor": "pointer" } },
-  { selector: "node:selected", style: { "border-color": "#ffb454", "border-width": 2.5 } },
-  { selector: "edge", style: { "width": 1.5, "line-color": "#3a4250", "curve-style": "straight", "label": "data(label)", "font-size": 9, "color": "#7d8899", "text-background-color": "#15181d", "text-background-opacity": 0.85, "text-background-padding": 2 } },
-  { selector: 'edge[kind="has_loop"]', style: { "width": 2 } },
-  // Step chain (has_step = entry at the loop, next_step = chain): both
-  // with arrows so the execution direction is visible (loop → s1 → s2 → …).
-  { selector: 'edge[kind="has_step"]', style: { "line-color": "#e0a030", "target-arrow-shape": "triangle", "target-arrow-color": "#e0a030", "arrow-scale": 0.7 } },
-  { selector: 'edge[kind="next_step"]', style: { "line-color": "#e0a030", "target-arrow-shape": "triangle", "target-arrow-color": "#e0a030", "arrow-scale": 0.7 } },
-  { selector: 'edge[kind="uses_template"]', style: { "line-color": "#e05561", "line-style": "dashed" } },
-  { selector: 'edge[kind="ghost_edge"]', style: { "line-color": "#5a6472", "line-style": "dashed", "width": 1 } },
+  ...CARD_BASE_STYLE,
+  { selector: 'node[kind="project"]', style: cardKind(GC.blue, GC.blueFill, { "border-width": 2, "font-size": 12, "font-weight": 700, "corner-radius": 15 }) },
+  { selector: 'node[kind="loop"]', style: cardKind(GC.green, GC.greenFill, { "border-width": 2 }) },
+  // Generated loops (e.g. from `relay:`): read-only, dashed and dimmed.
+  { selector: 'node[kind="gloop"]', style: cardKind(GC.green, GC.card, { "border-style": "dashed", "color": GC.dim }) },
+  { selector: 'node[kind="step"]', style: cardKind(GC.amber, GC.amberFill, { "font-size": 10 }) },
+  { selector: 'node[kind="trigger"]', style: cardKind(GC.purple, GC.purpleFill, { "corner-radius": 15, "font-size": 10 }) },
+  { selector: 'node[kind="template"]', style: cardKind(GC.red, GC.redFill, { "font-size": 10 }) },
+  // Steps inherited from the template (read-only): dashed and dimmed.
+  { selector: 'node[kind="tstep"]', style: cardKind(GC.amber, GC.card, { "border-style": "dashed", "color": GC.dim, "font-size": 10 }) },
+  { selector: 'node[kind="ghost"]', style: { "background-opacity": 0, "border-color": "#5a6472", "border-style": "dashed", "color": GC.grey, "font-size": 10, "cursor": "pointer" } },
+  // The trigger types are on the loop cards; on the shared run the edge labels would crowd (data label kept).
+  { selector: 'edge[kind="has_loop"]', style: { "width": 2, "text-opacity": 0, "text-background-opacity": 0, "text-border-opacity": 0 } },
+  // Step chain (has_step = entry at the loop, next_step = chain): arrows show the execution order (loop → s1 → s2 …).
+  { selector: 'edge[kind="has_step"], edge[kind="next_step"]', style: { "curve-style": "straight", "line-color": GC.amber, "target-arrow-color": GC.amber, "width": 1.3, "arrow-scale": 0.7 } },
+  { selector: 'edge[kind="uses_template"]', style: { "curve-style": "straight", "line-color": GC.red, "target-arrow-color": GC.red, "line-style": "dashed" } },
+  { selector: 'edge[kind="ghost_edge"]', style: { "curve-style": "straight", "line-color": "#5a6472", "line-style": "dashed", "width": 1, "target-arrow-shape": "none" } },
 ];
+
+// Second line of a graph card: a loop's trigger types, a step's type.
+function graphCardSub(n) {
+  if (isLoopKind(n.kind)) return (n.triggers || []).map(trigLabel).join(", ");
+  if (n.kind === "step" || n.kind === "tstep") return n.type && n.type !== n.label ? n.type : "";
+  return "";
+}
 
 function renderGraph(name) {
   const el = $("#graphcanvas");
@@ -310,22 +316,28 @@ function renderGraph(name) {
   if (!nodes.length) { el.innerHTML = `<div class="graphmsg">${esc(t("graph.empty"))}</div>`; return; }
   const els = [
     ...nodes.map((n) => ({
-      data: { id: n.id, label: n.label, kind: n.kind, type: n.type || null, ghost: n.ghost || null },
+      // Loops name their triggers on the card's second line (the trigger edges no longer draw their label).
+      data: { id: n.id, kind: n.kind, type: n.type || null, ghost: n.ghost || null, ...cardData(String(n.label ?? ""), graphCardSub(n)) },
     })),
     ...edges.map((e) => ({
       data: { id: `${e.source}→${e.target}:${e.kind}`, source: e.source, target: e.target, kind: e.kind, label: e.label || "" },
       // Color the has_loop edge after the loop's (first) trigger type (raw type as key).
-      style: e.kind === "has_loop" ? { "line-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR } : undefined,
+      style: e.kind === "has_loop"
+        ? { "line-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR, "target-arrow-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR }
+        : undefined,
     })),
   ];
   const cy = cytoscape({
     container: el,
     elements: els,
     style: GRAPH_STYLE,
-    layout: { name: "breadthfirst", directed: true, padding: 16, spacingFactor: 1.15 },
+    layout: { name: "breadthfirst", directed: true, padding: 24, spacingFactor: 1.05, nodeDimensionsIncludeLabels: true },
     minZoom: 0.2,
+    wheelSensitivity: 0.3,
   });
   el._cy = cy;
+  cardHover(cy);
+  cardLabelsFollowLayout(cy, false);
   wireGraphEvents(cy, name);
   updateGraphDirtyBadge(name);
   // Re-position the open card after the (re-)render.

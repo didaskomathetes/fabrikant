@@ -102,11 +102,10 @@ function applyRoute() {
   inbox.actionError = "";
   const dashRoute = parseDashRoute(location.hash);
   const flowRoute = parseFlowRoute(location.hash);
-  const projectView = !r && !mr && !dashRoute && !flowRoute;
+  const projectView = !r && !mr && !dashRoute;
   $("#inbox").classList.toggle("hidden", !r);
   $("#memory").classList.toggle("hidden", !mr);
   $("#dashboard").classList.toggle("hidden", !dashRoute);
-  $("#flow").classList.toggle("hidden", !flowRoute);
   $("#projects").classList.toggle("hidden", !projectView);
   $("#detail").classList.toggle("hidden", !projectView);
   $("#navprojects").classList.toggle("active", projectView);
@@ -116,8 +115,7 @@ function applyRoute() {
   if (mr) loadMemoryRoute(mr);
   if (dashRoute) openDashboard(dashRoute);
   else closeDashboard();
-  if (flowRoute) void openFlow(flowRoute);
-  else closeFlow();
+  applyFlowRoute(flowRoute);
   if (!r) return;
   if (r.id) {
     void loadInboxDetail(r);
@@ -753,3 +751,25 @@ function onInboxChange(e) {
   }
 }
 
+
+// The flow map is the project page in flow mode: select the project, render it in that mode, open the map.
+function applyFlowRoute(route) {
+  if (!route) {
+    if (state.flowOpen) {
+      const name = state.flowOpen;
+      state.flowOpen = null;
+      closeFlow();
+      if (state.selected === name) renderDetail(name);
+    }
+    return;
+  }
+  const enteringMode = state.flowOpen !== route.project || state.selected !== route.project;
+  if (state.selected !== route.project) {
+    state.flowOpen = null; // entering from elsewhere: selectProject must not treat this as leaving flow mode
+    selectProject(route.project);
+  }
+  state.graphOpen = null;
+  state.flowOpen = route.project;
+  if (enteringMode || !$("#flowhost")) renderDetail(route.project);
+  void openFlow(route);
+}

@@ -1,6 +1,7 @@
-// Flow map view (top-level, #/flow/<project>[?loop=&node=]): how issues and PRs travel between a project's loops,
-// read-only, over GET /api/projects/<name>/flow (ADR 0092). Loaded before app.js and only defines names; app.js /
-// inbox.js route to it and provide $, esc, t, tOr, api, trigLabel (graph.js) and memoryHash (memory.js).
+// Flow map: the project page's third view mode (list | graph | flow) at #/flow/<project>[?loop=&node=]: how issues and
+// PRs travel between a project's loops, read-only, over GET /api/projects/<name>/flow (ADR 0092). Loaded after
+// cardstyle.js and before app.js; only defines names. inbox.js routes to it, memory.js renders its host (#flowhost);
+// app.js provides $, esc, t, tOr, api, graph.js trigLabel, memory.js memoryHash.
 //
 // Top level: entries → loops → exits (top-down), one edge per (source, target, kind) with the hand-offs it stands for. A click
 // selects a node: its upstream and downstream stay lit, the rest fades, the focus panel opens. "steps ▸" (or a double
@@ -123,13 +124,7 @@ function flowNodeLabel(n) {
   return n.kind === "external" ? flowExternalLabel(n) : flowCard(n).title;
 }
 
-const FLOW_CARD = { charPx: 6.4, padPx: 26, minW: 88, maxW: 230, h1: 30, h2: 44 };
-// Cytoscape data of a card: text and a size that fits it (Cytoscape does not size nodes by their label).
-function flowCardData({ title, sub }) {
-  const longest = Math.max(title.length, sub.length * 0.85);
-  const w = Math.min(FLOW_CARD.maxW, Math.max(FLOW_CARD.minW, Math.round(longest * FLOW_CARD.charPx + FLOW_CARD.padPx)));
-  return { label: sub ? `${title}\n${sub}` : title, w, h: sub ? FLOW_CARD.h2 : FLOW_CARD.h1 };
-}
+const flowCardData = ({ title, sub }) => cardData(title, sub);
 
 // One drawn edge per (source, target, kind): the surest certainty, the distinct texts, the underlying edges.
 function flowAggregate(edges) {
@@ -203,16 +198,20 @@ function flowLoopElements(data, loop) {
 
 // ---- rendering
 
+// Toolbar, legend, canvas and panel inside the project page's #flowhost (rendered by memory.js renderDetail).
 function renderFlowShell() {
-  const project = flow.route?.project || "";
-  $("#flow").innerHTML = `
-    <div class="flowhead">
-      <h2><a href="#/" data-act="flow-project">${esc(project)}</a><span id="flow-crumb"></span></h2>
+  const host = $("#flowhost");
+  if (!host) return false;
+  host.innerHTML = `
+    <div class="viewbar">
+      <span id="flow-back"></span>
       <input id="flow-find" list="flow-loops" placeholder="${esc(t("flow.find"))}" autocomplete="off">
       <datalist id="flow-loops"></datalist>
       <button class="ghost" data-act="flow-issue-memories" id="flow-issuemem"></button>
-      <button class="ghost" data-act="flow-fit" title="${esc(t("flow.fit"))}">⤢</button>
-      <button class="ghost" data-act="flow-reload" title="${esc(t("flow.reload"))}">↻</button>
+      <span class="viewbar-right">
+        <button class="ghost" data-act="flow-fit" title="${esc(t("flow.fit"))}">⤢</button>
+        <button class="ghost" data-act="flow-reload" title="${esc(t("flow.reload"))}">↻</button>
+      </span>
     </div>
     <div class="flowlegend">
       <span><i class="fl-certain"></i>${esc(t("flow.legend.certain"))}</span>
@@ -220,20 +219,24 @@ function renderFlowShell() {
       <span><i class="fl-route"></i>${esc(t("flow.legend.route"))}</span>
       <span class="dim">${esc(t("flow.legend.invisible"))}</span>
     </div>
-    <div class="flowview">
+    <div class="graphview cardcanvas">
       <div id="flowcanvas" class="graphcanvas"><div class="graphmsg">${esc(t("flow.loading"))}</div></div>
       <div id="flowpanel" class="graphnode flowpanel hidden"></div>
     </div>`;
+  flow.drawn = "";
+  return true;
 }
 
 function renderFlow() {
   if (!flow.route) return;
-  if (!$("#flowcanvas")) renderFlowShell();
+  if (!$("#flowcanvas") && !renderFlowShell()) return;
   const el = $("#flowcanvas");
   if (flow.error) { el.innerHTML = `<div class="graphmsg err">${esc(flow.error)}</div>`; return; }
   if (!flow.data) return;
   const { loop, node } = flow.route;
-  $("#flow-crumb").innerHTML = loop ? ` <span class="dim">›</span> ${esc(loop)}` : ` <span class="dim">› ${esc(t("flow.title"))}</span>`;
+  $("#flow-back").innerHTML = loop
+    ? `<button class="ghost chip" data-act="flow-overview" title="${esc(t("flow.overview"))}">‹ ${esc(t("flow.allLoops"))}</button><span class="viewbar-loop">${esc(loop)}</span>`
+    : "";
   const loops = flow.data.nodes.filter((n) => n.kind === "loop").map((n) => n.loop);
   $("#flow-loops").innerHTML = loops.map((l) => `<option value="${esc(l)}">`).join("");
   const issueMems = flow.data.memories?.issues || [];
@@ -248,55 +251,31 @@ function renderFlow() {
   flowSelect(node);
 }
 
-// Cards on a dot grid: the border color says what a node is, the line what it hands on. Literal hex: Cytoscape does
-// not resolve CSS variables. Hand-off edges carry moving dashes (flowAnimate), so the direction of travel shows.
-const FLOW_COLORS = {
-  text: "#d8dee7", dim: "#9aa5b4", card: "#1b1f26", page: "#0d0f12",
-  loop: "#50b867", entry: "#9b59b6", external: "#7d8899", human: "#ffb454", merged: "#4a90d9",
-  step: "#3a4250", pstep: "#e0a030", handoff: "#56b6c2", route: "#e05561", memory: "#c792ea",
-};
+// Kinds on top of the shared card style (cardstyle.js): the border says what a node is, the line what it hands on.
+// Hand-off edges carry moving dashes (flowAnimate), so the direction of travel shows.
+const FC = CARD_COLORS;
 const FLOW_DASH = [7, 5];
 const FLOW_STYLE = [
-  { selector: "node", style: {
-    "shape": "round-rectangle", "corner-radius": 8, "width": "data(w)", "height": "data(h)",
-    "background-color": FLOW_COLORS.card, "border-width": 1.5, "border-color": FLOW_COLORS.step,
-    "label": "data(label)", "color": FLOW_COLORS.text, "font-size": 11, "font-weight": 500, "text-wrap": "wrap",
-    "text-valign": "center", "text-halign": "center", "line-height": 1.35,
-    "transition-property": "opacity, border-width, underlay-opacity", "transition-duration": 180,
-  } },
-  { selector: 'node[kind="loop"]', style: { "border-color": FLOW_COLORS.loop, "background-color": "#1a2620", "border-width": 2 } },
-  { selector: "node[mem > 0]", style: { "outline-color": FLOW_COLORS.memory, "outline-width": 1.5, "outline-offset": 3, "outline-opacity": 0.8 } },
-  { selector: 'node[kind="entry"]', style: { "border-color": FLOW_COLORS.entry, "background-color": "#221b2b", "corner-radius": 15, "font-size": 10 } },
-  { selector: 'node[kind="external"]', style: { "border-color": FLOW_COLORS.external, "border-style": "dashed", "background-opacity": 0, "color": FLOW_COLORS.dim, "font-size": 10 } },
-  { selector: 'node[kind="human"]', style: { "border-color": FLOW_COLORS.human, "background-color": "#2b2315", "corner-radius": 15 } },
-  { selector: 'node[kind="merged"]', style: { "border-color": FLOW_COLORS.merged, "background-color": "#16212d", "corner-radius": 15 } },
-  { selector: 'node[kind="step"]', style: { "font-size": 10, "color": FLOW_COLORS.dim } },
-  { selector: 'node[kind="pstep"]', style: { "border-color": FLOW_COLORS.pstep, "background-color": "#29231a", "font-size": 10 } },
-  { selector: 'node[kind="gstep"]', style: { "border-color": FLOW_COLORS.human, "background-color": "#2b2315", "font-size": 10 } },
+  ...CARD_BASE_STYLE,
+  { selector: 'node[kind="loop"]', style: cardKind(FC.green, FC.greenFill, { "border-width": 2 }) },
+  { selector: "node[mem > 0]", style: { "outline-color": FC.memory, "outline-width": 1.5, "outline-offset": 3, "outline-opacity": 0.8 } },
+  { selector: 'node[kind="entry"]', style: cardKind(FC.purple, FC.purpleFill, { "corner-radius": 15, "font-size": 10 }) },
+  { selector: 'node[kind="external"]', style: cardKind(FC.grey, FC.card, { "border-style": "dashed", "background-opacity": 0, "color": FC.dim, "font-size": 10 }) },
+  { selector: 'node[kind="human"]', style: cardKind(FC.orange, FC.orangeFill, { "corner-radius": 15 }) },
+  { selector: 'node[kind="merged"]', style: cardKind(FC.blue, FC.blueFill, { "corner-radius": 15 }) },
+  { selector: 'node[kind="step"]', style: { "font-size": 10, "color": FC.dim } },
+  { selector: 'node[kind="pstep"]', style: cardKind(FC.amber, FC.amberFill, { "font-size": 10 }) },
+  { selector: 'node[kind="gstep"]', style: cardKind(FC.orange, FC.orangeFill, { "font-size": 10 }) },
   { selector: "node[?context]", style: { "opacity": 0.8 } },
-  { selector: "node.hover", style: { "underlay-color": FLOW_COLORS.text, "underlay-opacity": 0.08, "underlay-padding": 6, "underlay-shape": "round-rectangle" } },
-  { selector: "node:selected", style: { "border-width": 2.5, "underlay-color": FLOW_COLORS.human, "underlay-opacity": 0.18, "underlay-padding": 8, "underlay-shape": "round-rectangle" } },
-  { selector: "edge", style: {
-    "width": 1.6, "curve-style": "round-taxi", "taxi-direction": "downward", "taxi-radius": 14, "taxi-turn": "50%",
-    "line-color": FLOW_COLORS.handoff, "target-arrow-shape": "triangle-backcurve", "target-arrow-color": FLOW_COLORS.handoff, "arrow-scale": 0.9,
-    "label": "data(label)", "font-size": 9.5, "color": FLOW_COLORS.text, "text-rotation": "none",
-    "text-background-color": FLOW_COLORS.page, "text-background-opacity": 0.92, "text-background-shape": "round-rectangle", "text-background-padding": 3,
-    "text-border-color": "#2c333d", "text-border-width": 1, "text-border-opacity": 1,
-    "transition-property": "opacity", "transition-duration": 180,
-  } },
   { selector: 'edge[taxi="horizontal"]', style: { "taxi-direction": "horizontal" } },
   { selector: 'edge[kind="handoff"], edge[kind="route"]', style: { "line-style": "dashed", "line-dash-pattern": FLOW_DASH } },
-  { selector: 'edge[certainty="possible"]', style: { "line-dash-pattern": [2, 5], "opacity": 0.75, "color": FLOW_COLORS.dim } },
-  { selector: 'edge[kind="route"]', style: { "line-color": FLOW_COLORS.route, "target-arrow-color": FLOW_COLORS.route } },
+  { selector: 'edge[certainty="possible"]', style: { "line-dash-pattern": [2, 5], "opacity": 0.75, "color": FC.dim } },
+  { selector: 'edge[kind="route"]', style: { "line-color": FC.red, "target-arrow-color": FC.red } },
   { selector: 'edge[kind="entry"]', style: { "line-color": "#4a5260", "target-arrow-color": "#4a5260", "width": 1.2 } },
-  { selector: 'edge[kind="gate"]', style: { "line-color": FLOW_COLORS.human, "target-arrow-color": FLOW_COLORS.human, "width": 1.2 } },
-  { selector: 'edge[kind="merge"]', style: { "line-color": FLOW_COLORS.merged, "target-arrow-color": FLOW_COLORS.merged, "width": 1.2 } },
-  { selector: 'edge[kind="next"]', style: { "curve-style": "straight", "line-color": "#3a4250", "target-arrow-color": "#3a4250", "width": 1.2, "arrow-scale": 0.7 } },
+  { selector: 'edge[kind="gate"]', style: { "line-color": FC.orange, "target-arrow-color": FC.orange, "width": 1.2 } },
+  { selector: 'edge[kind="merge"]', style: { "line-color": FC.blue, "target-arrow-color": FC.blue, "width": 1.2 } },
+  { selector: 'edge[kind="next"]', style: { "curve-style": "straight", "line-color": FC.step, "target-arrow-color": FC.step, "width": 1.2, "arrow-scale": 0.7 } },
   { selector: "edge[?loopback]", style: { "curve-style": "unbundled-bezier", "control-point-distances": [200], "control-point-weights": [0.5] } },
-  { selector: "edge.hover", style: { "width": 2.4, "z-index": 10 } },
-  // Overview: edges sharing a run would stack their labels; they show on hover and along the selected path.
-  { selector: "edge.quiet", style: { "text-opacity": 0 } },
-  { selector: "edge.quiet.hover, edge.quiet.lit", style: { "text-opacity": 1, "z-index": 10 } },
   { selector: ".faded", style: { "opacity": 0.13 } },
 ];
 
@@ -359,15 +338,12 @@ function flowDraw(el, loop) {
     wheelSensitivity: 0.3,
   });
   flow.cy._edgesById = Object.fromEntries(els.edges.map((e) => [e.id, e]));
-  if (!els.preset) flow.cy.edges().addClass("quiet");
+  cardLabelsFollowLayout(flow.cy, !els.preset);
   flow.cy.on("tap", "node", (ev) => flowGo({ node: ev.target.id() }));
   flow.cy.on("dbltap", 'node[kind="loop"]', (ev) => flowGo({ loop: ev.target.id().slice("loop:".length), node: "" }));
   flow.cy.on("tap", "edge", (ev) => flowShowEdge(flow.cy._edgesById[ev.target.id()]));
   flow.cy.on("tap", (ev) => { if (ev.target === flow.cy) flowClosePanel(); });
-  flow.cy.on("mouseover", "node", (ev) => ev.target.union(ev.target.connectedEdges()).addClass("hover"));
-  flow.cy.on("mouseout", "node", (ev) => ev.target.union(ev.target.connectedEdges()).removeClass("hover"));
-  flow.cy.on("mouseover", "edge", (ev) => ev.target.addClass("hover"));
-  flow.cy.on("mouseout", "edge", (ev) => ev.target.removeClass("hover"));
+  cardHover(flow.cy);
   flowAnimate(flow.cy);
   return true;
 }
@@ -376,12 +352,11 @@ function flowDraw(el, loop) {
 function flowSelect(nodeId) {
   const cy = flow.cy;
   if (!cy) return;
-  cy.elements().removeClass("faded lit").unselect();
+  cy.elements().removeClass("faded").unselect();
   const node = nodeId ? cy.getElementById(nodeId) : null;
   if (!node || node.empty()) { flowHidePanel(); return; }
   const lit = node.union(node.predecessors()).union(node.successors());
   cy.elements().not(lit).addClass("faded");
-  lit.edges().addClass("lit");
   node.select();
   cy.animate({ center: { eles: node } }, { duration: 250, easing: "ease-out-cubic" });
   flowShowNode(nodeId);
@@ -494,16 +469,8 @@ function onFlowClick(e) {
     case "flow-drill": flowGo({ loop: el.dataset.loop, node: `loop:${el.dataset.loop}` }); break;
     case "flow-reload": reloadFlow(); break;
     case "flow-issue-memories": flowShowIssueMemories(); break;
-    case "flow-project":
-      e.preventDefault();
-      location.hash = "#/";
-      selectProject(flow.project);
-      break;
-    case "flow-edit":
-      location.hash = "#/";
-      selectProject(flow.project);
-      if (state.graphOpen !== flow.project) toggleGraph(flow.project);
-      break;
+    case "flow-overview": flowGo({ loop: "", node: flow.route.loop ? `loop:${flow.route.loop}` : "" }); break;
+    case "flow-edit": setViewMode(flow.project, "graph"); break;
   }
 }
 

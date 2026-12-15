@@ -279,7 +279,16 @@ async function setRunState(project, loop, to) {
 }
 
 function selectProject(name) {
-  if (state.selected !== name) { state.openLoop = null; state.graphOpen = null; }
+  if (state.selected !== name) {
+    // Another project from the sidebar leaves flow mode, URL included (the flow route names the old project).
+    if (state.flowOpen) {
+      closeFlow();
+      history.replaceState(null, "", "#/");
+    }
+    state.openLoop = null;
+    state.graphOpen = null;
+    state.flowOpen = null;
+  }
   state.selected = name;
   renderProjects();
   renderDetail(name);
@@ -311,8 +320,12 @@ function renderDetail(name) {
     el.innerHTML = `<div id="detail-main"></div><div id="histview" class="histview"></div>`;
     openHistory(name);
   }
-  // Graph view mode: the graph replaces the loop list (no extra panel).
-  const graphMode = state.graphOpen === name;
+  // View modes: the loop list, the spec graph (replaces the list) or the flow map (#/flow/<project>, flowmap.js).
+  const flowMode = state.flowOpen === name;
+  const graphMode = !flowMode && state.graphOpen === name;
+  const mode = flowMode ? "flow" : graphMode ? "graph" : "list";
+  const modeButton = (m, text, title = "") =>
+    `<button class="${m === mode ? "active" : ""}" data-act="view-mode" data-mode="${m}" data-name="${esc(p.name)}" aria-pressed="${m === mode}"${title ? ` title="${esc(title)}"` : ""}>${esc(text)}</button>`;
   $("#detail-main").innerHTML = `
     <div class="row" style="margin-bottom:14px">
       <div>
@@ -321,12 +334,13 @@ function renderDetail(name) {
       </div>
       <span class="row" style="margin-left:auto">${stateBadge(p.state)}${stateButtons(p.name, null, p.state)}</span>
       <button class="ghost" data-act="toggle-spec" data-name="${esc(p.name)}">${esc(t("detail.spec"))}</button>
-      <button class="ghost" data-act="toggle-graph" data-name="${esc(p.name)}">${esc(t(graphMode ? "detail.list" : "detail.graph"))}</button>
-      <a class="ghostlink" href="${esc(flowHash({ project: p.name }))}" title="${esc(t("detail.flowTitle"))}">${esc(t("detail.flow"))}</a>
+      <span class="seg" role="group" aria-label="${esc(t("detail.viewMode"))}">${modeButton("list", t("detail.list"))}${modeButton("graph", t("detail.graph"))}${modeButton("flow", t("detail.flow"), t("detail.flowTitle"))}</span>
     </div>
     <div id="specview" class="specview hidden"></div>
-    ${graphMode
-      ? `<div id="graphview" class="graphview">
+    ${flowMode
+      ? `<div id="flowhost" class="flowhost"></div>`
+      : graphMode
+      ? `<div id="graphview" class="graphview cardcanvas">
           <div id="graphcanvas" class="graphcanvas"></div>
           <div id="graphnode" class="graphnode hidden"></div>
           <div id="graphbar" class="graphbar hidden">
@@ -357,7 +371,8 @@ function renderDetail(name) {
   if (state.openLoop) void openLoopSpec(name, state.openLoop);
   // Restore the open graph after a (forced) re-render
   // (from graphDrafts — no own fetch, so parallel renders don't race).
-  if (state.graphOpen === name) void loadGraph(name);
+  if (graphMode) void loadGraph(name);
+  if (flowMode) renderFlow();
   // Graph card: delegated input handler (field change → draft update).
   // #graphnode is re-created on every renderDetail → exactly one listener.
   const gn = $("#graphnode");

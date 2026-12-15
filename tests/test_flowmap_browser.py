@@ -87,10 +87,12 @@ def _tap(page, node_id):
 
 def test_flow_map_navigation(page):
     page.click("#projects .project")
-    page.click("a.ghostlink:has-text('flow')")
+    page.click(".seg button:has-text('flow')")
     page.wait_for_function("location.hash === '#/flow/flowtest'")
     _wait_drawn(page)
-    assert page.is_hidden("#detail") and page.is_visible("#flow")
+    # Flow is a view mode of the project page: sidebar and header stay, the mode control shows it.
+    assert page.is_visible("#projects") and page.is_visible("#detail #flowhost")
+    assert page.inner_text(".seg button.active").strip().endswith("flow")
 
     nodes = _ids(page, "node")
     assert {
@@ -130,6 +132,28 @@ def test_flow_map_navigation(page):
     page.wait_for_function("location.hash.includes('loop=refine')")
     page.go_back()
     page.wait_for_function("location.hash.includes('loop=develop')")
+
+    # The chip leads back to the overview, the develop card selected.
+    page.click("#flow-back [data-act='flow-overview']")
+    page.wait_for_function("location.hash === '#/flow/flowtest?node=loop%3Adevelop'")
+
+    # Edge labels are always shown and do not overlap.
+    _wait_drawn(page)
+    boxes = page.evaluate(
+        "flow.cy.edges().filter((e) => e.data('label')).map((e) => {"
+        " const b = e.boundingBox({includeNodes: false, includeEdges: false, includeLabels: true,"
+        " includeMainLabels: true, includeSourceLabels: false, includeTargetLabels: false});"
+        " return [b.x1, b.y1, b.x2, b.y2, e.style('text-opacity')]; })"
+    )
+    assert boxes and all(float(b[4]) == 1 for b in boxes)
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1 :]:
+            assert not (a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]), (a, b)
+
+    # Leaving the mode: list shows the loops again, the URL leaves the flow route.
+    page.click(".seg button:has-text('list')")
+    page.wait_for_selector("#detail .loop")
+    assert not page.evaluate("location.hash").startswith("#/flow")
 
 
 def test_flow_external_and_unknown_loop(page):

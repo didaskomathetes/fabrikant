@@ -520,7 +520,6 @@
   "memoryChange.similarHint": "If one of these says the same, reject this request and ask for an update of that memory instead.",
   "detail.flow": "⇄ flow",
   "detail.flowTitle": "Flow map: how issues and PRs travel between the loops",
-  "flow.title": "flow map",
   "flow.loading": "loading flow map …",
   "flow.find": "find a loop …",
   "flow.reload": "Reload the map",
@@ -560,5 +559,8 @@
   "flow.hint.merged": "The pull request is merged.",
   "flow.issueMemoriesHint": "Bound to an issue (scope epic) or tagged issue:<n>. They will appear on the issue in the live view.",
   "flow.fit": "Fit the map to the window",
-  "flow.externalTitle": "{item} from outside"
+  "flow.externalTitle": "{item} from outside",
+  "detail.viewMode": "View",
+  "flow.allLoops": "all loops",
+  "flow.overview": "Back to the overview of all loops"
 }

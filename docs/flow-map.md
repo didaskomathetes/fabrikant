@@ -5,7 +5,8 @@ Decision and rationale: [ADR 0092](adr/0092-flow-map.md).
 The flow map shows how work items (issues and pull requests) travel between a project's loops. It is derived from
 the expanded spec, read-only, and answers "where does this issue go next?" without reading every trigger and step.
 
-Open it with **⇄ flow** in a project's header, or at `#/flow/<project>`. The data comes from
+It is the third view mode of a project page (**List | Graph | Flow** in the header), with its own URL
+`#/flow/<project>`. The data comes from
 `GET /api/projects/<name>/flow` ([api.md](api.md)).
 
 ## What is on the map
@@ -36,9 +37,11 @@ helper scripts: those hand-offs are missing from the map, and their targets appe
 - **Click** a node: its upstream and downstream stay lit, the rest fades, and the panel shows what starts the loop,
   who feeds it, what it hands on to (with the step number) and its memories.
 - **Click** an edge: the hand-offs it stands for.
-- **steps ▸** or a double click: the loop's steps as a chain. Producing steps are yellow, gates orange; the loops a
+- **steps ▸** or a double click: the loop's steps as a chain (**‹ all loops** in the toolbar goes back). Producing steps are yellow, gates orange; the loops a
   step starts are on the right, level with the step, the feeders on the left.
 - **Find a loop:** the search field jumps to a loop (in the drill-down: into its steps).
+- Edge labels are always shown; labels that would overlap are moved apart. Hand-offs carry moving dashes in the
+  direction of travel (off when the system asks for reduced motion). **⤢** fits the map to the window.
 - The view, the drilled loop and the selected node are in the URL: links work, and so does the back button.
 - **edit in graph** opens the spec graph editor; the flow map itself never changes the spec.
 
