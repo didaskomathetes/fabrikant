@@ -129,6 +129,13 @@ class ResumedState(NamedTuple):
     old_state: str
 
 
+class ActiveLlm(NamedTuple):
+    """Persisted active LLM choice: provider name and model (``""`` = the provider's default model)."""
+
+    provider: str
+    model: str = ""
+
+
 class PreconditionError(RunStoreError):
     """Precondition of a write operation violated: the run's stored status (or state)
     does not allow the transition. The record stays unchanged (ADR 0034 no. 2)."""
@@ -575,6 +582,23 @@ class BaseRunStore(ABC):
         """Remove a project's override (falls back to the spec default). Returns True if one existed."""
         self._no_branch_overrides()
         return False  # pragma: no cover - _no_branch_overrides always raises
+
+    # ------------------------------------------------------------ Active LLM (ADR 0052)
+    # The provider + model picked at runtime (UI/API) — in the store since the remaining-state
+    # migration (was state/active_llm). No row = the configured default provider applies.
+    def _no_active_llm(self) -> None:
+        raise RunStoreError("this store backend keeps no active LLM choice")
+
+    def active_llm(self) -> ActiveLlm | None:
+        """The persisted choice, or None if none was made."""
+        self._no_active_llm()
+        return None  # pragma: no cover - _no_active_llm always raises
+
+    def active_llm_put(self, choice: ActiveLlm, *, if_absent: bool = False) -> bool:
+        """Persist the choice (empty provider: :class:`InvalidRecordError` via the DB CHECK).
+        ``if_absent=True``: keep an existing choice. Returns True if the row was written."""
+        self._no_active_llm()
+        return False  # pragma: no cover - _no_active_llm always raises
 
     # ------------------------------------------------------------ Spec snapshot (ADR 0075 stage 2)
     # The run's spec snapshot (expanded spec + referenced files, fabrikant.spec_snapshot) lives apart from
