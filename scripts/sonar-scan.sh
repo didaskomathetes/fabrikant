@@ -227,14 +227,19 @@ log() {
 # (api/system/status needs no auth — api/system/health always answers 401 without a token.)
 if ! probe "" "$HOST_URL/api/system/status" --max-time 3 --output /dev/null; then
   if ! command -v "$DOCKER" >/dev/null 2>&1; then
-    log "ERROR: SonarQube not reachable at $HOST_URL and no '$DOCKER' to start one (sandbox/k8s runner?)" \
-      "— point SONAR_HOST_URL (+ SONAR_TOKEN) at a reachable SonarQube (docs/sonarqube.md)"
-    exit "$EX_CONFIG"
-  fi
-  log "SonarQube not reachable → docker compose up -d ($COMPOSE_FILE)"
-  if ! "$DOCKER" compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
-    log "ERROR: docker compose up failed"
-    exit "$EX_CONFIG"
+    if [ -z "${SONAR_HOST_URL:-}" ]; then
+      log "ERROR: SonarQube not reachable at $HOST_URL and no '$DOCKER' to start one (sandbox/k8s runner?)" \
+        "— point SONAR_HOST_URL (+ SONAR_TOKEN) at a reachable SonarQube (docs/sonarqube.md)"
+      exit "$EX_CONFIG"
+    fi
+    # Explicit remote instance: may be a transient outage → fall through to the readiness wait (exit 75, ADR 0036).
+    log "SonarQube not reachable at $HOST_URL and no '$DOCKER' to start one; waiting for the configured instance"
+  else
+    log "SonarQube not reachable → docker compose up -d ($COMPOSE_FILE)"
+    if ! "$DOCKER" compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
+      log "ERROR: docker compose up failed"
+      exit "$EX_CONFIG"
+    fi
   fi
 fi
 

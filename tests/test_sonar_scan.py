@@ -101,12 +101,14 @@ def _run(
     script: Path = SCRIPT,
     extra_env: dict[str, str | None] | None = None,
     args: list[str] | None = None,
+    docker_on_path: bool = True,
 ) -> subprocess.CompletedProcess:
     """Run the script with stubs; an ``extra_env`` value of ``None`` removes the variable."""
     if bindir is None:
         bindir = tmp_path / "bin"
         bindir.mkdir()
-    _stub(bindir, "docker", f"exit {docker_exit}")
+    if docker_on_path:
+        _stub(bindir, "docker", f"exit {docker_exit}")
     if uv is not None:
         _stub(bindir, "uv", uv)
     token_file = tmp_path / "sonar-token.txt"
@@ -114,9 +116,12 @@ def _run(
         token_file.write_text(token)
     # No inherited SONAR_* (e.g. the suite itself runs under `SONAR_BRANCH=auto sonar-scan.sh`).
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("SONAR_")}
+    base_path = os.environ["PATH"]
+    if not docker_on_path:  # sandbox: no docker anywhere in the PATH
+        base_path = os.pathsep.join(_dirs_without_docker(base_path.split(os.pathsep), tmp_path))
     env = {
         **inherited,
-        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "PATH": f"{bindir}{os.pathsep}{base_path}",
         "SONAR_HOST_URL": host_url or f"http://127.0.0.1:{_closed_port()}",
         "SONAR_TOKEN_FILE": str(token_file),
         "SONAR_READY_TIMEOUT": "1",
@@ -125,6 +130,23 @@ def _run(
     }
     env = {k: v for k, v in env.items() if v is not None}
     return subprocess.run(["bash", str(script), *(args or [])], env=env, capture_output=True, text=True, timeout=60)
+
+
+def _dirs_without_docker(dirs: list[str], tmp_path: Path) -> list[str]:
+    """PATH dirs, where a dir that holds `docker` is replaced by a symlink mirror without it."""
+    out = []
+    for n, d in enumerate(dirs):
+        src = Path(d)
+        if not (src / "docker").exists():
+            out.append(d)
+            continue
+        mirror = tmp_path / f"nodocker{n}"
+        mirror.mkdir()
+        for f in src.iterdir():
+            if f.name != "docker":
+                (mirror / f.name).symlink_to(f)
+        out.append(str(mirror))
+    return out
 
 
 def test_unreachable_server_with_cached_token_is_tempfail(tmp_path):
@@ -144,12 +166,19 @@ def test_docker_start_failure_is_config(tmp_path):
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
 
 
-def test_missing_docker_cli_is_config_with_host_url_hint(tmp_path):
-    """No docker in the sandbox (k8s runner, #529): clear config error, no `command not found`."""
-    p = _run(tmp_path, token="tok", extra_env={"SONAR_DOCKER": "fabrikant-no-such-docker"})
+def test_missing_docker_cli_without_host_url_is_config_with_hint(tmp_path):
+    """No docker in the sandbox (k8s runner, #529), default name, no SONAR_HOST_URL: clear config error."""
+    p = _run(tmp_path, token="tok", docker_on_path=False, extra_env={"SONAR_HOST_URL": None})
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
     assert "SONAR_HOST_URL" in p.stdout
     assert "docker compose up" not in p.stdout
+    assert "command not found" not in p.stderr
+
+
+def test_missing_docker_cli_with_explicit_host_url_stays_tempfail(tmp_path):
+    """An explicitly configured but unreachable instance is a transient outage (ADR 0036), not config."""
+    p = _run(tmp_path, token="tok", docker_on_path=False)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     assert "command not found" not in p.stderr
 
 
