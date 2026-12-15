@@ -43,6 +43,15 @@ script therefore fetches `origin/<base>` and makes the scanner look that up firs
 scanner process only); the local branch is never moved. If the fetch fails it warns and the scanner keeps its
 default lookup.
 
+**Sandbox / Kubernetes runner:** starting SonarQube via `docker compose up -d` is a host-only fallback. The per-run
+sandbox pod has no docker (ADR 0075); there an unreachable SonarQube without a docker CLI (`SONAR_DOCKER`, default
+`docker`) (with `SONAR_HOST_URL` unset) ends with exit 78 and a hint instead of `docker: command not found`. Point the scan at a reachable
+instance instead: `SONAR_HOST_URL` + `SONAR_TOKEN` must reach the sandbox env, which only carries the agent
+allowlist (ADR 0050) — via `FABRIKANT_AGENT_ENV_EXTRA=SONAR_HOST_URL,SONAR_TOKEN` (this also exposes the token to
+agent processes; the step's `env:` is no alternative for the token, it would embed the literal secret in the spec).
+If `SONAR_HOST_URL` is set explicitly the script never refuses: an unreachable instance takes the transient
+readiness path (exit 75) and is retried.
+
 ## PR comments (loops)
 
 Without the GitHub Checks permission, via the existing GitHub apps (ADR 0010):
