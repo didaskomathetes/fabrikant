@@ -28,6 +28,7 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import sqlite3
 import threading
@@ -87,6 +88,7 @@ from .runschema import (
     run_log_heads,
     run_vars,
     runs,
+    spec_snapshots,
     step_usage,
     steps,
     verify_checks,
@@ -565,6 +567,16 @@ class SqlRunStore(BaseRunStore):
 
     # ------------------------------------------------------------ Writing
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
+        return self._modify_in_tx(project, run_id, mutate, spec_snapshot=None)
+
+    def _modify_with_snapshot(
+        self, project: str, run_id: str, mutate: Mutation, spec_snapshot: dict | None = None
+    ) -> dict:
+        """The record and its spec snapshot in one transaction (see :class:`BaseRunStore._modify_with_snapshot`):
+        a failure writing either rolls both back, so no ``running`` record is left without a snapshot."""
+        return self._modify_in_tx(project, run_id, mutate, spec_snapshot=spec_snapshot)
+
+    def _modify_in_tx(self, project: str, run_id: str, mutate: Mutation, *, spec_snapshot: dict | None) -> dict:
         _check_ids(project, run_id)
         with self.write_tx() as conn:
             current = self._locked_record(conn, run_id)
@@ -576,7 +588,16 @@ class SqlRunStore(BaseRunStore):
             encode_record(record, project, run_id)  # check first: the redaction assumes correctly typed records
             _redact_record(record)
             self._save(conn, encode_record(record, project, run_id), exists=current is not None)
+            if spec_snapshot is not None:
+                self._save_snapshot(conn, run_id, spec_snapshot)
         return record
+
+    @staticmethod
+    def _save_snapshot(conn: Connection, run_id: str, snapshot: dict) -> None:
+        """Replace the run's snapshot row (canonical JSON) within the caller's transaction."""
+        data = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        conn.execute(delete(spec_snapshots).where(spec_snapshots.c.run_id == run_id))
+        conn.execute(insert(spec_snapshots).values(run_id=run_id, data=data))
 
     def _locked_record(self, conn: Connection, run_id: str) -> dict | None:
         conn.execute(select(runs.c.id).where(runs.c.id == run_id).with_for_update()).all()
@@ -620,6 +641,28 @@ class SqlRunStore(BaseRunStore):
     def load_records(self, project: str | None = None, status: RunStatus | None = None) -> list[dict]:
         with self.read_tx() as conn:
             return decode_records(conn, self._filter(project, status))
+
+    def put_spec_snapshot(self, run_id: str, snapshot: dict) -> bool:
+        """Store the run's spec snapshot as canonical JSON (see :class:`BaseRunStore.put_spec_snapshot`)."""
+        if not valid_run_id(run_id):
+            return False
+        with self.write_tx() as conn:
+            self._save_snapshot(conn, run_id, snapshot)
+        return True
+
+    def get_spec_snapshot(self, run_id: str) -> dict | None:
+        """The run's stored spec snapshot (see :class:`BaseRunStore.get_spec_snapshot`)."""
+        if not valid_run_id(run_id):
+            return None
+        with self.read_tx() as conn:
+            row = conn.execute(select(spec_snapshots.c.data).where(spec_snapshots.c.run_id == run_id)).first()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row[0])
+        except ValueError as e:
+            raise RunStoreError(f"spec snapshot of run {run_id}: invalid JSON: {e}") from e
+        return data if isinstance(data, dict) else None
 
     def load_report(self, project: str | None = None) -> tuple[list[Run], LoadReport]:
         out: list[Run] = []

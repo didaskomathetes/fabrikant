@@ -142,6 +142,11 @@
       "items": { "type": "string", "enum": ["run_failed", "run_exhausted", "run_passed"] },
       "description": "Legacy top-level form of notify.events."
     },
+    "snapshot_files": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Files next to the spec (paths relative to the spec directory) stored in each run's spec snapshot in addition to the prompt_file and scripts/... helpers a step names, e.g. a neighbour a named script loads. A missing file, a `..` path or a symlink out of the spec directory is refused. Stop-gap until the spec versions of ADR 0085."
+    },
     "extra_context": {
       "type": "array",
       "items": { "$ref": "#/$defs/context_source" },

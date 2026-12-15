@@ -558,9 +558,11 @@ def test_approval_detail_persisted_in_record_json(runs_dir, projects_dir, tmp_pa
 
 # ---------------------------------------------------------------- Migration PR #302
 def test_resume_old_two_step_pause_against_new_gated_merge_step(runs_dir, projects_dir, tmp_path):
-    """Issue #354: Runs, die vor PR #302 am alten ``approve``-Step pausierten
-    (``steps = [{approve, waiting}]``), laufen nach dem Spec-Wechsel auf den
-    gegateten Merge-Step genau einmal durch — ohne zweites Gate."""
+    """Issue #354 scenario under the per-run spec snapshot (ADR 0075 stage 2): a run paused at the old
+    ``approve``-step resumes with the snapshot stored at its start — the meanwhile-changed spec (whose
+    single step is the newly gated merge step) never applies, so after the approval the merge runs
+    exactly once and there is no second gate. A run started before snapshots existed has none stored
+    and falls back to the current spec (the original #354 migration path)."""
     old = "- {name: approve, type: shell, cmd: 'echo ok', approval: true}\n- {name: merge, type: shell, cmd: 'echo m >> merged'}"
     root = _write_spec(projects_dir, tmp_path, "mig", steps_yaml=old)
     rec = run_loop("mig", "s")
@@ -570,7 +572,8 @@ def test_resume_old_two_step_pause_against_new_gated_merge_step(runs_dir, projec
 
     new = "- {name: merge-adr-pr, type: shell, cmd: 'echo m >> merged', approval: true}"
     _write_spec(projects_dir, tmp_path, "mig", steps_yaml=new)
+    approve_gate("mig", rec["id"])
     rec2 = run_loop("mig", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     assert (root / "merged").read_text() == "m\n"  # Merge genau einmal, keine erneute Pause
-    assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("merge-adr-pr", "pass")]
+    assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("approve", "pass"), ("merge", "pass")]
