@@ -71,6 +71,7 @@ from sqlalchemy.pool import StaticPool
 
 from . import config
 from .i18n import t as _t
+from .observability import redact_run_record
 from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
@@ -119,7 +120,6 @@ from .runstore import (
     valid_project,
     valid_run_id,
 )
-from .secrets import _redact_record
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _WRITE_OPTION = "fabrikant_write"  # execution option: begin the transaction as a write transaction
@@ -598,7 +598,7 @@ class SqlRunStore(BaseRunStore):
                 )
             record = mutate(current)
             encode_record(record, project, run_id)  # check first: the redaction assumes correctly typed records
-            _redact_record(record)
+            redact_run_record(record)
             self._save(conn, encode_record(record, project, run_id), exists=current is not None)
             if spec_snapshot is not None:
                 self._save_snapshot(conn, run_id, spec_snapshot)

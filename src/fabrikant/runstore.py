@@ -435,7 +435,7 @@ class BaseRunStore(ABC):
     @abstractmethod
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
         """Apply ``mutate`` exclusively to the stored state and store the result
-        redacted (in place, see :func:`fabrikant.secrets._redact_record`); returns it.
+        redacted (in place, see :func:`fabrikant.observability.redact_run_record`); returns it.
         Invalid project/run ids → :class:`RunStoreError`."""
 
     def _modify_with_snapshot(

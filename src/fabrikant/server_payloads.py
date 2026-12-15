@@ -26,6 +26,7 @@ from .decisions import store as decision_store
 from .decisions.model import DecisionError
 from .engine import pool_status, queued_trigger_snapshot
 from .i18n import t
+from .observability import mask_run_state
 from .runmodel import DecisionStatus
 from .runs import (
     LOCK_KEY_SEP,
@@ -61,7 +62,7 @@ def runs_response(params: dict[str, str]) -> tuple[Any, int]:
             limit = int(params.get("limit") or LEGACY_RUNS_LIMIT)
         except ValueError as e:
             return {"error": str(e)}, 400
-        return list_runs(proj, limit), 200
+        return [mask_run_state(r) for r in list_runs(proj, limit)], 200
     try:
         limit = int(params.get("limit") or runsearch.DEFAULT_PAGE_SIZE)
         return (

@@ -535,7 +535,7 @@ def _write_queued_record(
         "note": note,
         "started": config.utcnow().isoformat(),
         "status": "queued",
-        # Copy: the store redacts string values in place (secrets._redact_record);
+        # Copy: the store redacts string values in place (observability.redact_run_record);
         # the caller's dict must keep the real trigger payload for the run itself.
         "queued_vars": dict(initial_vars or {}),
         "steps": [],

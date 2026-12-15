@@ -19,13 +19,13 @@ def test_redact_leaves_non_secret(monkeypatch):
     assert fabrikant._redact("nothing sensitive here") == "nothing sensitive here"
 
 
-def test_redact_record_masks_steps_and_error(monkeypatch):
+def test_redact_run_record_masks_steps_and_error(monkeypatch):
     monkeypatch.setattr(secrets, "_env_secrets", [_SECRET])
     rec = {
         "steps": [{"summary": f"used {_SECRET}", "output": _SECRET}],
         "error": f"failed with {_SECRET}",
     }
-    out = fabrikant._redact_record(rec)
+    out = fabrikant.redact_run_record(rec)
     assert _SECRET not in json.dumps(out)
     assert "[REDACTED]" in out["steps"][0]["summary"]
     assert "[REDACTED]" in out["error"]

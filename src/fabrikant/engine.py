@@ -1168,16 +1168,16 @@ def _run_loop(
         from .runs import CLAIM_KEY_VAR, dedupe_key
 
         record.setdefault("vars", {})[CLAIM_KEY_VAR] = dedupe_key(initial_vars)
-    log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""))
-    log.start()  # INSERT OR IGNORE — on resume the session already exists
-
-    # One observability pipeline (ADR 0091): the line becomes a `log` event, redacted once at emit, and
+    # One observability pipeline (ADR 0091): a run-log line becomes a `log` event, redacted once at emit, and
     # the run-log sink renders it through the run log port (ADR 0083) — byte-identical to before; at the
-    # size cap the sink goes quiet and the run is never failed over its log.
+    # size cap the sink goes quiet and the run is never failed over its log. The session log is a sink of
+    # the same stream (stage 2).
     from .observability import Correlation, EventPipeline, RunLogSink, log_event
 
     events = EventPipeline([RunLogSink(project_name, run_id)])
     correlation = Correlation(project=project_name, run_id=run_id)
+    log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
+    log.start()  # INSERT OR IGNORE — on resume the session already exists
 
     def emit(msg: str):
         events.emit(log_event(msg, correlation))
