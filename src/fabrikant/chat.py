@@ -8,7 +8,6 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from . import auth, config, llm_cli, pause
@@ -32,6 +31,7 @@ from .decisions.runlink import REQUEST_ROUTE, request_link, waiting_on
 from .decisions.store import MAX_PAGE, Query
 from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
+from .observability import Correlation, EventPipeline, RunLogSink, log_event
 from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
@@ -142,11 +142,10 @@ _rewake: dict[str, DecisionRequest] = {}
 
 
 def _append_run_log(project: str, run_id: str, message: str) -> None:
-    """Append a message to a run's log (through the run log port, ADR 0083)."""
-    from .runlog import configured_store
-
-    line = f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {message}"
-    configured_store().append_text(project, run_id, line + "\n")
+    """Append a message to a run's log through the observability pipeline (ADR 0091): redacted once at emit and
+    rendered by the run-log sink through the run log port (ADR 0083), quiet at the size cap."""
+    pipeline = EventPipeline([RunLogSink(project, run_id)])
+    pipeline.emit(log_event(message, Correlation(project=project, run_id=run_id)))
 
 
 def _revoke_approval(project: str, run_id: str) -> None:
