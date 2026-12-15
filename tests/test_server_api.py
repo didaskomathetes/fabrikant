@@ -299,6 +299,11 @@ def test_get_metrics(fabrikant_url):
     # Prometheus-Textformat; die Reaper-KPI ist module-basiert registriert,
     # daher steht immer mindestens ihr HELP/TYPE-Block im Export.
     assert "# TYPE fabrikant_reaped_runs_total counter" in body
+    # Sections are newline-separated: a HELP/TYPE line never shares a line
+    # with a preceding sample (glued `... 1# HELP ...` would corrupt the export).
+    for line in body.splitlines():
+        assert "# HELP" not in line or line.startswith("# HELP")
+        assert "# TYPE" not in line or line.startswith("# TYPE")
 
 
 def test_get_metrics_nonempty_export(fabrikant_url):

@@ -19,6 +19,7 @@ Replayability (§5) is not part of this module.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -27,7 +28,7 @@ from typing import TypedDict
 
 from . import metrics
 from .costs import CostSummary, CostTotals, run_cost, runs_in_range
-from .runmodel import FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
+from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, StepStatus
 from .runquery import to_utc, utc_sort_text
 
 VERDICT_CHANGES_REQUESTED = "changes_requested"
@@ -251,13 +252,92 @@ _PROM_GAUGES: tuple[tuple[str, str, Callable[[KpiTotals], float | None]], ...] =
 )
 
 
+def _step_result(step_status: StepStatus) -> str:
+    """Session result label of a stored step: ``passed`` / ``failed`` / raw status (running, skipped, …)."""
+    if step_status is StepStatus.PASS:
+        return "passed"
+    return "failed" if step_status in FAILED_STEP_STATUSES else step_status.value
+
+
+def _profiling_families(runs: Iterable[Run]) -> list[str]:
+    """Per-step duration histogram + agent-backend gauges, derived from the stored runs.
+
+    * ``fabrikant_step_duration_seconds`` (histogram, project/loop/step/step_type): answers
+      which step dominates the cycle time. Steps without a recorded duration (skipped,
+      waiting) and invalid durations are excluded.
+    * ``fabrikant_agent_sessions_total`` (gauge, project/loop/backend/model/result): one
+      stored agent step = one session's final attempt; ``backend`` is the usage provider
+      (the backend that ran the step), ``model`` the usage model.
+    * ``fabrikant_agent_attempts_total``: sessions across all results (stored steps count
+      the final attempt of a session; internal backend retries are folded into the
+      usage carry, not stored separately).
+    * ``fabrikant_agent_tokens_total`` (direction=in/out): prompt/completion token sums.
+
+    Tool calls and time-to-first-token are not persisted on the run record; they are
+    exported live from the process (:mod:`fabrikant.metrics`).
+    """
+    hist = metrics.Histogram(
+        "fabrikant_step_duration_seconds",
+        "Duration of finished steps in seconds",
+        ["project", "loop", "step", "step_type"],
+    )
+    sessions: dict[tuple[str, str, str, str, str], int] = {}
+    attempts: dict[tuple[str, str, str, str], int] = {}
+    tokens: dict[tuple[str, str, str, str, str], int] = {}
+    for run in runs:
+        for step in run.steps:
+            if step.duration_s is not None and math.isfinite(step.duration_s) and step.duration_s >= 0:
+                hist.observe(step.duration_s, project=run.project, loop=run.loop, step=step.name, step_type=step.type)
+            if step.usage is None:
+                continue
+            backend = step.usage.provider or "unknown"
+            model = step.usage.model
+            skey = (run.project, run.loop, backend, model, _step_result(step.status))
+            sessions[skey] = sessions.get(skey, 0) + 1
+            akey = (run.project, run.loop, backend, model)
+            attempts[akey] = attempts.get(akey, 0) + 1
+            tokens[(*akey, "in")] = tokens.get((*akey, "in"), 0) + step.usage.prompt_tokens
+            tokens[(*akey, "out")] = tokens.get((*akey, "out"), 0) + step.usage.completion_tokens
+    return [
+        hist.render(),
+        metrics.render_samples(
+            "fabrikant_agent_sessions_total",
+            "Stored agent steps (sessions) by result",
+            "gauge",
+            ["project", "loop", "backend", "model", "result"],
+            sorted(sessions.items()),
+        ),
+        metrics.render_samples(
+            "fabrikant_agent_attempts_total",
+            "Stored agent steps across all results (final attempt per session)",
+            "gauge",
+            ["project", "loop", "backend", "model"],
+            sorted(attempts.items()),
+        ),
+        metrics.render_samples(
+            "fabrikant_agent_tokens_total",
+            "Prompt (in) and completion (out) tokens of agent steps",
+            "gauge",
+            ["project", "loop", "backend", "model", "direction"],
+            sorted(tokens.items()),
+        ),
+    ]
+
+
 def render_prometheus(runs: Iterable[Run]) -> str:
-    """KPIs per (project, loop) as Prometheus gauges (text format, without trailing blank line)."""
+    """KPIs per (project, loop) as Prometheus gauges plus per-step/agent profiling families.
+
+    Text format, without trailing blank line. The profiling families
+    (:func:`_profiling_families`) are derived from the same runs, so a scrape
+    covers history, not only the current process.
+    """
+    runs = list(runs)
     totals = _by_loop(runs)
     blocks = []
     for name, help_text, value in _PROM_GAUGES:
         samples = [(key, v) for key, t in totals.items() if (v := value(t)) is not None]
         blocks.append(metrics.render_samples(name, help_text, "gauge", ["project", "loop"], samples))
+    blocks += _profiling_families(runs)
     return "\n".join(blocks)
 
 

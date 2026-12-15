@@ -199,6 +199,21 @@ class CopilotBackend(OneShotCliBackend):
         API token and stay out; a step only gets them via `github_identity:`."""
         return {"COPILOT_AUTO_UPDATE": "false", **passthrough(COPILOT_AUTH_VARS)}
 
+    def _parse_partial(self, out: str, err: str) -> dict:
+        """Live view: started tool calls and assistant text/deltas so far (tokens stay
+        0 — copilot reports none; `premium_requests` only with the `result` event)."""
+        calls = parse_tool_calls(out)
+        parsed: dict = {
+            "tokens": TokenCounts().as_poll(),
+            "cost": 0.0,
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+            "text": self._partial_text(out),
+        }
+        if (premium := self._premium_requests(out)) is not None:
+            parsed["premium_requests"] = premium
+        return parsed
+
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         calls = parse_tool_calls(out)
         base = {
@@ -289,33 +304,11 @@ class CopilotBackend(OneShotCliBackend):
         return ""
 
     @staticmethod
-    def _extract_result(out: str) -> tuple[str, bool]:
-        """Extract the final answer from JSONL stdout (defensive).
-
-        Returns `(text, found)`. `found=False`: the stream contains JSONL lines
-        but NO final answer (no result/assistant.message/delta with
-        content) — the session ended without a result (silent failure,
-        e.g. model call abort). If there is NO JSON at all, the raw
-        stdout is the answer (schema fallback, `found=True`).
-
-        Real Copilot CLI schema (verified 1.0.98): the final answer is in
-        `assistant.message` → `data.content`; streaming deltas in
-        `assistant.message_delta` → `data.deltaContent`. The `result` line has
-        ONLY `exitCode`/`usage` — no text. Priority:
-        1. explicit `result` field (older/other schemas),
-        2. final `assistant.message` (data.content),
-        3. accumulated deltas (data.deltaContent),
-        4. generic assistant text (role=assistant / type=message),
-        5. raw stdout (fallback, e.g. if JSON fails).
-
-        Truncated stream: session events (session.start/turn_start) are
-        present, but the terminating `result` event is missing (CLI stdout
-        dispose timeout at shutdown) → the "final" text comes from an
-        intermediate turn (e.g. a plan), not from the real answer →
-        `found=False` (silent failure, retryable).
-        """
+    def _scan_result(out: str) -> tuple[str | None, str, str, bool, bool, bool]:
+        """Scan JSONL stdout for answer text: `(result field, last assistant content,
+        accumulated deltas, parsed_json, saw_session_event, saw_result_event)`."""
         lines = [ln for ln in out.splitlines() if ln.strip()]
-        result_val = None
+        result_val: str | None = None
         last_content = ""
         last_delta = ""
         parsed_json = False
@@ -352,6 +345,49 @@ class CopilotBackend(OneShotCliBackend):
                     v = CopilotBackend._content_text(d.get(k))
                     if v.strip():
                         last_content = v
+        return result_val, last_content, last_delta, parsed_json, saw_session, saw_result_event
+
+    @staticmethod
+    def _partial_text(out: str) -> str:
+        """Assistant text of a still-running stream so far.
+
+        Unlike `_extract_result` there is no truncation gate: an intermediate
+        message/delta is exactly the live progress (and the first token)."""
+        result_val, last_content, last_delta, parsed_json, _saw_session, _saw_result = CopilotBackend._scan_result(out)
+        for val in (result_val, last_content, last_delta):
+            if val and val.strip():
+                return val.strip()
+        return out.strip() if not parsed_json else ""
+
+    @staticmethod
+    def _extract_result(out: str) -> tuple[str, bool]:
+        """Extract the final answer from JSONL stdout (defensive).
+
+        Returns `(text, found)`. `found=False`: the stream contains JSONL lines
+        but NO final answer (no result/assistant.message/delta with
+        content) — the session ended without a result (silent failure,
+        e.g. model call abort). If there is NO JSON at all, the raw
+        stdout is the answer (schema fallback, `found=True`).
+
+        Real Copilot CLI schema (verified 1.0.98): the final answer is in
+        `assistant.message` → `data.content`; streaming deltas in
+        `assistant.message_delta` → `data.deltaContent`. The `result` line has
+        ONLY `exitCode`/`usage` — no text. Priority:
+        1. explicit `result` field (older/other schemas),
+        2. final `assistant.message` (data.content),
+        3. accumulated deltas (data.deltaContent),
+        4. generic assistant text (role=assistant / type=message),
+        5. raw stdout (fallback, e.g. if JSON fails).
+
+        Truncated stream: session events (session.start/turn_start) are
+        present, but the terminating `result` event is missing (CLI stdout
+        dispose timeout at shutdown) → the "final" text comes from an
+        intermediate turn (e.g. a plan), not from the real answer →
+        `found=False` (silent failure, retryable).
+        """
+        result_val, last_content, last_delta, parsed_json, saw_session, saw_result_event = CopilotBackend._scan_result(
+            out
+        )
         for val in (result_val, last_content, last_delta):
             if val and val.strip():
                 # Truncated: the session ran, but no terminating

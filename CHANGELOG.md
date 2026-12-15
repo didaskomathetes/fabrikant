@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `/api/metrics` exports per-step durations, agent-backend sessions, attempts, tokens, tool calls and time to
+  first token, and egress requests and denials per host (#284, [docs/metrics.md](docs/metrics.md)). Egress bytes
+  per host are not exported yet.
+
 ### Changed
 
 - An agent step polls its session after 0.5 s and then doubles the pause up to 15 s, instead of always

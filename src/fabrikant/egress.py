@@ -22,13 +22,14 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config
+from . import config, metrics
 from .i18n import t
 
 # ------------------------------------------------------------- Konstanten
@@ -108,6 +109,9 @@ READY_POLL_INTERVAL = 0.25  # s
 # "refused" line; both are linked via the file descriptor of the "Request" line.
 _CONNECT_RE = re.compile(r"^CONNECT\s+(.+?) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
 _REQUEST_RE = re.compile(r"^CONNECT\s+.+? \[\d+\]: Request \(file descriptor (\d+)\):")
+# A proxied request line: `... Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1`
+# or `... GET http://169.254.169.254/ HTTP/1.1` — the source of the per-host request counts.
+_REQUEST_TARGET_RE = re.compile(r": Request \(file descriptor \d+\): [A-Z]+ (\S+)")
 _REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -721,3 +725,152 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
             seen.add(key)
             deduped.append(e)
     return deduped[-max_events:]
+
+
+# ------------------------------------------------------------- Metrics
+# Per-host egress requests for `/api/metrics`, parsed from the proxy log: proxied
+# (allowed) requests and refusals. No byte counts: the tinyproxy log has no transfer
+# sizes (ADR 0088).
+
+
+@dataclass
+class EgressCounts:
+    """Per-host egress counts parsed from proxy log lines."""
+
+    requests: dict[str, int] = field(default_factory=dict)
+    denied: dict[str, int] = field(default_factory=dict)
+
+
+def _request_host(target: str) -> str:
+    """Host of a proxied request target (`example.org:443` or `http://host/path`); ``""`` if none.
+
+    The target comes from the agent (untrusted): cleaned like denied targets."""
+    if "://" in target:
+        host = urlsplit(target).hostname or ""
+    else:
+        host = target.split("/", 1)[0]
+        if host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
+            host = host.rsplit(":", 1)[0]
+    return _clean_target(host.lower())
+
+
+def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
+    """Proxy log lines → per-host proxied-request and denied counts (other lines ignored).
+
+    A refused CONNECT emits both a ``Request``
+    line and a ``Proxying refused`` line, so denied hosts are subtracted from the
+    request counts: ``requests`` counts only proxied (allowed) requests, ``denied``
+    the refused attempts.
+    """
+    counts = EgressCounts()
+    for line in lines:
+        if m := _REQUEST_TARGET_RE.search(line):
+            if host := _request_host(m.group(1)):
+                counts.requests[host] = counts.requests.get(host, 0) + 1
+        elif m := _REFUSED_RE.match(line):
+            host = _clean_target(m.group(2).lower())
+            counts.denied[host] = counts.denied.get(host, 0) + 1
+    for host, n in counts.denied.items():
+        remaining = counts.requests.get(host, 0) - n
+        if remaining > 0:
+            counts.requests[host] = remaining
+        else:
+            counts.requests.pop(host, None)
+    return counts
+
+
+# The host label comes from untrusted agent traffic: only the first hosts seen by this
+# process keep their own series, all further ones are summed as "other". Requests and
+# denied hosts have separate quotas, so request hosts cannot crowd out denied hosts
+# (the injection signal); each family stays bounded at LIMIT + 1 series.
+EGRESS_HOST_LABEL_LIMIT = 100
+EGRESS_OTHER_HOST_LABEL = "other"
+_request_host_labels: set[str] = set()
+_denied_host_labels: set[str] = set()
+
+
+def _bounded_by_host(counts: Mapping[str, int], labels: set[str]) -> dict[str, int]:
+    """`counts` with hosts beyond :data:`EGRESS_HOST_LABEL_LIMIT` summed as "other" (`labels` is the family's quota).
+
+    A host keeps the label it was first given, so its counter never moves to "other"
+    later. Not locked: :func:`prometheus_text` serializes the scrapes."""
+    out: dict[str, int] = {}
+    for host, n in counts.items():
+        if host not in labels and len(labels) < EGRESS_HOST_LABEL_LIMIT:
+            labels.add(host)
+        label = host if host in labels else EGRESS_OTHER_HOST_LABEL
+        out[label] = out.get(label, 0) + n
+    return out
+
+
+def render_prometheus(log_paths: Iterable[Path]) -> str:
+    """Egress request/denied counters per host over the given proxy logs (missing/unreadable logs are skipped)."""
+    total = EgressCounts()
+    for path in log_paths:
+        try:
+            if not path.is_file():
+                continue
+            # One streaming pass: the proxy log can be large, never hold it whole.
+            with path.open(errors="replace") as fh:
+                found = parse_egress_counts(fh)
+        except OSError:
+            continue
+        for host, n in found.requests.items():
+            total.requests[host] = total.requests.get(host, 0) + n
+        for host, n in found.denied.items():
+            total.denied[host] = total.denied.get(host, 0) + n
+    total = EgressCounts(
+        _bounded_by_host(total.requests, _request_host_labels), _bounded_by_host(total.denied, _denied_host_labels)
+    )
+    return "\n".join(
+        [
+            metrics.render_samples(
+                "fabrikant_egress_requests_total",
+                "Egress proxy requests proxied per host (allowed only, refused counted separately)",
+                "counter",
+                ["host"],
+                [((h,), n) for h, n in sorted(total.requests.items())],
+            ),
+            metrics.render_samples(
+                "fabrikant_egress_denied_total",
+                "Egress proxy requests refused by the allowlist per host",
+                "counter",
+                ["host"],
+                [((h,), n) for h, n in sorted(total.denied.items())],
+            ),
+        ]
+    )
+
+
+def _default_log_paths() -> list[Path]:
+    """The proxy log paths of both profiles (agent + chat) in the current deployment.
+
+    Built directly from ``config.STATE_DIR`` — deliberately not via
+    :meth:`EgressConfig.from_env`, whose env validation must not be able to
+    fail a ``/api/metrics`` scrape."""
+    return [config.STATE_DIR / p.conf_subdir / "log" / LOG_NAME for p in (AGENT_PROFILE, CHAT_PROFILE)]
+
+
+# Scrapes would re-read the whole proxy log every time; a short TTL cache caps the load (like the KPI export).
+PROMETHEUS_CACHE_TTL_S = 15.0
+_prom_cache: tuple[float, str] | None = None
+_prom_lock = threading.Lock()
+
+
+def reset_prometheus_cache() -> None:
+    """Discard the cached egress Prometheus text and host labels (tests, admin hooks)."""
+    global _prom_cache
+    with _prom_lock:
+        _prom_cache = None
+        _request_host_labels.clear()
+        _denied_host_labels.clear()
+
+
+def prometheus_text() -> str:
+    """Per-host egress counters of both proxies for ``GET /api/metrics`` (cached like the KPI export)."""
+    global _prom_cache
+    with _prom_lock:
+        now = time.monotonic()
+        if _prom_cache is None or now - _prom_cache[0] >= PROMETHEUS_CACHE_TTL_S:
+            _prom_cache = (now, render_prometheus(_default_log_paths()))
+        return _prom_cache[1]
