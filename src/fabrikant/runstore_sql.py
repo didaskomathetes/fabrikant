@@ -32,8 +32,10 @@ import json
 import math
 import sqlite3
 import threading
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,7 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    text,
     true,
     tuple_,
     update,
@@ -76,6 +79,9 @@ from .runschema import (
     VarType,
     approval_permissions,
     approvals,
+    branch_overrides,
+    loop_state_changes,
+    loop_states,
     review_acceptance,
     review_findings,
     review_results,
@@ -97,9 +103,12 @@ from .runstore import (
     BaseRunStore,
     LoadFailure,
     LoadReport,
+    LoopState,
+    LoopStateChange,
     Mutation,
     PreconditionError,
     RecordError,
+    ResumedState,
     RunStoreError,
     _approval_status,
     _check_ids,
@@ -761,6 +770,216 @@ class SqlRunStore(BaseRunStore):
                 .first()
             )
         return (row["owner"], float(row["heartbeat"])) if row is not None else None
+
+    # ------------------------------------------------------------ Loop states (pause, ADR 0019)
+    @staticmethod
+    def _until_expired(until: str | None, now: datetime) -> bool:
+        """Expired ``until`` (ISO text) at ``now`` — mirrors ``pause._expired``: no ``until`` or a
+        broken one (wrong type/format) never expires (safer than auto-resume); naive counts as UTC."""
+        if not until:
+            return False
+        try:
+            dt = datetime.fromisoformat(until)
+        except (TypeError, ValueError):
+            return False
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt <= now
+
+    @staticmethod
+    def _loop_key(project: str, loop: str) -> str:
+        return f"{project}/{loop}" if loop else project
+
+    @staticmethod
+    def _audit_row(
+        conn: Connection, *, ts: str, actor: str, project: str, loop: str | None, old: str, new: str, until: str | None
+    ) -> None:
+        conn.execute(
+            insert(loop_state_changes).values(
+                ts=ts, actor=actor, project=project, loop=loop, from_state=old, to_state=new, until=until
+            )
+        )
+
+    def loop_states(self) -> dict[str, LoopState]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(loop_states)).mappings().all()
+        return {self._loop_key(r["project"], r["loop"]): LoopState(r["state"], r["until"]) for r in rows}
+
+    def loop_state_change(
+        self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
+    ) -> str:
+        loop_col = loop or ""
+        with self.write_tx() as conn:
+            row = (
+                conn.execute(
+                    select(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .with_for_update()
+                )
+                .mappings()
+                .first()
+            )
+            old = row["state"] if row is not None and not self._until_expired(row["until"], now) else "active"
+            if state == "active":
+                conn.execute(
+                    delete(loop_states).where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                )
+            elif row is None:
+                conn.execute(insert(loop_states).values(project=project, loop=loop_col, state=state, until=until))
+            else:
+                conn.execute(
+                    update(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .values(state=state, until=until)
+                )
+            self._audit_row(
+                conn, ts=now.isoformat(), actor=actor, project=project, loop=loop, old=old, new=state, until=until
+            )
+        return old
+
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[ResumedState]:
+        with self.write_tx() as conn:
+            # Locked like :meth:`loop_state_change`: two instances must not both resume (and audit) a row.
+            rows = conn.execute(select(loop_states).with_for_update()).mappings().all()
+            due = [r for r in rows if self._until_expired(r["until"], now)]
+            for r in due:
+                conn.execute(
+                    delete(loop_states).where(loop_states.c.project == r["project"], loop_states.c.loop == r["loop"])
+                )
+                self._audit_row(
+                    conn,
+                    ts=now.isoformat(),
+                    actor=actor,
+                    project=r["project"],
+                    loop=r["loop"] or None,
+                    old=r["state"],
+                    new="active",
+                    until=None,
+                )
+        return [ResumedState(self._loop_key(r["project"], r["loop"]), r["state"]) for r in due]
+
+    def loop_state_put(
+        self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
+    ) -> bool:
+        loop_col = loop or ""
+        with self.write_tx() as conn:
+            # Atomic upsert: two concurrent importers cannot both insert (check-then-insert could
+            # raise on the PK); ``if_absent`` keeps the existing row (the legacy import's rule).
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(loop_states).values(project=project, loop=loop_col, state=state, until=until)
+            index = [loop_states.c.project, loop_states.c.loop]
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=index)
+            else:
+                stmt = stmt.on_conflict_do_update(index_elements=index, set_={"state": state, "until": until})
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            return conn.execute(stmt.returning(loop_states.c.project)).first() is not None
+
+    def loop_state_changes(self) -> list[LoopStateChange]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(loop_state_changes).order_by(loop_state_changes.c.id)).mappings().all()
+        return [
+            LoopStateChange(
+                ts=r["ts"],
+                actor=r["actor"],
+                project=r["project"],
+                loop=r["loop"],
+                from_state=r["from_state"],
+                to_state=r["to_state"],
+                until=r["until"],
+            )
+            for r in rows
+        ]
+
+    def loop_state_changes_import(self, records: list[LoopStateChange]) -> None:
+        """Append legacy audit records idempotently: a record whose full key
+        (ts, actor, project, loop, from, to, until) is already stored is not
+        inserted again — a second instance (or a restart after a failed rename
+        of the legacy file) re-importing the same file adds no duplicates,
+        while legitimately identical records inside one import keep their
+        multiplicity (counted against the stored rows). Concurrent imports are
+        serialised (PostgreSQL advisory xact lock; SQLite BEGIN IMMEDIATE), so
+        two instances starting together cannot both pass the check. The records
+        are stored verbatim: validating them (no invented states) is the caller's job."""
+        rows = [
+            {
+                "ts": rec.ts,
+                "actor": rec.actor,
+                "project": rec.project,
+                "loop": rec.loop or None,
+                "from_state": rec.from_state,
+                "to_state": rec.to_state,
+                "until": rec.until,
+            }
+            for rec in records
+        ]
+        if not rows:
+            return
+
+        def _key(row: Mapping[Any, Any]) -> tuple[Any, ...]:
+            return (
+                row["ts"],
+                row["actor"],
+                row["project"],
+                row["loop"],
+                row["from_state"],
+                row["to_state"],
+                row["until"],
+            )
+
+        with self.write_tx() as conn:
+            if conn.dialect.name == "postgresql":
+                # Serialise concurrent importers across instances: on READ COMMITTED two instances
+                # could both read "nothing stored" and both insert. The xact advisory lock is held
+                # until commit, so the second importer reads the first one's rows. (SQLite writers
+                # are already serialised by BEGIN IMMEDIATE; ``hashtext`` is stable per database.)
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('fabrikant.loop_state_changes_import'))"))
+            stored: Counter[tuple[Any, ...]] = Counter(
+                _key(r)
+                for r in conn.execute(
+                    select(
+                        loop_state_changes.c.ts,
+                        loop_state_changes.c.actor,
+                        loop_state_changes.c.project,
+                        loop_state_changes.c.loop,
+                        loop_state_changes.c.from_state,
+                        loop_state_changes.c.to_state,
+                        loop_state_changes.c.until,
+                    )
+                ).mappings()
+            )
+            fresh = []
+            for row in rows:
+                key = _key(row)
+                if stored[key] > 0:  # already imported (e.g. by a second instance)
+                    stored[key] -= 1
+                    continue
+                fresh.append(row)
+            if fresh:
+                conn.execute(insert(loop_state_changes), fresh)
+
+    # ------------------------------------------------------------ Branch overrides (ADR 0004)
+    def branch_overrides(self) -> dict[str, str]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(branch_overrides)).mappings().all()
+        return {r["project"]: r["branch"] for r in rows}
+
+    def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
+        with self.write_tx() as conn:
+            # Atomic upsert (as in :meth:`loop_state_put`): concurrent importers cannot race the PK.
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(branch_overrides).values(project=project, branch=branch)
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=[branch_overrides.c.project])
+            else:
+                stmt = stmt.on_conflict_do_update(index_elements=[branch_overrides.c.project], set_={"branch": branch})
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            return conn.execute(stmt.returning(branch_overrides.c.project)).first() is not None
+
+    def branch_override_delete(self, project: str) -> bool:
+        with self.write_tx() as conn:
+            result = conn.execute(delete(branch_overrides).where(branch_overrides.c.project == project))
+            return result.rowcount > 0
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.

@@ -6,6 +6,7 @@ Die backend-neutrale Store-Suite (Operationen, Vorbedingungen, Round-Trip) liegt
 import json
 import logging
 import re
+from dataclasses import replace
 
 import pytest
 from alembic import command
@@ -34,7 +35,7 @@ from fabrikant.runschema import (
     run_leases as run_leases_table,
 )
 from fabrikant.runschema import runs as runs_table
-from fabrikant.runstore import STORE, PreconditionError, RunStoreError
+from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
 
 
@@ -86,7 +87,41 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0017"
+    assert version == "0019"
+
+
+@sqlite_only
+def test_branch_overrides_migration_downgrade_and_reupgrade(tmp_path):
+    """0019 creates ``branch_overrides``; downgrading to 0018 drops it, upgrading recreates it."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'm.db'}")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "branch_overrides" in inspect(conn).get_table_names()
+    cfg = alembic_config()
+    with engine.connect() as conn, conn.begin():
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0018")
+    with engine.connect() as conn:
+        assert "branch_overrides" not in inspect(conn).get_table_names()
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "branch_overrides" in inspect(conn).get_table_names()
+    engine.dispose()
+
+
+def test_loop_state_changes_import_is_idempotent(sql):
+    """Legacy audit import: re-importing the same records (second instance / failed rename) adds no
+    duplicates, keyed on ts/actor/project/loop/from/to/until; identical records within one import
+    keep their multiplicity."""
+    rec = LoopStateChange(
+        ts="2026-01-01T00:00:00+00:00", actor="alice", project="p", loop="l", from_state="active", to_state="paused"
+    )
+    sql.loop_state_changes_import([rec, rec])
+    assert len(sql.loop_state_changes()) == 2  # both copies of the batch kept
+    sql.loop_state_changes_import([rec, rec])  # second instance imports the same file again
+    assert len(sql.loop_state_changes()) == 2  # no duplicates
+    sql.loop_state_changes_import([replace(rec, actor="bob")])  # a different record still lands
+    assert [r.actor for r in sql.loop_state_changes()] == ["alice", "alice", "bob"]
 
 
 def test_migrate_is_idempotent(tmp_path):

@@ -9,7 +9,7 @@ Module layout:
   secrets   secret masking (env + env files + spec env)
   context   output cap, variable substitution, risk-tier policy
   specs     spec loading & validation
-  branches  branch overrides (state/branch-overrides.json, ADR 0004)
+  branches  branch overrides (in the store, ADR 0004)
   gitops    git worktrees, GitHub API, HTTP POST
   runs      run records (via the run store) and run logs (via the run log port, ADR 0083)
   runsearch run history: filters, full-text, cursor pagination (issue #163, ADR 0034)

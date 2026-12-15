@@ -1,9 +1,12 @@
 """Branch overrides: switch a project's target branch at runtime (UI).
 
-The spec YAML stays the canonical default. An override in
-``state/branch-overrides.json`` is laid over it at spec load, without touching the
-YAML file (incl. comments). The worktree syncs to ``origin/<branch>`` on the
-next run (gitops.ensure_worktree). ADR 0004.
+The spec YAML stays the canonical default. An override in the store
+(``branch_overrides`` table, ADR 0034 follow-up: remaining state) is laid over
+it at spec load, without touching the YAML file (incl. comments). The worktree
+syncs to ``origin/<branch>`` on the next run (gitops.ensure_worktree). ADR 0004.
+
+The legacy file ``state/branch-overrides.json`` is imported once on first use
+and then renamed aside (``.migrated``) — no dual write.
 """
 
 from __future__ import annotations
@@ -15,49 +18,56 @@ from pathlib import Path
 
 from . import config
 from .gitenv import hardened_git_env
+from .legacy_import import import_legacy_files
+from .runstore import STORE
 
 _lock = threading.Lock()
+_imported: set[Path] = set()  # legacy files already imported by this process
 
 
 def _overrides_path() -> Path:
+    """Legacy (pre-store) overrides file; imported once by :func:`_ensure_imported`."""
     return config.STATE_DIR / "branch-overrides.json"
 
 
-def load_overrides() -> dict[str, str]:
-    """Read the branch overrides (project → branch). Broken file → empty."""
-    p = _overrides_path()
-    if not p.is_file():
-        return {}
+def _ensure_imported() -> None:
+    """One-off import of the legacy JSON file into the store (see :mod:`fabrikant.legacy_import`);
+    rows are written with an atomic ``if_absent`` upsert, so cross-process races are harmless."""
+    import_legacy_files(_imported, _lock, ((_overrides_path(), _import_legacy),))
+
+
+def _import_legacy(path: Path) -> None:
     try:
-        data = json.loads(p.read_text())
-    except Exception:
-        return {}
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
     if not isinstance(data, dict):
-        return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+        return
+    for project, branch in data.items():
+        # Skip malformed entries (empty project/branch): one bad row must not abort the import
+        # (the DB CHECK would raise otherwise — the pre-store code simply ignored such entries).
+        if isinstance(project, str) and project and isinstance(branch, str) and branch:
+            STORE.branch_override_put(project, branch, if_absent=True)
+
+
+def load_overrides() -> dict[str, str]:
+    """Read the branch overrides (project → branch) from the store."""
+    _ensure_imported()
+    return STORE.branch_overrides()
 
 
 def save_override(project: str, branch: str) -> None:
-    """Sets/updates the branch override for a project."""
-    with _lock:
-        data = load_overrides()
-        data[project] = branch
-        _write(data)
+    """Sets/updates the branch override for a project. Empty project or branch: :class:`ValueError`."""
+    if not project or not branch:
+        raise ValueError("project and branch must not be empty")
+    _ensure_imported()
+    STORE.branch_override_put(project, branch)
 
 
 def clear_override(project: str) -> None:
     """Removes the branch override (the project falls back to the spec default)."""
-    with _lock:
-        data = load_overrides()
-        if project in data:
-            del data[project]
-            _write(data)
-
-
-def _write(data: dict[str, str]) -> None:
-    p = _overrides_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    _ensure_imported()
+    STORE.branch_override_delete(project)
 
 
 def apply_overrides(specs: dict[str, dict]) -> dict[str, dict]:

@@ -1156,7 +1156,7 @@ def load_project(name: str) -> dict | None:
 def load_projects() -> dict[str, dict]:
     """Loads all specs; broken specs are marked with _error.
 
-    Branch overrides (state/branch-overrides.json, ADR 0004) are laid over them
+    Branch overrides (in the store, ADR 0004) are laid over them
     at the end, so server/engine/CLI see the branch chosen at runtime.
     """
     projects = collect_projects()[0]

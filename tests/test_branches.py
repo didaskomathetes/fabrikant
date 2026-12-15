@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from fabrikant import branches, config, specs
+from fabrikant.runstore import BaseRunStore, RunStoreError
 
 # ---------------------------------------------------------------- State-Datei
 
@@ -38,7 +39,8 @@ def test_load_overrides_filters_non_strings(state_dir):
 def test_save_and_load_override(state_dir):
     branches.save_override("fabrikant", "feature/x")
     assert branches.load_overrides() == {"fabrikant": "feature/x"}
-    assert (state_dir / "branch-overrides.json").is_file()
+    # The override lives in the store now — no state file is written.
+    assert not (state_dir / "branch-overrides.json").exists()
 
 
 def test_save_override_updates_existing(state_dir):
@@ -55,6 +57,112 @@ def test_clear_override(state_dir):
     # Nicht existierendes Projekt löschen ist ein No-op.
     branches.clear_override("ghost")
     assert branches.load_overrides() == {"other": "main"}
+
+
+# ---------------------------------------------------------------- Legacy-Import (pre-store file → store)
+
+LEGACY = "branch-overrides.json"
+
+
+def test_legacy_file_imported_once_and_renamed_aside(state_dir):
+    (state_dir / LEGACY).write_text(json.dumps({"a": "main", "b": "dev"}))
+    assert branches.load_overrides() == {"a": "main", "b": "dev"}
+    # Renamed aside (no dual write); a recreated file is not imported again by this process.
+    assert not (state_dir / LEGACY).exists()
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+    (state_dir / LEGACY).write_text(json.dumps({"a": "other"}))
+    assert branches.load_overrides() == {"a": "main", "b": "dev"}
+
+
+def test_legacy_import_does_not_overwrite_existing_store_row(state_dir):
+    branches.save_override("a", "store-branch")
+    (state_dir / LEGACY).write_text(json.dumps({"a": "legacy-branch", "b": "main"}))
+    assert branches.load_overrides() == {"a": "store-branch", "b": "main"}
+
+
+def test_load_overrides_non_dict_legacy_file(state_dir):
+    (state_dir / LEGACY).write_text(json.dumps(["a", "main"]))
+    assert branches.load_overrides() == {}
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+
+
+def test_unreadable_legacy_file_imports_as_empty_and_is_renamed_aside(state_dir, monkeypatch):
+    (state_dir / LEGACY).write_text(json.dumps({"a": "main"}))
+    real_read_text = Path.read_text
+
+    def _unreadable(self, *args, **kwargs):
+        if self.name == LEGACY:
+            raise OSError("unreadable")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _unreadable)
+    assert branches.load_overrides() == {}
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+
+
+def test_legacy_rename_failure_is_suppressed(state_dir, monkeypatch):
+    (state_dir / LEGACY).write_text(json.dumps({"a": "main"}))
+
+    def _no_rename(self, target):
+        raise OSError("cannot rename")
+
+    monkeypatch.setattr(Path, "rename", _no_rename)
+    assert branches.load_overrides() == {"a": "main"}
+
+
+def test_legacy_import_skips_empty_project_entry(state_dir):
+    # A malformed "" project must not abort the import (DB CHECK) — the rest still lands.
+    (state_dir / LEGACY).write_text(json.dumps({"": "main", "a": "dev"}))
+    assert branches.load_overrides() == {"a": "dev"}
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+
+
+def test_legacy_import_store_error_is_retried_not_skipped(state_dir, monkeypatch):
+    # A transient store error: not marked imported, file not renamed — the next call retries.
+    (state_dir / LEGACY).write_text(json.dumps({"a": "main"}))
+
+    def _boom(path):
+        raise RunStoreError("transient DB failure")
+
+    original = branches._import_legacy
+    monkeypatch.setattr(branches, "_import_legacy", _boom)
+    assert branches.load_overrides() == {}
+    assert (state_dir / LEGACY).is_file()
+    assert not (state_dir / "branch-overrides.json.migrated").exists()
+    monkeypatch.setattr(branches, "_import_legacy", original)
+    assert branches.load_overrides() == {"a": "main"}
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+
+
+def test_save_override_empty_branch_or_project_raises(state_dir):
+    with pytest.raises(ValueError):
+        branches.save_override("fabrikant", "")
+    with pytest.raises(ValueError):
+        branches.save_override("", "main")
+    assert branches.load_overrides() == {}
+
+
+def test_store_branch_override_put_delete_roundtrip(store):
+    assert store.branch_overrides() == {}
+    assert store.branch_override_put("p", "main") is True
+    assert store.branch_override_put("p", "dev", if_absent=True) is False
+    assert store.branch_overrides() == {"p": "main"}
+    assert store.branch_override_put("p", "dev") is True
+    assert store.branch_overrides() == {"p": "dev"}
+    assert store.branch_override_delete("p") is True
+    assert store.branch_override_delete("p") is False
+    assert store.branch_overrides() == {}
+
+
+def test_base_store_keeps_no_branch_overrides(monkeypatch):
+    monkeypatch.setattr(BaseRunStore, "__abstractmethods__", frozenset())
+    base = BaseRunStore.__new__(BaseRunStore)
+    with pytest.raises(RunStoreError):
+        base.branch_overrides()
+    with pytest.raises(RunStoreError):
+        base.branch_override_put("p", "main")
+    with pytest.raises(RunStoreError):
+        base.branch_override_delete("p")
 
 
 # ---------------------------------------------------------------- Spec-Anwendung
@@ -211,8 +319,8 @@ def test_post_branch_persists_override(fabrikant_url, fabrikant_home):
     assert specs.load_projects()["uitest"]["repo"]["branch"] == "dev"
     # GET zeigt den neuen aktuellen Branch.
     assert _get(f"{fabrikant_url}/api/projects/uitest/branches")["current"] == "dev"
-    # State-Datei liegt unter STATE_DIR.
-    assert (fabrikant_home / "state" / "branch-overrides.json").is_file()
+    # No state file: the override lives in the store (branch-overrides.json is legacy-import only).
+    assert not (fabrikant_home / "state" / "branch-overrides.json").exists()
 
 
 def test_post_branch_unknown_project_404(fabrikant_url):
