@@ -93,6 +93,12 @@ DEFAULT_PORT = 8899
 # `egressProxy.maxClients` (k8s).
 DEFAULT_MAX_CLIENTS = 50
 MAX_CLIENTS_LIMIT = 100000  # sanity bound; tinyproxy itself accepts any positive count
+IDLE_TIMEOUT_VAR = "FABRIKANT_EGRESS_IDLE_TIMEOUT"
+# tinyproxy `Timeout`: seconds a proxied connection may stay idle before the proxy closes it. Proxy
+# connections only — not step timeouts or agent session limits. Operators set it via the env var
+# (Docker sandbox) or the steps chart's `egressProxy.idleTimeout` (k8s); see docs/operations.md.
+DEFAULT_IDLE_TIMEOUT = 600
+IDLE_TIMEOUT_LIMIT = 86400  # one day; longer would keep dead connections holding MaxClients slots
 CHAT_PROXY_CONTAINER = "fabrikant-chat-egress-proxy"
 CHAT_SANDBOX_NET = "fabrikant-chat-sandbox"  # internal: chat CLI containers only
 CHAT_SANDBOX_SUBNET = "172.29.0.0/16"
@@ -214,6 +220,7 @@ class EgressConfig:
     egress_subnet: str = EGRESS_SUBNET
     sandbox_subnet: str = SANDBOX_SUBNET
     max_clients: int = DEFAULT_MAX_CLIENTS
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT
     conf_dir: Path = field(default_factory=lambda: config.STATE_DIR / "egress")
     profile: ProxyProfile = AGENT_PROFILE
 
@@ -237,6 +244,7 @@ class EgressConfig:
             ),
             sandbox_subnet=_validated_subnet(profile.sandbox_subnet_var, sandbox_subnet),
             max_clients=max_clients_from_env(env),
+            idle_timeout=idle_timeout_from_env(env),
             conf_dir=config.STATE_DIR / profile.conf_subdir,
             profile=profile,
         )
@@ -291,25 +299,35 @@ def _validated_subnet(var: str, value: str) -> str:
         raise RuntimeError(t("egress.is_not_a_valid_cidr", var=var, value=value, e=e)) from None
 
 
-def _validated_max_clients(value: object) -> int:
+def _bounded_int_setting(env: Mapping[str, str] | None, var: str, default: int, limit: int) -> int:
+    """Integer setting ``var`` from ``env`` (``os.environ`` if None), validated to ``1..limit``.
+
+    Empty/whitespace-only values mean ``default``; anything else that is not an integer in range
+    raises ``RuntimeError`` naming ``var`` (a misconfigured proxy must not start silently)."""
+    env = os.environ if env is None else env
+    raw = env.get(var, "").strip()
+    if not raw:
+        return default
     try:
-        clients = int(str(value).strip())
+        value = int(raw)
     except ValueError:
-        raise RuntimeError(t("egress.max_clients_must_be_a_number", var=MAX_CLIENTS_VAR, raw=value)) from None
-    if not 1 <= clients <= MAX_CLIENTS_LIMIT:
-        raise RuntimeError(
-            t("egress.max_clients_outside_range", var=MAX_CLIENTS_VAR, value=clients, limit=MAX_CLIENTS_LIMIT)
-        )
-    return clients
+        raise RuntimeError(t("egress.setting_must_be_a_number", var=var, raw=raw)) from None
+    if not 1 <= value <= limit:
+        raise RuntimeError(t("egress.setting_outside_range", var=var, value=value, limit=limit))
+    return value
 
 
 def max_clients_from_env(env: Mapping[str, str] | None = None) -> int:
     """The configured ``MaxClients`` (tinyproxy's concurrent-connection cap): ``MAX_CLIENTS_VAR`` or the
     default. Shared by `from_env` and the Kubernetes proxy config (init container), which builds its
     `EgressConfig` without going through `from_env`."""
-    env = os.environ if env is None else env
-    raw = env.get(MAX_CLIENTS_VAR, "").strip()
-    return _validated_max_clients(raw) if raw else DEFAULT_MAX_CLIENTS
+    return _bounded_int_setting(env, MAX_CLIENTS_VAR, DEFAULT_MAX_CLIENTS, MAX_CLIENTS_LIMIT)
+
+
+def idle_timeout_from_env(env: Mapping[str, str] | None = None) -> int:
+    """The configured tinyproxy ``Timeout`` (idle seconds per proxied connection): ``IDLE_TIMEOUT_VAR``
+    or :data:`DEFAULT_IDLE_TIMEOUT`. Shared by `from_env` and the Kubernetes init container."""
+    return _bounded_int_setting(env, IDLE_TIMEOUT_VAR, DEFAULT_IDLE_TIMEOUT, IDLE_TIMEOUT_LIMIT)
 
 
 def normalize_domain(raw: str) -> str:
@@ -466,12 +484,13 @@ def render_proxy_config(
     On Kubernetes (ADR 0075) there are no pinned subnets and the log goes to stdout:
     ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there).
     ``MaxClients`` comes from ``cfg.max_clients`` (``MAX_CLIENTS_VAR`` / the steps chart's
-    ``egressProxy.maxClients``)."""
+    ``egressProxy.maxClients``), ``Timeout`` from ``cfg.idle_timeout`` (``IDLE_TIMEOUT_VAR`` /
+    ``egressProxy.idleTimeout``)."""
     subnets = cfg.client_subnets if client_subnets is None else client_subnets
     lines = [
         f"Port {PROXY_PORT_IN_CONTAINER}",
         "Listen 0.0.0.0",
-        "Timeout 600",
+        f"Timeout {cfg.idle_timeout}",
         *([f'LogFile "{log_file}"'] if log_file else []),
         f"MaxClients {cfg.max_clients}",
         "ConnectPort 443",
@@ -767,10 +786,88 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
 
 @dataclass
 class EgressCounts:
-    """Per-host egress counts parsed from proxy log lines."""
+    """Per-host egress counts and connection-lifecycle data parsed from proxy log lines."""
 
     requests: dict[str, int] = field(default_factory=dict)
     denied: dict[str, int] = field(default_factory=dict)
+    max_clients_refused: int = 0
+    idle_timeouts: int = 0
+    connection_seconds: list[float] = field(default_factory=list)
+
+    def add(self, other: EgressCounts) -> None:
+        """Adds ``other`` (e.g. the second proxy's log) into this one."""
+        for host, n in other.requests.items():
+            self.requests[host] = self.requests.get(host, 0) + n
+        for host, n in other.denied.items():
+            self.denied[host] = self.denied.get(host, 0) + n
+        self.max_clients_refused += other.max_clients_refused
+        self.idle_timeouts += other.idle_timeouts
+        self.connection_seconds.extend(other.connection_seconds)
+
+
+# Connection lifecycle (tinyproxy 1.11 log): "Connect (file descriptor N)" opens, "Closed connection between
+# local client (fd:N)" closes; fds are reused, so a new Connect on an open fd replaces the unpaired one.
+# The stamp is "Mon DD HH:MM:SS.mmm" without a year. Parsed with an explicit month map, not `strptime`:
+# locale-independent, cheap on every re-parse, and a malformed stamp just leaves the line unpaired.
+_LOG_STAMP_RE = re.compile(r"^\S+\s+([A-Za-z]{3}) (\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})\.(\d{1,3}) \[\d+\]: (.*)")
+_LIFECYCLE_CONNECT_RE = re.compile(r"^Connect \(file descriptor (\d+)\):")
+_LIFECYCLE_CLOSE_RE = re.compile(r"^Closed connection between local client \(fd:(\d+)\)")
+_IDLE_TIMEOUT_MARK = "Idle Timeout"
+_MAX_CLIENTS_MARK = "Maximum number of connections reached"
+_PROXY_START_MARK = "Initializing tinyproxy"  # a restart: fds of the previous process never close
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+# Leap-year layout (Feb 29 is valid): a connection spanning the end of February of a non-leap year is
+# over-counted by one day, the price of a year-less stamp.
+_MONTH_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+_MONTH_START_DAY = {m: sum(_MONTH_DAYS[:i]) for i, m in enumerate(_MONTHS)}
+_MONTH_LEN = dict(zip(_MONTHS, _MONTH_DAYS, strict=True))
+_MS_PER_DAY = 86_400_000
+_MS_PER_YEAR = sum(_MONTH_DAYS) * _MS_PER_DAY
+# Only a Dec→Jan wrap makes a close stamp more than half a year "earlier" than its accept; smaller negative
+# deltas (NTP step back, out-of-order lines) are dropped instead of inflating the histogram by a year.
+_YEAR_WRAP_THRESHOLD_MS = -(_MS_PER_YEAR // 2)
+CONNECTION_SECONDS_BUCKETS = (0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
+
+
+def _stamp_ms(month: str, day: str, hh: str, mm: str, ss: str, frac: str) -> int | None:
+    """Milliseconds since Jan 1 00:00 (leap-year layout) for a log stamp, ``None`` if it is not a real time."""
+    month = month.capitalize()
+    d, h, m, sec = int(day), int(hh), int(mm), int(ss)
+    if month not in _MONTH_LEN or not 1 <= d <= _MONTH_LEN[month] or h > 23 or m > 59 or sec > 59:
+        return None
+    ms = int(frac.ljust(3, "0"))
+    return (((_MONTH_START_DAY[month] + d - 1) * 24 + h) * 60 + m) * 60_000 + sec * 1000 + ms
+
+
+def _lifetime_ms(start: int, end: int) -> int | None:
+    """``end - start`` with a Dec→Jan year wrap; ``None`` for any other negative delta."""
+    delta = end - start
+    if delta >= 0:
+        return delta
+    return delta + _MS_PER_YEAR if delta < _YEAR_WRAP_THRESHOLD_MS else None
+
+
+def _parse_lifecycle(line: str, open_fds: dict[str, int], counts: EgressCounts) -> None:
+    """Feeds one log line into the connection-lifecycle state (``open_fds``: fd → accept time in ms)."""
+    if not (m := _LOG_STAMP_RE.match(line)):
+        return
+    message = m.group(7)
+    if _MAX_CLIENTS_MARK in message:
+        counts.max_clients_refused += 1
+    elif _IDLE_TIMEOUT_MARK in message:
+        counts.idle_timeouts += 1
+    elif _PROXY_START_MARK in message:
+        open_fds.clear()
+    elif opened := _LIFECYCLE_CONNECT_RE.match(message):
+        fd = opened.group(1)
+        open_fds.pop(fd, None)  # fd reuse: the unpaired previous accept is stale
+        if (ms := _stamp_ms(*m.groups()[:6])) is not None:
+            open_fds[fd] = ms
+    elif closed := _LIFECYCLE_CLOSE_RE.match(message):
+        start = open_fds.pop(closed.group(1), None)
+        end = _stamp_ms(*m.groups()[:6])
+        if start is not None and end is not None and (lifetime := _lifetime_ms(start, end)) is not None:
+            counts.connection_seconds.append(lifetime / 1000)
 
 
 def _request_host(target: str) -> str:
@@ -787,7 +884,8 @@ def _request_host(target: str) -> str:
 
 
 def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
-    """Proxy log lines → per-host proxied-request and denied counts (other lines ignored).
+    """Proxy log lines → per-host proxied-request and denied counts plus connection-lifecycle data
+    (MaxClients refusals, idle-timeout closes, paired connection lifetimes); other lines are ignored.
 
     A refused CONNECT emits both a ``Request``
     line and a ``Proxying refused`` line, so denied hosts are subtracted from the
@@ -795,7 +893,9 @@ def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
     the refused attempts.
     """
     counts = EgressCounts()
+    open_fds: dict[str, int] = {}
     for line in lines:
+        _parse_lifecycle(line, open_fds, counts)
         if m := _REQUEST_TARGET_RE.search(line):
             if host := _request_host(m.group(1)):
                 counts.requests[host] = counts.requests.get(host, 0) + 1
@@ -836,7 +936,8 @@ def _bounded_by_host(counts: Mapping[str, int], labels: set[str]) -> dict[str, i
 
 
 def render_prometheus(log_paths: Iterable[Path]) -> str:
-    """Egress request/denied counters per host over the given proxy logs (missing/unreadable logs are skipped)."""
+    """Egress request/denied counters per host plus the connection-lifecycle families over the given proxy
+    logs (missing/unreadable logs are skipped)."""
     total = EgressCounts()
     for path in log_paths:
         try:
@@ -847,13 +948,17 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
                 found = parse_egress_counts(fh)
         except OSError:
             continue
-        for host, n in found.requests.items():
-            total.requests[host] = total.requests.get(host, 0) + n
-        for host, n in found.denied.items():
-            total.denied[host] = total.denied.get(host, 0) + n
-    total = EgressCounts(
-        _bounded_by_host(total.requests, _request_host_labels), _bounded_by_host(total.denied, _denied_host_labels)
+        total.add(found)
+    lifetimes = metrics.Histogram(
+        "fabrikant_egress_connection_seconds",
+        "Egress proxy connection lifetimes (accept to close, paired by file descriptor)",
+        [],
+        CONNECTION_SECONDS_BUCKETS,
     )
+    for seconds in total.connection_seconds:
+        lifetimes.observe(seconds)
+    requests = _bounded_by_host(total.requests, _request_host_labels)
+    denied = _bounded_by_host(total.denied, _denied_host_labels)
     return "\n".join(
         [
             metrics.render_samples(
@@ -861,15 +966,30 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
                 "Egress proxy requests proxied per host (allowed only, refused counted separately)",
                 "counter",
                 ["host"],
-                [((h,), n) for h, n in sorted(total.requests.items())],
+                [((h,), n) for h, n in sorted(requests.items())],
             ),
             metrics.render_samples(
                 "fabrikant_egress_denied_total",
                 "Egress proxy requests refused by the allowlist per host",
                 "counter",
                 ["host"],
-                [((h,), n) for h, n in sorted(total.denied.items())],
+                [((h,), n) for h, n in sorted(denied.items())],
             ),
+            metrics.render_samples(
+                "fabrikant_egress_max_clients_refused_total",
+                "Egress proxy refusals because MaxClients connections were open",
+                "counter",
+                [],
+                [((), total.max_clients_refused)],
+            ),
+            metrics.render_samples(
+                "fabrikant_egress_idle_timeouts_total",
+                "Egress proxy connections closed by the idle timeout",
+                "counter",
+                [],
+                [((), total.idle_timeouts)],
+            ),
+            lifetimes.render(),
         ]
     )
 

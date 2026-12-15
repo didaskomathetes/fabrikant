@@ -56,6 +56,15 @@ def test_render_proxy_config_max_clients_from_cfg():
     assert f"MaxClients {egress.DEFAULT_MAX_CLIENTS}" not in custom
 
 
+def test_render_proxy_config_idle_timeout_from_cfg():
+    """``Timeout`` is parameterized (``IDLE_TIMEOUT_VAR`` / chart ``egressProxy.idleTimeout``); default unchanged."""
+    default = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",)))
+    assert "Timeout 600" in default
+    custom = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",), idle_timeout=120))
+    assert "Timeout 120" in custom
+    assert "Timeout 600" not in custom
+
+
 def test_render_filter_file_anchors_patterns():
     text = egress.render_filter_file(egress.EgressConfig(allowlist=("github.com", "example.org")))
     assert "^([a-z0-9-]+\\.)*github\\.com$" in text
@@ -122,6 +131,31 @@ def test_max_clients_validation():
         egress.max_clients_from_env({egress.MAX_CLIENTS_VAR: "0"})
     with pytest.raises(RuntimeError, match=egress.MAX_CLIENTS_VAR):
         egress.max_clients_from_env({egress.MAX_CLIENTS_VAR: str(egress.MAX_CLIENTS_LIMIT + 1)})
+
+
+def test_from_env_reads_idle_timeout_for_both_profiles(monkeypatch):
+    monkeypatch.setenv(egress.IDLE_TIMEOUT_VAR, "300")
+    assert egress.EgressConfig.from_env().idle_timeout == 300
+    assert egress.EgressConfig.from_env(profile=egress.CHAT_PROFILE).idle_timeout == 300
+    monkeypatch.delenv(egress.IDLE_TIMEOUT_VAR)
+    assert egress.EgressConfig.from_env().idle_timeout == egress.DEFAULT_IDLE_TIMEOUT
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_idle_timeout_empty_or_whitespace_means_default(raw):
+    assert egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: raw}) == egress.DEFAULT_IDLE_TIMEOUT
+
+
+@pytest.mark.parametrize("raw", ["soon", "1.5", "0", "-1", str(egress.IDLE_TIMEOUT_LIMIT + 1)])
+def test_idle_timeout_validation_rejects(raw):
+    with pytest.raises(RuntimeError, match=egress.IDLE_TIMEOUT_VAR):
+        egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: raw})
+
+
+def test_idle_timeout_bounds_are_inclusive():
+    assert egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: "1"}) == 1
+    limit = str(egress.IDLE_TIMEOUT_LIMIT)
+    assert egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: f" {limit} "}) == egress.IDLE_TIMEOUT_LIMIT
 
 
 @pytest.mark.parametrize(
@@ -645,7 +679,8 @@ def test_render_prometheus_egress_counts_hosts(tmp_path):
     assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
     assert 'fabrikant_egress_denied_total{host="169.254.169.254"} 1' in text
     # Leere Exportlage: HELP/TYPE ohne Samples.
-    assert egress.render_prometheus([]).count("# HELP") == 2
+    # 2 per-host families + 2 lifecycle counters + the lifetime histogram.
+    assert egress.render_prometheus([]).count("# HELP") == 5
     assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
 
 
@@ -734,3 +769,117 @@ def test_render_prometheus_streams_the_log(tmp_path, monkeypatch):
 
     monkeypatch.setattr(type(log), "read_text", _no_read_text)
     assert 'fabrikant_egress_requests_total{host="a.org"} 1' in egress.render_prometheus([log])
+
+
+# ------------------------------------------------------- Connection lifecycle
+def _connect(stamp: str, fd: int) -> str:
+    return f"CONNECT   {stamp} [1]: Connect (file descriptor {fd}): 172.28.0.2"
+
+
+def _close(stamp: str, fd: int) -> str:
+    return f"INFO      {stamp} [1]: Closed connection between local client (fd:{fd}) and remote client (fd:{fd + 1})"
+
+
+def _lifetimes(lines: list[str]) -> list[float]:
+    return egress.parse_egress_counts(lines).connection_seconds
+
+
+def test_lifecycle_pairs_accept_and_close_by_fd():
+    lines = [
+        _connect("Nov 07 22:51:04.029", 5),
+        _connect("Nov 07 22:51:04.100", 6),
+        _close("Nov 07 22:51:05.100", 6),
+        _close("Nov 07 22:51:14.029", 5),
+        _close("Nov 07 22:51:15.000", 7),  # never accepted: ignored
+    ]
+    assert _lifetimes(lines) == [1.0, 10.0]
+
+
+def test_lifecycle_fd_reuse_replaces_the_unpaired_accept():
+    lines = [_connect("Nov 07 22:51:00.000", 5), _connect("Nov 07 22:51:10.000", 5), _close("Nov 07 22:51:12.500", 5)]
+    assert _lifetimes(lines) == [2.5]
+    # Closing twice pairs only once.
+    assert _lifetimes([*lines, _close("Nov 07 22:51:13.000", 5)]) == [2.5]
+
+
+def test_lifecycle_restart_forgets_open_connections():
+    lines = [
+        _connect("Nov 07 22:51:00.000", 5),
+        "NOTICE    Nov 07 22:52:00.000 [1]: Initializing tinyproxy ...",
+        _close("Nov 07 22:53:00.000", 5),
+    ]
+    assert _lifetimes(lines) == []
+
+
+def test_lifecycle_month_and_year_boundary():
+    assert _lifetimes([_connect("Jan 31 23:59:59.000", 5), _close("Feb 01 00:00:01.000", 5)]) == [2.0]
+    assert _lifetimes([_connect("Dec 31 23:59:59.500", 5), _close("Jan 01 00:00:00.500", 5)]) == [1.0]
+    # Feb 29 is a real stamp (leap years).
+    assert _lifetimes([_connect("Feb 29 23:59:00.000", 5), _close("Mar 01 00:00:00.000", 5)]) == [60.0]
+
+
+def test_lifecycle_small_negative_delta_is_dropped_not_wrapped():
+    """A clock step back (NTP) or out-of-order lines must not inflate the histogram by a whole year."""
+    assert _lifetimes([_connect("Nov 07 22:51:10.000", 5), _close("Nov 07 22:51:04.000", 5)]) == []
+    assert _lifetimes([_connect("Jul 01 00:00:00.000", 5), _close("Jan 01 00:00:00.000", 5)]) == []
+
+
+@pytest.mark.parametrize(
+    "stamp", ["Foo 07 22:51:04.029", "Nov 99 99:99:99.999", "Feb 30 10:00:00.000", "Nov 07 24:00:00.000"]
+)
+def test_lifecycle_malformed_stamp_is_tolerated(stamp, tmp_path):
+    """Garbage stamps leave the line unpaired instead of crashing the parser (or the metrics scrape)."""
+    good = "Nov 07 22:51:00.000"
+    assert _lifetimes([_connect(stamp, 5), _close("Nov 07 22:51:05.000", 5)]) == []
+    assert _lifetimes([_connect(good, 5), _close(stamp, 5)]) == []
+    log = tmp_path / "tinyproxy.log"
+    log.write_text(_connect(stamp, 5) + "\n" + _close(stamp, 5) + "\n")
+    assert "fabrikant_egress_connection_seconds_count" not in egress.render_prometheus([log])
+
+
+def test_lifecycle_short_fraction_and_lowercase_month():
+    assert _lifetimes([_connect("nov 7 1:02:03.5", 5), _close("Nov 07 01:02:04.000", 5)]) == [0.5]
+
+
+def test_lifecycle_counts_refusals_and_idle_closes():
+    lines = [
+        "NOTICE    Nov 07 22:51:04.029 [1]: Maximum number of connections reached. Refusing new connections.",
+        "NOTICE    Nov 07 22:51:05.029 [1]: Maximum number of connections reached. Refusing new connections.",
+        "INFO      Nov 07 22:51:06.000 [1]: Idle Timeout (after poll)",
+        "Idle Timeout without a stamp",  # not a log line: ignored
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert (counts.max_clients_refused, counts.idle_timeouts) == (2, 1)
+
+
+def test_render_prometheus_lifecycle_families_over_two_logs(tmp_path):
+    agent, chat = tmp_path / "agent.log", tmp_path / "chat.log"
+    agent.write_text(
+        "\n".join(
+            [
+                _connect("Nov 07 22:51:00.000", 5),
+                _close("Nov 07 22:51:00.300", 5),
+                "NOTICE    Nov 07 22:51:01.000 [1]: Maximum number of connections reached. Refusing new connections.",
+            ]
+        )
+        + "\n"
+    )
+    chat.write_text(
+        "\n".join(
+            [
+                _connect("Nov 07 22:00:00.000", 9),
+                "INFO      Nov 07 22:10:00.000 [1]: Idle Timeout (after poll)",
+                _close("Nov 07 22:10:00.000", 9),
+            ]
+        )
+        + "\n"
+    )
+    text = egress.render_prometheus([agent, chat])
+    assert "fabrikant_egress_max_clients_refused_total{} 1" in text
+    assert "fabrikant_egress_idle_timeouts_total{} 1" in text
+    assert "# TYPE fabrikant_egress_connection_seconds histogram" in text
+    assert 'fabrikant_egress_connection_seconds_bucket{le="0.5"} 1' in text
+    assert 'fabrikant_egress_connection_seconds_bucket{le="600.0"} 2' in text
+    assert 'fabrikant_egress_connection_seconds_bucket{le="+Inf"} 2' in text
+    assert "fabrikant_egress_connection_seconds_count{} 2" in text
+    assert "fabrikant_egress_connection_seconds_sum{} 600.3" in text
