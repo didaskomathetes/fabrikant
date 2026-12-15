@@ -23,6 +23,8 @@ from fabrikant.engine import (
     _step_intent,
     run_loop,
 )
+from fabrikant.i18n import t
+from fabrikant.runmodel import MAX_CREATED_ISSUES
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -203,6 +205,31 @@ def test_approval_context_tier():
     assert ctx.tier == 3
     assert "Tier 3" in ctx.what
     assert "issue" not in ctx.to_dict()
+
+
+def test_approval_context_tier_lists_created_issues():
+    """The sign-off shows what the run produced: the issues it created (gate `what`)."""
+    ctx = _approval_context({}, "manual", reason="tier", tier=2, run_ctx={"created_issues": "#506\n#507\n"})
+    assert t("approval.created_issues", issues="#506, #507") in ctx.what
+
+
+def test_approval_context_tier_marks_created_issues_overflow():
+    """The gate lists at most MAX_CREATED_ISSUES and says so — a cut list must not look complete."""
+    refs = [f"#{i}" for i in range(1, MAX_CREATED_ISSUES + 4)]  # three past the cap
+    ctx = _approval_context({}, "manual", reason="tier", tier=2, run_ctx={"created_issues": "\n".join(refs)})
+    shown = t("approval.created_issues", issues=", ".join(refs[:MAX_CREATED_ISSUES]))
+    assert f"{shown} {t('approval.created_issues_more', n=3)}" in ctx.what
+    assert f"#{MAX_CREATED_ISSUES + 1}" not in ctx.what
+
+
+def test_approval_context_step_gate_does_not_list_created_issues():
+    """A step gate describes what the step will do — the produced-issues list belongs to the tier sign-off."""
+    step = {"name": "apply-label", "type": "shell", "cmd": "gh issue edit 1", "approval": True}
+    ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={"created_issues": "#506"})
+    # Not the English word "created": the suite runs de, where the label reads "erstellte Issues" — assert
+    # on the rendered label of the active language and on the reference itself, so a listing step gate fails.
+    assert t("approval.created_issues", issues="#506") not in ctx.what
+    assert "#506" not in ctx.what
 
 
 def test_approval_context_no_issue_when_not_triggered_by_issue():
