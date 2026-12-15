@@ -59,7 +59,8 @@ failure share and tokens per `backend`/`model`.
 
 **No bytes per host yet:** the proxy log has no transfer sizes (ADR 0088, #284). The counts are
 parsed from the log files of the Docker sandbox proxies; on Kubernetes the proxy pods log to
-stdout, which is not scraped into `/api/metrics`, so these families are empty there.
+stdout, which is not scraped into `/api/metrics`, so there the per-host families and the lifetime
+histogram have no samples and the two lifecycle counters read a constant 0 (not a real measurement).
 
 ## Suggested Grafana/PromQL queries
 

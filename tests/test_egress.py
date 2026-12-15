@@ -780,8 +780,16 @@ def _close(stamp: str, fd: int) -> str:
     return f"INFO      {stamp} [1]: Closed connection between local client (fd:{fd}) and remote client (fd:{fd + 1})"
 
 
-def _lifetimes(lines: list[str]) -> list[float]:
-    return egress.parse_egress_counts(lines).connection_seconds
+def _lifetimes(lines: list[str]) -> str:
+    return egress.parse_egress_counts(lines).connection_seconds.render()
+
+
+def _hist(*seconds: float) -> str:
+    """The rendered lifetime histogram after observing ``seconds`` (expected value for `_lifetimes`)."""
+    h = egress.connection_seconds_histogram()
+    for value in seconds:
+        h.observe(value)
+    return h.render()
 
 
 def test_lifecycle_pairs_accept_and_close_by_fd():
@@ -792,14 +800,14 @@ def test_lifecycle_pairs_accept_and_close_by_fd():
         _close("Nov 07 22:51:14.029", 5),
         _close("Nov 07 22:51:15.000", 7),  # never accepted: ignored
     ]
-    assert _lifetimes(lines) == [1.0, 10.0]
+    assert _lifetimes(lines) == _hist(1.0, 10.0)
 
 
 def test_lifecycle_fd_reuse_replaces_the_unpaired_accept():
     lines = [_connect("Nov 07 22:51:00.000", 5), _connect("Nov 07 22:51:10.000", 5), _close("Nov 07 22:51:12.500", 5)]
-    assert _lifetimes(lines) == [2.5]
+    assert _lifetimes(lines) == _hist(2.5)
     # Closing twice pairs only once.
-    assert _lifetimes([*lines, _close("Nov 07 22:51:13.000", 5)]) == [2.5]
+    assert _lifetimes([*lines, _close("Nov 07 22:51:13.000", 5)]) == _hist(2.5)
 
 
 def test_lifecycle_restart_forgets_open_connections():
@@ -808,20 +816,20 @@ def test_lifecycle_restart_forgets_open_connections():
         "NOTICE    Nov 07 22:52:00.000 [1]: Initializing tinyproxy ...",
         _close("Nov 07 22:53:00.000", 5),
     ]
-    assert _lifetimes(lines) == []
+    assert _lifetimes(lines) == _hist()
 
 
 def test_lifecycle_month_and_year_boundary():
-    assert _lifetimes([_connect("Jan 31 23:59:59.000", 5), _close("Feb 01 00:00:01.000", 5)]) == [2.0]
-    assert _lifetimes([_connect("Dec 31 23:59:59.500", 5), _close("Jan 01 00:00:00.500", 5)]) == [1.0]
+    assert _lifetimes([_connect("Jan 31 23:59:59.000", 5), _close("Feb 01 00:00:01.000", 5)]) == _hist(2.0)
+    assert _lifetimes([_connect("Dec 31 23:59:59.500", 5), _close("Jan 01 00:00:00.500", 5)]) == _hist(1.0)
     # Feb 29 is a real stamp (leap years).
-    assert _lifetimes([_connect("Feb 29 23:59:00.000", 5), _close("Mar 01 00:00:00.000", 5)]) == [60.0]
+    assert _lifetimes([_connect("Feb 29 23:59:00.000", 5), _close("Mar 01 00:00:00.000", 5)]) == _hist(60.0)
 
 
 def test_lifecycle_small_negative_delta_is_dropped_not_wrapped():
     """A clock step back (NTP) or out-of-order lines must not inflate the histogram by a whole year."""
-    assert _lifetimes([_connect("Nov 07 22:51:10.000", 5), _close("Nov 07 22:51:04.000", 5)]) == []
-    assert _lifetimes([_connect("Jul 01 00:00:00.000", 5), _close("Jan 01 00:00:00.000", 5)]) == []
+    assert _lifetimes([_connect("Nov 07 22:51:10.000", 5), _close("Nov 07 22:51:04.000", 5)]) == _hist()
+    assert _lifetimes([_connect("Jul 01 00:00:00.000", 5), _close("Jan 01 00:00:00.000", 5)]) == _hist()
 
 
 @pytest.mark.parametrize(
@@ -830,15 +838,15 @@ def test_lifecycle_small_negative_delta_is_dropped_not_wrapped():
 def test_lifecycle_malformed_stamp_is_tolerated(stamp, tmp_path):
     """Garbage stamps leave the line unpaired instead of crashing the parser (or the metrics scrape)."""
     good = "Nov 07 22:51:00.000"
-    assert _lifetimes([_connect(stamp, 5), _close("Nov 07 22:51:05.000", 5)]) == []
-    assert _lifetimes([_connect(good, 5), _close(stamp, 5)]) == []
+    assert _lifetimes([_connect(stamp, 5), _close("Nov 07 22:51:05.000", 5)]) == _hist()
+    assert _lifetimes([_connect(good, 5), _close(stamp, 5)]) == _hist()
     log = tmp_path / "tinyproxy.log"
     log.write_text(_connect(stamp, 5) + "\n" + _close(stamp, 5) + "\n")
     assert "fabrikant_egress_connection_seconds_count" not in egress.render_prometheus([log])
 
 
 def test_lifecycle_short_fraction_and_lowercase_month():
-    assert _lifetimes([_connect("nov 7 1:02:03.5", 5), _close("Nov 07 01:02:04.000", 5)]) == [0.5]
+    assert _lifetimes([_connect("nov 7 1:02:03.5", 5), _close("Nov 07 01:02:04.000", 5)]) == _hist(0.5)
 
 
 def test_lifecycle_counts_refusals_and_idle_closes():

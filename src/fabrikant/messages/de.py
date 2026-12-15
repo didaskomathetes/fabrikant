@@ -331,6 +331,7 @@ MESSAGES: dict[str, str] = {
     "metrics.counter_label_name_is_not": "Counter {name!r}: Label-Name {label!r} ist kein gültiger Prometheus-Labelname",
     "metrics.counter_label_name_is_duplicated": "Counter {name!r}: Label-Name {label!r} ist doppelt",
     "metrics.histogram_buckets_must_be_positive": "Histogramm {name!r}: Buckets müssen positiv, endlich und strikt steigend sein",
+    "metrics.histogram_merge_mismatch": "Histogramm {name!r}: {other!r} kann nicht zusammengeführt werden (Name, Hilfe, Labels und Buckets müssen übereinstimmen)",
     "metrics.histogram_value_must_be_finite": "Histogramm {name!r}: Wert muss endlich und >= 0 sein, got {value!r}",
     "netretry.git_transient_retry": "git %s: transienter Netzfehler, Versuch %d in %.0fs",
     "oidc.must_be_https_http_only": "{what} muss https:// sein (http nur für Loopback): {url}",

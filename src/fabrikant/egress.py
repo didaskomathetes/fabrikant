@@ -784,6 +784,19 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
 # sizes (ADR 0088).
 
 
+CONNECTION_SECONDS_BUCKETS = (0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
+
+
+def connection_seconds_histogram() -> metrics.Histogram:
+    """An empty ``fabrikant_egress_connection_seconds`` histogram (one per parsed log, merged across logs)."""
+    return metrics.Histogram(
+        "fabrikant_egress_connection_seconds",
+        "Egress proxy connection lifetimes (accept to close, paired by file descriptor)",
+        [],
+        CONNECTION_SECONDS_BUCKETS,
+    )
+
+
 @dataclass
 class EgressCounts:
     """Per-host egress counts and connection-lifecycle data parsed from proxy log lines."""
@@ -792,7 +805,8 @@ class EgressCounts:
     denied: dict[str, int] = field(default_factory=dict)
     max_clients_refused: int = 0
     idle_timeouts: int = 0
-    connection_seconds: list[float] = field(default_factory=list)
+    # Lifetimes are binned on parse (O(buckets) per log, not one float per connection).
+    connection_seconds: metrics.Histogram = field(default_factory=connection_seconds_histogram)
 
     def add(self, other: EgressCounts) -> None:
         """Adds ``other`` (e.g. the second proxy's log) into this one."""
@@ -802,7 +816,7 @@ class EgressCounts:
             self.denied[host] = self.denied.get(host, 0) + n
         self.max_clients_refused += other.max_clients_refused
         self.idle_timeouts += other.idle_timeouts
-        self.connection_seconds.extend(other.connection_seconds)
+        self.connection_seconds.merge(other.connection_seconds)
 
 
 # Connection lifecycle (tinyproxy 1.11 log): "Connect (file descriptor N)" opens, "Closed connection between
@@ -826,7 +840,6 @@ _MS_PER_YEAR = sum(_MONTH_DAYS) * _MS_PER_DAY
 # Only a Dec→Jan wrap makes a close stamp more than half a year "earlier" than its accept; smaller negative
 # deltas (NTP step back, out-of-order lines) are dropped instead of inflating the histogram by a year.
 _YEAR_WRAP_THRESHOLD_MS = -(_MS_PER_YEAR // 2)
-CONNECTION_SECONDS_BUCKETS = (0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
 
 
 def _stamp_ms(month: str, day: str, hh: str, mm: str, ss: str, frac: str) -> int | None:
@@ -867,7 +880,7 @@ def _parse_lifecycle(line: str, open_fds: dict[str, int], counts: EgressCounts) 
         start = open_fds.pop(closed.group(1), None)
         end = _stamp_ms(*m.groups()[:6])
         if start is not None and end is not None and (lifetime := _lifetime_ms(start, end)) is not None:
-            counts.connection_seconds.append(lifetime / 1000)
+            counts.connection_seconds.observe(lifetime / 1000)
 
 
 def _request_host(target: str) -> str:
@@ -949,14 +962,6 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
         except OSError:
             continue
         total.add(found)
-    lifetimes = metrics.Histogram(
-        "fabrikant_egress_connection_seconds",
-        "Egress proxy connection lifetimes (accept to close, paired by file descriptor)",
-        [],
-        CONNECTION_SECONDS_BUCKETS,
-    )
-    for seconds in total.connection_seconds:
-        lifetimes.observe(seconds)
     requests = _bounded_by_host(total.requests, _request_host_labels)
     denied = _bounded_by_host(total.denied, _denied_host_labels)
     return "\n".join(
@@ -989,7 +994,7 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
                 [],
                 [((), total.idle_timeouts)],
             ),
-            lifetimes.render(),
+            total.connection_seconds.render(),
         ]
     )
 
