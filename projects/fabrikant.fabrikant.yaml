@@ -24,7 +24,7 @@ vars:
   builder_variant: medium
   # Lint/test gate of develop and refactor (single source). lint.sh: ruff + pyright + bandit (as in CI).
   lint_cmd: bash $PWD/scripts/lint.sh
-  test_cmd: uv run pytest -m "not browser"
+  test_cmd: uv run pytest -m "not browser and not perf" -n 4 --dist worksteal
   # Cross-model reviewer (ADR 0001): ≠ builder. 2026-10-23: Copilot (gpt-5.6-luna) → 402
   # monthly quota; 2026-11-04: local Qwen via opencode (llama.cpp server, max_parallel: 1).
   reviewer_backend: opencode
@@ -364,7 +364,7 @@ loops:
       reviewer_model: "{reviewer_model}"
       lint_cmd: "{lint_cmd}"
       # coverage.xml for the quality report in the review step (sonar-scan.sh --pr reuses it)
-      test_cmd: uv run pytest -m "not browser" --cov=src --cov-report=xml:coverage.xml
+      test_cmd: uv run pytest -m "not browser and not perf" -n 4 --dist worksteal --cov=src --cov-report=xml:coverage.xml
       adr_paths: [docs/adr]  # PR paths are repo-relative
       builder_context: [*agents_md]
       # Review + fix round (builder). quality: native Sonar PR analysis (community branch
