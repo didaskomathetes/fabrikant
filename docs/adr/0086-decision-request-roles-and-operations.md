@@ -105,9 +105,9 @@ Not decided. Each has a recommendation.
 6. **Does a human's direct change in UI or CLI (`direct`, decision 7) skip role or quorum?** Recommendation: no.
 7. **Archive with "finish" while requests go `stale`:** a running run that needs a push approval cannot finish.
    Recommendation: requests of already-running runs stay decidable; no new runs or requests otherwise.
-8. **Local trust without Docker:** with `auth: none` the local operator is admin by convention (ADR 0078 decision 5),
-   so an admin requirement decides nothing there. Recommendation: treat it as a record of who approved; a proven
-   human principal is #341.
+8. **Local trust without Docker. Decided (2026-12-15):** the table's roles are checks only where steps are sandboxed
+   and `auth` is `local` or `oidc`; otherwise they record who approved. The conditions and the single-container case
+   are in ADR 0085, open question 1. A proven human principal is #341.
 9. **May the chat copilot create `project_change` or `egress_change` requests** (#516)? `project_change`: **decided
    yes** (2026-12-14, PR #443); its write tool is renamed or a second one added, and the permission change stated.
    `egress_change` is open; recommendation: not at first.

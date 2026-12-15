@@ -107,9 +107,15 @@ These take effect when this ADR is accepted. The amended ADRs' texts are not cha
 
 Not decided. Each has a recommendation.
 
-1. **Local trust without Docker** (every step is a host step, and with `auth: none` the local operator is admin by
-   convention). Recommendation: treat the local approval as a record of who approved; it is a boundary only where
-   steps are isolated.
+1. **Local trust without Docker. Decided (2026-12-15):** an approval is a check on who approved only where a step
+   cannot reach the server's state directory (database, `users.json`, key files) or its management API. That holds
+   with `FABRIKANT_SANDBOX=1` (ADR 0054: no state mount, internal network behind the egress proxy, filtered
+   environment) when fabrikant runs on the daemon's host, and with the Kubernetes runtime (ADR 0075). It also needs
+   `auth: local` or `oidc`, so the approver is a signed-in human. With host steps, or with `auth: none` (every caller
+   is an operator, ADR 0078 decision 5), the approval is a record of who approved, nothing more; a proven human
+   principal is #341. A server in a single container without a sandbox runtime is in that second group, because the
+   Docker runtime does not work from inside a container (docs/backends.md). Later: whether a sandbox runtime for
+   single-container hosting is worth building; not urgent.
 2. **What is a "trusted step"?** Recommendation: define it in this ADR before acceptance, as the list of step
    settings that let a step act outside its sandbox or with host credentials.
 3. **Release plan.** The 1.0.0 rework, instance ids in branch names (#487) and the registration record overlap.
