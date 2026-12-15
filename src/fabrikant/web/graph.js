@@ -282,18 +282,25 @@ const GRAPH_STYLE = [
   { selector: 'node[kind="loop"]', style: cardKind(GC.green, GC.greenFill, { "border-width": 2 }) },
   // Generated loops (e.g. from `relay:`): read-only, dashed and dimmed.
   { selector: 'node[kind="gloop"]', style: cardKind(GC.green, GC.card, { "border-style": "dashed", "color": GC.dim }) },
-  { selector: 'node[kind="step"]', style: cardKind(GC.amber, GC.amberFill, { "font-size": 10 }) },
+  { selector: 'node[kind="step"]', style: cardKind(GC.amber, GC.amberFill, { "font-size": 11 }) },
   { selector: 'node[kind="trigger"]', style: cardKind(GC.purple, GC.purpleFill, { "corner-radius": 15, "font-size": 10 }) },
   { selector: 'node[kind="template"]', style: cardKind(GC.red, GC.redFill, { "font-size": 10 }) },
   // Steps inherited from the template (read-only): dashed and dimmed.
-  { selector: 'node[kind="tstep"]', style: cardKind(GC.amber, GC.card, { "border-style": "dashed", "color": GC.dim, "font-size": 10 }) },
+  { selector: 'node[kind="tstep"]', style: cardKind(GC.amber, GC.card, { "border-style": "dashed", "color": GC.dim, "font-size": 11 }) },
   { selector: 'node[kind="ghost"]', style: { "background-opacity": 0, "border-color": "#5a6472", "border-style": "dashed", "color": GC.grey, "font-size": 10, "cursor": "pointer" } },
   // The trigger types are on the loop cards; on the shared run the edge labels would crowd (data label kept).
   { selector: 'edge[kind="has_loop"]', style: { "width": 2, "text-opacity": 0, "text-background-opacity": 0, "text-border-opacity": 0 } },
   // Step chain (has_step = entry at the loop, next_step = chain): arrows show the execution order (loop → s1 → s2 …).
-  { selector: 'edge[kind="has_step"], edge[kind="next_step"]', style: { "curve-style": "straight", "line-color": GC.amber, "target-arrow-color": GC.amber, "width": 1.3, "arrow-scale": 0.7 } },
-  { selector: 'edge[kind="uses_template"]', style: { "curve-style": "straight", "line-color": GC.red, "target-arrow-color": GC.red, "line-style": "dashed" } },
-  { selector: 'edge[kind="ghost_edge"]', style: { "curve-style": "straight", "line-color": "#5a6472", "line-style": "dashed", "width": 1, "target-arrow-shape": "none" } },
+  { selector: 'edge[kind="has_step"], edge[kind="next_step"]', style: { "line-color": GC.amber, "target-arrow-color": GC.amber, "width": 1.3, "arrow-scale": 0.7 } },
+  // Positions decide the routing: cards on one row are joined straight (the chain left to right), an edge into a
+  // lower row drops down (the chain wrapping, a template, the overview's loops).
+  { selector: "edge[?sameRow]", style: { "curve-style": "straight" } },
+  { selector: "edge[!sameRow]", style: { "curve-style": "round-taxi", "taxi-direction": "vertical" } },
+  // Overview: every line from the project turns right below it, so drops to a lower row run between the (offset)
+  // cards of the rows above instead of through them.
+  { selector: 'edge[kind="has_loop"][!sameRow], edge[kind="ghost_edge"][!sameRow]', style: { "taxi-turn": "28px", "taxi-turn-min-distance": "8px" } },
+  { selector: 'edge[kind="uses_template"]', style: { "line-color": GC.red, "target-arrow-color": GC.red, "line-style": "dashed" } },
+  { selector: 'edge[kind="ghost_edge"]', style: { "line-color": "#5a6472", "line-style": "dashed", "width": 1, "target-arrow-shape": "none" } },
 ];
 
 // Second line of a graph card: a loop's trigger types, a step's type.
@@ -301,6 +308,62 @@ function graphCardSub(n) {
   if (isLoopKind(n.kind)) return (n.triggers || []).map(trigLabel).join(", ");
   if (n.kind === "step" || n.kind === "tstep") return n.type && n.type !== n.label ? n.type : "";
   return "";
+}
+
+// ---- layout (preset): rows that read at normal zoom instead of breadthfirst's one wide or tall line
+
+const GRAPH_LAYOUT = { gapX: 44, gapY: 70, rowGapY: 96, maxRowFactor: 1 / VIEW_ZOOM.min };
+
+// Drill-down: project → loop → steps left to right, wrapping into further rows; templates above the loop, where
+// their edge crosses no row.
+function graphDrillPositions(nodes, edges, width) {
+  const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const next = {};
+  for (const e of edges) {
+    if (e.kind === "has_step" || e.kind === "next_step" || e.kind === "ghost_edge" || e.kind === "has_loop") next[e.source] = e.target;
+  }
+  const proj = nodes.find((n) => n.kind === "project");
+  const chain = [];
+  for (let id = proj?.id; id && byId[id] && !chain.includes(id); id = next[id]) chain.push(id);
+  const pos = {};
+  const maxRow = Math.max(width * GRAPH_LAYOUT.maxRowFactor, 400);
+  let x = 0;
+  let y = 0;
+  for (const id of chain) {
+    const w = byId[id].w;
+    if (x > 0 && x + w > maxRow) {
+      x = 0;
+      y += GRAPH_LAYOUT.rowGapY;
+    }
+    pos[id] = { x: x + w / 2, y };
+    x += w + GRAPH_LAYOUT.gapX;
+  }
+  const loopNode = nodes.find((n) => isLoopKind(n.kind));
+  let tx = loopNode && pos[loopNode.id] ? pos[loopNode.id].x : 0;
+  for (const n of nodes) {
+    if (pos[n.id]) continue;
+    pos[n.id] = { x: tx, y: -GRAPH_LAYOUT.rowGapY }; // templates and anything off the chain
+    tx += n.w + GRAPH_LAYOUT.gapX;
+  }
+  return pos;
+}
+
+// Top level: the project above rows of loop cards, as many per row as fit the canvas at normal zoom; every other
+// row is offset by half a column, so the lines from the project pass between the cards above.
+function graphTopPositions(nodes, width) {
+  const proj = nodes.find((n) => n.kind === "project");
+  const cards = nodes.filter((n) => n !== proj);
+  const colW = Math.max(...cards.map((n) => n.w), 80) + GRAPH_LAYOUT.gapX;
+  const perRow = Math.max(1, Math.min(cards.length, Math.floor((width * GRAPH_LAYOUT.maxRowFactor) / colW)));
+  const pos = {};
+  cards.forEach((n, i) => {
+    const row = Math.floor(i / perRow);
+    const inRow = Math.min(perRow, cards.length - row * perRow);
+    const offset = (row % 2 ? colW / 2 : 0) - ((inRow - 1) * colW) / 2;
+    pos[n.id] = { x: offset + (i % perRow) * colW, y: GRAPH_LAYOUT.rowGapY + row * GRAPH_LAYOUT.gapY + row * 20 };
+  });
+  if (proj) pos[proj.id] = { x: 0, y: 0 };
+  return pos;
 }
 
 function renderGraph(name) {
@@ -314,13 +377,17 @@ function renderGraph(name) {
   const g = draftGraph(name, draft);
   const { nodes, edges } = graphElements(name, g);
   if (!nodes.length) { el.innerHTML = `<div class="graphmsg">${esc(t("graph.empty"))}</div>`; return; }
+  // Loops name their triggers on the card's second line (the trigger edges no longer draw their label).
+  const cards = nodes.map((n) => ({ id: n.id, kind: n.kind, type: n.type || null, ghost: n.ghost || null, ...cardData(String(n.label ?? ""), graphCardSub(n)) }));
+  const width = el.clientWidth || 1000;
+  const positions = graphDrill && graphDrill.project === name ? graphDrillPositions(cards, edges, width) : graphTopPositions(cards, width);
   const els = [
-    ...nodes.map((n) => ({
-      // Loops name their triggers on the card's second line (the trigger edges no longer draw their label).
-      data: { id: n.id, kind: n.kind, type: n.type || null, ghost: n.ghost || null, ...cardData(String(n.label ?? ""), graphCardSub(n)) },
-    })),
+    ...cards.map((data) => ({ data, position: positions[data.id] })),
     ...edges.map((e) => ({
-      data: { id: `${e.source}→${e.target}:${e.kind}`, source: e.source, target: e.target, kind: e.kind, label: e.label || "" },
+      data: {
+        id: `${e.source}→${e.target}:${e.kind}`, source: e.source, target: e.target, kind: e.kind, label: e.label || "",
+        sameRow: positions[e.source]?.y === positions[e.target]?.y,
+      },
       // Color the has_loop edge after the loop's (first) trigger type (raw type as key).
       style: e.kind === "has_loop"
         ? { "line-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR, "target-arrow-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR }
@@ -331,11 +398,12 @@ function renderGraph(name) {
     container: el,
     elements: els,
     style: GRAPH_STYLE,
-    layout: { name: "breadthfirst", directed: true, padding: 24, spacingFactor: 1.05, nodeDimensionsIncludeLabels: true },
+    layout: { name: "preset", fit: false },
     minZoom: 0.2,
     wheelSensitivity: 0.3,
   });
   el._cy = cy;
+  cardInitialView(cy);
   cardHover(cy);
   cardLabelsFollowLayout(cy, false);
   wireGraphEvents(cy, name);

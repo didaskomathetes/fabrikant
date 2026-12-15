@@ -9,7 +9,7 @@ const CARD_COLORS = {
   red: "#e05561", redFill: "#2b1a1d", cyan: "#56b6c2", step: "#3a4250", memory: "#c792ea",
 };
 
-const CARD_SIZE = { charPx: 6.4, padPx: 26, minW: 88, maxW: 230, h1: 30, h2: 44 };
+const CARD_SIZE = { charPx: 7, padPx: 28, minW: 92, maxW: 250, h1: 32, h2: 48 };
 
 // Cytoscape data of a card: ``label`` = its name (what code and tests read), ``display`` = the drawn text with the
 // second line, and a size that fits it (Cytoscape does not size nodes by their label).
@@ -27,7 +27,7 @@ const CARD_BASE_STYLE = [
   { selector: "node", style: {
     "shape": "round-rectangle", "corner-radius": 8, "width": "data(w)", "height": "data(h)",
     "background-color": CARD_COLORS.card, "border-width": 1.5, "border-color": CARD_COLORS.step,
-    "label": "data(display)", "color": CARD_COLORS.text, "font-size": 11, "font-weight": 500, "text-wrap": "wrap",
+    "label": "data(display)", "color": CARD_COLORS.text, "font-size": 12, "font-weight": 500, "text-wrap": "wrap",
     "text-max-width": "data(w)", "text-valign": "center", "text-halign": "center", "line-height": 1.35,
     "transition-property": "opacity, border-width, underlay-opacity", "transition-duration": 180,
   } },
@@ -98,4 +98,24 @@ function cardLabelsFollowLayout(cy, animated) {
   if (animated) cy.one("layoutstop", () => spreadEdgeLabels(cy));
   else spreadEdgeLabels(cy);
   cy.on("dragfree", "node", () => spreadEdgeLabels(cy));
+}
+
+// ---- initial view
+
+const VIEW_ZOOM = { min: 0.85, max: 1.25, padding: 24 };
+
+// Fit the graph, but keep it readable: never smaller than VIEW_ZOOM.min (a graph that does not fit then starts at
+// its top-left, the root, and is panned from there) and never blown up past VIEW_ZOOM.max (a graph of two cards).
+function cardInitialView(cy) {
+  cy.fit(undefined, VIEW_ZOOM.padding);
+  const zoom = cy.zoom();
+  if (zoom >= VIEW_ZOOM.min && zoom <= VIEW_ZOOM.max) return;
+  const box = cy.elements().boundingBox();
+  if (zoom > VIEW_ZOOM.max) {
+    cy.zoom({ level: VIEW_ZOOM.max, position: { x: (box.x1 + box.x2) / 2, y: (box.y1 + box.y2) / 2 } });
+    cy.center();
+    return;
+  }
+  cy.zoom(VIEW_ZOOM.min);
+  cy.pan({ x: VIEW_ZOOM.padding - box.x1 * VIEW_ZOOM.min, y: VIEW_ZOOM.padding - box.y1 * VIEW_ZOOM.min });
 }

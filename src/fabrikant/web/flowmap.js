@@ -339,6 +339,9 @@ function flowDraw(el, loop) {
   });
   flow.cy._edgesById = Object.fromEntries(els.edges.map((e) => [e.id, e]));
   cardLabelsFollowLayout(flow.cy, !els.preset);
+  // Readable initial zoom (cardstyle.js): once the animated layout has settled, or right away for a preset one.
+  if (els.preset) cardInitialView(flow.cy);
+  else flow.cy.one("layoutstop", () => cardInitialView(flow.cy));
   flow.cy.on("tap", "node", (ev) => flowGo({ node: ev.target.id() }));
   flow.cy.on("dbltap", 'node[kind="loop"]', (ev) => flowGo({ loop: ev.target.id().slice("loop:".length), node: "" }));
   flow.cy.on("tap", "edge", (ev) => flowShowEdge(flow.cy._edgesById[ev.target.id()]));
