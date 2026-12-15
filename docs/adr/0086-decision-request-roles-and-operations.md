@@ -29,7 +29,9 @@ creating or archiving a project, sealing a memory. Follow-up designs also began 
    one. `project_change archive` asks what happens to running runs: finish, finish without push, or cancel.
 6. **A request with several requirements takes the strictest role.** A spec change whose diff adds, removes or modifies a host
    step (ADR 0085, question 2) needs an admin, whatever the operation.
-7. **Wording:** "`operator` role" means the ADR 0030 role; "the operator" means the person who installed fabrikant.
+7. **Only the existing roles (decided 2026-12-15).** The table uses `admin` and `operator` (ADR 0030); `viewer` stays
+   read-only. No new role is added; a finer one waits for a concrete need. This ships in 0.4.0 (ADR 0085, question 3).
+8. **Wording:** "`operator` role" means the ADR 0030 role; "the operator" means the person who installed fabrikant.
 
 ## Operations
 
