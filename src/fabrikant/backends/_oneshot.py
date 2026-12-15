@@ -306,9 +306,10 @@ class OneShotCliBackend:
         try:
             nbytes = drain.output_bytes
             last = s.get("_live_partial_bytes")
-            cached = isinstance(s.get("_live_partial"), dict) and isinstance(last, int)
-            if cached and (last == nbytes or self._LIVE_REPARSE_FREE_BYTES < nbytes < last * self._LIVE_REPARSE_GROWTH):
-                return dict(s["_live_partial"])
+            if isinstance(s.get("_live_partial"), dict) and isinstance(last, int):
+                reparse_due = nbytes <= self._LIVE_REPARSE_FREE_BYTES or nbytes >= last * self._LIVE_REPARSE_GROWTH
+                if last == nbytes or not reparse_due:
+                    return dict(s["_live_partial"])
             parsed = self._parse_partial(drain.stdout_text(), drain.stderr_text())
         except Exception:  # noqa: BLE001 - a partial view must never break the poll loop
             return {}

@@ -7,6 +7,7 @@ Escaping (Exposition-Format-Regeln) und die Grund-Render-Semantik.
 
 import math
 import threading
+from collections.abc import Callable
 
 import pytest
 
@@ -308,7 +309,7 @@ def test_histogram_render_is_isolated_from_concurrent_observe():
     class _HookLock:
         def __init__(self):
             self._lock = threading.Lock()
-            self.after = None
+            self.after: Callable[[], None] | None = None
 
         def __enter__(self):
             self._lock.acquire()
