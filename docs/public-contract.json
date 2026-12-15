@@ -724,6 +724,7 @@
   "template/develop/reviewer_model": {"required": true},
   "template/develop/skip_blocked": {},
   "template/develop/test_cmd": {"required": true},
+  "template/develop/test_timeout": {},
   "template/develop/title_prefix": {},
   "template/docs": {},
   "template/docs/base": {},
