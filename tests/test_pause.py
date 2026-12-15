@@ -346,20 +346,21 @@ def test_legacy_files_imported_once_into_store(proj):
         '{"ts": "2026-01-01T00:00:00+00:00", "actor": "alice", "project": "p", "loop": "l",'
         ' "from": "active", "to": "paused", "until": null}\n'
         "not json\n"
-        '{"project": "p", "from": "weird", "to": "paused"}\n'
+        '{"project": "p", "from": "weird", "to": "paused"}\n'  # invalid state: skipped, not rewritten
+        '{"project": "p", "from": "paused"}\n'  # missing `to`: skipped
         '{"actor": "no-project"}\n'
     )
     assert pause.get_state("p", "l")["state"] == "disabled"  # imported state wins (no store row yet)
     assert not pause._states_path().exists() and pause._states_path().with_suffix(".json.migrated").is_file()
     recs = pause.audit_entries()
-    assert [(r["actor"], r["from"], r["to"]) for r in recs] == [("alice", "active", "paused"), ("", "active", "paused")]
-    assert len(pause.audit_entries()) == 2
+    assert [(r["actor"], r["from"], r["to"]) for r in recs] == [("alice", "active", "paused")]
+    assert len(pause.audit_entries()) == 1
     # Second process / failed rename: the same legacy files reappear and the
     # process-local guard is gone — the store import must not duplicate rows.
     pause._audit_path().write_bytes(pause._audit_path().with_suffix(".jsonl.migrated").read_bytes())
     pause._states_path().write_bytes(pause._states_path().with_suffix(".json.migrated").read_bytes())
     pause._imported.clear()
-    assert len(pause.audit_entries()) == 2
+    assert len(pause.audit_entries()) == 1
     assert pause.get_state("p", "l")["state"] == "disabled"
 
 
@@ -397,7 +398,7 @@ def test_state_lives_in_shared_store(proj):
     from fabrikant.runstore import STORE
 
     pause.set_state("p", "l", "paused", actor="t")
-    assert STORE.loop_states()["p/l"]["state"] == "paused"
+    assert STORE.loop_states()["p/l"].state == "paused"
     STORE.loop_state_change("p", "l", "disabled", until=None, now=config.utcnow(), actor="other-instance")
     assert pause.effective_state("p", "l") == "disabled"
     assert pause.audit_entries()[-1]["actor"] == "other-instance"

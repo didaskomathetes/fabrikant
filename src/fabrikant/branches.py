@@ -11,15 +11,17 @@ and then renamed aside (``.migrated``) — no dual write.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import subprocess
+import threading
 from pathlib import Path
 
 from . import config
 from .gitenv import hardened_git_env
-from .runstore import STORE, RunStoreError
+from .legacy_import import import_legacy_files
+from .runstore import STORE
 
+_lock = threading.Lock()
 _imported: set[Path] = set()  # legacy files already imported by this process
 
 
@@ -29,27 +31,9 @@ def _overrides_path() -> Path:
 
 
 def _ensure_imported() -> None:
-    """One-off import of the legacy JSON file into the store (then rename aside).
-
-    Runs on first use per process; cross-process races are harmless (rows are
-    written with an atomic ``if_absent`` upsert and the rename is best-effort).
-    A broken/unreadable legacy file imports as empty — the pre-store behaviour
-    — and is still renamed aside so it cannot shadow the store. A store error
-    (e.g. a transient DB failure) is different: the path is **not** recorded
-    as imported and the file is **not** renamed, so the next call retries the
-    import instead of silently skipping it for this process's lifetime."""
-    path = _overrides_path()
-    if path in _imported or not path.is_file():
-        return
-    try:
-        _import_legacy(path)
-    except RunStoreError:
-        return  # transient store failure: retry on the next call (not marked, not renamed)
-    except OSError:
-        pass  # unreadable legacy file: imports as empty (pre-store behaviour), renamed aside below
-    _imported.add(path)
-    with contextlib.suppress(OSError):
-        path.rename(path.with_suffix(path.suffix + ".migrated"))
+    """One-off import of the legacy JSON file into the store (see :mod:`fabrikant.legacy_import`);
+    rows are written with an atomic ``if_absent`` upsert, so cross-process races are harmless."""
+    import_legacy_files(_imported, _lock, ((_overrides_path(), _import_legacy),))
 
 
 def _import_legacy(path: Path) -> None:

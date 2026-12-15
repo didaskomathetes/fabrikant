@@ -17,7 +17,6 @@ then renamed aside (``.migrated``) — no dual write.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import threading
 from datetime import UTC, datetime
@@ -25,7 +24,8 @@ from pathlib import Path
 
 from . import config
 from .i18n import t
-from .runstore import STORE, RunStoreError
+from .legacy_import import import_legacy_files
+from .runstore import STORE, LoopState, LoopStateChange
 from .specs import load_projects
 
 ACTIVE, PAUSED, DISABLED = "active", "paused", "disabled"
@@ -54,33 +54,13 @@ def _key(project: str, loop: str | None) -> str:
 
 
 def _ensure_imported() -> None:
-    """One-off import of the legacy JSON state/audit files into the store (then rename aside).
+    """One-off import of the legacy JSON state/audit files into the store (see :mod:`fabrikant.legacy_import`).
 
-    Runs on first use per process (guarded; cross-process races are harmless: state rows are
-    written with an atomic ``if_absent`` upsert, the audit import is serialised in the store
-    (advisory lock) and keyed-idempotent, and the rename is best-effort). A broken/unreadable
-    legacy file imports as empty — the pre-store behaviour — and is still renamed aside so it
-    cannot shadow the store. A store error (e.g. a transient DB failure) is different: the path
-    is **not** recorded as imported and the file is **not** renamed, so the next call retries
-    the import instead of silently skipping it for this process's lifetime."""
-    for path in (_states_path(), _audit_path()):
-        if path in _imported or not path.is_file():
-            continue
-        with _lock:
-            if path in _imported or not path.is_file():
-                continue
-            try:
-                if path == _states_path():
-                    _import_legacy_states(path)
-                else:
-                    _import_legacy_audit(path)
-            except RunStoreError:
-                continue  # transient store failure: retry on the next call (not marked, not renamed)
-            except OSError:
-                pass  # unreadable legacy file: imports as empty, renamed aside below
-            _imported.add(path)
-            with contextlib.suppress(OSError):
-                path.rename(path.with_suffix(path.suffix + ".migrated"))
+    State rows are written with an atomic ``if_absent`` upsert and the audit import is serialised in the
+    store (advisory lock) and keyed-idempotent, so cross-process races are harmless."""
+    import_legacy_files(
+        _imported, _lock, ((_states_path(), _import_legacy_states), (_audit_path(), _import_legacy_audit))
+    )
 
 
 def _import_legacy_states(path: Path) -> None:
@@ -106,6 +86,26 @@ def _import_legacy_states(path: Path) -> None:
         )
 
 
+def _legacy_change(rec: object) -> LoopStateChange | None:
+    """A legacy audit record as a typed row, or None when it cannot be stored honestly: no project, or a
+    ``from``/``to`` that is not a known state. Such a record is skipped — never rewritten to ``active``,
+    which would fabricate history in an audit trail (a missing ``ts``/``actor`` stays empty)."""
+    if not isinstance(rec, dict) or not rec.get("project"):
+        return None
+    old, new = rec.get("from"), rec.get("to")
+    if old not in STATES or new not in STATES:
+        return None
+    return LoopStateChange(
+        ts=str(rec.get("ts") or ""),
+        actor=str(rec.get("actor") or ""),
+        project=str(rec["project"]),
+        loop=str(rec["loop"]) if rec.get("loop") else None,
+        from_state=old,
+        to_state=new,
+        until=str(rec["until"]) if rec.get("until") else None,
+    )
+
+
 def _import_legacy_audit(path: Path) -> None:
     try:
         lines = path.read_text().splitlines()
@@ -114,23 +114,23 @@ def _import_legacy_audit(path: Path) -> None:
     records = []
     for line in lines:
         try:
-            rec = json.loads(line)
+            change = _legacy_change(json.loads(line))
         except ValueError:
             continue
-        if isinstance(rec, dict):
-            records.append(rec)
+        if change is not None:
+            records.append(change)
     if records:
         STORE.loop_state_changes_import(records)
 
 
-def _load() -> dict[str, dict]:
-    """Reads the states (key → {state, until}); broken legacy file → empty (store is authoritative)."""
+def _load() -> dict[str, LoopState]:
+    """Reads the states (key → :class:`LoopState`); broken legacy file → empty (store is authoritative)."""
     _ensure_imported()
     return STORE.loop_states()
 
 
-def _expired(entry: dict, now: datetime) -> bool:
-    until = entry.get("until")
+def _expired(entry: LoopState, now: datetime) -> bool:
+    until = entry.until
     if not until:
         return False
     try:
@@ -152,7 +152,7 @@ def _announce(project: str, loop: str | None, old: str, new: str, until: str | N
 def audit_entries() -> list[dict]:
     """The audit trail (who, when, from, to, until) in insertion order."""
     _ensure_imported()
-    return STORE.loop_state_changes()
+    return [change.as_dict() for change in STORE.loop_state_changes()]
 
 
 def parse_until(raw: str | None) -> str | None:
@@ -176,7 +176,7 @@ def get_state(project: str, loop: str | None = None) -> dict:
     entry = _load().get(_key(project, loop))
     if not entry or _expired(entry, config.utcnow()):
         return {"state": ACTIVE, "until": None}
-    return {"state": entry["state"], "until": entry.get("until")}
+    return {"state": entry.state, "until": entry.until}
 
 
 def effective_state(project: str, loop: str) -> str:
@@ -232,9 +232,8 @@ def set_state(project: str, loop: str | None, state: str, *, until: str | None =
 def resume_expired() -> list[str]:
     """Removes states with expired `until` (auto-resume) and logs them. Returns the keys."""
     _ensure_imported()
-    before = STORE.loop_states()
-    due = STORE.loop_state_resume_expired(now=config.utcnow())
-    for key in due:
+    resumed = STORE.loop_state_resume_expired(now=config.utcnow())
+    for key, old_state in resumed:
         project, _, loop = key.partition("/")
-        _announce(project, loop or None, before.get(key, {}).get("state", ACTIVE), ACTIVE, None, "auto-resume")
-    return due
+        _announce(project, loop or None, old_state, ACTIVE, None, "auto-resume")
+    return [key for key, _ in resumed]

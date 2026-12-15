@@ -86,13 +86,16 @@ def test_load_overrides_non_dict_legacy_file(state_dir):
     assert (state_dir / "branch-overrides.json.migrated").is_file()
 
 
-def test_legacy_import_oserror_still_renames_aside(state_dir, monkeypatch):
+def test_unreadable_legacy_file_imports_as_empty_and_is_renamed_aside(state_dir, monkeypatch):
     (state_dir / LEGACY).write_text(json.dumps({"a": "main"}))
+    real_read_text = Path.read_text
 
-    def _boom(path):
-        raise OSError("unreadable")
+    def _unreadable(self, *args, **kwargs):
+        if self.name == LEGACY:
+            raise OSError("unreadable")
+        return real_read_text(self, *args, **kwargs)
 
-    monkeypatch.setattr(branches, "_import_legacy", _boom)
+    monkeypatch.setattr(Path, "read_text", _unreadable)
     assert branches.load_overrides() == {}
     assert (state_dir / "branch-overrides.json.migrated").is_file()
 

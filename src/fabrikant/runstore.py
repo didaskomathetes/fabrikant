@@ -50,7 +50,7 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from . import config
 from .failures import Failure, parse_kind
@@ -87,6 +87,46 @@ class RecordError(ValueError):
 
 class RunStoreError(Exception):
     """Error writing a run record (invalid record, store or I/O failure)."""
+
+
+@dataclass(frozen=True)
+class LoopState:
+    """A stored non-active pause/disable state of a project or loop (ADR 0019)."""
+
+    state: str  # ``paused`` | ``disabled``
+    until: str | None = None  # ISO auto-resume time; None = until resumed by hand
+
+
+@dataclass(frozen=True)
+class LoopStateChange:
+    """One audit row of a loop-state change (who, when, from, to, until). ``loop`` None = project level."""
+
+    ts: str
+    actor: str
+    project: str
+    loop: str | None
+    from_state: str
+    to_state: str
+    until: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """The public JSON shape (``from``/``to`` keys) — the edge for audit consumers."""
+        return {
+            "ts": self.ts,
+            "actor": self.actor,
+            "project": self.project,
+            "loop": self.loop,
+            "from": self.from_state,
+            "to": self.to_state,
+            "until": self.until,
+        }
+
+
+class ResumedState(NamedTuple):
+    """A state removed by the auto-resume: its key (``project`` / ``project/loop``) and the state it had."""
+
+    key: str
+    old_state: str
 
 
 class PreconditionError(RunStoreError):
@@ -476,9 +516,8 @@ class BaseRunStore(ABC):
     def _no_loop_states(self) -> None:
         raise RunStoreError("this store backend keeps no loop states")
 
-    def loop_states(self) -> dict[str, dict[str, Any]]:
-        """Current non-active states: key ``project`` or ``project/loop`` → ``{"state", "until"}``
-        (``until`` = ISO string or None)."""
+    def loop_states(self) -> dict[str, LoopState]:
+        """Current non-active states: key ``project`` or ``project/loop`` → :class:`LoopState`."""
         self._no_loop_states()
         return {}  # pragma: no cover - _no_loop_states always raises
 
@@ -490,9 +529,9 @@ class BaseRunStore(ABC):
         self._no_loop_states()
         return ""  # pragma: no cover - _no_loop_states always raises
 
-    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[str]:
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[ResumedState]:
         """Delete every state whose ``until`` has passed (one transaction, audit row each);
-        returns the affected keys (``project`` / ``project/loop``)."""
+        returns each affected key with the state it had inside that same transaction."""
         self._no_loop_states()
         return []  # pragma: no cover - _no_loop_states always raises
 
@@ -504,14 +543,13 @@ class BaseRunStore(ABC):
         self._no_loop_states()
         return False  # pragma: no cover - _no_loop_states always raises
 
-    def loop_state_changes(self) -> list[dict[str, Any]]:
-        """Audit trail in insertion order: ``{"ts", "actor", "project", "loop", "from", "to", "until"}``
-        (``loop``/``until`` None when unset; ``loop`` None = project level)."""
+    def loop_state_changes(self) -> list[LoopStateChange]:
+        """Audit trail in insertion order."""
         self._no_loop_states()
         return []  # pragma: no cover - _no_loop_states always raises
 
-    def loop_state_changes_import(self, records: list[dict[str, Any]]) -> None:
-        """Append legacy audit records (same shape as :meth:`loop_state_changes` returns) verbatim,
+    def loop_state_changes_import(self, records: list[LoopStateChange]) -> None:
+        """Append legacy audit records verbatim,
         idempotently: a record whose full key (ts/actor/project/loop/from/to/until) is already
         stored is skipped, so a second instance re-importing the same legacy file adds no duplicates."""
         self._no_loop_states()

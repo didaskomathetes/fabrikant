@@ -103,9 +103,12 @@ from .runstore import (
     BaseRunStore,
     LoadFailure,
     LoadReport,
+    LoopState,
+    LoopStateChange,
     Mutation,
     PreconditionError,
     RecordError,
+    ResumedState,
     RunStoreError,
     _approval_status,
     _check_ids,
@@ -797,10 +800,10 @@ class SqlRunStore(BaseRunStore):
             )
         )
 
-    def loop_states(self) -> dict[str, dict[str, Any]]:
+    def loop_states(self) -> dict[str, LoopState]:
         with self.read_tx() as conn:
             rows = conn.execute(select(loop_states)).mappings().all()
-        return {self._loop_key(r["project"], r["loop"]): {"state": r["state"], "until": r["until"]} for r in rows}
+        return {self._loop_key(r["project"], r["loop"]): LoopState(r["state"], r["until"]) for r in rows}
 
     def loop_state_change(
         self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
@@ -834,7 +837,7 @@ class SqlRunStore(BaseRunStore):
             )
         return old
 
-    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[str]:
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[ResumedState]:
         with self.write_tx() as conn:
             # Locked like :meth:`loop_state_change`: two instances must not both resume (and audit) a row.
             rows = conn.execute(select(loop_states).with_for_update()).mappings().all()
@@ -853,7 +856,7 @@ class SqlRunStore(BaseRunStore):
                     new="active",
                     until=None,
                 )
-        return [self._loop_key(r["project"], r["loop"]) for r in due]
+        return [ResumedState(self._loop_key(r["project"], r["loop"]), r["state"]) for r in due]
 
     def loop_state_put(
         self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
@@ -872,23 +875,23 @@ class SqlRunStore(BaseRunStore):
             # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
             return conn.execute(stmt.returning(loop_states.c.project)).first() is not None
 
-    def loop_state_changes(self) -> list[dict[str, Any]]:
+    def loop_state_changes(self) -> list[LoopStateChange]:
         with self.read_tx() as conn:
             rows = conn.execute(select(loop_state_changes).order_by(loop_state_changes.c.id)).mappings().all()
         return [
-            {
-                "ts": r["ts"],
-                "actor": r["actor"],
-                "project": r["project"],
-                "loop": r["loop"],
-                "from": r["from_state"],
-                "to": r["to_state"],
-                "until": r["until"],
-            }
+            LoopStateChange(
+                ts=r["ts"],
+                actor=r["actor"],
+                project=r["project"],
+                loop=r["loop"],
+                from_state=r["from_state"],
+                to_state=r["to_state"],
+                until=r["until"],
+            )
             for r in rows
         ]
 
-    def loop_state_changes_import(self, records: list[dict[str, Any]]) -> None:
+    def loop_state_changes_import(self, records: list[LoopStateChange]) -> None:
         """Append legacy audit records idempotently: a record whose full key
         (ts, actor, project, loop, from, to, until) is already stored is not
         inserted again — a second instance (or a restart after a failed rename
@@ -896,23 +899,19 @@ class SqlRunStore(BaseRunStore):
         while legitimately identical records inside one import keep their
         multiplicity (counted against the stored rows). Concurrent imports are
         serialised (PostgreSQL advisory xact lock; SQLite BEGIN IMMEDIATE), so
-        two instances starting together cannot both pass the check."""
-        if not records:
-            return
+        two instances starting together cannot both pass the check. The records
+        are stored verbatim: validating them (no invented states) is the caller's job."""
         rows = [
             {
-                "ts": str(rec.get("ts") or ""),
-                "actor": str(rec.get("actor") or ""),
-                "project": str(rec.get("project") or ""),
-                "loop": str(rec.get("loop")) if rec.get("loop") else None,
-                "from_state": str(rec.get("from"))
-                if str(rec.get("from")) in ("active", "paused", "disabled")
-                else "active",
-                "to_state": str(rec.get("to")) if str(rec.get("to")) in ("active", "paused", "disabled") else "active",
-                "until": str(rec.get("until")) if rec.get("until") else None,
+                "ts": rec.ts,
+                "actor": rec.actor,
+                "project": rec.project,
+                "loop": rec.loop or None,
+                "from_state": rec.from_state,
+                "to_state": rec.to_state,
+                "until": rec.until,
             }
             for rec in records
-            if isinstance(rec, dict) and rec.get("project")
         ]
         if not rows:
             return
