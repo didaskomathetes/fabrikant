@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
 from helpers import http_error
 
 from fabrikant import gitops
-from fabrikant.failures import GitError
 from fabrikant.i18n import t
-from fabrikant.steps import pr_merge
+from fabrikant.steps import git, pr_merge
 
 BRANCH = "fabrikant/k8s/86"
 DELETE_URL = "https://api.github.com/repos/o/r/git/refs/heads/fabrikant/k8s/86"
@@ -109,41 +109,114 @@ def test_failed_deletion_is_a_warning_not_a_failure(monkeypatch):
     assert any(kept in line for line in emitted)
 
 
-def _git_checkout(tmp_path):
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    return tmp_path
+def _sh(repo, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def test_deletion_prunes_the_stale_tracking_ref(monkeypatch, tmp_path):
-    _patch(monkeypatch)
-    root = _git_checkout(tmp_path)
-    synced: list[str] = []
-    monkeypatch.setattr(pr_merge, "origin_url", lambda r: "https://github.com/o/r.git")
-    monkeypatch.setattr(gitops, "sync_tracking_ref", lambda r, b: synced.append(b) or False)
-    assert _run(ctx={"workdir": str(root)})["ok"] is True
-    assert synced == [BRANCH]
+def _server_repo(tmp_path):
+    """A shared server repo with a bare origin; the merged work branch is pushed and checked out (like the run's
+    worktree), its tracking ref present. Returns (repo, origin, head sha of the work branch)."""
+    origin = tmp_path / "origin.git"
+    _sh(tmp_path, "init", "--bare", "-q", "-b", "main", str(origin))
+    repo = tmp_path / "repo"
+    _sh(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _sh(repo, "config", "user.email", "t@t")
+    _sh(repo, "config", "user.name", "t")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "f.txt").write_text("x")
+    _sh(repo, "add", ".")
+    _sh(repo, "commit", "-q", "-m", "c1")
+    _sh(repo, "remote", "add", "origin", str(origin))
+    _sh(repo, "push", "-q", "origin", "main")
+    _sh(repo, "checkout", "-q", "-b", BRANCH)
+    (repo / "work.txt").write_text("merged work")
+    _sh(repo, "add", ".")
+    _sh(repo, "commit", "-q", "-m", "merged work")
+    _sh(repo, "push", "-q", "-u", "origin", BRANCH)
+    return repo, origin, _sh(repo, "rev-parse", "HEAD")
 
 
-def test_no_prune_without_origin_or_checkout(monkeypatch, tmp_path):
-    _patch(monkeypatch)
-    root = _git_checkout(tmp_path)
-    synced: list[str] = []
-    monkeypatch.setattr(pr_merge, "origin_url", lambda r: "")
-    monkeypatch.setattr(gitops, "sync_tracking_ref", lambda r, b: synced.append(b) or False)
+def _patch_host(monkeypatch, origin, head_sha: str) -> list[tuple[str, str]]:
+    """Fake GitHub whose DELETE really deletes the branch on the bare ``origin``."""
+    pr = _pr()
+    pr["head"]["sha"] = head_sha
+    calls = _patch(monkeypatch, pr=pr)
+    api = gitops._gh_api
+
+    def _api(method, url, token, payload=None, accept=None):
+        if method == "DELETE":
+            _sh(origin, "update-ref", "-d", f"refs/heads/{BRANCH}")
+        return api(method, url, token, payload, accept)
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    return calls
+
+
+def _refs(repo) -> str:
+    return _sh(repo, "for-each-ref", f"refs/heads/{BRANCH}", f"refs/remotes/origin/{BRANCH}")
+
+
+def test_merge_removes_the_local_branch_so_a_refeed_starts_from_the_base(monkeypatch, tmp_path):
+    """Issue #558/#323: the shared repo keeps neither the local branch nor its tracking ref; the git step of the next
+    feed starts the work branch from the base instead of continuing the merged one."""
+    repo, origin, head = _server_repo(tmp_path)
+    _patch_host(monkeypatch, origin, head)
+
+    res = _run(ctx={"workdir": str(repo)})
+
+    assert res["ok"] is True and t("steps.pr_merge.branch_deleted", branch=BRANCH) in res["summary"]
+    assert _refs(repo) == ""
+    assert _sh(repo, "rev-parse", "HEAD") == head  # this worktree was detached, its files untouched
+    assert (repo / "work.txt").exists()
+    _sh(repo, "checkout", "-q", "main")
+    refeed = {"project": "p", "loop": "l", "run_id": "r2", "workdir": str(repo)}
+    git._step_git(refeed, {"branch": BRANCH, "base": "main"})
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+
+
+def test_subpath_workdir_still_cleans_the_repo(monkeypatch, tmp_path):
+    repo, origin, head = _server_repo(tmp_path)
+    _patch_host(monkeypatch, origin, head)
+
+    assert _run(ctx={"workdir": str(repo / "sub")})["ok"] is True
+    assert _refs(repo) == ""
+
+
+def test_a_branch_pushed_again_since_the_merge_is_kept(monkeypatch, tmp_path):
+    repo, origin, _head = _server_repo(tmp_path)
+    calls = _patch_host(monkeypatch, origin, "b" * 40)  # the merged head is not the branch's head any more
+
+    res = _run(ctx={"workdir": str(repo)})
+
+    assert res["ok"] is True
+    assert all(method != "DELETE" for method, _ in calls)
+    moved = t("steps.pr_merge.branch_kept", branch=BRANCH, detail=t("steps.pr_merge.branch_moved"))
+    assert moved in res["summary"]
+    assert _refs(repo) != ""
+
+
+def test_failed_local_deletion_is_its_own_warning(monkeypatch, tmp_path):
+    """The host branch is gone (reported so); a local branch checked out in another worktree only warns."""
+    repo, origin, head = _server_repo(tmp_path)
+    _sh(repo, "checkout", "-q", "--detach")
+    _sh(repo, "worktree", "add", "-q", str(tmp_path / "other"), BRANCH)
+    _patch_host(monkeypatch, origin, head)
+    emitted: list[str] = []
+
+    res = _run(ctx={"workdir": str(repo)}, emitted=emitted)
+
+    assert res["ok"] is True
+    assert t("steps.pr_merge.branch_deleted", branch=BRANCH) in res["summary"]
+    kept = t("steps.pr_merge.local_branch_kept", branch=BRANCH, detail="")
+    assert kept in res["summary"] and any(kept in line for line in emitted)
+    assert _sh(repo, "for-each-ref", f"refs/remotes/origin/{BRANCH}") == ""  # the tracking ref is pruned anyway
+
+
+def test_no_local_cleanup_without_origin_or_checkout(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch)
+    root = tmp_path / "plain"
+    _sh(tmp_path, "init", "-q", str(root))
+    monkeypatch.setattr(gitops, "sync_tracking_ref", lambda r, b: pytest.fail("no origin: nothing to sync"))
     assert _run(ctx={"workdir": str(root)})["ok"] is True
     assert _run(ctx={"workdir": str(tmp_path / "missing")})["ok"] is True
-    assert synced == []
-
-
-def test_failed_prune_is_a_warning(monkeypatch, tmp_path):
-    _patch(monkeypatch)
-    root = _git_checkout(tmp_path)
-
-    def _boom(r, b):
-        raise GitError("git update-ref -d failed", "")
-
-    monkeypatch.setattr(pr_merge, "origin_url", lambda r: "https://github.com/o/r.git")
-    monkeypatch.setattr(gitops, "sync_tracking_ref", _boom)
-    res = _run(ctx={"workdir": str(root)})
-    assert res["ok"] is True
-    assert t("steps.pr_merge.branch_kept", branch=BRANCH, detail="git update-ref -d failed") in res["summary"]
+    assert [method for method, _ in calls].count("DELETE") == 2

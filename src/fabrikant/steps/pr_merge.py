@@ -57,12 +57,12 @@ merged with the latest base) and the queue's merge method applies (a different `
 - `never`: merge directly; a merge-queue refusal is an `environment` failure that says so.
 
 `delete_branch` (default `true`, issue #558): once the step confirms the merge (direct, or the queue reports it merged),
-it deletes the run's work branch (`branch` in the context) on the host and prunes the server repo's stale
-`origin/<branch>` tracking ref, so a later feed of the same issue starts fresh from the base instead of continuing
-the merged branch (issue #323). Only a branch that is the PR's head in the same repository is deleted; a failed
-deletion is a warning, never a failed step (the merge happened). A PR only queued is merged later by the host, so its
-branch is left to the host (GitHub: `delete_branch_on_merge`). Failed runs never reach this, so their branches stay
-as the checkpoint-recovery source.
+it deletes the run's work branch (`branch` in the context) on the host, and in the server repo the local branch and
+its stale `origin/<branch>` tracking ref, so a later feed of the same issue starts fresh from the base instead of
+continuing the merged branch (issue #323). Only a branch that is the PR's head in the same repository, and not pushed
+again since the merge, is deleted; a failed deletion is a warning, never a failed step (the merge happened). A PR only
+queued is merged later by the host, so its branch is left to the host (GitHub: `delete_branch_on_merge`). Failed runs
+never reach this, so their branches stay as the checkpoint-recovery source.
 """
 
 from __future__ import annotations
@@ -348,34 +348,45 @@ def _merge(
 
 
 def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int, emit: Emit) -> str:
-    """After a confirmed merge: delete the run's work branch on the host and prune its tracking ref (issue #558).
+    """After a confirmed merge: delete the run's work branch on the host and in the server repo (issue #558).
 
     Returns a note for the summary ("" = nothing to delete). Only the run's ``branch`` is deleted, and only when it
-    is the merged PR's head in this repository (never a fork's branch, never another PR's). Failures are warnings."""
+    is the merged PR's head in this repository (never a fork's branch, never another PR's) and — with a checkout to
+    ask origin through — still at the merged head (a branch pushed again since is kept). The local branch and its
+    tracking ref go too (:func:`~fabrikant.gitops.drop_merged_branch`). Failures are warnings."""
     branch = str(ctx.get("branch") or "").strip()
     if not branch:
         return ""
+    root = _checkout_root(ctx)
     try:
         pr = provider.get_pr(repo, pr_number)
         if pr.head_ref != branch or not pr.same_repository:
             return ""
+        if root is not None and gitops.remote_branch_head(root, branch) not in (None, pr.head_sha):
+            return _warn(emit, t("steps.pr_merge.branch_kept", branch=branch, detail=t("steps.pr_merge.branch_moved")))
         provider.delete_branch(repo, branch)
-        _prune_tracking_ref(ctx, branch)
     except (*_HOST_ERRORS, GitError) as e:
-        note = t("steps.pr_merge.branch_kept", branch=branch, detail=str(e)[:300])
-        emit(f"  ⚠ {note}")
-        return f" ({note})"
-    return f" ({t('steps.pr_merge.branch_deleted', branch=branch)})"
+        return _warn(emit, t("steps.pr_merge.branch_kept", branch=branch, detail=str(e)[:300]))
+    note = f" ({t('steps.pr_merge.branch_deleted', branch=branch)})"
+    if root is not None:
+        try:
+            gitops.drop_merged_branch(root, branch)
+        except GitError as e:
+            note += _warn(emit, t("steps.pr_merge.local_branch_kept", branch=branch, detail=str(e)[:300]))
+    return note
 
 
-def _prune_tracking_ref(ctx: dict, branch: str) -> None:
-    """Drop the run checkout's ``origin/<branch>`` once origin no longer has it (a checkout without origin: no-op)."""
+def _warn(emit: Emit, note: str) -> str:
+    """Emit ``note`` as a warning; returns it as a summary suffix."""
+    emit(f"  ⚠ {note}")
+    return f" ({note})"
+
+
+def _checkout_root(ctx: dict) -> Path | None:
+    """Top of the run's git checkout with an ``origin`` remote (the workdir may be a subpath of it); None without."""
     workdir = str(ctx.get("workdir") or "")
-    root = Path(workdir)
-    if not workdir or not (root / ".git").exists() or not origin_url(root):
-        return
-    with gitops.repo_lock(root):  # shared repo: not parallel to worktree add (issue #460)
-        gitops.sync_tracking_ref(root, branch)
+    top = gitops.repo_toplevel(Path(workdir)) if workdir else None
+    return top if top is not None and origin_url(top) else None
 
 
 def _merge_directly(

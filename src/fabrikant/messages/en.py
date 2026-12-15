@@ -776,6 +776,8 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.queue_no_update_branch": "update_branch skipped: the merge queue tests the PR merged with the latest base",
     "steps.pr_merge.branch_deleted": "work branch {branch} deleted",
     "steps.pr_merge.branch_kept": "work branch {branch} not deleted: {detail}",
+    "steps.pr_merge.branch_moved": "the branch moved on since the merge",
+    "steps.pr_merge.local_branch_kept": "local branch {branch} not removed: {detail}",
     "steps.pr_review.comment_verdict": "Verdict: {verdict}",
     "steps.pr_review.verdict_approved": "approved",
     "steps.pr_review.verdict_changes_requested": "changes requested",
