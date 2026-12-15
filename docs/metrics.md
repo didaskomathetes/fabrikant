@@ -52,6 +52,9 @@ failure share and tokens per `backend`/`model`.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the proxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total`. Per family the first 100 distinct hosts keep their own label, further ones are summed as `other`; denied hosts have their own quota |
+| `fabrikant_egress_max_clients_refused_total` | counter | — | clients the proxy refused because `MaxClients` connections were open (`FABRIKANT_EGRESS_MAX_CLIENTS`); a rising value means sandboxed steps stall ([operations](operations.md#proxy-connection-cap)) |
+| `fabrikant_egress_idle_timeouts_total` | counter | — | connections the proxy closed after the idle timeout (`FABRIKANT_EGRESS_IDLE_TIMEOUT`) |
+| `fabrikant_egress_connection_seconds` | histogram | — | lifetime of relayed client connections, from the accept and close lines of the proxy log (connections closed without a close line, e.g. refused ones, are not observed). The share above a candidate idle timeout bounds what that timeout could cut |
 | `fabrikant_egress_denied_total` | counter | `host` | requests the allowlist refused, per host (injection signal, cf. ADR 0051); own 100-host label quota. Derived from the current proxy log, so rotation/truncation shows as a counter reset |
 
 **No bytes per host yet:** the proxy log has no transfer sizes (ADR 0088, #284). The counts are

@@ -43,6 +43,12 @@ exhausted the proxy refuses new connections and such steps stall without output 
 the value when steps fetch dependencies in parallel; like the allowlist it is hashed into the pod annotation, so
 `helm upgrade` restarts the proxy with the new cap.
 
+**Idle timeout.** `egressProxy.idleTimeout` (default 600 s, tinyproxy `Timeout`) closes a connection that moved no
+data for that long; until then it holds a `maxClients` slot. Agent sessions stream from the LLM APIs through the
+proxy, so a value below the longest quiet gap of such a stream cuts the session. In the measurements behind #561
+the default never fired and the slots ran out from parallel downloads instead: raise `maxClients` first, and watch
+`fabrikant_egress_idle_timeouts_total` and `fabrikant_egress_connection_seconds` before lowering this.
+
 ## Requirements
 
 - Kubernetes 1.30 or later.

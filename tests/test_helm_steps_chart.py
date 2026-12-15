@@ -371,3 +371,20 @@ def test_private_hosts_reject_invalid_entries(needs_helm, tmp_path):
     for name, entry in bad.items():
         result = _render_raw({"egressProxy": {"privateHosts": [entry]}}, tmp_path)
         assert result.returncode != 0, f"{name} must be rejected"
+
+
+def test_proxy_init_container_carries_the_idle_timeout(needs_helm):
+    """``egressProxy.idleTimeout`` reaches both proxies' init containers as ``FABRIKANT_EGRESS_IDLE_TIMEOUT``
+    (default 600 = the former hardcoded value)."""
+
+    def _idle(args: tuple[str, ...], deployment: str) -> str:
+        spec = _by_name(_render(*args), "Deployment")[deployment]["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in spec["initContainers"][0]["env"]}
+        return env["FABRIKANT_EGRESS_IDLE_TIMEOUT"]
+
+    agent = "steps-fabrikant-steps-egress-proxy"
+    assert _idle((), agent) == "600"
+    assert _idle(("--set", "egressProxy.idleTimeout=180"), agent) == "180"
+    chat = "steps-fabrikant-steps-chat-egress-proxy"
+    assert _idle(tuple(CHAT), chat) == "600"
+    assert _idle((*CHAT, "--set", "egressProxy.idleTimeout=180"), chat) == "180"

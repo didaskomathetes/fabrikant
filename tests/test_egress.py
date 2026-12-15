@@ -645,7 +645,8 @@ def test_render_prometheus_egress_counts_hosts(tmp_path):
     assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
     assert 'fabrikant_egress_denied_total{host="169.254.169.254"} 1' in text
     # Leere Exportlage: HELP/TYPE ohne Samples.
-    assert egress.render_prometheus([]).count("# HELP") == 2
+    # requests, denied, max-clients refusals, idle timeouts, connection lifetimes
+    assert egress.render_prometheus([]).count("# HELP") == 5
     assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
 
 
@@ -734,3 +735,94 @@ def test_render_prometheus_streams_the_log(tmp_path, monkeypatch):
 
     monkeypatch.setattr(type(log), "read_text", _no_read_text)
     assert 'fabrikant_egress_requests_total{host="a.org"} 1' in egress.render_prometheus([log])
+
+
+def test_render_proxy_config_idle_timeout_from_cfg():
+    """The idle timeout is parameterized (``IDLE_TIMEOUT_VAR`` / chart ``egressProxy.idleTimeout``), default 600."""
+    default = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",)))
+    assert f"Timeout {egress.DEFAULT_IDLE_TIMEOUT}\n" in default
+    custom = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",), idle_timeout=180))
+    assert "Timeout 180\n" in custom and f"Timeout {egress.DEFAULT_IDLE_TIMEOUT}\n" not in custom
+
+
+def test_from_env_reads_idle_timeout(monkeypatch):
+    monkeypatch.setenv(egress.IDLE_TIMEOUT_VAR, "180")
+    assert egress.EgressConfig.from_env().idle_timeout == 180
+    monkeypatch.delenv(egress.IDLE_TIMEOUT_VAR)
+    assert egress.EgressConfig.from_env().idle_timeout == egress.DEFAULT_IDLE_TIMEOUT
+
+
+@pytest.mark.parametrize("raw", ["soon", "0", "-5", str(egress.IDLE_TIMEOUT_LIMIT + 1), "1.5"])
+def test_idle_timeout_validation(raw):
+    assert egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: " 90 "}) == 90
+    assert egress.idle_timeout_from_env({}) == egress.DEFAULT_IDLE_TIMEOUT
+    with pytest.raises(RuntimeError, match=egress.IDLE_TIMEOUT_VAR):
+        egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: raw})
+
+
+def _lifecycle_line(level: str, stamp: str, msg: str) -> str:
+    return f"{level:<9} {stamp} [1]: {msg}"
+
+
+def test_parse_egress_counts_connection_lifecycle():
+    lines = [
+        _lifecycle_line("CONNECT", "Dec 15 10:00:00.000", "Connect (file descriptor 5): 172.28.0.2"),
+        _lifecycle_line("CONNECT", "Dec 15 10:00:00.100", "Connect (file descriptor 6): 172.28.0.2"),
+        _lifecycle_line(
+            "INFO", "Dec 15 10:00:00.400", "Closed connection between local client (fd:5) and remote client (fd:7)"
+        ),
+        # fd 6 is accepted again without a close line (refused request): the older connection is dropped.
+        _lifecycle_line("CONNECT", "Dec 15 10:00:01.000", "Connect (file descriptor 6): 172.28.0.2"),
+        _lifecycle_line(
+            "INFO", "Dec 15 10:02:01.000", "Closed connection between local client (fd:6) and remote client (fd:8)"
+        ),
+        _lifecycle_line(
+            "WARNING", "Dec 15 10:02:02.000", "Maximum number of connections reached. Refusing new connections."
+        ),
+        _lifecycle_line(
+            "WARNING", "Dec 15 10:02:02.100", "Maximum number of connections reached. Refusing new connections."
+        ),
+        _lifecycle_line("INFO", "Dec 15 10:12:02.000", "Idle Timeout (after poll)"),
+        # A close without an accept, and an accept the proxy restart drops: neither is observed.
+        _lifecycle_line(
+            "INFO", "Dec 15 10:13:00.000", "Closed connection between local client (fd:9) and remote client (fd:10)"
+        ),
+        _lifecycle_line("CONNECT", "Dec 15 10:14:00.000", "Connect (file descriptor 11): 172.28.0.2"),
+        _lifecycle_line("NOTICE", "Dec 15 10:15:00.000", "Initializing tinyproxy ..."),
+        _lifecycle_line(
+            "INFO", "Dec 15 10:16:00.000", "Closed connection between local client (fd:11) and remote client (fd:12)"
+        ),
+        # Across the new year: the log has no year.
+        _lifecycle_line("CONNECT", "Dec 31 23:59:59.000", "Connect (file descriptor 13): 172.28.0.2"),
+        _lifecycle_line(
+            "INFO", "Jan 01 00:00:09.000", "Closed connection between local client (fd:13) and remote client (fd:14)"
+        ),
+        "Connect (file descriptor 15): no timestamp",
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.max_clients_refused == 2
+    assert counts.idle_timeouts == 1
+    text = counts.connection_seconds.render()
+    assert "fabrikant_egress_connection_seconds_count{} 3" in text
+    assert 'fabrikant_egress_connection_seconds_bucket{le="0.5"} 1' in text  # 0.4 s
+    assert 'fabrikant_egress_connection_seconds_bucket{le="15.0"} 2' in text  # + 10 s across the year
+    assert 'fabrikant_egress_connection_seconds_bucket{le="120.0"} 3' in text  # + 120 s
+    assert "fabrikant_egress_connection_seconds_sum{} 130.4" in text
+
+
+def test_render_prometheus_lifecycle_families_add_up_over_logs(tmp_path):
+    agent, chat = tmp_path / "a.log", tmp_path / "c.log"
+    accept = _lifecycle_line("CONNECT", "Dec 15 10:00:00.000", "Connect (file descriptor 5): 172.28.0.2")
+    close = _lifecycle_line(
+        "INFO", "Dec 15 10:00:02.000", "Closed connection between local client (fd:5) and remote client (fd:6)"
+    )
+    full = _lifecycle_line(
+        "WARNING", "Dec 15 10:00:03.000", "Maximum number of connections reached. Refusing new connections."
+    )
+    agent.write_text("\n".join([accept, close, full]) + "\n")
+    chat.write_text("\n".join([accept, close, full, full]) + "\n")
+    text = egress.render_prometheus([agent, chat])
+    assert "fabrikant_egress_max_clients_refused_total{} 3" in text
+    assert "fabrikant_egress_idle_timeouts_total{} 0" in text
+    assert "fabrikant_egress_connection_seconds_count{} 2" in text
+    assert "# TYPE fabrikant_egress_connection_seconds histogram" in egress.render_prometheus([])

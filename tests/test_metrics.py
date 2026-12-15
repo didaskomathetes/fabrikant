@@ -327,3 +327,18 @@ def test_histogram_render_is_isolated_from_concurrent_observe():
     assert 'race_seconds_bucket{le="1.0"} 1' in text
     assert 'race_seconds_bucket{le="+Inf"} 1' in text
     assert "race_seconds_count{} 1" in text
+
+
+def test_histogram_merge_adds_observations_and_refuses_other_shapes():
+    a = metrics.Histogram("fabrikant_test_merge_seconds", "h", ["k"], (1.0, 10.0))
+    b = metrics.Histogram("fabrikant_test_merge_seconds", "h", ["k"], (1.0, 10.0))
+    a.observe(0.5, k="x")
+    b.observe(5.0, k="x")
+    b.observe(20.0, k="y")
+    a.merge(b)
+    text = a.render()
+    assert 'fabrikant_test_merge_seconds_bucket{k="x",le="10.0"} 2' in text
+    assert 'fabrikant_test_merge_seconds_count{k="y"} 1' in text
+    assert 'fabrikant_test_merge_seconds_sum{k="x"} 5.5' in text
+    with pytest.raises(ValueError):
+        a.merge(metrics.Histogram("fabrikant_test_merge_seconds", "h", ["k"], (2.0,)))

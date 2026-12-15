@@ -5,7 +5,9 @@ the filter rules come from the same rendering as the Docker sandbox (:mod:`fabri
 not repeated in templates. The allowlist is read from ``FABRIKANT_EGRESS_ALLOWLIST`` (built-in domains
 included), which the chart fills from its one value ``egressProxy.allowlist``. An invalid entry fails the pod.
 The connection cap ``MaxClients`` is read from ``FABRIKANT_EGRESS_MAX_CLIENTS`` (the chart's
-``egressProxy.maxClients``; default :data:`fabrikant.egress.DEFAULT_MAX_CLIENTS`).
+``egressProxy.maxClients``; default :data:`fabrikant.egress.DEFAULT_MAX_CLIENTS`), the idle timeout ``Timeout``
+from ``FABRIKANT_EGRESS_IDLE_TIMEOUT`` (``egressProxy.idleTimeout``; default
+:data:`fabrikant.egress.DEFAULT_IDLE_TIMEOUT`).
 Needs no Kubernetes library.
 
 ``--profile chat`` renders the chat egress proxy (ADR 0078 "Chat copilot"): the chat CLIs' API hosts, the host of
@@ -26,6 +28,7 @@ def write(directory: Path, profile: egress.ProxyProfile = egress.AGENT_PROFILE) 
         allowlist=tuple(egress.load_allowlist(profile=profile)),
         conf_dir=directory,
         max_clients=egress.max_clients_from_env(),
+        idle_timeout=egress.idle_timeout_from_env(),
     )
     directory.mkdir(parents=True, exist_ok=True)
     (directory / Path(egress.CONF_PATH).name).write_text(

@@ -129,6 +129,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_IMAGE` | tinyproxy, pinned by digest | Image of the egress proxy |
 | `FABRIKANT_EGRESS_SUBNET` | `172.27.0.0/16` | Subnet of the egress network |
 | `FABRIKANT_EGRESS_MAX_CLIENTS` | `50` | Maximum concurrent client connections of the egress proxy (tinyproxy MaxClients) |
+| `FABRIKANT_EGRESS_IDLE_TIMEOUT` | `600` | Seconds an egress proxy connection may stay idle before it is closed (tinyproxy Timeout) |
 | `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
 | `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |

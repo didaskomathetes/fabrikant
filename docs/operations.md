@@ -90,6 +90,19 @@ parallel (e.g. `uv` resolving packages, ~20 connections per sync) share this cap
 connections. When it is exhausted the proxy refuses new connections and the affected step stalls without output
 until its step timeout — a step that times out while idle is the signature. Raise the value (and restart the
 proxy via `helm upgrade` / `fabrikant egress start`) when steps fetch dependencies in parallel.
+`fabrikant_egress_max_clients_refused_total` ([metrics](metrics.md)) counts the refused clients.
+
+### Proxy idle timeout
+
+`egressProxy.idleTimeout` (Kubernetes, default 600 s) / `FABRIKANT_EGRESS_IDLE_TIMEOUT` (Docker) sets tinyproxy's
+`Timeout`: a connection that moves no data in either direction for that long is closed, and until then it holds a
+connection slot. It applies to proxy connections only, not to step timeouts or agent session limits. Agent sessions
+stream from the LLM APIs through the proxy, so a value below the longest quiet gap of such a stream cuts live
+sessions. Measured on a local installation (#561: 20 000 connections over 8 days): half the connections lived under
+0.3 s, 99 % under 81 s, the 600 s timeout never fired, and the 633 refused clients came from bursts of parallel
+downloads — raise `MaxClients` for that. Before lowering the timeout, check `fabrikant_egress_idle_timeouts_total`
+and the `fabrikant_egress_connection_seconds` histogram. `fabrikant egress start` keeps a running proxy: run
+`fabrikant egress stop` first so a changed value takes effect.
 
 ## Worker pool
 

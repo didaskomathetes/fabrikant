@@ -306,3 +306,19 @@ def test_netcheck_knows_the_mcp_path_without_importing_it():
     seen = []
     netcheck.mcp_reachable(("p", 1), "http://mcp:8766/", lambda proxy, url: seen.append(url) or "")
     assert seen == ["http://mcp:8766/api/chat/mcp"]
+
+
+def test_proxy_config_reads_the_idle_timeout_env(tmp_path, monkeypatch):
+    """The init container renders ``Timeout`` from ``FABRIKANT_EGRESS_IDLE_TIMEOUT`` (chart
+    ``egressProxy.idleTimeout``); an invalid value fails the pod."""
+    from fabrikant import egress
+    from fabrikant.k8s import proxyconfig
+
+    monkeypatch.setenv("FABRIKANT_EGRESS_ALLOWLIST", "example.org")
+    monkeypatch.setenv(egress.IDLE_TIMEOUT_VAR, "180")
+    assert proxyconfig.main([str(tmp_path / "conf")]) == 0
+    assert "Timeout 180\n" in (tmp_path / "conf" / "tinyproxy.conf").read_text()
+
+    monkeypatch.setenv(egress.IDLE_TIMEOUT_VAR, "0")
+    with pytest.raises(RuntimeError, match=egress.IDLE_TIMEOUT_VAR):
+        proxyconfig.main([str(tmp_path / "conf2")])
