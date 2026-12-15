@@ -717,3 +717,25 @@ def test_parse_tool_calls_tolerates_malformed_events():
     calls = parse_tool_calls("not json\n[1]\n" + out)
     assert calls[0] == {"tool": "bash", "input": {}}
     assert len(calls[1]["input"]["command"]) == TOOL_ARG_MAX + 1  # capped + "…"
+
+
+def test_parse_partial_exposes_tools_and_deltas_while_running():
+    """Live view (ADR 0088): started tool calls and streamed deltas are visible
+    before the terminating `result` event (which the terminal parse requires)."""
+    out = _jsonl(
+        [
+            {"type": "session.start", "data": {"sessionId": "x"}},
+            {
+                "type": "tool.execution_start",
+                "data": {"toolCallId": "1", "toolName": "bash", "arguments": {"command": "ls"}},
+            },
+            {"type": "assistant.message_delta", "data": {"deltaContent": "hel"}},
+            {"type": "assistant.message_delta", "data": {"deltaContent": "lo"}},
+        ]
+    )
+    partial = CopilotBackend()._parse_partial(out, "")
+    assert partial["text"] == "hello"
+    assert partial["tools"] == ["bash"] and partial["tool_calls"][0]["tool"] == "bash"
+    assert partial["tokens"] == {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    # The terminal parse still rejects the truncated stream (no result event).
+    assert CopilotBackend._extract_result(out) == ("", False)

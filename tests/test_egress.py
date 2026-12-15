@@ -569,3 +569,141 @@ def test_annotate_proxy_refusal_appends_the_hint_only_on_a_refusal():
     annotated = egress.annotate_proxy_refusal("ERR_PROXY_TUNNEL: 403 Filtered", "llm.example")
     assert annotated.startswith("ERR_PROXY_TUNNEL: 403 Filtered\n")
     assert "llm.example" in annotated and egress.ALLOWLIST_VAR in annotated
+
+
+def test_parse_egress_counts_per_host():
+    counts = egress.parse_egress_counts(_LOG)
+    # Refused CONNECTs also emit a Request line: they count only as denied,
+    # never as proxied requests — only the established github.com request remains.
+    assert counts.requests == {"github.com": 1}
+    assert counts.denied == {"example.org": 1, "169.254.169.254": 1}
+
+
+def test_parse_egress_counts_subtracts_denied_per_host():
+    lines = [
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.030 [1]: Request (file descriptor 6): CONNECT example.org:443 HTTP/1.1",
+        'NOTICE    Nov 07 22:51:04.031 [1]: Proxying refused on filtered domain "EXAMPLE.org"',
+        "CONNECT   Nov 07 22:51:04.032 [1]: Request (file descriptor 7): GET http://blocked.example/ HTTP/1.1",
+        'NOTICE    Nov 07 22:51:04.033 [1]: Proxying refused on filtered domain "blocked.example"',
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.requests == {"example.org": 1}  # 2 attempts − 1 refused; blocked.example drops out entirely
+    assert counts.denied == {"example.org": 1, "blocked.example": 1}
+
+
+def test_parse_egress_counts_sanitizes_target_and_skips_garbage():
+    lines = [
+        "garbage",
+        # Ziel kommt vom Agenten (untrusted): Steuerzeichen raus, Kleinschreibung.
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT EVIL\x1b.ORG:443 HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http://EXAMPLE.com:8080/a?b=1 HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT host-no-port HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http:///path HTTP/1.1",  # kein Host
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.requests == {"evil.org": 1, "example.com": 1, "host-no-port": 1}
+    assert counts.denied == {}
+
+
+def test_render_prometheus_egress_counts_hosts(tmp_path):
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("\n".join(_LOG) + "\n")
+    text = egress.render_prometheus([tmp_path / "fehlt.log", log])  # fehlendes Log wird übersprungen
+    assert "# TYPE fabrikant_egress_requests_total counter" in text
+    assert 'fabrikant_egress_requests_total{host="github.com"} 1' in text
+    # Refused hosts are proxied requests never: only denied entries, no request series.
+    assert 'fabrikant_egress_requests_total{host="169.254.169.254"}' not in text
+    assert 'fabrikant_egress_requests_total{host="example.org"}' not in text
+    assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
+    assert 'fabrikant_egress_denied_total{host="169.254.169.254"} 1' in text
+    # Leere Exportlage: HELP/TYPE ohne Samples.
+    assert egress.render_prometheus([]).count("# HELP") == 2
+    assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
+
+
+def test_render_prometheus_egress_skips_unreadable_log(tmp_path):
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("x\n")
+    log.chmod(0)
+    if os.access(log, os.R_OK):  # root liest trotzdem
+        pytest.skip("läuft als root")
+    assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([log])
+
+
+def test_egress_prometheus_text_cached_within_ttl(tmp_path, monkeypatch):
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("\n".join(_LOG) + "\n")
+    monkeypatch.setattr(egress, "_default_log_paths", lambda: [log])
+    egress.reset_prometheus_cache()
+    first = egress.prometheus_text()
+    log.write_text("\n".join(_LOG + _LOG) + "\n")
+    assert egress.prometheus_text() == first  # TTL-Cache
+    egress.reset_prometheus_cache()
+    assert 'fabrikant_egress_requests_total{host="github.com"} 2' in egress.prometheus_text()
+    monkeypatch.setattr(egress, "PROMETHEUS_CACHE_TTL_S", 0.0)  # abgelaufener Cache → neu gelesen
+    log.write_text("\n".join(_LOG * 3) + "\n")
+    assert 'fabrikant_egress_requests_total{host="github.com"} 3' in egress.prometheus_text()
+    egress.reset_prometheus_cache()
+
+
+def test_default_log_paths_cover_both_profiles(runs_dir):
+    paths = egress._default_log_paths()
+    assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]
+    assert paths[0].parent.parent.name == "egress" and paths[1].parent.parent.name == "egress-chat"
+
+
+def test_default_log_paths_ignore_broken_egress_env(runs_dir, monkeypatch):
+    """A misconfigured egress env must not break the log-path derivation (and thus /api/metrics)."""
+    monkeypatch.setenv(egress.PORT_VAR, "kaputt")
+    monkeypatch.setenv(egress.CHAT_PORT_VAR, "kaputt")
+    monkeypatch.setenv(egress.ALLOWLIST_FILE_VAR, "/nonexistent/allowlist.txt")
+    paths = egress._default_log_paths()
+    assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]
+    assert paths[0].parent.parent.name == "egress" and paths[1].parent.parent.name == "egress-chat"
+
+
+def test_render_prometheus_egress_caps_host_labels(tmp_path, monkeypatch):
+    """Untrusted hosts beyond the limit share one series; a labelled host keeps its label."""
+    egress.reset_prometheus_cache()
+    monkeypatch.setattr(egress, "EGRESS_HOST_LABEL_LIMIT", 2)
+    line = "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT {}:443 HTTP/1.1"
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("".join(line.format(h) + "\n" for h in ("a.org", "b.org", "c.org", "d.org")))
+    text = egress.render_prometheus([log])
+    assert 'fabrikant_egress_requests_total{host="a.org"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="other"} 2' in text
+    assert "c.org" not in text
+    log.write_text(line.format("z.org") + "\n" + line.format("b.org") + "\n")
+    text = egress.render_prometheus([log])
+    assert 'fabrikant_egress_requests_total{host="b.org"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="other"} 1' in text
+    egress.reset_prometheus_cache()
+
+
+def test_render_prometheus_denied_hosts_have_their_own_label_quota(tmp_path, monkeypatch):
+    """Request hosts must not crowd denied hosts into `other`: denied (the injection signal) keep labels."""
+    egress.reset_prometheus_cache()
+    monkeypatch.setattr(egress, "EGRESS_HOST_LABEL_LIMIT", 2)
+    line = "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT {}:443 HTTP/1.1"
+    refused = 'NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "{}"'
+    log = tmp_path / "tinyproxy.log"
+    log.write_text(
+        "".join(line.format(h) + "\n" for h in ("a.org", "b.org", "c.org")) + refused.format("evil.org") + "\n"
+    )
+    text = egress.render_prometheus([log])
+    assert 'fabrikant_egress_denied_total{host="evil.org"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="other"} 1' in text
+    egress.reset_prometheus_cache()
+
+
+def test_render_prometheus_streams_the_log(tmp_path, monkeypatch):
+    """The proxy log is parsed line by line, never read whole into memory."""
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT a.org:443 HTTP/1.1\n")
+
+    def _no_read_text(*a, **k):
+        raise AssertionError("read_text loads the whole log")
+
+    monkeypatch.setattr(type(log), "read_text", _no_read_text)
+    assert 'fabrikant_egress_requests_total{host="a.org"} 1' in egress.render_prometheus([log])

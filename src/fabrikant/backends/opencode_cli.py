@@ -459,6 +459,19 @@ class OpenCodeCliBackend(OneShotCliBackend):
             return reported
         return self._resolved_target().list_price(TokenCounts.from_poll(tokens)) or 0.0
 
+    def _parse_partial(self, out: str, err: str) -> dict:
+        """Live view: text parts, tool parts and per-`step-finish` token sums so far."""
+        text, tokens, reported, tools, _error, step_finishes = parse_events(out)
+        return {
+            "text": text,
+            "tokens": tokens,
+            "cost": self._cost(reported, tokens),
+            "tools": tools,
+            "tool_calls": parse_tool_calls(out),
+            "step_finishes": step_finishes,
+            "model_calls": len(step_finishes),
+        }
+
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         text, tokens, reported, tools, error, step_finishes = parse_events(out)
         cost = self._cost(reported, tokens)
