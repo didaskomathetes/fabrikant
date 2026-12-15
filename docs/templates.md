@@ -90,6 +90,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `test_pathspec` | **required** | git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages |
 | `lint_cmd` | **required** | lint command (check stage) |
 | `test_cmd` | **required** | test command; must fail after the intent stage and pass after the fix |
+| `intent_fail_rc` | `"1"` | exit codes of test_cmd that count as "the bug is reproduced" (a red test). |
 | `builder_model` | **required** | model of the intent, root-cause and fix agents (ADR 0022) |
 | `builder_variant` | `""` | opencode: model variant (reasoning effort); empty = model default |
 | `builder_backend` | `"claude_code"` | agent backend of the intent, root-cause and fix agents |

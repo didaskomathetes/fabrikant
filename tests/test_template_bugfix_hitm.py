@@ -14,7 +14,7 @@ import yaml
 from fabrikant import config
 from fabrikant.context import _substitute
 
-CTX = {"test_pathspec": "tests", "run_id": "r1", "issue_number": 7}
+CTX = {"test_pathspec": "tests", "run_id": "r1", "issue_number": 7, "intent_fail_rc": "1"}
 STEPS = {
     step["name"]: step
     for step in yaml.safe_load((config.PACKAGE_DIR / "templates" / "bugfix-hitm.loop.yaml").read_text())["loop"][
@@ -195,3 +195,32 @@ def test_show_fix_prints_the_whole_change_without_the_notes(repo):
     done = _step(repo, "show-fix")
     assert done.returncode == 0, done.stderr
     assert "+answer = 2" in done.stdout and "+x = 1" in done.stdout and "note-text" not in done.stdout
+
+
+def _intent_fails_with_rc(repo, rc: int, extra: dict) -> subprocess.CompletedProcess[str]:
+    _write(repo, "tests/test_answer.py", "def test_answer():\n    pass\n")
+    ctx = {"test_cmd": f"sh -c 'exit {rc}'", **extra}
+    return _sh(repo, _substitute(STEPS["intent-fails"]["cmd"], {**CTX, **ctx}))
+
+
+def test_intent_fails_counts_the_default_code_as_reproduced(repo):
+    done = _intent_fails_with_rc(repo, 1, {})
+    assert done.returncode == 0, done.stderr
+
+
+def test_intent_fails_rejects_a_code_outside_the_accepted_set(repo):
+    # A pytest crash/collection error (rc 2), not a red test.
+    done = _intent_fails_with_rc(repo, 2, {})
+    assert done.returncode == 1
+    assert "not in the accepted set" in done.stdout
+
+
+def test_intent_fails_accepts_operator_listed_codes(repo):
+    done = _intent_fails_with_rc(repo, 124, {"intent_fail_rc": "1 124"})
+    assert done.returncode == 0, done.stderr
+
+
+def test_intent_fails_passing_suite_is_not_a_reproduction(repo):
+    done = _intent_fails_with_rc(repo, 0, {})
+    assert done.returncode == 1
+    assert "not reproduced" in done.stdout

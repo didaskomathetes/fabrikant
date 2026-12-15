@@ -710,6 +710,7 @@
   "template/bugfix-hitm/builder_variant": {},
   "template/bugfix-hitm/commit_add": {},
   "template/bugfix-hitm/human_label": {},
+  "template/bugfix-hitm/intent_fail_rc": {},
   "template/bugfix-hitm/issue_label": {},
   "template/bugfix-hitm/lint_cmd": {"required": true},
   "template/bugfix-hitm/poll": {},

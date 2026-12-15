@@ -33,6 +33,9 @@ params:
   test_pathspec: null  # git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages
   lint_cmd: null  # lint command (check stage)
   test_cmd: null  # test command; must fail after the intent stage and pass after the fix
+  intent_fail_rc: "1"  # exit codes of test_cmd that count as "the bug is reproduced" (a red test).
+    # pytest: 1 (failures). An operator whose runner uses other codes (e.g. make exits 2 on a recipe
+    # failure) lists them here, space-separated; anything else is a crash/collection error, not a red test.
   builder_model: null  # model of the intent, root-cause and fix agents (ADR 0022)
   builder_variant: ""  # opencode: model variant (reasoning effort); empty = model default
   builder_backend: claude_code  # agent backend of the intent, root-cause and fix agents
@@ -128,6 +131,10 @@ loop:
         case $rc in
           0) echo "the test suite passes: the bug is not reproduced"; exit 1 ;;
           126|127) exit $rc ;;  # command not found/not executable: an environment problem, not a red test
+        esac
+        case " {intent_fail_rc} " in
+          *" $rc "*) ;;  # an accepted red-test code: the bug is reproduced
+          *) echo "the test command exited $rc — not in the accepted set {intent_fail_rc}: a crash, collection error or timeout, not a red test"; exit 1 ;;
         esac
     - name: show-test
       type: shell
