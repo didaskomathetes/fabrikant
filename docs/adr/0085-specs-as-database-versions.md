@@ -137,9 +137,10 @@ Not decided. Each has a recommendation.
    and `operator` (`viewer` stays read-only); no further roles (no privacy role, ADR 0089), and finer ones only when
    a need shows. The list of what ships when is the GitHub milestones (0.4.0 exists) plus `docs/roadmap.md`, not a new
    document; #482 and #483 still need the 0.4.0 milestone, and breaking changes are marked in the milestone.
-   Egress scopes (the egress ADR proposed in PR #539) are not planned for 0.4.0: it replaces the proxy, moves the
-   allowlist into the database and needs the project id (#478) and a credentials design (#477), so it is more than
-   added rules; its version is decided with the ADR.
+   Egress scopes and the proxy replacement (the egress ADR proposed in PR #539) are planned for 0.4.x, not 0.4.0
+   (decided 2026-12-15): the metrics need a client-aware proxy, but the change needs the project id (#478), a
+   credentials design (#477) and a Squid reconfigure test first. Until then the metrics PR (#540) reports egress
+   at subnet level.
    Decided (2026-12-15): the Kubernetes orchestrator job (ADR 0075 stage 2, #114) works in 0.4.0, so the per-run spec
    snapshot (#522) ships in 0.4.0 as an interim measure and the version tables of this ADR replace it in 1.0.0; its
    `restore_snapshot` part carries over. #531 (pause state and branch overrides into the store) ships in 0.4.0 and is
