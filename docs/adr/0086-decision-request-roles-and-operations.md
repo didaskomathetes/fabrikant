@@ -92,9 +92,11 @@ Not decided. Each has a recommendation.
    for every `egress_change` operation (`reactivate` widens access) and for `erase` (`unseal` is decided: admin);
    `operator` for
    ordinary `spec_change` and `memory_change` operations.
-2. **Which `spec_change` fields need admin** beyond host steps (decided in ADR 0085, question 2)? `done_marker` is one candidate, since it can end a run and skip later gates. Recommendation: repository binding
-   (`root`, `github`/`hosting`), credential paths (`github_env_file`), and creating or removing a project's only
-   spec.
+2. **Which `spec_change` fields need admin** beyond host steps (decided in ADR 0085, question 2)? Recommendation:
+   repository binding (`root`, `github`/`hosting`), credential paths (`github_env_file`), creating or removing a
+   project's only spec, and credential grants: a change that adds a grant (`github_identity`, `allow_agent_token`,
+   a step's `connection`, `push_identity`) or widens its role, since a grant hands a token to code that may be
+   untrusted. Open: `done_marker`, which can end a run and skip later gates.
 3. **Sources of `seal` and `unseal`. Decided (2026-12-14):** `unseal` from UI and CLI only. `seal` also from agents,
    only if the installation enables it (off by default); details in the sealing ADR (#394).
 4. **Sources of `erase`, `unarchive` and egress `remove`/`deactivate`/`reactivate`; quorum of `purge` and `erase`.**

@@ -118,16 +118,18 @@ Not decided. Each has a recommendation.
    single-container hosting is worth building; not urgent.
 2. **What is a host step? Decided (2026-12-15):** the ADR no longer says "trusted step"; `trusted` is already a
    different setting (`extra_context`: content treated as instruction, not as data). A **host step** is a step that
-   runs a command on the host or holds a host credential: a `shell` step without `sandboxed: true`; an `agent` step
-   with a legacy `cmd` and no backend; a `pr_review` step with `fix_checks` and without `fix_checks_sandboxed`; and any
-   step with `github_identity` (with `allow_agent_token` where the step is sandboxed or an agent). Whether an `agent`
-   step is isolated depends on the deployment (`FABRIKANT_SANDBOX`), not on the spec, so it is not a host step by
-   itself (question 1). The admin requirement attaches to the **change**: a version needs an admin when its diff to
-   the previous version adds, removes or modifies a host step or one of these settings. An ordinary edit (a prompt,
-   a model) in a version that contains host steps stays with `operator`. With several users and `auth: local` or
-   `oidc` this is enforced by role; with one user, or where steps are not isolated, the approval screen flags
-   "adds host execution" and the approval is a record (question 1). `done_marker` is not a host setting; whether it
-   needs an admin is ADR 0086 question 2.
+   runs a command on the host, as the server's OS user, where it can reach the server's state, key files and the
+   credential files of every project: a `shell` step without `sandboxed: true`; an `agent` step with a legacy `cmd`
+   and no backend; a `pr_review` step with `fix_checks` and without `fix_checks_sandboxed`. Whether an `agent` step
+   is isolated depends on the deployment (`FABRIKANT_SANDBOX`), not on the spec, so it is not a host step by itself
+   (question 1). Credentials the spec hands to a step on purpose (`github_identity`, `allow_agent_token`, a
+   `connection`) are **grants**, not host access: they work inside the sandbox and are limited to their scope. They are
+   decided separately (ADR 0086, question 2). The admin requirement for a host step attaches to the **change**: a
+   version needs an admin when its diff to the previous version adds, removes or modifies a host step. An ordinary
+   edit (a prompt, a model) in a version that contains host steps stays with `operator`. With several users and
+   `auth: local` or `oidc` this is enforced by role; with one user, or where steps are not isolated, the approval
+   screen flags "adds host execution" and the approval is a record (question 1). `done_marker` is not a host setting;
+   whether it needs an admin is ADR 0086 question 2.
 3. **Release plan.** The 1.0.0 rework, instance ids in branch names (#487) and the registration record overlap.
    Partly decided (2026-12-14): the sandbox-by-default flip ships in 0.4.0; specs in the database, the registration
    record and instance ids in branch names in 1.0.0. Recommendation for the rest: one list of all breaking changes
