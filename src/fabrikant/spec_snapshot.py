@@ -1,36 +1,46 @@
-"""Spec snapshot per run (ADR 0075 stage 2, epic #114): the expanded spec plus every file it references.
+"""Spec snapshot per run (ADR 0075 stage 2, epic #114): the expanded spec plus the files it names.
 
-A run orchestrator in a Kubernetes Job has no access to the server's spec directory, so at run start the
-engine stores a deterministic snapshot with the run (table ``spec_snapshots`` in the run store,
-:func:`fabrikant.runstore_sql.SqlRunStore.put_spec_snapshot`): the expanded spec and
+STOP-GAP. This module exists for the 0.4.0 Kubernetes orchestrator job (ADR 0075 stage 2), which has no
+access to the server's spec directory. It is replaced in 1.0.0 by the spec version tables of ADR 0085
+(specs as immutable versions; a run then stores a version id and hashes instead of a copy); the
+``spec_snapshots`` table is removed then. :func:`restore_snapshot` behaviour carries over to those versions.
 
-- every ``prompt_file`` that resolves under the spec directory (or under ``FABRIKANT_HOME``/``FABRIKANT_DATA``
-  by a relative path, ADR 0047 — stored under that relative path, so the restored spec directory resolves it
-  first), and
-- the whole ``scripts/`` tree of the spec directory — not only the scripts a ``cmd`` names: a shipped script
-  may load a neighbour helper or a file next to itself (``Path(__file__).parent``), which a name-based
-  shipment loses (PR #136).
+At run start the engine stores a deterministic snapshot with the run (table ``spec_snapshots`` in the run
+store, :func:`fabrikant.runstore_sql.SqlRunStore.put_spec_snapshot`). It contains ONLY:
 
-Resolution is the spec loader's (:mod:`fabrikant.spec_sources` ``resolve_relative``), never a second resolver.
-Files bundled in the package (relay prompts under ``prompts/relay/…``, packaged helper scripts) are *not*
-copied: they ship with the code the orchestrator job runs. ``{fabrikant_home}/…`` and ``{fabrikant_scripts}/…``
-references likewise point at installation files (mounted into step pods, stage 1) and are not snapshot content.
+- the expanded spec,
+- every ``prompt_file`` the spec references that resolves under the spec directory (or under
+  ``FABRIKANT_HOME``/``FABRIKANT_DATA`` by a relative path, ADR 0047 — stored under that relative path, so the
+  restored spec directory resolves it first),
+- helper scripts named LITERALLY in a step's ``cmd`` (``scripts/name.sh`` — the rule of the sandbox helper
+  mounts, :data:`fabrikant.spec_sources._SCRIPT_PATH_RE`; substituted context values never add files and a
+  path containing ``..`` is never resolved), and
+- the files the spec author lists under the optional top-level key ``snapshot_files`` (paths relative to the
+  spec directory) — for a script that loads a neighbour helper or data file.
 
-Limits — a referenced file that cannot be part of a snapshot is refused, never silently dropped:
+Nothing else is stored and the spec directory is never walked: a ``scripts/.env`` or ``scripts/id_rsa`` next
+to a named script stays out. Resolution is the spec loader's (:mod:`fabrikant.spec_sources`
+``resolve_relative``), never a second resolver. Files bundled in the package (relay prompts under
+``prompts/relay/…``, packaged helper scripts) are *not* copied: they ship with the code the orchestrator job
+runs. ``{fabrikant_home}/…`` and ``{fabrikant_scripts}/…`` references likewise point at installation files.
 
-- a ``prompt_file`` that does not exist (refused by :func:`snapshot_errors`/:func:`load_snapshot_errors` —
-  :func:`fabrikant.specs.load_spec`, ``fabrikant validate`` and run start all agree, so a spec with a missing
-  prompt in any loop is invalid at load);
-- a ``prompt_file``/``scripts/...`` reference with ``..`` (escapes the spec directory),
+Limits — a named file that cannot be part of a snapshot is refused with an error naming the file and the
+step, never silently dropped:
+
+- a ``prompt_file`` or ``snapshot_files`` entry that does not exist (refused by :func:`snapshot_errors`/
+  :func:`load_snapshot_errors` — :func:`fabrikant.specs.load_spec`, ``fabrikant validate`` and run start all
+  agree, so such a spec is invalid at load),
+- a ``prompt_file``/``scripts/...``/``snapshot_files`` reference with ``..`` (escapes the spec directory),
 - an absolute ``prompt_file`` outside the spec directory, ``FABRIKANT_HOME``/``FABRIKANT_DATA`` and the package,
+  or a ``snapshot_files`` entry that is absolute or leaves the spec directory (a symlink out of it included),
 - a symlink or a non-regular file, a file over :data:`MAX_FILE_BYTES`, more than :data:`MAX_FILES` files or
   over :data:`MAX_TOTAL_BYTES` in total.
 
 Not snapshot content (documented limits): the spec's ``env_file`` (host secrets — the orchestrator's own
-deployment provides it), ``scripts/...`` references that resolve nowhere (they are worktree-relative: the
-target repo's own scripts, which the worktree exchange carries) and anything a shell command reads at
-runtime beyond the named ``scripts/`` tree. The snapshot is taken at run start; a queued run snapshots when
-it starts, a resumed run always uses its stored snapshot, never the meanwhile-changed spec (issue #67).
+deployment provides it), ``scripts/...`` references in a ``cmd`` that resolve nowhere (they are
+worktree-relative: the target repo's own scripts, which the worktree exchange carries) and anything a shell
+command reads at runtime beyond the named files. The snapshot is taken at run start; a queued run snapshots
+when it starts, a resumed run always uses its stored snapshot, never the meanwhile-changed spec (issue #67).
 When a snapshot is built for one loop (:func:`build_snapshot` with ``loop_name``), only that loop's own
 snapshot problems raise — e.g. a file deleted between load and run start in another loop does not block
 this loop's run, and that loop's files are included only where collectable.
@@ -64,16 +74,20 @@ _PROMPT_FILE_KEYS = ("prompt_file",)
 _CMD_KEYS = ("cmd",)
 
 
-def _walk_strings(node: Any, keys: tuple[str, ...]) -> Iterator[str]:
-    """Every string value under one of ``keys`` in a nested spec (steps, verify checks, fix checks…)."""
+def _walk_strings(node: Any, keys: tuple[str, ...], step: str | None = None) -> Iterator[tuple[str | None, str]]:
+    """``(step name, value)`` for every string under one of ``keys`` in a nested spec (steps, verify
+    checks, fix checks…); the step name is that of the nearest enclosing mapping with a ``name``."""
     if isinstance(node, dict):
+        name = node.get("name")
+        if isinstance(name, str):
+            step = name
         for key, value in node.items():
             if key in keys and isinstance(value, str):
-                yield value
-            yield from _walk_strings(value, keys)
+                yield step, value
+            yield from _walk_strings(value, keys, step)
     elif isinstance(node, list):
         for item in node:
-            yield from _walk_strings(item, keys)
+            yield from _walk_strings(item, keys, step)
 
 
 def _under(path: Path, root: Path) -> Path | None:
@@ -123,8 +137,11 @@ class _Collector:
         self._errored: set[str] = set()
         self._scoped_errored: set[tuple[str | None, str, bool]] = set()
         self._scope: str | None = None  # loop currently walked (None = outside any loop)
+        self._step: str | None = None  # step whose reference is being checked (named in the error)
 
     def _fail(self, message: str, *, limit: bool = False) -> None:
+        if self._step is not None:
+            message = f"{message} ({t('spec_snapshot.in_step', step=self._step)})"
         if message not in self._errored:
             self._errored.add(message)
             self.errors.append(message)
@@ -200,7 +217,7 @@ class _Collector:
     def _prompt_files(self) -> None:
         for scope, node in self._scopes():
             self._scope = scope
-            for raw in _walk_strings(node, _PROMPT_FILE_KEYS):
+            for self._step, raw in _walk_strings(node, _PROMPT_FILE_KEYS):
                 if not raw or "{" in raw:  # runtime placeholder («{prompt_file}» before substitution)
                     continue
                 resolved = resolve_relative(raw, self.spec_path)
@@ -213,7 +230,7 @@ class _Collector:
     def _script_references(self) -> None:
         for scope, node in self._scopes():
             self._scope = scope
-            for cmd in _walk_strings(node, _CMD_KEYS):
+            for self._step, cmd in _walk_strings(node, _CMD_KEYS):
                 for match in _SCRIPT_PATH_RE.finditer(cmd):
                     raw = match.group(0)
                     rel = raw.removeprefix("./")
@@ -225,22 +242,33 @@ class _Collector:
                     if key is not None:
                         self._add(resolved, key)
 
-    def _scripts_tree(self) -> None:
-        """The whole ``scripts/`` tree of the spec directory (neighbours of a shipped script included)."""
-        self._scope = None  # the tree belongs to no single loop: its errors are global (best effort per run)
-        if self.spec_dir is None:
+    def _snapshot_files(self) -> None:
+        """The author's explicit ``snapshot_files`` (relative to the spec directory) — nothing is walked."""
+        self._scope = None
+        self._step = None
+        entries = self.spec.get("snapshot_files")
+        if not isinstance(entries, list) or self.spec_dir is None:
             return
-        tree = self.spec_dir / "scripts"
-        if not tree.is_dir():
-            return
-        for entry in sorted(tree.rglob("*")):
-            if entry.is_symlink():
-                self._fail(t("spec_snapshot.symlink_refused", path=entry))
-            elif entry.is_file():
-                key = entry.relative_to(self.spec_dir).as_posix()
-                self._add(entry, key)
+        spec_root = self.spec_dir.resolve()
+        for raw in entries:
+            if not isinstance(raw, str) or not raw.strip():
+                self._fail(t("spec_snapshot.snapshot_files_invalid", raw=raw))
+                continue
+            rel = PurePosixPath(raw.removeprefix("./"))
+            if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+                self._fail(t("spec_snapshot.snapshot_files_outside", raw=raw))
+                continue
+            path = self.spec_dir.joinpath(*rel.parts)
+            if not path.exists() and not path.is_symlink():
+                self._fail(t("spec_snapshot.snapshot_files_missing", raw=raw))
+                continue
+            if _under(path, spec_root) is None:  # a symlink (itself or a parent directory) leaving the spec dir
+                self._fail(t("spec_snapshot.snapshot_files_outside", raw=raw))
+                continue
+            self._add(path, rel.as_posix())
 
     def _check_limits(self) -> None:
+        self._step = None
         self._scope = None  # the limits guard the snapshot as a whole, whoever references the files
         if len(self.files) > MAX_FILES:
             self._fail(t("spec_snapshot.too_many_files", limit=MAX_FILES), limit=True)
@@ -254,7 +282,7 @@ class _Collector:
             return {}, {}, []
         self._prompt_files()
         self._script_references()
-        self._scripts_tree()
+        self._snapshot_files()
         self._check_limits()
         return dict(sorted(self.files.items())), self.rewrites, self.errors
 

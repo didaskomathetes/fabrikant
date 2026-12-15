@@ -32,28 +32,94 @@ def _agent(prompt_file):
 # ---------------------------------------------------------------- build / restore
 
 
-def test_build_is_deterministic_and_includes_scripts_tree_neighbours(tmp_path):
+def test_build_is_deterministic_stores_only_named_files_and_restores(tmp_path):
     spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "bash scripts/main.sh"})
     scripts = tmp_path / "specs" / "scripts"
     scripts.mkdir()
     (scripts / "main.sh").write_text("#!/bin/sh\necho main\n")
-    (scripts / "helper.sh").write_text("echo neighbour, never named in the spec\n")  # loaded by main.sh
-    (scripts / "data.txt").write_text("next to the script\n")
+    (scripts / "helper.sh").write_text("echo a neighbour that is not named\n")
+    (scripts / ".env").write_text("SECRET=1\n")
+    (scripts / "id_rsa").write_text("PRIVATE KEY\n")
     os.chmod(scripts / "main.sh", 0o755)
+    spec["snapshot_files"] = ["scripts/helper.sh"]
 
     first = spec_snapshot.build_snapshot(spec)
     second = spec_snapshot.build_snapshot(spec)
     assert first == second
     assert first["hash"] == spec_snapshot.snapshot_hash({k: v for k, v in first.items() if k != "hash"})
-    assert [f["path"] for f in first["files"]] == ["scripts/data.txt", "scripts/helper.sh", "scripts/main.sh"]
+    assert [f["path"] for f in first["files"]] == ["scripts/helper.sh", "scripts/main.sh"]
     assert spec_snapshot.snapshot_errors(spec) == []
 
     dest = tmp_path / "restored"
     restored = spec_snapshot.restore_snapshot(first, dest)
     assert restored["_path"] == str(dest / spec_snapshot.SNAPSHOT_SPEC_NAME)
-    assert (dest / "scripts" / "helper.sh").read_text().startswith("echo neighbour")
+    assert (dest / "scripts" / "helper.sh").read_text().startswith("echo a neighbour")
     assert os.access(dest / "scripts" / "main.sh", os.X_OK)  # executable bit survives
     assert not os.access(dest / "scripts" / "helper.sh", os.X_OK)
+    assert not (dest / "scripts" / ".env").exists() and not (dest / "scripts" / "id_rsa").exists()
+
+
+def test_scripts_dir_is_not_walked_secrets_and_unnamed_scripts_stay_out(tmp_path):
+    spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "bash scripts/main.sh"})
+    scripts = tmp_path / "specs" / "scripts"
+    scripts.mkdir()
+    (scripts / "main.sh").write_text("echo main\n")
+    (scripts / "other.sh").write_text("echo not named\n")
+    (scripts / ".env").write_text("SECRET=1\n")
+    (scripts / "id_rsa").write_text("PRIVATE KEY\n")
+    snapshot = spec_snapshot.build_snapshot(spec)
+    assert [f["path"] for f in snapshot["files"]] == ["scripts/main.sh"]
+    assert ".env" not in str(snapshot) and "id_rsa" not in str(snapshot["files"])
+
+
+def test_snapshot_files_missing_dotdot_absolute_and_symlink_escape_are_refused_naming_the_file(tmp_path):
+    spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "true"})
+    specs_dir = tmp_path / "specs"
+    (tmp_path / "outside.txt").write_text("secret\n")
+    os.symlink(tmp_path / "outside.txt", specs_dir / "link.txt")
+    os.symlink(tmp_path, specs_dir / "linkdir")
+    for entry in (
+        "gone.txt",
+        "../outside.txt",
+        "scripts/../../outside.txt",
+        "/etc/hostname",
+        "link.txt",
+        "linkdir/outside.txt",
+    ):
+        spec["snapshot_files"] = [entry]
+        errors = spec_snapshot.load_snapshot_errors(spec)
+        assert len(errors) == 1 and entry in errors[0], (entry, errors)
+        with pytest.raises(ValueError, match="snapshot_files"):
+            spec_snapshot.build_snapshot(spec)
+
+
+def test_errors_name_the_step(tmp_path):
+    spec = _spec(tmp_path, _agent("nope.md"))
+    assert any("nope.md" in e and "step a" in e.lower() for e in spec_snapshot.snapshot_errors(spec))
+
+
+def test_snapshot_files_oversize_refused(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "true"})
+    (tmp_path / "specs" / "big.txt").write_text("12345")
+    spec["snapshot_files"] = ["big.txt"]
+    monkeypatch.setattr(spec_snapshot, "MAX_FILE_BYTES", 4)
+    assert any("big.txt" in e for e in spec_snapshot.snapshot_errors(spec))
+
+
+def test_snapshot_files_is_a_valid_spec_key_and_validated(tmp_path):
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs" / "d.txt").write_text("d\n")
+    path = tmp_path / "specs" / "snap.fabrikant.yaml"
+    path.write_text(
+        f"name: snap\nroot: {tmp_path}\nsnapshot_files: [d.txt]\nloops:\n  s:\n    steps:\n      - {{type: shell, name: x, cmd: 'true'}}\n"
+    )
+    assert specs.load_spec(path)["snapshot_files"] == ["d.txt"]
+    path.write_text(path.read_text().replace("[d.txt]", "[gone.txt]"))
+    with pytest.raises(ValueError, match="gone.txt"):
+        specs.load_spec(path)
+    path.write_text(path.read_text().replace("[gone.txt]", "[1]"))
+    with pytest.raises(ValueError):
+        specs.load_spec(path)
 
 
 def test_prompt_file_next_to_spec_is_snapshotted(tmp_path):
@@ -155,7 +221,7 @@ def test_absolute_prompt_outside_spec_dir_refused_at_load(tmp_path):
         specs.load_spec(spec_path)
 
 
-def test_symlinked_prompt_and_scripts_tree_refused(tmp_path):
+def test_symlinked_prompt_and_named_script_refused(tmp_path):
     (tmp_path / "specs").mkdir()
     (tmp_path / "real.md").write_text("body\n")
     os.symlink(tmp_path / "real.md", tmp_path / "specs" / "p.md")
@@ -164,6 +230,7 @@ def test_symlinked_prompt_and_scripts_tree_refused(tmp_path):
 
     (tmp_path / "specs" / "scripts").mkdir()
     os.symlink(tmp_path / "real.md", tmp_path / "specs" / "scripts" / "linked.sh")
+    spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "bash scripts/linked.sh"})
     assert any("linked.sh" in e for e in spec_snapshot.snapshot_errors(spec))
 
 
