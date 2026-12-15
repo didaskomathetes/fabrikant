@@ -137,7 +137,12 @@ Not decided. Each has a recommendation.
    and `operator` (`viewer` stays read-only); no further roles (no privacy role, ADR 0089), and finer ones only when
    a need shows. Still open: one list of all breaking changes with versions, kept in `docs/roadmap.md` and linked from
    each ADR (recommendation); egress scopes and approved allowlist additions (PR #539) ship in 0.4.x, once their
-   ADR is accepted, since they only add rules; and how #522 and #531 relate to specs as versions. #443 is re-sequenced after the registration record.
+   ADR is accepted, since they only add rules.
+   Decided (2026-12-15): the Kubernetes orchestrator job (ADR 0075 stage 2, #114) works in 0.4.0, so the per-run spec
+   snapshot (#522) ships in 0.4.0 as an interim measure and the version tables of this ADR replace it in 1.0.0; its
+   `restore_snapshot` part carries over. #531 (pause state and branch overrides into the store) ships in 0.4.0 and is
+   unrelated to this ADR. The two migrations clash on number 0017: #522 lands first, #531 renumbers. #443 is
+   re-sequenced after the registration record.
 4. **Where do installation and user templates live** (`FABRIKANT_DATA/templates`, `<spec-folder>/templates`)?
    Recommendation: spec-folder templates become parts of the bundle; installation templates are imported as versioned
    template objects that versions pin.
