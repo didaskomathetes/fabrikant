@@ -150,7 +150,7 @@ def test_set_active_normalises_and_rejects_bad_models(clean_llm_env, monkeypatch
     monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
     monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
     llm.set_active("a", "  big  ")
-    assert llm._ACTIVE_FILE.read_text() == "a\nbig\n"
+    assert llm.STORE.active_llm() == ("a", "big")
     assert llm.active_model() == "big"
     with pytest.raises(ValueError, match=r"x\\ny"):
         llm.set_active("a", "x\ny")
