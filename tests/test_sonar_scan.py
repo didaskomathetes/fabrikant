@@ -144,6 +144,15 @@ def test_docker_start_failure_is_config(tmp_path):
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
 
 
+def test_missing_docker_cli_is_config_with_host_url_hint(tmp_path):
+    """No docker in the sandbox (k8s runner, #529): clear config error, no `command not found`."""
+    p = _run(tmp_path, token="tok", extra_env={"SONAR_DOCKER": "fabrikant-no-such-docker"})
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert "SONAR_HOST_URL" in p.stdout
+    assert "docker compose up" not in p.stdout
+    assert "command not found" not in p.stderr
+
+
 def test_missing_pysonar_is_not_found_not_tempfail(tmp_path, green_server):
     """`uv run pysonar` ends with 2 when the scanner is missing — the script must report 127, not 75."""
     uv = 'case "$*" in *"command -v pysonar"*) exit 1;; *pysonar*) exit 2;; *) exit 0;; esac'
