@@ -1,6 +1,6 @@
 # ADR 0088: Profiling metrics — store-derived step/backend families, live tool/TTFT counters, egress requests per host
 
-Status: Proposed (2026-12-14)
+Status: Proposed (2026-12-14; revised 2026-12-15: review findings, per-client egress waits for ADR 0087)
 
 ## Context
 
@@ -44,7 +44,9 @@ explicit follow-ups, not part of this decision.
    family is bounded at 101 series.
    **Bytes per host are not exported:** the Tinyproxy log has no transfer sizes, and request
    counts are not read as bytes. That criterion of #284 stays open until the egress proxy of
-   #484 (currently Squid, which logs transferred bytes) is in place. On Kubernetes the proxy
+   #484 (currently Squid, which logs transferred bytes) is in place. **Per client:** Tinyproxy identifies a client only by its subnet, so requests cannot be
+   split by run or project; that needs the client-aware proxy with per-run credentials of ADR 0087 (planned for
+   0.4.x), and this family is reworked then. On Kubernetes the proxy
    pods log to stdout, which is not scraped, so the egress families are empty there.
 4. **No new endpoint, no new dependency.** Everything stays behind `GET /api/metrics`
    and the stdlib-only `fabrikant.metrics` registry (extended with a `Histogram` type);
