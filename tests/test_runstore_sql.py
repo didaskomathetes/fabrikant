@@ -17,7 +17,7 @@ from pg_support import sqlite_only
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 
-from fabrikant import config, runs, sessionlog
+from fabrikant import config, observability, runs, sessionlog
 from fabrikant.runschema import (
     approval_permissions,
     approvals,
@@ -411,7 +411,7 @@ def test_session_log_resume_continues_sequence(sql):
 
 
 def test_session_log_redacts_and_never_raises(sql, monkeypatch):
-    monkeypatch.setattr(sessionlog, "_redact", lambda s: s.replace("geheim", "***"))
+    monkeypatch.setattr(observability, "_redact", lambda s: s.replace("geheim", "***"))  # the one emit redaction
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")

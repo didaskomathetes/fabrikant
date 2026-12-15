@@ -366,8 +366,9 @@ _SECRET_EXACT_KEY_RE = re.compile(r"(?:key|auth|bearer|pat|dsn|pwd)", re.I)
 # the bare singular ``input_token`` / ``output_token`` forms can be credentials, so only plural counts.
 _NOT_SECRET_KEY_RE = re.compile(
     r"^(?!.*(?:secret|passw|credential|api[_-]?key|authorization|private[_-]?key))"
-    r"(?:\w*[_-])?(?:(?:max|min|num|n|total)[_-]?tokens?|(?:prompt|completion|input|output)[_-]?tokens)$"
-    r"|^tokens?[_-](?:budget|limit|count|used|usage|ttl|max|min)$",
+    r"(?:\w*[_-])?(?:(?:max|min|num|n|total)[_-]?tokens?"
+    r"|(?:prompt|completion|input|output|read|write|reasoning)[_-]?tokens)$"
+    r"|^tokens?[_-](?:budget|limit|count|used|usage|ttl|max|min|in|out)$",
     re.I,
 )
 
