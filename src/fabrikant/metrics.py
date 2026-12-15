@@ -184,6 +184,23 @@ class Histogram:
                     break
             self._values[key] = (counts, total + value, count + 1)
 
+    def merge(self, other: Histogram) -> None:
+        """Adds `other`'s bucket counts, sums and counts into this histogram (per label combination).
+
+        Both must describe the same family (name, help, labels, buckets), else `ValueError`.
+        `other` is snapshotted under its own lock before this one is taken, so merging two
+        histograms concurrently in opposite directions (or a histogram into itself) cannot deadlock.
+        """
+        if (other.name, other.help, other.labels, other.buckets) != (self.name, self.help, self.labels, self.buckets):
+            raise ValueError(t("metrics.histogram_merge_mismatch", name=self.name, other=other.name))
+        with other._lock:
+            snapshot = [(key, list(counts), total, count) for key, (counts, total, count) in other._values.items()]
+        with self._lock:
+            for key, counts, total, count in snapshot:
+                mine, my_total, my_count = self._values.get(key, ([0] * len(self.buckets), 0.0, 0))
+                merged = [a + b for a, b in zip(mine, counts, strict=True)]
+                self._values[key] = (merged, my_total + total, my_count + count)
+
     def render(self) -> str:
         """This histogram as Prometheus text format (HELP/TYPE + bucket/sum/count samples)."""
         with self._lock:

@@ -91,6 +91,20 @@ connections. When it is exhausted the proxy refuses new connections and the affe
 until its step timeout — a step that times out while idle is the signature. Raise the value (and restart the
 proxy via `helm upgrade` / `fabrikant egress start`) when steps fetch dependencies in parallel.
 
+### Egress proxy idle timeout
+
+`egressProxy.idleTimeout` (Kubernetes) / `FABRIKANT_EGRESS_IDLE_TIMEOUT` (Docker), default 600, range 1-86400,
+sets tinyproxy's `Timeout` for both proxies: seconds a proxied connection may stay idle before the proxy closes it.
+It applies to proxy connections only, not to step timeouts or agent session limits.
+
+A measurement on one installation (20,171 paired connections) found lifetimes p50/p90/p99 of 0.3 s / 3.7 s / 81 s,
+0.09 % above 600 s (live API streams that kept moving data), **0** idle-timeout closes, and 633 `MaxClients 50`
+refusals: slots ran out from bursts of parallel downloads, so raising `maxClients` is the fix and a lower timeout
+would not have freed a slot. Change the timeout only if `fabrikant_egress_idle_timeouts_total` stays 0 while
+`fabrikant_egress_max_clients_refused_total` grows and `fabrikant_egress_connection_seconds` shows many long-lived
+connections ([metrics](metrics.md)). The log has no byte timings: the lifetime histogram is an upper bound for the
+quiet gaps inside a stream.
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development

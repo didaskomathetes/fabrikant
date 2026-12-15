@@ -250,6 +250,51 @@ def test_histogram_validates_like_counter():
         Histogram("h_seconds", "help", ["a", "a"])
 
 
+def test_histogram_merge_sums_buckets_sum_and_count_per_label():
+    a = Histogram("h_seconds", "help", ["step"], buckets=(1.0, 5.0))
+    b = Histogram("h_seconds", "help", ["step"], buckets=(1.0, 5.0))
+    a.observe(0.5, step="x")
+    b.observe(3, step="x")
+    b.observe(99, step="y")
+    a.merge(b)
+    out = a.render()
+    assert 'h_seconds_bucket{step="x",le="1.0"} 1' in out
+    assert 'h_seconds_bucket{step="x",le="5.0"} 2' in out
+    assert 'h_seconds_sum{step="x"} 3.5' in out
+    assert 'h_seconds_count{step="x"} 2' in out
+    assert 'h_seconds_bucket{step="y",le="5.0"} 0' in out
+    assert 'h_seconds_count{step="y"} 1' in out
+    # The source is untouched and later observations on it do not leak into the target.
+    b.observe(0.1, step="x")
+    assert 'h_seconds_count{step="x"} 2' in a.render()
+    assert 'h_seconds_count{step="x"} 2' in b.render()
+
+
+def test_histogram_merge_into_itself_doubles():
+    h = Histogram("h_seconds", "help", [], buckets=(1.0,))
+    h.observe(0.5)
+    h.merge(h)
+    assert "h_seconds_count{} 2" in h.render()
+    assert "h_seconds_sum{} 1.0" in h.render()
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        Histogram("other_seconds", "help", ["step"], buckets=(1.0,)),
+        Histogram("h_seconds", "other help", ["step"], buckets=(1.0,)),
+        Histogram("h_seconds", "help", ["phase"], buckets=(1.0,)),
+        Histogram("h_seconds", "help", ["step"], buckets=(2.0,)),
+    ],
+)
+def test_histogram_merge_rejects_a_different_family(other):
+    h = Histogram("h_seconds", "help", ["step"], buckets=(1.0,))
+    other.observe(0.5)
+    with pytest.raises(ValueError, match="h_seconds"):
+        h.merge(other)
+    assert "h_seconds_count" not in h.render()
+
+
 def test_register_histogram_renders_and_rejects_duplicates(clean_registry):
     h = Histogram("h_seconds", "help", ["step"], buckets=(1.0,))
     assert clean_registry.register_histogram(h) is h
