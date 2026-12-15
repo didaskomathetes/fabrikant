@@ -679,3 +679,31 @@ def test_render_prometheus_egress_caps_host_labels(tmp_path, monkeypatch):
     assert 'fabrikant_egress_requests_total{host="b.org"} 1' in text
     assert 'fabrikant_egress_requests_total{host="other"} 1' in text
     egress.reset_prometheus_cache()
+
+
+def test_render_prometheus_denied_hosts_have_their_own_label_quota(tmp_path, monkeypatch):
+    """Request hosts must not crowd denied hosts into `other`: denied (the injection signal) keep labels."""
+    egress.reset_prometheus_cache()
+    monkeypatch.setattr(egress, "EGRESS_HOST_LABEL_LIMIT", 2)
+    line = "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT {}:443 HTTP/1.1"
+    refused = 'NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "{}"'
+    log = tmp_path / "tinyproxy.log"
+    log.write_text(
+        "".join(line.format(h) + "\n" for h in ("a.org", "b.org", "c.org")) + refused.format("evil.org") + "\n"
+    )
+    text = egress.render_prometheus([log])
+    assert 'fabrikant_egress_denied_total{host="evil.org"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="other"} 1' in text
+    egress.reset_prometheus_cache()
+
+
+def test_render_prometheus_streams_the_log(tmp_path, monkeypatch):
+    """The proxy log is parsed line by line, never read whole into memory."""
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT a.org:443 HTTP/1.1\n")
+
+    def _no_read_text(*a, **k):
+        raise AssertionError("read_text loads the whole log")
+
+    monkeypatch.setattr(type(log), "read_text", _no_read_text)
+    assert 'fabrikant_egress_requests_total{host="a.org"} 1' in egress.render_prometheus([log])

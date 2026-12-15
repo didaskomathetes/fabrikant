@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import time
+from dataclasses import dataclass
 
 from .. import config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
@@ -165,8 +166,31 @@ def _has_model_output(last: dict) -> bool:
     )
 
 
+@dataclass
+class _ToolCallCounter:
+    """Counts the tool calls of one agent attempt for metrics, each call once.
+
+    A call can be seen via the poll's tool list (fallback, backends without a transcript)
+    and later again as a transcript tool part; calls the fallback already counted are not
+    counted again when the transcript shows them (the n-th transcript part is the n-th call)."""
+
+    backend: str
+    model: str
+    fallback_counted: int = 0
+    transcript_seen: int = 0
+
+    def from_transcript(self, tool: object) -> None:
+        self.transcript_seen += 1
+        if self.transcript_seen > self.fallback_counted:
+            metrics.record_agent_tool_call(self.backend, self.model, _tool_name(tool))
+
+    def from_fallback(self, tool: object) -> None:
+        metrics.record_agent_tool_call(self.backend, self.model, _tool_name(tool))
+        self.fallback_counted += 1
+
+
 def _record_agent_messages(
-    lg, msgs: list[dict], recorded_n: int, step_name: str, flush: bool = False, backend: str = "", model: str = ""
+    lg, msgs: list[dict], recorded_n: int, step_name: str, flush: bool = False, counter: _ToolCallCounter | None = None
 ) -> int:
     """Persist every completed backend message, including full tool payloads (and count its tool calls)."""
     complete_n = len(msgs)
@@ -188,7 +212,8 @@ def _record_agent_messages(
                     with contextlib.suppress(ValueError, TypeError):
                         payload["call"] = json.loads(raw)
                 lg.event("tool_call", step_name=step_name, step_type="agent", tool=payload)
-                metrics.record_agent_tool_call(backend, model, _tool_name(payload))
+                if counter is not None:
+                    counter.from_transcript(payload)
     return complete_n
 
 
@@ -539,6 +564,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             emitted_n = 0
             recorded_n = 0
             fallback_tool_n = 0
+            tool_counter = _ToolCallCounter(backend_name, model)
             ttft_recorded = False  # time-to-first-token observed for this attempt?
             last_err = ""  # last backend/transport error (empty = healthy)
             err_streak = 0  # consecutive poll errors (for backoff)
@@ -558,16 +584,14 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                             metrics.observe_agent_time_to_first_token(backend_name, model, time.time() - t0)
                     emitted_n = _emit_new_agent_messages(emit, messages, emitted_n)
                     if lg is not None:
-                        recorded_n = _record_agent_messages(
-                            lg, messages, recorded_n, sname, backend=backend_name, model=model
-                        )
+                        recorded_n = _record_agent_messages(lg, messages, recorded_n, sname, counter=tool_counter)
                         tools = last.get("tools") or []
                         # `tool_calls` (name + arguments, parallel to `tools`) where the backend has them.
                         detailed = last.get("tool_calls") or tools
                         if not messages:
                             for tool in detailed[fallback_tool_n:]:
                                 lg.event("tool_call", step_name=sname, step_type="agent", tool=tool)
-                                metrics.record_agent_tool_call(backend_name, model, _tool_name(tool))
+                                tool_counter.from_fallback(tool)
                         # Also advance if the messages already carry the tools:
                         # otherwise a later empty transcript poll logs everything again.
                         fallback_tool_n = max(fallback_tool_n, len(tools))
@@ -597,9 +621,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     messages = be.transcript(sid, workdir)
                     _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
                     if lg is not None:
-                        _record_agent_messages(
-                            lg, messages, recorded_n, sname, flush=True, backend=backend_name, model=model
-                        )
+                        _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
                     # Transient error / prose-only ending + attempts left → restart. The
                     # builder keeps its worktree, so a fresh session (like pr_review's
                     # verdict retry, #287) can continue after a session that "failed" only
@@ -649,9 +671,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     messages = be.transcript(sid, workdir)
                     _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
                     if lg is not None:
-                        _record_agent_messages(
-                            lg, messages, recorded_n, sname, flush=True, backend=backend_name, model=model
-                        )
+                        _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
                 # Make the timeout output usable: last known text + tools,
                 # so one sees WHAT the session was waiting for (instead of just
                 # "timeout after 1800s"). On a persistent backend error name
@@ -727,7 +747,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             messages = be.transcript(sid, workdir)
             _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
             if lg is not None:
-                _record_agent_messages(lg, messages, recorded_n, sname, flush=True, backend=backend_name, model=model)
+                _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
             # Final answer into the run log: one-shot backends (copilot/codex) have
             # no transcript — without this line a 'pass' run that did nothing
             # is not recognizable in the log (regression: review-pr 2026-10-18).

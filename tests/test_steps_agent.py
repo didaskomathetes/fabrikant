@@ -1399,3 +1399,106 @@ def test_agent_ttft_only_from_a_running_poll(monkeypatch, first_status, observed
     res = agent_step._step_agent({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}, step, lambda m: None)
     assert res["ok"] is True
     assert len(seen) == observed
+
+
+class _StepLog:
+    """Minimal run-log double: the agent step only calls `event`."""
+
+    def __init__(self):
+        self.events: list[tuple[str, dict]] = []
+
+    def event(self, kind, **fields):
+        self.events.append((kind, fields))
+
+
+class _ScriptedBackend:
+    """Per attempt a list of `(poll, transcript)` frames; the last frame repeats."""
+
+    def __init__(self, attempts):
+        self._attempts = [list(a) for a in attempts]
+        self.attempt = 0
+        self._frame: tuple = ({}, [])
+
+    def health(self):
+        return True
+
+    def diagnose(self):
+        return None
+
+    def create_task(self, workdir, title, permissions=None):
+        self.attempt += 1
+        return f"ses_{self.attempt}"
+
+    def send_prompt(self, sid, prompt, workdir):
+        pass
+
+    def poll(self, sid, workdir):
+        seq = self._attempts[self.attempt - 1]
+        self._frame = seq.pop(0) if len(seq) > 1 else seq[0]
+        return self._frame[0]
+
+    def transcript(self, sid, workdir):
+        return self._frame[1]
+
+    def cancel(self, sid, workdir):
+        pass
+
+
+def _tool_calls_for(monkeypatch, model, attempts, tool):
+    """Runs the agent step against scripted frames and returns the `tool` call count for `model`."""
+    from fabrikant import metrics
+
+    fake = _ScriptedBackend(attempts)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": _StepLog()}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hallo",
+        "endpoint": "http://e",
+        "model": model,
+        "timeout": 100,
+        "retries": 2,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    count = metrics.AGENT_TOOL_CALLS_TOTAL.value(backend="opencode", model=model, tool=tool)
+    return res, count
+
+
+def _tool_part(name):
+    return {"type": "tool", "text": json.dumps({"name": name}), "state": {"status": "completed"}}
+
+
+def test_agent_tool_calls_counted_once_across_running_polls_and_terminal_flush(monkeypatch):
+    """Transcript path: a message seen on several polls (running, then the terminal flush) counts once."""
+    running = {"status": "running", "text": "", "tokens": {}, "tools": []}
+    done = {"status": "done", "text": "ok", "tokens": {"input": 1, "output": 1}, "tools": ["bash-once"]}
+    first = [_msg("tool-calls", _tool_part("bash-once")), _msg("tool-calls", {"type": "text", "text": "x"})]
+    res, n = _tool_calls_for(monkeypatch, "m-once", [[(running, first), (running, first), (done, first)]], "bash-once")
+    assert res["ok"] is True
+    assert n == 1
+
+
+def test_agent_tool_calls_fallback_then_transcript_does_not_double_count(monkeypatch):
+    """Fallback counting (backend without transcript) must not count again once a transcript shows the same call."""
+    tools = ["bash-fb"]
+    calls = [{"tool": "bash-fb"}]
+    p1 = {"status": "running", "text": "", "tokens": {}, "tools": tools, "tool_calls": calls}
+    transcript = [_msg("stop", _tool_part("bash-fb"))]
+    p2 = dict(p1)
+    done = {**p1, "status": "done", "text": "ok"}
+    res, n = _tool_calls_for(monkeypatch, "m-fb", [[(p1, []), (p2, transcript), (done, transcript)]], "bash-fb")
+    assert res["ok"] is True
+    assert n == 1
+
+
+def test_agent_tool_calls_counted_per_attempt_across_retries(monkeypatch):
+    """Each attempt is a new session: its tool calls count again (they were really executed)."""
+    failed = {"status": "failed", "retryable": True, "text": "boom", "tokens": {}, "tools": ["bash-rt"]}
+    done = {"status": "done", "text": "ok", "tokens": {"input": 1, "output": 1}, "tools": ["bash-rt"]}
+    t1 = [_msg("stop", _tool_part("bash-rt"))]
+    res, n = _tool_calls_for(monkeypatch, "m-rt", [[(failed, t1)], [(done, t1)]], "bash-rt")
+    assert res["ok"] is True
+    assert n == 2

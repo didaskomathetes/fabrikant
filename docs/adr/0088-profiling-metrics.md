@@ -30,11 +30,18 @@ explicit follow-ups, not part of this decision.
    already records tool-call events and polls. The one-shot CLI backends parse their output so far on each
    poll, so their tool calls and first output are seen while they run. Metrics recording never raises into the
    step. These restart at zero per process, like the existing reaper counter.
+   **TTFT bias:** the time is taken at the first *poll* that sees model output, with polls
+   backing off up to 15 s. It is therefore quantised by the poll interval (a value is an upper
+   bound, at most one interval too large) and sessions whose first output is only seen on the
+   terminal poll are dropped, not recorded, so very fast sessions are under-represented.
+   Read it as a coarse, upward-biased signal until budgets rely on it, not as exact latency.
 3. **Egress: requests and denials per host, from the proxy log.** `fabrikant.egress` parses the
    logs of both proxies (TTL-cached like the KPI export) and exports
    `fabrikant_egress_requests_total{host}` and `fabrikant_egress_denied_total{host}`.
-   The host comes from untrusted traffic: the first 100 distinct hosts keep their own label, the
-   rest are summed as `other`.
+   The host comes from untrusted traffic: per family (requests, denied) the first 100 distinct
+   hosts keep their own label, the rest are summed as `other`. The quotas are separate, so
+   request hosts cannot crowd denied hosts (the injection signal) out of their labels; each
+   family is bounded at 101 series.
    **Bytes per host are not exported:** the Tinyproxy log has no transfer sizes, and request
    counts are not read as bytes. That criterion of #284 stays open until the egress proxy of
    #484 (currently Squid, which logs transferred bytes) is in place. On Kubernetes the proxy
@@ -48,6 +55,12 @@ explicit follow-ups, not part of this decision.
 - Golden-run budgets and slow-model/lint-loop diagnosis are PromQL-expressible
   (queries in `docs/metrics.md`).
 - Derived families cost one pass over the already-loaded runs per scrape (15 s cache),
-  and one streaming pass over the proxy logs per egress scrape (15 s cache).
+  and one streaming pass over the proxy logs per egress scrape (15 s cache). The egress
+  counters are derived from the current log file: after log rotation or truncation the
+  `_total` values drop, which `rate()` reads as a counter reset.
+- While a one-shot CLI session runs, its output so far is re-parsed per poll only up to
+  64 KiB; beyond that only after the output grew by 25 % since the last parse, so the total
+  parse work stays linear in the session output. The live tool-call/token view of a large
+  session may lag by that growth; the terminal result is always parsed in full.
 - Label cardinality grows with projects × loops × steps × backends × models — bounded by
   the deployment's own specs, same as the KPI gauges' project/loop dimension.

@@ -780,22 +780,25 @@ def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
 
 
 # The host label comes from untrusted agent traffic: only the first hosts seen by this
-# process keep their own series, all further ones are summed as "other".
+# process keep their own series, all further ones are summed as "other". Requests and
+# denied hosts have separate quotas, so request hosts cannot crowd out denied hosts
+# (the injection signal); each family stays bounded at LIMIT + 1 series.
 EGRESS_HOST_LABEL_LIMIT = 100
 EGRESS_OTHER_HOST_LABEL = "other"
-_host_labels: set[str] = set()
+_request_host_labels: set[str] = set()
+_denied_host_labels: set[str] = set()
 
 
-def _bounded_by_host(counts: Mapping[str, int]) -> dict[str, int]:
-    """`counts` with hosts beyond :data:`EGRESS_HOST_LABEL_LIMIT` summed as "other".
+def _bounded_by_host(counts: Mapping[str, int], labels: set[str]) -> dict[str, int]:
+    """`counts` with hosts beyond :data:`EGRESS_HOST_LABEL_LIMIT` summed as "other" (`labels` is the family's quota).
 
     A host keeps the label it was first given, so its counter never moves to "other"
     later. Not locked: :func:`prometheus_text` serializes the scrapes."""
     out: dict[str, int] = {}
     for host, n in counts.items():
-        if host not in _host_labels and len(_host_labels) < EGRESS_HOST_LABEL_LIMIT:
-            _host_labels.add(host)
-        label = host if host in _host_labels else EGRESS_OTHER_HOST_LABEL
+        if host not in labels and len(labels) < EGRESS_HOST_LABEL_LIMIT:
+            labels.add(host)
+        label = host if host in labels else EGRESS_OTHER_HOST_LABEL
         out[label] = out.get(label, 0) + n
     return out
 
@@ -805,15 +808,20 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
     total = EgressCounts()
     for path in log_paths:
         try:
-            lines = path.read_text(errors="replace").splitlines() if path.is_file() else []
+            if not path.is_file():
+                continue
+            # One streaming pass: the proxy log can be large, never hold it whole.
+            with path.open(errors="replace") as fh:
+                found = parse_egress_counts(fh)
         except OSError:
             continue
-        found = parse_egress_counts(lines)
         for host, n in found.requests.items():
             total.requests[host] = total.requests.get(host, 0) + n
         for host, n in found.denied.items():
             total.denied[host] = total.denied.get(host, 0) + n
-    total = EgressCounts(_bounded_by_host(total.requests), _bounded_by_host(total.denied))
+    total = EgressCounts(
+        _bounded_by_host(total.requests, _request_host_labels), _bounded_by_host(total.denied, _denied_host_labels)
+    )
     return "\n".join(
         [
             metrics.render_samples(
@@ -854,7 +862,8 @@ def reset_prometheus_cache() -> None:
     global _prom_cache
     with _prom_lock:
         _prom_cache = None
-        _host_labels.clear()
+        _request_host_labels.clear()
+        _denied_host_labels.clear()
 
 
 def prometheus_text() -> str:

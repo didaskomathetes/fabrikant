@@ -187,7 +187,9 @@ class Histogram:
     def render(self) -> str:
         """This histogram as Prometheus text format (HELP/TYPE + bucket/sum/count samples)."""
         with self._lock:
-            items = sorted(self._values.items())
+            # Copy the per-bucket lists: `observe` mutates them in place, so sharing them
+            # would let a concurrent observation skew buckets against `_count` in this render.
+            items = sorted((key, (list(counts), total, count)) for key, (counts, total, count) in self._values.items())
         help_text = self.help.replace("\\", "\\\\")
         lines = [f"# HELP {self.name} {help_text}", f"# TYPE {self.name} histogram"]
         for key, (counts, total, count) in items:

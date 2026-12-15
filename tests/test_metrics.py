@@ -298,3 +298,31 @@ def test_tool_name_extraction():
     assert _tool_name({"other": 1}) == "tool"
     assert _tool_name(None) == "tool"
     assert _tool_name(42) == "tool"
+
+
+def test_histogram_render_is_isolated_from_concurrent_observe():
+    """An observation landing right after the render took its snapshot must not skew the rendered buckets."""
+    h = Histogram("race_seconds", "help", [], buckets=(1.0,))
+    h.observe(0.5)
+
+    class _HookLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.after = None
+
+        def __enter__(self):
+            self._lock.acquire()
+
+        def __exit__(self, *exc):
+            self._lock.release()
+            hook, self.after = self.after, None
+            if hook:
+                hook()
+
+    lock = _HookLock()
+    lock.after = lambda: h.observe(0.5)
+    h._lock = lock  # type: ignore[assignment]
+    text = h.render()
+    assert 'race_seconds_bucket{le="1.0"} 1' in text
+    assert 'race_seconds_bucket{le="+Inf"} 1' in text
+    assert "race_seconds_count{} 1" in text

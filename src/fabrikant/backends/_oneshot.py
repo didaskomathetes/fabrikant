@@ -286,17 +286,28 @@ class OneShotCliBackend:
         "model_calls",
     )
 
+    # Re-parse bound for the live view: small outputs are re-parsed whenever they grew;
+    # beyond `_LIVE_REPARSE_FREE_BYTES` only once the output grew by `_LIVE_REPARSE_GROWTH`
+    # since the last parse. Geometric growth keeps the total parse work linear in the
+    # session output (re-parsing on every poll would be quadratic); the live view lags by
+    # at most that growth, the terminal result is always parsed in full.
+    _LIVE_REPARSE_FREE_BYTES = 64 * 1024
+    _LIVE_REPARSE_GROWTH = 1.25
+
     def _live_partial(self, s: dict) -> dict:
         """The session's cumulative-so-far view (see `_parse_partial`), cached per output size.
 
-        Only re-parses when new output arrived since the last poll; a partial parse
-        must never fail the poll, so any error yields the empty view."""
+        Re-parses only when new output arrived and, for large outputs, grew enough
+        (see `_LIVE_REPARSE_GROWTH`); a partial parse must never fail the poll, so any
+        error yields the empty view."""
         drain = cast("_PipeDrain | None", s.get("drain"))
         if drain is None:
             return {}
         try:
             nbytes = drain.output_bytes
-            if s.get("_live_partial_bytes") == nbytes and isinstance(s.get("_live_partial"), dict):
+            last = s.get("_live_partial_bytes")
+            cached = isinstance(s.get("_live_partial"), dict) and isinstance(last, int)
+            if cached and (last == nbytes or self._LIVE_REPARSE_FREE_BYTES < nbytes < last * self._LIVE_REPARSE_GROWTH):
                 return dict(s["_live_partial"])
             parsed = self._parse_partial(drain.stdout_text(), drain.stderr_text())
         except Exception:  # noqa: BLE001 - a partial view must never break the poll loop

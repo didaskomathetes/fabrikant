@@ -895,3 +895,42 @@ def test_exchange_execution_delegates_diagnostics_to_the_transport():
         execution = ExchangeExecution.__new__(ExchangeExecution)
         vars(execution).update(transport=transport, exchange=SimpleNamespace(session_id="s1"))
         assert execution.diagnostics() == expected
+
+
+def test_live_partial_reparse_is_bounded_for_large_output():
+    """Large outputs are re-parsed only after geometric growth (linear total work), small ones whenever they grow."""
+    parses: list[int] = []
+
+    class _Drain:
+        output_bytes = 0
+
+        def stdout_text(self):
+            return "x" * self.output_bytes
+
+        def stderr_text(self):
+            return ""
+
+    class _B(OneShotCliBackend):
+        name = "bounded"
+
+        def _parse_partial(self, out, err):
+            parses.append(len(out))
+            return {"tools": [str(len(out))]}
+
+    be, drain, s = _B(), _Drain(), {}
+    s["drain"] = drain
+    free = be._LIVE_REPARSE_FREE_BYTES
+    drain.output_bytes = 100
+    be._live_partial(s)
+    drain.output_bytes = 200  # small: re-parsed on every growth
+    be._live_partial(s)
+    assert parses == [100, 200]
+    drain.output_bytes = free + 10
+    be._live_partial(s)
+    n = len(parses)
+    drain.output_bytes += 100  # tiny growth beyond the free zone: cached view
+    assert be._live_partial(s)["tools"] == [str(free + 10)]
+    assert len(parses) == n
+    drain.output_bytes = int((free + 10) * be._LIVE_REPARSE_GROWTH) + 1
+    be._live_partial(s)
+    assert len(parses) == n + 1
