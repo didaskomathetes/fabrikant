@@ -249,9 +249,9 @@ def test_write_redacts_in_place(store, monkeypatch):
     store.create("p", "r1", _rec(id="r1", status="running"))
 
     def _fake_redact(r):
-        r["note"] = "***"  # in-place, wie der echte `_redact_record`
+        r["note"] = "***"  # in-place, wie der echte `redact_run_record`
 
-    monkeypatch.setattr(f"{type(store).__module__}._redact_record", _fake_redact)
+    monkeypatch.setattr(f"{type(store).__module__}.redact_run_record", _fake_redact)
     rec = {"id": "r1", "loop": "l", "status": "running", "note": "secret"}
     result = store.write("p", "r1", rec)
     assert result["note"] == "***"  # In-Memory-Record ist redigiert

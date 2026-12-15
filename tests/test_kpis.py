@@ -96,7 +96,8 @@ def test_render_prometheus_skips_undefined_values():
     assert 'fabrikant_kpi_cycle_time_avg_seconds{project="p",loop="a\\"b"} 5.0' in text
     assert 'fabrikant_kpi_defects_caught{project="p",loop="a\\"b"} 0' in text
     assert "fabrikant_kpi_judge_veto_rate{" not in text  # kein Review → kein Sample
-    assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES)
+    # KPI-Gauges + Profiling-Familien (Step-Histogramm, Agent-Sessions/-Attempts/-Tokens).
+    assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES) + 4
 
 
 def test_counter_render_unchanged_by_shared_helper():
@@ -188,6 +189,53 @@ def test_prometheus_exports_ops_gauges():
     assert 'fabrikant_kpi_cost_usd_total{project="p",loop="l"} 0.25' in text
     assert 'fabrikant_kpi_runtime_seconds_total{project="p",loop="l"} 60' in text
     assert 'fabrikant_kpi_runs_failed{project="p",loop="l"} 0' in text
+
+
+def test_prometheus_step_duration_and_agent_backend_families():
+    from fabrikant.runmodel import Usage
+
+    agent = Usage(model="m1", provider="opencode", prompt_tokens=10, completion_tokens=4, total_tokens=14)
+    failed_agent = Usage(model="m2", provider="codex", prompt_tokens=3, completion_tokens=0, total_tokens=3)
+    legacy = Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3)  # kein Provider/Modell → unknown/""
+    steps = [
+        Step(name="build", type="agent", status=StepStatus.PASS, duration_s=12.0, usage=agent),
+        Step(name="fix", type="agent", status=StepStatus.FAIL, duration_s=2.0, usage=failed_agent),
+        Step(name="test", type="shell", status=StepStatus.FAIL, duration_s=3.0),
+        Step(name="legacy", type="agent", status=StepStatus.TIMEOUT, usage=legacy),
+        Step(name="skip", type="git", status=StepStatus.SKIPPED),  # keine Dauer → kein Sample
+        Step(name="neg", type="shell", status=StepStatus.PASS, duration_s=-1.0),  # ungültig → übersprungen
+        Step(name="inf", type="shell", status=StepStatus.PASS, duration_s=float("inf")),  # ungültig → übersprungen
+    ]
+    text = kpis.render_prometheus([_run("1", steps=steps)])
+    # Per-step duration histogram (labels project, loop, step, step_type).
+    assert "# TYPE fabrikant_step_duration_seconds histogram" in text
+    assert (
+        'fabrikant_step_duration_seconds_bucket{project="p",loop="l",step="build",step_type="agent",le="10.0"} 0'
+        in text
+    )
+    assert (
+        'fabrikant_step_duration_seconds_bucket{project="p",loop="l",step="build",step_type="agent",le="30.0"} 1'
+        in text
+    )
+    assert (
+        'fabrikant_step_duration_seconds_bucket{project="p",loop="l",step="build",step_type="agent",le="+Inf"} 1'
+        in text
+    )
+    assert 'fabrikant_step_duration_seconds_sum{project="p",loop="l",step="test",step_type="shell"} 3.0' in text
+    assert 'fabrikant_step_duration_seconds_count{project="p",loop="l",step="fix",step_type="agent"} 1' in text
+    assert 'step="skip"' not in text and 'step="neg"' not in text and 'step="inf"' not in text
+    # Agent backend sessions/attempts/tokens per backend+model.
+    assert (
+        'fabrikant_agent_sessions_total{project="p",loop="l",backend="opencode",model="m1",result="passed"} 1' in text
+    )
+    assert 'fabrikant_agent_sessions_total{project="p",loop="l",backend="codex",model="m2",result="failed"} 1' in text
+    assert 'fabrikant_agent_sessions_total{project="p",loop="l",backend="unknown",model="",result="failed"} 1' in text
+    assert 'fabrikant_agent_attempts_total{project="p",loop="l",backend="opencode",model="m1"} 1' in text
+    assert 'fabrikant_agent_tokens_total{project="p",loop="l",backend="opencode",model="m1",direction="in"} 10' in text
+    assert 'fabrikant_agent_tokens_total{project="p",loop="l",backend="opencode",model="m1",direction="out"} 4' in text
+    assert 'fabrikant_agent_tokens_total{project="p",loop="l",backend="unknown",model="",direction="out"} 2' in text
+    # Shell-Schritt ohne Usage taucht in keiner Backend-Familie auf.
+    assert 'backend="shell"' not in text
 
 
 def test_prometheus_text_is_cached_within_ttl(monkeypatch):

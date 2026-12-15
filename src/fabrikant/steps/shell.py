@@ -31,6 +31,12 @@ Without the key the line is ordinary output (not removed, no effect): output of 
 echoed PR text must not be able to skip later gates.
 Lines `::fabrikant-warning::<text>` (stdout or stderr, also on exit ≠ 0) appear as ⚠ in the
 run log and as `WARNING: <text>` at the end of the output — for problems that don't fail the step.
+Issue lines `::fabrikant-issue::<url or #N>` (stdout only — unlike warnings, stderr markers are not
+honoured) are metadata like the verdict line: out of output/summary; the references join the run's
+`created_issues` variable, which the tier gate lists (a tier-gate sign-off shows what the run produced;
+step gates keep their step-intent text). Always honoured like the warning marker — only trusted output
+may carry them, since a whole marker line in echoed foreign text would register a fake issue in the
+sign-off text (same caveat as `done_marker` above).
 
 Failure class (ADR 0035): exit 126/127 → `environment`. Scripts can report their class
 themselves (sysexits.h): exit 75 (EX_TEMPFAIL) → `transient`, 78 (EX_CONFIG) →
@@ -61,7 +67,14 @@ from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
 from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
-from ..runmodel import FailureKind, split_done, split_verdict, split_warnings
+from ..runmodel import (
+    FailureKind,
+    register_created_issues,
+    split_done,
+    split_issues,
+    split_verdict,
+    split_warnings,
+)
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
 
@@ -138,6 +151,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
     if step.get(SANDBOXED_KEY) and not sandboxed:
         emit(f"  ⚠ {t('steps.shell.sandbox_disabled_host_fallback')}")
+    if (image := sandbox.step_image_name(step)) and not sandboxed:  # spec validation flags it too (#163)
+        emit(f"  ⚠ {t('steps.shell.step_image_ignored_on_host', name=image)}")
     role = str(step.get("github_identity") or "").strip()
     # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
     # helper must run, not a same-named script the PR under test ships (it would get the token).
@@ -181,9 +196,15 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         return failed(msg, kind, exit_code=1, output="", reason="sandbox")
     # Secret redaction (defense in depth): stdout/stderr can contain secrets
     # (e.g. if the command echoes an env value). The step masks output/summary itself;
-    # the engine additionally masks at record write (secrets._redact_record).
+    # the engine additionally masks at record write (observability.redact_run_record).
     # Verdict line (`::fabrikant-verdict::<word>`) is metadata, not output: out of output/summary.
     stdout, verdict = split_verdict(p.stdout or "")
+    # Issue lines (`::fabrikant-issue::<url or #N>`, stdout only) are metadata too: out of output/summary;
+    # the references join the run's `created_issues` variable (listed at the tier gate),
+    # also when the step fails later — the issues were created before the failure.
+    stdout, created = split_issues(stdout)
+    if created:
+        register_created_issues(ctx, created)
     # `::fabrikant-done::` ends the run successfully — honoured only with the explicit opt-in
     # `done_marker: true`: otherwise any output (test/lint output, echoed PR text) could skip later gates.
     stdout, done = split_done(stdout) if step.get("done_marker") is True else (stdout, False)

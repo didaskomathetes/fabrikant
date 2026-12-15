@@ -39,6 +39,7 @@ def test_strip_style_blocks_basic_and_multiple():
     assert _strip_style_blocks("a<style>x</style>b<STYLE type=x>y</STYLE >c") == "a b c"
 
 
+@pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_strip_style_blocks_is_linear_on_hostile_input():
     hostile = "<style>" * 300_000 + "<p>body</p>"  # openers without a closing tag
     t0 = time.monotonic()

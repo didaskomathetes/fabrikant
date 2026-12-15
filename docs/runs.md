@@ -15,7 +15,7 @@ Agent steps write their **conversation** to the log: the prompt (input, truncate
 calls (live, per completed message) as well as the final text (output). This makes it traceable after a run what
 the agent was given, what it did and what it answered.
 
-`POST /api/runs` returns `run_id` **before** the worker starts — the UI (`web/app.js`) then polls via
+`POST /api/runs` returns `run_id` **before** the worker starts — the UI (`web/history.js`) then polls via
 `GET /api/run/<id>` (avoids the start race in which the new run wasn't yet visible in the history).
 `POST /api/approve`/`/api/reject` (a thin wrapper over the run's [`step_run` request](#run-gates-step_run-requests))
 returns `resumed` (bool): `true` only if the run is being resumed (e.g. after an approval gate); `false` if it was
@@ -263,6 +263,19 @@ tests, linters or echoed PR text cannot skip later gates — set it only on trus
 appear as ⚠ in the run log and as `WARNING: <text>` at the end of the step output. Honoured marker lines are
 removed from output and summary.
 
+A shell step that creates issues reports each with a line `::fabrikant-issue::<url or #N>` (stdout only —
+unlike warning markers, issue markers on stderr are not honoured): the reference (normalized to `#N`, or
+`owner/repo#N` when the marker carries the repository, so issues from different repositories stay distinct)
+joins the run's `created_issues` variable — one per line, deduplicated (a bare `#N` and `owner/repo#N` for
+the same number are one issue) — which the **tier gate** lists (at most 20, any further ones marked
+"… (+N more)"), so a tier-gate sign-off shows what the run produced (step gates keep their step-intent text
+and do not list it). One marker line carries one issue (only its first reference counts). The builtin `issue` step
+registers its created issues the same way (`repo#N`); like the warning marker, the line is always honoured
+and also counted when the step fails afterwards (the issue exists before the failure). Because it is always
+honoured and its output feeds the tier-gate sign-off text, only trusted output may carry it: a whole marker
+line in echoed foreign text (an issue body, LLM output printed by a script) would register a fake issue
+there — the same trust caveat as `done_marker` above ("only set this on trusted output"), not an opt-in key.
+
 ## Run retry (ADR 0036)
 
 Failed runs are optionally repeated automatically — one **retry chain** with backoff per
@@ -313,9 +326,19 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
 - relational schema (SQLAlchemy Core + Alembic) under `FABRIKANT_DB_URL`, default
   `sqlite:///$FABRIKANT_HOME/state/fabrikant.db` (WAL, `busy_timeout`, foreign keys). Tables for runs, steps,
   usage, review results (with findings and acceptance criteria), verify checks, approvals, run variables and the session log (`run_events`,
-  `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
+  `run_artifacts`, `run_checkpoints` — written by the session-log sink of the observability pipeline, redacted
+  once at emit, ADR 0091; the run record's evidence goes through the same redaction as a `run.record` event,
+  and `/api/run/{id}` and `/api/runs` mask secret-looking keys of `vars`/`queued_vars`, which the store keeps for the run
+  to read back); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
-  `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.
+  `SELECT`. Run logs go through the run log port (ADR 0083): files (`runs/<project>/<id>.log`, or under
+  `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
+  Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
+  `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port.
+- durable run checkpoints (ADR 0082): the run record names a checkpoint's store and sha
+  (`checkpoint_store`, `checkpoint_sha`); with `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes)
+  the bundle itself lies in `run_artifact_chunks` (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default
+  elsewhere) next to the run log as `runs/<project>/<id>.checkpoint`.
 
 The former JSON backend (`runs/<project>/<id>.json` plus the session log file `sessionlog.db`) was deprecated in
 0.2.0 and removed in 0.3.0. A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` is rejected at startup

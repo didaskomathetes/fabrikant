@@ -12,7 +12,7 @@ from ..failures import classify_exception, failed
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from .extra_context import render_extra_context, with_human_decision
+from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
 
 # finish_reason=length → one retry with max_tokens × factor. Reasoning models
 # (Qwen3, …) use the budget for thinking and otherwise return empty content.
@@ -195,6 +195,8 @@ def _step_llm(ctx: dict, step: dict, emit) -> dict:
         prov = _resolve_provider(step)
     except _ProviderError as e:
         return failed(str(e), FailureKind.ENVIRONMENT, output="")
+    if missing := unresolved_issue_vars_failure(step.get("prompt", ""), ctx, step):
+        return missing
     model = (step.get("model") or prov["model"]).strip()
     prompt = with_human_decision(_build_prompt(step, ctx) + render_extra_context(ctx, step, emit), ctx)
     untrusted = step.get("untrusted") or []

@@ -46,10 +46,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from . import config
 from .failures import Failure, parse_kind
@@ -88,6 +89,53 @@ class RunStoreError(Exception):
     """Error writing a run record (invalid record, store or I/O failure)."""
 
 
+@dataclass(frozen=True)
+class LoopState:
+    """A stored non-active pause/disable state of a project or loop (ADR 0019)."""
+
+    state: str  # ``paused`` | ``disabled``
+    until: str | None = None  # ISO auto-resume time; None = until resumed by hand
+
+
+@dataclass(frozen=True)
+class LoopStateChange:
+    """One audit row of a loop-state change (who, when, from, to, until). ``loop`` None = project level."""
+
+    ts: str
+    actor: str
+    project: str
+    loop: str | None
+    from_state: str
+    to_state: str
+    until: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """The public JSON shape (``from``/``to`` keys) — the edge for audit consumers."""
+        return {
+            "ts": self.ts,
+            "actor": self.actor,
+            "project": self.project,
+            "loop": self.loop,
+            "from": self.from_state,
+            "to": self.to_state,
+            "until": self.until,
+        }
+
+
+class ResumedState(NamedTuple):
+    """A state removed by the auto-resume: its key (``project`` / ``project/loop``) and the state it had."""
+
+    key: str
+    old_state: str
+
+
+class ActiveLlm(NamedTuple):
+    """Persisted active LLM choice: provider name and model (``""`` = the provider's default model)."""
+
+    provider: str
+    model: str = ""
+
+
 class PreconditionError(RunStoreError):
     """Precondition of a write operation violated: the run's stored status (or state)
     does not allow the transition. The record stays unchanged (ADR 0034 no. 2)."""
@@ -103,7 +151,7 @@ def _require_status(raw: dict, run_id: str, status: RunStatus) -> None:
 
 
 def valid_run_id(run_id: str) -> bool:
-    """Run ids reach paths and the log file name (`runs/<project>/<id>.log`, archive paths) → reject path traversal."""
+    """Run ids reach paths, the file log name (`runs/<project>/<id>.log`) and run-log keys → reject path traversal."""
     return bool(run_id) and "/" not in run_id and "\\" not in run_id and ".." not in run_id
 
 
@@ -387,8 +435,23 @@ class BaseRunStore(ABC):
     @abstractmethod
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
         """Apply ``mutate`` exclusively to the stored state and store the result
-        redacted (in place, see :func:`fabrikant.secrets._redact_record`); returns it.
+        redacted (in place, see :func:`fabrikant.observability.redact_run_record`); returns it.
         Invalid project/run ids → :class:`RunStoreError`."""
+
+    def _modify_with_snapshot(
+        self, project: str, run_id: str, mutate: Mutation, spec_snapshot: dict | None = None
+    ) -> dict:
+        """Apply ``mutate`` like :meth:`_modify` and store ``spec_snapshot`` with the record.
+
+        Backends that keep snapshots override this to write both in the same transaction (the SQL
+        store does), so a failure cannot leave a record without its snapshot (or vice versa). The
+        default is best effort for backends that keep none: the record is written via :meth:`_modify`
+        and :meth:`put_spec_snapshot`'s ``False`` ("keeps no snapshots") is ignored — the run proceeds
+        without a snapshot and a resume falls back to the current spec."""
+        record = self._modify(project, run_id, mutate)
+        if spec_snapshot is not None:
+            self.put_spec_snapshot(run_id, spec_snapshot)
+        return record
 
     @abstractmethod
     def get_record(self, run_id: str, project: str | None = None) -> dict | None:
@@ -429,6 +492,128 @@ class BaseRunStore(ABC):
         Records with an unknown status cannot be represented in the model and are therefore not
         in the hits (visible only via :meth:`load_report`, ADR 0034)."""
 
+    # ------------------------------------------------------------ Run leases (ADR 0075 stage 2)
+    # The defaults mean "no store lease" (degraded to the host-local file lease): only the SQL
+    # store keeps heartbeat rows (``run_leases`` table, migration 0014). ``owner`` is an opaque
+    # per-process token; ``heartbeat`` is epoch seconds of the last renewal.
+    def run_lease_claim(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool | None:
+        """Take over the run's store lease if free, stale or already ours.
+
+        True = claimed (renew while running), False = a fresh foreign lease stands,
+        None = this store keeps no leases (caller continues without one)."""
+        return None
+
+    def run_lease_renew(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool:
+        """Renew our store lease; False if it is gone or was taken over (lost)."""
+        return False
+
+    def run_lease_release(self, project: str, run_id: str, owner: str | None = None) -> None:
+        """Delete the store lease if it is ours (``owner=None``: whoever holds it — reaper cleanup)."""
+        return None
+
+    def run_lease(self, project: str, run_id: str) -> tuple[str, float] | None:
+        """``(owner, heartbeat)`` of the run's store lease; None if there is none."""
+        return None
+
+    # ------------------------------------------------------------ Loop states (pause, ADR 0019)
+    # Current pause/disable state per (project, loop) plus the append-only audit trail — in the store
+    # since #86 (was state/run-states.json + run-state-changes.jsonl). ``loop=None`` = project level;
+    # stored rows carry ``loop = ''`` for that. Only ``paused``/``disabled`` are stored (``active`` = no row).
+    # The default backend keeps no loop states and says so loudly instead of losing them silently.
+    def _no_loop_states(self) -> None:
+        raise RunStoreError("this store backend keeps no loop states")
+
+    def loop_states(self) -> dict[str, LoopState]:
+        """Current non-active states: key ``project`` or ``project/loop`` → :class:`LoopState`."""
+        self._no_loop_states()
+        return {}  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_change(
+        self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
+    ) -> str:
+        """Set the state of a project/loop atomically with its audit row; returns the previous
+        *effective* state (an expired ``until`` counts as ``active``). ``active`` deletes the row."""
+        self._no_loop_states()
+        return ""  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[ResumedState]:
+        """Delete every state whose ``until`` has passed (one transaction, audit row each);
+        returns each affected key with the state it had inside that same transaction."""
+        self._no_loop_states()
+        return []  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_put(
+        self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
+    ) -> bool:
+        """Raw upsert of a loop-state row without an audit entry (legacy import / tests).
+        ``if_absent=True``: keep an existing row. Returns True if the row was written."""
+        self._no_loop_states()
+        return False  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_changes(self) -> list[LoopStateChange]:
+        """Audit trail in insertion order."""
+        self._no_loop_states()
+        return []  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_changes_import(self, records: list[LoopStateChange]) -> None:
+        """Append legacy audit records verbatim,
+        idempotently: a record whose full key (ts/actor/project/loop/from/to/until) is already
+        stored is skipped, so a second instance re-importing the same legacy file adds no duplicates."""
+        self._no_loop_states()
+
+    # ------------------------------------------------------------ Branch overrides (ADR 0004)
+    # Runtime target branch per project, laid over the spec default at load time — in the store
+    # since the remaining-state migration (was state/branch-overrides.json). No row = spec default.
+    def _no_branch_overrides(self) -> None:
+        raise RunStoreError("this store backend keeps no branch overrides")
+
+    def branch_overrides(self) -> dict[str, str]:
+        """Current overrides: project → branch."""
+        self._no_branch_overrides()
+        return {}  # pragma: no cover - _no_branch_overrides always raises
+
+    def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
+        """Upsert a project's override branch. ``if_absent=True``: keep an existing row.
+        Returns True if the row was written."""
+        self._no_branch_overrides()
+        return False  # pragma: no cover - _no_branch_overrides always raises
+
+    def branch_override_delete(self, project: str) -> bool:
+        """Remove a project's override (falls back to the spec default). Returns True if one existed."""
+        self._no_branch_overrides()
+        return False  # pragma: no cover - _no_branch_overrides always raises
+
+    # ------------------------------------------------------------ Active LLM (ADR 0052)
+    # The provider + model picked at runtime (UI/API) — in the store since the remaining-state
+    # migration (was state/active_llm). No row = the configured default provider applies.
+    def _no_active_llm(self) -> None:
+        raise RunStoreError("this store backend keeps no active LLM choice")
+
+    def active_llm(self) -> ActiveLlm | None:
+        """The persisted choice, or None if none was made."""
+        self._no_active_llm()
+        return None  # pragma: no cover - _no_active_llm always raises
+
+    def active_llm_put(self, choice: ActiveLlm, *, if_absent: bool = False) -> bool:
+        """Persist the choice (empty provider: :class:`InvalidRecordError` via the DB CHECK).
+        ``if_absent=True``: keep an existing choice. Returns True if the row was written."""
+        self._no_active_llm()
+        return False  # pragma: no cover - _no_active_llm always raises
+
+    # ------------------------------------------------------------ Spec snapshot (ADR 0075 stage 2)
+    # The run's spec snapshot (expanded spec + referenced files, fabrikant.spec_snapshot) lives apart from
+    # the run record, keyed by run id: listings never load it, the orchestrator job and a resume read it.
+    # The defaults keep no snapshot (a backend without the table): put returns False, get returns None.
+    def put_spec_snapshot(self, run_id: str, snapshot: dict) -> bool:
+        """Store ``snapshot`` (a :func:`fabrikant.spec_snapshot.build_snapshot` dict) with the run.
+
+        True when stored (replacing any previous one); False when this store keeps no snapshots."""
+        return False
+
+    def get_spec_snapshot(self, run_id: str) -> dict | None:
+        """The snapshot stored with the run, or None (unknown run / none stored / unsupported here)."""
+        return None
+
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
         self,
@@ -439,6 +624,7 @@ class BaseRunStore(ABC):
         create: bool = False,
         allow_missing: bool = False,
         expect: RunStatus | None = None,
+        spec_snapshot: dict | None = None,
     ) -> dict:
         """Write a record if the precondition holds on the stored state.
 
@@ -446,7 +632,10 @@ class BaseRunStore(ABC):
         may be missing (new creation without existence check, e.g. queued placeholder that `run_loop`
         overwrites at start). Otherwise the stored status must be able to transition
         to the record status per ``RUN_TRANSITIONS`` (see :func:`_check_transition`, ``expect``:
-        expected status). Returns the passed record; :class:`PreconditionError` if violated."""
+        expected status). ``spec_snapshot`` (a fresh run's snapshot, ADR 0075 stage 2) is stored with
+        the record — atomically where the backend keeps snapshots, best effort where it keeps none
+        (see :meth:`_modify_with_snapshot`). Returns the passed record; :class:`PreconditionError` if
+        violated."""
 
         def mutate(raw: dict | None) -> dict:
             if create:
@@ -462,11 +651,12 @@ class BaseRunStore(ABC):
                 _keep_push_branch(raw, record)
             return record
 
-        return self._modify(project, run_id, mutate)
+        return self._modify_with_snapshot(project, run_id, mutate, spec_snapshot)
 
-    def create(self, project: str, run_id: str, record: dict) -> dict:
-        """Create a new record; the run must not exist (otherwise :class:`PreconditionError`)."""
-        return self._write_with_precondition(project, run_id, record, create=True)
+    def create(self, project: str, run_id: str, record: dict, *, spec_snapshot: dict | None = None) -> dict:
+        """Create a new record; the run must not exist (otherwise :class:`PreconditionError`).
+        ``spec_snapshot`` is stored atomically with the record where supported (see :meth:`write`)."""
+        return self._write_with_precondition(project, run_id, record, create=True, spec_snapshot=spec_snapshot)
 
     def write(
         self,
@@ -476,14 +666,19 @@ class BaseRunStore(ABC):
         *,
         allow_missing: bool = False,
         expect: RunStatus | None = None,
+        spec_snapshot: dict | None = None,
     ) -> dict:
         """Write a record (engine checkpoints); the transition from the stored status must be allowed per
         ``RUN_TRANSITIONS`` (or identical for a non-terminal status).
 
         ``allow_missing=True``: the run may also be missing (new creation, e.g. queued placeholder
         that `run_loop` overwrites at start). ``expect``: the stored status must be exactly
-        this (otherwise :class:`PreconditionError`)."""
-        return self._write_with_precondition(project, run_id, record, allow_missing=allow_missing, expect=expect)
+        this (otherwise :class:`PreconditionError`). ``spec_snapshot`` (a fresh run's snapshot,
+        ADR 0075 stage 2) is stored with the record in the same transaction where the backend keeps
+        snapshots; a backend that keeps none ignores it and the write still succeeds."""
+        return self._write_with_precondition(
+            project, run_id, record, allow_missing=allow_missing, expect=expect, spec_snapshot=spec_snapshot
+        )
 
     def approve(self, project: str, run_id: str, record: dict, actor: str | None = None) -> dict:
         """Approval audit: set ``approved_by`` (status stays ``needs_approval``).

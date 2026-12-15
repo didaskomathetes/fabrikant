@@ -118,63 +118,6 @@ def _redact(s: str) -> str:
     return s
 
 
-def _redact_fields(entry: object, keys: tuple[str, ...]) -> None:
-    """Mask the string values of ``keys`` in place (non-dicts and non-strings are left alone)."""
-    if isinstance(entry, dict):
-        for k in keys:
-            if isinstance(entry.get(k), str):
-                entry[k] = _redact(entry[k])
-
-
-def _redact_review(review: object) -> None:
-    """Mask the free texts of a step's ``review``: reviewers quote the diff they judge."""
-    if not isinstance(review, dict):
-        return
-    _redact_fields(review, ("summary",))
-    for finding in review.get("findings") or []:
-        _redact_fields(finding, ("text", "suggestion"))
-    for check in review.get("acceptance") or []:
-        _redact_fields(check, ("criterion", "evidence"))
-
-
-def _redact_record(record: dict) -> dict:
-    """Mask secrets in record fields BEFORE the record is written as JSON
-    (run JSON is readable in the UI via /api/run/{id} — must carry no token)."""
-    for s in record.get("steps", []):
-        for k in ("summary", "output"):
-            if s.get(k):
-                s[k] = _redact(s[k])
-        # Nested verify checks: per-check output is its own data path
-        # (e.g. shell output with secrets) — must be masked too.
-        for v in s.get("verify") or []:
-            for k in ("output", "summary"):
-                if v.get(k):
-                    v[k] = _redact(v[k])
-        _redact_review(s.get("review"))
-    for k in ("error", "note"):
-        if record.get(k):
-            record[k] = _redact(record[k])
-    # Approval context (what/permissions/issue): mask string values so no
-    # secret (e.g. from step.permissions or a cmd) ends up in the UI-readable
-    # JSON.
-    appr = record.get("approval")
-    if isinstance(appr, dict):
-        for k, v in appr.items():
-            if isinstance(v, str):
-                appr[k] = _redact(v)
-            elif isinstance(v, list):
-                appr[k] = [_redact(x) if isinstance(x, str) else x for x in v]
-    # Run variables (record['vars']): mask string values — variables can
-    # carry secrets (e.g. spec env values), the record is readable in the UI via
-    # /api/run/{id}.
-    vars_ = record.get("vars")
-    if isinstance(vars_, dict):
-        for k, v in vars_.items():
-            if isinstance(v, str):
-                vars_[k] = _redact(v)
-    return record
-
-
 REDACTED = "[REDACTED]"
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
 # value-based `_redact`. Order matters: private-key blocks first.
@@ -363,8 +306,9 @@ _SECRET_EXACT_KEY_RE = re.compile(r"(?:key|auth|bearer|pat|dsn|pwd)", re.I)
 # the bare singular ``input_token`` / ``output_token`` forms can be credentials, so only plural counts.
 _NOT_SECRET_KEY_RE = re.compile(
     r"^(?!.*(?:secret|passw|credential|api[_-]?key|authorization|private[_-]?key))"
-    r"(?:\w*[_-])?(?:(?:max|min|num|n|total)[_-]?tokens?|(?:prompt|completion|input|output)[_-]?tokens)$"
-    r"|^tokens?[_-](?:budget|limit|count|used|usage|ttl|max|min)$",
+    r"(?:\w*[_-])?(?:(?:max|min|num|n|total)[_-]?tokens?"
+    r"|(?:prompt|completion|input|output|read|write|reasoning)[_-]?tokens)$"
+    r"|^tokens?[_-](?:budget|limit|count|used|usage|ttl|max|min|in|out)$",
     re.I,
 )
 
@@ -377,15 +321,31 @@ def is_secret_key(key: object) -> bool:
     return bool(_SECRET_KEY_RE.search(name)) and not _NOT_SECRET_KEY_RE.match(name)
 
 
+#: The one container key of token counts (``tokens: {input, output, cache_read, ...}``, per model call).
+_TOKEN_COUNTS_KEY = "tokens"
+
+
+def _is_token_counts(key: object, value: Any) -> bool:
+    """Whether ``key: value`` is a map of token *counts* (numbers only), not a credential."""
+    return (
+        str(key).lower() == _TOKEN_COUNTS_KEY
+        and isinstance(value, dict)
+        and all(isinstance(v, int | float) and not isinstance(v, bool) for v in value.values())
+    )
+
+
 def redact_secret_keys(obj: Any) -> Any:
     """Recursively mask values of secret-looking keys (token, password, api key, ...).
 
     A matching key masks its *entire* value (any type), so a secret held as a list or
     nested dict (e.g. ``api_keys: [...]``, ``credentials: {user, pass}``) is not returned
-    verbatim.
+    verbatim. Exception: ``tokens`` holding only numbers is a token-count map and is kept.
     """
     if isinstance(obj, dict):
-        return {k: MASKED_VALUE if is_secret_key(k) else redact_secret_keys(v) for k, v in obj.items()}
+        return {
+            k: MASKED_VALUE if is_secret_key(k) and not _is_token_counts(k, v) else redact_secret_keys(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [redact_secret_keys(v) for v in obj]
     return obj

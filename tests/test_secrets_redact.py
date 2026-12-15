@@ -1,4 +1,4 @@
-"""Secret-Masking: _redact_record deckt auch nested verify-Output ab.
+"""Secret-Masking: redact_run_record deckt auch nested verify-Output ab.
 
 Regressionstest für das Review-Finding: verify[].output war ein ungefilterter
 Datapfad in die Run-JSON (per /api/run/{id} im UI lesbar — darf kein Token tragen).
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from fabrikant import secrets
+from fabrikant import observability, secrets
 
 SECRET = "sk-SECRET-XYZ999"
 
@@ -37,7 +37,7 @@ def test_verify_output_is_redacted(secret_env):
             }
         ],
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["steps"][0]["verify"][1]["output"]
     assert "[REDACTED]" in out["steps"][0]["summary"]
@@ -47,7 +47,7 @@ def test_verify_output_is_redacted(secret_env):
 
 def test_verify_without_key_is_noop(secret_env):
     rec = {"id": "t", "steps": [{"name": "s", "type": "shell", "summary": "ok"}]}
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert out["steps"][0]["summary"] == "ok"
 
 
@@ -62,7 +62,7 @@ def test_usage_key_survives_redaction(secret_env):
             }
         ]
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert out["steps"][0]["usage"]["total_tokens"] == 3
 
 
@@ -79,7 +79,7 @@ def test_approval_context_is_redacted(secret_env):
             "tier": 2,
         },
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["approval"]["what"]
     assert "[REDACTED]" in out["approval"]["permissions"][1]
@@ -99,12 +99,31 @@ def test_run_vars_are_redacted(secret_env):
             "label": "ready to develop",
         },
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["vars"]["token"]
     # saubere Werte bleiben unangetastet
     assert out["vars"]["issue_number"] == "42"
     assert out["vars"]["label"] == "ready to develop"
+
+
+def test_queued_vars_are_redacted(secret_env):
+    """Queued trigger variables (record['queued_vars']) carry untrusted payloads
+    (issue_body, pr_body, Slack alert_text) and persist before the run starts —
+    a registered secret inside them must be masked like in `vars`."""
+    rec = {
+        "id": "t",
+        "queued_vars": {
+            "issue_number": "42",
+            "issue_body": f"body with {SECRET} inside",
+            "alert_text": f"hilfe {SECRET}",
+        },
+    }
+    out = observability.redact_run_record(rec)
+    assert SECRET not in str(out)
+    assert "[REDACTED]" in out["queued_vars"]["issue_body"]
+    assert "[REDACTED]" in out["queued_vars"]["alert_text"]
+    assert out["queued_vars"]["issue_number"] == "42"
 
 
 def test_secrets_does_not_iterate_environ(monkeypatch):
@@ -219,3 +238,13 @@ def test_redact_secret_keys_masks_whole_value_any_type():
     assert out["token"] == secrets.MASKED_VALUE
     assert out["name"] == "n"
     assert out["nested"] == {"ok": 1, "secret": secrets.MASKED_VALUE}
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [({"input": 1, "cache_read": 2.5}, True), ({}, True), ({"input": True}, False), ("ghp_x", False)],
+)
+def test_token_counts_map_is_not_a_secret_key(value, kept):
+    """Bare ``tokens`` holding only numbers is per-call usage (step_finish), anything else stays masked."""
+    out = secrets.redact_secret_keys({"tokens": value})["tokens"]
+    assert (out == value) is kept

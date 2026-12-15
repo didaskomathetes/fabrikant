@@ -134,6 +134,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `review_rounds` | `2` | fix rounds after the reviewer requests changes |
 | `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
 | `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
+| `test_timeout` | `1800` | timeout of the test step and of each fix check of the PR review, in seconds |
 | `poll` | `60` | seconds between two polls of the trigger |
 | `priority_labels` | `["p0", "p1", "p2", "p3"]` | pick order by label, first is most urgent (ADR 0021) |
 | `builder_context` | `[]` | extra_context of the builder step (changes) |

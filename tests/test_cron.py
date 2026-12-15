@@ -45,6 +45,7 @@ def test_next_times_step_offset_from_zero():
     assert [d.month for d in cron.next_times("0 0 1 */3 *", NOW, 2)] == [12, 3]
 
 
+@pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_next_times_never_matching_is_bounded_and_fast():
     """Nie passend (31.2.) → [] ohne bis Jahr 9999 zu laufen (früher Overflow/500)."""
     t0 = time.monotonic()

@@ -180,6 +180,22 @@ def test_proxy_config_logs_to_stdout_and_leaves_clients_to_the_policies(tmp_path
     assert proxyconfig.main([]) == 2
 
 
+def test_proxy_config_reads_the_max_clients_env(tmp_path, monkeypatch):
+    """The init container renders ``MaxClients`` from ``FABRIKANT_EGRESS_MAX_CLIENTS`` (chart
+    ``egressProxy.maxClients``); an invalid value fails the pod instead of starting a capped proxy."""
+    from fabrikant import egress
+    from fabrikant.k8s import proxyconfig
+
+    monkeypatch.setenv("FABRIKANT_EGRESS_ALLOWLIST", "example.org")
+    monkeypatch.setenv(egress.MAX_CLIENTS_VAR, "256")
+    assert proxyconfig.main([str(tmp_path / "conf")]) == 0
+    assert "MaxClients 256" in (tmp_path / "conf" / "tinyproxy.conf").read_text()
+
+    monkeypatch.setenv(egress.MAX_CLIENTS_VAR, "0")
+    with pytest.raises(RuntimeError, match=egress.MAX_CLIENTS_VAR):
+        proxyconfig.main([str(tmp_path / "conf2")])
+
+
 def test_the_execution_env_cannot_turn_isolation_off(monkeypatch):
     """A step's `env:` names the isolation setting: the client still reads the server's (review finding)."""
     from fabrikant.k8s.runtime import KubernetesRuntime

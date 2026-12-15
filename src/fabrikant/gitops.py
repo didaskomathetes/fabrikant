@@ -264,15 +264,22 @@ def _git_push(repo_root: Path, branch: str, *, force: bool = False) -> None:
     _git_remote(repo_root, "push", *(["--force-with-lease"] if force else []), ORIGIN, branch)
 
 
-def remote_branch_exists(repo_root: Path, branch: str) -> bool:
-    """Whether `origin` has `refs/heads/<branch>`, asked through `ls-remote`.
+def remote_branch_head(repo_root: Path, branch: str) -> str | None:
+    """The commit of `refs/heads/<branch>` on `origin`, asked through `ls-remote`; None if origin does not have it.
 
     Only git's "no matching ref" exit code means absent; authentication, network and local failures
     raise `GitError`, so a caller never mistakes them for a missing branch."""
     p = _git_remote(
         repo_root, "ls-remote", "--exit-code", "--heads", ORIGIN, f"refs/heads/{branch}", ok_codes=LS_REMOTE_OK_CODES
     )
-    return p.returncode == 0
+    if p.returncode != 0:
+        return None
+    return p.stdout.split()[0] if p.stdout.strip() else ""
+
+
+def remote_branch_exists(repo_root: Path, branch: str) -> bool:
+    """Whether `origin` has `refs/heads/<branch>` (see :func:`remote_branch_head`)."""
+    return remote_branch_head(repo_root, branch) is not None
 
 
 def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
@@ -294,6 +301,44 @@ def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
     if p.returncode != 0:
         raise GitError(f"git update-ref -d fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
     return False
+
+
+def _git_local(repo_root: Path, *args: str) -> None:
+    """A local ``git <args>`` in ``repo_root``; raises :class:`~fabrikant.failures.GitError` (redacted) on failure."""
+    p = subprocess.run(
+        ["git", "-C", str(repo_root), *args], capture_output=True, text=True, timeout=30, env=hardened_git_env()
+    )
+    if p.returncode != 0:
+        raise GitError(f"git {args[0]} failed: {_redact(p.stderr.strip())}", p.stderr)
+
+
+def repo_toplevel(path: Path) -> Path | None:
+    """Top of the checkout (repo or worktree) containing ``path`` (e.g. above a ``repo.subpath``); None outside git."""
+    top = _git_out(path, "rev-parse", "--show-toplevel") if path.is_dir() else None
+    return Path(top) if top else None
+
+
+def drop_merged_branch(repo_root: Path, branch: str) -> None:
+    """Remove the local traces of a work branch deleted on origin after its merge (issue #558).
+
+    Prunes `origin/<branch>` (:func:`sync_tracking_ref`) and deletes the shared repo's `refs/heads/<branch>`: the git
+    step continues an existing local branch when origin has none (issue #323), so a leftover local ref would make the
+    next feed build on the merged branch's stale base. A checkout of the branch in ``repo_root`` itself is detached
+    first (the working tree stays as it is); a checkout in another worktree makes the deletion fail. Nothing is
+    removed while origin still has the branch. Without an `origin` remote: no-op."""
+    from .gitauth import origin_url  # gitauth → hosting → gitops
+
+    if not origin_url(repo_root):
+        return
+    with repo_lock(repo_root):  # shared repo: not parallel to worktree add (issue #460)
+        if sync_tracking_ref(repo_root, branch):
+            return
+        local = f"refs/heads/{branch}"
+        if _git_out(repo_root, "rev-parse", "--verify", "--quiet", local) is None:
+            return
+        if _git_out(repo_root, "symbolic-ref", "--quiet", "HEAD") == local:
+            _git_local(repo_root, "checkout", "--detach")
+        _git_local(repo_root, "branch", "-D", branch)
 
 
 def worktree_roots() -> list[Path]:

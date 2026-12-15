@@ -41,6 +41,7 @@ def test_run_group_returns_output_and_code():
     assert not procs._live  # nach Ende nicht mehr vorgemerkt
 
 
+@pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_run_group_timeout_kills_grandchildren(tmp_path):
     """Regression: subprocess.run tötete nur `sh`; der eigentliche Befehl lief weiter."""
     pidfile = tmp_path / "pid"

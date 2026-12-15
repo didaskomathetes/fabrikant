@@ -1,6 +1,6 @@
 # ADR 0019: Pause/resume/disable per project and loop
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; references fixed 2026-12-02
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-12-14: pause state and audit trail in the run store (`loop_states`/`loop_state_changes`, migration 0018; legacy files imported once, then renamed `.migrated`); references fixed 2026-12-02
 
 ## Context
 
@@ -48,13 +48,18 @@ stateDiagram-v2
   (UI/CLI/chat/API). Running runs are not affected.
 - The project state beats the loop state (project != `active` → applies to all
   loops).
-- Persisted in `state/run-states.json` (written atomically), **not** in the spec
-  → survives restarts and spec changes. Only `paused`/`disabled` are stored;
-  `active` = no entry.
+- Persisted in the run store (`loop_states` table, one row per project/loop,
+  `loop = ''` = project level), **not** in the spec → survives restarts and
+  spec changes and is shared by every instance on the database. Only
+  `paused`/`disabled` are stored; `active` = no row. (Was
+  `state/run-states.json`; the legacy file is imported once on first use, then
+  renamed aside `.migrated` — no dual write.)
 - `until` is checked on every scheduler tick (`resume_expired`); expired entries
   count as `active` immediately.
-- Audit log `state/run-state-changes.jsonl` (JSONL: ts, actor, project, loop,
-  from, to, until) + stdout.
+- Audit trail in the store (`loop_state_changes`: ts, actor, project, loop,
+  from, to, until) + stdout. (Was `state/run-state-changes.jsonl`; the legacy
+  file is imported once — idempotently, keyed on the full record — then renamed
+  aside `.migrated`.)
 - Interfaces: `POST /api/projects/<p>/state` (`{state, loop?, until?}`), CLI
   `fabrikant pause|resume|disable`, chat, UI buttons.
 
@@ -83,7 +88,7 @@ worktrees of running runs. **Still open** and not supported: slots
 (`max_parallel`), dedup and priority waiters (`runs.claim_run`) are
 process-local; parallel processes on the same project can exceed the slot limit
 and start the same trigger twice. Cross-process slots/dedup are a follow-up topic
-(issue #86). Limitation: the PID check only applies on the same host. Details of the
+(issue #86; design in ADR 0084). Limitation: the PID check only applies on the same host. Details of the
 lease implementation are in ADR 0028.
 
 ## Specs without `repo:`

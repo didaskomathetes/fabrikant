@@ -3,146 +3,75 @@
 from __future__ import annotations
 
 import contextlib
-import hmac
 import json
-import mimetypes
 import os
 import signal
-import threading
-import time
 import urllib.parse
-from collections.abc import Callable
-from dataclasses import asdict
-from datetime import UTC, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any, NamedTuple
+from http.server import ThreadingHTTPServer
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
-
-import yaml
 
 from . import (
     alerts,
     auth,
-    branches,
     config,
-    connections,
-    costs,
-    dashboard,
-    inbox,
-    kpis,
-    metrics,
     oidc,
-    pause,
     procs,
     retry_chains,
-    runsearch,
+    runartifacts,
     sandbox,
-    schedule,
-    secrets,
-    sessionlog,
+    server_payloads,
+    server_streaming,
     spec_proposals,
-    stream,
-    trigger_health,
     webhook,
 )
-from . import llm as llm_registry
 from .chat import (
-    _cancel_chat,
-    _chat,
-    _finish_chat,
-    _register_chat,
-    decide_run_gate,
     requeue_approved_runs,
     start_decision_recovery,
-    wake_decided_runs,
     wake_waiting_run,
 )
-from .connection_check import check_connection
-from .decisions import api as decision_api
-from .decisions import kinds as decision_kinds
-from .decisions import service as decision_service
 from .decisions import step_run
-from .decisions import store as decision_store
-from .decisions.model import Actor, DecisionError
-from .decisions.runlink import waiting_on
+from .decisions.model import DecisionError
 from .engine import (
-    pool_status,
-    queued_trigger_snapshot,
     requeue_queued_runs,
     set_decision_waker,
     shutdown_launcher,
-    start_priority_run,
 )
 from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
-from .i18n import t as _t
-from .memory import api as memory_api
 from .routes import Route, find_route
-from .runmeta import run_meta
-from .runmodel import DecisionStatus
 from .runs import (
-    LOCK_KEY_SEP,
-    awaits_human,
-    get_run,
-    get_run_log,
-    get_run_log_path,
-    is_queued_resume,
-    last_run_per_loop,
-    list_runs,
-    load_records,
-    loop_limits,
-    max_parallel_for,
-    parse_runs,
-    queued_resumes,
     reap_orphaned_runs,
-    select_pending_approvals,
-    slot_snapshot,
 )
 from .scheduler import Scheduler
-from .spec_expand import _load_template
-from .specs import SpecConflict, SpecUpdate, load_projects, load_spec_raw, save_spec, spec_hash, spec_path
+from .server_endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
+from .server_endpoints_connections import ConnectionEndpointsMixin
+from .server_endpoints_decisions import DecisionEndpointsMixin
+from .server_endpoints_projects import ProjectEndpointsMixin
+from .server_endpoints_runs import RunEndpointsMixin
 from .steps.escalation import migrate_waiting_runs
-
-# Parameters that switch GET /api/runs into the paginated search mode.
-_RUN_SEARCH_PARAMS = ("q", "from", "to", "status", "loop", "cursor", "failure_kind")
-LEGACY_RUNS_LIMIT = 50  # default `limit` of the simple /api/runs list
-
-
-def _chains_or_empty() -> list[retry_chains.RetryChain]:
-    """All retry chains for the overview; an unreadable store (ADR 0036)
-    does not cripple the dashboard — empty + log."""
-    try:
-        return retry_chains.ChainStore().all()
-    except (OSError, ValueError) as e:
-        print(t("server.chains_unreadable", error=e))
-        return []
-
 
 DECISIONS_PATH = "/api/decision-requests"
 MEMORIES_PATH = "/api/memories"
 APPROVALS_PATH = "/api/approvals"
-# Routes with their own HMAC auth that stay reachable via the tunnel host.
-INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
+# INTAKE_PATH_PREFIXES (own HMAC auth, reachable via the tunnel host) lives with the auth endpoints.
 
 
-class RunStartResult(NamedTuple):
-    """Response of `_start_run`: JSON payload and HTTP status."""
+class FabrikantHandler(
+    AuthEndpointsMixin,
+    DecisionEndpointsMixin,
+    ProjectEndpointsMixin,
+    RunEndpointsMixin,
+    ConnectionEndpointsMixin,
+):
+    """HTTP handler: plumbing/dispatch in this class, endpoints in the ``server_endpoints_*`` mixins."""
 
-    payload: dict[str, Any]
-    status: int
-
-
-class FabrikantHandler(BaseHTTPRequestHandler):
     server_version = "fabrikant/0.3"
 
     def log_message(self, format: str, *args: object) -> None:  # quieter (name as in the base class)
         pass
-
-    _who: auth.Principal | None = None  # Aufrufer des aktuellen Requests (None = auth none/anonym)
-    _via_token = False  # the caller authenticated with FABRIKANT_TOKEN (a machine credential, ADR proposal 0078)
 
     def _json(self, obj, code=200, headers: dict[str, str] | None = None):
         body = json.dumps(obj, indent=1, ensure_ascii=False).encode()
@@ -222,328 +151,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _read_intake(self, path: str, prefix: str) -> tuple[str, str, bytes]:
-        """Shared intake head for webhook/alert: split `<prefix><project>/<loop>`
-        and read the raw body. Invalid path → 401 (no oracle, like missing auth)."""
-        parts = path[len(prefix) :].split("/")
-        length = webhook.parse_content_length(self.headers.get("Content-Length"))
-        body = self.rfile.read(length) if length else b""
-        if len(parts) != 2 or not all(parts):
-            raise webhook.WebhookError(401, t("api.invalid_signature"))
-        return parts[0], parts[1], body
-
-    def _webhook(self, path: str):
-        """POST /api/webhook/<project>/<loop>: verify HMAC, map payload, start run."""
-        try:
-            name, lname, body = self._read_intake(path, webhook.WEBHOOK_PATH_PREFIX)
-            found = webhook.find_trigger(load_projects().get(name), lname)
-            trig = webhook.authenticate(
-                found,
-                body,
-                webhook.header_value(self.headers, webhook.SIGNATURE_HEADER),
-                timestamp=webhook.header_value(self.headers, webhook.TIMESTAMP_HEADER),
-                nonce=webhook.header_value(self.headers, webhook.NONCE_HEADER),
-            )
-            vars_ = webhook.map_payload(body, trig.get("map") or {})
-        except (webhook.WebhookError, ValueError) as e:
-            code = e.status if isinstance(e, webhook.WebhookError) else 400
-            self._json({"error": str(e)}, code)
-            return
-        self._json(*self._start_run(name, lname, "webhook", vars_ or None, "on_webhook", actor="webhook"))
-
-    def _alert(self, path: str):
-        """POST /api/alert/<project>/<loop>: verify HMAC, normalize alert, start triage run."""
-        try:
-            name, lname, body = self._read_intake(path, alerts.ALERT_PATH_PREFIX)
-            found = alerts.find_trigger(load_projects().get(name), lname)
-            trig = alerts.authenticate(
-                found,
-                body,
-                webhook.header_value(self.headers, webhook.SIGNATURE_HEADER),
-                self.headers.get(alerts.SENTRY_SIGNATURE_HEADER, ""),
-            )
-            alert = alerts.parse_alert(trig["source"], body)
-        except webhook.WebhookError as e:
-            self._json({"error": str(e)}, e.status)
-            return
-        if alert is None:
-            self._json({"ignored": True, "reason": t("api.not_an_incident")}, 200)
-            return
-        self._json(*self._start_run(name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert"))
-
-    # ---- decision requests (ADR proposal 0078, decision 12) ----
-    @property
-    def _decision_actor(self) -> Actor:
-        """Who calls (ADR proposal 0078, decision 5; the gate already checked role and CSRF):
-
-        - ``FABRIKANT_TOKEN`` → a machine actor: creates, reads and withdraws its own requests, never responds. A
-          shared token proves no human presence (an agent or script that can read it would approve its own push).
-        - a session user (login) → a person with their role (ADR 0030).
-        - mode ``none`` without a token → the local operator, as for the run-gate endpoints. This is a local
-          single-user convenience, not a boundary against an agent with shell access on the same host (#341).
-
-        Runs, MCP and the chat copilot act in-process as agent actors and never reach this."""
-        if self._via_token:
-            return Actor.machine(f"api:{auth.TOKEN_USER}")
-        if self._who is not None:
-            return Actor.human(self._who.name, self._who.role)
-        return Actor.human(f"api:{self.client_address[0]}", auth.OPERATOR)
-
-    def _decision_response(self, produce: Callable[[], dict]) -> None:
-        try:
-            self._json(produce())
-        except DecisionError as e:
-            self._json({"error": str(e)}, e.status)
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
-
-    def _list_decisions(self) -> None:
-        """GET /api/decision-requests"""
-        self._decision_response(lambda: decision_api.list_payload(self._query_params()))
-
-    def _create_decision(self) -> None:
-        """POST /api/decision-requests"""
-        payload = self._read_json()
-        if payload is not None:
-            self._decision_response(lambda: decision_api.create_payload(payload, self._decision_actor))
-
-    def _get_decision(self, request_id: str) -> None:
-        """GET /api/decision-requests/<id>: the request with its rendered review; a pending request found stale is
-        stored ``stale`` and its waiting run ended."""
-        self._decision_response(lambda: decision_service.detail(request_id, wake=wake_waiting_run))
-
-    def _get_decision_file(self, request_id: str) -> None:
-        """GET /api/decision-requests/<id>/file?path=: a full file, base + patch, changed lines marked."""
-        path = self._query_param("path") or ""
-        self._decision_response(lambda: decision_service.file_view(request_id, path))
-
-    def _respond_decision(self, request_id: str) -> None:
-        """POST /api/decision-requests/<id>/respond"""
-        payload = self._read_json()
-        if payload is not None:
-            actor = self._decision_actor
-            self._decision_response(
-                lambda: decision_api.respond_payload(
-                    request_id, payload, actor, wake_waiting_run, start_decision_recovery
-                )
-            )
-
-    def _withdraw_decision(self, request_id: str) -> None:
-        """POST /api/decision-requests/<id>/withdraw"""
-        payload = self._read_json()
-        if payload is not None:
-            actor = self._decision_actor
-            self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
-
-    # ---- project memory (ADR 0079): read by every signed-in user; written only through memory_change requests ----
-    def _list_memories(self) -> None:
-        """GET /api/memories"""
-        self._decision_response(lambda: memory_api.list_payload(self._query_params()))
-
-    def _get_memory(self, memory_id: str) -> None:
-        """GET /api/memories/<id>: the current version, the version history and open requests."""
-        self._decision_response(lambda: memory_api.detail_payload(memory_id))
-
-    def _get_approvals(self) -> None:
-        """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
-        params = self._query_params()
-        kind = params.get("kind") or None
-        if kind and kind not in {*inbox.InboxKind, *decision_kinds.kind_names()}:
-            self._json({"error": t("api.unknown_inbox_kind", kind=kind)}, 400)
-            return
-
-        def payload() -> dict:
-            if inbox.is_open_filter(params.get("status")):
-                items = inbox.open_items(params.get("project") or None, kind)
-                return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": None}
-            items, cursor = inbox.past_items(params)
-            return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": cursor}
-
-        self._decision_response(payload)
-
-    def _auth_ok(self) -> bool:
-        """Optional bearer token (FABRIKANT_TOKEN). If empty → origin check only."""
-        token = os.environ.get("FABRIKANT_TOKEN", "").strip()
-        if not token:
-            return True
-        auth = self.headers.get("Authorization", "")
-        return hmac.compare_digest(auth, f"Bearer {token}")
-
-    @property
-    def _actor(self) -> str | None:
-        """Audit name of the caller (``started_by``/``approved_by``); None without auth."""
-        return self._who.name if self._who else None
-
-    @property
-    def _audit_actor(self) -> str:
-        """Trigger for audit logs: ``user:<name>``, without auth ``api:<ip>``."""
-        return f"user:{self._actor}" if self._actor else f"api:{self.client_address[0]}"
-
-    def _gate(self, method: str, path: str) -> bool:
-        """Check auth + role (ADR 0030) and set ``self._who``.
-
-        Sends 401/403 itself on rejection and then returns False.
-        Mode ``none``: GET open, POST as before origin + optional token."""
-        self._who = auth.token_principal(self.headers.get("Authorization", ""))
-        self._via_token = self._who is not None
-        if path.startswith(INTAKE_PATH_PREFIXES):
-            # Webhooks/Alerts use their own raw-body HMAC authentication (ADR 0027/0030),
-            # not browser/session authentication.
-            return True
-        writes = method not in ("GET", "HEAD")
-        if auth.mode() == auth.MODE_NONE:
-            if writes and not (self._origin_ok() and self._auth_ok()):
-                self._json({"error": "zugriff verweigert (Origin/Token)"}, 403)
-                return False
-            return True
-        # Token callers (CLI/automation) are not a browser: no origin/CSRF requirement.
-        if writes and self._who is None and not self._origin_ok():
-            self._json({"error": "zugriff verweigert (Origin)"}, 403)
-            return False
-        self._who = self._who or self._session()
-        required = auth.required_role(method, path)
-        if required is None:
-            return True
-        if self._who is None:
-            self._json({"error": t("api.login_required")}, 401)
-        elif not self._who.allows(required):
-            self._json({"error": t("api.role_required", role=required)}, 403)
-        elif writes and not auth.csrf_ok(self._who, self.headers.get(auth.CSRF_HEADER, "")):
-            self._json({"error": t("api.csrf_invalid")}, 403)
-        else:
-            return True
-        return False
-
-    def _session(self) -> auth.Principal | None:
-        return auth.session_principal(auth.cookie_value(self.headers.get("Cookie", "")))
-
-    def _session_payload(self) -> dict:
-        who = self._session() if auth.mode() != auth.MODE_NONE else None
-        return {
-            "mode": auth.mode(),
-            "user": who.name if who else None,
-            "role": who.role if who else None,
-            "csrf": who.csrf if who else None,
-        }
-
-    def _login(self):
-        """POST /api/login {user, password} → Session-Cookie + CSRF-Token."""
-        payload = self._read_json()
-        if payload is None:
-            return
-        if auth.mode() != auth.MODE_LOCAL:
-            self._json({"error": _t("server.login_only_in_fabrikant_auth")}, 400)
-            return
-        result = auth.login(str(payload.get("user", "")), str(payload.get("password", "")))
-        if result is None:
-            self._json({"error": t("api.bad_credentials")}, 401)
-            return
-        sid, who = result
-        self._json(
-            {"user": who.name, "role": who.role, "csrf": who.csrf},
-            headers={"Set-Cookie": auth.set_cookie_header(sid)},
-        )
-
-    def _redirect(self, location: str, cookies: tuple[str, ...] = ()):
-        """302 to ``location``; ``cookies`` are ``Set-Cookie`` values (one header each)."""
-        self.send_response(302)
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        for cookie in cookies:
-            self.send_header("Set-Cookie", cookie)
-        self.end_headers()
-
-    def _oidc_login(self):
-        """GET /api/login/oidc → 302 to the IdP (Authorization Code + PKCE, ADR 0046)."""
-        try:
-            start = oidc.begin_login(oidc.OidcConfig.from_env())
-            self._redirect(start.url, (start.state_cookie(),))
-        except oidc.OidcError as e:
-            self._json({"error": str(e)}, 502)
-
-    def _oidc_callback(self):
-        """GET /api/oidc/callback?code&state → session cookie + 302 to the UI."""
-        params = self._query_params()
-        if params.get("error"):
-            self._json(
-                {
-                    "error": t(
-                        "api.idp_error", error=params["error"], description=params.get("error_description", "")
-                    ).strip()
-                },
-                401,
-            )
-            return
-        try:
-            cfg = oidc.OidcConfig.from_env()
-            browser_state = auth.cookie_value(self.headers.get("Cookie", ""), oidc.STATE_COOKIE)
-            name, role = oidc.complete_login(cfg, params.get("code", ""), params.get("state", ""), browser_state)
-        except oidc.NoRoleError as e:
-            self._json({"error": str(e)}, 403)
-            return
-        except oidc.OidcError as e:
-            self._json({"error": str(e)}, 401)
-            return
-        sid, _ = auth.create_session(name, role)
-        self._redirect("/", (auth.set_cookie_header(sid), oidc.clear_state_cookie()))
-
-    def _logout(self):
-        auth.logout(auth.cookie_value(self.headers.get("Cookie", "")))
-        self._json({"ok": True}, headers={"Set-Cookie": auth.set_cookie_header("", clear=True)})
-
-    def _start_run(
-        self,
-        name: str,
-        lname: str,
-        note: str,
-        initial_vars: dict[str, str] | None,
-        trigger: str,
-        actor: str | None = None,
-    ) -> RunStartResult:
-        """Start a run with initial variables (the only internal start function).
-
-        Shared for `POST /api/runs` and `on_webhook` (no separate webhook
-        code path). Returns `(payload, http_code)`."""
-        # Generate the run id BEFORE the worker start: the response goes out
-        # before the worker writes the record to disk. The UI needs the
-        # id to follow the new run via /api/run/<id> — otherwise its
-        # "newest run of the loop" finds the OLD run in a race.
-        run_id = f"{config.now_id()}-{lname}"
-        # Busy project → queue instead of 409; the run waits with priority
-        # over trigger runs (ADR 0015).
-        try:
-            queued = start_priority_run(
-                name, lname, trigger, run_id=run_id, note=note, initial_vars=initial_vars, actor=actor
-            )
-        except RuntimeError as e:
-            # 5xx with a clear message so clients react deterministically.
-            return RunStartResult({"error": f"Worker-Start fehlgeschlagen: {e}"}, 500)
-        payload = {"started": not queued, "queued": queued, "project": name, "loop": lname, "run_id": run_id}
-        return RunStartResult(payload, 202 if queued else 200)
-
     def _static(self, rel: str):
-        # The request only picks one of the files found in WEB_DIR; it never builds a path.
-        files = {p.relative_to(config.WEB_DIR).as_posix(): p for p in config.WEB_DIR.rglob("*") if p.is_file()}
-        f = files.get(rel or "index.html")
-        # is_relative_to: `parent !=` would also refuse subdirectories under WEB_DIR
-        # (e.g. web/css/app.css).
-        if f is None or not f.resolve().is_relative_to(config.WEB_DIR.resolve()):
-            self.send_response(404)
-            self.end_headers()
-            return
-        ctype = mimetypes.guess_type(str(f))[0] or "application/octet-stream"
-        body = f.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        # Dev tool: never cache UI files (app.js, style.css, …) heuristically,
-        # otherwise the browser keeps running the old version after a code change
-        # until someone hard-reloads manually. no-cache → revalidate on every load
-        # (without a validator here: complete re-fetch, fast locally).
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(body)
+        """Serve a UI file from ``WEB_DIR`` (serving: :func:`fabrikant.server_streaming.serve_static`)."""
+        server_streaming.serve_static(self, rel)
 
     def do_GET(self):
         self._dispatch("GET")
@@ -575,587 +185,17 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": t("api.unknown_route")}, 404)
 
-    def _get_session(self) -> None:
-        """GET /api/session"""
-        self._json(self._session_payload())
-
-    def _get_oidc_login(self) -> None:
-        """GET oidc.LOGIN_PATH; outside OIDC mode the path is an unknown static file."""
-        if auth.mode() == auth.MODE_OIDC:
-            self._oidc_login()
-        else:
-            self._static(oidc.LOGIN_PATH.lstrip("/"))
-
-    def _get_oidc_callback(self) -> None:
-        """GET oidc.CALLBACK_PATH; outside OIDC mode the path is an unknown static file."""
-        if auth.mode() == auth.MODE_OIDC:
-            self._oidc_callback()
-        else:
-            self._static(oidc.CALLBACK_PATH.lstrip("/"))
-
-    def _get_projects(self) -> None:
-        """GET /api/projects"""
-        self._json(self._projects_payload())
-
-    def _get_schedule(self) -> None:
-        """GET /api/schedule"""
-        self._json(self._schedule_payload())
-
-    def _run_log(self, rid: str) -> None:
-        """GET /api/run/<id>/log"""
-        # Raw run log (from runs/<project>/<id>.log) as plain text.
-        # Optional ?lines=N → only the last N lines (tail).
-        log = get_run_log(rid, self._query_param("project"))
-        if log is None:
-            self._json({"error": t("api.log_not_found")}, 404)
-            return
-        params = self._query_params()
-        if params.get("lines"):
-            with contextlib.suppress(ValueError):
-                log = "\n".join(log.splitlines()[-max(1, int(params["lines"])) :])
-        body = log.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(body)
-
-    def _get_run(self, rid: str) -> None:
-        """GET /api/run/<id>"""
-        r = get_run(rid, self._query_param("project"))
-        if r:
-            retry = self._run_retry_info(r)
-            if retry:
-                r = {**r, "retry": retry}
-            r = {**r, "meta": run_meta(load_projects().get(str(r.get("project") or "")), r)}
-            parsed = parse_runs([r], str(r.get("project") or ""))
-            if parsed:
-                r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
-            if decision := _waiting_decision(r):
-                r = {**r, "decision": decision}
-            if is_queued_resume(r):
-                project = str(r.get("project") or "")
-                line = queued_resumes(load_records(project), {project: load_projects().get(project) or {}})
-                r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
-        self._json(r, 200 if r else 404)
-
-    def _report_response(self, report: Callable[..., Any]) -> None:
-        """A KPI or cost report over `project`/`from`/`to`."""
-        try:
-            self._json(
-                report(
-                    self._query_param("project"),
-                    date_from=self._query_param("from") or "",
-                    date_to=self._query_param("to") or "",
-                )
-            )
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
-
-    def _get_kpis(self) -> None:
-        """GET /api/kpis"""
-        self._report_response(kpis.kpis_report)
-
-    def _get_costs(self) -> None:
-        """GET /api/kpis/costs"""
-        self._report_response(costs.costs_report)
-
-    def _get_dashboard(self) -> None:
-        """GET /api/kpis/dashboard"""
-        self._report_response(dashboard.dashboard_report)
-
-    def _get_health(self) -> None:
-        """GET /api/health"""
-        self._json({"ok": True, "time": config.utcnow().isoformat()})
-
-    def _get_metrics(self) -> None:
-        """GET /api/metrics: KPI export (Prometheus text format) for scrape tools."""
-        body = (metrics.render() + kpis.prometheus_text() + "\n").encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(body)
-
-    def _get_llm(self) -> None:
-        """GET /api/llm"""
-        self._json(self._llm_payload())
-
-    def _get_connections(self) -> None:
-        """GET /api/connections"""
-        self._json(self._connections_payload())
-
-    def _get_spec_file(self, name: str) -> None:
-        """GET /api/projects/<name>/spec.yaml"""
-        # The path comes from the loaded project, never from the request.
-        spec = load_projects().get(name)
-        p = Path(spec["_path"]) if spec else None
-        if p and p.is_file():
-            body = p.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/yaml; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(body)
-        else:
-            self._json({"error": t("api.unknown_project")}, 404)
-
-    def _get_spec(self, name: str) -> None:
-        """GET /api/projects/<name>/spec[?raw=1]"""
-        specs = load_projects()
-        if name not in specs:
-            self._json({"error": t("api.unknown_project")}, 404)
-            return
-        # The path comes from the loaded project, never from the request.
-        p = Path(specs[name]["_path"])
-        if self._query_params().get("raw") == "1":
-            # Raw (non-expanded) spec as draft source for the
-            # UI graph editor: vars literal, use:/insert: un-inlined, all
-            # loop keys preserved. + _hash for the optimistic lock.
-            if not p.is_file():
-                self._json({"error": t("api.unknown_project")}, 404)
-                return
-            raw = load_spec_raw(p)
-            raw["_hash"] = spec_hash(p)
-            self._json(raw)
-        else:
-            expanded = dict(specs[name])
-            expanded["_hash"] = spec_hash(p)
-            self._json(expanded)
-
-    def _get_branches(self, name: str) -> None:
-        """GET /api/projects/<name>/branches"""
-        spec = load_projects().get(name)
-        if not spec or spec.get("_error"):
-            self._json({"error": t("api.unknown_project")}, 404)
-            return
-        repo = spec.get("repo") or {}
-        b = branches.list_branches(spec["root"]) if repo else []
-        self._json({"branches": b, "current": repo.get("branch", "-")})
-
-    def _get_template_params(self, tname: str) -> None:
-        """GET /api/templates/<name>/params[?project=]"""
-        # Template parameters (params block) for the UI graph editor:
-        # shows which with: keys a template knows + their defaults.
-        # ?project=<name> → template resolution as in expansion
-        # (project-local <spec folder>/templates take precedence).
-        q = self._query_params()
-        proj = q.get("project")
-        if proj and proj not in load_projects():
-            self._json({"error": t("api.unknown_project")}, 404)
-            return
-        proj_path = spec_path(proj) if proj else None
-        try:
-            tpl = _load_template(tname, proj_path)
-        except (ValueError, OSError, yaml.YAMLError) as e:
-            self._json({"error": str(e)}, 404)
-            return
-        self._json({"name": tname, "params": tpl.get("params") or {}})
-
-    def _get_retry_chains(self) -> None:
-        """GET /api/retry-chains[?project=&state=]"""
-        # Retry chains (ADR 0036) for the UI ("Filed away" list). Optional
-        # ?project=<name> filters; ?state=<state> filters the state.
-        params = self._query_params()
-        proj = params.get("project")
-        state = params.get("state")
-        if state is not None:
-            try:
-                state = retry_chains.ChainState(state)
-            except ValueError:
-                self._json({"error": t("api.unknown_state", state=repr(state))}, 400)
-                return
-        chains = [
-            asdict(c)
-            for c in _chains_or_empty()
-            if (proj is None or c.project == proj) and (state is None or c.state is state)
-        ]
-        self._json({"chains": chains})
-
-    def _post_run(self) -> None:
-        """POST /api/runs"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        name, lname = payload.get("project"), payload.get("loop")
-        if not name or not lname:
-            self._json({"error": t("api.project_loop_required")}, 400)
-            return
-        note = payload.get("note", "")
-        # Optional initial variables (K=V), e.g. issue_number for
-        # issue-driven loops — manual runs otherwise have no
-        # issue context (the on_issue trigger provides the variables).
-        # Validation BEFORE the claim: a 400 must never hold a run slot
-        # (the handler thread would otherwise die without release).
-        raw_vars = payload.get("vars")
-        if raw_vars is not None and not isinstance(raw_vars, dict):
-            self._json({"error": _t("server.vars_must_be_an_object")}, 400)
-            return
-        initial_vars = {str(k): str(v) for k, v in (raw_vars or {}).items()} or None
-
-        blocked = pause.manual_block_reason(name, lname)
-        if blocked:
-            self._json({"error": blocked}, 409)
-            return
-
-        self._json(*self._start_run(name, lname, note, initial_vars, "manual", actor=self._actor))
-
-    def _post_onetime(self) -> None:
-        """POST /api/schedule/onetime"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        name, lname = payload.get("project"), payload.get("loop")
-        if not name or not lname:
-            self._json({"error": t("api.project_loop_required")}, 400)
-            return
-        try:
-            when = schedule.parse_when(payload.get("when", ""), datetime.now())
-            entry = schedule.add_onetime(name, lname, when, str(payload.get("note", "")))
-        except schedule.NotFoundError as e:
-            self._json({"error": str(e)}, 404)
-            return
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
-            return
-        self._json({"ok": True, "onetime": entry})
-
-    def _post_chat(self) -> None:
-        """POST /api/chat"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        msg = str(payload.get("message", "")).strip()
-        if not msg:
-            self._json({"error": t("api.message_required")}, 400)
-            return
-        # The client may send its own req_id (so it can cancel immediately
-        # before the response is there); otherwise we generate one.
-        req_id = str(payload.get("req_id", "")).strip() or config.now_id()
-        project = str(payload.get("project", ""))
-        cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
-        reply: str | None = None
-        who = self._who
-        # The copilot's tools only for a logged-in user (ADR 0064 "Profiles", ADR 0078 "Chat copilot"): a session,
-        # never auth mode `none`, never the shared API token.
-        tool_user = who if auth.mode() != auth.MODE_NONE and not self._via_token else None
-        done = threading.Event()
-
-        def work():
-            nonlocal reply
-            try:
-                reply = _chat(msg, project, req_id=req_id, who=who, tool_user=tool_user)
-            except Exception as e:
-                reply = f"✖ {e}"
-            finally:
-                done.set()
-                _finish_chat(req_id)
-
-        threading.Thread(target=work, daemon=True).start()
-        # Wait for the worker, but exit immediately if the user cancels.
-        # (The LLM call runs to completion in the background — daemon thread, result discarded.)
-        while not done.wait(timeout=0.2):
-            if cancel_event.is_set():
-                self._json({"reply": t("chat.cancelled"), "req_id": req_id})
-                return
-        self._json({"reply": reply, "req_id": req_id})
-
-    def _post_chat_cancel(self) -> None:
-        """POST /api/chat/cancel"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        rid = str(payload.get("req_id", "")).strip()
-        if not rid:
-            self._json({"error": t("api.req_id_required")}, 400)
-            return
-        ok = _cancel_chat(rid)
-        self._json({"ok": ok, "cancelled": ok})
-
-    def _decide_approval(self, approved: bool) -> None:
-        """Approve or reject the gate of a run: a thin wrapper over its ``step_run`` request (ADR 0078, "Stage 2:
-        ``step_run``", 7). Human principals only (``403``); ``/api/reject`` needs a ``note`` (``400``)."""
-        payload = self._read_json()
-        if payload is None:
-            return
-        name, run_id = payload.get("project"), payload.get("run_id")
-        if not name or not run_id:
-            self._json({"error": t("api.project_run_required")}, 400)
-            return
-        actor = self._decision_actor
-        try:
-            reply, resumed = decide_run_gate(name, run_id, approved, payload.get("note"), actor=actor)
-        except DecisionError as e:
-            self._json({"error": str(e)}, e.status)
-            return
-        except Exception as e:
-            self._json({"error": str(e)}, 400)
-            return
-        # resumed: True only if the resume worker was started.
-        # The UI then polls the run (with needs_approval grace), because the
-        # worker writes "running" to disk only shortly after this response.
-        # Project at its limit (max_parallel) → approval is queued (ADR 0015), resumed
-        # stays True. False (thread start error) → the UI shows the reason.
-        self._json({"ok": True, "reply": reply, "resumed": resumed})
-
-    def _post_approve(self) -> None:
-        """POST /api/approve"""
-        self._decide_approval(True)
-
-    def _post_reject(self) -> None:
-        """POST /api/reject"""
-        self._decide_approval(False)
-
-    def _post_llm(self) -> None:
-        """POST /api/llm: set the active provider (and optionally its model). One persisted active
-        choice (ADR 0052 §5 + amendment): ``{"provider": name, "model": model}``; ``model`` optional."""
-        payload = self._read_json()
-        if payload is None:
-            return
-        name = str(payload.get("provider", "")).strip()
-        if not name:
-            self._json({"error": t("api.provider_required")}, 400)
-            return
-        model = str(payload.get("model", "") or "").strip()
-        try:
-            llm_registry.set_active(name, model)
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
-            return
-        self._json(self._llm_payload())
-
-    def _post_state(self, name: str) -> None:
-        """POST /api/projects/<name>/state"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        loop = str(payload.get("loop") or "") or None
-        try:
-            res = pause.set_state(
-                name,
-                loop,
-                str(payload.get("state", "")),
-                until=payload.get("until"),
-                actor=self._audit_actor,
-            )
-        except pause.UnknownTargetError as e:
-            self._json({"error": str(e)}, 404)
-            return
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
-            return
-        if res["state"] != pause.DISABLED:  # runs whose decided request found the loop disabled are woken now
-            wake_decided_runs(name, loop)
-        self._json({"ok": True, **res})
-
-    def _post_branch(self, name: str) -> None:
-        """POST /api/projects/<name>/branch"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        branch = str(payload.get("branch", "")).strip()
-        spec = load_projects().get(name)
-        if not spec or spec.get("_error"):
-            self._json({"error": t("api.unknown_project")}, 404)
-            return
-        if not spec.get("repo"):
-            self._json({"error": t("api.no_repo")}, 400)
-            return
-        if not branch:
-            self._json({"error": t("api.branch_required")}, 400)
-            return
-        available = branches.list_branches(spec["root"])
-        if available and branch not in available:
-            self._json({"error": t("api.branch_missing", branch=branch, available=", ".join(available))}, 400)
-            return
-        branches.save_override(name, branch)
-        self._json({"ok": True, "project": name, "branch": branch})
-
-    def _act_on_chain(self, dismiss: bool) -> None:
-        """UI actions on a retry chain (ADR 0036, decision 4): *dismiss* (pending/exhausted → dismissed) or
-        *retry now* (exhausted → immediate run with the full budget)."""
-        payload = self._read_json()
-        if payload is None:
-            return
-        name, lname, tkey = payload.get("project"), payload.get("loop"), payload.get("trigger_key")
-        if not name or not lname or not tkey:
-            self._json({"error": t("api.chain_key_required")}, 400)
-            return
-        if dismiss:
-            chain = retry_chains.dismiss_chain(name, lname, tkey, actor=self._audit_actor)
-            if chain is None:
-                self._json({"error": t("api.chain_not_retryable")}, 404)
-                return
-            self._json({"ok": True, "chain": asdict(chain)})
-        else:
-            try:
-                # Bare name as with POST /api/runs: ends up in started_by (ADR 0030).
-                run_id = retry_chains.retry_now(name, lname, tkey, actor=self._actor)
-            except retry_chains.RetryBlocked as e:
-                self._json({"error": str(e)}, 409)
-                return
-            if run_id is None:
-                self._json({"error": t("api.chain_not_exhausted")}, 404)
-                return
-            self._json({"ok": True, "run_id": run_id})
-
-    def _post_chain_dismiss(self) -> None:
-        """POST /api/retry-chains/dismiss"""
-        self._act_on_chain(dismiss=True)
-
-    def _post_chain_retry(self) -> None:
-        """POST /api/retry-chains/retry-now"""
-        self._act_on_chain(dismiss=False)
-
-    def _put_spec(self, name: str) -> None:
-        """PUT /api/projects/<name>/spec (graph view): merge loops per loop, delete loops, update top-level fields.
-
-        Validation, atomic write and optimistic lock live in specs.save_spec (comments are preserved)."""
-        payload = self._read_json()
-        if payload is None:
-            return
-        base_hash = payload.get("base_hash")
-        if base_hash is not None and not isinstance(base_hash, str):
-            self._json({"error": _t("server.base_hash_must_be_a")}, 400)
-            return
-        try:
-            update = SpecUpdate.from_payload({k: v for k, v in payload.items() if k != "base_hash"})
-            saved = save_spec(name, update, base_hash=base_hash)
-        except KeyError:
-            self._json({"error": t("api.unknown_project")}, 404)
-            return
-        except SpecConflict as e:
-            self._json({"error": str(e)}, 409)
-            return
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
-            return
-        self._json({"ok": True, "project": name, "spec": saved})
-
-    def _delete_onetime(self) -> None:
-        """DELETE /api/schedule/onetime"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        name, lname = payload.get("project"), payload.get("loop")
-        if not name or not lname:
-            self._json({"error": t("api.project_loop_required")}, 400)
-            return
-        entry = schedule.remove_onetime(name, lname)
-        if entry is None:
-            self._json({"error": t("api.no_onetime")}, 404)
-            return
-        self._json({"ok": True, "onetime": entry})
-
-    def _delete_connection(self, name: str) -> None:
-        """DELETE /api/connections/<name>"""
-        if connections.delete_connection(name):
-            self._json({"ok": True})
-        else:
-            self._json({"error": t("api.unknown_connection")}, 404)
-
-    def _post_connection_test(self, name: str) -> None:
-        """POST /api/connections/<name>/test?kind=: try the stored connection; the outcome (`ok`, `detail`,
-        `elapsed_ms`, `verified`) is the answer, a failing connection is not an HTTP error. ``kind`` picks
-        between an agent and an LLM connection of the same name (env and UI connections may share one)."""
-        kind = self._query_params().get("kind", "")
-        try:
-            wanted = connections.ConnectionKind(kind) if kind else None
-        except ValueError:
-            self._json({"error": t("api.connection_not_found")}, 404)
-            return
-        conn = next((c for c in connections.list_connections(wanted) if c.name == name), None)
-        if conn is None:
-            self._json({"error": t("api.connection_not_found")}, 404)
-            return
-        self._json(check_connection(conn).as_dict())
-
-    def _connection_put(self, name: str) -> None:
-        """PUT /api/connections/<name>: create/change. A missing ``secret`` keeps the stored one,
-        ``clear_secret: true`` deletes it. A missing ``models`` keeps the stored model list (a
-        client that does not send models must not wipe them)."""
-        payload = self._read_json()
-        if payload is None:
-            return
-        keep_secret = payload.get("secret") in (None, "") and not payload.get("clear_secret")
-        keep_models = "models" not in payload
-        try:
-            conn = connections.Connection.from_payload(name, str(payload.get("kind", "")), payload)
-            saved = connections.save_connection(conn, keep_secret=keep_secret, keep_models=keep_models)
-        except connections.InvalidConnection as e:
-            self._json({"error": str(e)}, 400)
-            return
-        self._json({"ok": True, "connection": saved.public()})
-
-    @staticmethod
-    def _connections_payload() -> dict:
-        """Connection list (never emit secrets) + selectable drivers per kind for the UI."""
-        from . import llm_cli
-        from .backends.registry import known_backends
-
-        return {
-            # Decrypted (only this way `secret_unreadable` is detectable); public() emits no secret.
-            "connections": [c.public() for c in connections.list_connections()],
-            "min_masked_secret_len": secrets.MIN_SECRET_LEN,
-            "drivers": {
-                connections.ConnectionKind.AGENT.value: known_backends(),
-                connections.ConnectionKind.LLM.value: [connections.DRIVER_HTTP, *llm_cli.CLIS],
-            },
-        }
-
     def _run_stream(self, rid: str):
-        """GET /api/run/<id>/stream: log + status as server-sent events.
-
-        Reconnect via ``Last-Event-ID`` (header, otherwise ``?offset=``) = byte offset."""
-        project = self._query_param("project")
-        # Only check existence (path), do not read the whole log file.
-        if get_run(rid, project) is None and get_run_log_path(rid, project) is None:
-            self._json({"error": t("api.run_not_found")}, 404)
-            return
-        offset = stream.parse_offset(self.headers.get("Last-Event-ID") or self._query_param("offset"))
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            for chunk in stream.iter_run_events(rid, project, offset):
-                self.wfile.write(chunk.encode("utf-8"))
-                self.wfile.flush()
+        """GET /api/run/<id>/stream (serving: :func:`fabrikant.server_streaming.serve_run_stream`)."""
+        server_streaming.serve_run_stream(self, rid)
 
     def _run_transcript(self, rid: str):
-        """GET /api/run/<id>/transcript?after=<event-id>&limit=N: agent turns from the SessionLog."""
-        if get_run(rid, self._query_param("project")) is None:
-            self._json({"error": t("api.run_not_found")}, 404)
-            return
-        params = self._query_params()
-        try:
-            after = max(0, int(params.get("after") or 0))
-            limit = int(params.get("limit") or sessionlog.TRANSCRIPT_PAGE)
-        except ValueError:
-            self._json({"error": t("api.after_limit_numeric")}, 400)
-            return
-        if limit < 1:
-            self._json({"error": _t("server.limit_must_be_1")}, 400)
-            return
-        entries = sessionlog.transcript(rid, after, min(limit, sessionlog.TRANSCRIPT_PAGE))
-        self._json({"entries": [e.to_dict() for e in entries], "next_after": entries[-1].id if entries else after})
+        """GET /api/run/<id>/transcript (serving: :func:`fabrikant.server_streaming.serve_run_transcript`)."""
+        server_streaming.serve_run_transcript(self, rid)
 
     def _run_events(self, rid: str):
-        """GET /api/run/<id>/events: full session log (events, checkpoints, artifacts).
-
-        Backs the web UI trace view (#128), read from the run-store database
-        (``session_log_dump``). The
-        ``data`` field of each event is the redacted JSON string as stored."""
-        if get_run(rid, self._query_param("project")) is None:
-            self._json({"error": "Run not found"}, 404)
-            return
-        self._json(sessionlog.session_log_dump(rid))
+        """GET /api/run/<id>/events (serving: :func:`fabrikant.server_streaming.serve_run_events`)."""
+        server_streaming.serve_run_events(self, rid)
 
     def _query_param(self, name: str) -> str | None:
         """Last value of the query parameter `name` (URL-decoded) or None."""
@@ -1163,331 +203,39 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         return vals[-1] or None if vals else None
 
     def _runs_response(self):
-        """GET /api/runs. Without search/filter/cursor parameters the simple list (`limit`);
-        otherwise the paginated search (`runsearch`) → {"runs", "next_cursor"}."""
-        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-        params = {k: v[-1] for k, v in qs.items()}
-        proj = params.get("project") or None
-        if not any(k in params for k in _RUN_SEARCH_PARAMS):
-            try:
-                limit = int(params.get("limit") or LEGACY_RUNS_LIMIT)
-            except ValueError as e:
-                self._json({"error": str(e)}, 400)
-                return
-            self._json(list_runs(proj, limit))
-            return
-        try:
-            limit = int(params.get("limit") or runsearch.DEFAULT_PAGE_SIZE)
-            self._json(
-                runsearch.search_runs(
-                    proj,
-                    q=params.get("q", ""),
-                    date_from=params.get("from", ""),
-                    date_to=params.get("to", ""),
-                    status=params.get("status", ""),
-                    loop=params.get("loop", ""),
-                    cursor=params.get("cursor", ""),
-                    limit=limit,
-                    failure_kind=params.get("failure_kind", ""),
-                )
-            )
-        except ValueError as e:
-            self._json({"error": str(e)}, 400)
+        """GET /api/runs (payload shaping: :func:`fabrikant.server_payloads.runs_response`)."""
+        params = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query, keep_blank_values=True).items()}
+        payload, code = server_payloads.runs_response(params)
+        self._json(payload, code)
 
     def _llm_payload(self):
-        """Provider list (never emit keys) + active provider/model for the UI. Each provider carries
-        its ``models`` list (ADR 0052 amendment; empty for single-model and env providers) so the
-        chat can offer a model picker."""
-        active = llm_registry.active_name()
-        providers = [
-            {
-                "name": p["name"],
-                "url": p["url"],
-                "cli": p.get("cli", ""),
-                "model": p["model"],
-                "models": p.get("models", []),
-                "has_key": bool(p.get("key")),
-            }
-            for p in llm_registry.list_providers()
-        ]
-        return {"providers": providers, "active": active, "active_model": llm_registry.active_model()}
+        """Provider list for the UI (shaping: :func:`fabrikant.server_payloads.llm_payload`)."""
+        return server_payloads.llm_payload()
 
     def _chain_payload(self, chain: retry_chains.RetryChain) -> dict:
-        """A retry chain for the UI (ADR 0036, decision 6).
-
-        The chain itself holds only state; class, last error and
-        attempt count are on the last run (``last_run_id``) and are reloaded
-        here — the "Filed away" list shows them without a second fetch."""
-        last = get_run(chain.last_run_id, chain.project) if chain.last_run_id else None
-        return {
-            "loop": chain.loop,
-            "trigger_key": chain.trigger_key,
-            "state": chain.state,
-            "next_attempt_at": chain.next_attempt_at,
-            "last_run_id": chain.last_run_id,
-            "created": chain.created,
-            "updated": chain.updated,
-            "failure_kind": (last or {}).get("failure_kind"),
-            "error": (last or {}).get("error", ""),
-            "attempt": (last or {}).get("attempt", 0),
-        }
+        """A retry chain for the UI (shaping: :func:`fabrikant.server_payloads.chain_payload`)."""
+        return server_payloads.chain_payload(chain)
 
     def _run_retry_info(self, r: dict) -> dict | None:
-        """Retry-chain info for a run (ADR 0036, decision 6).
-
-        State + next attempt, so the modal can show "Attempt n/max, next
-        at …". None if the run has no chain (no
-        canonical trigger), the chain has already ended or the run
-        is not the chain's current attempt (``last_run_id``/
-        ``claimed_run_id``) — older attempts of the same key show
-        no chain info."""
-        project = str(r.get("project") or "")
-        loop = str(r.get("loop") or "")
-        spec = load_projects().get(project)
-        key = retry_chains.key_for_record(spec, loop, r)
-        if not key:
-            return None
-        try:
-            chain = retry_chains.ChainStore().get(project, loop, key)
-        except (OSError, ValueError) as e:  # corrupt store: run view without chain info
-            print(t("server.chains_unreadable", error=e))
-            return None
-        if chain is None or not chain.is_active:
-            return None
-        if r.get("id") not in (chain.last_run_id, chain.claimed_run_id):
-            return None
-        policy = retry_chains.policy_for(spec, loop) if spec else None
-        return {
-            "state": chain.state,
-            "next_attempt_at": chain.next_attempt_at,
-            "max": policy.max if policy else 0,
-        }
+        """Retry-chain info for a run (shaping: :func:`fabrikant.server_payloads.run_retry_info`)."""
+        return server_payloads.run_retry_info(r)
 
     def _projects_payload(self):
-        projects = []
-        exhausted_by_project: dict[str, list[retry_chains.RetryChain]] = {}
-        for c in _chains_or_empty():  # read once, not per project
-            if c.state is retry_chains.ChainState.EXHAUSTED:
-                exhausted_by_project.setdefault(c.project, []).append(c)
-        pending_spec_changes = _pending_spec_changes()  # one query for every project
-        degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
-        snap = slot_snapshot()  # one snapshot for every project's queued resumes
-        for name, spec in load_projects().items():
-            if spec.get("_error"):
-                projects.append({"name": name, "error": spec["_error"]})
-                continue
-            # Read records once (the poll runs every few seconds per tab):
-            # last run per loop typed, open approvals raw — the approval
-            # context contains fields (pr, pr_title) that runmodel.Approval does not carry.
-            records = load_records(name)
-            last = last_run_per_loop(parse_runs(records, name))
-            loops = []
-            for lname, ldef in spec.get("loops", {}).items():
-                effective = pause.effective_state_detail(name, lname)
-                loops.append(
-                    {
-                        "name": lname,
-                        "description": ldef.get("description", ""),
-                        "triggers": [t.get("type") for t in ldef.get("triggers") or []],
-                        "steps": [s.get("name", s.get("type")) for s in ldef.get("steps", [])],
-                        "last": last.get(lname),
-                        "state": pause.get_state(name, lname),
-                        "effective_state": effective["state"],
-                        "effective_until": effective["until"],
-                    }
-                )
-            repo = spec.get("repo") or {}
-            degraded = degraded_by_project.get(name, [])
-            # Open approval requests (runs awaiting a human, runs.awaits_human) for the project view:
-            # count + expandable list (newest first). Compact projection
-            # — the full record comes via /api/run/<id> when the modal opens. Approved runs waiting for a
-            # slot are not among them: they are `queued_resumes` (issue #397).
-            approvals = [
-                {
-                    "id": r["id"],
-                    "loop": r.get("loop", ""),
-                    "started": r.get("started", ""),
-                    "approval": r.get("approval") or {},
-                }
-                for r in select_pending_approvals(records)
-            ]
-            # Exhausted retry chains ("Filed away", ADR 0036, decision 6):
-            # analogous to approvals — count + expandable list with actions.
-            shelved = [self._chain_payload(c) for c in exhausted_by_project.get(name, [])]
-            projects.append(
-                {
-                    "name": name,
-                    "description": spec.get("description", ""),
-                    "root": spec["root"],
-                    "branch": repo.get("branch", "-"),
-                    "github": spec.get("github", ""),
-                    "notify": sorted((spec.get("notify") or {}).keys()),
-                    "degraded": bool(degraded),
-                    "trigger_health": [e.to_dict() for e in degraded],
-                    "state": pause.get_state(name),
-                    "loops": loops,
-                    "pending_approvals": approvals,
-                    "queued_resumes": queued_resumes(records, {name: spec}, snap),
-                    "shelved": shelved,
-                    "pending_spec_changes": pending_spec_changes.get(name, []),
-                }
-            )
-        return projects
+        """Project list for the UI (shaping: :func:`fabrikant.server_payloads.projects_payload`)."""
+        return server_payloads.projects_payload()
 
     def _queue_payload(self, records: list[dict], specs: dict[str, dict]) -> dict:
-        """Queue snapshot (schedule view): cron times are only the plan — this shows
-        what is actually waiting.
-
-        `running` = active runs (elapsed), `queued` = queued runs with
-        submission time + rough start estimate: `now` (slot/worker free),
-        `worker` (queue in the worker pool), `slot` (claim: max_parallel or
-        active run of the same loop/issue). `approval` = paused runs waiting for
-        a human decision (:func:`runs.awaits_human`). `queued_resumes` = approved runs waiting for a project or loop
-        slot (:func:`runs.queued_resumes`: what they wait for, limit, place in line, who approved and when; issue
-        #397). `pool`/`projects` = worker and slot context. `loops` = every loop with its own
-        `max_parallel`: `limit`, `running` (claimed runs) and `waiting` (queued manual/chat/API runs and
-        approved resumes) in this process.
-        `records`/`specs` are passed through by the caller (one load per poll)."""
-        pool = pool_status()
-        snap = slot_snapshot()
-        now_ts = time.time()
-
-        def _local_ts(value: Any) -> str:
-            """Record-`started` (naive UTC-ISO) → lokale ISO-String; defekt → ''."""
-            try:
-                return datetime.fromisoformat(str(value)).replace(tzinfo=UTC).astimezone().isoformat(timespec="seconds")
-            except (TypeError, ValueError):
-                return ""
-
-        running: list[dict] = []
-        queued: list[dict] = []
-        approval: list[dict] = []
-        for rec in records:
-            status = rec.get("status")
-            if status == "running":
-                try:
-                    started_ts = datetime.fromisoformat(str(rec["started"])).replace(tzinfo=UTC).timestamp()
-                    elapsed = max(0, int(now_ts - started_ts))
-                except (KeyError, TypeError, ValueError):
-                    elapsed = 0
-                running.append(
-                    {
-                        "id": str(rec.get("id") or ""),
-                        "project": str(rec.get("project") or ""),
-                        "loop": str(rec.get("loop") or ""),
-                        "trigger": str(rec.get("trigger") or ""),
-                        "started": _local_ts(rec.get("started")),
-                        "elapsed_s": elapsed,
-                        "note": str(rec.get("note") or ""),
-                    }
-                )
-            elif status == "queued":
-                queued.append(
-                    {
-                        "id": str(rec.get("id") or ""),
-                        "project": str(rec.get("project") or ""),
-                        "loop": str(rec.get("loop") or ""),
-                        "trigger": str(rec.get("trigger") or ""),
-                        "queued_at": _local_ts(rec.get("started")),
-                        "est": "slot",
-                        "note": str(rec.get("note") or ""),
-                    }
-                )
-            elif awaits_human(rec):
-                approval.append(
-                    {
-                        "id": str(rec.get("id") or ""),
-                        "project": str(rec.get("project") or ""),
-                        "loop": str(rec.get("loop") or ""),
-                        "trigger": str(rec.get("trigger") or ""),
-                        "note": str(rec.get("note") or ""),
-                    }
-                )
-
-        running.sort(key=lambda e: e["started"], reverse=True)
-
-        # Pool queue: trigger runs without a record (cron/file/issue/PR waiting for a worker).
-        # FIFO: position + busy workers < pool size → starts immediately, otherwise queue.
-        seen = {(e["project"], e["loop"], e["trigger"]) for e in queued}
-        pos = 0
-        for entry in queued_trigger_snapshot():
-            key = (entry["project"], entry["loop"], entry["trigger"])
-            if key in seen:
-                continue
-            seen.add(key)
-            est = "now" if pool["busy"] + pos < pool["workers"] else "worker"
-            pos += 1
-            queued.append(
-                {
-                    "id": "",
-                    "project": entry["project"],
-                    "loop": entry["loop"],
-                    "trigger": entry["trigger"],
-                    "queued_at": datetime.fromtimestamp(entry["enqueued_at"])
-                    .astimezone()
-                    .isoformat(timespec="seconds"),
-                    "est": est,
-                    "note": "",
-                }
-            )
-        queued.sort(key=lambda e: (e["queued_at"], e["project"], e["loop"]))
-
-        resumes = queued_resumes(records, specs, snap)
-        names = {e["project"] for e in running + queued + approval + resumes}
-        for scope in snap["priority_waiters"]:
-            names.add(scope.split(LOCK_KEY_SEP, 1)[0])
-        projects = []
-        for name in sorted(names):
-            spec = specs.get(name) or {}
-            if spec.get("_error"):
-                continue
-            projects.append(
-                {
-                    "name": name,
-                    "slots_used": snap["slots_used"].get(name, 0),
-                    "slots_limit": max_parallel_for(name, spec),
-                }
-            )
-        return {
-            "pool": pool,
-            "projects": projects,
-            "loops": self._loop_limit_payload(specs, snap),
-            "running": running,
-            "queued": queued,
-            "approval": approval,
-            "queued_resumes": resumes,
-            "priority_waiters": snap["priority_waiters"],
-        }
+        """Queue snapshot for the schedule view (shaping: :func:`fabrikant.server_payloads.queue_payload`)."""
+        return server_payloads.queue_payload(records, specs)
 
     @staticmethod
     def _loop_limit_payload(specs: dict[str, dict], snap: dict) -> list[dict]:
-        """Loops with their own `max_parallel` (ADR 0028, amendment 2026-12-08): limit, running, waiting."""
-        running: dict[tuple[str, str], int] = {}
-        for project, loop, _item in snap["active"]:
-            running[(project, loop)] = running.get((project, loop), 0) + 1
-        out = []
-        for name in sorted(specs):
-            spec = specs[name] or {}
-            if spec.get("_error"):
-                continue
-            for loop, limit in sorted(loop_limits(name, spec).items()):
-                out.append(
-                    {
-                        "project": name,
-                        "loop": loop,
-                        "limit": limit,
-                        "running": running.get((name, loop), 0),
-                        "waiting": snap["loop_waiters"].get(f"{name}{LOCK_KEY_SEP}{loop}", 0),
-                    }
-                )
-        return out
+        """Loops with their ``max_parallel`` (shaping: :func:`fabrikant.server_payloads.loop_limit_payload`)."""
+        return server_payloads.loop_limit_payload(specs, snap)
 
     def _schedule_payload(self) -> dict:
-        """GET /api/schedule: cron outlook + one-time overrides (schedule view, :func:`schedule.outlook`), plus the
-        run queue."""
-        specs = load_projects()
-        records = load_records()
-        return {**schedule.outlook(specs, records), "queue": self._queue_payload(records, specs)}
+        """GET /api/schedule payload (shaping: :func:`fabrikant.server_payloads.schedule_payload`)."""
+        return server_payloads.schedule_payload()
 
 
 _H = FabrikantHandler
@@ -1829,7 +577,8 @@ ROUTES: tuple[Route, ...] = (
         "GET",
         "/api/metrics",
         _H._get_metrics,
-        "Prometheus text format: server metrics and the KPIs as `fabrikant_kpi_*{project,loop}` gauges",
+        "Prometheus text format: server metrics, KPIs, per-step durations, agent-backend and egress "
+        "request metrics (see [metrics](metrics.md))",
     ),
     # Intake from other servers
     Route(
@@ -1863,18 +612,6 @@ def _exit_on_signals() -> None:
         signal.signal(sig, _exit)
 
 
-def _waiting_decision(record: dict) -> dict | None:
-    """The decision request a ``needs_approval`` run waits on, as a list item (summary, status label) — the run's
-    approval record holds only the reference (ADR 0078 stage 2); ``None`` if it waits on none or it is unreadable."""
-    request_id = waiting_on(record)
-    if not request_id:
-        return None
-    try:
-        return decision_api.list_item(decision_service.get(request_id))
-    except DecisionError:
-        return None
-
-
 def _check_sandbox_runtime() -> None:
     """At start, before the first run: report why the isolated runtime cannot work, and remove its orphans.
 
@@ -1890,19 +627,9 @@ def _check_sandbox_runtime() -> None:
         print(f"[fabrikant] removed {n} orphaned sandbox executions")
 
 
-def _pending_spec_changes() -> dict[str, list[dict[str, str]]]:
-    """Pending ``spec_change`` requests per project (id and summary) for the project list's badge; empty without
-    the SQL run store."""
-    out: dict[str, list[dict[str, str]]] = {}
-    try:
-        page = decision_service.list_requests(
-            decision_store.Query(statuses=[DecisionStatus.PENDING], kind="spec_change", limit=decision_store.MAX_PAGE)
-        )
-    except DecisionError:
-        return out
-    for req in page.items:
-        out.setdefault(req.project or "", []).append({"id": req.id, "summary": decision_service.summary(req)})
-    return out
+def _pending_spec_changes():
+    """Backward-compatible alias (logic: :func:`fabrikant.server_payloads.pending_spec_changes`)."""
+    return server_payloads.pending_spec_changes()
 
 
 def _migrate_spec_proposals() -> None:
@@ -1919,7 +646,8 @@ def _migrate_spec_proposals() -> None:
 
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
-    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
+    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
+    ``runartifacts.ArtifactStoreError``."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()
@@ -1932,6 +660,8 @@ def serve(port: int | None = None, host: str | None = None):
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
+    for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
+        print(warning)
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]

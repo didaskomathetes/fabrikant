@@ -49,6 +49,12 @@ REGISTRY_MARKER = "# --- Registry of environment variables"
 REMOVED_READ_ON_PURPOSE = set(config.REMOVED_RUN_STORE_ENVS)
 
 
+@pytest.fixture(scope="module")
+def _code_references() -> tuple[set[str], set[str]]:
+    """The source scan once per module: it reads every Python/shell/YAML file, which dominates the file's runtime."""
+    return code_references()
+
+
 def code_references() -> tuple[set[str], set[str]]:
     names: set[str] = set()
     prefixes: set[str] = set()
@@ -78,8 +84,8 @@ def unregistered(names: set[str], prefixes: set[str]) -> list[str]:
     return sorted(missing)
 
 
-def test_every_variable_the_code_reads_is_registered():
-    assert unregistered(*code_references()) == [], "add them to ENV_VARS in fabrikant/config.py"
+def test_every_variable_the_code_reads_is_registered(_code_references):
+    assert unregistered(*_code_references) == [], "add them to ENV_VARS in fabrikant/config.py"
 
 
 @pytest.mark.parametrize(
@@ -94,10 +100,10 @@ def test_the_check_notices_an_unregistered_variable(source, expected):
     assert unregistered(*python_references(source)) == expected
 
 
-def test_no_entry_is_left_over():
+def test_no_entry_is_left_over(_code_references):
     """Every entry is still read somewhere. Not checked for names under a prefix the code builds names from
     (families, sandbox and OIDC settings): a removed one of those goes unnoticed."""
-    names, prefixes = code_references()
+    names, prefixes = _code_references
     stale = [
         v.name
         for v in config.ENV_VARS
@@ -135,6 +141,7 @@ def test_credentials_are_marked_secret():
         ("FABRIKANT_WORKERS", config.DEFAULT_WORKERS),
         ("FABRIKANT_LAUNCHER", config.DEFAULT_LAUNCHER),
         ("FABRIKANT_EGRESS_PORT", egress.DEFAULT_PORT),
+        ("FABRIKANT_EGRESS_MAX_CLIENTS", egress.DEFAULT_MAX_CLIENTS),
         ("FABRIKANT_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE),
         ("FABRIKANT_SANDBOX_MEMORY", sandbox.DEFAULT_MEMORY),
         ("FABRIKANT_SANDBOX_CPUS", sandbox.DEFAULT_CPUS),

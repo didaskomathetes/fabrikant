@@ -44,6 +44,7 @@ spec:
                 configMapKeyRef:
                   name: {{ include "steps.allowlistConfigMap" . }}
                   key: FABRIKANT_EGRESS_ALLOWLIST
+            - {name: FABRIKANT_EGRESS_MAX_CLIENTS, value: {{ $proxy.maxClients | quote }}}
           securityContext:
             {{- include "steps.containerSecurity" . | nindent 12 }}
           resources:

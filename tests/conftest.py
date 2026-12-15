@@ -1,5 +1,6 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
+import functools
 import os
 import shutil
 import sys
@@ -15,7 +16,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sandbox, schedule
+from fabrikant import agentenv, auth, config, connections, procs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -134,10 +135,40 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     for removed in config.REMOVED_RUN_STORE_ENVS:  # a leftover in the shell would fail every CLI/MCP test
         monkeypatch.delenv(removed, raising=False)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
+    for checkpoint_env in ("FABRIKANT_CHECKPOINT_STORE", "FABRIKANT_CHECKPOINT_DIR"):  # ADR 0082: the host default
+        monkeypatch.delenv(checkpoint_env, raising=False)
+    for runlog_env in ("FABRIKANT_RUN_LOG_STORE", "FABRIKANT_RUN_LOG_DIR"):  # ADR 0083: the host (file) default
+        monkeypatch.delenv(runlog_env, raising=False)
+    # The test runner may itself sit in a Kubernetes pod: the run-log/checkpoint defaults must stay the
+    # host ones unless a test opts in (ADR 0082/0083 select ``database`` on Kubernetes).
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
+
+
+#: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
+TEST_SCRYPT_N = 2**8
+#: The production cost, captured before the fixture lowers it: keeps a silent downgrade in ``auth`` visible.
+PRODUCTION_SCRYPT_N = auth.SCRYPT_N
+
+
+@pytest.fixture(autouse=True)
+def _fast_scrypt(monkeypatch):
+    """Cheaper scrypt cost parameter for the tests: hashing and verification still run the full code path —
+    the parameters travel inside every hash string and ``verify_password`` reads them back — but with
+    ``TEST_SCRYPT_N`` instead of the production cost. The auth tests spent ~100 ms per hash/verify on the KDF
+    alone. The dummy hash for unknown users is built at import time, so it is replaced here by one at the cheap
+    cost (built once per session: a KDF in every test's setup would give part of the saving back)."""
+    monkeypatch.setattr(auth, "SCRYPT_N", TEST_SCRYPT_N)
+    monkeypatch.setattr(auth, "_DUMMY_HASH", _test_dummy_hash())
+
+
+@functools.cache
+def _test_dummy_hash() -> str:
+    """The unknown-user dummy hash at ``TEST_SCRYPT_N`` (``_fast_scrypt`` lowers the cost before the first call)."""
+    return auth.hash_password("dummy")
 
 
 @pytest.fixture(autouse=True)
@@ -278,3 +309,12 @@ def agent_runtime(request, monkeypatch) -> str:
     monkeypatch.setenv(sandbox.IMAGE_VAR, image)
     monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-ins need no network
     return "docker"
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a test that is both `browser` and `perf`: no CI job can run it. The browser job runs in parallel and
+    excludes `perf` (wall-clock budgets would measure the other workers); the perf step has no Chromium.
+    This aborts every pytest run that collects such a test, whatever `-m` selects, so it shows up locally at once."""
+    both = [i.nodeid for i in items if i.get_closest_marker("browser") and i.get_closest_marker("perf")]
+    if both:
+        raise pytest.UsageError(f"a test cannot be both `browser` and `perf` (see the CI browser job): {both}")

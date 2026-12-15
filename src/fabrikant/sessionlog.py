@@ -6,7 +6,9 @@ session are those of the run. The JSON backend and its local ``sessionlog.db`` p
 were removed (#62); history from before arrives via ``fabrikant migrate-runs``, which still
 reads the legacy ``sessionlog.db`` (:func:`db_path` gives its location).
 
-Best effort: log errors never fail a run (ADR 0002, invariant 5). A failed write warns once
+Entries flow through the observability pipeline (ADR 0091 stage 2) and are redacted once, at
+emit; :class:`SessionLogSink` writes them. Best effort: log errors never fail a run (ADR 0002,
+invariant 5). A failed write warns once
 per run — naming the error kind but never its text, which quotes the SQL parameters (event
 content) — and drops the entry.
 """
@@ -17,28 +19,28 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import config
 from .i18n import t
+from .observability import Correlation, Event, EventPipeline
 from .runstore import STORE
-from .secrets import _redact
 
 if TYPE_CHECKING:
     from .runstore_sql import SqlSessionLog
 
 _log = logging.getLogger(__name__)
 
+#: Event kinds of the session-log sink (ADR 0091 stage 2): an event row, an artifact, a checkpoint.
+SESSION_EVENT_KIND = "session.event"
+SESSION_ARTIFACT_KIND = "session.artifact"
+SESSION_CHECKPOINT_KIND = "session.checkpoint"
+
 
 def db_path() -> Path:
     """Location of the legacy ``sessionlog.db`` — read-only migration source (#62)."""
     return (config.FABRIKANT_HOME / "sessionlog.db").resolve()
-
-
-def _ts() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _sql_log() -> SqlSessionLog:
@@ -61,57 +63,106 @@ def _error_kind(error: BaseException) -> str:
     return ", ".join(parts)
 
 
+def _json_ready(data: dict) -> dict:
+    """``data`` as plain JSON values (non-JSON objects stringified) so the emit redaction sees every string."""
+    return json.loads(json.dumps(data, ensure_ascii=False, default=str))
+
+
+def _dump(data: object) -> str:
+    return json.dumps(data, ensure_ascii=False)
+
+
+class SessionLogSink:
+    """Session-log adapter of the observability pipeline (ADR 0091 stage 2).
+
+    Writes the ``session.*`` events of one session into the SQL session log; other kinds are
+    ignored. The events arrive already redacted (once, at emit) — the sink adds no redaction.
+    Best effort (ADR 0002 invariant 5): a failed write warns once per session — naming the
+    error kind, never its text — and drops the entry, so the pipeline never sees the error."""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self._warned = False
+
+    def write(self, op: Callable[[SqlSessionLog], object]) -> None:
+        """Apply ``op`` to the session log; a failure warns once and drops the entry."""
+        try:
+            op(_sql_log())
+        except Exception as e:
+            message = t("sessionlog.session_log_write_failed", session_id=self.session_id, error=_error_kind(e))
+            _log.log(logging.DEBUG if self._warned else logging.WARNING, message)
+            self._warned = True
+
+    def handle(self, event: Event) -> None:
+        """Store one ``session.*`` event (event, artifact or checkpoint row)."""
+        a, sid, ts = event.attributes, self.session_id, event.timestamp.isoformat()
+        if event.kind == SESSION_EVENT_KIND:
+            row = (a["seq"], ts, a["name"], a["step_name"], a["step_type"], a["status"], _dump(a["data"]))
+            self.write(lambda log: log.event(sid, *row))
+        elif event.kind == SESSION_ARTIFACT_KIND:
+            self.write(lambda log: log.artifact(sid, a["step_name"], a["artifact_kind"], a["path"], ts))
+        elif event.kind == SESSION_CHECKPOINT_KIND:
+            row = (a["step_idx"], a["step_name"], a["status"], _dump(a["data"]))
+            self.write(lambda log: log.checkpoint(sid, *row))
+
+
 class SessionLog:
     """Map a fabrikant run (session) into the SQL session log.
 
-    Used per run from the engine: start() → events/checkpoints/artifacts →
-    finish(). All writes go through _redact; exceptions are swallowed
-    (best effort, ADR 0002 invariant 5): a failed write warns once per run and
-    drops the entry."""
+    Used per run from the engine: start() → events/checkpoints/artifacts → finish(). Every
+    entry is emitted as a ``session.*`` event through the observability pipeline (ADR 0091):
+    redacted once at emit, written by :class:`SessionLogSink`. Pass the run's ``pipeline`` to
+    share one event stream with the other sinks (run log); without one the log gets its own."""
 
-    def __init__(self, session_id: str, project: str, loop: str, trigger: str = "", spec_hash: str = ""):
+    def __init__(
+        self,
+        session_id: str,
+        project: str,
+        loop: str,
+        trigger: str = "",
+        spec_hash: str = "",
+        pipeline: EventPipeline | None = None,
+    ):
         self.session_id = session_id
         self.project = project
         self.loop = loop
         self.trigger = trigger
         self.spec_hash = spec_hash
         self._seq = 0
-        self._warned = False
+        self._sink = SessionLogSink(session_id)
+        self._pipeline = pipeline if pipeline is not None else EventPipeline()
+        self._pipeline.add_sink(self._sink)
+        self._correlation = Correlation(project=project, run_id=session_id, session=session_id)
 
-    def _exec(self, op: Callable[[SqlSessionLog], object]) -> None:
-        """Apply ``op`` to the session log; a failure warns once and drops the entry."""
-        try:
-            op(_sql_log())
-        except Exception as e:
-            message = t(
-                "sessionlog.session_log_write_failed",
-                session_id=self.session_id,
-                error=_error_kind(e),
-            )
-            _log.log(logging.DEBUG if self._warned else logging.WARNING, message)
-            self._warned = True
+    def _emit(self, kind: str, **attributes: object) -> None:
+        self._pipeline.emit(Event(kind=kind, correlation=self._correlation, attributes=attributes))
 
     # -- public API
     def start(self) -> None:
-        self._exec(lambda log: setattr(self, "_seq", log.last_seq(self.session_id)))
+        self._sink.write(lambda log: setattr(self, "_seq", log.last_seq(self.session_id)))
         self.event("run_start", data={"loop": self.loop, "trigger": self.trigger})
 
     def event(self, kind: str, step_name: str = "", step_type: str = "", status: str = "", **data) -> None:
         self._seq += 1
-        blob = json.dumps(data, ensure_ascii=False, default=str)
-        seq, ts, name, stype, payload = self._seq, _ts(), _redact(step_name), _redact(step_type), _redact(blob)
-        self._exec(lambda log: log.event(self.session_id, seq, ts, kind, name, stype, status, payload))
+        self._emit(
+            SESSION_EVENT_KIND,
+            seq=self._seq,
+            name=kind,
+            step_name=step_name,
+            step_type=step_type,
+            status=status,
+            data=_json_ready(data),
+        )
 
     def artifact(self, step_name: str, kind: str, path: str) -> None:
-        name, akind, apath, ts = _redact(step_name), _redact(kind), _redact(str(path)), _ts()
-        self._exec(lambda log: log.artifact(self.session_id, name, akind, apath, ts))
+        self._emit(SESSION_ARTIFACT_KIND, step_name=step_name, artifact_kind=kind, path=str(path))
 
     def checkpoint(self, step_idx: int, step_name: str, status: str, **data) -> None:
         # Append-only (ADR invariant 1): on a step rerun the store keeps the old
         # checkpoint, the duplicate write is dropped.
-        blob = json.dumps(data, ensure_ascii=False, default=str)
-        name, payload = _redact(step_name), _redact(blob)
-        self._exec(lambda log: log.checkpoint(self.session_id, step_idx, name, status, payload))
+        self._emit(
+            SESSION_CHECKPOINT_KIND, step_idx=step_idx, step_name=step_name, status=status, data=_json_ready(data)
+        )
 
     def finish(self, status: str) -> None:
         """The ``run_end`` event; the usage totals live in the ``step_done`` events (costs.py sums them)."""
@@ -164,7 +215,7 @@ def transcript(session_id: str, after: int = 0, limit: int = TRANSCRIPT_PAGE) ->
     """Agent turns of a session (prompt, tool calls, answers) in order.
 
     Paginated via the event ``id`` (``after`` = last known id). Contents are redacted at write time
-    (``_redact``); read errors → empty list."""
+    (once, at emit — ADR 0091); read errors → empty list."""
     try:
         kinds = tuple(TRANSCRIPT_ROLES)
         rows = _sql_log().events(session_id, after, kinds, max(1, limit))

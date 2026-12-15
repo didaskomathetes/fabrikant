@@ -1,12 +1,15 @@
 """Guards für den CI-Workflow (docs/ci.md): keine Secret-/state-Leaks."""
 
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import yaml
+from conftest import pytest_collection_modifyitems
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ROOT  # Standalone-Repo: Repo-Root == Paket-Root; GitHub lädt nur <repo-root>/.github/workflows
@@ -54,7 +57,7 @@ def test_sonar_password_not_exposed_to_pr_code():
 def test_playwright_installed_with_deps_before_browser_tests():
     runs = [s.get("run", "") for s in _steps(_load())]
     install = next(i for i, r in enumerate(runs) if "playwright install" in r)
-    browser = next(i for i, r in enumerate(runs) if "-m browser" in r)
+    browser = next(i for i, r in enumerate(runs) if re.search(r"""-m\s+["']?browser\b""", r))
     assert "--with-deps" in runs[install]
     assert install < browser
 
@@ -108,3 +111,27 @@ def test_quality_gates_present():
     assert any("pip-audit" in r for r in runs)
     assert any("actionlint" in r and "command -v shellcheck" in r for r in runs)
     assert "fail_under" in (ROOT / "pyproject.toml").read_text()
+
+
+def test_release_sets_docker_latest_only_for_the_highest_release():
+    """Issue #145: `latest` comes from scripts/release-latest.py, never from every tag (`raw` or `auto`)."""
+    release = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
+    steps = release["jobs"]["image"]["steps"]
+    latest = next(s for s in steps if s.get("id") == "latest")
+    meta = next(s for s in steps if s.get("id") == "meta")
+    assert "scripts/release-latest.py" in latest["run"]
+    assert meta["with"]["flavor"] == "latest=${{ steps.latest.outputs.latest }}"
+    assert "latest" not in meta["with"]["tags"]
+
+
+@pytest.mark.parametrize(("markers", "refused"), [({"browser", "perf"}, True), ({"browser"}, False), ({"perf"}, False)])
+def test_collection_refuses_a_browser_perf_test(markers, refused):
+    item = cast(
+        pytest.Item,
+        SimpleNamespace(nodeid="tests/test_x.py::test_y", get_closest_marker=lambda name: name in markers or None),
+    )
+    if not refused:
+        pytest_collection_modifyitems([item])
+        return
+    with pytest.raises(pytest.UsageError, match="test_x.py::test_y"):
+        pytest_collection_modifyitems([item])

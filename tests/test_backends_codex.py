@@ -322,3 +322,20 @@ def test_tool_call_caps_long_arguments_and_tolerates_bad_fields():
     assert capped is not None and len(capped["input"]["changes"]) == TOOL_ARG_MAX + 1
     assert tool_call_from_item({"type": "mcp_tool_call", "server": "s", "tool": "t", "arguments": "bad"})["input"] == {}
     assert tool_call_from_item({"type": "reasoning", "text": "hm"}) is None
+
+
+def test_parse_partial_exposes_items_and_usage_while_running():
+    """Live view (ADR 0088): completed items and the latest cumulative usage are
+    visible before the session ends."""
+    out = "\n".join(
+        [
+            '{"type":"thread.started","thread_id":"t"}',
+            '{"type":"item.completed","item":{"type":"command_execution","command":"ls","status":"completed"}}',
+            '{"type":"item.completed","item":{"type":"agent_message","text":"working"}}',
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":3}}',
+        ]
+    )
+    partial = CodexBackend()._parse_partial(out, "")
+    assert partial["text"] == "working"
+    assert partial["tools"] == ["command_execution"]
+    assert partial["tokens"] == {"input": 10, "output": 3, "cache_read": 0, "cache_write": 0}

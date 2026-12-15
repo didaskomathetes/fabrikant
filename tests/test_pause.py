@@ -29,6 +29,14 @@ def _future(h=1):
     return (config.utcnow() + timedelta(hours=h)).isoformat()
 
 
+def _rewrite_until(key, until):
+    """Move a stored state's `until` (as a hand-edited legacy file used to) via the store."""
+    from fabrikant.runstore import STORE
+
+    project, _, loop = key.partition("/")
+    STORE.loop_state_put(project, loop or None, "paused", until)
+
+
 def test_default_active(proj):
     assert pause.effective_state("p", "l") == "active"
     assert not pause.trigger_blocked("p", "l")
@@ -60,7 +68,8 @@ def test_project_beats_loop(proj):
 def test_resume_removes_entry(proj):
     pause.set_state("p", None, "paused", actor="t")
     pause.set_state("p", None, "active", actor="t")
-    assert json.loads(pause._states_path().read_text()) == {}
+    assert pause._load() == {}
+    assert pause.get_state("p")["state"] == "active"
 
 
 def test_persists_and_survives_spec_change(proj, projects_dir):
@@ -73,20 +82,18 @@ def test_persists_and_survives_spec_change(proj, projects_dir):
 
 def test_until_expiry_and_auto_resume_logged(proj):
     pause.set_state("p", "l", "paused", until=_future(), actor="t")
-    data = json.loads(pause._states_path().read_text())
-    data["p/l"]["until"] = (config.utcnow() - timedelta(seconds=1)).isoformat()
-    pause._states_path().write_text(json.dumps(data))
+    _rewrite_until("p/l", (config.utcnow() - timedelta(seconds=1)).isoformat())
     assert pause.get_state("p", "l")["state"] == "active"  # lazy
     assert pause.resume_expired() == ["p/l"]
     assert pause.resume_expired() == []
-    last = json.loads(pause._audit_path().read_text().splitlines()[-1])
+    last = pause.audit_entries()[-1]
     assert last["actor"] == "auto-resume" and last["from"] == "paused" and last["to"] == "active"
 
 
 def test_audit_log(proj):
     pause.set_state("p", "l", "paused", until=_future(), actor="alice")
     pause.set_state("p", "l", "disabled", actor="bob")
-    recs = [json.loads(x) for x in pause._audit_path().read_text().splitlines()]
+    recs = pause.audit_entries()
     assert [(r["actor"], r["from"], r["to"]) for r in recs] == [
         ("alice", "active", "paused"),
         ("bob", "paused", "disabled"),
@@ -288,9 +295,7 @@ def test_scheduler_resumes_after_until(proj, monkeypatch):
     fired = []
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     pause.set_state("p", None, "paused", until=_future(), actor="t")
-    data = json.loads(pause._states_path().read_text())
-    data["p"]["until"] = (config.utcnow() - timedelta(seconds=1)).isoformat()
-    pause._states_path().write_text(json.dumps(data))
+    _rewrite_until("p", (config.utcnow() - timedelta(seconds=1)).isoformat())
     Scheduler().tick()
     assert fired == ["cron"]
 
@@ -331,6 +336,72 @@ def test_corrupt_until_stays_paused(proj, until):
     pause._states_path().write_text(json.dumps({"p": {"state": "paused", "until": until}}))
     assert pause.resume_expired() == []
     assert pause.get_state("p")["state"] == "paused"
+
+
+def test_legacy_files_imported_once_into_store(proj):
+    """Pre-store state/audit files: imported on first use, renamed aside, not re-imported."""
+    pause._states_path().parent.mkdir(parents=True)
+    pause._states_path().write_text(json.dumps({"p/l": {"state": "disabled"}, "p": {"state": "bogus"}, "x": "junk"}))
+    pause._audit_path().write_text(
+        '{"ts": "2026-01-01T00:00:00+00:00", "actor": "alice", "project": "p", "loop": "l",'
+        ' "from": "active", "to": "paused", "until": null}\n'
+        "not json\n"
+        '{"project": "p", "from": "weird", "to": "paused"}\n'  # invalid state: skipped, not rewritten
+        '{"project": "p", "from": "paused"}\n'  # missing `to`: skipped
+        '{"actor": "no-project"}\n'
+    )
+    assert pause.get_state("p", "l")["state"] == "disabled"  # imported state wins (no store row yet)
+    assert not pause._states_path().exists() and pause._states_path().with_suffix(".json.migrated").is_file()
+    recs = pause.audit_entries()
+    assert [(r["actor"], r["from"], r["to"]) for r in recs] == [("alice", "active", "paused")]
+    assert len(pause.audit_entries()) == 1
+    # Second process / failed rename: the same legacy files reappear and the
+    # process-local guard is gone — the store import must not duplicate rows.
+    pause._audit_path().write_bytes(pause._audit_path().with_suffix(".jsonl.migrated").read_bytes())
+    pause._states_path().write_bytes(pause._states_path().with_suffix(".json.migrated").read_bytes())
+    pause._imported.clear()
+    assert len(pause.audit_entries()) == 1
+    assert pause.get_state("p", "l")["state"] == "disabled"
+
+
+def test_legacy_import_skips_empty_project_keys(proj):
+    """Malformed keys ("", "/l") must not abort the import (DB CHECK) — valid entries still land."""
+    pause._states_path().parent.mkdir(parents=True)
+    pause._states_path().write_text(
+        json.dumps({"": {"state": "paused"}, "/l": {"state": "disabled"}, "p/l": {"state": "paused"}})
+    )
+    assert pause.get_state("p", "l")["state"] == "paused"
+    assert pause._states_path().with_suffix(".json.migrated").is_file()
+
+
+def test_legacy_import_store_error_is_retried_not_skipped(proj, monkeypatch):
+    """A transient store error: not marked imported, file not renamed — the next call retries."""
+    from fabrikant.runstore import RunStoreError
+
+    pause._states_path().parent.mkdir(parents=True)
+    pause._states_path().write_text(json.dumps({"p/l": {"state": "paused"}}))
+
+    def _boom(path):
+        raise RunStoreError("transient DB failure")
+
+    original = pause._import_legacy_states
+    monkeypatch.setattr(pause, "_import_legacy_states", _boom)
+    assert pause.get_state("p", "l")["state"] == "active"  # store (empty) stays authoritative, no raise
+    assert pause._states_path().is_file() and not pause._states_path().with_suffix(".json.migrated").exists()
+    monkeypatch.setattr(pause, "_import_legacy_states", original)
+    assert pause.get_state("p", "l")["state"] == "paused"
+    assert pause._states_path().with_suffix(".json.migrated").is_file()
+
+
+def test_state_lives_in_shared_store(proj):
+    """Another instance's write (direct store change) is visible — the file is no longer read."""
+    from fabrikant.runstore import STORE
+
+    pause.set_state("p", "l", "paused", actor="t")
+    assert STORE.loop_states()["p/l"].state == "paused"
+    STORE.loop_state_change("p", "l", "disabled", until=None, now=config.utcnow(), actor="other-instance")
+    assert pause.effective_state("p", "l") == "disabled"
+    assert pause.audit_entries()[-1]["actor"] == "other-instance"
 
 
 def test_naive_persisted_until_is_utc(proj):

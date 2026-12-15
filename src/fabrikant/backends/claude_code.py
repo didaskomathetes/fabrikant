@@ -21,8 +21,12 @@ ends, then done/failed. The result is a final JSON on stdout
   no project/local settings (hooks, env, `.mcp.json`), no MCP servers, no project/user hooks
   (administrator-managed hooks still run). Claude Code refuses `--strict-mcp-config` at startup
   while an enterprise `managed-mcp.json` is deployed — reported as an `environment` failure.
-- **Staleness:** disabled (`_stale_after() → None`) — no inactive
-  server state as with opencode; the step timeout is the backstop.
+- **Staleness:** byte-level via the base class (ADR 0081, #466): no output byte for the
+  step's `stale_after` seconds fails the session `retryable` (the agent step restarts it);
+  a step that wants no staleness check sets `stale_after: 0`. The step timeout is the backstop.
+  Because a legacy silent tool execution (or a slow first token) produces no byte while
+  working, the effective window is floored at `SILENT_TOOL_STALE_FLOOR_S` (1800 s) — set
+  `stale_after` above the longest expected silent tool to extend it further.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ from ..billing import Billing, from_auth
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend, cap_tool_arg, csv_arg
+from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend, cap_tool_arg, csv_arg
 
 
 def _opt_csv(value: object) -> str | None:
@@ -105,10 +109,34 @@ def parse_stream(out: str) -> tuple[dict | None, list[dict]]:
     return result, calls
 
 
+def _stream_text(out: str) -> str:
+    """Assistant text blocks of a stream-json run so far (joined, in stream order).
+
+    For the live view while running: a text block is a model output, so its first
+    appearance marks the first token even before the `result` line (which carries
+    the token totals) arrives."""
+    texts: list[str] = []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+    return "\n".join(texts).strip()
+
+
 class ClaudeCodeBackend(OneShotCliBackend):
     """Agent-Adapter: Claude Code CLI (`claude -p`, headless Print-Mode)."""
 
     name = "claude_code"
+    # Silent while a tool runs (and until the first token): never stale below this floor.
+    _stale_after_min = SILENT_TOOL_STALE_FLOOR_S
 
     def __init__(
         self,
@@ -148,9 +176,6 @@ class ClaudeCodeBackend(OneShotCliBackend):
     def _cli(self) -> str:
         return "claude"
 
-    def _stale_after(self) -> int | None:
-        return None  # no staleness check — the step timeout is the backstop
-
     def _restricted(self) -> bool:
         return self.tools is not None or self.allowed_tools is not None
 
@@ -170,6 +195,19 @@ class ClaudeCodeBackend(OneShotCliBackend):
         # Default containment: `acceptEdits` + `--allowedTools Bash` lets the agent
         # edit files in the workdir and run shell commands.
         return [*cmd, "--permission-mode", "acceptEdits", "--allowedTools", "Bash"]
+
+    def _parse_partial(self, out: str, err: str) -> dict:
+        """Live view: tool calls and assistant text so far; token totals only with the
+        `result` line (this adapter does not aggregate per-turn usage from the stream)."""
+        d, calls = parse_stream(out)
+        parsed = self._parse(out, err, 0) if isinstance(d, dict) else {}
+        return {
+            "text": str(parsed.get("text") or "") or _stream_text(out),
+            "tokens": parsed.get("tokens") or TokenCounts().as_poll(),
+            "cost": float(parsed.get("cost") or 0.0),
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+        }
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         d, calls = parse_stream(out)

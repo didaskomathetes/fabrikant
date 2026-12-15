@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -18,6 +19,7 @@ from . import (
     retry_chains,
     sandbox,
     scaffold,
+    spec_snapshot,
     spec_sources,
     specschema,
     templates,
@@ -185,6 +187,9 @@ def cmd_validate(args):
             print(f"✖ {name}:\n   {spec['_error']}")
             ok = False
         else:
+            for error in spec_snapshot.snapshot_errors(spec):
+                print(f"✖ {name}: {error}")
+                ok = False
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
@@ -246,8 +251,18 @@ def cmd_template(args):
 
 
 def _cli_actor() -> str:
-    """Audit name of the local CLI caller (``started_by``/``approved_by``)."""
-    return f"cli:{getpass.getuser()}"
+    """Audit name of the local CLI caller (``started_by``/``approved_by``).
+
+    Containerized/sandboxed callers can have no resolvable username (no
+    ``USER``/``LOGNAME`` env and no passwd entry for the uid — then
+    ``getpass.getuser()`` raises ``OSError``); fall back to the numeric uid so
+    the audit name stays usable instead of crashing every CLI command.
+    """
+    try:
+        return f"cli:{getpass.getuser()}"
+    except (OSError, KeyError):
+        uid = f"uid{os.getuid()}" if hasattr(os, "getuid") else "unknown"
+        return f"cli:{uid}"
 
 
 def cmd_run(args):
@@ -719,7 +734,7 @@ def cmd_state(args):
     """pause|resume|disable <project> [loop] [--until ISO]."""
     state = {"pause": pause.PAUSED, "resume": pause.ACTIVE, "disable": pause.DISABLED}[args.cmd]
     try:
-        pause.set_state(args.project, args.loop, state, until=args.until, actor=f"cli:{getpass.getuser()}")
+        pause.set_state(args.project, args.loop, state, until=args.until, actor=_cli_actor())
     except ValueError as e:
         print(t("cli.error", error=e))
         sys.exit(1)

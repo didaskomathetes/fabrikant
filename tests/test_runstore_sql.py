@@ -6,6 +6,7 @@ Die backend-neutrale Store-Suite (Operationen, Vorbedingungen, Round-Trip) liegt
 import json
 import logging
 import re
+from dataclasses import replace
 
 import pytest
 from alembic import command
@@ -16,7 +17,7 @@ from pg_support import sqlite_only
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 
-from fabrikant import config, runs, sessionlog
+from fabrikant import config, observability, runs, sessionlog
 from fabrikant.runschema import (
     approval_permissions,
     approvals,
@@ -30,8 +31,11 @@ from fabrikant.runschema import (
     steps,
     verify_checks,
 )
+from fabrikant.runschema import (
+    run_leases as run_leases_table,
+)
 from fabrikant.runschema import runs as runs_table
-from fabrikant.runstore import STORE, PreconditionError, RunStoreError
+from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
 
 
@@ -83,7 +87,41 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0013"
+    assert version == "0020"
+
+
+@sqlite_only
+def test_branch_overrides_migration_downgrade_and_reupgrade(tmp_path):
+    """0019 creates ``branch_overrides``; downgrading to 0018 drops it, upgrading recreates it."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'm.db'}")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "branch_overrides" in inspect(conn).get_table_names()
+    cfg = alembic_config()
+    with engine.connect() as conn, conn.begin():
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0018")
+    with engine.connect() as conn:
+        assert "branch_overrides" not in inspect(conn).get_table_names()
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "branch_overrides" in inspect(conn).get_table_names()
+    engine.dispose()
+
+
+def test_loop_state_changes_import_is_idempotent(sql):
+    """Legacy audit import: re-importing the same records (second instance / failed rename) adds no
+    duplicates, keyed on ts/actor/project/loop/from/to/until; identical records within one import
+    keep their multiplicity."""
+    rec = LoopStateChange(
+        ts="2026-01-01T00:00:00+00:00", actor="alice", project="p", loop="l", from_state="active", to_state="paused"
+    )
+    sql.loop_state_changes_import([rec, rec])
+    assert len(sql.loop_state_changes()) == 2  # both copies of the batch kept
+    sql.loop_state_changes_import([rec, rec])  # second instance imports the same file again
+    assert len(sql.loop_state_changes()) == 2  # no duplicates
+    sql.loop_state_changes_import([replace(rec, actor="bob")])  # a different record still lands
+    assert [r.actor for r in sql.loop_state_changes()] == ["alice", "alice", "bob"]
 
 
 def test_migrate_is_idempotent(tmp_path):
@@ -373,7 +411,7 @@ def test_session_log_resume_continues_sequence(sql):
 
 
 def test_session_log_redacts_and_never_raises(sql, monkeypatch):
-    monkeypatch.setattr(sessionlog, "_redact", lambda s: s.replace("geheim", "***"))
+    monkeypatch.setattr(observability, "_redact", lambda s: s.replace("geheim", "***"))  # the one emit redaction
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")
@@ -695,5 +733,47 @@ def test_migration_0012_adds_the_memory_tables_and_downgrades(tmp_path):
         command.downgrade(cfg, "0011")
     with engine.connect() as conn:
         assert not memory_tables & set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
+def test_migration_0014_adds_run_leases_and_downgrades(tmp_path):
+    """ADR 0075 stage 2 (#51): 0013 → 0014 adds `run_leases`; the downgrade removes it again."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'leases.db'}")
+    migrate(engine, "0013")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="running")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "run_leases" in set(inspect(conn).get_table_names())
+        conn.execute(insert(run_leases_table).values(run_id="kept", project="p", owner="o", heartbeat=1.0))
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0013")
+    with engine.connect() as conn:
+        assert "run_leases" not in set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
+def test_migration_0015_adds_run_artifact_chunks_and_downgrades(tmp_path):
+    """ADR 0082: 0014 → 0015 adds `run_artifact_chunks` and the run record's checkpoint columns; the downgrade removes
+    them again and keeps the runs (no table rebuild, so nothing cascades)."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'artifacts.db'}")
+    migrate(engine, "0014")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="fail")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "run_artifact_chunks" in set(inspect(conn).get_table_names())
+        assert {"checkpoint_store", "checkpoint_sha"} <= {c["name"] for c in inspect(conn).get_columns("runs")}
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0014")
+    with engine.connect() as conn:
+        assert "run_artifact_chunks" not in set(inspect(conn).get_table_names())
+        assert "checkpoint_sha" not in {c["name"] for c in inspect(conn).get_columns("runs")}
         assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
     engine.dispose()

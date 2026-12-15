@@ -27,7 +27,9 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
 - **Legacy** (one endpoint, becomes provider `default`): `FABRIKANT_LLM_URL`, `FABRIKANT_LLM_MODEL`, optionally
   `FABRIKANT_LLM_KEY`.
 
-The active provider is persisted in `state/active_llm` (survives restarts; since the multi-model amendment of
+The active provider is persisted in the store (`active_llm` table; survives restarts and is shared by all
+instances on the database — another instance's choice applies within a few seconds; a legacy `state/active_llm`
+file is imported once and renamed aside; since the multi-model amendment of
 ADR 0052 the persisted choice also carries the model); the default is the first configured
 provider. `llm` steps can pin a provider via `provider:` and override the model via `model:`. The prompt holds a
 short summary (projects, their loops with the latest run status, the number of open decision requests); the copilot
@@ -196,7 +198,7 @@ binary is `environment`; an answer without text is an error.
 The built-in connection is listed in the model dropdown and can be selected, but it never becomes the active
 chat/`llm` provider on its own: not as the only LLM connection, and not through its default flag (which picks the
 connection of agent steps). It is active only when chosen in the dropdown (`POST /api/llm`, kept in
-`state/active_llm`) or pinned by an `llm` step's `provider:`.
+the store's `active_llm` table) or pinned by an `llm` step's `provider:`.
 
 With the sandbox on, the call runs in the agent container like the other CLIs. The image in
 `deploy/agent-sandbox/` contains opencode; the built-in provider reaches `opencode.ai`, which is not on the default
@@ -211,7 +213,8 @@ appears read-only (`env`); a UI connection with the same name overrides it.
 - An agent step selects via `connection: <name>`; without it, the connection marked as default applies (if its
   backend matches the step). Precedence: step fields > `connection:` > default > env.
 - An LLM connection can carry a **model list** (`models`: model id plus optional per-model pricing, ADR 0052
-  amendment): the `model` column stays the connection's default model, the chat model picker offers the list, and
+  amendment; price keys `input`, `output`, `cache_read`, `cache_write` in USD per 1M tokens price sandboxed opencode
+  runs the CLI reports no cost for, see backends.md): the `model` column stays the connection's default model, the chat model picker offers the list, and
   `model: <connection>/<model>` resolves in agent steps (an `llm` step pins `provider: <connection>` and overrides
   `model:`). A model outside the list passes through unchanged — the list drives the picker and pricing, not access
   control. A connection whose name collides with an opencode built-in provider id (`opencode`, `opencode-go`) is

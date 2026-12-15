@@ -476,3 +476,29 @@ def test_parse_restricted_stream_still_detects_managed_mcp_conflict():
 
 def test_parse_stream_single_non_result_event_is_not_a_result():
     assert claude_code.parse_stream(_stream({"type": "system", "subtype": "init"}))[0] is None
+
+
+def test_staleness_is_enabled_byte_level_with_opt_out_via_zero():
+    """ADR 0081/#466: claude_code no longer opts out of staleness — a silent session
+    fails retryable after `stale_after`; only an explicit `stale_after: 0` disables it.
+    A legacy silent tool execution / slow first token produces no byte while working,
+    so the effective window is floored at `SILENT_TOOL_STALE_FLOOR_S`."""
+    from fabrikant.backends._oneshot import SILENT_TOOL_STALE_FLOOR_S
+
+    assert _backend()._stale_after() == SILENT_TOOL_STALE_FLOOR_S
+    assert ClaudeCodeBackend(stale_after=5)._stale_after() == SILENT_TOOL_STALE_FLOOR_S
+    assert ClaudeCodeBackend(stale_after=9999)._stale_after() == 9999
+    assert ClaudeCodeBackend(stale_after=0)._stale_after() is None
+
+
+def test_parse_partial_exposes_tools_and_text_while_running():
+    """Live view (ADR 0088): before the `result` line, tool calls and assistant text
+    are already visible — the token totals only arrive with it."""
+    text_event = {"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}}
+    out = _stream({"type": "system", "subtype": "init"}, _tool_use("t1", "Read", {"file_path": "a"}), text_event)
+    partial = _backend()._parse_partial(out, "")
+    assert partial["text"] == "working"
+    assert partial["tools"] == ["Read"] and partial["tool_calls"][0]["tool"] == "Read"
+    assert partial["tokens"] == {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    done = _backend()._parse_partial(out + "\n" + json.dumps(SUCCESS_JSON), "")
+    assert done["text"] == "pong" and done["tokens"]["output"] == 4 and done["cost"] == 0.13

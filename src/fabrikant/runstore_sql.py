@@ -28,10 +28,14 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
+import json
+import math
 import sqlite3
 import threading
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +58,7 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    text,
     true,
     tuple_,
     update,
@@ -66,33 +71,48 @@ from sqlalchemy.pool import StaticPool
 
 from . import config
 from .i18n import t as _t
+from .observability import redact_run_record
 from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
+    ACTIVE_LLM_ROW_ID,
     RECORD_CHILD_TABLES,
     VarScope,
     VarType,
+    active_llm,
     approval_permissions,
     approvals,
+    branch_overrides,
+    loop_state_changes,
+    loop_states,
     review_acceptance,
     review_findings,
     review_results,
+    run_artifact_chunks,
     run_artifacts,
     run_checkpoints,
     run_events,
+    run_leases,
+    run_log_chunks,
+    run_log_heads,
     run_vars,
     runs,
+    spec_snapshots,
     step_usage,
     steps,
     verify_checks,
 )
 from .runstore import (
+    ActiveLlm,
     BaseRunStore,
     LoadFailure,
     LoadReport,
+    LoopState,
+    LoopStateChange,
     Mutation,
     PreconditionError,
     RecordError,
+    ResumedState,
     RunStoreError,
     _approval_status,
     _check_ids,
@@ -100,7 +120,6 @@ from .runstore import (
     valid_project,
     valid_run_id,
 )
-from .secrets import _redact_record
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _WRITE_OPTION = "fabrikant_write"  # execution option: begin the transaction as a write transaction
@@ -109,6 +128,18 @@ _WRITE_OPTION = "fabrikant_write"  # execution option: begin the transaction as 
 class InvalidRecordError(RunStoreError):
     """The record cannot be mapped into the relational schema (unknown field, wrong type,
     DB constraint violated). Nothing is written."""
+
+
+class RunLogTooLargeError(RunStoreError):
+    """An append would grow the run log beyond the cap checked under the head lock (ADR 0083).
+
+    Carries the would-be ``size`` and the ``limit`` so the run-log port can report them (and translate
+    to its own :class:`~fabrikant.runlog.RunLogTooLarge`). Nothing of the append lands."""
+
+    def __init__(self, size: int, limit: int):
+        super().__init__(f"run log would grow to {size} bytes, above the limit of {limit} bytes")
+        self.size = size
+        self.limit = limit
 
 
 # ---------------------------------------------------------------- Record → rows
@@ -135,6 +166,8 @@ _RUN_FIELDS: Mapping[str, str] = {
     "retry_of": _TEXT,
     "replay_of": _TEXT,
     "push_branch": _TEXT,
+    "checkpoint_store": _TEXT,
+    "checkpoint_sha": _TEXT,
     "golden": _TEXT,
     "attempt": _INT,
     "trigger_key": _TEXT,
@@ -546,6 +579,16 @@ class SqlRunStore(BaseRunStore):
 
     # ------------------------------------------------------------ Writing
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
+        return self._modify_in_tx(project, run_id, mutate, spec_snapshot=None)
+
+    def _modify_with_snapshot(
+        self, project: str, run_id: str, mutate: Mutation, spec_snapshot: dict | None = None
+    ) -> dict:
+        """The record and its spec snapshot in one transaction (see :class:`BaseRunStore._modify_with_snapshot`):
+        a failure writing either rolls both back, so no ``running`` record is left without a snapshot."""
+        return self._modify_in_tx(project, run_id, mutate, spec_snapshot=spec_snapshot)
+
+    def _modify_in_tx(self, project: str, run_id: str, mutate: Mutation, *, spec_snapshot: dict | None) -> dict:
         _check_ids(project, run_id)
         with self.write_tx() as conn:
             current = self._locked_record(conn, run_id)
@@ -555,9 +598,18 @@ class SqlRunStore(BaseRunStore):
                 )
             record = mutate(current)
             encode_record(record, project, run_id)  # check first: the redaction assumes correctly typed records
-            _redact_record(record)
+            redact_run_record(record)
             self._save(conn, encode_record(record, project, run_id), exists=current is not None)
+            if spec_snapshot is not None:
+                self._save_snapshot(conn, run_id, spec_snapshot)
         return record
+
+    @staticmethod
+    def _save_snapshot(conn: Connection, run_id: str, snapshot: dict) -> None:
+        """Replace the run's snapshot row (canonical JSON) within the caller's transaction."""
+        data = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        conn.execute(delete(spec_snapshots).where(spec_snapshots.c.run_id == run_id))
+        conn.execute(insert(spec_snapshots).values(run_id=run_id, data=data))
 
     def _locked_record(self, conn: Connection, run_id: str) -> dict | None:
         conn.execute(select(runs.c.id).where(runs.c.id == run_id).with_for_update()).all()
@@ -602,6 +654,28 @@ class SqlRunStore(BaseRunStore):
         with self.read_tx() as conn:
             return decode_records(conn, self._filter(project, status))
 
+    def put_spec_snapshot(self, run_id: str, snapshot: dict) -> bool:
+        """Store the run's spec snapshot as canonical JSON (see :class:`BaseRunStore.put_spec_snapshot`)."""
+        if not valid_run_id(run_id):
+            return False
+        with self.write_tx() as conn:
+            self._save_snapshot(conn, run_id, snapshot)
+        return True
+
+    def get_spec_snapshot(self, run_id: str) -> dict | None:
+        """The run's stored spec snapshot (see :class:`BaseRunStore.get_spec_snapshot`)."""
+        if not valid_run_id(run_id):
+            return None
+        with self.read_tx() as conn:
+            row = conn.execute(select(spec_snapshots.c.data).where(spec_snapshots.c.run_id == run_id)).first()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row[0])
+        except ValueError as e:
+            raise RunStoreError(f"spec snapshot of run {run_id}: invalid JSON: {e}") from e
+        return data if isinstance(data, dict) else None
+
     def load_report(self, project: str | None = None) -> tuple[list[Run], LoadReport]:
         out: list[Run] = []
         report = LoadReport()
@@ -632,6 +706,469 @@ class SqlRunStore(BaseRunStore):
             ]
             records = decode_records(conn, runs.c.id.in_(ids), order) if ids else []
         return [parse_run(r, r["project"]) for r in records]
+
+    # ------------------------------------------------------------ Run leases (ADR 0075 stage 2)
+    @staticmethod
+    def _lease_fresh(heartbeat: float, now: float) -> bool:
+        """Fresh like the file lease (`LeaseInfo.is_fresh`): at most the timeout away from
+        ``now``, symmetric so a clock slightly ahead/behind on another host still counts."""
+        return (
+            math.isfinite(heartbeat) and math.isfinite(now) and abs(now - heartbeat) <= config.WORKTREE_LEASE_TIMEOUT_S
+        )
+
+    def run_lease_claim(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool | None:
+        _check_ids(project, run_id)
+        try:
+            with self.write_tx() as conn:
+                row = (
+                    conn.execute(select(run_leases).where(run_leases.c.run_id == run_id).with_for_update())
+                    .mappings()
+                    .first()
+                )
+                if row is not None and row["owner"] != owner and self._lease_fresh(row["heartbeat"], heartbeat):
+                    return False  # a live foreign orchestrator holds it (maybe on another host)
+                if row is None:
+                    conn.execute(
+                        insert(run_leases).values(run_id=run_id, project=project, owner=owner, heartbeat=heartbeat)
+                    )
+                else:
+                    conn.execute(
+                        update(run_leases)
+                        .where(run_leases.c.run_id == run_id)
+                        .values(project=project, owner=owner, heartbeat=heartbeat)
+                    )
+                return True
+        except InvalidRecordError:
+            return False  # lost an insert race against a concurrent claim (PK conflict)
+
+    def run_lease_renew(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool:
+        _check_ids(project, run_id)
+        with self.write_tx() as conn:
+            result = conn.execute(
+                update(run_leases)
+                .where(run_leases.c.run_id == run_id, run_leases.c.project == project, run_leases.c.owner == owner)
+                .values(heartbeat=heartbeat)
+            )
+            return result.rowcount == 1
+
+    def run_lease_release(self, project: str, run_id: str, owner: str | None = None) -> None:
+        _check_ids(project, run_id)
+        where = and_(run_leases.c.run_id == run_id, run_leases.c.project == project)
+        if owner is not None:
+            where = and_(where, run_leases.c.owner == owner)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_leases).where(where))
+
+    def run_lease(self, project: str, run_id: str) -> tuple[str, float] | None:
+        if not valid_run_id(run_id) or not valid_project(project):
+            return None
+        with self.read_tx() as conn:
+            row = (
+                conn.execute(
+                    select(run_leases.c.owner, run_leases.c.heartbeat).where(
+                        run_leases.c.run_id == run_id, run_leases.c.project == project
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return (row["owner"], float(row["heartbeat"])) if row is not None else None
+
+    # ------------------------------------------------------------ Loop states (pause, ADR 0019)
+    @staticmethod
+    def _until_expired(until: str | None, now: datetime) -> bool:
+        """Expired ``until`` (ISO text) at ``now`` — mirrors ``pause._expired``: no ``until`` or a
+        broken one (wrong type/format) never expires (safer than auto-resume); naive counts as UTC."""
+        if not until:
+            return False
+        try:
+            dt = datetime.fromisoformat(until)
+        except (TypeError, ValueError):
+            return False
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt <= now
+
+    @staticmethod
+    def _loop_key(project: str, loop: str) -> str:
+        return f"{project}/{loop}" if loop else project
+
+    @staticmethod
+    def _audit_row(
+        conn: Connection, *, ts: str, actor: str, project: str, loop: str | None, old: str, new: str, until: str | None
+    ) -> None:
+        conn.execute(
+            insert(loop_state_changes).values(
+                ts=ts, actor=actor, project=project, loop=loop, from_state=old, to_state=new, until=until
+            )
+        )
+
+    def loop_states(self) -> dict[str, LoopState]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(loop_states)).mappings().all()
+        return {self._loop_key(r["project"], r["loop"]): LoopState(r["state"], r["until"]) for r in rows}
+
+    def loop_state_change(
+        self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
+    ) -> str:
+        loop_col = loop or ""
+        with self.write_tx() as conn:
+            row = (
+                conn.execute(
+                    select(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .with_for_update()
+                )
+                .mappings()
+                .first()
+            )
+            old = row["state"] if row is not None and not self._until_expired(row["until"], now) else "active"
+            if state == "active":
+                conn.execute(
+                    delete(loop_states).where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                )
+            elif row is None:
+                conn.execute(insert(loop_states).values(project=project, loop=loop_col, state=state, until=until))
+            else:
+                conn.execute(
+                    update(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .values(state=state, until=until)
+                )
+            self._audit_row(
+                conn, ts=now.isoformat(), actor=actor, project=project, loop=loop, old=old, new=state, until=until
+            )
+        return old
+
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[ResumedState]:
+        with self.write_tx() as conn:
+            # Locked like :meth:`loop_state_change`: two instances must not both resume (and audit) a row.
+            rows = conn.execute(select(loop_states).with_for_update()).mappings().all()
+            due = [r for r in rows if self._until_expired(r["until"], now)]
+            for r in due:
+                conn.execute(
+                    delete(loop_states).where(loop_states.c.project == r["project"], loop_states.c.loop == r["loop"])
+                )
+                self._audit_row(
+                    conn,
+                    ts=now.isoformat(),
+                    actor=actor,
+                    project=r["project"],
+                    loop=r["loop"] or None,
+                    old=r["state"],
+                    new="active",
+                    until=None,
+                )
+        return [ResumedState(self._loop_key(r["project"], r["loop"]), r["state"]) for r in due]
+
+    def loop_state_put(
+        self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
+    ) -> bool:
+        loop_col = loop or ""
+        with self.write_tx() as conn:
+            # Atomic upsert: two concurrent importers cannot both insert (check-then-insert could
+            # raise on the PK); ``if_absent`` keeps the existing row (the legacy import's rule).
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(loop_states).values(project=project, loop=loop_col, state=state, until=until)
+            index = [loop_states.c.project, loop_states.c.loop]
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=index)
+            else:
+                stmt = stmt.on_conflict_do_update(index_elements=index, set_={"state": state, "until": until})
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            return conn.execute(stmt.returning(loop_states.c.project)).first() is not None
+
+    def loop_state_changes(self) -> list[LoopStateChange]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(loop_state_changes).order_by(loop_state_changes.c.id)).mappings().all()
+        return [
+            LoopStateChange(
+                ts=r["ts"],
+                actor=r["actor"],
+                project=r["project"],
+                loop=r["loop"],
+                from_state=r["from_state"],
+                to_state=r["to_state"],
+                until=r["until"],
+            )
+            for r in rows
+        ]
+
+    def loop_state_changes_import(self, records: list[LoopStateChange]) -> None:
+        """Append legacy audit records idempotently: a record whose full key
+        (ts, actor, project, loop, from, to, until) is already stored is not
+        inserted again — a second instance (or a restart after a failed rename
+        of the legacy file) re-importing the same file adds no duplicates,
+        while legitimately identical records inside one import keep their
+        multiplicity (counted against the stored rows). Concurrent imports are
+        serialised (PostgreSQL advisory xact lock; SQLite BEGIN IMMEDIATE), so
+        two instances starting together cannot both pass the check. The records
+        are stored verbatim: validating them (no invented states) is the caller's job."""
+        rows = [
+            {
+                "ts": rec.ts,
+                "actor": rec.actor,
+                "project": rec.project,
+                "loop": rec.loop or None,
+                "from_state": rec.from_state,
+                "to_state": rec.to_state,
+                "until": rec.until,
+            }
+            for rec in records
+        ]
+        if not rows:
+            return
+
+        def _key(row: Mapping[Any, Any]) -> tuple[Any, ...]:
+            return (
+                row["ts"],
+                row["actor"],
+                row["project"],
+                row["loop"],
+                row["from_state"],
+                row["to_state"],
+                row["until"],
+            )
+
+        with self.write_tx() as conn:
+            if conn.dialect.name == "postgresql":
+                # Serialise concurrent importers across instances: on READ COMMITTED two instances
+                # could both read "nothing stored" and both insert. The xact advisory lock is held
+                # until commit, so the second importer reads the first one's rows. (SQLite writers
+                # are already serialised by BEGIN IMMEDIATE; ``hashtext`` is stable per database.)
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('fabrikant.loop_state_changes_import'))"))
+            stored: Counter[tuple[Any, ...]] = Counter(
+                _key(r)
+                for r in conn.execute(
+                    select(
+                        loop_state_changes.c.ts,
+                        loop_state_changes.c.actor,
+                        loop_state_changes.c.project,
+                        loop_state_changes.c.loop,
+                        loop_state_changes.c.from_state,
+                        loop_state_changes.c.to_state,
+                        loop_state_changes.c.until,
+                    )
+                ).mappings()
+            )
+            fresh = []
+            for row in rows:
+                key = _key(row)
+                if stored[key] > 0:  # already imported (e.g. by a second instance)
+                    stored[key] -= 1
+                    continue
+                fresh.append(row)
+            if fresh:
+                conn.execute(insert(loop_state_changes), fresh)
+
+    # ------------------------------------------------------------ Branch overrides (ADR 0004)
+    def branch_overrides(self) -> dict[str, str]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(branch_overrides)).mappings().all()
+        return {r["project"]: r["branch"] for r in rows}
+
+    def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
+        with self.write_tx() as conn:
+            # Atomic upsert (as in :meth:`loop_state_put`): concurrent importers cannot race the PK.
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(branch_overrides).values(project=project, branch=branch)
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=[branch_overrides.c.project])
+            else:
+                stmt = stmt.on_conflict_do_update(index_elements=[branch_overrides.c.project], set_={"branch": branch})
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            return conn.execute(stmt.returning(branch_overrides.c.project)).first() is not None
+
+    def branch_override_delete(self, project: str) -> bool:
+        with self.write_tx() as conn:
+            result = conn.execute(delete(branch_overrides).where(branch_overrides.c.project == project))
+            return result.rowcount > 0
+
+    # ------------------------------------------------------------ Active LLM (ADR 0052)
+    def active_llm(self) -> ActiveLlm | None:
+        with self.read_tx() as conn:
+            row = conn.execute(select(active_llm.c.provider, active_llm.c.model)).first()
+        return ActiveLlm(row.provider, row.model) if row else None
+
+    def active_llm_put(self, choice: ActiveLlm, *, if_absent: bool = False) -> bool:
+        with self.write_tx() as conn:
+            # Atomic upsert (as in :meth:`branch_override_put`): concurrent instances cannot race the PK.
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(active_llm).values(id=ACTIVE_LLM_ROW_ID, provider=choice.provider, model=choice.model)
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=[active_llm.c.id])
+            else:
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[active_llm.c.id], set_={"provider": choice.provider, "model": choice.model}
+                )
+            return conn.execute(stmt.returning(active_llm.c.id)).first() is not None
+
+    # ------------------------------------------------------------ Run artifacts (ADR 0082)
+    # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.
+    def artifact_put(self, run_id: str, kind: str, chunks: Sequence[bytes]) -> None:
+        """Replace the run's artifact ``kind`` with ``chunks`` (one transaction: readers see the old or the new one)."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_artifact_chunks).where(where))
+            rows = [{"run_id": run_id, "kind": kind, "seq": seq, "data": chunk} for seq, chunk in enumerate(chunks)]
+            conn.execute(insert(run_artifact_chunks), rows)
+
+    def artifact_get(self, run_id: str, kind: str) -> bytes | None:
+        """The run's artifact ``kind`` (its chunks joined in order); None if there is none."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.read_tx() as conn:
+            chunks = conn.execute(
+                select(run_artifact_chunks.c.data).where(where).order_by(run_artifact_chunks.c.seq)
+            ).scalars()
+            data = [bytes(c) for c in chunks]
+        return b"".join(data) if data else None
+
+    def artifact_delete(self, run_id: str, kind: str) -> None:
+        """Delete the run's artifact ``kind`` (a missing one is no error)."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_artifact_chunks).where(where))
+
+    # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
+    def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:
+        """Append ``data`` to the run's log, serialised on its head row; returns the new total byte size.
+
+        One transaction: ``INSERT … ON CONFLICT DO NOTHING`` creates the head (two concurrent first
+        appends cannot both insert — the loser waits, then locks the winner's row below), then
+        ``SELECT … FOR UPDATE`` serialises every append. The size cap is checked under that lock, so
+        concurrent appends cannot both pass it. Appends coalesce into the tail chunk while it is below
+        ``chunk_bytes`` — a log line does not become a row — and each new chunk stores its byte
+        ``start_offset``. A head stored under another project is the caller's error
+        (:class:`RunStoreError`); beyond the cap nothing lands (:class:`RunLogTooLargeError`)."""
+        if chunk_bytes <= 0:
+            raise RunStoreError(f"chunk_bytes must be positive, not {chunk_bytes}")
+        with self.write_tx() as conn:
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            conn.execute(
+                dialect_insert(run_log_heads)
+                .values(run_id=run_id, project=project, next_seq=0, size=0)
+                .on_conflict_do_nothing()
+            )
+            head = (
+                conn.execute(select(run_log_heads).where(run_log_heads.c.run_id == run_id).with_for_update())
+                .mappings()
+                .first()
+            )
+            if head is None:  # the upsert plus the lock guarantee the row; defensive
+                raise RunStoreError(f"run log head for {run_id} vanished")
+            if head["project"] != project:
+                raise RunStoreError(f"run {run_id} logged under project {head['project']!r}, not {project!r}")
+            seq, size = int(head["next_seq"]), int(head["size"])
+            if size + len(data) > max_bytes:
+                raise RunLogTooLargeError(size + len(data), max_bytes)
+            if not data:
+                return size
+            pos = 0
+            if seq > 0:  # coalesce into the tail chunk under the head lock
+                tail = (
+                    conn.execute(
+                        select(run_log_chunks.c.data)
+                        .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+                        .with_for_update()
+                    )
+                    .scalars()
+                    .first()
+                )
+                if tail is not None:
+                    tail_data = bytes(tail)
+                    room = chunk_bytes - len(tail_data)
+                    if room > 0:
+                        take = min(room, len(data))
+                        conn.execute(
+                            update(run_log_chunks)
+                            .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+                            .values(data=tail_data + data[:take])
+                        )
+                        pos = take
+            rows = []
+            while pos < len(data):
+                piece = data[pos : pos + chunk_bytes]
+                rows.append({"run_id": run_id, "seq": seq + len(rows), "start_offset": size + pos, "data": piece})
+                pos += len(piece)
+            if rows:
+                conn.execute(insert(run_log_chunks), rows)
+            size += len(data)
+            conn.execute(
+                update(run_log_heads)
+                .where(run_log_heads.c.run_id == run_id)
+                .values(next_seq=seq + len(rows), size=size)
+            )
+            return size
+
+    def runlog_read(self, project: str | None, run_id: str, offset: int, limit: int | None) -> bytes:
+        """Log bytes from byte ``offset`` (at most ``limit``); empty when the run has no log (or ``offset`` is past it).
+
+        Starts at the chunk containing ``offset`` (via its ``start_offset``) and, with ``limit``, stops
+        before chunks starting at or after ``offset + limit`` — a tailing read never pulls the whole log."""
+        if offset < 0 or (limit is not None and limit <= 0):
+            return b""
+        head_conds = [run_log_heads.c.run_id == run_id]
+        if project is not None:
+            head_conds.append(run_log_heads.c.project == project)
+        remaining = limit
+        out: list[bytes] = []
+        with self.read_tx() as conn:
+            size = conn.execute(select(run_log_heads.c.size).where(and_(*head_conds))).scalar()
+            if size is None or offset >= int(size):
+                return b""
+            first = (
+                conn.execute(
+                    select(run_log_chunks.c.seq, run_log_chunks.c.start_offset)
+                    .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.start_offset <= offset)
+                    .order_by(run_log_chunks.c.start_offset.desc(), run_log_chunks.c.seq.desc())
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+            if first is None:
+                return b""
+            conds = [run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq >= int(first["seq"])]
+            if limit is not None:
+                conds.append(run_log_chunks.c.start_offset < offset + limit)
+            chunks = (
+                conn.execute(select(run_log_chunks.c.data).where(and_(*conds)).order_by(run_log_chunks.c.seq))
+                .scalars()
+                .all()
+            )
+            skip = offset - int(first["start_offset"])
+            for chunk in chunks:
+                data = bytes(chunk)
+                if skip >= len(data):
+                    skip -= len(data)
+                    continue
+                if remaining is not None:
+                    data = data[skip:][:remaining]
+                    remaining -= len(data)
+                else:
+                    data = data[skip:]
+                skip = 0
+                out.append(data)
+                if remaining is not None and remaining <= 0:
+                    break
+        return b"".join(out)
+
+    def runlog_size(self, project: str | None, run_id: str) -> int:
+        """Total byte size of the run's log (0 if there is none)."""
+        conds = [run_log_heads.c.run_id == run_id]
+        if project is not None:
+            conds.append(run_log_heads.c.project == project)
+        with self.read_tx() as conn:
+            size = conn.execute(select(run_log_heads.c.size).where(and_(*conds))).scalar()
+        return int(size or 0)
+
+    def runlog_exists(self, project: str | None, run_id: str) -> bool:
+        """Whether the run has a log head (optionally in ``project``)."""
+        conds = [run_log_heads.c.run_id == run_id]
+        if project is not None:
+            conds.append(run_log_heads.c.project == project)
+        with self.read_tx() as conn:
+            return conn.execute(select(literal(1)).where(and_(*conds))).first() is not None
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:

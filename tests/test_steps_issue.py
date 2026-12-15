@@ -11,7 +11,7 @@ from helpers import http_error
 
 from fabrikant import gitops, secrets
 from fabrikant.engine import _dispatch_step
-from fabrikant.secrets import _redact_record
+from fabrikant.observability import redact_run_record
 from fabrikant.steps import issue
 
 PROJECTS = Path(__file__).resolve().parent.parent / "projects"
@@ -53,6 +53,7 @@ def test_create_emits_issue_number_and_url(api):
     res = issue._step_issue(ctx, step)
     assert res["ok"] is True and "#42" in res["summary"]
     assert ctx["issue_number"] == "42" and ctx["issue_url"] == "https://gh/o/r/issues/42"
+    assert ctx["created_issues"] == "o/r#42"  # listed at the tier gate, with its repository
     assert api.calls == [
         ("POST", "https://api.github.com/repos/o/r/issues", {"title": "x Smell", "body": "b", "labels": ["a", "Smell"]})
     ]
@@ -243,7 +244,7 @@ def test_token_redacted_in_run_record(monkeypatch):
     secret = "ghs_supersecret_token_123"
     monkeypatch.setattr(secrets, "_env_secrets", [secret])
     record = {"steps": [{"summary": f"issue: boom {secret}", "output": secret}], "vars": {"issue_url": secret}}
-    dumped = json.dumps(_redact_record(record))
+    dumped = json.dumps(redact_run_record(record))
     assert secret not in dumped and "[REDACTED]" in dumped
 
 
@@ -508,7 +509,7 @@ def test_create_emit_keeps_issue_number(routed):
     api = routed([("POST", "/issues", {"number": 50, "html_url": "u"})])
     ctx = {"issue_number": "7"}
     issue._step_issue(ctx, {"action": "create", "repo": "o/r", "title": "t", "emit": "prerequisite_number"})
-    assert ctx == {"issue_number": "7", "prerequisite_number": "50"}
+    assert ctx == {"issue_number": "7", "prerequisite_number": "50", "created_issues": "o/r#50"}
     assert [c[0] for c in api.calls] == ["POST"]
 
 

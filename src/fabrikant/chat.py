@@ -8,7 +8,6 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from . import auth, config, llm_cli, pause
@@ -32,6 +31,7 @@ from .decisions.runlink import REQUEST_ROUTE, request_link, waiting_on
 from .decisions.store import MAX_PAGE, Query
 from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
+from .observability import Correlation, EventPipeline, RunLogSink, log_event
 from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
@@ -142,10 +142,10 @@ _rewake: dict[str, DecisionRequest] = {}
 
 
 def _append_run_log(project: str, run_id: str, message: str) -> None:
-    """Append a message to a run's file log."""
-    line = f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {message}"
-    with config._log_lock, open(config.RUNS_DIR / project / f"{run_id}.log", "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    """Append a message to a run's log through the observability pipeline (ADR 0091): redacted once at emit and
+    rendered by the run-log sink through the run log port (ADR 0083), quiet at the size cap."""
+    pipeline = EventPipeline([RunLogSink(project, run_id)])
+    pipeline.emit(log_event(message, Correlation(project=project, run_id=run_id)))
 
 
 def _revoke_approval(project: str, run_id: str) -> None:
@@ -741,15 +741,12 @@ def _chat(
         if len(parts) < 2:
             return t("chat.log_format")
         rid = parts[1]
-        f = None
-        if config.RUNS_DIR.is_dir():
-            for d in config.RUNS_DIR.iterdir():
-                if (d / f"{rid}.log").is_file():
-                    f = d / f"{rid}.log"
-                    break
-        if not f:
+        from .runs import get_run_log
+
+        log_text = get_run_log(rid)
+        if log_text is None:
             return t("chat.log_not_found", run_id=rid)
-        return "```\n" + "\n".join(f.read_text(encoding="utf-8").splitlines()[-40:]) + "\n```"
+        return "```\n" + "\n".join(log_text.splitlines()[-40:]) + "\n```"
     if low.startswith(("approve ", "freigeben ", "reject ", "ablehnen ")):
         # Nothing is decided by a chat message (ADR proposal 0078, decision 5): the chat links where it is decided.
         rid = _arg(parts)

@@ -128,6 +128,84 @@ def test_event_data_redacted(monkeypatch):
     assert blobs and all("geheim-wert-123" not in b for b in blobs)
 
 
+def test_artifact_and_checkpoint_redacted_once_at_emit(monkeypatch):
+    """ADR 0091 stage 2: every session-log entry is redacted by the pipeline, not by the channel."""
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    lg = _session_log("s4")
+    lg.start()
+    lg.artifact("step-geheim-wert-123", "file", "/tmp/geheim-wert-123.txt")
+    lg.checkpoint(0, "a", "pass", note="geheim-wert-123", api_token="plain-but-secret-key")
+    dump = json.dumps(sessionlog.session_log_dump("s4"))
+    assert "geheim-wert-123" not in dump
+    [checkpoint] = _checkpoints("s4")
+    assert json.loads(checkpoint["data"])["api_token"] == secrets.MASKED_VALUE
+
+
+def test_usage_counts_survive_key_masking():
+    """Token counts are not credentials: the emit-time key masking keeps them (costs.py sums them)."""
+    lg = _session_log("s5")
+    lg.start()
+    usage = {"cache_read_tokens": 3, "cache_write_tokens": 4, "reasoning_tokens": 5, "tokens_in": 6, "tokens_out": 7}
+    lg.event("step_done", step_name="a", status="pass", usage=usage)
+    [data] = _event_data("s5", "step_done")
+    assert data["usage"] == usage
+
+
+def test_step_finish_token_counts_survive_the_real_session_log():
+    """The per-model-call ``tokens`` map is counts, not a credential: emit-time key masking keeps it."""
+    from fabrikant.steps import agent
+
+    lg = _session_log("s8")
+    lg.start()
+    counts = {"input": 10, "output": 2, "cache_read": 7, "cache_write": 1}
+    usage = {"prompt_tokens": 10, "completion_tokens": 2}
+    agent._record_cost(lg, "a", usage, last={"step_finishes": [{"tokens": counts}, "junk"]})
+    [data] = _event_data("s8", "step_finish")
+    assert data == {"call": 1, "tokens": counts}
+
+
+def test_secret_dict_keys_redacted_in_tool_payloads(monkeypatch):
+    """Parsed tool-call JSON can carry a secret as a key; the emit redaction covers keys too."""
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    lg = _session_log("s9")
+    lg.start()
+    lg.event("tool_call", step_name="a", tool={"call": {"geheim-wert-123": "v"}})
+    [data] = _event_data("s9", "tool_call")
+    assert data == {"tool": {"call": {"[REDACTED]": "v"}}}
+
+
+def test_non_json_data_is_stringified_before_redaction(monkeypatch):
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+
+    class Opaque:
+        def __str__(self):
+            return "obj geheim-wert-123"
+
+    lg = _session_log("s6")
+    lg.start()
+    lg.event("warning", data={"obj": Opaque()})
+    [data] = _event_data("s6", "warning")
+    assert data == {"data": {"obj": "obj [REDACTED]"}}
+
+
+def test_shared_pipeline_feeds_every_sink():
+    """The session log joins a run's pipeline; sinks see the same stream, unrelated kinds are ignored."""
+    from fabrikant.observability import EventPipeline, log_event
+
+    seen = []
+
+    class Recorder:
+        def handle(self, event):
+            seen.append(event.kind)
+
+    pipeline = EventPipeline([Recorder()])
+    lg = _session_log("s7", pipeline=pipeline)
+    lg.start()
+    pipeline.emit(log_event("a run-log line", lg._correlation))  # not a session kind: no row
+    assert seen == [sessionlog.SESSION_EVENT_KIND, "log"]
+    assert _events("s7") == ["run_start"]
+
+
 # ---------------------------------------------------------------- Engine
 def _write_spec(projects_dir, tmp_path, name, steps_yaml):
     root = tmp_path / f"root-{name}"

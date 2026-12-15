@@ -36,6 +36,13 @@ the API, reused for 30 s), so a missing endpoint host fails when the connection 
 host fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and fabrikant appends a hint naming this value
 (ADR 0051, amendment 2026-12-10). See [operations](../../../docs/operations.md).
 
+**Connection cap.** `egressProxy.maxClients` (default 50, tinyproxy `MaxClients`) caps the proxy's concurrent
+client connections; the chat proxy uses the same value. Parallel dependency downloads inside sandboxed steps
+(e.g. `uv` resolving packages) open ~20 connections per sync on top of the agent session's own — if the cap is
+exhausted the proxy refuses new connections and such steps stall without output until their step timeout. Raise
+the value when steps fetch dependencies in parallel; like the allowlist it is hashed into the pod annotation, so
+`helm upgrade` restarts the proxy with the new cap.
+
 ## Requirements
 
 - Kubernetes 1.30 or later.

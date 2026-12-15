@@ -446,13 +446,64 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
         perm: {"*": "deny"} for perm in opencode_cli.BUILTIN_PERMISSIONS
     }
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
-    assert be._stale_after() is None and be.health() and be.diagnose() is None
+    # Staleness enabled (ADR 0081, #466): byte-level, so slow-but-printing local models
+    # are never stale; floored for long silent tool executions / slow first tokens;
+    # `stale_after: 0` is the explicit opt-out (base class).
+    assert be._stale_after() == opencode_cli.SILENT_TOOL_STALE_FLOOR_S
+    assert OpenCodeCliBackend(stale_after=0)._stale_after() is None
+    assert OpenCodeCliBackend(stale_after=42)._stale_after() == opencode_cli.SILENT_TOOL_STALE_FLOOR_S
+    assert OpenCodeCliBackend(stale_after=9999)._stale_after() == 9999
+    assert be.health() and be.diagnose() is None
     done = be._parse(_event("text", type="text", text="ok"), "", 0)
     assert done["status"] == "done" and done["text"] == "ok"
     failed = be._parse("", "boom\n", 1)
     assert failed["status"] == "failed" and failed["text"] == "boom"
     err = json.dumps({"type": "error", "error": "rate limited"})
     assert be._parse(err, "", 0) == {**be._parse(err, "", 0), "status": "failed", "text": "rate limited"}
+
+
+_GO_STEP = _event(
+    "step_finish",
+    type="step-finish",
+    cost=0,
+    tokens={"input": 109, "output": 4, "reasoning": 11, "cache": {"read": 5440}},
+)
+_GO_PRICES = {"input": 1, "output": 3, "cache_read": 0.2}
+
+
+def test_parse_prices_a_reported_zero_from_the_model_entry(conn):
+    """Issue #289: opencode reports `cost: 0` for a custom-configured model (or Go within the plan limits);
+    the connection's model entry prices the tokens — the list-price equivalent."""
+    conn["conn"] = _conn(models=(connections.ModelSpec(id="qwen", pricing=_GO_PRICES),))
+    res = OpenCodeCliBackend(model="lan/qwen")._parse(_GO_STEP, "", 0)
+    assert res["cost"] == pytest.approx((109 * 1 + 5440 * 0.2 + 15 * 3) / 1_000_000)
+
+
+def test_parse_prices_the_default_model_for_a_bare_connection_ref(conn):
+    conn["conn"] = _conn(models=(connections.ModelSpec(id="qwen", pricing=_GO_PRICES),))
+    assert OpenCodeCliBackend(model="lan")._parse(_GO_STEP, "", 0)["cost"] > 0
+
+
+def test_parse_keeps_a_reported_cost(conn):
+    """A cost the CLI reports (endpoint-charged or catalog-priced) wins over the entry's list price."""
+    conn["conn"] = _conn(models=(connections.ModelSpec(id="qwen", pricing=_GO_PRICES),))
+    out = _event("step_finish", type="step-finish", cost=0.5, tokens={"input": 10, "output": 1})
+    assert OpenCodeCliBackend(model="lan/qwen")._parse(out, "", 0)["cost"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "models",
+    [(), (connections.ModelSpec(id="qwen"),), (connections.ModelSpec(id="other", pricing=_GO_PRICES),)],
+)
+def test_parse_without_a_price_leaves_the_cost_unknown(conn, models):
+    """No entry, an entry without prices, or an entry for another model: cost stays 0 (→ NULL, unknown)."""
+    conn["conn"] = _conn(models=models)
+    assert OpenCodeCliBackend(model="lan/qwen")._parse(_GO_STEP, "", 0)["cost"] == 0.0
+
+
+def test_parse_unknown_connection_leaves_the_cost_unknown(conn, monkeypatch):
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: None)
+    assert OpenCodeCliBackend(model="nope/qwen")._parse(_GO_STEP, "", 0)["cost"] == 0.0
 
 
 def test_parse_exit_1_with_prose_marks_prose_failure(conn):
@@ -580,3 +631,20 @@ def test_builtin_provider_refusal_names_opencode_ai():
     res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
     assert OPENCODE_BUILTIN_HOST in res["text"] and egress.ALLOWLIST_VAR in res["text"]
     assert OpenCodeCliBackend()._egress_host() == ""  # no config yet: the hint names only the setting
+
+
+def test_parse_partial_exposes_text_tools_and_tokens_while_running():
+    """Live view (ADR 0088): text/tool parts and `step-finish` token sums so far."""
+    out = "\n".join(
+        [
+            _event("step_start", type="step-start"),
+            _event("tool_use", type="tool", tool="read"),
+            _event("step_finish", type="step-finish", cost=0.25, tokens={"input": 100, "output": 5}),
+            _event("text", type="text", text="working"),
+        ]
+    )
+    partial = OpenCodeCliBackend(model="lan/qwen")._parse_partial(out, "")
+    assert partial["text"] == "working"
+    assert partial["tools"] == ["read"] and partial["tool_calls"][0]["tool"] == "read"
+    assert partial["tokens"] == {"input": 100, "output": 5, "cache_read": 0, "cache_write": 0}
+    assert partial["cost"] == 0.25 and partial["model_calls"] == 1

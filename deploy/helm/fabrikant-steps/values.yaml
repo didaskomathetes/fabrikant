@@ -29,6 +29,12 @@ egressProxy:
   # Domains in addition to the built-in allowlist (subdomains included). The installation's one allowlist
   # value: add a host here and run `helm upgrade`, which restarts the proxy (its filter is rendered at start).
   allowlist: []
+  # Maximum concurrent client connections (tinyproxy `MaxClients`, env `FABRIKANT_EGRESS_MAX_CLIENTS`).
+  # The default 50 was exhausted by parallel dependency downloads (uv opens ~20 connections per sync, on
+  # top of the agent session's own connections): the proxy refused new connections and the sandboxed step
+  # hung without output until its step timeout. Raise when steps download dependencies in parallel; the
+  # chat proxy (if enabled) uses the same value.
+  maxClients: 50
   # Private-network hosts the proxy may reach on exactly the listed ports (additive NetworkPolicy for the proxy
   # pods only, never for execution or sandbox pods), e.g. an LLM server in your LAN whose DNS name is public:
   #   - {cidr: 192.168.0.10/32, ports: [443]}

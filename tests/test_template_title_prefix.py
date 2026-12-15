@@ -17,6 +17,9 @@ def _titles(template: str, projects_dir, tmp_path, **params) -> tuple[str, str]:
     required = {name: "x" for name, default in declared.items() if default is None}
     spec = {"name": "p", "root": str(tmp_path), "loops": {"l": {"use": template, "with": {**required, **params}}}}
     (projects_dir / "p.fabrikant.yaml").write_text(yaml.safe_dump(spec))
+    # The templates' prompt_file ("x" above) must exist next to the spec: load refuses a missing one.
+    if "prompt_file" in required:
+        (projects_dir / required["prompt_file"]).write_text("prompt\n")
     steps = {step["name"]: step for step in specs.load_projects()["p"]["loops"]["l"]["steps"]}
     return steps["pr"]["title"], steps["ship"]["commit"]["message"]
 

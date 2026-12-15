@@ -412,7 +412,7 @@ a { color: var(--run); }
 .runapproval .appr-title { font-weight: 700; color: #ffc678; margin-bottom: 6px; font-size: 12px; }
 .runapproval .appr-row { display: flex; gap: 8px; margin-bottom: 3px; font-size: 12px; }
 .runapproval .appr-k { color: var(--dim); min-width: 52px; flex-shrink: 0; }
-.runapproval .appr-v { color: var(--text); word-break: break-word; }
+.runapproval .appr-v { color: var(--text); word-break: break-word; white-space: pre-line; }
 .runapproval .appr-v a { color: var(--acc); }
 .appr-inbox { margin: 6px 0 10px; font-weight: 600; }
 .runapproval .appr-diffwrap { margin: 6px 0 0; max-height: 60vh; overflow: auto; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font-family: var(--mono); font-size: 12px; }
@@ -654,7 +654,7 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .inboxkind.git_push { color: var(--err); }
 .inboxkind.spec_proposal { color: var(--run); }
 .inboxsrc, .inboxage { white-space: nowrap; color: var(--dim); }
-.inboxwhat { word-break: break-word; }
+.inboxwhat { word-break: break-word; white-space: pre-line; }
 .inboxdim { color: var(--dim); }
 .badge.stale { color: var(--warn); border-color: var(--warn); margin-left: 4px; }
 .inboxdetail { font-family: var(--mono); font-size: 12px; }
@@ -698,6 +698,11 @@ button[aria-busy="true"]::before {
 .membody { white-space: pre-wrap; word-break: break-word; background: var(--panel2); border: 1px solid var(--line); padding: 6px; margin: 4px 0; }
 .memversion { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
 .memversion summary { cursor: pointer; }
+/* Label/value rows on the memory page and in memory_change reviews (outside .runapproval). */
+.memversion .appr-row, .memcontent .appr-row { display: flex; gap: 12px; align-items: baseline; margin: 4px 0; }
+.memversion .appr-k, .memcontent .appr-k { color: var(--dim); min-width: 96px; flex-shrink: 0; }
+.memversion .appr-v, .memcontent .appr-v { color: var(--text); word-break: break-word; }
+.memversion .appr-v a, .memcontent .appr-v a { color: var(--acc); }
 .memhisthead { font-family: var(--mono); font-size: 13px; margin: 14px 0 4px; }
 .badge.memactive { color: var(--ok); border-color: var(--ok); }
 .badge.memexpired, .badge.memsuperseded { color: var(--dim); border-color: var(--line); }

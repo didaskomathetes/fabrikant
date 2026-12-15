@@ -24,10 +24,13 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
   :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
   directly as before.
+- ``required_checks`` (pipeline state of the head) is not implemented yet → :class:`HostingNotSupported`; ``pr_merge``
+  does not run update-branch on GitLab, so nothing waits for it.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
@@ -93,6 +96,7 @@ _GIT_SCHEMES = ("https", "http")
 # Notes come newest first by default; the port promises the oldest first.
 _NOTES_ORDER = "order_by=created_at&sort=asc"
 _PAGE_SIZE = 100  # GitLab's maximum ``per_page``
+ERROR_DETAIL_CHARS = 300  # of an error response body, for diagnostics
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -269,6 +273,15 @@ def _file_from(raw: dict) -> FileChange:
     )
 
 
+def _with_detail(error: urllib.error.HTTPError) -> urllib.error.HTTPError:
+    """``error`` with the start of GitLab's response body in its message ("HTTP Error 400: Bad Request"
+    alone does not say what was rejected). The body stays readable for callers that inspect it."""
+    body = error.read()
+    detail = body.decode(errors="replace").strip()[:ERROR_DETAIL_CHARS]
+    message = f"{error.reason}: {detail}" if detail else str(error.reason)
+    return urllib.error.HTTPError(error.filename, error.code, message, error.headers, io.BytesIO(body))
+
+
 class GitLabProvider(Provider):
     """GitLab adapter (REST API v4)."""
 
@@ -327,7 +340,8 @@ class GitLabProvider(Provider):
         only if replay-safe, ``netretry.may_replay``).
 
         ``raw=True`` returns the decoded body text (for diff endpoints); otherwise the
-        parsed JSON. HTTP errors (4xx/5xx) propagate as :class:`urllib.error.HTTPError`.
+        parsed JSON. HTTP errors (4xx/5xx) propagate as :class:`urllib.error.HTTPError`, with the start of
+        GitLab's error body in the message.
         """
         url = f"{self._base}{path}"
         data = json.dumps(payload).encode() if payload is not None else None
@@ -349,9 +363,9 @@ class GitLabProvider(Provider):
                     break
             except urllib.error.HTTPError as e:
                 if is_auth_rejection(e.code, e.headers):
-                    detail = e.read().decode(errors="replace")[:300]  # diagnostics on the port error
+                    detail = e.read().decode(errors="replace")[:ERROR_DETAIL_CHARS]  # diagnostics on the port error
                     raise HostingRefused(int(e.code), str(e), detail) from e
-                raise
+                raise _with_detail(e) from e
             except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
                 if attempt == len(waits) or not netretry.may_replay(method, e):
                     raise

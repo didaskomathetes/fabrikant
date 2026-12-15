@@ -54,7 +54,7 @@ def _pinned_vars(record: dict, spec: dict) -> dict:
     (re-derived from the current spec). What remains are the trigger variables
     and any values the original run's steps emitted into the context.
 
-    Run records are stored with secrets masked (`secrets._redact_record` replaces
+    Run records are stored with secrets masked (`observability.redact_run_record` replaces
     them by `[REDACTED]`), so string values containing that marker are dropped:
     replaying the literal marker would feed garbage instead of the real value."""
     env_keys = set((spec.get("env") or {}).keys())

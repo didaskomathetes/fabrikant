@@ -57,6 +57,10 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
+| `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
+| `FABRIKANT_RUN_LOG_STORE` | `database` on Kubernetes, else `file` | Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run store); an installation setting, never a spec's |
+| `FABRIKANT_RUN_LOG_DIR` | the runs directory | Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
 | `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
@@ -112,7 +116,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
-| `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
+| `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
 | `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |
@@ -124,6 +128,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_PORT` | `8899` | Host port of the egress proxy |
 | `FABRIKANT_EGRESS_IMAGE` | tinyproxy, pinned by digest | Image of the egress proxy |
 | `FABRIKANT_EGRESS_SUBNET` | `172.27.0.0/16` | Subnet of the egress network |
+| `FABRIKANT_EGRESS_MAX_CLIENTS` | `50` | Maximum concurrent client connections of the egress proxy (tinyproxy MaxClients) |
 | `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
 | `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
@@ -283,6 +288,27 @@ to the installation (`prompts/...`, `scripts/...` of the factory — so keep scr
 step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
 resolver leaves that spelling alone).
+
+**Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
+job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
+stores a version id and hashes), when the `spec_snapshots` table is removed. When a run starts, fabrikant
+stores a snapshot with the run in the run store. It holds only: the expanded spec, every `prompt_file` the
+spec references, the helper scripts a step's `cmd` names literally (`scripts/name.sh`, the same rule as the
+sandbox helper mounts — substituted values never add files, a path with `..` is never resolved) and the
+files the spec lists under the optional top-level key `snapshot_files` (paths relative to the spec directory,
+for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
+a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from
+there instead of the server's spec directory, and a resumed run always continues with its snapshot, never with
+a meanwhile-changed spec. A named file that cannot be part of the snapshot is refused at load/`fabrikant
+validate` time with an error naming the file and the step, instead of failing in a pod: a missing
+`prompt_file` or `snapshot_files` entry (in any loop — the spec is invalid until it exists next to the spec or
+via the installation/package fallbacks for prompts), an absolute `prompt_file` outside the spec directory (and
+the installation/package fallbacks), a `..` reference, a symlink (also one leaving the spec directory), or a
+file over the snapshot size limits (5 MiB per file, 25 MiB total, 500 files). Not snapshot content: files
+bundled with fabrikant (relay prompts, packaged helpers — they ship with the job image), the spec's
+`env_file` (host secrets; the orchestrator's deployment provides its own), and `scripts/...` references that
+resolve nowhere (the target repo's own worktree scripts). The snapshot is taken at run start; a queued run
+snapshots when it starts.
 
 **`vars:`** — `{name}` applies throughout the spec (type-preserving if the string is only `{name}`). Other `{x}`
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other

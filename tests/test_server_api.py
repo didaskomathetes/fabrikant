@@ -197,6 +197,33 @@ def test_get_run(fabrikant_url):
     assert json.loads(body)["id"] == RUN_ID
 
 
+def test_get_run_masks_secret_keys_of_run_variables(fabrikant_url):
+    """ADR 0091 stage 2: the store keeps the variables a run reads back; the API view masks secret keys."""
+    rid = "20260104T000000Z-masked"
+    put_run(
+        "uitest",
+        {
+            "id": rid,
+            "project": "uitest",
+            "loop": "t",
+            "status": "pass",
+            "vars": {"github_token": "plain-var-value", "issue_number": "7"},
+            "queued_vars": {"api_key": "plain-queued-value"},
+        },
+    )
+    status, body, _ = _get(f"{fabrikant_url}/api/run/{rid}")
+    assert status == 200
+    run = json.loads(body)
+    assert run["vars"] == {"github_token": secrets.MASKED_VALUE, "issue_number": "7"}
+    assert run["queued_vars"] == {"api_key": secrets.MASKED_VALUE}
+    # The legacy list endpoint returns full records too: it masks the same way.
+    status, body, _ = _get(f"{fabrikant_url}/api/runs?project=uitest")
+    assert status == 200
+    [listed] = [r for r in json.loads(body) if r["id"] == rid]
+    assert listed["vars"]["github_token"] == secrets.MASKED_VALUE
+    assert listed["queued_vars"] == {"api_key": secrets.MASKED_VALUE}
+
+
 def test_get_run_missing(fabrikant_url):
     status, _, _ = _get(f"{fabrikant_url}/api/run/keiner")
     assert status == 404
@@ -299,6 +326,11 @@ def test_get_metrics(fabrikant_url):
     # Prometheus-Textformat; die Reaper-KPI ist module-basiert registriert,
     # daher steht immer mindestens ihr HELP/TYPE-Block im Export.
     assert "# TYPE fabrikant_reaped_runs_total counter" in body
+    # Sections are newline-separated: a HELP/TYPE line never shares a line
+    # with a preceding sample (glued `... 1# HELP ...` would corrupt the export).
+    for line in body.splitlines():
+        assert "# HELP" not in line or line.startswith("# HELP")
+        assert "# TYPE" not in line or line.startswith("# TYPE")
 
 
 def test_get_metrics_nonempty_export(fabrikant_url):
@@ -625,7 +657,7 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 
 
 def test_post_chat(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "antwort")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hallo"})
@@ -650,7 +682,7 @@ def test_post_chat_cancel_missing(fabrikant_url):
 
 
 def test_post_approve(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
@@ -662,7 +694,7 @@ def test_post_approve(fabrikant_url, monkeypatch):
 
 def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(
         srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
@@ -678,7 +710,7 @@ def test_post_reject_missing(fabrikant_url):
 
 
 def test_post_reject(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     seen = {}
 

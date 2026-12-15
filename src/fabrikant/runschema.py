@@ -17,6 +17,32 @@ their shape is owned by the request's kind module (ADR proposal 0078, decision 2
 This module is the target definition for ``alembic`` (``target_metadata``). Every change needs
 a new revision under ``fabrikant/migrations/versions``; a test compares ``upgrade head`` with
 these tables.
+
+Run liveness (ADR 0075 stage 2): ``run_leases`` holds one heartbeat row per live run — the
+orchestrator's lease in the shared store, so a reaper on another host/process sees it (the
+host-local file lease of :mod:`fabrikant.run_lease` cannot). No foreign key to ``runs``: the
+lease is claimed before the run record exists.
+
+Spec snapshots (ADR 0075 stage 2): ``spec_snapshots`` holds one run's expanded spec + referenced files as
+canonical JSON text (shape owned by :mod:`fabrikant.spec_snapshot`), apart from the run row so run listings
+never load it.
+
+Run artifacts (ADR 0082, the ``database`` adapter of :mod:`fabrikant.runartifacts`): ``run_artifact_chunks`` holds a run's
+durable bytes (its checkpoint bundle) as ordered ``BLOB``/``bytea`` chunks; the run record names the store and the
+commit (``runs.checkpoint_store``/``checkpoint_sha``).
+
+Loop pause/disable state (ADR 0019, in the store since #86 step: pause states): ``loop_states`` holds at most one
+row per (project, loop) — ``loop = ''`` is the project-level row — and ``loop_state_changes`` is the append-only
+audit trail of every change (who, when, from, to, until). Replaces ``state/run-states.json`` and
+``state/run-state-changes.jsonl``; legacy files are imported once by :mod:`fabrikant.pause`.
+
+Branch overrides (ADR 0004, in the store since the remaining-state migration): ``branch_overrides`` holds at most
+one row per project (the runtime target branch laid over the spec). Replaces ``state/branch-overrides.json``;
+the legacy file is imported once by :mod:`fabrikant.branches`.
+
+Active LLM (ADR 0052, in the store since the remaining-state migration): ``active_llm`` holds at most one row
+(``id = 1``: provider + model picked in the UI). Replaces ``state/active_llm``; the legacy file is imported once
+by :mod:`fabrikant.llm`.
 """
 
 from __future__ import annotations
@@ -32,6 +58,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     Table,
     Text,
@@ -121,6 +148,9 @@ runs = Table(
     Column("retry_of", Text),
     Column("replay_of", Text),
     Column("push_branch", Text),
+    # Durable run checkpoint (ADR 0082): the store that holds it and the commit it must carry; ''/NULL = none.
+    Column("checkpoint_store", Text),
+    Column("checkpoint_sha", Text),
     Column("golden", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),
@@ -471,3 +501,132 @@ run_memory_refs = Table(
     CheckConstraint("version >= 1", name="version_positive"),
 )
 Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)
+
+# Run liveness lease in the store (ADR 0075 stage 2, #51): one row per live run, claimed before
+# the run record exists (hence no FK to ``runs``), renewed by the orchestrator's heartbeat
+# (``heartbeat`` = epoch seconds of the last renewal, owner = opaque per-process token).
+# A starting server/MCP process reaps a ``running`` record only when no fresh foreign row
+# (and no fresh host-local file lease) exists — several processes on one database, on
+# different hosts, must not fail each other's runs.
+run_leases = Table(
+    "run_leases",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("project", Text, nullable=False),
+    Column("owner", Text, nullable=False),
+    Column("heartbeat", Float, nullable=False),
+    CheckConstraint("run_id <> ''", name="id_not_empty"),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("owner <> ''", name="owner_not_empty"),
+    CheckConstraint("heartbeat > 0", name="heartbeat_positive"),
+)
+
+# Loop pause/disable state (ADR 0019; moved from state/run-states.json into the store, ADR 0034
+# "remaining state follows"): one row per (project, loop); ``loop = ''`` = project-level row.
+# Only non-active states are stored (``active`` = no row); ``until`` is the auto-resume time (ISO text).
+loop_states = Table(
+    "loop_states",
+    metadata,
+    Column("project", Text, primary_key=True),
+    Column("loop", Text, primary_key=True),
+    Column("state", Text, nullable=False),
+    Column("until", Text, nullable=True),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("state IN ('paused', 'disabled')", name="state_valid"),
+)
+
+# Append-only audit trail of loop-state changes (was state/run-state-changes.jsonl): actor, timestamp,
+# from/to state and the ``until`` that was set. ``loop`` NULL = project-level change.
+loop_state_changes = Table(
+    "loop_state_changes",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("ts", Text, nullable=False),
+    Column("actor", Text, nullable=False),
+    Column("project", Text, nullable=False),
+    Column("loop", Text, nullable=True),
+    Column("from_state", Text, nullable=False),
+    Column("to_state", Text, nullable=False),
+    Column("until", Text, nullable=True),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("from_state IN ('active', 'paused', 'disabled')", name="from_state_valid"),
+    CheckConstraint("to_state IN ('active', 'paused', 'disabled')", name="to_state_valid"),
+)
+
+# Branch overrides (ADR 0004; moved from state/branch-overrides.json into the store): one row per project,
+# the runtime target branch laid over the spec default at load time. No row = spec default applies.
+branch_overrides = Table(
+    "branch_overrides",
+    metadata,
+    Column("project", Text, primary_key=True),
+    Column("branch", Text, nullable=False),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("branch <> ''", name="branch_not_empty"),
+)
+
+#: Primary key of the single ``active_llm`` row.
+ACTIVE_LLM_ROW_ID = 1
+
+# Active LLM choice (ADR 0052; moved from state/active_llm into the store): at most one row, the provider and
+# model picked at runtime (``model = ''`` = the provider's default). No row = the configured default applies.
+active_llm = Table(
+    "active_llm",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=False),
+    Column("provider", Text, nullable=False),
+    Column("model", Text, nullable=False, server_default=""),
+    CheckConstraint(f"id = {ACTIVE_LLM_ROW_ID}", name="singleton"),
+    CheckConstraint("provider <> ''", name="provider_not_empty"),
+)
+
+# Spec snapshot per run (ADR 0075 stage 2): the run's expanded spec + referenced files as canonical JSON
+# text (shape owned by fabrikant.spec_snapshot), stored apart from the run row so that listing runs (the
+# scheduler reads them constantly) never loads it; the orchestrator job and a resume read it by run id.
+spec_snapshots = Table(
+    "spec_snapshots",
+    metadata,
+    Column("run_id", Text, ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True),
+    Column("data", Text, nullable=False),
+)
+
+run_artifact_chunks = Table(
+    "run_artifact_chunks",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("kind", Text, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("data", LargeBinary, nullable=False),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+)
+
+# Run log in the store (ADR 0083, amending ADR 0034 decision 7; the ``database`` adapter of
+# :mod:`fabrikant.runlog`): a run's raw log as ordered, coalesced ``BLOB``/``bytea`` chunks, each with its
+# byte ``start_offset`` so a read from an offset starts at the containing chunk. ``run_log_heads`` is the
+# append serialisation point (next chunk sequence + total byte size, locked in the append transaction) so
+# concurrent appends from the orchestrator and the server cannot interleave or reuse a sequence. No foreign
+# key to ``runs``: a log line can be appended before the run record exists (queued placeholder, rejection).
+run_log_heads = Table(
+    "run_log_heads",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("project", Text, nullable=False),
+    Column("next_seq", Integer, nullable=False),
+    Column("size", Integer, nullable=False),
+    CheckConstraint("run_id <> ''", name="id_not_empty"),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("next_seq >= 0", name="next_seq_non_negative"),
+    CheckConstraint("size >= 0", name="size_non_negative"),
+)
+
+run_log_chunks = Table(
+    "run_log_chunks",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("start_offset", Integer, nullable=False),
+    Column("data", LargeBinary, nullable=False),
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+    CheckConstraint("start_offset >= 0", name="start_offset_non_negative"),
+)
+Index("ix_run_log_heads_project", run_log_heads.c.project)

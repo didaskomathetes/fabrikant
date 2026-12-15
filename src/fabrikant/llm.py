@@ -22,7 +22,10 @@ Providers are configured via env (fabrikant.env):
     becomes the same CLI provider.
 
 The active provider is switchable at runtime (UI: ``POST /api/llm``) and
-is persisted in ``state/active_llm`` (survives restarts); since the multi-model amendment
+is persisted in the store (``active_llm`` table, survives restarts and is shared by every instance on
+the database; the legacy file ``state/active_llm`` is imported once, then renamed aside). The
+in-process cache expires after :data:`ACTIVE_CACHE_TTL_S`, so a choice made by another instance
+takes effect without a restart. Since the multi-model amendment
 (ADR 0052, 2026-12-09) the persisted choice also carries the provider's model. That model applies
 to the chat only (``active_chat_provider``); ``llm`` steps use the provider's default model. Without an
 explicit choice the default applies (first named provider, otherwise ``default``); the
@@ -41,20 +44,29 @@ import logging
 import os
 import re
 import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from . import config, connections, httpsafe, llm_cli
 from .i18n import t
+from .legacy_import import import_legacy_files
+from .runstore import STORE, ActiveLlm, RunStoreError
 from .tokens import TokenCounts
 
 log = logging.getLogger("fabrikant.llm")
-_ACTIVE_FILE = config.STATE_DIR / "active_llm"
+_ACTIVE_FILE = config.STATE_DIR / "active_llm"  # legacy (pre-store) choice, imported once
+#: Seconds the resolved active choice is cached in-process before the store is read again.
+ACTIVE_CACHE_TTL_S = 5.0
 _guard = threading.Lock()
+_import_lock = threading.Lock()
+_imported: set[Path] = set()  # legacy files already imported by this process
 _active_cache: tuple[str, str] | None = None  # (name, model); None = not yet resolved
+_active_cache_at = 0.0  # time.monotonic() of the last resolution
 try:
     _USER_AGENT = f"fabrikant/{importlib.metadata.version('fabrikant')}"
 except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
@@ -169,29 +181,46 @@ def default_name() -> str | None:
     return providers[0]["name"] if providers else None
 
 
-def _read_persisted() -> tuple[str, str]:
-    """Persisted active choice → ``(name, model)``. A legacy file (one line, written before the
-    multi-model amendment) carries only the provider name; the model stays ``""`` (= provider default)."""
+def _import_legacy(path: Path) -> None:
+    """Import the legacy two-line file (provider, model; a pre-amendment file has the name only).
+    An existing store choice wins (``if_absent``); an empty or unreadable file is skipped."""
     try:
-        lines = _ACTIVE_FILE.read_text().splitlines()
-    except FileNotFoundError:
-        return ("", "")
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return
     name = lines[0].strip() if lines else ""
     model = lines[1].strip() if len(lines) > 1 else ""
-    return (name, model)
+    if name:
+        STORE.active_llm_put(ActiveLlm(name, model), if_absent=True)
+
+
+def _read_persisted() -> tuple[str, str]:
+    """Persisted active choice → ``(name, model)``; ``("", "")`` if none or the store is unavailable
+    (the configured default applies then, as for an unreachable connections table)."""
+    try:
+        import_legacy_files(_imported, _import_lock, ((_ACTIVE_FILE, _import_legacy),))
+        choice = STORE.active_llm()
+    except RunStoreError:
+        log.warning("active LLM choice unreadable; using the default provider", exc_info=True)
+        return ("", "")
+    return (choice.provider, choice.model) if choice else ("", "")
+
+
+def _cache(choice: tuple[str, str]) -> tuple[str, str]:
+    global _active_cache, _active_cache_at
+    _active_cache, _active_cache_at = choice, time.monotonic()
+    return choice
 
 
 def _resolve_active() -> tuple[str | None, str]:
-    """Active ``(name, model)``: cache → persisted → default. The caller holds ``_guard``."""
-    global _active_cache
-    if _active_cache and get_provider(_active_cache[0]):
+    """Active ``(name, model)``: fresh cache → persisted → default. The caller holds ``_guard``."""
+    fresh = time.monotonic() - _active_cache_at < ACTIVE_CACHE_TTL_S
+    if _active_cache and fresh and get_provider(_active_cache[0]):
         return _active_cache
     name, model = _read_persisted()
     if name and get_provider(name):
-        _active_cache = (name, model)
-        return _active_cache
-    _active_cache = (default_name() or "", "")
-    return _active_cache
+        return _cache((name, model))
+    return _cache((default_name() or "", ""))
 
 
 def active_name() -> str | None:
@@ -213,7 +242,6 @@ def set_active(name: str, model: str = "") -> str:
     """Set and persist the active provider (and optionally its model). Raises ValueError for an
     unknown name or a model id with control characters. A model outside the provider's list is accepted — the list drives the picker,
     it is not a gate (ADR 0052 amendment)."""
-    global _active_cache
     model = model.strip()
     if model and not connections.valid_model_id(model):
         raise ValueError(t("llm.model_invalid", model=model))
@@ -221,10 +249,8 @@ def set_active(name: str, model: str = "") -> str:
         if not get_provider(name):
             known = ", ".join(p["name"] for p in list_providers()) or t("llm.none")
             raise ValueError(t("llm.llm_provider_unknown_available", name=name, known=known))
-        _ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        content = f"{name}\n{model}\n" if model else f"{name}\n"
-        _ACTIVE_FILE.write_text(content)
-        _active_cache = (name, model)
+        STORE.active_llm_put(ActiveLlm(name, model))
+        _cache((name, model))
         return name
 
 
@@ -253,9 +279,9 @@ def active_chat_provider() -> dict | None:
 
 def reset_cache() -> None:
     """Clear the in-memory cache (tests / after env change)."""
-    global _active_cache
+    global _active_cache, _active_cache_at
     with _guard:
-        _active_cache = None
+        _active_cache, _active_cache_at = None, 0.0
 
 
 def _is_opencode(url: str) -> bool:

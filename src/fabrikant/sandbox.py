@@ -60,7 +60,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -142,11 +143,13 @@ _REF_PREFIX = "refs/fabrikant/sandbox/"
 # merge-based diffs work in the container without the history below that point.
 _REMOTE_REFS = "refs/remotes/"
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]")
+_GIT_NAME = "fabrikant-sandbox"
+_GIT_EMAIL = "sandbox@fabrikant.invalid"
 _GIT_IDENTITY = {
-    "GIT_AUTHOR_NAME": "fabrikant-sandbox",
-    "GIT_AUTHOR_EMAIL": "sandbox@fabrikant.invalid",
-    "GIT_COMMITTER_NAME": "fabrikant-sandbox",
-    "GIT_COMMITTER_EMAIL": "sandbox@fabrikant.invalid",
+    "GIT_AUTHOR_NAME": _GIT_NAME,
+    "GIT_AUTHOR_EMAIL": _GIT_EMAIL,
+    "GIT_COMMITTER_NAME": _GIT_NAME,
+    "GIT_COMMITTER_EMAIL": _GIT_EMAIL,
 }
 # No auto maintenance (gc/maintenance) during the exchange in the host repo.
 _GIT_QUIET_CONFIG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
@@ -161,6 +164,13 @@ _UNSTAGE_CARRY = ("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--")
 # `git add` prints "Nothing specified, nothing added." for an empty list (the advice flag only
 # mutes the hint, not the message), so the entrypoint skips it when the listing is empty.
 _FORCE_ADD = ("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
+
+
+# Identity of the entrypoint's own git commands. Without one, git looks up the container's host name to make
+# one up for the reflog; with no network that DNS query blocks about 5 s per `fetch` and `checkout`. Passed
+# per command (`-c`), so the agent's own git stays unconfigured. Every entrypoint command that writes a ref
+# (`fetch`, `checkout`, `commit`) needs this prefix.
+_ENTRYPOINT_GIT = f"git -c user.name={_GIT_NAME} -c user.email={_GIT_EMAIL}"
 
 
 def entrypoint_script(
@@ -178,18 +188,18 @@ def entrypoint_script(
 set -u
 ref="$1"; shift
 mkdir -p {work_dir}/repo && cd {work_dir}/repo || exit {EX_EXCHANGE}
-{{ git init -q && git fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
-  && git checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
+{{ git init -q && {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
+  && {_ENTRYPOINT_GIT} checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
 refs=$(git bundle list-heads {in_bundle}) || exit {EX_EXCHANGE}
 if printf '%s\n' "$refs" | grep -q ' {_REMOTE_REFS}'; then
-  git fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
+  {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
 fi
 rc=0
 "$@" || rc=$?
 {{ git add -A && git {unstage} {dirs} \\
   && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
-  && git -c user.name=fabrikant-sandbox -c user.email=sandbox@fabrikant.invalid \\
+  && {_ENTRYPOINT_GIT} \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: Ergebnis" \\
   && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
   || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
@@ -334,7 +344,10 @@ class SandboxConfig:
         so there is no import cycle."""
         from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
 
-        return SandboxOverrides.from_spec(current_spec()).apply(cls.from_env(env), env)
+        overrides = SandboxOverrides.from_spec(current_spec())
+        if step_image := _step_image.get():
+            overrides = replace(overrides, image=step_image)
+        return overrides.apply(cls.from_env(env), env)
 
     @property
     def effective_user(self) -> str:
@@ -349,6 +362,31 @@ class SandboxConfig:
 # Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
 # run spec and `SandboxConfig.for_run` reads it. Empty fields keep the deployment defaults (`FABRIKANT_SANDBOX_*`).
 SANDBOX_SPEC_KEY = "sandbox"
+
+
+# Per-step image NAME (`image:` on a shell/agent step, #163): same allowlist as `sandbox.image`, takes precedence
+# over it for the step's executions. Bound by the engine per step (:func:`step_image_context`).
+STEP_IMAGE_KEY = "image"
+_step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
+
+
+def step_image_name(step: Mapping[str, object]) -> str:
+    """The step's ``image`` name (stripped), or "" when the step names none (or a non-string, which validation rejects)."""
+    raw = step.get(STEP_IMAGE_KEY)
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+@contextlib.contextmanager
+def step_image_context(step: Mapping[str, object]) -> Iterator[None]:
+    """Bind ``step``'s image name for :meth:`SandboxConfig.for_run` while the step executes.
+
+    Per thread like the run spec (``hosting.spec_context``); a step without ``image`` binds "" so the spec's
+    ``sandbox.image`` or the default applies."""
+    token = _step_image.set(step_image_name(step))
+    try:
+        yield
+    finally:
+        _step_image.reset(token)
 
 
 def image_name_env_var(name: str) -> str:

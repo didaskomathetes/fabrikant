@@ -187,8 +187,9 @@ WORKTREE_LEASE_SUFFIX = ".lease"
 WORKTREE_LEASE_HEARTBEAT_S = 30.0
 WORKTREE_LEASE_TIMEOUT_S = 300.0
 # Run liveness lease: every running run holds `<STATE_DIR>/run-leases/<project>/<run_id>.lease`
-# with the worktree lease's heartbeat cadence and timeout, so a starting server reaps only runs
-# whose owner process is gone (not a CLI run beside it).
+# and a heartbeat row in the store (`run_leases` table) with the worktree lease's heartbeat
+# cadence and timeout, so a starting server/MCP process reaps only runs whose owner process
+# is gone — also when owner and reaper share only the database, not this host (ADR 0075 stage 2).
 RUN_LEASES_DIRNAME = "run-leases"
 
 DEFAULT_PORT = 8321
@@ -225,7 +226,7 @@ HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
-# Agent conversation in the run log (runs/<project>/<id>.log): caps so that large
+# Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
 AGENT_LOG_PROMPT_CAP = 2000  # characters of the agent prompt (input)
 AGENT_LOG_TEXT_CAP = 400  # characters per assistant message (text part)
@@ -533,6 +534,32 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`2`",
     ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_CHECKPOINT_STORE",
+        _R,
+        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
+        "(chunks in the run store); an installation setting, never a spec's",
+        "`database` on Kubernetes, else `directory`",
+    ),
+    EnvVar(
+        "FABRIKANT_CHECKPOINT_DIR",
+        _R,
+        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "the runs directory",
+    ),
+    EnvVar(
+        "FABRIKANT_RUN_LOG_STORE",
+        _R,
+        "Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run "
+        "store); an installation setting, never a spec's",
+        "`database` on Kubernetes, else `file`",
+    ),
+    EnvVar(
+        "FABRIKANT_RUN_LOG_DIR",
+        _R,
+        "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "the runs directory",
+    ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
     EnvVar(
@@ -658,7 +685,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_SANDBOX_IMAGE_<NAME>",
         _X,
-        "Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
+        "Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; "
+        "`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
         "images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09)",
     ),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),
@@ -679,6 +707,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_EGRESS_PORT", _X, "Host port of the egress proxy", "`8899`"),
     EnvVar("FABRIKANT_EGRESS_IMAGE", _X, "Image of the egress proxy", "tinyproxy, pinned by digest"),
     EnvVar("FABRIKANT_EGRESS_SUBNET", _X, "Subnet of the egress network", "`172.27.0.0/16`"),
+    EnvVar(
+        "FABRIKANT_EGRESS_MAX_CLIENTS",
+        _X,
+        "Maximum concurrent client connections of the egress proxy (tinyproxy MaxClients)",
+        "`50`",
+    ),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST_FILE", _X, "File with further allowed domains"),
