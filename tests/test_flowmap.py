@@ -120,6 +120,43 @@ def test_excluded_and_removed_labels():
     assert edges[("unblock", "develop")] == "certain"  # taking `hold` away is the hand-off
 
 
+def test_an_excluded_label_that_may_be_there_is_never_certain():
+    # The started issue is not complete: it may carry `hold` among the labels the step does not name,
+    # so the trigger might not fire — the edge is possible, and the external entry stays visible.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            refine=_issue_loop(["a"], steps=[{"type": "issue", "action": "label", "labels": ["ready"]}]),
+            develop=_issue_loop(["a", "ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("refine", "develop"): "possible"}
+    assert "external:develop:0" in fmap.nodes
+
+
+def test_a_complete_item_cannot_carry_an_unnamed_excluded_label():
+    # The loop created the issue: its label set is complete, `hold` is not in it, the hand-off is certain.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mk=_manual({"type": "issue", "action": "create", "labels": ["a", "ready"]}),
+            develop=_issue_loop(["a", "ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("mk", "develop"): "certain"}
+    assert "external:develop:0" not in fmap.nodes
+
+
+def test_an_inherited_excluded_label_downgrades_the_edge():
+    # `hold` arrives via inherit_labels: the created item may carry it, so the feed is only possible.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mk=_manual({"type": "issue", "action": "create", "labels": ["ready"], "inherit_labels": ["hold"]}),
+            develop=_issue_loop(["ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("mk", "develop"): "possible"}
+    assert "external:develop:0" in fmap.nodes
+
+
 def test_steps_after_create_label_the_created_issue_and_emit_keeps_the_started_one():
     fmap = flowmap.build_flow_map(
         _spec(
@@ -300,6 +337,32 @@ def test_issue_effects_of_other_actions_and_literal_numbers():
     assert flowmap.step_effects({"type": "issue", "action": "label", "labels": 5})[0].labels == ("5",)
     assert flowmap.step_effects({"type": "alert_route", "routes": "bad"}) == []
     assert flowmap.step_effects({"type": "shell"}) == []
+
+
+def test_issue_edit_with_a_state_change_is_a_producer():
+    # ADR 0092 decision 1: `edit` on the item changes its state; the map must see the close.
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "closed"}) == [
+        Effect(EffectOp.CLOSE, ItemKind.PR, "pr_number")
+    ]
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "9", "state": "CLOSED"}) == [
+        Effect(EffectOp.CLOSE, ItemKind.ISSUE, "")
+    ]
+    # An edit without a state change (title/body only) changes no work-item state the map can see.
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "title": "x"}) == []
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "state": "open"}) == []
+
+
+def test_editing_the_runs_pr_closed_feeds_a_closed_state_consumer():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            approve=_pr_loop(
+                ["dev"],
+                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "closed"}],
+            ),
+            archive=_pr_loop(["dev"], states=["closed"]),
+        )
+    )
+    assert _handoffs(fmap) == {("approve", "archive"): "certain"}
 
 
 def test_plugin_steps_declare_their_effects(monkeypatch):

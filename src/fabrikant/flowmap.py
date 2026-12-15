@@ -147,11 +147,15 @@ def _issue_effects(step: Mapping[str, Any]) -> list[Effect]:
                 maybe=_labels(step.get("inherit_labels")),
             )
         ]
-    if action not in ("label", "close"):
-        return []
     kind, target = _item_ref(step.get("number"))
     if action == "close":
         return [Effect(EffectOp.CLOSE, kind, target)]
+    if action == "edit" and str(step.get("state") or "").strip().lower() == "closed":
+        # ADR 0092 decision 1: `edit` with a state change is a producer — it closes the item
+        # (the edit action changes title/body/state, never labels).
+        return [Effect(EffectOp.CLOSE, kind, target)]
+    if action != "label":
+        return []
     return [Effect(EffectOp.LABEL, kind, target, _labels(step.get("labels")), _labels(step.get("remove_labels")))]
 
 
@@ -258,13 +262,28 @@ class Handoff:
         )
         missing = consumer.labels - self.known
         if not missing:
-            return Certainty.CERTAIN if concrete else None
+            if not concrete:
+                return None
+            # An excluded label we cannot rule out (inherited, or an unknown label of an item this loop did
+            # not create) may keep the trigger from firing: the hand-off is only possible, never certain.
+            # Downgrading here also keeps the consumer's external entry node visible (decision 3).
+            return Certainty.POSSIBLE if self._excluded_possibly_present(consumer) else Certainty.CERTAIN
         if self.wildcard or missing <= self.maybe:
             return Certainty.POSSIBLE
         # An item the loop did not create may carry the missing labels already.
         if concrete and not self.complete and not self.new:
             return Certainty.POSSIBLE
         return None
+
+    def _excluded_possibly_present(self, consumer: Consumer) -> bool:
+        """Whether the item may carry a label ``consumer`` excludes, though the hand-off does not name it."""
+        # Labels excluded from ``known``: the ones the step took away are surely gone, the rest are unknown.
+        hidden = consumer.exclude - self.known - self.removed
+        if not hidden:
+            return False
+        if self.wildcard:
+            return True  # labels come from a runtime variable: anything is possible
+        return bool(hidden & self.maybe) or not self.complete
 
     def to_dict(self) -> dict[str, Any]:
         return {
