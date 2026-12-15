@@ -652,6 +652,8 @@
   "spec/retry": {},
   "spec/root": {"types": ["string"]},
   "spec/sandbox": {},
+  "spec/snapshot_files": {"types": ["array"]},
+  "spec/snapshot_files/[]": {"types": ["string"]},
   "spec/step-type/agent": {},
   "spec/step-type/alert_route": {},
   "spec/step-type/alert_route/routes": {"constraint": true, "required": true},

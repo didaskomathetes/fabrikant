@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-17); UI selector removed (2026-11-04) — API and override state remain; amended 2026-12-14: override state in the run store (`branch_overrides` table, migration 0018; legacy file imported once, then renamed `.migrated`); personal name replaced by GitHub handle 2026-11-26
+**Status:** Accepted (2026-10-17); UI selector removed (2026-11-04) — API and override state remain; amended 2026-12-14: override state in the run store (`branch_overrides` table, migration 0019; legacy file imported once, then renamed `.migrated`); personal name replaced by GitHub handle 2026-11-26
 **Decided by:** didaskomathetes
 **Context:** A project's target branch is fixed in the spec
 (`repo.branch`). Switching branches (e.g. `fabrikant` from `main` to
@@ -61,7 +61,7 @@ file to store table with the amendment of 2026-12-14 below).
 ## Amendment 2026-12-14
 
 The override state moves from `state/branch-overrides.json` into the run store
-(`branch_overrides` table, migration 0018; issue #86, ADR 0034 follow-up:
+(`branch_overrides` table, migration 0019; issue #86, ADR 0034 follow-up:
 remaining state). The legacy file is imported once on first use (`if_absent`,
 existing store rows win) and then renamed aside (`.migrated`) — no dual write.
 Behaviour otherwise unchanged: the spec YAML is never rewritten and

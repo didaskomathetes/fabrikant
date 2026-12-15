@@ -5,19 +5,19 @@ only non-active states stored) and ``loop_state_changes`` (append-only audit tra
 ``state/run-states.json`` / ``state/run-state-changes.jsonl``; :mod:`fabrikant.pause` imports the
 legacy files once (then renames them aside) — no dual write.
 
-Revision ID: 0017
-Revises: 0016
+Revision ID: 0018
+Revises: 0017 (spec_snapshots, merged first via #522)
 Create Date: 2026-12-14
 
-Renumbered from 0016: two migrations carried that revision id (this one and
+Renumbered from 0016, then 0017: two migrations carried that revision id (this one and
 ``0016_run_log_chunks``), which left alembic with multiple heads.
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0017"
-down_revision = "0016"
+revision = "0018"
+down_revision = "0017"
 branch_labels = None
 depends_on = None
 

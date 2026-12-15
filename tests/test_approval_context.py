@@ -23,6 +23,8 @@ from fabrikant.engine import (
     _step_intent,
     run_loop,
 )
+from fabrikant.i18n import t
+from fabrikant.runmodel import MAX_CREATED_ISSUES
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -203,6 +205,31 @@ def test_approval_context_tier():
     assert ctx.tier == 3
     assert "Tier 3" in ctx.what
     assert "issue" not in ctx.to_dict()
+
+
+def test_approval_context_tier_lists_created_issues():
+    """The sign-off shows what the run produced: the issues it created (gate `what`)."""
+    ctx = _approval_context({}, "manual", reason="tier", tier=2, run_ctx={"created_issues": "#506\n#507\n"})
+    assert t("approval.created_issues", issues="#506, #507") in ctx.what
+
+
+def test_approval_context_tier_marks_created_issues_overflow():
+    """The gate lists at most MAX_CREATED_ISSUES and says so — a cut list must not look complete."""
+    refs = [f"#{i}" for i in range(1, MAX_CREATED_ISSUES + 4)]  # three past the cap
+    ctx = _approval_context({}, "manual", reason="tier", tier=2, run_ctx={"created_issues": "\n".join(refs)})
+    shown = t("approval.created_issues", issues=", ".join(refs[:MAX_CREATED_ISSUES]))
+    assert f"{shown} {t('approval.created_issues_more', n=3)}" in ctx.what
+    assert f"#{MAX_CREATED_ISSUES + 1}" not in ctx.what
+
+
+def test_approval_context_step_gate_does_not_list_created_issues():
+    """A step gate describes what the step will do — the produced-issues list belongs to the tier sign-off."""
+    step = {"name": "apply-label", "type": "shell", "cmd": "gh issue edit 1", "approval": True}
+    ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={"created_issues": "#506"})
+    # Not the English word "created": the suite runs de, where the label reads "erstellte Issues" — assert
+    # on the rendered label of the active language and on the reference itself, so a listing step gate fails.
+    assert t("approval.created_issues", issues="#506") not in ctx.what
+    assert "#506" not in ctx.what
 
 
 def test_approval_context_no_issue_when_not_triggered_by_issue():
@@ -531,9 +558,11 @@ def test_approval_detail_persisted_in_record_json(runs_dir, projects_dir, tmp_pa
 
 # ---------------------------------------------------------------- Migration PR #302
 def test_resume_old_two_step_pause_against_new_gated_merge_step(runs_dir, projects_dir, tmp_path):
-    """Issue #354: Runs, die vor PR #302 am alten ``approve``-Step pausierten
-    (``steps = [{approve, waiting}]``), laufen nach dem Spec-Wechsel auf den
-    gegateten Merge-Step genau einmal durch — ohne zweites Gate."""
+    """Issue #354 scenario under the per-run spec snapshot (ADR 0075 stage 2): a run paused at the old
+    ``approve``-step resumes with the snapshot stored at its start — the meanwhile-changed spec (whose
+    single step is the newly gated merge step) never applies, so after the approval the merge runs
+    exactly once and there is no second gate. A run started before snapshots existed has none stored
+    and falls back to the current spec (the original #354 migration path)."""
     old = "- {name: approve, type: shell, cmd: 'echo ok', approval: true}\n- {name: merge, type: shell, cmd: 'echo m >> merged'}"
     root = _write_spec(projects_dir, tmp_path, "mig", steps_yaml=old)
     rec = run_loop("mig", "s")
@@ -543,7 +572,8 @@ def test_resume_old_two_step_pause_against_new_gated_merge_step(runs_dir, projec
 
     new = "- {name: merge-adr-pr, type: shell, cmd: 'echo m >> merged', approval: true}"
     _write_spec(projects_dir, tmp_path, "mig", steps_yaml=new)
+    approve_gate("mig", rec["id"])
     rec2 = run_loop("mig", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     assert (root / "merged").read_text() == "m\n"  # Merge genau einmal, keine erneute Pause
-    assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("merge-adr-pr", "pass")]
+    assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("approve", "pass"), ("merge", "pass")]

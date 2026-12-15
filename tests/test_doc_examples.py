@@ -67,9 +67,31 @@ def foreign_keys(spec: dict) -> Iterator[str]:
                         yield f"{loop_name}: {item['type']} ignores {key}"
 
 
+def _stub_prompt_files(node, spec_dir: Path) -> None:
+    """Create placeholder files for relative ``prompt_file`` values in an example.
+
+    Examples illustrate syntax with prompt paths that do not exist on disk; load refuses a missing
+    ``prompt_file`` (ADR 0075 stage 2), so the example's own references get a stub next to the spec."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "prompt_file" and isinstance(value, str) and value and "{" not in value:
+                target = Path(value)
+                if not target.is_absolute() and ".." not in target.parts:
+                    stub = spec_dir / target
+                    stub.parent.mkdir(parents=True, exist_ok=True)
+                    if not stub.exists():
+                        stub.write_text("prompt\n", encoding="utf-8")
+            _stub_prompt_files(value, spec_dir)
+    elif isinstance(node, list):
+        for item in node:
+            _stub_prompt_files(item, spec_dir)
+
+
 def problems(text: str, path: Path) -> list[str]:
     """What is wrong with an example; empty = it loads and has no ignored key."""
-    path.write_text(yaml.safe_dump(as_spec(yaml.safe_load(text)), sort_keys=False), encoding="utf-8")
+    spec = as_spec(yaml.safe_load(text))
+    _stub_prompt_files(spec, path.parent)
+    path.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
     try:
         spec = specs.load_spec(path, check_root=False)
     except ValueError as e:

@@ -82,8 +82,8 @@ worktree, and "running at start means dead" stays replaced by the lease (#51).
 
 ### 5. Scope of the current #86 step — explicit narrowing
 
-This ADR accompanies the step that moves **pause states (migration 0017) and
-branch overrides (migration 0018)** into the store (ADR 0019/0004 amendments
+This ADR accompanies the step that moves **pause states (migration 0018) and
+branch overrides (migration 0019)** into the store (ADR 0019/0004 amendments
 2026-12-14). **This step is part of #86 — it does not resolve #86.** Those two
 kinds are shared by every instance on the database from that step. The remaining
 kinds are deliberately **not** moved by it; #86's acceptance ("move the remaining

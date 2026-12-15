@@ -19,6 +19,7 @@ from . import (
     retry_chains,
     sandbox,
     scaffold,
+    spec_snapshot,
     spec_sources,
     specschema,
     templates,
@@ -186,6 +187,9 @@ def cmd_validate(args):
             print(f"✖ {name}:\n   {spec['_error']}")
             ok = False
         else:
+            for error in spec_snapshot.snapshot_errors(spec):
+                print(f"✖ {name}: {error}")
+                ok = False
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))

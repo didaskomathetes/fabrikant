@@ -18,6 +18,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `scripts/pr-status.py` shim runs again with any `python3`, as it promises: started with a Python older than
+  the package's 3.11 (e.g. macOS's system Python 3.9, which specs calling `python3 {fabrikant_home}/scripts/…` get
+  on a Mac host), it re-executes the packaged script with the checkout's `.venv` interpreter, or exits 78 with a
+  clear message when there is none. In 0.3.0 the packaged script's `datetime.UTC` import crashed every such step
+  (`review-pr`'s context, `pr-reply-gate`, `pr-merge`'s merge-check) with an `ImportError`.
 - A failed GitLab API call names what GitLab rejected: the error message carries the start of the response
   body, not only the status line.
 - A Docker or Kubernetes sandbox without network no longer stalls about 10 s per execution: git in the

@@ -23,6 +23,10 @@ orchestrator's lease in the shared store, so a reaper on another host/process se
 host-local file lease of :mod:`fabrikant.run_lease` cannot). No foreign key to ``runs``: the
 lease is claimed before the run record exists.
 
+Spec snapshots (ADR 0075 stage 2): ``spec_snapshots`` holds one run's expanded spec + referenced files as
+canonical JSON text (shape owned by :mod:`fabrikant.spec_snapshot`), apart from the run row so run listings
+never load it.
+
 Run artifacts (ADR 0082, the ``database`` adapter of :mod:`fabrikant.runartifacts`): ``run_artifact_chunks`` holds a run's
 durable bytes (its checkpoint bundle) as ordered ``BLOB``/``bytea`` chunks; the run record names the store and the
 commit (``runs.checkpoint_store``/``checkpoint_sha``).
@@ -554,6 +558,16 @@ branch_overrides = Table(
     Column("branch", Text, nullable=False),
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint("branch <> ''", name="branch_not_empty"),
+)
+
+# Spec snapshot per run (ADR 0075 stage 2): the run's expanded spec + referenced files as canonical JSON
+# text (shape owned by fabrikant.spec_snapshot), stored apart from the run row so that listing runs (the
+# scheduler reads them constantly) never loads it; the orchestrator job and a resume read it by run id.
+spec_snapshots = Table(
+    "spec_snapshots",
+    metadata,
+    Column("run_id", Text, ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True),
+    Column("data", Text, nullable=False),
 )
 
 run_artifact_chunks = Table(

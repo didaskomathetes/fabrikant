@@ -18,6 +18,7 @@ from .approval import ApprovalRequest
 from .backends import agent_backend_name
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute
 from .i18n import t as _t
+from .runmodel import CREATED_ISSUES_VAR, MAX_CREATED_ISSUES
 
 
 def _trigger_link(spec: dict, trigger: str, kind: str, path: str) -> str:
@@ -175,7 +176,16 @@ def _approval_context(
             permissions=_format_permissions(step.get("permissions")),
         )
     if tier is not None:
-        req = replace(req, tier=tier, what=_t("approval.tier_what", tier=tier))
+        what = _t("approval.tier_what", tier=tier)
+        # What the run produced: the tier gate lists the issues it created, so the sign-off
+        # decides on real output, not only on the tier's abstract rule.
+        if created := str((run_ctx or {}).get(CREATED_ISSUES_VAR) or "").strip():
+            refs = created.split()
+            issues = ", ".join(refs[:MAX_CREATED_ISSUES])
+            if len(refs) > MAX_CREATED_ISSUES:  # never silently cut the sign-off list
+                issues += " " + _t("approval.created_issues_more", n=len(refs) - MAX_CREATED_ISSUES)
+            what += "\n" + _t("approval.created_issues", issues=issues)
+        req = replace(req, tier=tier, what=what)
     return req
 
 

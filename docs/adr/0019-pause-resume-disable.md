@@ -1,6 +1,6 @@
 # ADR 0019: Pause/resume/disable per project and loop
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-12-14: pause state and audit trail in the run store (`loop_states`/`loop_state_changes`, migration 0017; legacy files imported once, then renamed `.migrated`); references fixed 2026-12-02
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-12-14: pause state and audit trail in the run store (`loop_states`/`loop_state_changes`, migration 0018; legacy files imported once, then renamed `.migrated`); references fixed 2026-12-02
 
 ## Context
 
