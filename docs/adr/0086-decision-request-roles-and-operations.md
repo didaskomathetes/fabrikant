@@ -27,9 +27,11 @@ creating or archiving a project, sealing a memory. Follow-up designs also began 
    can opt out; the warning is shown once and stays visible in `doctor`.
 5. **Response type** is approve/reject (ADR 0078: a rejection needs a note), or a choice where the operation asks for
    one. `project_change archive` asks what happens to running runs: finish, finish without push, or cancel.
-6. **A request with several requirements takes the strictest role.** A spec version with host or `trusted` steps
-   needs an admin, whatever the operation.
-7. **Wording:** "`operator` role" means the ADR 0030 role; "the operator" means the person who installed fabrikant.
+6. **A request with several requirements takes the strictest role.** A spec change whose diff adds, removes or modifies a host
+   step (ADR 0085, question 2) needs an admin, whatever the operation.
+7. **Only the existing roles (decided 2026-12-15).** The table uses `admin` and `operator` (ADR 0030); `viewer` stays
+   read-only. No new role is added; a finer one waits for a concrete need. This ships in 0.4.0 (ADR 0085, question 3).
+8. **Wording:** "`operator` role" means the ADR 0030 role; "the operator" means the person who installed fabrikant.
 
 ## Operations
 
@@ -39,7 +41,7 @@ ADR 0030: "operator" means `operator` or above.
 
 | kind, operation | role | quorum | sources | response |
 |---|---|---|---|---|
-| `spec_change` with host or `trusted` steps | admin | one | any | approve/reject |
+| `spec_change` that changes a host step | admin | one | any | approve/reject |
 | `spec_change` changing repository binding or credential paths | admin (open) | one | any | approve/reject |
 | `spec_change`, other | operator (open) | one | any | approve/reject |
 | `project_change create` | admin | one | any | approve/reject |
@@ -92,9 +94,11 @@ Not decided. Each has a recommendation.
    for every `egress_change` operation (`reactivate` widens access) and for `erase` (`unseal` is decided: admin);
    `operator` for
    ordinary `spec_change` and `memory_change` operations.
-2. **Which `spec_change` fields need admin** beyond host and `trusted` steps? Recommendation: repository binding
-   (`root`, `github`/`hosting`), credential paths (`github_env_file`), and creating or removing a project's only
-   spec.
+2. **Which `spec_change` fields need admin** beyond host steps (decided in ADR 0085, question 2)? Recommendation:
+   repository binding (`root`, `github`/`hosting`), credential paths (`github_env_file`), creating or removing a
+   project's only spec, and credential grants: a change that adds a grant (`github_identity`, `allow_agent_token`,
+   a step's `connection`, `push_identity`) or widens its role, since a grant hands a token to code that may be
+   untrusted. Open: `done_marker`, which can end a run and skip later gates.
 3. **Sources of `seal` and `unseal`. Decided (2026-12-14):** `unseal` from UI and CLI only. `seal` also from agents,
    only if the installation enables it (off by default); details in the sealing ADR (#394).
 4. **Sources of `erase`, `unarchive` and egress `remove`/`deactivate`/`reactivate`; quorum of `purge` and `erase`.**
@@ -105,9 +109,9 @@ Not decided. Each has a recommendation.
 6. **Does a human's direct change in UI or CLI (`direct`, decision 7) skip role or quorum?** Recommendation: no.
 7. **Archive with "finish" while requests go `stale`:** a running run that needs a push approval cannot finish.
    Recommendation: requests of already-running runs stay decidable; no new runs or requests otherwise.
-8. **Local trust without Docker:** with `auth: none` the local operator is admin by convention (ADR 0078 decision 5),
-   so an admin requirement decides nothing there. Recommendation: treat it as a record of who approved; a proven
-   human principal is #341.
+8. **Local trust without Docker. Decided (2026-12-15):** the table's roles are checks only where steps are sandboxed
+   and `auth` is `local` or `oidc`; otherwise they record who approved. The conditions and the single-container case
+   are in ADR 0085, open question 1. A proven human principal is #341.
 9. **May the chat copilot create `project_change` or `egress_change` requests** (#516)? `project_change`: **decided
    yes** (2026-12-14, PR #443); its write tool is renamed or a second one added, and the permission change stated.
    `egress_change` is open; recommendation: not at first.

@@ -2,7 +2,8 @@
 # SonarQube scan (Python via pysonar) — default: the fabrikant project; other projects via SONAR_PROJECT_DIR & co.
 #
 # Flow:
-#   1. Start SonarQube (compose.yaml) if not reachable
+#   1. Start SonarQube (compose.yaml) if not reachable — host-only fallback: without a docker CLI
+#      (e.g. the k8s sandbox pod, ADR 0075) exit 78 with a hint to configure SONAR_HOST_URL + SONAR_TOKEN
 #   2. Load/create the scanner token (cache it; admin creds only for the first run)
 #   3. Wait for readiness (api/system/health → GREEN, auth via token)
 #   3b. For PR runs (SONAR_PR_HEAD_REF) check out the PR head in the worktree (detached)
@@ -24,6 +25,7 @@
 #   SONAR_ADMIN_USER      (default: admin)
 #   SONAR_ADMIN_PASSWORD  (default: admin — only relevant if no token is cached)
 #   SONAR_COMPOSE_FILE    (default: <fabrikant>/compose.yaml)
+#   SONAR_DOCKER          docker CLI for the compose bootstrap (default: docker); missing = no bootstrap
 #   SONAR_PROJECT_KEY     (default: fabrikant)
 #   SONAR_PROJECT_DIR     repo/directory to scan (default: <fabrikant>; relative = to the calling cwd)
 #   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant-pytest → coverage.xml);
@@ -80,7 +82,7 @@
 #   0  quality gate OK (main) or report generated (PR mode)
 #   1  quality gate != OK or tests red (spec: failure_kind: outcome)
 #   75 EX_TEMPFAIL — SonarQube not reachable/ready, analysis aborted, PR head not fetchable (→ transient)
-#   78 EX_CONFIG   — docker start, admin creds, scanner token or scanner output do not fit, other
+#   78 EX_CONFIG   — docker start (or no docker CLI), admin creds, scanner token or scanner output do not fit, other
 #                    unexpected script error (→ environment)
 #   126/127        — tool not executable/missing (e.g. pysonar) (→ environment)
 #   >128           — pytest/pysonar terminated by a signal (→ unknown)
@@ -123,6 +125,7 @@ sonar_api() { probe "$TOKEN:" "$@"; }
 # Secrets that must not reach commands running the scanned (PR head) code: SONAR_TEST_CMD and SONAR_LINT_CMD.
 SECRET_ENV_UNSET=(-u SONAR_TOKEN -u SONAR_ADMIN_PASSWORD)
 HOST_URL="${SONAR_HOST_URL:-http://127.0.0.1:9000}"
+DOCKER="${SONAR_DOCKER:-docker}"
 ADMIN_USER="${SONAR_ADMIN_USER:-admin}"
 ADMIN_PASS="${SONAR_ADMIN_PASSWORD:-admin}"
 COMPOSE_FILE="${SONAR_COMPOSE_FILE:-$FABRIKANT_DIR/compose.yaml}"
@@ -223,10 +226,20 @@ log() {
 # 1) Start SonarQube (if not up)
 # (api/system/status needs no auth — api/system/health always answers 401 without a token.)
 if ! probe "" "$HOST_URL/api/system/status" --max-time 3 --output /dev/null; then
-  log "SonarQube not reachable → docker compose up -d ($COMPOSE_FILE)"
-  if ! docker compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
-    log "ERROR: docker compose up failed"
-    exit "$EX_CONFIG"
+  if ! command -v "$DOCKER" >/dev/null 2>&1; then
+    if [ -z "${SONAR_HOST_URL:-}" ]; then
+      log "ERROR: SonarQube not reachable at $HOST_URL and no '$DOCKER' to start one (sandbox/k8s runner?)" \
+        "— point SONAR_HOST_URL (+ SONAR_TOKEN) at a reachable SonarQube (docs/sonarqube.md)"
+      exit "$EX_CONFIG"
+    fi
+    # Explicit remote instance: may be a transient outage → fall through to the readiness wait (exit 75, ADR 0036).
+    log "SonarQube not reachable at $HOST_URL and no '$DOCKER' to start one; waiting for the configured instance"
+  else
+    log "SonarQube not reachable → docker compose up -d ($COMPOSE_FILE)"
+    if ! "$DOCKER" compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
+      log "ERROR: docker compose up failed"
+      exit "$EX_CONFIG"
+    fi
   fi
 fi
 
