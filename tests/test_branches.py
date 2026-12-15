@@ -132,10 +132,9 @@ def test_legacy_import_store_error_is_retried_not_skipped(state_dir, monkeypatch
 
 
 def test_save_override_empty_branch_or_project_raises(state_dir):
-    # Store CHECK constraints (project/branch <> '') surface as RunStoreError; the API rejects empties earlier.
-    with pytest.raises(RunStoreError):
+    with pytest.raises(ValueError):
         branches.save_override("fabrikant", "")
-    with pytest.raises(RunStoreError):
+    with pytest.raises(ValueError):
         branches.save_override("", "main")
     assert branches.load_overrides() == {}
 

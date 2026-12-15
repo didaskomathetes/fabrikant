@@ -836,7 +836,8 @@ class SqlRunStore(BaseRunStore):
 
     def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[str]:
         with self.write_tx() as conn:
-            rows = conn.execute(select(loop_states)).mappings().all()
+            # Locked like :meth:`loop_state_change`: two instances must not both resume (and audit) a row.
+            rows = conn.execute(select(loop_states).with_for_update()).mappings().all()
             due = [r for r in rows if self._until_expired(r["until"], now)]
             for r in due:
                 conn.execute(
@@ -868,7 +869,8 @@ class SqlRunStore(BaseRunStore):
                 stmt = stmt.on_conflict_do_nothing(index_elements=index)
             else:
                 stmt = stmt.on_conflict_do_update(index_elements=index, set_={"state": state, "until": until})
-            return conn.execute(stmt).rowcount > 0
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            return conn.execute(stmt.returning(loop_states.c.project)).first() is not None
 
     def loop_state_changes(self) -> list[dict[str, Any]]:
         with self.read_tx() as conn:
@@ -972,12 +974,13 @@ class SqlRunStore(BaseRunStore):
                 stmt = stmt.on_conflict_do_nothing(index_elements=[branch_overrides.c.project])
             else:
                 stmt = stmt.on_conflict_do_update(index_elements=[branch_overrides.c.project], set_={"branch": branch})
-            return conn.execute(stmt).rowcount > 0
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            return conn.execute(stmt.returning(branch_overrides.c.project)).first() is not None
 
     def branch_override_delete(self, project: str) -> bool:
         with self.write_tx() as conn:
             result = conn.execute(delete(branch_overrides).where(branch_overrides.c.project == project))
-        return result.rowcount > 0
+            return result.rowcount > 0
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.

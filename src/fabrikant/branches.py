@@ -73,7 +73,9 @@ def load_overrides() -> dict[str, str]:
 
 
 def save_override(project: str, branch: str) -> None:
-    """Sets/updates the branch override for a project."""
+    """Sets/updates the branch override for a project. Empty project or branch: :class:`ValueError`."""
+    if not project or not branch:
+        raise ValueError("project and branch must not be empty")
     _ensure_imported()
     STORE.branch_override_put(project, branch)
 
