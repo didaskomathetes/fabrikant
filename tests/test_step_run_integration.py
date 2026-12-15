@@ -82,7 +82,16 @@ loops:
   tiered:
     tier: 2
     steps:
-      - {{name: work, type: shell, cmd: "echo work"}}
+      - {{name: work, type: shell, cmd: "echo work; echo '::fabrikant-issue::https://gh/o/r/issues/506'"}}
+  mint:
+    steps:
+      - name: create
+        type: shell
+        cmd: "echo '::fabrikant-issue::https://gh/o/r/issues/506'"
+      - name: signoff
+        type: shell
+        cmd: "echo created: {{created_issues}}"
+        approval: true
 """
     )
     # The server's waker, synchronous like the CLI's.
@@ -367,12 +376,31 @@ def test_e_the_tier_gate_becomes_a_request(project, response, status):
     req = service.get(rec["approval"]["decision_request"])
     assert (req.subject["gate"], req.subject["step"], req.subject["tier"]) == ("tier", "tier-approval", 2)
     assert "step_index" not in req.subject and rec["approval"]["reason"] == "tier"
+    # The recorded tier-gate text lists the issue the work step created — this is the engine wiring
+    # (`_tier_gate` passing the run vars), not a hand-built approval context.
+    assert "o/r#506" in req.subject["what"]
 
     _respond(req.id, {"response": response, "note": REASON})
 
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == status, final
     assert final["vars"]["decision_status"] == ("applied" if status == "pass" else "rejected")
+
+
+def test_e_created_issues_survive_the_approval_pause(project):
+    """End to end: a shell step registers its issue, the step-gate pause persists it in the record's vars,
+    and the resume restores it (the resumed step substitutes it) — persistence only; that a tier gate
+    lists the run vars is covered by the tier-gate test above through the engine wiring."""
+    rec = run_loop(PROJECT, "mint")
+    assert rec["status"] == "needs_approval" and rec["waiting_step"] == "signoff", rec
+    assert rec["vars"]["created_issues"] == "o/r#506"  # persisted at the pause
+
+    _respond(rec["approval"]["decision_request"], {"response": "approve", "note": "go"})
+
+    final = get_run(rec["id"], PROJECT)
+    assert final["status"] == "pass", final
+    assert final["vars"]["created_issues"] == "o/r#506"  # restored on resume, not rebuilt by hand
+    assert "created: o/r#506" in str(final["steps"])  # the resumed step actually saw the variable
 
 
 def test_e_a_gate_whose_request_cannot_be_made_fails_the_run(project, monkeypatch):
