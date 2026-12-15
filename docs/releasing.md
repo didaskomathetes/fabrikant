@@ -16,7 +16,19 @@ container image goes to GHCR. The maintainers configure both once; contributors 
    job passes. It then checks tag == version, builds, runs
    `twine check` and the wheel smoke test (`scripts/smoke-wheel.sh`), publishes to PyPI and pushes
    `ghcr.io/didaskomathetes/fabrikant:X.Y.Z`, plus `latest` if this is the highest release (see below).
-3. Verify in a clean venv: `pip install fabrikant==X.Y.Z && fabrikant init demo`.
+3. Once the workflow is green, create the GitHub release; the workflow does not. Title `vX.Y.Z`, notes: the
+   version's section of `CHANGELOG.md` without its heading, saved as `notes.md`:
+
+   ```bash
+   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file notes.md
+   ```
+
+   - Make repo-relative links absolute (`https://github.com/didaskomathetes/fabrikant/blob/vX.Y.Z/…`): they do not
+     resolve on the release page.
+   - Put `@name` in backticks, or GitHub notifies that user.
+   - Name breaking changes in the first line.
+   - Add `--latest=false` unless this is the highest release (same rule as the Docker `latest` tag, below).
+4. Verify in a clean venv: `pip install fabrikant==X.Y.Z && fabrikant init demo`.
 
 ## The Docker `latest` tag
 
