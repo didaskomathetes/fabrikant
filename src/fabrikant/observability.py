@@ -72,7 +72,8 @@ class Event:
     state: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        """JSON-ready representation (for structured sinks and process logging)."""
+        """JSON-ready representation (for structured sinks and process logging). ``state`` is left
+        out: its secret-looking keys are not masked (see :class:`Event`), so no sink may serialize it."""
         c = self.correlation
         return {
             "ts": self.timestamp.isoformat(),
@@ -84,7 +85,6 @@ class Event:
             "session": c.session,
             "message": self.message,
             "attributes": self.attributes,
-            "state": self.state,
         }
 
 
@@ -113,15 +113,20 @@ class EvidenceFields:
     """Which fields of one run-record section carry free-text evidence (ADR 0091 stage 2).
 
     ``texts``: string fields; ``maps``: dicts carried whole (redacted recursively); ``nested``: child
-    sections (a dict or a list of dicts) with their own field set.
+    sections (a dict or a list of dicts) with their own field set; ``bare_text``: a plain string
+    section is free text too (a review finding may be a bare string, stored as its ``text``).
     """
 
     texts: tuple[str, ...] = ()
     maps: tuple[str, ...] = ()
     nested: tuple[tuple[str, EvidenceFields], ...] = ()
+    bare_text: bool = False
 
-    def project(self, section: object) -> dict | None:
-        """The evidence of ``section`` alone (list positions kept); None for a non-dict section."""
+    def project(self, section: object) -> dict | str | None:
+        """The evidence of ``section`` alone (list positions kept); a bare-text section as itself,
+        None for any other non-dict section."""
+        if self.bare_text and isinstance(section, str):
+            return section
         if not isinstance(section, dict):
             return None
         out: dict[str, Any] = {k: section[k] for k in self.texts if isinstance(section.get(k), str)}
@@ -144,8 +149,11 @@ class EvidenceFields:
         for key, fields in self.nested:
             child, part = section.get(key), evidence.get(key)
             if isinstance(child, list) and isinstance(part, list):
-                for item, item_part in zip(child, part, strict=False):
-                    fields.merge(item, item_part)
+                for i, (item, item_part) in enumerate(zip(child, part, strict=False)):
+                    if fields.bare_text and isinstance(item, str) and isinstance(item_part, str):
+                        child[i] = item_part
+                    else:
+                        fields.merge(item, item_part)
             else:
                 fields.merge(child, part)
 
@@ -153,7 +161,7 @@ class EvidenceFields:
 _REVIEW_EVIDENCE = EvidenceFields(
     texts=("summary",),
     nested=(
-        ("findings", EvidenceFields(texts=("text", "suggestion"))),
+        ("findings", EvidenceFields(texts=("text", "suggestion"), bare_text=True)),
         ("acceptance", EvidenceFields(texts=("criterion", "evidence"))),
     ),
 )
@@ -177,10 +185,11 @@ def run_record_event(record: dict) -> Event:
     """The ``run.record`` event of ``record``: its evidence as attributes, its variables as state."""
     state = {k: record[k] for k in RUN_RECORD_STATE if isinstance(record.get(k), dict)}
     correlation = Correlation(project=str(record.get("project") or ""), run_id=str(record.get("id") or ""))
+    evidence = RUN_RECORD_EVIDENCE.project(record)
     return Event(
         kind=RUN_RECORD_KIND,
         correlation=correlation,
-        attributes=RUN_RECORD_EVIDENCE.project(record) or {},
+        attributes=evidence if isinstance(evidence, dict) else {},
         state=state,
     )
 

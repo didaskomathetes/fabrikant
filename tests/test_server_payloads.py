@@ -18,6 +18,7 @@ from fabrikant import server_payloads as sp
 from fabrikant import server_streaming as ss
 from fabrikant.decisions.model import DecisionError
 from fabrikant.retry_chains import ChainState, RetryChain
+from fabrikant.secrets import MASKED_VALUE
 
 
 def _chain(**kw):
@@ -40,13 +41,23 @@ def _chain(**kw):
 
 
 def test_runs_response_legacy_list(monkeypatch):
-    monkeypatch.setattr(sp, "list_runs", lambda proj, limit: [(proj, limit)])
-    assert sp.runs_response({}) == ([(None, 50)], 200)
+    monkeypatch.setattr(sp, "list_runs", lambda proj, limit: [{"project": proj, "limit": limit}])
+    assert sp.runs_response({}) == ([{"project": None, "limit": 50}], 200)
 
 
 def test_runs_response_legacy_explicit_limit_and_project(monkeypatch):
-    monkeypatch.setattr(sp, "list_runs", lambda proj, limit: [(proj, limit)])
-    assert sp.runs_response({"project": "p", "limit": "3"}) == ([("p", 3)], 200)
+    monkeypatch.setattr(sp, "list_runs", lambda proj, limit: [{"project": proj, "limit": limit}])
+    assert sp.runs_response({"project": "p", "limit": "3"}) == ([{"project": "p", "limit": 3}], 200)
+
+
+def test_runs_response_legacy_list_masks_secret_vars(monkeypatch):
+    run = {"id": "r1", "vars": {"github_token": "ghp_x", "branch": "b"}, "queued_vars": {"api_key": "k"}}
+    monkeypatch.setattr(sp, "list_runs", lambda proj, limit: [run])
+    (masked,), code = sp.runs_response({})
+    assert code == 200
+    assert masked["vars"] == {"github_token": MASKED_VALUE, "branch": "b"}
+    assert masked["queued_vars"] == {"api_key": MASKED_VALUE}
+    assert run["vars"]["github_token"] == "ghp_x"  # the stored record is not mutated
 
 
 def test_runs_response_legacy_bad_limit(monkeypatch):

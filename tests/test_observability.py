@@ -71,7 +71,6 @@ def test_event_to_dict_carries_correlation_and_attributes():
         "session": "s1",
         "message": "done",
         "attributes": {"n": 1},
-        "state": {},
     }
 
 
@@ -198,3 +197,24 @@ def test_redact_event_redacts_secret_dict_keys_and_keeps_token_counts(known_secr
     out = redact_event(ev)
     assert out.attributes == {"call": {"[REDACTED]": 1}, "tokens": {"input": 1}, "token": secrets.MASKED_VALUE}
     assert out.state == {"[REDACTED]": "[REDACTED]"}
+
+
+def test_event_to_dict_leaves_out_state():
+    """State keeps secret-looking keys unmasked, so structured-sink serialization must not carry it."""
+    assert "state" not in Event("x", state={"github_token": "plain"}).to_dict()
+
+
+def test_redact_run_record_redacts_bare_string_findings(known_secret):
+    from fabrikant.runschema import review_findings
+    from fabrikant.runstore_sql import encode_record
+
+    record = {
+        "id": "r1",
+        "loop": "l",
+        "status": "done",
+        "steps": [{"name": "s", "review": {"findings": [f"leaks {SECRET}", {"text": "ok"}]}}],
+    }
+    redact_run_record(record)
+    assert record["steps"][0]["review"]["findings"] == ["leaks [REDACTED]", {"text": "ok"}]
+    rows = encode_record(record, "p", "r1").children[review_findings]
+    assert [r["text"] for r in rows] == ["leaks [REDACTED]", "ok"]

@@ -216,6 +216,12 @@ def test_get_run_masks_secret_keys_of_run_variables(fabrikant_url):
     run = json.loads(body)
     assert run["vars"] == {"github_token": secrets.MASKED_VALUE, "issue_number": "7"}
     assert run["queued_vars"] == {"api_key": secrets.MASKED_VALUE}
+    # The legacy list endpoint returns full records too: it masks the same way.
+    status, body, _ = _get(f"{fabrikant_url}/api/runs?project=uitest")
+    assert status == 200
+    [listed] = [r for r in json.loads(body) if r["id"] == rid]
+    assert listed["vars"]["github_token"] == secrets.MASKED_VALUE
+    assert listed["queued_vars"] == {"api_key": secrets.MASKED_VALUE}
 
 
 def test_get_run_missing(fabrikant_url):
