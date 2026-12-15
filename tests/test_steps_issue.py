@@ -11,7 +11,7 @@ from helpers import http_error
 
 from fabrikant import gitops, secrets
 from fabrikant.engine import _dispatch_step
-from fabrikant.secrets import _redact_record
+from fabrikant.observability import redact_run_record
 from fabrikant.steps import issue
 
 PROJECTS = Path(__file__).resolve().parent.parent / "projects"
@@ -244,7 +244,7 @@ def test_token_redacted_in_run_record(monkeypatch):
     secret = "ghs_supersecret_token_123"
     monkeypatch.setattr(secrets, "_env_secrets", [secret])
     record = {"steps": [{"summary": f"issue: boom {secret}", "output": secret}], "vars": {"issue_url": secret}}
-    dumped = json.dumps(_redact_record(record))
+    dumped = json.dumps(redact_run_record(record))
     assert secret not in dumped and "[REDACTED]" in dumped
 
 

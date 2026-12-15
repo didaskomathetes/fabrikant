@@ -16,6 +16,7 @@ from fabrikant.observability import (
     RunLogSink,
     log_event,
     redact_event,
+    redact_run_record,
 )
 from fabrikant.runlog import RunLogTooLarge
 
@@ -117,3 +118,42 @@ def test_run_log_sink_defaults_to_the_configured_store(monkeypatch):
     monkeypatch.setattr("fabrikant.runlog.configured_store", lambda: store)
     RunLogSink("p", "r").handle(log_event("hi", Correlation()))
     assert store.lines[0][2].endswith("] hi\n")
+
+
+def test_redact_run_record_masks_every_evidence_field(known_secret):
+    record = {
+        "id": "r1",
+        "error": f"boom {SECRET}",
+        "note": 42,  # non-string evidence fields are left alone
+        "approval": {"what": SECRET, "permissions": [SECRET, 1], "nested": {"cmd": SECRET}},
+        "vars": {"issue_body": SECRET, "count": 3},
+        "queued_vars": "not-a-dict",
+        "steps": [
+            {
+                "summary": SECRET,
+                "output": f"out {SECRET}",
+                "verify": [{"output": SECRET, "summary": SECRET}, "not-a-dict"],
+                "review": {
+                    "summary": SECRET,
+                    "findings": [{"text": SECRET, "suggestion": SECRET}],
+                    "acceptance": [{"criterion": SECRET, "evidence": SECRET}],
+                },
+            },
+            {"summary": "clean", "review": None},
+        ],
+    }
+    out = redact_run_record(record)
+    assert out is record
+    assert SECRET not in repr(record)
+    assert record["note"] == 42
+    assert record["queued_vars"] == "not-a-dict"
+    assert record["vars"]["count"] == 3
+    assert record["approval"]["permissions"][1] == 1
+    assert record["steps"][1]["summary"] == "clean"
+    assert record["steps"][0]["review"]["findings"][0]["text"] == "[REDACTED]"
+
+
+def test_redact_run_record_leaves_structure_fields(known_secret):
+    record = {"id": SECRET, "status": "done", "steps": "garbage"}
+    redact_run_record(record)
+    assert record == {"id": SECRET, "status": "done", "steps": "garbage"}

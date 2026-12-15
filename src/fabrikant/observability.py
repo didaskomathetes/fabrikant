@@ -7,6 +7,9 @@ of secret-looking attribute keys — before any sink sees it, then hands it to e
 
 Stage 1 ships one sink, :class:`RunLogSink`, which renders ``log`` events as the existing run-log
 text line (``[HH:MM:SS] message``) through the run-log port (ADR 0083), byte-identical to before.
+Stage 2: the session log is a sink (:class:`fabrikant.sessionlog.SessionLogSink`) and run-record
+evidence is redacted by the same string redaction (:func:`redact_run_record`); the per-channel
+record helpers of ``secrets.py`` are retired.
 """
 
 from __future__ import annotations
@@ -93,6 +96,65 @@ def redact_event(event: Event) -> Event:
     string attribute (recursively), values of secret-looking keys masked."""
     attributes = _redact_value(redact_secret_keys(event.attributes))
     return replace(event, message=_redact(event.message), attributes=attributes)
+
+
+@dataclass(frozen=True)
+class EvidenceFields:
+    """Which fields of one run-record section carry free-text evidence (ADR 0091 stage 2).
+
+    ``texts``: string fields; ``maps``: dicts whose values are redacted (recursively);
+    ``nested``: child sections (a dict or a list of dicts) with their own field set.
+    """
+
+    texts: tuple[str, ...] = ()
+    maps: tuple[str, ...] = ()
+    nested: tuple[tuple[str, EvidenceFields], ...] = ()
+
+    def redact(self, section: object) -> None:
+        """Redact the evidence fields of ``section`` in place (non-dict sections are left alone)."""
+        if not isinstance(section, dict):
+            return
+        for key in self.texts:
+            if isinstance(section.get(key), str):
+                section[key] = _redact(section[key])
+        for key in self.maps:
+            values = section.get(key)
+            if isinstance(values, dict):
+                section[key] = {k: _redact_value(v) for k, v in values.items()}
+        for key, fields in self.nested:
+            child = section.get(key)
+            for item in child if isinstance(child, list) else [child]:
+                fields.redact(item)
+
+
+_REVIEW_EVIDENCE = EvidenceFields(
+    texts=("summary",),
+    nested=(
+        ("findings", EvidenceFields(texts=("text", "suggestion"))),
+        ("acceptance", EvidenceFields(texts=("criterion", "evidence"))),
+    ),
+)
+_STEP_EVIDENCE = EvidenceFields(
+    texts=("summary", "output"),
+    nested=(("verify", EvidenceFields(texts=("output", "summary"))), ("review", _REVIEW_EVIDENCE)),
+)
+#: Evidence fields of a run record: free texts of steps (incl. verify checks and reviews), the
+#: run's error/note, the approval context and the run/queued variables. Ids, statuses and
+#: timestamps are structure, not evidence. Secret-*key* masking is deliberately not applied:
+#: ``queued_vars`` are read back to start the run, a masked value would break it.
+RUN_RECORD_EVIDENCE = EvidenceFields(
+    texts=("error", "note"),
+    maps=("approval", "vars", "queued_vars"),
+    nested=(("steps", _STEP_EVIDENCE),),
+)
+
+
+def redact_run_record(record: dict) -> dict:
+    """Mask known secret values in the evidence fields of ``record`` in place before it is stored
+    (the record is UI-readable via ``/api/run/{id}``); returns it. Same string redaction as
+    :func:`redact_event`."""
+    RUN_RECORD_EVIDENCE.redact(record)
+    return record
 
 
 class EventSink(Protocol):

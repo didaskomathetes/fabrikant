@@ -196,7 +196,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         return failed(msg, kind, exit_code=1, output="", reason="sandbox")
     # Secret redaction (defense in depth): stdout/stderr can contain secrets
     # (e.g. if the command echoes an env value). The step masks output/summary itself;
-    # the engine additionally masks at record write (secrets._redact_record).
+    # the engine additionally masks at record write (observability.redact_run_record).
     # Verdict line (`::fabrikant-verdict::<word>`) is metadata, not output: out of output/summary.
     stdout, verdict = split_verdict(p.stdout or "")
     # Issue lines (`::fabrikant-issue::<url or #N>`, stdout only) are metadata too: out of output/summary;

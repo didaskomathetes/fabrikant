@@ -118,66 +118,6 @@ def _redact(s: str) -> str:
     return s
 
 
-def _redact_fields(entry: object, keys: tuple[str, ...]) -> None:
-    """Mask the string values of ``keys`` in place (non-dicts and non-strings are left alone)."""
-    if isinstance(entry, dict):
-        for k in keys:
-            if isinstance(entry.get(k), str):
-                entry[k] = _redact(entry[k])
-
-
-def _redact_review(review: object) -> None:
-    """Mask the free texts of a step's ``review``: reviewers quote the diff they judge."""
-    if not isinstance(review, dict):
-        return
-    _redact_fields(review, ("summary",))
-    for finding in review.get("findings") or []:
-        _redact_fields(finding, ("text", "suggestion"))
-    for check in review.get("acceptance") or []:
-        _redact_fields(check, ("criterion", "evidence"))
-
-
-def _redact_record(record: dict) -> dict:
-    """Mask secrets in record fields BEFORE the record is written as JSON
-    (run JSON is readable in the UI via /api/run/{id} — must carry no token)."""
-    for s in record.get("steps", []):
-        for k in ("summary", "output"):
-            if s.get(k):
-                s[k] = _redact(s[k])
-        # Nested verify checks: per-check output is its own data path
-        # (e.g. shell output with secrets) — must be masked too.
-        for v in s.get("verify") or []:
-            for k in ("output", "summary"):
-                if v.get(k):
-                    v[k] = _redact(v[k])
-        _redact_review(s.get("review"))
-    for k in ("error", "note"):
-        if record.get(k):
-            record[k] = _redact(record[k])
-    # Approval context (what/permissions/issue): mask string values so no
-    # secret (e.g. from step.permissions or a cmd) ends up in the UI-readable
-    # JSON.
-    appr = record.get("approval")
-    if isinstance(appr, dict):
-        for k, v in appr.items():
-            if isinstance(v, str):
-                appr[k] = _redact(v)
-            elif isinstance(v, list):
-                appr[k] = [_redact(x) if isinstance(x, str) else x for x in v]
-    # Run variables (record['vars']) and queued trigger variables
-    # (record['queued_vars']): mask string values — variables can carry secrets
-    # (e.g. spec env values, or a registered secret inside an untrusted trigger
-    # payload such as issue_body), and the record is readable in the UI via
-    # /api/run/{id} already while the run is still queued.
-    for key in ("vars", "queued_vars"):
-        vars_ = record.get(key)
-        if isinstance(vars_, dict):
-            for k, v in vars_.items():
-                if isinstance(v, str):
-                    vars_[k] = _redact(v)
-    return record
-
-
 REDACTED = "[REDACTED]"
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
 # value-based `_redact`. Order matters: private-key blocks first.

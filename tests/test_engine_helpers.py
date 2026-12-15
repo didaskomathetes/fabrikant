@@ -11,12 +11,12 @@ from fabrikant import engine
 def test_persist_redacts(runs_dir, monkeypatch):
     engine.STORE.create("p", "r2", {"id": "r2", "loop": "l", "status": "running", "note": "secret"})
 
-    # Redaction passiert im Store (runstore_sql._redact_record) — dort patchen, nicht in engine.
-    # In-place, wie der echte `_redact_record` (der Return-Wert wird ignoriert).
+    # Redaction passiert im Store (runstore_sql.redact_run_record) — dort patchen, nicht in engine.
+    # In-place, wie der echte `redact_run_record` (der Return-Wert wird ignoriert).
     def _fake_redact(r):
         r["note"] = "***"
 
-    monkeypatch.setattr("fabrikant.runstore_sql._redact_record", _fake_redact)
+    monkeypatch.setattr("fabrikant.runstore_sql.redact_run_record", _fake_redact)
     engine._persist("p", "r2", {"id": "r2", "loop": "l", "status": "running", "note": "secret"})
     assert stored_run("r2", "p")["note"] == "***"
 

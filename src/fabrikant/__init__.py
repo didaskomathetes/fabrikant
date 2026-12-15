@@ -32,9 +32,10 @@ from .chat import _chat, _chat_alert_test, _chat_resume, _chat_start_run
 from .config import now_id, utcnow
 from .engine import _get_run_pool, _safe_run, _WorkerPool, run_loop
 from .launcher import InProcessLauncher, RunLauncher, create_launcher
+from .observability import redact_run_record
 from .runs import claim_run, get_run, get_run_log, list_runs, runs_dir_for
 from .scheduler import Scheduler, cron_matches
-from .secrets import _redact, _redact_record
+from .secrets import _redact
 from .server import FabrikantHandler, serve
 from .specs import _validate_spec, load_projects, load_spec, spec_path
 from .steps import _SCHEMA_TYPES, _notify, _validate_schema
@@ -65,7 +66,7 @@ __all__ = [
     "_get_run_pool",
     "_notify",
     "_redact",
-    "_redact_record",
+    "redact_run_record",
     "_safe_run",
     "_validate_schema",
     "_validate_spec",

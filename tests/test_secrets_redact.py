@@ -1,4 +1,4 @@
-"""Secret-Masking: _redact_record deckt auch nested verify-Output ab.
+"""Secret-Masking: redact_run_record deckt auch nested verify-Output ab.
 
 Regressionstest für das Review-Finding: verify[].output war ein ungefilterter
 Datapfad in die Run-JSON (per /api/run/{id} im UI lesbar — darf kein Token tragen).
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from fabrikant import secrets
+from fabrikant import observability, secrets
 
 SECRET = "sk-SECRET-XYZ999"
 
@@ -37,7 +37,7 @@ def test_verify_output_is_redacted(secret_env):
             }
         ],
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["steps"][0]["verify"][1]["output"]
     assert "[REDACTED]" in out["steps"][0]["summary"]
@@ -47,7 +47,7 @@ def test_verify_output_is_redacted(secret_env):
 
 def test_verify_without_key_is_noop(secret_env):
     rec = {"id": "t", "steps": [{"name": "s", "type": "shell", "summary": "ok"}]}
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert out["steps"][0]["summary"] == "ok"
 
 
@@ -62,7 +62,7 @@ def test_usage_key_survives_redaction(secret_env):
             }
         ]
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert out["steps"][0]["usage"]["total_tokens"] == 3
 
 
@@ -79,7 +79,7 @@ def test_approval_context_is_redacted(secret_env):
             "tier": 2,
         },
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["approval"]["what"]
     assert "[REDACTED]" in out["approval"]["permissions"][1]
@@ -99,7 +99,7 @@ def test_run_vars_are_redacted(secret_env):
             "label": "ready to develop",
         },
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["vars"]["token"]
     # saubere Werte bleiben unangetastet
@@ -119,7 +119,7 @@ def test_queued_vars_are_redacted(secret_env):
             "alert_text": f"hilfe {SECRET}",
         },
     }
-    out = secrets._redact_record(rec)
+    out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["queued_vars"]["issue_body"]
     assert "[REDACTED]" in out["queued_vars"]["alert_text"]
