@@ -152,7 +152,9 @@ ignore = [
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
-addopts = "-q"
+# A plain `pytest` skips the slow tiers (browser, perf); a later `-m` on the command line replaces this one, so CI and
+# `pytest -m browser` / `-m perf` are unchanged.
+addopts = "-q -m \"not browser and not perf\""
 markers = [
     "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
     "docker: integration tests with a real agent container; skipped without FABRIKANT_TEST_SANDBOX_IMAGE",

@@ -9,7 +9,7 @@ In short:
 
 - Open an issue or discussion before large changes; significant design decisions are recorded as ADRs in
   [docs/adr/](docs/adr/README.md).
-- Keep changes small and tested (`scripts/lint.sh` and `pytest` must pass; the coverage gate is 90%).
+- Keep changes small and tested (`scripts/lint.sh` and `pytest` must pass; the coverage gate is 90%). A plain `pytest` skips the slow `browser` and `perf` tiers; run them with `pytest -m browser` / `pytest -m perf` (CI does).
 - Parts of the reference docs are [generated](docs/development.md#generated-reference-tables); don't edit them by hand.
 - Write docs, comments, commit messages and PR descriptions in English.
 - Commit subjects and PR titles follow [Conventional Commits](https://www.conventionalcommits.org/)
