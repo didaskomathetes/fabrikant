@@ -41,6 +41,21 @@ After `pip install` of the package (same environment as fabrikant), `type: greet
 schema or `needs_worktree`), `ok`, `failed`, `FailureKind`, `substitute`. Plugins cannot override built-in
 step types, and a plugin that fails to import is logged and skipped.
 
+A step that creates, labels, closes or merges issues or pull requests can tell the [flow map](flow-map.md) so
+(ADR 0092): pass `flow_effects=` to `register_step`, a function `(step) -> [Effect]`. Without it the step adds no
+edges to the map. `Effect`, `EffectOp` and `ItemKind` live in `fabrikant.flowmap`; they are not part of
+`fabrikant.sdk` yet, so they carry no semantic versioning promise.
+
+```python
+from fabrikant.flowmap import Effect, EffectOp, ItemKind
+
+register_step(
+    "jira_sync",
+    jira_sync,
+    flow_effects=lambda step: [Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",))],
+)
+```
+
 ## Custom hosting providers
 
 A package adds a code host by subclassing `fabrikant.hosting.BaseProvider` and exposing a factory

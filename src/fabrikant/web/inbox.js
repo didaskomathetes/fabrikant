@@ -101,10 +101,12 @@ function applyRoute() {
   memoryView.route = mr;
   inbox.actionError = "";
   const dashRoute = parseDashRoute(location.hash);
-  const projectView = !r && !mr && !dashRoute;
+  const flowRoute = parseFlowRoute(location.hash);
+  const projectView = !r && !mr && !dashRoute && !flowRoute;
   $("#inbox").classList.toggle("hidden", !r);
   $("#memory").classList.toggle("hidden", !mr);
   $("#dashboard").classList.toggle("hidden", !dashRoute);
+  $("#flow").classList.toggle("hidden", !flowRoute);
   $("#projects").classList.toggle("hidden", !projectView);
   $("#detail").classList.toggle("hidden", !projectView);
   $("#navprojects").classList.toggle("active", projectView);
@@ -114,6 +116,8 @@ function applyRoute() {
   if (mr) loadMemoryRoute(mr);
   if (dashRoute) openDashboard(dashRoute);
   else closeDashboard();
+  if (flowRoute) void openFlow(flowRoute);
+  else closeFlow();
   if (!r) return;
   if (r.id) {
     void loadInboxDetail(r);

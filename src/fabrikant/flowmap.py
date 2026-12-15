@@ -1,0 +1,649 @@
+"""Flow map: how work items travel between a project's loops (ADR 0092).
+
+Pure analysis of an **expanded** spec: no I/O, no code host. A *producer* step changes a work item (an issue or a
+pull request) — creates it, labels it, closes or merges it; a *consumer* trigger (``on_issue``/``on_pr``) accepts work
+items by label and state. A flow edge joins a producer's loop to a consumer's loop when the state the step leaves
+behind passes the consumer's filter, in the same repository.
+
+Labels are tracked per loop along its steps (decision 2): the item a loop was started for carries its trigger's
+labels, a created item carries exactly its ``create`` labels, and every ``label`` step adds and removes. Steps declare
+their effects (:func:`step_effects`); effects of ``shell``/``agent`` steps and packaged helpers are not declared and
+therefore not on the map.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from typing import Any
+
+from .steps.pr import normalize_labels
+
+#: The run variable naming the issue a loop works on (set by ``on_issue`` and by ``issue create``).
+ISSUE_VAR = "issue_number"
+#: The run variable naming the pull request a loop works on (set by ``on_pr`` and by the ``pr`` step).
+PR_VAR = "pr_number"
+#: ``on_pr``'s default ``states`` (docs/triggers.md).
+DEFAULT_PR_STATES = ("open",)
+#: The ``on_pr`` state that also covers merged pull requests.
+CLOSED_STATE = "closed"
+#: Trigger types that start a loop for a work item.
+ITEM_TRIGGERS = {"on_issue": "issue", "on_pr": "pr"}
+#: Step types that hand the run to a person rather than to a loop (besides any step with ``approval: true``).
+GATE_STEP_TYPES = frozenset({"human_gate", "escalation"})
+#: Ids of the shared exit nodes.
+HUMAN_NODE = "exit:human"
+MERGED_NODE = "exit:merged"
+
+_VAR_REF_RE = re.compile(r"^\{(\w+)\}$")
+_PLACEHOLDER_RE = re.compile(r"\{\w+\}")
+
+
+class ItemKind(StrEnum):
+    """What a work item is."""
+
+    ISSUE = "issue"
+    PR = "pr"
+
+
+class ItemState(StrEnum):
+    """The state a producer leaves a work item in."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+    MERGED = "merged"
+
+
+class EffectOp(StrEnum):
+    """What a step does to a work item, or to the run."""
+
+    CREATE = "create"
+    LABEL = "label"
+    CLOSE = "close"
+    MERGE = "merge"
+    ROUTE = "route"
+
+
+class Certainty(StrEnum):
+    """How sure a flow edge is (decision 2)."""
+
+    CERTAIN = "certain"
+    POSSIBLE = "possible"
+
+
+class NodeKind(StrEnum):
+    """Kinds of node on the map."""
+
+    LOOP = "loop"
+    ENTRY = "entry"  # a trigger that is not fed by a work item (manual, cron, webhook, …)
+    EXTERNAL = "external"  # an item trigger no loop of the project feeds for certain
+    HUMAN = "human"
+    MERGED = "merged"
+
+
+class EdgeKind(StrEnum):
+    """Kinds of edge on the map."""
+
+    HANDOFF = "handoff"  # a work item from a producer step to a consumer trigger
+    ROUTE = "route"  # alert_route: run to run, no work item
+    ENTRY = "entry"
+    GATE = "gate"
+    MERGE = "merge"
+
+
+# ---------------------------------------------------------------- step effects
+
+
+@dataclass(frozen=True)
+class Effect:
+    """One declared effect of a step on a work item.
+
+    ``target`` names the run variable holding the item (``issue_number``, ``pr_number``, an ``emit`` name); empty when
+    the step names a literal number (an item the map cannot follow). ``maybe`` are labels the item may get without the
+    spec saying which (``inherit_labels``). ``routes`` (``ROUTE`` only) are ``(category, loop)`` pairs."""
+
+    op: EffectOp
+    item: ItemKind | None = None
+    target: str = ""
+    labels: tuple[str, ...] = ()
+    remove: tuple[str, ...] = ()
+    maybe: tuple[str, ...] = ()
+    routes: tuple[tuple[str, str], ...] = ()
+
+
+def _labels(value: object) -> tuple[str, ...]:
+    """A spec label field (list or ``"a,b"``) as a tuple, without empties and duplicates."""
+    if value is None:
+        return ()
+    items: Iterable[object] = (
+        value.split(",") if isinstance(value, str) else value if isinstance(value, list) else [value]
+    )
+    return tuple(normalize_labels(items))
+
+
+def _item_ref(number: object, default_var: str = ISSUE_VAR) -> tuple[ItemKind, str]:
+    """The item an ``issue`` step's ``number`` names: ``{pr_number}`` is the run's PR, ``{x}`` the issue in ``x``,
+    no number the default variable, a literal number an item the map cannot follow (empty target)."""
+    if number in (None, ""):
+        return ItemKind.ISSUE, default_var
+    m = _VAR_REF_RE.match(str(number).strip())
+    if not m:
+        return ItemKind.ISSUE, ""
+    var = m.group(1)
+    return (ItemKind.PR if var == PR_VAR else ItemKind.ISSUE), var
+
+
+def _issue_effects(step: Mapping[str, Any]) -> list[Effect]:
+    action = step.get("action")
+    if action == "create":
+        return [
+            Effect(
+                EffectOp.CREATE,
+                ItemKind.ISSUE,
+                str(step.get("emit") or ISSUE_VAR),
+                _labels(step.get("labels")),
+                maybe=_labels(step.get("inherit_labels")),
+            )
+        ]
+    if action not in ("label", "close"):
+        return []
+    kind, target = _item_ref(step.get("number"))
+    if action == "close":
+        return [Effect(EffectOp.CLOSE, kind, target)]
+    return [Effect(EffectOp.LABEL, kind, target, _labels(step.get("labels")), _labels(step.get("remove_labels")))]
+
+
+def _pr_effects(step: Mapping[str, Any]) -> list[Effect]:
+    return [Effect(EffectOp.CREATE, ItemKind.PR, PR_VAR, _labels(step.get("labels")))]
+
+
+def _pr_merge_effects(step: Mapping[str, Any]) -> list[Effect]:
+    _, target = _item_ref(step.get("pr"), PR_VAR)
+    return [Effect(EffectOp.MERGE, ItemKind.PR, target)]
+
+
+def _alert_route_effects(step: Mapping[str, Any]) -> list[Effect]:
+    raw = step.get("routes")
+    routes: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    pairs = [(str(cat), str(loop)) for cat, loop in routes.items() if loop and loop != "none"]
+    fallback = step.get("fallback")
+    if fallback and fallback != "none":
+        pairs.append(("*", str(fallback)))
+    return [Effect(EffectOp.ROUTE, routes=tuple(pairs))] if pairs else []
+
+
+#: Built-in step types with declared effects (decision 1). The others change no work item the map can see.
+EffectsFn = Callable[[Mapping[str, Any]], list[Effect]]
+BUILTIN_EFFECTS: dict[str, EffectsFn] = {
+    "issue": _issue_effects,
+    "pr": _pr_effects,
+    "pr_merge": _pr_merge_effects,
+    "alert_route": _alert_route_effects,
+}
+
+
+def step_effects(step: Mapping[str, Any]) -> list[Effect]:
+    """The declared effects of ``step``: a built-in's, a plugin's ``flow_effects`` (ADR 0069), else none."""
+    stype = str(step.get("type") or "")
+    fn = BUILTIN_EFFECTS.get(stype)
+    if fn is None:
+        from .steps.registry import get_step  # local: the registry loads entry points
+
+        plugin = get_step(stype)
+        fn = plugin.flow_effects if plugin else None
+    return fn(step) if fn else []
+
+
+def is_gate(step: Mapping[str, Any]) -> bool:
+    """Whether ``step`` hands the run to a person (``approval: true``, ``human_gate``, ``escalation``)."""
+    return step.get("approval") is True or step.get("type") in GATE_STEP_TYPES
+
+
+# ---------------------------------------------------------------- producers and consumers
+
+
+@dataclass(frozen=True)
+class Consumer:
+    """A trigger that starts a loop for a work item."""
+
+    loop: str
+    trigger: int
+    item: ItemKind
+    repo: str
+    labels: frozenset[str]
+    exclude: frozenset[str]
+    states: frozenset[str]
+
+    def accepts_state(self, state: ItemState) -> bool:
+        if self.item is ItemKind.ISSUE:
+            return state is ItemState.OPEN  # on_issue sees open issues only
+        return (CLOSED_STATE if state is not ItemState.OPEN else state.value) in self.states
+
+
+@dataclass(frozen=True)
+class Handoff:
+    """The state a producer step leaves a work item in.
+
+    ``known``: labels the item surely has; ``maybe``: labels it may have (``inherit_labels``); ``complete``: no other
+    labels are possible (an item this loop created). ``wildcard``: this step sets labels from a runtime variable."""
+
+    loop: str
+    step: int
+    item: ItemKind
+    repo: str
+    known: frozenset[str]
+    added: frozenset[str] = frozenset()
+    removed: frozenset[str] = frozenset()
+    maybe: frozenset[str] = frozenset()
+    state: ItemState = ItemState.OPEN
+    new: bool = False
+    complete: bool = False
+    wildcard: bool = False
+
+    def match(self, consumer: Consumer) -> Certainty | None:
+        """Whether this hand-off starts ``consumer``, and how sure that is (decision 2)."""
+        if consumer.item is not self.item or consumer.repo != self.repo or not consumer.accepts_state(self.state):
+            return None
+        if consumer.exclude & self.known:
+            return None
+        # The step must change something the consumer looks at: a new item, a required label, an excluded label
+        # taken away, a state change. A step that leaves the filter's inputs untouched starts nothing.
+        concrete = (
+            self.new
+            or bool(self.added & consumer.labels)
+            or bool(self.removed & consumer.exclude)
+            or self.state is not ItemState.OPEN
+        )
+        missing = consumer.labels - self.known
+        if not missing:
+            return Certainty.CERTAIN if concrete else None
+        if self.wildcard or missing <= self.maybe:
+            return Certainty.POSSIBLE
+        # An item the loop did not create may carry the missing labels already.
+        if concrete and not self.complete and not self.new:
+            return Certainty.POSSIBLE
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item": self.item.value,
+            "state": self.state.value,
+            "new": self.new,
+            "labels": sorted(self.known),
+            "maybe": sorted(self.maybe),
+            "added": sorted(self.added),
+            "removed": sorted(self.removed),
+            "wildcard": self.wildcard,
+        }
+
+
+@dataclass(frozen=True)
+class _Tracked:
+    """A work item as a loop sees it while its steps run (see :class:`Handoff` for the fields)."""
+
+    item: ItemKind
+    known: frozenset[str] = frozenset()
+    maybe: frozenset[str] = frozenset()
+    complete: bool = False
+
+
+def _repo(raw: object, default: str) -> str:
+    return (str(raw or "") or default).strip().lower()
+
+
+def _split_placeholders(labels: Iterable[str]) -> tuple[frozenset[str], bool]:
+    """Literal labels, and whether any label is set from a runtime variable (``{label}``)."""
+    literal = frozenset(lab for lab in labels if not _PLACEHOLDER_RE.search(lab))
+    return literal, len(literal) != len(set(labels))
+
+
+def consumers_of(loop: str, ldef: Mapping[str, Any], default_repo: str) -> list[Consumer]:
+    """The item triggers of ``loop``."""
+    out = []
+    for i, trig in enumerate(ldef.get("triggers") or []):
+        kind = ITEM_TRIGGERS.get(str(trig.get("type")))
+        if kind is None:
+            continue
+        states = _labels(trig.get("states")) or DEFAULT_PR_STATES
+        out.append(
+            Consumer(
+                loop,
+                i,
+                ItemKind(kind),
+                _repo(trig.get("repo"), default_repo),
+                frozenset(_labels(trig.get("labels"))),
+                frozenset(_labels(trig.get("exclude_labels"))),
+                frozenset(states),
+            )
+        )
+    return out
+
+
+def _initial_items(consumers: list[Consumer]) -> dict[str, _Tracked]:
+    """The item a loop was started for: the labels every one of its triggers of that kind requires."""
+    items: dict[str, _Tracked] = {}
+    for kind, var in ((ItemKind.ISSUE, ISSUE_VAR), (ItemKind.PR, PR_VAR)):
+        label_sets = [c.labels for c in consumers if c.item is kind]
+        if label_sets:
+            items[var] = _Tracked(kind, frozenset.intersection(*label_sets))
+    return items
+
+
+def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, repo: str) -> Handoff:
+    """Apply ``effect`` (not ``ROUTE``) to the loop's tracked items; the hand-off it makes."""
+    kind = effect.item or ItemKind.ISSUE
+    added, wildcard = _split_placeholders(effect.labels)
+    if effect.op is EffectOp.CREATE:
+        maybe, _ = _split_placeholders(effect.maybe)
+        tracked = _Tracked(kind, added, maybe, complete=not wildcard)
+        items[effect.target] = tracked
+        return Handoff(
+            loop, index, kind, repo, added, added, maybe=maybe, new=True, complete=tracked.complete, wildcard=wildcard
+        )
+    tracked = items.get(effect.target) if effect.target else None
+    if tracked is None or tracked.item is not kind:
+        tracked = _Tracked(kind)  # an item the loop did not start or create: other labels unknown
+    if effect.op is EffectOp.LABEL:
+        removed = frozenset(effect.remove)
+        tracked = _Tracked(
+            kind, (tracked.known | added) - removed, tracked.maybe - removed, tracked.complete and not wildcard
+        )
+        if effect.target:
+            items[effect.target] = tracked
+        return Handoff(
+            loop,
+            index,
+            kind,
+            repo,
+            tracked.known,
+            added,
+            removed,
+            tracked.maybe,
+            complete=tracked.complete,
+            wildcard=wildcard,
+        )
+    state = ItemState.MERGED if effect.op is EffectOp.MERGE else ItemState.CLOSED
+    return Handoff(loop, index, kind, repo, tracked.known, maybe=tracked.maybe, state=state, complete=tracked.complete)
+
+
+# ---------------------------------------------------------------- the map
+
+
+@dataclass(frozen=True)
+class StepInfo:
+    """A step as the drill-down shows it."""
+
+    index: int
+    type: str
+    name: str
+    gate: bool
+    handoffs: tuple[Handoff, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "type": self.type,
+            "name": self.name,
+            "gate": self.gate,
+            "handoffs": [h.to_dict() for h in self.handoffs],
+        }
+
+
+@dataclass
+class FlowNode:
+    """A node of the map. ``detail`` carries what the focus panel shows (loop: description, triggers, steps)."""
+
+    id: str
+    kind: NodeKind
+    label: str
+    loop: str = ""
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "kind": self.kind.value, "label": self.label, "loop": self.loop, **self.detail}
+
+
+@dataclass(frozen=True)
+class FlowEdge:
+    """An edge of the map. Hand-off edges are keyed by producer step and consumer trigger (decision 7)."""
+
+    id: str
+    source: str
+    target: str
+    kind: EdgeKind
+    certainty: Certainty = Certainty.CERTAIN
+    step: int | None = None
+    trigger: int | None = None
+    handoff: Handoff | None = None
+    label: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "target": self.target,
+            "kind": self.kind.value,
+            "certainty": self.certainty.value,
+            "step": self.step,
+            "trigger": self.trigger,
+            "handoff": self.handoff.to_dict() if self.handoff else None,
+            "label": self.label,
+        }
+
+
+@dataclass
+class FlowMap:
+    """The flow map of one project."""
+
+    project: str
+    nodes: dict[str, FlowNode] = field(default_factory=dict)
+    edges: list[FlowEdge] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project": self.project,
+            "nodes": [n.to_dict() for n in self.nodes.values()],
+            "edges": [e.to_dict() for e in self.edges],
+        }
+
+
+def loop_node_id(loop: str) -> str:
+    return f"loop:{loop}"
+
+
+def _trigger_summary(trig: Mapping[str, Any]) -> dict[str, Any]:
+    keys = ("type", "cron", "labels", "exclude_labels", "states", "repo", "glob", "source", "channels")
+    return {k: trig[k] for k in keys if trig.get(k) not in (None, "", [])}
+
+
+def _entry_edges(fmap: FlowMap, loop: str, ldef: Mapping[str, Any]) -> None:
+    for i, trig in enumerate(ldef.get("triggers") or []):
+        if str(trig.get("type")) in ITEM_TRIGGERS:
+            continue
+        nid = f"entry:{loop}:{i}"
+        fmap.nodes[nid] = FlowNode(
+            nid, NodeKind.ENTRY, str(trig.get("type") or "?"), loop, {"trigger": _trigger_summary(trig)}
+        )
+        fmap.edges.append(FlowEdge(f"{nid}->{loop}", nid, loop_node_id(loop), EdgeKind.ENTRY, trigger=i))
+
+
+def _walk_steps(
+    fmap: FlowMap, loop: str, ldef: Mapping[str, Any], consumers: list[Consumer], repo: str
+) -> tuple[list[StepInfo], list[Handoff]]:
+    """Run the label analysis over ``loop``'s steps: the drill-down steps, the hand-offs, and gate/route/merge edges."""
+    items = _initial_items(consumers)
+    steps: list[StepInfo] = []
+    handoffs: list[Handoff] = []
+    src = loop_node_id(loop)
+    for i, step in enumerate(ldef.get("steps") or []):
+        if not isinstance(step, Mapping):
+            continue
+        made: list[Handoff] = []
+        step_repo = _repo(step.get("repo"), repo)
+        for effect in step_effects(step):
+            if effect.op is EffectOp.ROUTE:
+                for cat, target in effect.routes:
+                    fmap.edges.append(
+                        FlowEdge(
+                            f"{loop}#{i}~{cat}->{target}",
+                            src,
+                            loop_node_id(target),
+                            EdgeKind.ROUTE,
+                            Certainty.POSSIBLE,
+                            step=i,
+                            label=cat,
+                        )
+                    )
+                continue
+            h = _apply(effect, items, loop, i, step_repo)
+            made.append(h)
+            if h.state is ItemState.MERGED:
+                fmap.edges.append(FlowEdge(f"{loop}#{i}->{MERGED_NODE}", src, MERGED_NODE, EdgeKind.MERGE, step=i))
+        gate = is_gate(step)
+        if gate:
+            fmap.edges.append(
+                FlowEdge(
+                    f"{loop}#{i}->{HUMAN_NODE}", src, HUMAN_NODE, EdgeKind.GATE, step=i, label=str(step.get("type"))
+                )
+            )
+        steps.append(StepInfo(i, str(step.get("type") or "?"), str(step.get("name") or ""), gate, tuple(made)))
+        handoffs += made
+    return steps, handoffs
+
+
+def build_flow_map(spec: Mapping[str, Any]) -> FlowMap:
+    """The flow map of an **expanded** spec (templates inlined, relay loops generated)."""
+    project = str(spec.get("name") or "")
+    default_repo = _repo(spec.get("github"), "")
+    loops = {n: d for n, d in (spec.get("loops") or {}).items() if isinstance(d, Mapping)}
+    fmap = FlowMap(project)
+    consumers = {n: consumers_of(n, d, default_repo) for n, d in loops.items()}
+    handoffs: list[Handoff] = []
+    for name, ldef in loops.items():
+        steps, made = _walk_steps(fmap, name, ldef, consumers[name], default_repo)
+        handoffs += made
+        fmap.nodes[loop_node_id(name)] = FlowNode(
+            loop_node_id(name),
+            NodeKind.LOOP,
+            name,
+            name,
+            {
+                "description": str(ldef.get("description") or ""),
+                "triggers": [_trigger_summary(t) for t in ldef.get("triggers") or []],
+                "steps": [s.to_dict() for s in steps],
+            },
+        )
+        _entry_edges(fmap, name, ldef)
+    _handoff_edges(fmap, handoffs, [c for cs in consumers.values() for c in cs])
+    _exit_nodes(fmap)
+    return fmap
+
+
+def _handoff_edges(fmap: FlowMap, handoffs: list[Handoff], consumers: list[Consumer]) -> None:
+    """Hand-off edges, and an external entry for every consumer no hand-off feeds for certain (decision 3)."""
+    fed: set[tuple[str, int]] = set()
+    for h in handoffs:
+        for c in consumers:
+            certainty = h.match(c)
+            if certainty is None:
+                continue
+            if certainty is Certainty.CERTAIN:
+                fed.add((c.loop, c.trigger))
+            fmap.edges.append(
+                FlowEdge(
+                    f"{h.loop}#{h.step}->{c.loop}@{c.trigger}",
+                    loop_node_id(h.loop),
+                    loop_node_id(c.loop),
+                    EdgeKind.HANDOFF,
+                    certainty,
+                    step=h.step,
+                    trigger=c.trigger,
+                    handoff=h,
+                )
+            )
+    for c in consumers:
+        if (c.loop, c.trigger) in fed:
+            continue
+        nid = f"external:{c.loop}:{c.trigger}"
+        detail = {"item": c.item.value, "labels": sorted(c.labels), "exclude": sorted(c.exclude), "repo": c.repo}
+        fmap.nodes[nid] = FlowNode(nid, NodeKind.EXTERNAL, c.item.value, c.loop, detail)
+        fmap.edges.append(FlowEdge(f"{nid}->{c.loop}", nid, loop_node_id(c.loop), EdgeKind.ENTRY, trigger=c.trigger))
+
+
+def _exit_nodes(fmap: FlowMap) -> None:
+    """The shared exit nodes, when an edge leads there; route edges to unknown loops are dropped."""
+    targets = {e.target for e in fmap.edges}
+    if HUMAN_NODE in targets:
+        fmap.nodes[HUMAN_NODE] = FlowNode(HUMAN_NODE, NodeKind.HUMAN, "human")
+    if MERGED_NODE in targets:
+        fmap.nodes[MERGED_NODE] = FlowNode(MERGED_NODE, NodeKind.MERGED, "merged")
+    fmap.edges = [e for e in fmap.edges if e.target in fmap.nodes and e.source in fmap.nodes]
+
+
+# ---------------------------------------------------------------- memories (decision 6)
+
+#: Tag form of an issue reference (tags cannot hold ``#``, ADR 0079).
+ISSUE_TAG_RE = re.compile(r"^issue:(\d+)$")
+#: An ``epic`` scope value naming an issue: ``#123`` or ``owner/repo#123``.
+ISSUE_SCOPE_RE = re.compile(r"^(?:([\w.-]+/[\w.-]+))?#(\d+)$")
+
+
+class MemoryLink(StrEnum):
+    """How a memory is attached: a scope binds it, a tag mentions."""
+
+    SCOPE = "scope"
+    TAG = "tag"
+
+
+@dataclass(frozen=True)
+class AttachedMemory:
+    """A memory on the map: what the focus panel lists (never the body)."""
+
+    memory_id: str
+    kind: str
+    title: str
+    link: MemoryLink
+    issue: str = ""  # "owner/repo#123" for memories about an issue
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {"memory_id": self.memory_id, "kind": self.kind, "title": self.title, "link": self.link.value}
+        if self.issue:
+            d["issue"] = self.issue
+        return d
+
+
+@dataclass
+class MemoryAttachments:
+    """Memories by loop, and memories about issues."""
+
+    loops: dict[str, list[AttachedMemory]] = field(default_factory=dict)
+    issues: list[AttachedMemory] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "loops": {k: [m.to_dict() for m in v] for k, v in self.loops.items()},
+            "issues": [m.to_dict() for m in self.issues],
+        }
+
+
+def attach_memories(memories: Iterable[Any], loops: Iterable[str], repo: str) -> MemoryAttachments:
+    """Attach active memories (``MemoryVersion``) to loops by ``loop`` scope and to issues by ``epic`` scope or an
+    ``issue:<n>`` tag; ``repo`` is the project's repository for references without one."""
+    known = set(loops)
+    out = MemoryAttachments()
+    for mem in memories:
+        content = mem.content
+        base = AttachedMemory(mem.memory_id, content.kind, content.title, MemoryLink.SCOPE)
+        issues: dict[str, MemoryLink] = {}
+        for scope in content.scopes:
+            if scope.type == "loop" and scope.value in known:
+                out.loops.setdefault(scope.value, []).append(base)
+            elif scope.type == "epic" and (m := ISSUE_SCOPE_RE.match(scope.value)):
+                issues[f"{(m.group(1) or repo).lower()}#{m.group(2)}"] = MemoryLink.SCOPE
+        for tag in content.tags:
+            if m := ISSUE_TAG_RE.match(tag):
+                issues.setdefault(f"{repo}#{m.group(1)}", MemoryLink.TAG)
+        out.issues += [replace(base, link=link, issue=ref) for ref, link in issues.items()]
+    return out

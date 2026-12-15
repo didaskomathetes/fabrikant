@@ -177,8 +177,9 @@ button.run {
 }
 button.run:hover { filter: brightness(1.1); }
 button.run:disabled { background: var(--dim); cursor: not-allowed; }
-button.ghost { background: none; border: 1px solid var(--line); color: var(--dim);
+button.ghost, a.ghostlink { background: none; border: 1px solid var(--line); color: var(--dim);
   border-radius: 6px; padding: 4px 10px; cursor: pointer; font-family: var(--mono); }
+a.ghostlink { font-size: 13px; text-decoration: none; }
 
 /* Run panel: centered modal, sits above the chat (z-index 50) */
 .runbackdrop {
@@ -711,6 +712,28 @@ button[aria-busy="true"]::before {
 .mcsimilar { margin: 4px 0; padding-left: 18px; }
 /* Dashboard view (dashboard.js): stat tiles, chart panels, per-loop table */
 .dashview { flex: 1; }
+
+/* ---- Flow map (ADR 0092): top-level view #/flow/<project>; canvas and panel reuse the graph view's classes ---- */
+.flowpage { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.flowhead { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+.flowhead h2 { font-family: var(--mono); font-size: 16px; margin: 0 8px 0 0; }
+.flowhead h2 a { color: var(--text); text-decoration: none; }
+.flowhead input {
+  background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 8px; font-family: var(--mono); font-size: 12px; width: 180px;
+}
+.flowlegend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: var(--dim); margin-bottom: 8px; }
+.flowlegend i { display: inline-block; width: 22px; margin-right: 6px; vertical-align: middle; border-top: 2px solid var(--run); }
+.flowlegend i.fl-possible { border-top-style: dashed; }
+.flowlegend i.fl-route { border-top: 2px dashed var(--err); }
+.flowview { position: relative; flex: 1; min-height: 480px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.flowpanel { right: 12px; top: 12px; }
+.flowsec { margin: 10px 0; }
+.flowsec-h { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); margin-bottom: 4px; }
+.flowlist { margin: 0; padding-left: 16px; font-size: 12px; }
+.flowlist li { margin: 3px 0; }
+.flowlist li.possible { opacity: .8; }
+.flowpre { font-size: 11px; white-space: pre-wrap; margin: 0; }
 .dashhead, .dashtablehead { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
 .dashhead h2 { font-family: var(--mono); font-size: 16px; margin: 0 8px 0 0; }
 .dashhead select, .dashtablehead input {

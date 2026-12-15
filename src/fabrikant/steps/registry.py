@@ -16,9 +16,12 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import config
+
+if TYPE_CHECKING:
+    from ..flowmap import EffectsFn
 
 #: ``(ctx, step, emit) -> {"ok": bool, "summary": str, ...}``
 StepHandler = Callable[[dict, dict, Callable[[str], None]], dict]
@@ -44,6 +47,9 @@ class StepPlugin:
     schema: dict[str, Any] | None = None
     #: True if the step needs the project's git worktree (loops with ``worktree: false`` reject it).
     needs_worktree: bool = False
+    #: Optional ``(step) -> [flowmap.Effect]``: what the step does to issues and PRs, for the flow map (ADR 0092).
+    #: Without it the step contributes no edges.
+    flow_effects: EffectsFn | None = None
 
 
 _PLUGINS: dict[str, StepPlugin] = {}
@@ -57,6 +63,7 @@ def register_step(
     *,
     schema: dict[str, Any] | None = None,
     needs_worktree: bool = False,
+    flow_effects: EffectsFn | None = None,
     replace: bool = False,
 ) -> None:
     """Register ``handler`` as step type ``name`` (lowercase ``[a-z][a-z0-9_]*``).
@@ -72,7 +79,7 @@ def register_step(
     with _lock:
         if name in _PLUGINS and not replace:
             raise StepRegistryError(f"step type {name!r} is already registered")
-        _PLUGINS[name] = StepPlugin(name, handler, schema, needs_worktree)
+        _PLUGINS[name] = StepPlugin(name, handler, schema, needs_worktree, flow_effects)
 
 
 def unregister_step(name: str) -> None:

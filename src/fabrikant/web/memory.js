@@ -322,6 +322,7 @@ function renderDetail(name) {
       <span class="row" style="margin-left:auto">${stateBadge(p.state)}${stateButtons(p.name, null, p.state)}</span>
       <button class="ghost" data-act="toggle-spec" data-name="${esc(p.name)}">${esc(t("detail.spec"))}</button>
       <button class="ghost" data-act="toggle-graph" data-name="${esc(p.name)}">${esc(t(graphMode ? "detail.list" : "detail.graph"))}</button>
+      <a class="ghostlink" href="${esc(flowHash({ project: p.name }))}" title="${esc(t("detail.flowTitle"))}">${esc(t("detail.flow"))}</a>
     </div>
     <div id="specview" class="specview hidden"></div>
     ${graphMode

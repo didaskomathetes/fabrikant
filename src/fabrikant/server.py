@@ -292,6 +292,13 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", f"{_PROJECT}/spec.yaml", _H._get_spec_file, "The spec file as it is on disk (YAML)"),
     Route(
         "GET",
+        f"{_PROJECT}/flow",
+        _H._get_flow,
+        "Flow map (ADR 0092): how issues and PRs travel between the project's loops — nodes (loops, entries, "
+        "exits), hand-off edges with certainty, and active memories by loop and by issue",
+    ),
+    Route(
+        "GET",
         "/api/templates/<name>/params",
         _H._get_template_params,
         "Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence",

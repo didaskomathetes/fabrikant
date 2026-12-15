@@ -1,0 +1,142 @@
+"""Browser tests (Playwright/Chromium) for the flow map view (ADR 0092).
+
+A spec with a hand-off chain (sweep → refine → develop → review, PR merged) and a trigger nothing feeds. Checks:
+the project header links to ``#/flow/<project>``; the map draws loops, entry, external and exit nodes with hand-off
+edges; a click selects a node (URL ``node=``), fades unrelated nodes and opens the focus panel with fed-by and
+hands-on lists; "steps ▸" drills into the loop's step chain (URL ``loop=``); the finder jumps to a loop; back
+returns to the previous position.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from fabrikant import config
+
+pytestmark = pytest.mark.browser
+
+SPEC_YAML = """\
+name: flowtest
+root: __ROOT__
+github: o/r
+loops:
+  sweep:
+    description: files refactor issues
+    triggers: [{type: cron, cron: "0 6 * * *"}]
+    steps:
+      - {type: issue, action: create, title: t, labels: [fabrikant]}
+  refine:
+    triggers: [{type: on_issue, labels: [fabrikant]}]
+    steps:
+      - {type: shell, name: think, cmd: "true"}
+      - {type: issue, action: label, name: ready, labels: [ready]}
+  develop:
+    triggers: [{type: on_issue, labels: [fabrikant, ready]}]
+    steps:
+      - {type: pr, name: open-pr, labels: [dev]}
+  review:
+    triggers: [{type: on_pr, labels: [dev]}]
+    steps:
+      - {type: pr_merge, approval: true}
+  escalate:
+    triggers: [{type: on_pr, labels: [needs human]}]
+    steps:
+      - {type: shell, cmd: "true"}
+"""
+
+
+@pytest.fixture
+def fabrikant_home(tmp_path, monkeypatch):
+    home = tmp_path / "fabrikant_home"
+    for sub in ("projects", "runs", "state"):
+        (home / sub).mkdir(parents=True)
+    (home / "projects" / "flowtest.fabrikant.yaml").write_text(SPEC_YAML.replace("__ROOT__", str(home)))
+    monkeypatch.setattr(config, "PROJECTS_DIR", home / "projects")
+    monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
+    monkeypatch.setattr(config, "STATE_DIR", home / "state")
+    return home
+
+
+@pytest.fixture
+def page(fabrikant_home, live_server):
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        pg = browser.new_page(viewport={"width": 1400, "height": 900})
+        pg.add_init_script("Object.defineProperty(navigator, 'language', {value: 'en-US'});")
+        pg.goto(live_server())
+        pg.wait_for_selector("#projects .project")
+        yield pg
+        browser.close()
+
+
+def _wait_drawn(page):
+    page.wait_for_function("typeof flow !== 'undefined' && flow.cy !== null && flow.drawn !== ''", timeout=5000)
+    page.wait_for_timeout(300)
+
+
+def _ids(page, selector):
+    return page.evaluate(f"flow.cy.elements('{selector}').map((e) => e.id()).sort()")
+
+
+def _tap(page, node_id):
+    page.evaluate(f"flow.cy.getElementById('{node_id}').emit('tap')")
+    page.wait_for_function(f"location.hash.includes('node={node_id.replace(':', '%3A')}')", timeout=3000)
+
+
+def test_flow_map_navigation(page):
+    page.click("#projects .project")
+    page.click("a.ghostlink:has-text('flow')")
+    page.wait_for_function("location.hash === '#/flow/flowtest'")
+    _wait_drawn(page)
+    assert page.is_hidden("#detail") and page.is_visible("#flow")
+
+    nodes = _ids(page, "node")
+    assert {
+        "loop:sweep",
+        "loop:refine",
+        "loop:develop",
+        "loop:review",
+        "entry:sweep:0",
+        "external:escalate:0",
+        "exit:human",
+        "exit:merged",
+    } <= set(nodes)
+    edges = page.evaluate("flow.cy.edges('[kind=\"handoff\"]').map((e) => e.source().id() + '>' + e.target().id())")
+    assert sorted(edges) == ["loop:develop>loop:review", "loop:refine>loop:develop", "loop:sweep>loop:refine"]
+    label = page.evaluate("flow.cy.edges('[source=\"loop:refine\"][kind=\"handoff\"]').data('label')")
+    assert label == "issue +ready"
+
+    # Select: path stays lit, the rest fades, the panel lists both directions.
+    _tap(page, "loop:develop")
+    assert page.evaluate("flow.cy.getElementById('loop:refine').hasClass('faded')") is False
+    assert page.evaluate("flow.cy.getElementById('external:escalate:0').hasClass('faded')") is True
+    panel = page.inner_text("#flowpanel").lower()
+    assert "fed by" in panel and "refine" in panel and "hands on to" in panel and "review" in panel
+
+    # Drill into the loop's steps.
+    page.click("#flowpanel button:has-text('steps')")
+    page.wait_for_function("location.hash.includes('loop=develop')")
+    _wait_drawn(page)
+    assert "step:develop:0" in _ids(page, "node")
+    assert page.evaluate("flow.cy.getElementById('step:develop:0').data('kind')") == "pstep"
+    _tap(page, "step:develop:0")
+    assert "new PR [dev]" in page.inner_text("#flowpanel")
+
+    # Finder jumps to another loop; back returns.
+    page.fill("#flow-find", "refine")
+    page.dispatch_event("#flow-find", "change")
+    page.wait_for_function("location.hash.includes('loop=refine')")
+    page.go_back()
+    page.wait_for_function("location.hash.includes('loop=develop')")
+
+
+def test_flow_external_and_unknown_loop(page):
+    page.goto(page.url.split("#")[0] + "#/flow/flowtest?node=external%3Aescalate%3A0")
+    _wait_drawn(page)
+    page.wait_for_selector("#flowpanel:not(.hidden)")
+    assert "No loop of this project" in page.inner_text("#flowpanel")
+    page.goto(page.url.split("#")[0] + "#/flow/flowtest?loop=nope")
+    page.wait_for_selector("#flowcanvas .graphmsg.err")
+    assert "nope" in page.inner_text("#flowcanvas")

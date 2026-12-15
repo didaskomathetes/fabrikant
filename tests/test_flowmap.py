@@ -1,0 +1,400 @@
+"""Flow map (ADR 0092): producers, consumers, label analysis, exits, memories."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from fabrikant import config, flowmap
+from fabrikant.flowmap import Certainty, EdgeKind, Effect, EffectOp, ItemKind, MemoryLink, NodeKind
+from fabrikant.memory.model import MemoryContent, MemoryVersion, ScopeBinding
+from fabrikant.runmodel import MemoryStatus
+from fabrikant.steps import registry
+
+REPO = "o/r"
+
+
+def _spec(**loops: object) -> dict[str, Any]:
+    return {"name": "p", "github": REPO, "loops": loops}
+
+
+def _issue_loop(labels=None, exclude=None, steps=None) -> dict:
+    trig: dict[str, Any] = {"type": "on_issue"}
+    if labels is not None:
+        trig["labels"] = labels
+    if exclude is not None:
+        trig["exclude_labels"] = exclude
+    return {"triggers": [trig], "steps": steps or []}
+
+
+def _pr_loop(labels=None, states=None, steps=None) -> dict:
+    trig: dict[str, Any] = {"type": "on_pr"}
+    if labels is not None:
+        trig["labels"] = labels
+    if states is not None:
+        trig["states"] = states
+    return {"triggers": [trig], "steps": steps or []}
+
+
+def _manual(*steps: dict) -> dict:
+    return {"triggers": [{"type": "manual"}], "steps": list(steps)}
+
+
+def _handoffs(fmap: flowmap.FlowMap) -> dict[tuple[str, str], str]:
+    """``(producer, consumer) → certainty`` of the hand-off edges (the surest wins)."""
+    out: dict[tuple[str, str], str] = {}
+    for e in fmap.edges:
+        if e.kind is EdgeKind.HANDOFF:
+            key = (e.source.removeprefix("loop:"), e.target.removeprefix("loop:"))
+            if out.get(key) != Certainty.CERTAIN.value:
+                out[key] = e.certainty.value
+    return out
+
+
+# ---------------------------------------------------------------- hand-offs
+
+
+def test_labelling_the_started_issue_hands_it_on_for_certain():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            refine=_issue_loop(["triage"], steps=[{"type": "issue", "action": "label", "labels": ["ready"]}]),
+            develop=_issue_loop(["triage", "ready"]),
+        )
+    )
+    assert _handoffs(fmap) == {("refine", "develop"): "certain"}
+
+
+def test_a_label_without_the_other_required_ones_is_only_possible():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            label=_manual({"type": "issue", "action": "label", "number": "7", "labels": ["ready"]}),
+            develop=_issue_loop(["ready", "backend"]),
+        )
+    )
+    assert _handoffs(fmap) == {("label", "develop"): "possible"}
+
+
+def test_a_created_issue_has_exactly_its_labels():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            sweep=_manual({"type": "issue", "action": "create", "title": "t", "labels": "fabrikant, refactor"}),
+            refine=_issue_loop(["fabrikant"]),
+            develop=_issue_loop(["ready"]),
+            anyissue=_issue_loop(),
+        )
+    )
+    assert _handoffs(fmap) == {("sweep", "refine"): "certain", ("sweep", "anyissue"): "certain"}
+
+
+def test_inherited_labels_make_a_created_issue_possibly_match():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            split=_manual({"type": "issue", "action": "create", "labels": ["x"], "inherit_labels": ["p0"]}),
+            urgent=_issue_loop(["x", "p0"]),
+        )
+    )
+    assert _handoffs(fmap) == {("split", "urgent"): "possible"}
+
+
+def test_a_label_from_a_runtime_variable_is_possible_but_does_not_restart_matching_loops():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            refine=_issue_loop(["fabrikant"], steps=[{"type": "issue", "action": "label", "labels": ["{label}"]}]),
+            develop=_issue_loop(["fabrikant", "ready"]),
+        )
+    )
+    assert _handoffs(fmap) == {("refine", "develop"): "possible"}
+
+
+def test_excluded_and_removed_labels():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            block=_issue_loop(["a"], steps=[{"type": "issue", "action": "label", "labels": ["b", "hold"]}]),
+            unblock=_issue_loop(["a", "b"], steps=[{"type": "issue", "action": "label", "remove_labels": ["hold"]}]),
+            develop=_issue_loop(["a", "b"], exclude=["hold"]),
+        )
+    )
+    edges = _handoffs(fmap)
+    assert ("block", "develop") not in edges  # it carries `hold`
+    assert edges[("unblock", "develop")] == "certain"  # taking `hold` away is the hand-off
+
+
+def test_steps_after_create_label_the_created_issue_and_emit_keeps_the_started_one():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            a=_issue_loop(
+                ["src"],
+                steps=[
+                    {"type": "issue", "action": "create", "labels": ["dep"], "emit": "dep_number"},
+                    {"type": "issue", "action": "label", "labels": ["go"]},
+                    {"type": "issue", "action": "label", "number": "{dep_number}", "labels": ["dep-go"]},
+                ],
+            ),
+            src_go=_issue_loop(["src", "go"]),
+            dep_go=_issue_loop(["dep", "dep-go"]),
+        )
+    )
+    edges = _handoffs(fmap)
+    assert edges[("a", "src_go")] == "certain"
+    assert edges[("a", "dep_go")] == "certain"
+
+
+def test_other_repository_and_kind_do_not_match():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mk=_manual({"type": "issue", "action": "create", "repo": "x/y", "labels": ["a"]}),
+            other=_issue_loop(["a"]),
+            prs=_pr_loop(["a"]),
+        )
+    )
+    assert _handoffs(fmap) == {}
+
+
+def test_pr_labels_merge_and_closed_state():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            develop=_manual({"type": "pr", "labels": ["dev"]}),
+            review=_pr_loop(["dev"]),
+            other=_pr_loop(["fabrikant"]),
+            approve=_pr_loop(["dev"], steps=[{"type": "pr_merge", "approval": True}]),
+            after_merge=_pr_loop(["dev"], states=["closed"]),
+        )
+    )
+    edges = _handoffs(fmap)
+    assert edges[("develop", "review")] == "certain"
+    assert ("develop", "other") not in edges
+    assert edges[("approve", "after_merge")] == "certain"
+    assert ("develop", "after_merge") not in edges  # an open PR does not start a closed-only trigger
+    kinds = {(e.source, e.target, e.kind) for e in fmap.edges}
+    assert ("loop:approve", flowmap.MERGED_NODE, EdgeKind.MERGE) in kinds
+    assert ("loop:approve", flowmap.HUMAN_NODE, EdgeKind.GATE) in kinds
+
+
+def test_labelling_the_runs_pr_and_closing_issues():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            gate=_pr_loop(
+                ["a"], steps=[{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["ok"]}]
+            ),
+            merge=_pr_loop(["a", "ok"]),
+            close=_issue_loop(["x"], steps=[{"type": "issue", "action": "close"}]),
+            listen=_issue_loop(["x"]),
+        )
+    )
+    edges = _handoffs(fmap)
+    assert edges[("gate", "merge")] == "certain"
+    assert ("close", "listen") not in edges  # on_issue sees open issues only
+
+
+def test_alert_routes_and_unknown_targets():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            triage=_manual(
+                {"type": "alert_route", "routes": {"db": "hotfix", "net": "none", "x": "gone"}, "fallback": "hotfix"}
+            ),
+            hotfix=_manual(),
+        )
+    )
+    routes = [(e.target, e.label) for e in fmap.edges if e.kind is EdgeKind.ROUTE]
+    assert routes == [("loop:hotfix", "db"), ("loop:hotfix", "*")]
+
+
+# ---------------------------------------------------------------- entries, exits, nodes
+
+
+def test_entries_and_external_feeds():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            nightly={"triggers": [{"type": "cron", "cron": "0 6 * * *"}], "steps": [{"type": "escalation"}]},
+            review=_pr_loop(["fabrikant"]),
+        )
+    )
+    entry = fmap.nodes["entry:nightly:0"]
+    assert entry.kind is NodeKind.ENTRY and entry.detail["trigger"] == {"type": "cron", "cron": "0 6 * * *"}
+    ext = fmap.nodes["external:review:0"]
+    assert ext.kind is NodeKind.EXTERNAL and ext.detail["labels"] == ["fabrikant"]
+    assert flowmap.HUMAN_NODE in fmap.nodes and flowmap.MERGED_NODE not in fmap.nodes
+
+
+def test_a_possible_feed_still_gets_an_external_entry_a_certain_one_none():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mk=_manual({"type": "issue", "action": "create", "labels": ["a"]}),
+            certain=_issue_loop(["a"]),
+            possibly=_issue_loop(["b", "c"]),
+            lab=_manual({"type": "issue", "action": "label", "number": "3", "labels": ["b"]}),
+        )
+    )
+    assert "external:certain:0" not in fmap.nodes
+    assert "external:possibly:0" in fmap.nodes
+
+
+def test_loop_node_detail_and_serialisation():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            refine={
+                "description": "refine issues",
+                "triggers": [{"type": "on_issue", "labels": ["a"]}],
+                "steps": [
+                    {"type": "shell", "name": "s", "cmd": "x"},
+                    {"type": "issue", "action": "label", "labels": ["b"]},
+                    "junk",
+                ],
+            },
+            dev=_issue_loop(["a", "b"]),
+        )
+    )
+    data = fmap.to_dict()
+    node = next(n for n in data["nodes"] if n["id"] == "loop:refine")
+    assert node["description"] == "refine issues"
+    assert node["triggers"] == [{"type": "on_issue", "labels": ["a"]}]
+    assert [s["type"] for s in node["steps"]] == ["shell", "issue"]
+    assert node["steps"][1]["handoffs"][0] == {
+        "item": "issue",
+        "state": "open",
+        "new": False,
+        "labels": ["a", "b"],
+        "maybe": [],
+        "added": ["b"],
+        "removed": [],
+        "wildcard": False,
+    }
+    edge = next(e for e in data["edges"] if e["kind"] == "handoff")
+    assert edge["id"] == "refine#1->dev@0" and edge["step"] == 1 and edge["trigger"] == 0
+
+
+def test_several_triggers_of_a_kind_know_only_their_common_labels():
+    loop = {
+        "triggers": [{"type": "on_issue", "labels": ["a", "x"]}, {"type": "on_issue", "labels": ["a"]}],
+        "steps": [{"type": "issue", "action": "label", "labels": ["go"]}],
+    }
+    fmap = flowmap.build_flow_map(_spec(both=loop, need_x=_issue_loop(["x", "go"]), need_a=_issue_loop(["a", "go"])))
+    edges = _handoffs(fmap)
+    assert edges[("both", "need_a")] == "certain"
+    assert edges[("both", "need_x")] == "possible"
+
+
+def test_empty_and_malformed_specs():
+    assert flowmap.build_flow_map({}).to_dict() == {"project": "", "nodes": [], "edges": []}
+    fmap = flowmap.build_flow_map(_spec(bad="not a loop", ok={"steps": None, "triggers": None}))
+    assert list(fmap.nodes) == ["loop:ok"]
+
+
+# ---------------------------------------------------------------- effects
+
+
+def test_every_builtin_step_type_is_known_to_the_effect_table_or_has_none():
+    # A new built-in producer must declare its effects here (ADR 0092, consequences).
+    producers = {"issue", "pr", "pr_merge", "alert_route"}
+    assert set(flowmap.BUILTIN_EFFECTS) == producers
+    assert producers <= set(config.STEP_TYPES)
+
+
+def test_issue_effects_of_other_actions_and_literal_numbers():
+    assert flowmap.step_effects({"type": "issue", "action": "list"}) == []
+    assert flowmap.step_effects({"type": "issue", "action": "close", "number": "12"}) == [
+        Effect(EffectOp.CLOSE, ItemKind.ISSUE, "")
+    ]
+    assert flowmap.step_effects({"type": "pr_merge", "pr": "{other}"})[0].target == "other"
+    assert flowmap.step_effects({"type": "issue", "action": "label", "labels": 5})[0].labels == ("5",)
+    assert flowmap.step_effects({"type": "alert_route", "routes": "bad"}) == []
+    assert flowmap.step_effects({"type": "shell"}) == []
+
+
+def test_plugin_steps_declare_their_effects(monkeypatch):
+    def handler(ctx, step, emit):
+        return {"ok": True, "summary": ""}
+
+    registry.register_step(
+        "jira_sync",
+        handler,
+        flow_effects=lambda step: [Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",))],
+    )
+    registry.register_step("plain_plugin", handler)
+    try:
+        fmap = flowmap.build_flow_map(
+            _spec(sync=_manual({"type": "jira_sync"}, {"type": "plain_plugin"}), work=_issue_loop(["synced"]))
+        )
+        assert _handoffs(fmap) == {("sync", "work"): "certain"}
+    finally:
+        registry.unregister_step("jira_sync")
+        registry.unregister_step("plain_plugin")
+
+
+# ---------------------------------------------------------------- memories
+
+
+def _memory(mid: str, scopes=(), tags=(), title="t") -> MemoryVersion:
+    content = MemoryContent("gotcha", title, "body", tuple(ScopeBinding(*s) for s in scopes), tuple(tags))
+    return MemoryVersion(
+        id="mv_" + mid,
+        memory_id="mem_" + mid,
+        version=1,
+        project="p",
+        content=content,
+        status=MemoryStatus.ACTIVE,
+        content_hash="h",
+        created_by="a",
+        approved_by="b",
+        created_at="2026-12-15",
+    )
+
+
+def test_memories_attach_to_loops_and_issues():
+    mems = [
+        _memory("1", scopes=[("loop", "develop")]),
+        _memory("2", scopes=[("loop", "gone"), ("epic", "#12")], tags=["issue:12", "issue:13", "other"]),
+        _memory("3", scopes=[("epic", "X/Y#4"), ("epic", "not an issue"), ("project", "")]),
+    ]
+    att = flowmap.attach_memories(mems, ["develop"], REPO).to_dict()
+    assert att["loops"] == {"develop": [{"memory_id": "mem_1", "kind": "gotcha", "title": "t", "link": "scope"}]}
+    assert [(m["memory_id"], m["issue"], m["link"]) for m in att["issues"]] == [
+        ("mem_2", "o/r#12", "scope"),  # bound and tagged: the binding wins
+        ("mem_2", "o/r#13", "tag"),
+        ("mem_3", "x/y#4", "scope"),
+    ]
+    assert all("body" not in m for m in att["issues"])
+    assert MemoryLink.TAG.value == "tag"
+
+
+# ---------------------------------------------------------------- endpoint
+
+
+@pytest.fixture
+def flow_project(tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    (projects / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {tmp_path}\ngithub: {REPO}\nloops:\n"
+        "  mk:\n    triggers: [{type: manual}]\n"
+        "    steps: [{type: issue, action: create, title: t, labels: [a]}]\n"
+        "  work:\n    triggers: [{type: on_issue, labels: [a]}]\n    steps: [{type: shell, cmd: 'true'}]\n"
+    )
+    monkeypatch.setattr(config, "PROJECTS_DIR", projects)
+    return projects
+
+
+def test_flow_endpoint(flow_project, monkeypatch):
+    from fabrikant import server_endpoints_projects as ep
+
+    class _Store:
+        def active(self, project):
+            assert project == "p"
+            return [_memory("9", scopes=[("loop", "work")])]
+
+    monkeypatch.setattr(ep, "memory_store", lambda: _Store())
+    sent: list = []
+
+    class _H(ep.ProjectEndpointsMixin):
+        def _json(self, obj, status=200):
+            sent.append((status, obj))
+
+    _H._get_flow(_H.__new__(_H), "p")
+    status, body = sent[0]
+    assert status == 200
+    assert [e["id"] for e in body["edges"] if e["kind"] == "handoff"] == ["mk#0->work@0"]
+    assert body["memories"]["loops"]["work"][0]["memory_id"] == "mem_9"
+
+    _H._get_flow(_H.__new__(_H), "missing")
+    assert sent[1][0] == 404

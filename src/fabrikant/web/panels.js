@@ -690,6 +690,8 @@ $("#memory").addEventListener("change", onMemoryChange);
 $("#dashboard").addEventListener("click", onDashboardClick);
 $("#dashboard").addEventListener("change", onDashboardChange);
 $("#dashboard").addEventListener("input", onDashboardInput);
+$("#flow").addEventListener("click", onFlowClick);
+$("#flow").addEventListener("change", onFlowChange);
 window.addEventListener("hashchange", applyRoute);
 // Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
 document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
