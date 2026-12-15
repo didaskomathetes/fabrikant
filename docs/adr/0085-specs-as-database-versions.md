@@ -136,7 +136,8 @@ Not decided. Each has a recommendation.
    hashes) in 1.0.0 at the earliest; it can be late. The roles start simple: only the existing ADR 0030 roles, `admin`
    and `operator` (`viewer` stays read-only); no further roles (no privacy role, ADR 0089), and finer ones only when
    a need shows. Still open: one list of all breaking changes with versions, kept in `docs/roadmap.md` and linked from
-   each ADR (recommendation); where egress scopes (PR #539) fall; and how #522 and #531 relate to specs as versions. #443 is re-sequenced after the registration record.
+   each ADR (recommendation); egress scopes and approved allowlist additions (PR #539) ship in 0.4.x, once their
+   ADR is accepted, since they only add rules; and how #522 and #531 relate to specs as versions. #443 is re-sequenced after the registration record.
 4. **Where do installation and user templates live** (`FABRIKANT_DATA/templates`, `<spec-folder>/templates`)?
    Recommendation: spec-folder templates become parts of the bundle; installation templates are imported as versioned
    template objects that versions pin.
