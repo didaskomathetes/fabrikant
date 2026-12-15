@@ -670,6 +670,7 @@ $("#runbackdrop").addEventListener("click", closeRun);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
   else if (e.key === "Escape" && !$("#runpanel").classList.contains("hidden")) closeRun();
+  else onGraphKey(e); // only when no modal panel took the key
 });
 $("#loginform").addEventListener("submit", (e) => void doLogin(e));
 $("#logout").addEventListener("click", () => void doLogout());

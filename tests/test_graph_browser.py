@@ -769,3 +769,134 @@ def test_graph_template_step_click_opens_readonly_card(page, fabrikant_home):
     page.wait_for_function("!document.querySelector('#graphnode').classList.contains('hidden')", timeout=3000)
     text = page.locator("#graphnode").inner_text()
     assert "tpl-a" in text and "vom Template" in text and "echo a" in text
+
+
+_CARD_OPEN = "!document.querySelector('#graphnode').classList.contains('hidden')"
+_CARD_CLOSED = "document.querySelector('#graphnode').classList.contains('hidden')"
+
+
+def _open_step_card(page, index=0):
+    """Drill into lint and open the card of one of its steps (click)."""
+    _open_graph(page)
+    _drill_into_lint(page)
+    _wait_graph_settled(page, f"step:uitest:lint:{index}")
+    _click_node(page, f"step:uitest:lint:{index}")
+    page.wait_for_function(_CARD_OPEN, timeout=3000)
+
+
+def test_graph_card_keyboard_focus_and_escape(page):
+    """The card takes the focus on open (first field, keyboard users type right away); Esc closes it."""
+    _open_step_card(page)
+    assert page.evaluate("document.activeElement.id") == "ge-step-0-type"
+    page.keyboard.press("Escape")
+    page.wait_for_function(_CARD_CLOSED, timeout=3000)
+    assert page.evaluate("graphSel") is None
+
+
+def test_graph_card_escape_closes_context_menu_first(page):
+    """Esc with an open context menu closes only the menu; the card stays open."""
+    _open_step_card(page)
+    _rightclick_node(page, "step:uitest:lint:0")  # the card sits next to its node, never on it
+    page.wait_for_selector("#graphctx:not(.hidden)")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#graphctx.hidden", state="attached")
+    assert page.evaluate(_CARD_OPEN)
+
+
+def test_graph_card_ctrl_enter_saves(page, fabrikant_home):
+    """Ctrl+Enter in a card field saves the draft (like the save button)."""
+    _open_step_card(page)
+    cmd = page.locator("#graphnode textarea[data-ge='cmd']")
+    cmd.fill("echo via keyboard")
+    cmd.press("Control+Enter")
+    page.wait_for_function(_CARD_CLOSED, timeout=5000)
+    assert "echo via keyboard" in (fabrikant_home / "projects" / "uitest.fabrikant.yaml").read_text()
+
+
+def test_graph_card_save_enabled_only_with_changes(page):
+    """save/discard in the card are disabled until something changed; a pending loop rename counts."""
+    _open_graph(page)
+    _open_card(page, "loop:uitest:lint")
+    save = page.locator("#graphnode [data-act='graph-save']")
+    assert save.is_disabled()
+    assert page.locator("#graphnode [data-act='graph-discard']").is_disabled()
+    page.fill("#graphnode input[data-gn='name']", "lint-renamed")
+    assert save.is_enabled()
+    assert "ungespeichert" in page.inner_text("#graphnode-dirty")
+
+
+def test_graph_card_invalid_json_is_marked_and_blocks_save(page, fabrikant_home):
+    """Invalid JSON in a field: the field is marked (aria-invalid) with the message; save refuses (the draft could
+    not take the value) instead of silently writing the old one; fixing the field clears the mark."""
+    _open_step_card(page)
+    env = page.locator("#graphnode textarea[data-ge='env']")
+    env.fill("{broken")
+    assert env.get_attribute("aria-invalid") == "true"
+    assert "env" in page.inner_text("#graphnode-err")
+    page.click("#graphnode [data-act='graph-save']")
+    page.wait_for_timeout(300)
+    assert page.evaluate(_CARD_OPEN), "save must not go through with an invalid field"
+    assert page.evaluate("document.activeElement.dataset.ge") == "env"
+    assert "broken" not in (fabrikant_home / "projects" / "uitest.fabrikant.yaml").read_text()
+    env.fill('{"A": "1"}')
+    assert env.get_attribute("aria-invalid") is None
+    assert page.inner_text("#graphnode-err") == ""
+
+
+def test_graph_loop_card_rename_to_taken_name_is_marked(page):
+    """Loop card: renaming to the name of another loop is flagged right away."""
+    _open_graph(page)
+    _open_card(page, "loop:uitest:lint")
+    page.fill("#graphnode input[data-gn='name']", "cronloop")
+    assert page.get_attribute("#graphnode input[data-gn='name']", "aria-invalid") == "true"
+    assert "cronloop" in page.inner_text("#graphnode-err")
+
+
+def test_graph_card_type_switch_keeps_focus(page):
+    """Switching a step's type re-renders the card (other fields) but keeps the focus on the type select."""
+    _open_step_card(page)
+    page.select_option("#graphnode select[data-ge='type']", "llm")
+    page.wait_for_selector("#graphnode textarea[data-ge='prompt']")
+    assert page.evaluate("document.activeElement.id") == "ge-step-0-type"
+
+
+def test_graph_card_does_not_cover_its_node(page):
+    """The card is placed next to its node (not over it) and stays inside the canvas."""
+    _open_step_card(page, 1)
+    boxes = page.evaluate(
+        """() => { const cy = document.querySelector('#graphcanvas')._cy;
+                   const bb = cy.getElementById('step:uitest:lint:1').renderedBoundingBox();
+                   const c = document.querySelector('#graphnode'); const v = document.querySelector('#graphview');
+                   return { node: bb, card: { x1: c.offsetLeft, y1: c.offsetTop,
+                            x2: c.offsetLeft + c.offsetWidth, y2: c.offsetTop + c.offsetHeight },
+                            w: v.clientWidth, h: v.clientHeight }; }"""
+    )
+    node, card = boxes["node"], boxes["card"]
+    overlap = (
+        node["x1"] < card["x2"] and card["x1"] < node["x2"] and node["y1"] < card["y2"] and card["y1"] < node["y2"]
+    )
+    assert not overlap, boxes
+    assert card["x1"] >= 0 and card["y1"] >= 0 and card["x2"] <= boxes["w"] and card["y2"] <= boxes["h"]
+
+
+def test_graph_loop_card_step_rows_expand(page):
+    """Loop card: step rows start collapsed (a long chain stays scannable); the toggle shows the step's fields,
+    and the expanded state survives a re-render (+ trigger)."""
+    _open_graph(page)
+    _open_card(page, "loop:uitest:lint")
+    card = page.locator("#graphnode")
+    assert card.locator("textarea[data-ge='cmd']").count() == 0
+    card.locator("[data-act='step-toggle'][data-idx='1']").click()
+    assert card.locator("textarea[data-ge='cmd']").input_value() == "echo fix"
+    assert card.locator("[data-act='step-toggle'][data-idx='1']").get_attribute("aria-expanded") == "true"
+    card.locator("[data-act='card-add-trigger']").click()
+    assert card.locator(".ge-trig").count() == 2
+    assert card.locator("textarea[data-ge='cmd']").count() == 1
+
+
+def test_graph_card_header_shows_kind(page):
+    """The card header names the node kind (badge) and colors the card after it; read-only cards are marked."""
+    _open_step_card(page)
+    assert page.inner_text("#graphnode .gn-kind").lower() == "step"
+    assert page.get_attribute("#graphnode", "data-kind") == "step"
+    assert "readonly" not in page.get_attribute("#graphnode", "class")

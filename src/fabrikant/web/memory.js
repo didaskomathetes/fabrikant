@@ -342,8 +342,8 @@ function renderDetail(name) {
       : graphMode
       ? `<div id="graphview" class="graphview cardcanvas">
           <div id="graphcanvas" class="graphcanvas"></div>
-          <div id="graphnode" class="graphnode hidden"></div>
-          <div id="graphbar" class="graphbar hidden">
+          <div id="graphnode" class="graphnode hidden" role="dialog" aria-labelledby="graphnode-title"></div>
+          <div id="graphbar" class="graphbar hidden" role="status">
             <span class="graphnode-dirty">${esc(t("graph.dirty"))}</span>
             <span class="graphnode-err" id="graphbar-err"></span>
             <button class="ghost" title="${esc(t("graph.discardTitle"))}" data-act="graph-discard">${esc(t("graph.discard"))}</button>

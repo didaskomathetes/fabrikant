@@ -258,6 +258,7 @@ function onDetailClick(e) {
     case "card-remove-step": graphCardRemoveStep(); break;
     case "step-move": graphCardMoveStepInLoop(parseInt(d.idx, 10), parseInt(d.dir, 10)); break;
     case "step-remove": graphCardRemoveStepInLoop(parseInt(d.idx, 10)); break;
+    case "step-toggle": graphCardToggleStep(parseInt(d.idx, 10)); break;
     case "trigger-remove": graphCardRemoveTriggerInLoop(parseInt(d.idx, 10)); break;
   }
 }

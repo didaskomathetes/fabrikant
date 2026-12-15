@@ -380,7 +380,7 @@ function flowHidePanel() {
 
 function flowPanel(title, body) {
   const p = $("#flowpanel");
-  p.innerHTML = `<div class="graphnode-head"><b>${title}</b><button class="ghost" data-act="flow-close">✕</button></div><div class="graphnode-body">${body}</div>`;
+  p.innerHTML = `<div class="graphnode-head"><b>${title}</b><button class="ghost gn-close" title="${esc(t("graph.cardClose"))}" aria-label="${esc(t("graph.cardClose"))}" data-act="flow-close">✕</button></div><div class="graphnode-body">${body}</div>`;
   p.classList.remove("hidden");
 }
 

@@ -2,30 +2,57 @@
 // ---- Floating node card (#graphnode) — details + edit IN the graph ----
 // Absolute card in #graphview, anchored at the clicked node (renderedPosition),
 // follows on pan/zoom. Edits the draft (dry-run); save writes the spec.
-function cardHead(title) {
-  // `title` is already HTML (callers escape dynamic values themselves), e.g.
-  // the step card with <span class="dim">…</span> — do NOT escape here.
-  return `<div class="graphnode-head"><b>${title}</b><button class="ghost" title="${esc(t("graph.cardClose"))}" data-act="close-card">✕</button></div>`;
-}
+// Card kinds → the node color family (CSS `[data-kind]` on #graphnode) and the badge in the header. Template and
+// generated nodes (tstep, gloop) share their family but are read-only.
+const GN_KINDS = {
+  project: { family: "project", label: () => t("graph.kind.project") },
+  loop: { family: "loop", label: () => t("graph.kind.loop") },
+  gloop: { family: "loop", label: () => t("graph.kind.loop"), readonly: true },
+  step: { family: "step", label: () => t("graph.kind.step") },
+  tstep: { family: "step", label: () => t("graph.kind.step"), readonly: true },
+};
 
-function cardFoot(name) {
-  return `<div class="graphnode-foot">
-    <span class="graphnode-dirty" id="graphnode-dirty"></span>
-    <span class="graphnode-err" id="graphnode-err"></span>
-    <button class="ghost" title="${esc(t("graph.discardTitle"))}" data-act="graph-discard">${esc(t("graph.discard"))}</button>
-    <button class="run" data-act="graph-save">${esc(t("graph.save"))}</button>
+// Card header: kind badge, title (+ meta line), close button. `title`/`meta` are already HTML (callers escape
+// dynamic values themselves) — do NOT escape here.
+function cardHead(kind, title, meta = "") {
+  const k = GN_KINDS[kind];
+  const ro = k.readonly ? `<span class="gn-ro">${esc(t("graph.readonly"))}</span>` : "";
+  return `<div class="graphnode-head">
+    <span class="gn-kind">${esc(k.label())}</span>
+    <div class="gn-titles"><b id="graphnode-title">${title}</b>${meta ? `<span class="gn-meta">${meta}</span>` : ""}</div>
+    ${ro}
+    <button class="ghost gn-close" id="gn-close" title="${esc(t("graph.cardClose"))}" aria-label="${esc(t("graph.cardClose"))}" data-act="close-card">✕</button>
   </div>`;
 }
 
+// Card footer: dirty state, errors (own row above the buttons), discard + save (enabled only with changes).
+function cardFoot() {
+  return `<div class="graphnode-foot">
+    <span class="graphnode-err" id="graphnode-err" role="alert"></span>
+    <span class="graphnode-dirty" id="graphnode-dirty" aria-live="polite"></span>
+    <button class="ghost" id="gn-discard" title="${esc(t("graph.discardTitle"))}" data-act="graph-discard">${esc(t("graph.discard"))}</button>
+    <button class="run" id="gn-save" title="${esc(t("graph.saveTitle"))}" data-act="graph-save">${esc(t("graph.save"))}</button>
+  </div>`;
+}
+
+// Open (or switch) the card: render, place next to the node, focus the first field (keyboard users start typing).
 function openGraphCard(name) {
   renderGraphCard(name);
   positionGraphCard(name);
+  const el = $("#graphnode");
+  if (!el || el.classList.contains("hidden")) return;
+  const first = el.querySelector(".graphnode-body input, .graphnode-body select, .graphnode-body textarea") || $("#gn-close");
+  if (first) first.focus({ preventScroll: true });
 }
 
 function closeGraphCard() {
   const el = $("#graphnode");
+  const hadFocus = el && el.contains(document.activeElement);
   if (el) { el.classList.add("hidden"); el.innerHTML = ""; }
   graphSel = null;
+  graphError(""); // field errors belong to the closed card
+  // Don't leave the keyboard focus on a removed element (it would fall back to <body> anyway, but explicitly).
+  if (hadFocus) document.activeElement?.blur?.();
   if (state.selected) updateGraphDirtyBadge(state.selected); // show the save bar again if needed
 }
 
@@ -36,81 +63,125 @@ function graphCardLoop(name) {
   return draft.loops[graphSel.loop] || null;
 }
 
+// Expanded step rows of the loop card (indices) — steps start collapsed so a long chain stays scannable; the set
+// belongs to one card (geOpenStepsFor = graphSel.id) and survives re-renders (type switch, add, move).
+let geOpenSteps = new Set();
+let geOpenStepsFor = null;
+
+// Section heading of the card body: title, item count, optional action button on the right.
+function geSection(title, count, action = "") {
+  const n = count === null ? "" : `<span class="ge-count">${count}</span>`;
+  return `<div class="ge-sec"><span>${esc(title)}</span>${n}${action}</div>`;
+}
+
+// Body of a project card.
+function projectCardBody(draft) {
+  return `${geInput("gn-description", t("graph.field.description"), `data-gn="description" value="${esc(draft.description)}" placeholder="${esc(t("graph.hint.description"))}"`)}
+    ${geInput("gn-max_parallel", t("graph.field.max_parallel"), `type="number" min="1" data-gn="max_parallel" value="${esc(draft.max_parallel)}" placeholder="${esc(t("graph.hint.maxParallel"))}"`)}`;
+}
+
+// Body of an editable loop card: name/description, with: (template loops), triggers, steps, remove.
+function loopCardBody(name, ldef) {
+  if (geOpenStepsFor !== graphSel.id) { geOpenSteps = new Set(); geOpenStepsFor = graphSel.id; }
+  const trigs = (ldef.triggers || []).map((tr, i) => geTriggerRow(tr, i)).join("");
+  const steps = (ldef.steps || []).map((s, i) => geStepCard(s, i, geOpenSteps.has(i))).join("");
+  // Template loops (`use:`): show inherited triggers/steps as a hint only.
+  const inh = (graphInherited[name] || {})[graphSel.loop] || {};
+  const tpl = esc(ldef.use || "");
+  const inhList = (xs, f) => xs.map((x) => esc(String(f(x)))).join(", ") || "—";
+  const ownTriggers = Array.isArray(ldef.triggers);
+  const trigsEmpty = ldef.use && !ownTriggers
+    ? `<div class="ge-empty">${t("graph.inheritedTriggers", { tpl, list: inhList(inh.triggers || [], (tr) => trigLabel(tr.type)) })}</div>`
+    : `<div class="ge-empty">${esc(t("graph.noTriggers"))}</div>`;
+  const addTrigger = `<button class="ghost ge-add" id="ge-add-trigger" data-act="card-add-trigger">${esc(t("graph.addTrigger"))}</button>`;
+  const editable = loopStepsEditable(ldef);
+  const addStep = editable ? `<button class="ghost ge-add" id="ge-add-step" data-act="card-add-step">${esc(t("graph.addStep"))}</button>` : "";
+  const stepsBlock = editable
+    ? `<div id="ge-steps">${steps || `<div class="ge-empty">${esc(t("graph.noSteps"))}</div>`}</div>`
+    : `<div id="ge-steps"><div class="ge-empty">${t("graph.inheritedSteps", { tpl, list: inhList(inh.steps || [], (s) => s.name || s.type || "step") })}</div></div>`;
+  // Template loops (`use:`): with: parameters editable (fields are
+  // loaded asynchronously from /api/templates/<tpl>/params → renderGraphWithFields).
+  const withBlock = ldef.use
+    ? `${geSection(t("graph.withSection", { tpl: ldef.use }), null)}<div id="ge-with" class="ge-group">${esc(t("graph.withLoading"))}</div>`
+    : "";
+  const nTrig = ownTriggers ? ldef.triggers.length : (inh.triggers || []).length;
+  const nSteps = editable ? (ldef.steps || []).length : (inh.steps || []).length;
+  return `<div class="ge-group">
+      ${geInput("gn-name", t("graph.field.name"), `data-gn="name" value="${esc(graphSel.name ?? graphSel.loop)}" required aria-required="true" autocomplete="off" spellcheck="false"`, true)}
+      ${geInput("gn-description", t("graph.field.description"), `data-gn="description" value="${esc(ldef.description || "")}" placeholder="${esc(t("graph.hint.description"))}"`)}
+    </div>
+    ${withBlock}
+    ${geSection(t("graph.triggers"), nTrig, addTrigger)}
+    <div id="ge-triggers">${trigs || trigsEmpty}</div>
+    ${geSection(t("graph.steps"), nSteps, addStep)}
+    ${stepsBlock}
+    <div class="ge-actions ge-danger">
+      <button class="ghost danger" title="${esc(t("graph.removeLoopTitle"))}" data-act="card-remove-loop">${esc(t("graph.removeLoop"))}</button>
+    </div>`;
+}
+
+// Body of an editable step card: type, name, the type's fields, extra keys, move/remove.
+function stepCardBody(ldef, s) {
+  const i = graphSel.index;
+  const type = s.type || "shell";
+  const fields = geSchemaFor("step", type).map((d) => geFieldHtml("step", type, d, s, i)).join("");
+  const extra = geExtraHtml("step", type, s, i);
+  const n = ldef.steps.length;
+  return `<div class="ge-group">
+      ${geControl(`ge-step-${i}-type`, t("graph.field.type"), `<select id="ge-step-${i}-type" data-ge="type" data-ge-kind="step" data-ge-idx="${i}">${geTypeOptions(GE_STEP_TYPES, type, (x) => x)}</select>`)}
+      ${geInput(`ge-step-${i}-name`, t("graph.field.name"), `data-ge="name" data-ge-kind="step" data-ge-idx="${i}" value="${esc(s.name || "")}" placeholder="${esc(t("graph.namePlaceholder"))}" autocomplete="off" spellcheck="false"`)}
+    </div>
+    ${geSection(t("graph.params"), null)}
+    <div class="ge-group">${fields}${extra}</div>
+    <div class="ge-actions">
+      <button class="ghost" id="gn-step-up" title="${esc(t("graph.moveUp"))}" aria-label="${esc(t("graph.moveUp"))}" data-act="card-move-step" data-dir="-1"${i === 0 ? " disabled" : ""}>↑</button>
+      <button class="ghost" id="gn-step-down" title="${esc(t("graph.moveDown"))}" aria-label="${esc(t("graph.moveDown"))}" data-act="card-move-step" data-dir="1"${i === n - 1 ? " disabled" : ""}>↓</button>
+      <button class="ghost danger" title="${esc(t("graph.remove"))}" data-act="card-remove-step">${esc(t("graph.removeStep"))}</button>
+    </div>`;
+}
+
+// Header + body + footer of the card for graphSel ("" = node gone → close).
+function graphCardHtml(name, draft) {
+  const kind = graphSel.kind;
+  if (kind === "project") {
+    return cardHead(kind, esc(name)) + `<div class="graphnode-body">${projectCardBody(draft)}</div>` + cardFoot();
+  }
+  if (kind === "gloop") return generatedLoopCard(name, graphSel.loop);
+  if (kind === "tstep") return readonlyStepCard(name, graphSel.loop, graphSel.index);
+  const ldef = graphCardLoop(name);
+  if (!ldef) return "";
+  if (kind === "loop") {
+    const meta = ldef.use ? esc(t("graph.usesTemplate", { tpl: ldef.use })) : "";
+    return cardHead(kind, esc(graphSel.loop), meta) + `<div class="graphnode-body">${loopCardBody(name, ldef)}</div>` + cardFoot();
+  }
+  const s = (ldef.steps || [])[graphSel.index];
+  if (kind !== "step" || !s) return "";
+  const meta = esc(t("graph.stepOf", { n: graphSel.index + 1, total: ldef.steps.length, loop: graphSel.loop }));
+  return cardHead(kind, esc(s.name || s.type || "step"), meta) + `<div class="graphnode-body">${stepCardBody(ldef, s)}</div>` + cardFoot();
+}
+
+// (Re-)render the card. A re-render of the SAME node (type switch, add/move/remove, discard) keeps the keyboard
+// focus and the scroll position — no jumps while editing.
 function renderGraphCard(name) {
   const el = $("#graphnode");
   if (!el || !graphSel) return;
   const draft = graphDrafts[name];
   if (!draft) return;
-  let html = "";
-  if (graphSel.kind === "project") {
-    html = cardHead(`✎ ${esc(name)}`) + `
-      <div class="graphnode-body">
-        <div class="ge-field"><label>${esc(t("graph.field.description"))}</label><input data-gn="description" value="${esc(draft.description)}"></div>
-        <div class="ge-field"><label>${esc(t("graph.field.max_parallel"))}</label><input type="number" min="1" data-gn="max_parallel" value="${esc(draft.max_parallel)}"></div>
-      </div>` + cardFoot(name);
-  } else if (graphSel.kind === "loop") {
-    const ldef = graphCardLoop(name);
-    if (!ldef) { closeGraphCard(); return; }
-    const trigs = (ldef.triggers || []).map((t, i) => geTriggerRow(t, i)).join("");
-    const steps = (ldef.steps || []).map((s, i) => geStepCard(s, i)).join("");
-    // Template loops (`use:`): show inherited triggers/steps as a hint only.
-    const inh = (graphInherited[name] || {})[graphSel.loop] || {};
-    const tpl = esc(ldef.use || "");
-    const inhList = (xs, f) => xs.map((x) => esc(String(f(x)))).join(", ") || "—";
-    const trigsEmpty = ldef.use && !Array.isArray(ldef.triggers)
-      ? `<div class="ge-empty">${t("graph.inheritedTriggers", { tpl, list: inhList(inh.triggers || [], (tr) => trigLabel(tr.type)) })}</div>`
-      : `<div class="ge-empty">${esc(t("graph.noTriggers"))}</div>`;
-    const stepsBlock = loopStepsEditable(ldef)
-      ? `<div id="ge-steps">${steps || `<div class="ge-empty">${esc(t("graph.noSteps"))}</div>`}</div>
-        <button class="ghost" data-act="card-add-step">${esc(t("graph.addStep"))}</button>`
-      : `<div id="ge-steps"><div class="ge-empty">${t("graph.inheritedSteps", { tpl, list: inhList(inh.steps || [], (s) => s.name || s.type || "step") })}</div></div>`;
-    // Template loops (`use:`): with: parameters editable (fields are
-    // loaded asynchronously from /api/templates/<tpl>/params → renderGraphWithFields).
-    const withBlock = ldef.use
-      ? `<div class="ge-sec">${esc(t("graph.withSection", { tpl: ldef.use }))}</div>
-        <div id="ge-with">${esc(t("graph.withLoading"))}</div>`
-      : "";
-    html = cardHead(`✎ ${esc(graphSel.loop)}`) + `
-      <div class="graphnode-body">
-        <div class="ge-field"><label>${esc(t("graph.field.name"))}</label><input data-gn="name" value="${esc(graphSel.name || graphSel.loop)}"></div>
-        <div class="ge-field"><label>${esc(t("graph.field.description"))}</label><input data-gn="description" value="${esc(ldef.description || "")}"></div>
-        ${withBlock}
-        <div class="ge-sec">${esc(t("graph.triggers"))}</div>
-        <div id="ge-triggers">${trigs || trigsEmpty}</div>
-        <button class="ghost" data-act="card-add-trigger">${esc(t("graph.addTrigger"))}</button>
-        <div class="ge-sec">${esc(t("graph.steps"))}</div>
-        ${stepsBlock}
-        <div class="ge-step-actions" style="margin-top:8px">
-          <button class="ghost" title="${esc(t("graph.removeLoopTitle"))}" data-act="card-remove-loop">${esc(t("graph.removeLoop"))}</button>
-        </div>
-      </div>` + cardFoot(name);
-  } else if (graphSel.kind === "gloop") {
-    html = generatedLoopCard(name, graphSel.loop);
-    if (!html) { closeGraphCard(); return; }
-  } else if (graphSel.kind === "tstep") {
-    html = readonlyStepCard(name, graphSel.loop, graphSel.index);
-    if (!html) { closeGraphCard(); return; }
-  } else if (graphSel.kind === "step") {
-    const ldef = graphCardLoop(name);
-    const s = ldef && (ldef.steps || [])[graphSel.index];
-    if (!s) { closeGraphCard(); return; }
-    const type = s.type || "shell";
-    const fields = geSchemaFor("step", type).map((d) => geFieldHtml("step", type, d, s, graphSel.index)).join("");
-    const extra = geExtraHtml("step", type, s, graphSel.index);
-    html = cardHead(`✎ ${esc(s.name || s.type || "step")} <span class="dim">(${graphSel.index + 1}/${ldef.steps.length} · ${esc(graphSel.loop)})</span>`) + `
-      <div class="graphnode-body">
-        <div class="ge-field"><label>${esc(t("graph.field.type"))}</label><select data-ge="type" data-ge-kind="step" data-ge-idx="${graphSel.index}">${GE_STEP_TYPES.map((t) => `<option value="${esc(t)}"${t === type ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></div>
-        <div class="ge-field"><label>${esc(t("graph.field.name"))}</label><input data-ge="name" data-ge-kind="step" data-ge-idx="${graphSel.index}" value="${esc(s.name || "")}"></div>
-        ${fields}${extra}
-        <div class="ge-step-actions" style="margin-top:8px">
-          <button class="ghost" title="${esc(t("graph.moveUp"))}" data-act="card-move-step" data-dir="-1">↑</button>
-          <button class="ghost" title="${esc(t("graph.moveDown"))}" data-act="card-move-step" data-dir="1">↓</button>
-          <button class="ghost" title="${esc(t("graph.remove"))}" data-act="card-remove-step">${esc(t("graph.remove"))}</button>
-        </div>
-      </div>` + cardFoot(name);
-  }
+  const html = graphCardHtml(name, draft);
+  if (!html) { closeGraphCard(); return; }
+  const same = el.dataset.sel === graphSel.id && !el.classList.contains("hidden");
+  const body = el.querySelector(".graphnode-body");
+  const scroll = same && body ? body.scrollTop : 0;
+  const focusId = same && el.contains(document.activeElement) ? document.activeElement.id : "";
+  const kind = GN_KINDS[graphSel.kind];
   el.innerHTML = html;
+  el.dataset.sel = graphSel.id;
+  el.dataset.kind = kind.family;
+  el.classList.toggle("readonly", !!kind.readonly);
   el.classList.remove("hidden");
+  const nbody = el.querySelector(".graphnode-body");
+  if (nbody) nbody.scrollTop = scroll;
+  if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
   updateGraphDirtyBadge(name);
   // Load the with: fields of the `use:` loop asynchronously (template params).
   if (graphSel.kind === "loop") {
@@ -170,8 +241,10 @@ async function renderGraphWithFields(name) {
   box.innerHTML = keys
     .map((k) => {
       const val = withVals[k] !== undefined ? withVals[k] : params[k] ?? "";
-      const req = params[k] === null ? " *" : "";
-      return `<div class="ge-field"><label>${esc(k)}${req}</label><input data-gw="${esc(k)}" value="${esc(withToText(val))}"></div>`;
+      const req = params[k] === null;
+      const id = `ge-with-${geIdPart(k)}`;
+      const attrs = `data-gw="${esc(k)}" value="${esc(withToText(val))}"${req ? ` required aria-required="true" placeholder="${esc(t("graph.hint.required"))}"` : ""} spellcheck="false"`;
+      return geInput(id, k, attrs, !!req);
     })
     .join("");
 }
@@ -185,28 +258,35 @@ function roValue(v) {
 function roFields(obj, skip) {
   return Object.entries(obj || {})
     .filter(([k]) => !skip.includes(k))
-    .map(([k, v]) => `<div class="ge-field"><label>${esc(k)}</label><pre class="ge-ro">${esc(roValue(v))}</pre></div>`)
+    .map(([k, v]) => roField(esc(k), v))
     .join("");
+}
+
+// One read-only label/value row (`label` is HTML).
+function roField(label, value) {
+  return `<div class="ge-field"><span class="ge-label">${label}</span><pre class="ge-ro">${esc(roValue(value))}</pre></div>`;
 }
 
 function roSourceNote(name, loop) {
   const generated = loop in (graphGenerated[name] || {});
   const use = ((graphDrafts[name] || { loops: {} }).loops[loop] || {}).use;
   const src = generated ? t("graph.roGenerated") : t("graph.roTemplate", { use: `<b>${esc(use || "?")}</b>` });
-  return `<div class="ge-empty">${t("graph.roNote", { src })}</div>`;
+  return `<div class="ge-note">${t("graph.roNote", { src })}</div>`;
 }
 
 function generatedLoopCard(name, loop) {
   const gdef = (graphGenerated[name] || {})[loop];
   if (!gdef) return "";
-  const trigs = gdef.triggers.map((t) => `<div class="ge-field"><label>${esc(t.type || "?")}</label><pre class="ge-ro">${esc(roValue(Object.fromEntries(Object.entries(t).filter(([k]) => k !== "type"))))}</pre></div>`).join("");
-  const steps = gdef.steps.map((st, i) => `<div class="ge-field"><label>${i + 1}. ${esc(st.name || st.type || "step")}</label><pre class="ge-ro">${esc(st.type || "")}</pre></div>`).join("");
-  return cardHead(`ⓘ ${esc(loop)}`) + `
+  const trigs = gdef.triggers.map((tr) => roField(esc(trigLabel(tr.type)), Object.fromEntries(Object.entries(tr).filter(([k]) => k !== "type")))).join("");
+  const steps = gdef.steps.map((st, i) => roField(`${i + 1}. ${esc(st.name || st.type || "step")}`, st.type || "")).join("");
+  return cardHead("gloop", esc(loop)) + `
     <div class="graphnode-body">
       ${roSourceNote(name, loop)}
-      ${gdef.description ? `<div class="ge-field"><label>description</label><pre class="ge-ro">${esc(gdef.description)}</pre></div>` : ""}
-      <div class="ge-sec">Triggers</div>${trigs || '<div class="ge-empty">no triggers</div>'}
-      <div class="ge-sec">Steps</div>${steps || '<div class="ge-empty">no steps</div>'}
+      ${gdef.description ? `<div class="ge-group">${roField(esc(t("graph.field.description")), gdef.description)}</div>` : ""}
+      ${geSection(t("graph.triggers"), gdef.triggers.length)}
+      <div class="ge-group">${trigs || `<div class="ge-empty">${esc(t("graph.noTriggers"))}</div>`}</div>
+      ${geSection(t("graph.steps"), gdef.steps.length)}
+      <div class="ge-group">${steps || `<div class="ge-empty">${esc(t("graph.noSteps"))}</div>`}</div>
     </div>`;
 }
 
@@ -214,52 +294,70 @@ function readonlyStepCard(name, loop, index) {
   const steps = ((graphInherited[name] || {})[loop] || {}).steps || [];
   const st = steps[index];
   if (!st) return "";
-  return cardHead(`ⓘ ${esc(st.name || st.type || "step")} <span class="dim">(${index + 1}/${steps.length} · ${esc(loop)})</span>`) + `
+  const meta = esc(t("graph.stepOf", { n: index + 1, total: steps.length, loop }));
+  return cardHead("tstep", esc(st.name || st.type || "step"), meta) + `
     <div class="graphnode-body">
       ${roSourceNote(name, loop)}
-      <div class="ge-field"><label>type</label><pre class="ge-ro">${esc(st.type || "shell")}</pre></div>
-      ${roFields(st, ["name", "type"])}
+      <div class="ge-group">${roField(esc(t("graph.field.type")), st.type || "shell")}${roFields(st, ["name", "type"])}</div>
     </div>`;
 }
 
-// Anchor the card at the node (renderedPosition → canvas coordinates).
+// Place the card next to the node, never over it when there is room: right of the node, else left, below, above
+// (the first side where the card fits the canvas), clamped into the canvas along the other axis. Without a fitting
+// side it sits on the right, clamped (may cover the node on a tiny canvas).
+const GN_PLACE = { gap: 14, margin: 8 };
 function positionGraphCard(name) {
   const el = $("#graphnode");
   const view = $("#graphview");
   const canvas = $("#graphcanvas");
   const cy = canvas && canvas._cy;
-  if (!el || !cy || !graphSel) return;
+  if (!el || !view || !cy || !graphSel || graphSel.project !== name) return;
   const node = cy.getElementById(graphSel.id);
-  if (!node || node.removed()) return;
-  const p = node.renderedPosition();
-  const w = el.offsetWidth || 320;
+  if (!node || node.empty() || node.removed()) return;
+  const bb = node.renderedBoundingBox({ includeLabels: false, includeOverlays: false });
+  const { gap, margin: m } = GN_PLACE;
+  const w = el.offsetWidth || 380;
   const h = el.offsetHeight || 200;
   const vw = view.clientWidth;
   const vh = view.clientHeight;
-  // Right of the node; on overflow mirror to the left/top.
-  let x = p.x + 24;
-  let y = p.y - 12;
-  if (x + w > vw - 8) x = p.x - w - 24;
-  if (x < 8) x = 8;
-  if (y + h > vh - 8) y = vh - h - 8;
-  if (y < 8) y = 8;
-  el.style.left = `${x}px`;
-  el.style.top = `${y}px`;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
+  const cy0 = clamp(bb.y1 - 8, m, vh - h - m); // side placement: top edge near the node's top
+  const cx0 = clamp(bb.x1, m, vw - w - m); // above/below: left edge at the node's left
+  const sides = [
+    { x: bb.x2 + gap, y: cy0, ok: bb.x2 + gap + w <= vw - m },
+    { x: bb.x1 - gap - w, y: cy0, ok: bb.x1 - gap - w >= m },
+    { x: cx0, y: bb.y2 + gap, ok: bb.y2 + gap + h <= vh - m },
+    { x: cx0, y: bb.y1 - gap - h, ok: bb.y1 - gap - h >= m },
+  ];
+  const at = sides.find((p) => p.ok) || { x: clamp(bb.x2 + gap, m, vw - w - m), y: cy0 };
+  el.style.left = `${Math.max(m, at.x)}px`;
+  el.style.top = `${Math.max(m, at.y)}px`;
 }
 
-// Update the dirty badge in the card footer.
-// Show the dirty state: badge in the card resp. save bar in the graph. The
+// A loop rename typed into the loop card (applied to the draft key only on save).
+function pendingRename() {
+  return graphSel && graphSel.kind === "loop" && graphSel.name && graphSel.name !== graphSel.loop ? graphSel.name : "";
+}
+
+// Show the dirty state: badge + enabled save/discard in the card resp. save bar in the graph. The
 // bar appears only with a closed card (that one has its own save/discard
 // in the footer; so the two never overlap) — otherwise after
 // "✕ remove loop" (which closes the card) there would be no way left to save.
 function updateGraphDirtyBadge(name) {
-  const dirty = draftDirty(name);
-  const el = $("#graphnode-dirty");
-  if (el) el.textContent = dirty ? t("graph.dirtyShort") : "";
+  const draftChanged = draftDirty(name);
+  // An edit the draft could not take (invalid field) counts too: save then points at it, discard resets it.
+  const dirty = draftChanged || !!pendingRename() || !!$("#graphnode [aria-invalid='true']");
   const card = $("#graphnode");
   const cardOpen = card && !card.classList.contains("hidden");
+  if (card) card.classList.toggle("dirty", !!cardOpen && dirty);
+  const badge = $("#graphnode-dirty");
+  if (badge) badge.textContent = dirty ? t("graph.dirtyShort") : "";
+  for (const id of ["#gn-save", "#gn-discard"]) {
+    const b = $(id);
+    if (b) b.disabled = !dirty;
+  }
   const bar = $("#graphbar");
-  if (bar) bar.classList.toggle("hidden", !dirty || cardOpen);
+  if (bar) bar.classList.toggle("hidden", !draftChanged || cardOpen);
 }
 
 // Show draft-editor errors in the card AND the save bar ("" = clear).
@@ -270,80 +368,124 @@ function graphError(msg) {
   }
 }
 
-// Delegated input handler of the card: field change → draft update (dry-run).
+// Mark a card field invalid (red, message as tooltip + in the footer) or valid again; the footer error clears once
+// no field of the card is invalid anymore.
+function geFieldError(el, msg) {
+  if (msg) {
+    el.setAttribute("aria-invalid", "true");
+    el.title = msg;
+    graphError(msg);
+    return;
+  }
+  if (el.getAttribute("aria-invalid") !== "true") return;
+  el.removeAttribute("aria-invalid");
+  el.removeAttribute("title");
+  if (!$("#graphnode [aria-invalid='true']")) graphError("");
+}
+
+// Project/loop fields (data-gn).
+function graphNodeInputGn(name, draft, el) {
+  const key = el.dataset.gn;
+  if (graphSel.kind === "project") {
+    if (key === "description") draft.description = el.value;
+    else if (key === "max_parallel") draft.max_parallel = el.value === "" ? "" : parseInt(el.value, 10);
+    return;
+  }
+  const ldef = graphSel.kind === "loop" ? graphCardLoop(name) : null;
+  if (!ldef) return;
+  if (key === "description") ldef.description = el.value;
+  // Name: only remember it (graphSel.name); the draft key is only renamed on save
+  // (no re-render per keystroke → focus/cursor stays). Checked live: not empty, not taken.
+  else if (key === "name") {
+    const nn = el.value.trim();
+    graphSel.name = nn;
+    if (!nn) geFieldError(el, t("graph.nameRequired"));
+    else if (nn !== graphSel.loop && draft.loops[nn]) geFieldError(el, t("graph.loopExists", { name: nn }));
+    else geFieldError(el, "");
+  }
+}
+
+// Template parameters (with:) of a `use:` loop (data-gw).
+function graphNodeInputGw(name, el) {
+  const ldef = graphCardLoop(name);
+  if (!ldef) return;
+  const key = el.dataset.gw;
+  ldef.with = ldef.with || {};
+  const parsed = withFromText(el.value);
+  // Empty → remove the key (template default applies / required field stays missing).
+  if (parsed === undefined) delete ldef.with[key];
+  else ldef.with[key] = parsed;
+  if (!Object.keys(ldef.with).length) delete ldef.with;
+}
+
+// Step/trigger fields (data-ge). Returns false if the card was re-rendered (type switch).
+function graphNodeInputGe(name, el) {
+  const loop = graphCardLoop(name);
+  if (!loop) return true;
+  const key = el.dataset.ge;
+  const kind = el.dataset.geKind;
+  const idx = parseInt(el.dataset.geIdx, 10);
+  const obj = ((kind === "step" ? loop.steps : loop.triggers) || [])[idx];
+  if (!obj) return true;
+  // Type switch (step/trigger): the schema changes → re-render (values stay).
+  if (key === "type") {
+    obj.type = el.value;
+    renderGraphCard(name);
+    return false;
+  }
+  if (key === "name") { obj.name = el.value; return true; }
+  if (key === "__extra__") {
+    const txt = el.value.trim();
+    if (txt === "") return true;
+    let parsed;
+    try { parsed = JSON.parse(txt); } catch (err) { geFieldError(el, t("graph.extraError", { error: err.message })); return true; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { geFieldError(el, t("graph.extraNotObject")); return true; }
+    geFieldError(el, "");
+    const schemaKeys = new Set(geSchemaFor(kind, obj.type).map((d) => d[0]));
+    for (const k of Object.keys(obj)) if (!schemaKeys.has(k) && k !== "type" && k !== "name") delete obj[k];
+    Object.assign(obj, parsed);
+    return true;
+  }
+  const def = geSchemaFor(kind, obj.type).find((d) => d[0] === key);
+  if (!def) return true;
+  try {
+    geSetField(obj, key, def, geReadField(el, def));
+    geFieldError(el, "");
+  } catch (err) {
+    geFieldError(el, t("graph.fieldError", { key, error: err.message }));
+  }
+  return true;
+}
+
+// Delegated input handler of the card: field change → draft update (dry-run), without re-rendering the card
+// (except a type switch), so the focused field keeps focus and cursor.
 function graphNodeInput(e) {
   const el = e.target;
   const name = state.selected;
   const draft = graphDrafts[name];
   if (!draft || !graphSel) return;
-  graphError("");
-  // Project fields (description / max_parallel).
-  if (el.dataset.gn !== undefined) {
-    if (graphSel.kind === "project") {
-      if (el.dataset.gn === "description") draft.description = el.value;
-      else if (el.dataset.gn === "max_parallel") draft.max_parallel = el.value === "" ? "" : parseInt(el.value, 10);
-    } else if (graphSel.kind === "loop") {
-      const ldef = graphCardLoop(name);
-      if (!ldef) return;
-      if (el.dataset.gn === "description") ldef.description = el.value;
-      // Name: only remember it (graphSel.name); the draft key is only renamed on save
-      // (no re-render per keystroke → focus/cursor stays).
-      else if (el.dataset.gn === "name") graphSel.name = el.value.trim();
-    }
-    updateGraphDirtyBadge(name);
-    return;
-  }
-  // Template parameters (with:) of a `use:` loop (data-gw).
-  if (el.dataset.gw !== undefined) {
-    const ldef = graphCardLoop(name);
-    if (!ldef) return;
-    const key = el.dataset.gw;
-    ldef.with = ldef.with || {};
-    const parsed = withFromText(el.value);
-    // Empty → remove the key (template default applies / required field stays missing).
-    if (parsed === undefined) delete ldef.with[key];
-    else ldef.with[key] = parsed;
-    if (!Object.keys(ldef.with).length) delete ldef.with;
-    updateGraphDirtyBadge(name);
-    return;
-  }
-  // Step/trigger fields (data-ge).
-  if (el.dataset.ge === undefined) return;
-  const loop = graphCardLoop(name);
-  if (!loop) return;
-  const key = el.dataset.ge;
-  const kind = el.dataset.geKind;
-  const idx = parseInt(el.dataset.geIdx, 10);
-  const arr = (kind === "step" ? loop.steps : loop.triggers) || [];
-  const obj = arr[idx];
-  if (!obj) return;
-  // Type switch (step/trigger): the schema changes → re-render (values stay).
-  if (key === "type") {
-    obj.type = el.value;
-    renderGraphCard(name);
-    return;
-  }
-  if (key === "name") { obj.name = el.value; updateGraphDirtyBadge(name); return; }
-  if (key === "__extra__") {
-    const txt = el.value.trim();
-    if (txt === "") return;
-    let parsed;
-    try { parsed = JSON.parse(txt); } catch (err) { graphError(t("graph.extraError", { error: err.message })); return; }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { graphError(t("graph.extraNotObject")); return; }
-    const schemaKeys = new Set(geSchemaFor(kind, obj.type).map((d) => d[0]));
-    for (const k of Object.keys(obj)) if (!schemaKeys.has(k) && k !== "type" && k !== "name") delete obj[k];
-    Object.assign(obj, parsed);
-    updateGraphDirtyBadge(name);
-    return;
-  }
-  const schema = geSchemaFor(kind, obj.type);
-  const def = schema.find((d) => d[0] === key);
-  if (!def) return;
-  try {
-    geSetField(obj, key, def, geReadField(el, def));
-    updateGraphDirtyBadge(name);
-  } catch (err) {
-    graphError(t("graph.fieldError", { key, error: err.message }));
+  if (el.dataset.gn !== undefined) graphNodeInputGn(name, draft, el);
+  else if (el.dataset.gw !== undefined) graphNodeInputGw(name, el);
+  else if (el.dataset.ge === undefined || !graphNodeInputGe(name, el)) return;
+  updateGraphDirtyBadge(name);
+}
+
+// Keyboard of the graph view (document keydown, after the modal panels): Esc closes the context menu, then the
+// card; Ctrl/⌘+Enter in the card saves.
+function onGraphKey(e) {
+  if (!state.graphOpen) return;
+  const card = $("#graphnode");
+  const cardOpen = card && !card.classList.contains("hidden");
+  if (e.key === "Escape") {
+    const menu = $("#graphctx");
+    if (menu && !menu.classList.contains("hidden")) hideGraphCtx();
+    else if (cardOpen) closeGraphCard();
+    else return;
+    e.preventDefault();
+  } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && cardOpen && card.contains(e.target)) {
+    e.preventDefault();
+    const save = $("#gn-save");
+    if (save && !save.disabled) void graphDraftSave();
   }
 }
 
@@ -352,9 +494,21 @@ function graphCardAddStep() {
   const name = state.selected;
   const ldef = graphCardLoop(name);
   if (!ldef || !loopStepsEditable(ldef)) return;
-  loopList(ldef, "steps").push({ type: "shell", name: "new-step", cmd: "echo TODO" });
+  const steps = loopList(ldef, "steps");
+  steps.push({ type: "shell", name: "new-step", cmd: "echo TODO" });
+  geOpenSteps.add(steps.length - 1); // the new step opens, its name field takes the focus
   renderGraphCard(name);
   renderGraph(name);
+  geFocus(`ge-step-${steps.length - 1}-name`, true);
+}
+
+// Focus (and optionally select) a card control by id, scrolling it into the card body's view.
+function geFocus(id, select = false) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.focus({ preventScroll: true });
+  el.scrollIntoView({ block: "nearest" });
+  if (select && el.select) el.select();
 }
 
 function graphCardAddTrigger() {
@@ -378,6 +532,8 @@ function graphCardMoveStep(dir) {
   ldef.steps[j] = tmp;
   graphSel.index = j;
   graphSel.id = `step:${name}:${graphSel.loop}:${j}`;
+  const card = $("#graphnode");
+  if (card) card.dataset.sel = graphSel.id; // same card, new index: keep focus and scroll
   renderGraphCard(name);
   renderGraph(name);
 }
@@ -432,6 +588,13 @@ async function graphDraftSave() {
   const name = state.selected;
   const draft = graphDrafts[name];
   if (!draft) return;
+  // A field the draft could not take (invalid JSON, taken name) would be lost silently → fix it first.
+  const bad = $("#graphnode [aria-invalid='true']");
+  if (bad) {
+    graphError(bad.title || t("graph.invalidFields"));
+    bad.focus();
+    return;
+  }
   graphError("");
   // Rename a loop (name field of the loop card) → switch the draft key only now.
   if (graphSel && graphSel.kind === "loop" && graphSel.name && graphSel.name !== graphSel.loop) {
@@ -493,6 +656,7 @@ function graphDraftDiscard() {
   if (graphSaved[name] == null) return;
   graphDrafts[name] = JSON.parse(graphSaved[name]);
   if (graphSel) graphSel.name = undefined; // discard a pending loop rename as well
+  graphError("");
   renderGraphCard(name);
   renderGraph(name);
 }
@@ -570,7 +734,8 @@ function graphCtxEdit() {
 }
 
 // ---- Form schema (step/trigger type → fields) — as in the YAML spec ----
-// Field definition: [key, label, type, opts?]. Types:
+// Field definition: [key, hint, type, opts?] — the label is the YAML key; hint = id of a `graph.hint.*` text
+// (placeholder or checkbox caption, "" = none). Types:
 //   text  single line · area  multi line · num  integer · float  decimal
 //   bool  checkbox · sel   select (opts.options) · list  comma list
 //   json  JSON-Textarea
@@ -586,158 +751,158 @@ const GE_RECONCILE_TO_DISPLAY = (v) => (v === true ? "true" : v === false ? "fal
 
 const GE_STEP_SCHEMAS = {
   shell: [
-    ["cmd", "cmd", GE_FIELD.area, { required: true }],
-    ["workdir", "workdir", GE_FIELD.text],
-    ["env", "env (JSON: K → V)", GE_FIELD.json],
-    ["timeout", "timeout (s)", GE_FIELD.num],
-    ["failure_kind", "failure_kind", GE_FIELD.sel, { options: ["transient", "environment", "outcome", "interrupted"] }],
+    ["cmd", "", GE_FIELD.area, { required: true }],
+    ["workdir", "", GE_FIELD.text],
+    ["env", "jsonEnv", GE_FIELD.json],
+    ["timeout", "seconds", GE_FIELD.num],
+    ["failure_kind", "", GE_FIELD.sel, { options: ["transient", "environment", "outcome", "interrupted"] }],
   ],
   git: [
-    ["fetch", "fetch", GE_FIELD.bool],
-    ["branch", "branch", GE_FIELD.text],
-    ["track", "track", GE_FIELD.bool, { default: true }],
-    ["commit", "commit (JSON: {add, message})", GE_FIELD.json],
-    ["push", "push", GE_FIELD.bool],
-    ["protected", "protected (Liste)", GE_FIELD.list],
+    ["fetch", "", GE_FIELD.bool],
+    ["branch", "", GE_FIELD.text],
+    ["track", "", GE_FIELD.bool, { default: true }],
+    ["commit", "jsonCommit", GE_FIELD.json],
+    ["push", "", GE_FIELD.bool],
+    ["protected", "list", GE_FIELD.list],
   ],
   pr: [
-    ["repo", "repo (owner/name)", GE_FIELD.text, { required: true }],
-    ["base", "base", GE_FIELD.text],
-    ["head", "head", GE_FIELD.text],
-    ["title", "title", GE_FIELD.text],
-    ["body", "body", GE_FIELD.area],
-    ["labels", "labels (Liste)", GE_FIELD.list],
+    ["repo", "ownerName", GE_FIELD.text, { required: true }],
+    ["base", "", GE_FIELD.text],
+    ["head", "", GE_FIELD.text],
+    ["title", "", GE_FIELD.text],
+    ["body", "", GE_FIELD.area],
+    ["labels", "list", GE_FIELD.list],
   ],
   agent: [
-    ["prompt", "prompt", GE_FIELD.area],
-    ["prompt_file", "prompt_file", GE_FIELD.text],
-    ["backend", "backend", GE_FIELD.text],
-    ["model", "model", GE_FIELD.text],
-    ["endpoint", "endpoint", GE_FIELD.text],
-    ["github_identity", "github_identity", GE_FIELD.text],
-    ["workdir", "workdir", GE_FIELD.text],
-    ["timeout", "timeout (s)", GE_FIELD.num],
-    ["retries", "retries", GE_FIELD.num],
-    ["permissions", "permissions (JSON)", GE_FIELD.json],
+    ["prompt", "", GE_FIELD.area],
+    ["prompt_file", "", GE_FIELD.text],
+    ["backend", "", GE_FIELD.text],
+    ["model", "", GE_FIELD.text],
+    ["endpoint", "", GE_FIELD.text],
+    ["github_identity", "", GE_FIELD.text],
+    ["workdir", "", GE_FIELD.text],
+    ["timeout", "seconds", GE_FIELD.num],
+    ["retries", "", GE_FIELD.num],
+    ["permissions", "json", GE_FIELD.json],
   ],
   report: [
-    ["text", "text", GE_FIELD.area],
-    ["write", "write (path)", GE_FIELD.text],
+    ["text", "", GE_FIELD.area],
+    ["write", "path", GE_FIELD.text],
   ],
   http: [
-    ["url", "url", GE_FIELD.text, { required: true }],
-    ["method", "method", GE_FIELD.sel, { options: ["GET", "POST", "PUT", "PATCH", "DELETE"] }],
-    ["headers", "headers (JSON)", GE_FIELD.json],
-    ["body", "body", GE_FIELD.area],
-    ["expect", "expect (HTTP status)", GE_FIELD.num],
-    ["timeout", "timeout (s)", GE_FIELD.num],
-    ["emit", "emit", GE_FIELD.bool],
+    ["url", "", GE_FIELD.text, { required: true }],
+    ["method", "", GE_FIELD.sel, { options: ["GET", "POST", "PUT", "PATCH", "DELETE"] }],
+    ["headers", "json", GE_FIELD.json],
+    ["body", "", GE_FIELD.area],
+    ["expect", "httpStatus", GE_FIELD.num],
+    ["timeout", "seconds", GE_FIELD.num],
+    ["emit", "", GE_FIELD.bool],
   ],
   llm: [
-    ["prompt", "prompt", GE_FIELD.area, { required: true }],
-    ["system", "system", GE_FIELD.area],
-    ["model", "model", GE_FIELD.text],
-    ["provider", "provider", GE_FIELD.text],
-    ["temperature", "temperature", GE_FIELD.float],
-    ["max_tokens", "max_tokens", GE_FIELD.num],
-    ["schema", "schema (JSON)", GE_FIELD.json],
-    ["untrusted", "untrusted", GE_FIELD.bool],
-    ["timeout", "timeout (s)", GE_FIELD.num],
+    ["prompt", "", GE_FIELD.area, { required: true }],
+    ["system", "", GE_FIELD.area],
+    ["model", "", GE_FIELD.text],
+    ["provider", "", GE_FIELD.text],
+    ["temperature", "", GE_FIELD.float],
+    ["max_tokens", "", GE_FIELD.num],
+    ["schema", "json", GE_FIELD.json],
+    ["untrusted", "", GE_FIELD.bool],
+    ["timeout", "seconds", GE_FIELD.num],
   ],
   notify: [
-    ["message", "message", GE_FIELD.area],
-    ["slack", "slack (JSON)", GE_FIELD.json],
-    ["webhooks", "webhooks (JSON)", GE_FIELD.json],
+    ["message", "", GE_FIELD.area],
+    ["slack", "json", GE_FIELD.json],
+    ["webhooks", "json", GE_FIELD.json],
   ],
   state: [
-    ["action", "action", GE_FIELD.sel, { options: ["get", "set", "add"], required: true }],
-    ["key", "key", GE_FIELD.text, { required: true }],
-    ["value", "value", GE_FIELD.text],
-    ["file", "file", GE_FIELD.text],
+    ["action", "", GE_FIELD.sel, { options: ["get", "set", "add"], required: true }],
+    ["key", "", GE_FIELD.text, { required: true }],
+    ["value", "", GE_FIELD.text],
+    ["file", "", GE_FIELD.text],
   ],
   verify: [
-    ["checks", "checks (Liste von Steps, JSON)", GE_FIELD.json],
+    ["checks", "jsonSteps", GE_FIELD.json],
   ],
   review: [
-    ["model", "model", GE_FIELD.text, { required: true }],
-    ["backend", "backend", GE_FIELD.text],
-    ["target", "target", GE_FIELD.text],
-    ["prompt_file", "prompt_file", GE_FIELD.text],
+    ["model", "", GE_FIELD.text, { required: true }],
+    ["backend", "", GE_FIELD.text],
+    ["target", "", GE_FIELD.text],
+    ["prompt_file", "", GE_FIELD.text],
   ],
   pr_review: [
-    ["repo", "repo (owner/name)", GE_FIELD.text, { required: true }],
-    ["pr", "pr", GE_FIELD.text],
-    ["model", "model", GE_FIELD.text, { required: true }],
-    ["backend", "backend", GE_FIELD.text],
-    ["fix_backend", "fix_backend", GE_FIELD.text],
-    ["fix_model", "fix_model", GE_FIELD.text],
-    ["fix_commit", "fix_commit", GE_FIELD.bool],
-    ["max_rounds", "max_rounds", GE_FIELD.num],
-    ["max_findings", "max_findings", GE_FIELD.num],
-    ["protected", "protected (Liste)", GE_FIELD.list],
+    ["repo", "ownerName", GE_FIELD.text, { required: true }],
+    ["pr", "", GE_FIELD.text],
+    ["model", "", GE_FIELD.text, { required: true }],
+    ["backend", "", GE_FIELD.text],
+    ["fix_backend", "", GE_FIELD.text],
+    ["fix_model", "", GE_FIELD.text],
+    ["fix_commit", "", GE_FIELD.bool],
+    ["max_rounds", "", GE_FIELD.num],
+    ["max_findings", "", GE_FIELD.num],
+    ["protected", "list", GE_FIELD.list],
   ],
   pr_merge: [
-    ["repo", "repo (owner/name)", GE_FIELD.text, { required: true }],
-    ["pr", "pr", GE_FIELD.text],
-    ["method", "method", GE_FIELD.sel, { options: ["squash", "merge", "rebase"] }],
+    ["repo", "ownerName", GE_FIELD.text, { required: true }],
+    ["pr", "", GE_FIELD.text],
+    ["method", "", GE_FIELD.sel, { options: ["squash", "merge", "rebase"] }],
   ],
   issue: [
-    ["repo", "repo (owner/name)", GE_FIELD.text],
-    ["number", "number", GE_FIELD.text],
-    ["action", "action", GE_FIELD.text],
-    ["labels", "labels (Liste)", GE_FIELD.list],
-    ["remove_labels", "remove_labels (Liste)", GE_FIELD.list],
-    ["inherit_labels", "inherit_labels", GE_FIELD.bool],
-    ["limit", "limit", GE_FIELD.num],
-    ["only_if", "only_if", GE_FIELD.text],
-    ["append", "append", GE_FIELD.area],
-    ["skip_if_empty", "skip_if_empty", GE_FIELD.bool],
-    ["emit", "emit", GE_FIELD.bool],
+    ["repo", "ownerName", GE_FIELD.text],
+    ["number", "", GE_FIELD.text],
+    ["action", "", GE_FIELD.text],
+    ["labels", "list", GE_FIELD.list],
+    ["remove_labels", "list", GE_FIELD.list],
+    ["inherit_labels", "", GE_FIELD.bool],
+    ["limit", "", GE_FIELD.num],
+    ["only_if", "", GE_FIELD.text],
+    ["append", "", GE_FIELD.area],
+    ["skip_if_empty", "", GE_FIELD.bool],
+    ["emit", "", GE_FIELD.bool],
   ],
   human_gate: [
-    ["repo", "repo", GE_FIELD.text],
-    ["keywords", "keywords (Liste)", GE_FIELD.list],
-    ["adr_paths", "adr_paths (Liste)", GE_FIELD.list],
-    ["max_files", "max_files", GE_FIELD.num],
-    ["max_lines", "max_lines", GE_FIELD.num],
-    ["llm", "llm", GE_FIELD.bool],
+    ["repo", "", GE_FIELD.text],
+    ["keywords", "list", GE_FIELD.list],
+    ["adr_paths", "list", GE_FIELD.list],
+    ["max_files", "", GE_FIELD.num],
+    ["max_lines", "", GE_FIELD.num],
+    ["llm", "", GE_FIELD.bool],
   ],
 };
 
 // Fields that apply to EVERY step (approval + gate) — appended to the type schema.
 const GE_STEP_COMMON = [
-  ["gate", "gate (error aborts the run)", GE_FIELD.bool, { default: true }],
-  ["approval", "approval (always pause)", GE_FIELD.bool],
-  ["approval_reason", "approval_reason", GE_FIELD.text],
-  ["approval_when", "approval_when (JSON: var → value)", GE_FIELD.json],
+  ["gate", "gate", GE_FIELD.bool, { default: true }],
+  ["approval", "approval", GE_FIELD.bool],
+  ["approval_reason", "", GE_FIELD.text],
+  ["approval_when", "jsonApprovalWhen", GE_FIELD.json],
 ];
 
 const GE_TRIGGER_SCHEMAS = {
   manual: [],
-  cron: [["cron", "cron (z. B. 0 9 * * *)", GE_FIELD.text, { required: true }]],
+  cron: [["cron", "cron", GE_FIELD.text, { required: true }]],
   on_file: [
-    ["glob", "glob", GE_FIELD.text],
-    ["debounce", "debounce (s)", GE_FIELD.num],
+    ["glob", "", GE_FIELD.text],
+    ["debounce", "seconds", GE_FIELD.num],
   ],
   on_issue: [
-    ["repo", "repo (owner/name)", GE_FIELD.text],
-    ["labels", "labels (Liste)", GE_FIELD.list],
-    ["priority_labels", "priority_labels (Liste)", GE_FIELD.list],
-    ["poll", "poll (s)", GE_FIELD.num],
-    ["reconcile", "reconcile", GE_FIELD.bool],
-    ["skip_blocked", "skip_blocked", GE_FIELD.bool],
-    ["max_per_poll", "max_per_poll", GE_FIELD.num],
+    ["repo", "ownerName", GE_FIELD.text],
+    ["labels", "list", GE_FIELD.list],
+    ["priority_labels", "list", GE_FIELD.list],
+    ["poll", "seconds", GE_FIELD.num],
+    ["reconcile", "", GE_FIELD.bool],
+    ["skip_blocked", "", GE_FIELD.bool],
+    ["max_per_poll", "", GE_FIELD.num],
   ],
   on_pr: [
-    ["repo", "repo (owner/name)", GE_FIELD.text],
-    ["labels", "labels (Liste)", GE_FIELD.list],
-    ["states", "states (Liste)", GE_FIELD.list],
-    ["poll", "poll (s)", GE_FIELD.num],
-    ["reconcile", "reconcile", GE_FIELD.sel, { options: ["", "true", "false", "head"], toStored: GE_RECONCILE_TO_STORED, toDisplay: GE_RECONCILE_TO_DISPLAY }],
+    ["repo", "ownerName", GE_FIELD.text],
+    ["labels", "list", GE_FIELD.list],
+    ["states", "list", GE_FIELD.list],
+    ["poll", "seconds", GE_FIELD.num],
+    ["reconcile", "", GE_FIELD.sel, { options: ["", "true", "false", "head"], toStored: GE_RECONCILE_TO_STORED, toDisplay: GE_RECONCILE_TO_DISPLAY }],
   ],
   on_webhook: [
-    ["secret_env", "secret_env", GE_FIELD.text, { required: true }],
-    ["map", "map (JSON)", GE_FIELD.json],
+    ["secret_env", "", GE_FIELD.text, { required: true }],
+    ["map", "json", GE_FIELD.json],
   ],
 };
 
@@ -746,41 +911,68 @@ function geSchemaFor(kind, type) {
   return kind === "step" ? base.concat(GE_STEP_COMMON) : base;
 }
 
+// Safe id fragment of a key (field ids must be unique in the card and valid in selectors).
+function geIdPart(key) {
+  return String(key).replace(/[^\w-]/g, "_");
+}
+
+// One labelled row of the card: label (linked to the control by id) + control HTML. `required` adds the marker.
+function geControl(id, label, control, required = false) {
+  const req = required ? `<i class="ge-req" aria-hidden="true">*</i>` : "";
+  return `<div class="ge-field"><label class="ge-label" for="${id}">${esc(label)}${req}</label>${control}</div>`;
+}
+
+// A labelled single-line input (`attrs` are the input's attributes, already escaped).
+function geInput(id, label, attrs, required = false) {
+  return geControl(id, label, `<input id="${id}" ${attrs}>`, required);
+}
+
+// <option>s of a type select (`label` maps a type to its display name).
+function geTypeOptions(types, cur, label) {
+  return types.map((x) => `<option value="${esc(x)}"${x === cur ? " selected" : ""}>${esc(label(x))}</option>`).join("");
+}
+
+// Display hint of a schema field (placeholder / checkbox caption); "" = none.
+function geHint(def) {
+  return def[1] ? tOr(`graph.hint.${def[1]}`, def[1]) : "";
+}
+
+// The control of one schema field (input, select, textarea, checkbox with caption).
+function geFieldControl(id, def, val, data) {
+  const [, , ftype, opts = {}] = def;
+  const hint = geHint(def);
+  const ph = hint ? ` placeholder="${esc(hint)}"` : "";
+  const req = opts.required ? ' data-ge-req="1" required aria-required="true"' : "";
+  const attrs = `id="${id}" ${data}${req}`;
+  const str = (v) => (v == null ? "" : String(v));
+  if (ftype === GE_FIELD.bool) {
+    const checked = (val === undefined ? (opts.default ?? false) : val) ? " checked" : "";
+    return `<span class="ge-check"><input type="checkbox" ${attrs}${checked}>${hint ? `<span class="ge-hint">${esc(hint)}</span>` : ""}</span>`;
+  }
+  if (ftype === GE_FIELD.sel) {
+    const disp = opts.toDisplay ? opts.toDisplay(val) : str(val);
+    const options = ["", ...(opts.options || []).filter((o) => o !== "")]
+      .map((o) => `<option value="${esc(o)}"${String(o) === String(disp) ? " selected" : ""}>${o === "" ? "—" : esc(o)}</option>`);
+    return `<select ${attrs}>${options.join("")}</select>`;
+  }
+  if (ftype === GE_FIELD.json || ftype === GE_FIELD.area) {
+    const txt = ftype === GE_FIELD.json ? (val === undefined ? "" : JSON.stringify(val, null, 2)) : str(val);
+    const cls = ftype === GE_FIELD.json ? ' class="ge-code"' : "";
+    return `<textarea rows="3" spellcheck="false"${cls} ${attrs}${ph}>${esc(txt)}</textarea>`;
+  }
+  if (ftype === GE_FIELD.num || ftype === GE_FIELD.float) {
+    const step = ftype === GE_FIELD.float ? ' step="any"' : "";
+    return `<input type="number"${step} ${attrs}${ph} value="${esc(str(val))}">`;
+  }
+  const txt = ftype === GE_FIELD.list && Array.isArray(val) ? val.join(", ") : str(val);
+  return `<input ${attrs}${ph} value="${esc(txt)}" autocomplete="off" spellcheck="false">`;
+}
+
 function geFieldHtml(kind, type, def, obj, idx) {
-  const [key, label, ftype, opts] = def;
-  const val = obj[key];
+  const key = def[0];
+  const id = `ge-${kind}-${idx}-${geIdPart(key)}`;
   const data = `data-ge="${esc(key)}" data-ge-kind="${kind}" data-ge-idx="${idx}"`;
-  const req = opts && opts.required ? ' data-ge-req="1"' : "";
-  const inner = (() => {
-    if (ftype === GE_FIELD.bool) {
-      const defval = (opts && opts.default) ?? false;
-      const checked = (val === undefined ? defval : val) ? "checked" : "";
-      return `<input type="checkbox" ${data}${req} ${checked}>`;
-    }
-    if (ftype === GE_FIELD.sel) {
-      const opts_ = (opts && opts.options) || [];
-      const disp = opts && opts.toDisplay ? opts.toDisplay(val) : (val == null ? "" : String(val));
-      const options = [`<option value="">—</option>`, ...opts_.map((o) => `<option value="${esc(o)}"${String(o) === String(disp) ? " selected" : ""}>${esc(o)}</option>`)];
-      return `<select ${data}${req}>${options.join("")}</select>`;
-    }
-    if (ftype === GE_FIELD.json) {
-      const txt = val === undefined ? "" : JSON.stringify(val, null, 2);
-      return `<textarea rows="3" spellcheck="false" ${data}${req}>${esc(txt)}</textarea>`;
-    }
-    if (ftype === GE_FIELD.area) {
-      return `<textarea rows="3" spellcheck="false" ${data}${req}>${esc(val == null ? "" : String(val))}</textarea>`;
-    }
-    if (ftype === GE_FIELD.num || ftype === GE_FIELD.float) {
-      const step = ftype === GE_FIELD.float ? ' step="any"' : "";
-      return `<input type="number"${step} ${data}${req} value="${esc(val == null ? "" : String(val))}">`;
-    }
-    if (ftype === GE_FIELD.list) {
-      const txt = Array.isArray(val) ? val.join(", ") : (val == null ? "" : String(val));
-      return `<input ${data}${req} value="${esc(txt)}">`;
-    }
-    return `<input ${data}${req} value="${esc(val == null ? "" : String(val))}">`;
-  })();
-  return `<div class="ge-field"><label>${esc(label)}</label>${inner}</div>`;
+  return geControl(id, key, geFieldControl(id, def, obj[key], data), !!(def[3] && def[3].required));
 }
 
 // Non-schema fields of an object as JSON (so nothing is hidden/lost).
@@ -790,27 +982,37 @@ function geExtraHtml(kind, type, obj, idx) {
   const extra = {};
   for (const [k, v] of Object.entries(obj)) if (!skip.has(k)) extra[k] = v;
   if (!Object.keys(extra).length) return "";
+  const id = `ge-${kind}-${idx}-__extra__`;
   const data = `data-ge="__extra__" data-ge-kind="${kind}" data-ge-idx="${idx}"`;
-  return `<div class="ge-field ge-extra"><label>${esc(t("graph.extra"))}</label><textarea rows="3" spellcheck="false" ${data}>${esc(JSON.stringify(extra, null, 2))}</textarea></div>`;
+  return `<div class="ge-extra">${geControl(id, t("graph.extra"), `<textarea id="${id}" rows="3" spellcheck="false" class="ge-code" ${data}>${esc(JSON.stringify(extra, null, 2))}</textarea>`)}</div>`;
 }
 
-function geStepCard(s, i) {
+// Icon button of a list row (move/remove/expand): title + aria-label.
+function geRowButton(label, text, attrs) {
+  return `<button class="ghost ge-icon" title="${esc(label)}" aria-label="${esc(label)}" ${attrs}>${text}</button>`;
+}
+
+// A step row of the loop card: toggle, number, type, name, move/remove; the fields below only when expanded.
+function geStepCard(s, i, open) {
   const type = s.type || "shell";
-  const fields = geSchemaFor("step", type).map((d) => geFieldHtml("step", type, d, s, i)).join("");
-  const extra = geExtraHtml("step", type, s, i);
-  const typeOpts = GE_STEP_TYPES.map((t) => `<option value="${esc(t)}"${t === type ? " selected" : ""}>${esc(t)}</option>`).join("");
-  return `<div class="ge-step" data-ge-step="${i}">
+  const n = (graphCardLoop(state.selected)?.steps || []).length;
+  const body = open
+    ? `<div class="ge-step-body" id="ge-step-${i}-body">${geSchemaFor("step", type).map((d) => geFieldHtml("step", type, d, s, i)).join("")}${geExtraHtml("step", type, s, i)}</div>`
+    : "";
+  const toggle = t(open ? "graph.collapse" : "graph.expand");
+  return `<div class="ge-step${open ? " open" : ""}" data-ge-step="${i}">
     <div class="ge-step-head">
+      <button class="ghost ge-icon ge-toggle" id="ge-step-${i}-toggle" title="${esc(toggle)}" aria-label="${esc(toggle)}" aria-expanded="${open}" data-act="step-toggle" data-idx="${i}">${open ? "▾" : "▸"}</button>
       <span class="ge-step-no">${i + 1}</span>
-      <select data-ge="type" data-ge-kind="step" data-ge-idx="${i}">${typeOpts}</select>
-      <input data-ge="name" data-ge-kind="step" data-ge-idx="${i}" placeholder="${esc(t("graph.namePlaceholder"))}" value="${esc(s.name || "")}">
+      <select id="ge-step-${i}-type" aria-label="${esc(t("graph.field.type"))}" data-ge="type" data-ge-kind="step" data-ge-idx="${i}">${geTypeOptions(GE_STEP_TYPES, type, (x) => x)}</select>
+      <input id="ge-step-${i}-name" aria-label="${esc(t("graph.field.name"))}" data-ge="name" data-ge-kind="step" data-ge-idx="${i}" placeholder="${esc(t("graph.namePlaceholder"))}" value="${esc(s.name || "")}" autocomplete="off" spellcheck="false">
       <span class="ge-step-actions">
-        <button class="ghost" title="${esc(t("graph.moveUp"))}" data-act="step-move" data-idx="${i}" data-dir="-1">↑</button>
-        <button class="ghost" title="${esc(t("graph.moveDown"))}" data-act="step-move" data-idx="${i}" data-dir="1">↓</button>
-        <button class="ghost" title="${esc(t("graph.remove"))}" data-act="step-remove" data-idx="${i}">✕</button>
+        ${geRowButton(t("graph.moveUp"), "↑", `id="ge-step-${i}-up" data-act="step-move" data-idx="${i}" data-dir="-1"${i === 0 ? " disabled" : ""}`)}
+        ${geRowButton(t("graph.moveDown"), "↓", `id="ge-step-${i}-down" data-act="step-move" data-idx="${i}" data-dir="1"${i === n - 1 ? " disabled" : ""}`)}
+        ${geRowButton(t("graph.remove"), "✕", `data-act="step-remove" data-idx="${i}"`)}
       </span>
     </div>
-    <div class="ge-step-body">${fields}${extra}</div>
+    ${body}
   </div>`;
 }
 
@@ -818,19 +1020,24 @@ function geTriggerRow(trig, i) {
   const type = trig.type || "manual";
   const fields = geSchemaFor("trigger", type).map((d) => geFieldHtml("trigger", type, d, trig, i)).join("");
   const extra = geExtraHtml("trigger", type, trig, i);
-  const typeOpts = GE_TRIGGER_TYPES.map((tt) => `<option value="${esc(tt)}"${tt === type ? " selected" : ""}>${esc(trigLabel(tt))}</option>`).join("");
+  const body = fields || extra ? `<div class="ge-trig-body">${fields}${extra}</div>` : "";
   return `<div class="ge-trig" data-ge-trig="${i}">
     <div class="ge-trig-head">
-      <select data-ge="type" data-ge-kind="trigger" data-ge-idx="${i}">${typeOpts}</select>
-      <span class="ge-step-actions">
-        <button class="ghost" title="${esc(t("graph.remove"))}" data-act="trigger-remove" data-idx="${i}">✕</button>
-      </span>
+      <select id="ge-trigger-${i}-type" aria-label="${esc(t("graph.field.type"))}" data-ge="type" data-ge-kind="trigger" data-ge-idx="${i}">${geTypeOptions(GE_TRIGGER_TYPES, type, trigLabel)}</select>
+      <span class="ge-step-actions">${geRowButton(t("graph.remove"), "✕", `data-act="trigger-remove" data-idx="${i}"`)}</span>
     </div>
-    <div class="ge-trig-body">${fields}${extra}</div>
+    ${body}
   </div>`;
 }
 
-// Structural actions inside the loop card (index-based, not graphSel).
+// Expand/collapse a step row of the loop card (re-render keeps focus on the toggle).
+function graphCardToggleStep(i) {
+  if (geOpenSteps.has(i)) geOpenSteps.delete(i);
+  else geOpenSteps.add(i);
+  renderGraphCard(state.selected);
+}
+
+// Structural actions inside the loop card (index-based, not graphSel). The expanded rows move with their steps.
 function graphCardMoveStepInLoop(i, dir) {
   const name = state.selected;
   const ldef = graphCardLoop(name);
@@ -840,8 +1047,17 @@ function graphCardMoveStepInLoop(i, dir) {
   const tmp = ldef.steps[i];
   ldef.steps[i] = ldef.steps[j];
   ldef.steps[j] = tmp;
+  const oi = geOpenSteps.has(i);
+  const oj = geOpenSteps.has(j);
+  geOpenSteps.delete(i);
+  geOpenSteps.delete(j);
+  if (oi) geOpenSteps.add(j);
+  if (oj) geOpenSteps.add(i);
   renderGraphCard(name);
   renderGraph(name);
+  // Keep the focus on the moved step's button (or the other one once it hit the end of the chain).
+  const btn = document.getElementById(`ge-step-${j}-${dir < 0 ? "up" : "down"}`);
+  geFocus(btn && !btn.disabled ? btn.id : `ge-step-${j}-${dir < 0 ? "down" : "up"}`);
 }
 
 function graphCardRemoveStepInLoop(i) {
@@ -849,6 +1065,7 @@ function graphCardRemoveStepInLoop(i) {
   const ldef = graphCardLoop(name);
   if (!ldef || !Array.isArray(ldef.steps)) return;
   ldef.steps.splice(i, 1);
+  geOpenSteps = new Set([...geOpenSteps].filter((k) => k !== i).map((k) => (k > i ? k - 1 : k)));
   pruneEmptyList(ldef, "steps");
   renderGraphCard(name);
   renderGraph(name);
