@@ -4,6 +4,8 @@ Runs as the init container of the proxy pod of the step namespace chart (``deplo
 the filter rules come from the same rendering as the Docker sandbox (:mod:`fabrikant.egress`, ADR 0051) and are
 not repeated in templates. The allowlist is read from ``FABRIKANT_EGRESS_ALLOWLIST`` (built-in domains
 included), which the chart fills from its one value ``egressProxy.allowlist``. An invalid entry fails the pod.
+The connection cap ``MaxClients`` is read from ``FABRIKANT_EGRESS_MAX_CLIENTS`` (the chart's
+``egressProxy.maxClients``; default :data:`fabrikant.egress.DEFAULT_MAX_CLIENTS`).
 Needs no Kubernetes library.
 
 ``--profile chat`` renders the chat egress proxy (ADR 0078 "Chat copilot"): the chat CLIs' API hosts, the host of
@@ -20,7 +22,11 @@ from .. import egress
 
 def write(directory: Path, profile: egress.ProxyProfile = egress.AGENT_PROFILE) -> None:
     """``tinyproxy.conf`` and ``filter.txt`` in ``directory``: log to stdout, clients limited by NetworkPolicy."""
-    cfg = egress.EgressConfig(allowlist=tuple(egress.load_allowlist(profile=profile)), conf_dir=directory)
+    cfg = egress.EgressConfig(
+        allowlist=tuple(egress.load_allowlist(profile=profile)),
+        conf_dir=directory,
+        max_clients=egress.max_clients_from_env(),
+    )
     directory.mkdir(parents=True, exist_ok=True)
     (directory / Path(egress.CONF_PATH).name).write_text(
         egress.render_proxy_config(cfg, log_file=None, client_subnets=())

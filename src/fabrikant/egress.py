@@ -85,7 +85,14 @@ ALLOWLIST_VAR = "FABRIKANT_EGRESS_ALLOWLIST"
 ALLOWLIST_FILE_VAR = "FABRIKANT_EGRESS_ALLOWLIST_FILE"
 EGRESS_SUBNET_VAR = "FABRIKANT_EGRESS_SUBNET"
 SANDBOX_SUBNET_VAR = "FABRIKANT_SANDBOX_SUBNET"
+MAX_CLIENTS_VAR = "FABRIKANT_EGRESS_MAX_CLIENTS"
 DEFAULT_PORT = 8899
+# tinyproxy MaxClients: concurrent client connections. 50 was the hardcoded value until it proved too small
+# for parallel dependency downloads (uv opens ~20 connections per sync, on top of the agent session's own
+# connections); operators raise it via the env var (Docker sandbox) or the steps chart's
+# `egressProxy.maxClients` (k8s).
+DEFAULT_MAX_CLIENTS = 50
+MAX_CLIENTS_LIMIT = 100000  # sanity bound; tinyproxy itself accepts any positive count
 CHAT_PROXY_CONTAINER = "fabrikant-chat-egress-proxy"
 CHAT_SANDBOX_NET = "fabrikant-chat-sandbox"  # internal: chat CLI containers only
 CHAT_SANDBOX_SUBNET = "172.29.0.0/16"
@@ -206,6 +213,7 @@ class EgressConfig:
     allowlist: tuple[str, ...] = BUILTIN_ALLOWLIST
     egress_subnet: str = EGRESS_SUBNET
     sandbox_subnet: str = SANDBOX_SUBNET
+    max_clients: int = DEFAULT_MAX_CLIENTS
     conf_dir: Path = field(default_factory=lambda: config.STATE_DIR / "egress")
     profile: ProxyProfile = AGENT_PROFILE
 
@@ -228,6 +236,7 @@ class EgressConfig:
                 profile.egress_subnet_var, env.get(profile.egress_subnet_var, "") or profile.egress_subnet
             ),
             sandbox_subnet=_validated_subnet(profile.sandbox_subnet_var, sandbox_subnet),
+            max_clients=max_clients_from_env(env),
             conf_dir=config.STATE_DIR / profile.conf_subdir,
             profile=profile,
         )
@@ -280,6 +289,27 @@ def _validated_subnet(var: str, value: str) -> str:
         return str(ipaddress.ip_network(value.strip(), strict=True))
     except ValueError as e:
         raise RuntimeError(t("egress.is_not_a_valid_cidr", var=var, value=value, e=e)) from None
+
+
+def _validated_max_clients(value: object) -> int:
+    try:
+        clients = int(str(value).strip())
+    except ValueError:
+        raise RuntimeError(t("egress.max_clients_must_be_a_number", var=MAX_CLIENTS_VAR, raw=value)) from None
+    if not 1 <= clients <= MAX_CLIENTS_LIMIT:
+        raise RuntimeError(
+            t("egress.max_clients_outside_range", var=MAX_CLIENTS_VAR, value=clients, limit=MAX_CLIENTS_LIMIT)
+        )
+    return clients
+
+
+def max_clients_from_env(env: Mapping[str, str] | None = None) -> int:
+    """The configured ``MaxClients`` (tinyproxy's concurrent-connection cap): ``MAX_CLIENTS_VAR`` or the
+    default. Shared by `from_env` and the Kubernetes proxy config (init container), which builds its
+    `EgressConfig` without going through `from_env`."""
+    env = os.environ if env is None else env
+    raw = env.get(MAX_CLIENTS_VAR, "").strip()
+    return _validated_max_clients(raw) if raw else DEFAULT_MAX_CLIENTS
 
 
 def normalize_domain(raw: str) -> str:
@@ -434,14 +464,16 @@ def render_proxy_config(
     restricts the *clients* to the pinned bridge subnets.
 
     On Kubernetes (ADR 0075) there are no pinned subnets and the log goes to stdout:
-    ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there)."""
+    ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there).
+    ``MaxClients`` comes from ``cfg.max_clients`` (``MAX_CLIENTS_VAR`` / the steps chart's
+    ``egressProxy.maxClients``)."""
     subnets = cfg.client_subnets if client_subnets is None else client_subnets
     lines = [
         f"Port {PROXY_PORT_IN_CONTAINER}",
         "Listen 0.0.0.0",
         "Timeout 600",
         *([f'LogFile "{log_file}"'] if log_file else []),
-        "MaxClients 50",
+        f"MaxClients {cfg.max_clients}",
         "ConnectPort 443",
         "ConnectPort 80",
     ]

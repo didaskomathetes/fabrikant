@@ -82,6 +82,15 @@ When a sandboxed session fails with `403 Filtered`, fabrikant appends a hint nam
 the current runtime, and the host when it knows it (an opencode connection's endpoint). Otherwise the proxy log
 names the refused host.
 
+### Proxy connection cap
+
+`egressProxy.maxClients` (Kubernetes, default 50) / `FABRIKANT_EGRESS_MAX_CLIENTS` (Docker) sets tinyproxy's
+`MaxClients` — the concurrent client connections the proxy accepts. Sandboxed steps that fetch dependencies in
+parallel (e.g. `uv` resolving packages, ~20 connections per sync) share this cap with the agent session's own
+connections. When it is exhausted the proxy refuses new connections and the affected step stalls without output
+until its step timeout — a step that times out while idle is the signature. Raise the value (and restart the
+proxy via `helm upgrade` / `fabrikant egress start`) when steps fetch dependencies in parallel.
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development
