@@ -9,8 +9,8 @@ container image goes to GHCR. The maintainers configure both once; contributors 
 
 ## Per release
 
-1. Bump `version` in `pyproject.toml` and `appVersion` in `deploy/helm/fabrikant/Chart.yaml` (a test compares them),
-   merge to `main`.
+1. Bump `version` in `pyproject.toml` and `appVersion` in `deploy/helm/fabrikant/Chart.yaml` and
+   `deploy/helm/fabrikant-steps/Chart.yaml` (tests compare them), merge to `main`.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow runs the whole CI on the tagged commit ([ci.md](ci.md):
    tests on both databases, browser, sandbox, Kubernetes, GitLab, classifier, package) and publishes nothing unless every
    job passes. It then checks tag == version, builds, runs

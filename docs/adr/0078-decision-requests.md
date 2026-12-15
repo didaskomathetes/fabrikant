@@ -4,11 +4,12 @@
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
-and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420))
+and ends the waiting run; PR notices quote text inert, secret-shaped answers withheld (#359); amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420); amended 2026-12-15 (#443):
+the new kind `project_change`, for ADR 0090)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
-(project memory), ADR 0080 (typed step results)
+(project memory), ADR 0080 (typed step results), ADR 0090 (agent-ready project setup)
 **Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments"); under evaluation: ADR 0010's merge identity (amendment 2026-12-10)
 
 ## Context
@@ -69,6 +70,9 @@ flowchart LR
      `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
+     *(Exception, 2026-12-15: ADR 0089, memory sealing, lets an applied `memory_change` `seal` replace the
+     text fields that a kind declares `sealable_fields` (only `memory_change`) with sealed references; every other
+     field and every other kind stays immutable.)*
    - **Database only:** no request, subject or decision lives in a file. Requests live in the SQL run store
      (SQLite locally, PostgreSQL on Kubernetes), the only run store backend.
 
@@ -457,8 +461,32 @@ to the kind.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
      configured, otherwise the request id. Its marker keeps it out of the builder's new comments. *(Amended
      2026-12-07: the comment quotes the question, why and options and links the marker comment, and the answered
-     notice quotes the answer, so people without inbox access see both. Quoted text is truncated and neutralized:
-     no mention pings, no HTML tags or comments. A comment is still never the channel the answer reaches work by.)*
+     notice quotes the answer, so people without inbox access see both. A comment is still never the channel the
+     answer reaches work by.)*
+   - **Quoted text is inert.** *(Amended 2026-12-08, #359.)* The question and the answer are written by agents and
+     humans, and the comment is posted under fabrikant's identity, possibly on a public repository. Before it is
+     quoted, every line becomes a quote line (nothing can end the quote), the text is truncated (3000 characters
+     before neutralization, so the posted quote can be longer; with a note), and it is neutralized so that nothing in it acts on the code host:
+     - no mention pings (`@name`, `@org/team`, also after any character but an ASCII letter or digit, and the
+       `&commat;` / `&#64;` / `&#x40;` entities that render as `@`; e-mail addresses stay);
+     - no cross-references or backlinks (`#123`, `org/repo#123`, `GH-123`, GitLab's `!123` merge requests and
+       `&123` epics);
+     - no links or images (`[text](url)`, `[text][ref]`, `![alt](src)` — an image is fetched by every reader);
+     - no autolinks (`https://…`, `www.…`);
+     - no HTML tags, comments or `<url>` autolinks: no forged marker, no `<!--` hiding text, no `<human_decision>`
+       prompt tag (builders read PR comments; the same escaping as the prompt-tag neutralization).
+
+     Neutralization changes how the text renders, not what people read (zero-width breaks and escapes); it is
+     applied inside code spans too, since a missed one would ping or link. The mention lookbehind and the
+     entity defusing live in the shared module `src/fabrikant/inert.py`, which PR review comments use too. Each
+     surface applies its own list: PR review comments keep allowed mentions, `#123` references and bare links. The
+     list above is the one of these notices and follows the code (`escalation._NEUTRALIZERS`, #391).
+   - **A secret-shaped answer is never quoted.** *(Amended 2026-12-08, #359.)* A secret-shaped answer is refused
+     when it is given, like a note (decision 3). The notice checks again with the same detector, as a second layer:
+     an answer that slipped through (stored before the check, or by a path that skipped it) is not quoted; the
+     notice says that an answer was given and points to the inbox, where access control applies. The comment may
+     be public; the store is not. This second check covers the answer only: the quoted question is checked when the
+     request is created (`human_input` subject validation) and not again when the notice is written.
    - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
      outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
      the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
@@ -774,6 +802,36 @@ push its branches. So the builder's token can merge whatever it can push, and th
   `contents: write` and works with installation tokens;
 - whether the merge is a decision-request kind or an effect without a human decision. It follows an approved
   review, so no new human step is intended.
+
+## `project_change`: registering and archiving projects (amendment 2026-12-15, ADR 0090)
+
+**Status: accepted** together with ADR 0090 (#443). Not yet implemented.
+
+It is one kind with operations (#483): `create | change | archive | unarchive`, later `purge` (#486). There is no
+`delete`. Required roles, quorum and sources per operation come from the table of #483; `create` and `archive` need
+an admin.
+
+| kind | subject | response | effect | blocks (default) |
+|---|---|---|---|---|
+| `project_change` | `op`, project id and name, the registration (repository binding), `base_hash`, `base`, `reason` | approve/reject (`archive`: the choice of #494) | create or adopt the repository and register the project; change the registration; archive or unarchive | no |
+
+1. **Subject.** `create` has no base and no project id yet: it names the project and its target (adopt a repository,
+   or create one: code host, `owner/name`, visibility). Specs are not part of it; each is a `spec_change` of its own.
+   `change` covers the registration (e.g. a local project published to a code host); renaming is not offered. Egress
+   hosts are never part of the subject (`egress_change`, #484).
+2. **Staleness.** A `create` is stale once the name is taken (archived names stay reserved) or, for a new repository,
+   the repository exists; the other operations once the registration's hash differs from `base_hash`.
+3. **Apply.** An external effect (decision 13), performed by the server with the setup credential (ADR 0090,
+   decision 2); the creator never receives it. For a created repository the idempotency key is the marker
+   `Fabrikant-Decision: <id>` on the initial commit fabrikant writes: an existing repository without it is not
+   treated as created by this request (`failed`). Adopting needs no marker; its key is the registration itself.
+   `archive` and `unarchive` follow #494 and never touch the repository.
+4. **Renderer.** The registration before and after, what will be created or changed on the code host (repository,
+   visibility, labels, protection, access), the setup connection used, the manual steps and the security summary
+   (ADR 0090, decision 4).
+5. **Creators.** UI, CLI, MCP (behind `--allow-spec-write`) and the chat copilot; a human decides (decision 5). The
+   copilot's write tool `create_spec_change` is renamed or a second one added, and the implementation states the
+   change of its permissions.
 
 ## Amendments
 
