@@ -84,6 +84,23 @@ def test_proxy_and_check_pods_meet_the_restricted_standard(needs_helm):
     assert pods[1]["containers"][0]["command"] == ["python", "-I", "-m", "fabrikant.k8s.netcheck"]
 
 
+def test_proxy_init_container_carries_the_max_clients_value(needs_helm):
+    """``egressProxy.maxClients`` reaches the proxy's init container as ``FABRIKANT_EGRESS_MAX_CLIENTS``
+    (default 50 = the former hardcoded value), for both the agent and the chat proxy."""
+
+    def _max_clients(args: tuple[str, ...], deployment: str) -> str:
+        spec = _by_name(_render(*args), "Deployment")[deployment]["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in spec["initContainers"][0]["env"]}
+        return env["FABRIKANT_EGRESS_MAX_CLIENTS"]
+
+    agent = "steps-fabrikant-steps-egress-proxy"
+    assert _max_clients((), agent) == "50"
+    assert _max_clients(("--set", "egressProxy.maxClients=256"), agent) == "256"
+    chat = "steps-fabrikant-steps-chat-egress-proxy"
+    assert _max_clients(tuple(CHAT), chat) == "50"
+    assert _max_clients((*CHAT, "--set", "egressProxy.maxClients=256"), chat) == "256"
+
+
 def test_executor_role_is_limited_to_pods_exec_and_the_allowlist(needs_helm):
     assert not _by_name(_render(), "Role")  # no account named: no Role
     objects = _render(*EXECUTOR)

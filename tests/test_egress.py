@@ -47,6 +47,15 @@ def test_render_proxy_config_is_default_deny():
     assert "169.254.169.254" not in text
 
 
+def test_render_proxy_config_max_clients_from_cfg():
+    """MaxClients is parameterized (``MAX_CLIENTS_VAR`` / chart ``egressProxy.maxClients``), not hardcoded."""
+    default = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",)))
+    assert f"MaxClients {egress.DEFAULT_MAX_CLIENTS}" in default
+    custom = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",), max_clients=256))
+    assert "MaxClients 256" in custom
+    assert f"MaxClients {egress.DEFAULT_MAX_CLIENTS}" not in custom
+
+
 def test_render_filter_file_anchors_patterns():
     text = egress.render_filter_file(egress.EgressConfig(allowlist=("github.com", "example.org")))
     assert "^([a-z0-9-]+\\.)*github\\.com$" in text
@@ -95,6 +104,24 @@ def test_from_env_invalid_port_raises_cleanly(monkeypatch):
     monkeypatch.setenv(egress.PORT_VAR, "70000")
     with pytest.raises(RuntimeError, match=egress.PORT_VAR):
         egress.EgressConfig.from_env()
+
+
+def test_from_env_reads_max_clients(monkeypatch):
+    monkeypatch.setenv(egress.MAX_CLIENTS_VAR, "256")
+    assert egress.EgressConfig.from_env().max_clients == 256
+    monkeypatch.delenv(egress.MAX_CLIENTS_VAR)
+    assert egress.EgressConfig.from_env().max_clients == egress.DEFAULT_MAX_CLIENTS
+
+
+def test_max_clients_validation():
+    assert egress.max_clients_from_env({}) == egress.DEFAULT_MAX_CLIENTS
+    assert egress.max_clients_from_env({egress.MAX_CLIENTS_VAR: " 256 "}) == 256
+    with pytest.raises(RuntimeError, match=egress.MAX_CLIENTS_VAR):
+        egress.max_clients_from_env({egress.MAX_CLIENTS_VAR: "many"})
+    with pytest.raises(RuntimeError, match=egress.MAX_CLIENTS_VAR):
+        egress.max_clients_from_env({egress.MAX_CLIENTS_VAR: "0"})
+    with pytest.raises(RuntimeError, match=egress.MAX_CLIENTS_VAR):
+        egress.max_clients_from_env({egress.MAX_CLIENTS_VAR: str(egress.MAX_CLIENTS_LIMIT + 1)})
 
 
 @pytest.mark.parametrize(

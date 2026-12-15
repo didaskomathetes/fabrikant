@@ -707,6 +707,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_EGRESS_PORT", _X, "Host port of the egress proxy", "`8899`"),
     EnvVar("FABRIKANT_EGRESS_IMAGE", _X, "Image of the egress proxy", "tinyproxy, pinned by digest"),
     EnvVar("FABRIKANT_EGRESS_SUBNET", _X, "Subnet of the egress network", "`172.27.0.0/16`"),
+    EnvVar(
+        "FABRIKANT_EGRESS_MAX_CLIENTS",
+        _X,
+        "Maximum concurrent client connections of the egress proxy (tinyproxy MaxClients)",
+        "`50`",
+    ),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST_FILE", _X, "File with further allowed domains"),

@@ -141,6 +141,7 @@ def test_credentials_are_marked_secret():
         ("FABRIKANT_WORKERS", config.DEFAULT_WORKERS),
         ("FABRIKANT_LAUNCHER", config.DEFAULT_LAUNCHER),
         ("FABRIKANT_EGRESS_PORT", egress.DEFAULT_PORT),
+        ("FABRIKANT_EGRESS_MAX_CLIENTS", egress.DEFAULT_MAX_CLIENTS),
         ("FABRIKANT_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE),
         ("FABRIKANT_SANDBOX_MEMORY", sandbox.DEFAULT_MEMORY),
         ("FABRIKANT_SANDBOX_CPUS", sandbox.DEFAULT_CPUS),
