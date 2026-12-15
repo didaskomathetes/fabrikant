@@ -93,12 +93,14 @@ def github(tmp_path, monkeypatch) -> tuple[_GitHub, Path]:
 
 
 def _spec(projects_dir: Path, root: Path) -> None:
-    (root.parent / "builder.md").write_text("You are the developer. Make the answer right.\n")
+    # Next to the spec: an absolute prompt_file outside the spec directory cannot be part of the
+    # run's spec snapshot and load_spec refuses it (ADR 0075 stage 2).
+    (projects_dir / "builder.md").write_text("You are the developer. Make the answer right.\n")
     develop = {
         "use": "develop",
         "with": {
             "repo": REPO,
-            "prompt_file": str(root.parent / "builder.md"),
+            "prompt_file": "builder.md",
             "lint_cmd": LINT_CMD,
             "test_cmd": TEST_CMD,
             "builder_backend": "claude_code",

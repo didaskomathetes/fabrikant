@@ -397,6 +397,9 @@ loops:
 def test_second_project_in_few_lines_uses_bundled_templates(tmp_path, monkeypatch):
     text = SECOND_PROJECT.format(root=tmp_path)
     assert len(text.splitlines()) <= 10 + 3  # Spec-Kern ≤ 10 Zeilen (+ name/root/github)
+    # Referenced prompts must exist next to the spec: load refuses a missing prompt_file (ADR 0075 stage 2).
+    _write(tmp_path / "develop.prompt.md", "builder prompt\n")
+    _write(tmp_path / "review.prompt.md", "reviewer prompt\n{target}\n")
     spec = specs.load_spec(_write(tmp_path / "app.fabrikant.yaml", text))
     dev, rev = spec["loops"]["develop"], spec["loops"]["review-pr"]
     assert [s["name"] for s in dev["steps"]] == [

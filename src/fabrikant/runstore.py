@@ -390,6 +390,21 @@ class BaseRunStore(ABC):
         redacted (in place, see :func:`fabrikant.secrets._redact_record`); returns it.
         Invalid project/run ids → :class:`RunStoreError`."""
 
+    def _modify_with_snapshot(
+        self, project: str, run_id: str, mutate: Mutation, spec_snapshot: dict | None = None
+    ) -> dict:
+        """Apply ``mutate`` like :meth:`_modify` and store ``spec_snapshot`` with the record.
+
+        Backends that keep snapshots override this to write both in the same transaction (the SQL
+        store does), so a failure cannot leave a record without its snapshot (or vice versa). The
+        default is best effort for backends that keep none: the record is written via :meth:`_modify`
+        and :meth:`put_spec_snapshot`'s ``False`` ("keeps no snapshots") is ignored — the run proceeds
+        without a snapshot and a resume falls back to the current spec."""
+        record = self._modify(project, run_id, mutate)
+        if spec_snapshot is not None:
+            self.put_spec_snapshot(run_id, spec_snapshot)
+        return record
+
     @abstractmethod
     def get_record(self, run_id: str, project: str | None = None) -> dict | None:
         """Raw record by id (optionally in the project); None if unknown or id invalid."""
@@ -452,6 +467,20 @@ class BaseRunStore(ABC):
         """``(owner, heartbeat)`` of the run's store lease; None if there is none."""
         return None
 
+    # ------------------------------------------------------------ Spec snapshot (ADR 0075 stage 2)
+    # The run's spec snapshot (expanded spec + referenced files, fabrikant.spec_snapshot) lives apart from
+    # the run record, keyed by run id: listings never load it, the orchestrator job and a resume read it.
+    # The defaults keep no snapshot (a backend without the table): put returns False, get returns None.
+    def put_spec_snapshot(self, run_id: str, snapshot: dict) -> bool:
+        """Store ``snapshot`` (a :func:`fabrikant.spec_snapshot.build_snapshot` dict) with the run.
+
+        True when stored (replacing any previous one); False when this store keeps no snapshots."""
+        return False
+
+    def get_spec_snapshot(self, run_id: str) -> dict | None:
+        """The snapshot stored with the run, or None (unknown run / none stored / unsupported here)."""
+        return None
+
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
         self,
@@ -462,6 +491,7 @@ class BaseRunStore(ABC):
         create: bool = False,
         allow_missing: bool = False,
         expect: RunStatus | None = None,
+        spec_snapshot: dict | None = None,
     ) -> dict:
         """Write a record if the precondition holds on the stored state.
 
@@ -469,7 +499,10 @@ class BaseRunStore(ABC):
         may be missing (new creation without existence check, e.g. queued placeholder that `run_loop`
         overwrites at start). Otherwise the stored status must be able to transition
         to the record status per ``RUN_TRANSITIONS`` (see :func:`_check_transition`, ``expect``:
-        expected status). Returns the passed record; :class:`PreconditionError` if violated."""
+        expected status). ``spec_snapshot`` (a fresh run's snapshot, ADR 0075 stage 2) is stored with
+        the record — atomically where the backend keeps snapshots, best effort where it keeps none
+        (see :meth:`_modify_with_snapshot`). Returns the passed record; :class:`PreconditionError` if
+        violated."""
 
         def mutate(raw: dict | None) -> dict:
             if create:
@@ -485,11 +518,12 @@ class BaseRunStore(ABC):
                 _keep_push_branch(raw, record)
             return record
 
-        return self._modify(project, run_id, mutate)
+        return self._modify_with_snapshot(project, run_id, mutate, spec_snapshot)
 
-    def create(self, project: str, run_id: str, record: dict) -> dict:
-        """Create a new record; the run must not exist (otherwise :class:`PreconditionError`)."""
-        return self._write_with_precondition(project, run_id, record, create=True)
+    def create(self, project: str, run_id: str, record: dict, *, spec_snapshot: dict | None = None) -> dict:
+        """Create a new record; the run must not exist (otherwise :class:`PreconditionError`).
+        ``spec_snapshot`` is stored atomically with the record where supported (see :meth:`write`)."""
+        return self._write_with_precondition(project, run_id, record, create=True, spec_snapshot=spec_snapshot)
 
     def write(
         self,
@@ -499,14 +533,19 @@ class BaseRunStore(ABC):
         *,
         allow_missing: bool = False,
         expect: RunStatus | None = None,
+        spec_snapshot: dict | None = None,
     ) -> dict:
         """Write a record (engine checkpoints); the transition from the stored status must be allowed per
         ``RUN_TRANSITIONS`` (or identical for a non-terminal status).
 
         ``allow_missing=True``: the run may also be missing (new creation, e.g. queued placeholder
         that `run_loop` overwrites at start). ``expect``: the stored status must be exactly
-        this (otherwise :class:`PreconditionError`)."""
-        return self._write_with_precondition(project, run_id, record, allow_missing=allow_missing, expect=expect)
+        this (otherwise :class:`PreconditionError`). ``spec_snapshot`` (a fresh run's snapshot,
+        ADR 0075 stage 2) is stored with the record in the same transaction where the backend keeps
+        snapshots; a backend that keeps none ignores it and the write still succeeds."""
+        return self._write_with_precondition(
+            project, run_id, record, allow_missing=allow_missing, expect=expect, spec_snapshot=spec_snapshot
+        )
 
     def approve(self, project: str, run_id: str, record: dict, actor: str | None = None) -> dict:
         """Approval audit: set ``approved_by`` (status stays ``needs_approval``).

@@ -288,6 +288,27 @@ step logs every rewritten path. On the host the trusted copy wins; this warning 
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
 resolver leaves that spelling alone).
 
+**Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
+job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
+stores a version id and hashes), when the `spec_snapshots` table is removed. When a run starts, fabrikant
+stores a snapshot with the run in the run store. It holds only: the expanded spec, every `prompt_file` the
+spec references, the helper scripts a step's `cmd` names literally (`scripts/name.sh`, the same rule as the
+sandbox helper mounts — substituted values never add files, a path with `..` is never resolved) and the
+files the spec lists under the optional top-level key `snapshot_files` (paths relative to the spec directory,
+for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
+a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from
+there instead of the server's spec directory, and a resumed run always continues with its snapshot, never with
+a meanwhile-changed spec. A named file that cannot be part of the snapshot is refused at load/`fabrikant
+validate` time with an error naming the file and the step, instead of failing in a pod: a missing
+`prompt_file` or `snapshot_files` entry (in any loop — the spec is invalid until it exists next to the spec or
+via the installation/package fallbacks for prompts), an absolute `prompt_file` outside the spec directory (and
+the installation/package fallbacks), a `..` reference, a symlink (also one leaving the spec directory), or a
+file over the snapshot size limits (5 MiB per file, 25 MiB total, 500 files). Not snapshot content: files
+bundled with fabrikant (relay prompts, packaged helpers — they ship with the job image), the spec's
+`env_file` (host secrets; the orchestrator's deployment provides its own), and `scripts/...` references that
+resolve nowhere (the target repo's own worktree scripts). The snapshot is taken at run start; a queued run
+snapshots when it starts.
+
 **`vars:`** — `{name}` applies throughout the spec (type-preserving if the string is only `{name}`). Other `{x}`
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other
 `vars` (`a: "{b}"`); cycles are an error.

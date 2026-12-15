@@ -659,12 +659,12 @@ def test_develop_loop_runs_end_to_end_on_gitlab(instance, projects_dir, runs_dir
     monkeypatch.setattr(human_gate, "_step_llm", opinion)
     root = tmp_path / "checkout"
     _clone(instance, f"{instance.api_url.removesuffix('/api/v4')}/{repo}.git", root)
-    (tmp_path / "builder.md").write_text("You are the developer. Make the answer right.\n")
+    (projects_dir / "builder.md").write_text("You are the developer. Make the answer right.\n")
     develop = {
         "use": "develop",
         "with": {
             "repo": repo,
-            "prompt_file": str(tmp_path / "builder.md"),
+            "prompt_file": "builder.md",
             "lint_cmd": LINT_CMD,
             "test_cmd": TEST_CMD,
             "builder_backend": "claude_code",

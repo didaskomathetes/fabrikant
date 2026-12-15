@@ -35,6 +35,7 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `push_identity` | string | optional | Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078). |
 | `notify` | object | optional | Alert channels for run events (run_failed, run_exhausted, run_passed). |
 | `notify_events` | list of `run_failed` \| `run_exhausted` \| `run_passed` | optional | Legacy top-level form of notify.events. |
+| `snapshot_files` | list of string | optional | Files next to the spec (paths relative to the spec directory) stored in each run's spec snapshot in addition to the prompt_file and scripts/... helpers a step names, e.g. a neighbour a named script loads. A missing file, a `..` path or a symlink out of the spec directory is refused. Stop-gap until the spec versions of ADR 0085. |
 | `extra_context` | list of → `context_source` | optional | Project-level prompt context sources for LLM steps (ADR 0008). Step-level extra_context supplements these. |
 | `retry` | → `retry` | optional | Retry policy for failed runs (ADR 0036). max: 0 disables retry. Loop-level retry overrides the project-level block. |
 | `vars` | object | optional | Spec-level variables substituted as {name} in all strings (ADR 0047). Keys must be identifiers and must not shadow reserved runtime variables (project, root, issue_number, ...). |
