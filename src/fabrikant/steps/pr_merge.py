@@ -55,6 +55,14 @@ merged with the latest base) and the queue's merge method applies (a different `
 - `always`: detect the queue first (cached) and enqueue; no queue, or a host without merge queues
   (GitLab: merge trains are not supported), is an `environment` failure, never a direct merge.
 - `never`: merge directly; a merge-queue refusal is an `environment` failure that says so.
+
+`delete_branch` (default `true`, issue #558): once the step confirms the merge (direct, or the queue reports it merged),
+it deletes the run's work branch (`branch` in the context) on the host and prunes the server repo's stale
+`origin/<branch>` tracking ref, so a later feed of the same issue starts fresh from the base instead of continuing
+the merged branch (issue #323). Only a branch that is the PR's head in the same repository is deleted; a failed
+deletion is a warning, never a failed step (the merge happened). A PR only queued is merged later by the host, so its
+branch is left to the host (GitHub: `delete_branch_on_merge`). Failed runs never reach this, so their branches stay
+as the checkpoint-recovery source.
 """
 
 from __future__ import annotations
@@ -64,9 +72,12 @@ import threading
 import time
 import urllib.error
 from collections.abc import Callable
+from pathlib import Path
 
+from .. import gitops
 from ..context import _substitute
-from ..failures import ConfigError, Failure, classify_http, failed
+from ..failures import ConfigError, Failure, GitError, classify_http, failed
+from ..gitauth import origin_url
 from ..hosting import HostingNotSupported, Provider, get_provider
 from ..hosting.base import EnqueueRejected, HostingError, HostingRefused, MergeQueue, PullRequest
 from ..i18n import t
@@ -81,6 +92,7 @@ _UPDATE_CHECKS_WAIT_TIMEOUT_S = 1800  # required checks on the new head (CI dura
 _UPDATE_CHECKS_POLL_INTERVAL_S = 15  # checks take minutes; polling every few seconds only burns API quota
 _UPDATE_MAX_ROUNDS = 3  # update-branch calls per step: the base may move on while the checks of an update run
 UPDATE_CHECKS_TIMEOUT_KEY = "update_branch_checks_timeout"  # step key (validated at spec load, see specs.py)
+DELETE_BRANCH_KEY = "delete_branch"  # step key: false keeps the work branch after the merge (default true)
 
 QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER = "auto", "always", "never"
 _QUEUE_MODES = (QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER)
@@ -314,7 +326,18 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
         # Mostly comes from the context (e.g. no PR created beforehand) — no environment error.
         return failed(t("steps.pr_merge.pr_merge_pr_number_cannot", raw=raw), FailureKind.UNKNOWN)
     pr_number = int(raw)
-    merge = _QueueMerge(provider, repo, pr_number, step, emit or (lambda _line: None), _trigger_head(ctx, pr_number))
+    emit = emit or (lambda _line: None)
+    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number))
+    res = _merge(merge, provider, repo, pr_number, step, method, queue_mode)
+    if res.get("ok") and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED and step.get(DELETE_BRANCH_KEY, True):
+        res["summary"] += _delete_work_branch(ctx, provider, repo, pr_number, emit)
+    return res
+
+
+def _merge(
+    merge: _QueueMerge, provider: Provider, repo: str, pr_number: int, step: dict, method: str, queue_mode: str
+) -> dict:
+    """Merge or enqueue the PR per ``queue_mode``; a direct merge's result has no verdict."""
     if queue_mode == QUEUE_ALWAYS:
         return merge.required()
     if queue_mode == QUEUE_AUTO:
@@ -322,6 +345,37 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
         if settled is not None:
             return settled
     return _merge_directly(provider, repo, pr_number, step, method, queue_mode, merge)
+
+
+def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int, emit: Emit) -> str:
+    """After a confirmed merge: delete the run's work branch on the host and prune its tracking ref (issue #558).
+
+    Returns a note for the summary ("" = nothing to delete). Only the run's ``branch`` is deleted, and only when it
+    is the merged PR's head in this repository (never a fork's branch, never another PR's). Failures are warnings."""
+    branch = str(ctx.get("branch") or "").strip()
+    if not branch:
+        return ""
+    try:
+        pr = provider.get_pr(repo, pr_number)
+        if pr.head_ref != branch or not pr.same_repository:
+            return ""
+        provider.delete_branch(repo, branch)
+        _prune_tracking_ref(ctx, branch)
+    except (*_HOST_ERRORS, GitError) as e:
+        note = t("steps.pr_merge.branch_kept", branch=branch, detail=str(e)[:300])
+        emit(f"  ⚠ {note}")
+        return f" ({note})"
+    return f" ({t('steps.pr_merge.branch_deleted', branch=branch)})"
+
+
+def _prune_tracking_ref(ctx: dict, branch: str) -> None:
+    """Drop the run checkout's ``origin/<branch>`` once origin no longer has it (a checkout without origin: no-op)."""
+    workdir = str(ctx.get("workdir") or "")
+    root = Path(workdir)
+    if not workdir or not (root / ".git").exists() or not origin_url(root):
+        return
+    with gitops.repo_lock(root):  # shared repo: not parallel to worktree add (issue #460)
+        gitops.sync_tracking_ref(root, branch)
 
 
 def _merge_directly(

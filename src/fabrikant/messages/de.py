@@ -774,6 +774,8 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.queue_no_head": "pr_merge: PR #{pr_number}: der Host meldet keinen Head-Commit — nicht eingereiht",
     "steps.pr_merge.queue_method_ignored": "method '{method}' ignoriert: die Merge-Queue merged mit '{queue_method}'",
     "steps.pr_merge.queue_no_update_branch": "update_branch übersprungen: die Merge-Queue testet den PR gemergt mit der aktuellen Base",
+    "steps.pr_merge.branch_deleted": "Arbeitsbranch {branch} gelöscht",
+    "steps.pr_merge.branch_kept": "Arbeitsbranch {branch} nicht gelöscht: {detail}",
     "steps.pr_review.comment_verdict": "Urteil: {verdict}",
     "steps.pr_review.verdict_approved": "freigegeben",
     "steps.pr_review.verdict_changes_requested": "Änderungen angefordert",
