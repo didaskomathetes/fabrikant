@@ -136,8 +136,10 @@ Not decided. Each has a recommendation.
    hashes) in 1.0.0 at the earliest; it can be late. The roles start simple: only the existing ADR 0030 roles, `admin`
    and `operator` (`viewer` stays read-only); no further roles (no privacy role, ADR 0089), and finer ones only when
    a need shows. The list of what ships when is the GitHub milestones (0.4.0 exists) plus `docs/roadmap.md`, not a new
-   document; #482 and #483 still need the 0.4.0 milestone, and breaking changes are marked in the milestone; egress scopes and approved allowlist additions (PR #539) ship in 0.4.x, once their
-   ADR is accepted, since they only add rules.
+   document; #482 and #483 still need the 0.4.0 milestone, and breaking changes are marked in the milestone.
+   Egress scopes (the egress ADR proposed in PR #539) are not planned for 0.4.0: it replaces the proxy, moves the
+   allowlist into the database and needs the project id (#478) and a credentials design (#477), so it is more than
+   added rules; its version is decided with the ADR.
    Decided (2026-12-15): the Kubernetes orchestrator job (ADR 0075 stage 2, #114) works in 0.4.0, so the per-run spec
    snapshot (#522) ships in 0.4.0 as an interim measure and the version tables of this ADR replace it in 1.0.0; its
    `restore_snapshot` part carries over. #531 (pause state and branch overrides into the store) ships in 0.4.0 and is
