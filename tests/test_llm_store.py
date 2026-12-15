@@ -99,6 +99,9 @@ def test_empty_or_unreadable_legacy_file_is_skipped(providers):
     assert llm.STORE.active_llm() is None
     llm._import_legacy(providers.parent)  # a directory: read_text raises an OSError
     assert llm.STORE.active_llm() is None
+    providers.write_bytes(b"\xff\xfe\n")  # not valid UTF-8: read_text raises UnicodeDecodeError
+    llm._import_legacy(providers)
+    assert llm.STORE.active_llm() is None
 
 
 def test_store_failure_falls_back_to_default(providers, monkeypatch):

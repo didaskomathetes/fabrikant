@@ -186,7 +186,7 @@ def _import_legacy(path: Path) -> None:
     An existing store choice wins (``if_absent``); an empty or unreadable file is skipped."""
     try:
         lines = path.read_text().splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return
     name = lines[0].strip() if lines else ""
     model = lines[1].strip() if len(lines) > 1 else ""
