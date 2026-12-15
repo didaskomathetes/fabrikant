@@ -53,10 +53,14 @@ failure share and tokens per `backend`/`model`.
 |---|---|---|---|
 | `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the proxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total`. Per family the first 100 distinct hosts keep their own label, further ones are summed as `other`; denied hosts have their own quota |
 | `fabrikant_egress_denied_total` | counter | `host` | requests the allowlist refused, per host (injection signal, cf. ADR 0051); own 100-host label quota. Derived from the current proxy log, so rotation/truncation shows as a counter reset |
+| `fabrikant_egress_max_clients_refused_total` | counter | — | refusals because `MaxClients` connections were open (tinyproxy's "Maximum number of connections reached" line; the stall signature of #111). Derived from the current proxy log, so rotation/truncation shows as a counter reset |
+| `fabrikant_egress_idle_timeouts_total` | counter | — | connections the proxy closed after the idle timeout (`FABRIKANT_EGRESS_IDLE_TIMEOUT`, "Idle Timeout" line). Derived from the current proxy log, so rotation/truncation shows as a counter reset |
+| `fabrikant_egress_connection_seconds` | histogram | — | connection lifetimes, accept and close lines paired by file descriptor (unpaired, malformed or backwards-stamped lines are skipped). The share above a candidate timeout bounds what that timeout could cut. Derived from the current proxy log, so rotation/truncation shows as a reset |
 
 **No bytes per host yet:** the proxy log has no transfer sizes (ADR 0088, #284). The counts are
 parsed from the log files of the Docker sandbox proxies; on Kubernetes the proxy pods log to
-stdout, which is not scraped into `/api/metrics`, so these families are empty there.
+stdout, which is not scraped into `/api/metrics`, so there the per-host families and the lifetime
+histogram have no samples and the two lifecycle counters read a constant 0 (not a real measurement).
 
 ## Suggested Grafana/PromQL queries
 

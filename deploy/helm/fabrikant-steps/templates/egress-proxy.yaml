@@ -45,6 +45,7 @@ spec:
                   name: {{ include "steps.allowlistConfigMap" . }}
                   key: FABRIKANT_EGRESS_ALLOWLIST
             - {name: FABRIKANT_EGRESS_MAX_CLIENTS, value: {{ $proxy.maxClients | quote }}}
+            - {name: FABRIKANT_EGRESS_IDLE_TIMEOUT, value: {{ $proxy.idleTimeout | quote }}}
           securityContext:
             {{- include "steps.containerSecurity" . | nindent 12 }}
           resources:

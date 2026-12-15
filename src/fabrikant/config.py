@@ -713,6 +713,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Maximum concurrent client connections of the egress proxy (tinyproxy MaxClients)",
         "`50`",
     ),
+    EnvVar(
+        "FABRIKANT_EGRESS_IDLE_TIMEOUT",
+        _X,
+        "Idle timeout in seconds per proxied connection of the egress proxies (tinyproxy Timeout, 1-86400)",
+        "`600`",
+    ),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST_FILE", _X, "File with further allowed domains"),

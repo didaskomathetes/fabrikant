@@ -43,6 +43,10 @@ exhausted the proxy refuses new connections and such steps stall without output 
 the value when steps fetch dependencies in parallel; like the allowlist it is hashed into the pod annotation, so
 `helm upgrade` restarts the proxy with the new cap.
 
+**Idle timeout.** `egressProxy.idleTimeout` (default 600 s, tinyproxy `Timeout`, 1-86400) closes proxied
+connections that stay idle that long; both proxies use it. It does not touch step timeouts. See the
+[idle-timeout section in operations](../../../docs/operations.md#egress-proxy-idle-timeout) before changing it.
+
 ## Requirements
 
 - Kubernetes 1.30 or later.
