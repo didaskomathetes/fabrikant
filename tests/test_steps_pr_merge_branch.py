@@ -8,6 +8,8 @@ import pytest
 from helpers import http_error
 
 from fabrikant import gitops
+from fabrikant.hosting import HostingNotSupported, spec_context
+from fabrikant.hosting.github import GitHubProvider
 from fabrikant.i18n import t
 from fabrikant.steps import git, pr_merge
 
@@ -15,22 +17,27 @@ BRANCH = "fabrikant/k8s/86"
 DELETE_URL = "https://api.github.com/repos/o/r/git/refs/heads/fabrikant/k8s/86"
 
 
-def _pr(head_ref: str = BRANCH, head_repo: str = "o/r", merged: bool = False) -> dict:
+def _pr(head_ref: str = BRANCH, head_repo: str = "o/r", merged: bool = False, base_ref: str = "main") -> dict:
     return {
         "state": "closed" if merged else "open",
         "merged": merged,
         "head": {"sha": "a" * 40, "ref": head_ref, "repo": {"full_name": head_repo}},
-        "base": {"ref": "main", "repo": {"full_name": "o/r"}},
+        "base": {"ref": base_ref, "repo": {"full_name": "o/r"}},
     }
 
 
-def _patch(monkeypatch, pr: dict | None = None, delete_exc: Exception | None = None) -> list[tuple[str, str]]:
-    """Fake GitHub: GET returns ``pr``, the merge succeeds, DELETE raises ``delete_exc``; returns the calls."""
+def _patch(
+    monkeypatch, pr: dict | None = None, delete_exc: Exception | None = None, default_branch: str = ""
+) -> list[tuple[str, str]]:
+    """Fake GitHub: GET returns ``pr`` (``GET /repos/o/r``: ``{"default_branch": ...}``), the merge succeeds,
+    DELETE raises ``delete_exc``; returns the calls."""
     calls: list[tuple[str, str]] = []
 
     def _api(method, url, token, payload=None, accept=None):
         calls.append((method, url))
         if method == "GET":
+            if default_branch and url.rstrip("/").endswith("/repos/o/r"):
+                return {"default_branch": default_branch}
             return pr or _pr()
         if method == "DELETE" and delete_exc is not None:
             raise delete_exc
@@ -82,6 +89,67 @@ def test_another_head_or_a_fork_is_never_deleted(monkeypatch):
         calls = _patch(monkeypatch, pr=pr)
         assert _run()["ok"] is True
         assert all(method != "DELETE" for method, _ in calls)
+
+
+def _protected_note(branch: str) -> str:
+    return t("steps.pr_merge.branch_kept", branch=branch, detail=t("steps.pr_merge.branch_protected"))
+
+
+def test_default_branch_head_is_never_deleted(monkeypatch):
+    """Issue #602: a release PR ``main → release/0.4.0`` merged by a manual run (``branch=main``) must not delete
+    the repository's default branch, even though the run's branch matches the PR head."""
+    calls = _patch(monkeypatch, pr=_pr(head_ref="main", base_ref="release/0.4.0"), default_branch="main")
+    emitted: list[str] = []
+    res = _run(ctx={"branch": "main"}, emitted=emitted)
+    assert res["ok"] is True
+    assert all(method != "DELETE" for method, _ in calls)
+    assert _protected_note("main") in res["summary"]
+    assert any(_protected_note("main") in line for line in emitted)
+
+
+def test_spec_repo_branch_is_never_deleted(monkeypatch):
+    """Issue #602: the spec's configured base (``repo.branch``, here the non-default ``develop``) is never deleted,
+    also when it is not the host's default branch and not the PR's base."""
+    calls = _patch(monkeypatch, pr=_pr(head_ref="develop", base_ref="release/1"), default_branch="main")
+    with spec_context({"repo": {"branch": "develop"}}):
+        res = _run(ctx={"branch": "develop"})
+    assert res["ok"] is True
+    assert all(method != "DELETE" for method, _ in calls)
+    assert _protected_note("develop") in res["summary"]
+
+
+def test_pr_base_branch_is_never_deleted(monkeypatch):
+    """Issue #602: a head that is the merged PR's base branch is never deleted."""
+    calls = _patch(monkeypatch, pr=_pr(head_ref="release/1", base_ref="release/1"), default_branch="main")
+    res = _run(ctx={"branch": "release/1"})
+    assert res["ok"] is True
+    assert all(method != "DELETE" for method, _ in calls)
+    assert _protected_note("release/1") in res["summary"]
+
+
+def test_base_start_variable_is_never_deleted(monkeypatch):
+    """Issue #602: a ``base`` start variable naming the head branch protects it too."""
+    calls = _patch(monkeypatch, pr=_pr(head_ref="integration", base_ref="release/1"), default_branch="main")
+    res = _run(ctx={"branch": "integration", "base": "integration"})
+    assert res["ok"] is True
+    assert all(method != "DELETE" for method, _ in calls)
+    assert _protected_note("integration") in res["summary"]
+
+
+def test_host_without_default_branch_still_protects_the_spec_branch(monkeypatch):
+    """Issue #602: a host that does not report a default branch (GitLab) contributes nothing, but the spec's
+    ``repo.branch`` still guards — and a host failure to report it must not break the deletion of a work branch."""
+
+    def _unsupported(self, ref):
+        raise HostingNotSupported("github: default_branch")
+
+    monkeypatch.setattr(GitHubProvider, "default_branch", _unsupported)
+    calls = _patch(monkeypatch, pr=_pr(head_ref="develop", base_ref="release/1"))
+    with spec_context({"repo": {"branch": "develop"}}):
+        res = _run(ctx={"branch": "develop"})
+    assert res["ok"] is True
+    assert all(method != "DELETE" for method, _ in calls)
+    assert _protected_note("develop") in res["summary"]
 
 
 def test_failed_merge_keeps_the_branch(monkeypatch):
