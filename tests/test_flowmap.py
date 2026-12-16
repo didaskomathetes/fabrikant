@@ -234,6 +234,72 @@ def test_a_label_removed_in_an_earlier_step_stays_gone():
     assert "external:develop:0" not in fmap.nodes
 
 
+def test_a_missing_label_removed_in_an_earlier_step_is_not_reachable():
+    # Step 1 removes `hold`, step 2 adds `ready`: `hold` is surely absent, so it cannot be carried from
+    # elsewhere towards a consumer requiring both — no edge, not even a possible one.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_issue_loop(
+                ["x"],
+                steps=[
+                    {"type": "issue", "action": "label", "remove_labels": ["hold"]},
+                    {"type": "issue", "action": "label", "labels": ["ready"]},
+                ],
+            ),
+            develop=_issue_loop(["ready", "hold"]),
+        )
+    )
+    assert ("tidy", "develop") not in _handoffs(fmap)
+    assert "external:develop:0" in fmap.nodes
+
+
+def test_a_missing_label_the_trigger_excludes_is_not_reachable():
+    # The started item surely never carried `hold` (every trigger excludes it, seeded as gone): adding
+    # `ready` cannot make a consumer requiring `hold` fire.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_issue_loop(
+                ["x"], exclude=["hold"], steps=[{"type": "issue", "action": "label", "labels": ["ready"]}]
+            ),
+            develop=_issue_loop(["ready", "hold"]),
+        )
+    )
+    assert ("tidy", "develop") not in _handoffs(fmap)
+
+
+def test_a_label_added_and_removed_by_the_same_step_is_not_a_hand_off():
+    # The handler adds first and removes afterwards, so `a` in both lists ends up removed: the step
+    # guarantees `a` is absent afterwards and must not feed a consumer requiring it.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_issue_loop(
+                ["x"],
+                steps=[{"type": "issue", "action": "label", "labels": ["a"], "remove_labels": ["a"]}],
+            ),
+            develop=_issue_loop(["a"]),
+        )
+    )
+    assert ("tidy", "develop") not in _handoffs(fmap)
+
+
+def test_an_added_wildcard_may_replace_a_label_removed_earlier():
+    # Surely absent unless re-placed: a `"{label}"` entry may substitute to the removed label itself,
+    # so the hand-off stays possible (one wildcard, one such label).
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_issue_loop(
+                ["x"],
+                steps=[
+                    {"type": "issue", "action": "label", "remove_labels": ["hold"]},
+                    {"type": "issue", "action": "label", "labels": ["{label}"]},
+                ],
+            ),
+            develop=_issue_loop(["hold"]),
+        )
+    )
+    assert _handoffs(fmap).get(("tidy", "develop")) == "possible"
+
+
 def test_reopening_a_pr_feeds_an_open_pr_consumer():
     # A manual loop's item is one the loop did not start or create: its state is unknown to the loop, so
     # reopening it is a state change of the step (the item may have been closed) and the open-PR consumer

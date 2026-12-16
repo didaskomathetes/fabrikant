@@ -363,12 +363,12 @@ class Handoff:
         # The step must change something the consumer looks at: a new item, a required label, an excluded
         # label taken away, or a state THIS step changes. A state an earlier step (or the trigger) put the
         # item in is carried but is not a change: a label step on an already-closed item leaves the
-        # filter's inputs untouched and starts nothing.
+        # filter's inputs untouched and starts nothing. Concreteness uses NET additions: the handler adds
+        # first and removes afterwards (steps/issue.py `_label`), so a label in both lists ends removed
+        # and is not a change towards a consumer that requires it.
+        net_added = self.added - self.removed
         concrete = (
-            self.new
-            or bool(self.added & consumer.labels)
-            or bool(self.removed & consumer.exclude)
-            or self.state_changed
+            self.new or bool(net_added & consumer.labels) or bool(self.removed & consumer.exclude) or self.state_changed
         )
         missing = consumer.labels - self.known
         if not missing:
@@ -386,10 +386,14 @@ class Handoff:
         # still carry them AND the step changes something: `maybe` (inherit_labels) is a possibility of
         # the ITEM, not a change of the STEP — an unrelated later step must not re-emit it, so the maybe
         # branch needs the concreteness guard. A remove wildcard can only take labels away, and an
-        # unknown state says nothing about labels: neither makes a missing label present. The last branch
-        # below covers the remaining case: an incomplete item (one the loop did not create, or a `pr` step
-        # that only partially declares it) this step concretely changes may carry the missing labels from
-        # elsewhere.
+        # unknown state says nothing about labels: neither makes a missing label present.
+        #
+        # One surely-absent set serves every branch below: `removed_ever` is net of this step (a re-added
+        # label leaves `gone`, a same-step removal enters it; subtracting `net_added` keeps that true here
+        # too). A surely-absent label cannot be carried from elsewhere or be a mere `maybe` — but an added
+        # wildcard may re-place it, at most `add_wildcards` such labels.
+        gone = self.removed_ever - net_added
+        maybe = self.maybe - gone
         if self.add_wildcards:
             # Each runtime-variable entry substitutes to exactly one label, so the step can place at most
             # `add_wildcards` labels. On an item the loop CREATED (`declared`), those are the only labels
@@ -398,28 +402,21 @@ class Handoff:
             # the item may also carry labels no spec names, so the budget is only one possibility, not
             # the bound: the last branch below covers the rest (a wildcard counts as the step's concrete
             # change — it may BE a required label).
-            unexplained = missing - self.maybe - self.added
+            unexplained = missing - maybe - net_added
             if self.declared and len(unexplained) <= self.add_wildcards:
                 return Certainty.POSSIBLE
-        if missing <= self.maybe and concrete:
+        if missing <= maybe and concrete:
             return Certainty.POSSIBLE
-        # An item whose labels the step does not fully declare may carry the missing required labels:
-        # decision 2's possible case ("the step adds at least one required label but the others are
-        # unknown — the item may carry them from elsewhere"). That is an item the loop did not create,
-        # or one a `pr` step only partially declares — it reuses an open PR and only adds labels
-        # (steps/pr.py), so a reused PR may carry labels the spec does not name. The step must change
-        # something the consumer looks at: a concrete required label, an excluded label taken away, a
-        # state change — or an added wildcard, a `{label}` that may BE the required label the item
-        # lacks while the incomplete item carries the rest from elsewhere (decision 2's possible case).
-        # A remove-only wildcard takes labels away and never makes one present. The wildcard budget
-        # above bounds the wildcards only on an item the loop CREATED with exactly its declared labels
-        # (``declared``): there a `{label}` can place at most `add_wildcards` labels and nothing more,
-        # so a failed budget means no edge. A started or reused item carries labels no spec names, so
-        # there the wildcards are not budget-bound.
+        # An item whose labels the step does not fully declare may carry the missing required labels from
+        # elsewhere (decision 2's possible case), provided the step concretely changes something the
+        # consumer looks at — or adds a wildcard, which may BE a required label while the item carries
+        # the rest. Surely-absent labels are the exception: they cannot be carried, only re-placed by
+        # the added wildcards, so they must fit the wildcard count.
         if (
             not self.declared
             and (concrete or self.add_wildcards > 0)
-            and (not self.new or bool(self.added & consumer.labels) or self.add_wildcards > 0)
+            and (not self.new or bool(net_added & consumer.labels) or self.add_wildcards > 0)
+            and len(missing & gone) <= self.add_wildcards
         ):
             return Certainty.POSSIBLE
         return None
