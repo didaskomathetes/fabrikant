@@ -13,8 +13,9 @@ from typing import cast
 import pytest
 from sandbox_runtimes import _configure_host_exchange
 
-from fabrikant import sandbox
+from fabrikant import sandbox, specs
 from fabrikant.backends import AgentBackend, OneShotCliBackend
+from fabrikant.i18n import t as _t
 from fabrikant.steps import agent as agent_step
 
 _PR_BRANCH = "feat/flow-map"
@@ -81,11 +82,12 @@ def _run(be: OneShotCliBackend, workdir: Path) -> dict:
 
 
 def test_reply_result_on_named_pr_branch_is_accepted(pr_repo, monkeypatch):
-    """The issue's scenario: with `result_branches: ["{pr_head_branch}"]` the result is applied."""
+    """The issue's scenario: with `result_branches: ["{pr_head_ref}"]` the result is applied."""
     _configure_host_exchange(monkeypatch)
     be = _CheckoutBackend(pr_repo)
-    step = {agent_step.RESULT_BRANCHES_KEY: ["{pr_head_branch}"]}
-    assert agent_step._apply_result_anchors(cast(AgentBackend, be), {"pr_head_branch": _PR_BRANCH}, step) is None
+    step = {agent_step.RESULT_BRANCHES_KEY: ["{pr_head_ref}"]}
+    ctx = {"pr_head_ref": _PR_BRANCH}  # the runtime PR context key (`scheduler.pr_vars`, `RESERVED_VARS`)
+    assert agent_step._apply_result_anchors(cast(AgentBackend, be), ctx, step) is None
     res = _run(be, pr_repo)
     assert res["status"] == "done", res
     assert (pr_repo / "fix.txt").read_text() == "fix\n"
@@ -105,7 +107,7 @@ def test_reply_result_without_anchor_is_rejected(pr_repo, monkeypatch):
     [
         (None, {}, ()),
         ("{pr_head_ref}", {"pr_head_ref": "feat/x"}, ("refs/remotes/origin/feat/x",)),
-        (["{pr_head_branch}", " ", "main"], {}, ("refs/remotes/origin/main",)),  # unresolved/empty skipped
+        (["{pr_head_ref}", " ", "main"], {}, ("refs/remotes/origin/main",)),  # unresolved/empty skipped
     ],
 )
 def test_result_branches_become_origin_refs(raw, ctx, expected):
@@ -129,3 +131,13 @@ def test_result_branches_ignored_for_non_oneshot_backends():
     assert (
         agent_step._apply_result_anchors(cast(AgentBackend, be), {}, {agent_step.RESULT_BRANCHES_KEY: ["main"]}) is None
     )
+
+
+@pytest.mark.parametrize("step_type", ["shell", "review", "pr_review"])
+def test_result_branches_rejected_on_other_step_types(step_type):
+    (err,) = specs._validate_step_common({"type": step_type, agent_step.RESULT_BRANCHES_KEY: ["main"]}, "s")
+    assert err == _t("specs.result_branches_only_for_agent", where="s")
+
+
+def test_result_branches_allowed_on_agent_steps():
+    assert specs._validate_step_common({"type": "agent", agent_step.RESULT_BRANCHES_KEY: ["main"]}, "s") == []

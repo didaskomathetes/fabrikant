@@ -487,7 +487,7 @@
         "result_branches": {
           "x-types": ["agent"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
-          "description": "agent: branches (templated, e.g. [\"{pr_head_branch}\"]) whose head on the host (refs/remotes/origin/<name>, pinned at exchange start) the sandboxed result may descend from besides the base commit — for prompts that check out that branch in the container (#581, ADR 0054 amendment 2026-12-16). Unresolved or unknown branches are skipped."
+          "description": "agent: branches (templated, e.g. [\"{pr_head_ref}\"]) whose head on the host (refs/remotes/origin/<name>, pinned at exchange start) the sandboxed result may descend from besides the base commit — for prompts that check out that branch in the container (#581, ADR 0054 amendment 2026-12-16). Unresolved or unknown branches are skipped."
         },
         "allow_agent_token": {
           "x-types": ["agent", "shell"],

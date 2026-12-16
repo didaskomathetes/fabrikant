@@ -425,7 +425,7 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
     return None
 
 
-RESULT_BRANCHES_KEY = "result_branches"
+RESULT_BRANCHES_KEY = sandbox.RESULT_BRANCHES_KEY
 
 
 def _apply_result_anchors(be: AgentBackend, ctx: dict, step: dict) -> str | None:

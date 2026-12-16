@@ -54,7 +54,10 @@ from .hosting import registered_providers
 from .hosting.select import HOSTING_KEY
 from .relay.config import expand_loops as expand_relay_loops
 from .runs import LOCK_KEY_SEP
-from .sandbox import STEP_IMAGE_KEY  # by name: tests/test_spec_key_types.py resolves module constants
+from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
+    RESULT_BRANCHES_KEY,
+    STEP_IMAGE_KEY,
+)
 from .spec_expand import expand_spec
 from .steps import extra_context
 from .steps import registry as step_registry
@@ -684,7 +687,7 @@ _IMAGE_STEP_TYPES = frozenset({"shell", "agent"})
 
 
 def _validate_step_common(st: dict, where: str) -> list[str]:
-    """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
+    """Cross-type step fields: `sandboxed` (shell only, ADR 0054), `result_branches` (agent only, #581) and `github_identity` (ADR 0010).
 
     Checked for every step, so a key on a step type that ignores it fails validation instead of
     being dropped silently at runtime."""
@@ -698,6 +701,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
     errs += _validate_step_image(st, where)
+    if RESULT_BRANCHES_KEY in st and st.get("type") != "agent":
+        errs.append(_t("specs.result_branches_only_for_agent", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     gid = st.get("github_identity")

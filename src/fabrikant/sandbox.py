@@ -370,6 +370,9 @@ SANDBOX_SPEC_KEY = "sandbox"
 STEP_IMAGE_KEY = "image"
 _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
 
+# Agent-step key naming branches an isolated result may descend from besides the base (#581, `Exchange.anchors`).
+RESULT_BRANCHES_KEY = "result_branches"
+
 
 def step_image_name(step: Mapping[str, object]) -> str:
     """The step's ``image`` name (stripped), or "" when the step names none (or a non-string, which validation rejects)."""
