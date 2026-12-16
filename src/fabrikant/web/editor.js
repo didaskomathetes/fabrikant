@@ -645,6 +645,9 @@ async function graphDraftSave() {
   // specCache per project) — the old no-op `name + "/"` never hit.
   for (const k of Object.keys(loopSpecCache)) if (k.startsWith(name + "/")) delete loopSpecCache[k];
   delete specCache[name];
+  // The flow map caches the spec-derived map too: without this the advertised round trip
+  // Flow -> "edit in graph" -> save -> Flow would redraw the pre-edit map (round-5 review point 1).
+  reloadFlow();
   // refresh(force) re-renders the detail view; renderDetail calls loadGraph.
   await refresh({ force: true });
   closeGraphCard();

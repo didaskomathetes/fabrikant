@@ -14,7 +14,7 @@ It is the third view mode of a project page (**List | Graph | Flow** in the head
 | Node | Meaning |
 |---|---|
 | loop (green) | A loop of the project. A purple border and `◆ n`: memories bound to it. |
-| entry (purple diamond) | A trigger that is not a work item: `manual`, `cron`, `on_webhook`, `on_alert`, `on_slack`, `on_file`. |
+| entry (purple card) | A trigger that is not a work item: `manual`, `cron`, `on_webhook`, `on_alert`, `on_slack`, `on_file`. |
 | dashed box | An `on_issue`/`on_pr` trigger that no loop of the project feeds for certain: fed by people, another project, a helper script, or by nothing. A missing hand-off shows here. |
 | a person decides (orange) | Steps with `approval: true`, `human_gate`, `escalation`: the run waits for a person. |
 | merged (blue) | `pr_merge`. |

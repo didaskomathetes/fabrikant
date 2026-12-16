@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -157,6 +157,22 @@ def test_an_inherited_excluded_label_downgrades_the_edge():
     )
     assert _handoffs(fmap) == {("mk", "develop"): "possible"}
     assert "external:develop:0" in fmap.nodes
+
+
+def test_trigger_exclusions_are_known_absent_on_the_started_item():
+    # Round-5 review nit 1: labels every trigger of the kind excludes are surely absent on the item the
+    # loop started for — a later label step stays certain towards a consumer excluding one of them, and no
+    # spurious external entry stays visible.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            refine=_issue_loop(
+                ["a"], exclude=["hold"], steps=[{"type": "issue", "action": "label", "labels": ["ready"]}]
+            ),
+            develop=_issue_loop(["a", "ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("refine", "develop"): "certain"}
+    assert "external:develop:0" not in fmap.nodes
 
 
 def test_an_inherited_label_from_a_runtime_variable_is_not_complete():
@@ -512,6 +528,70 @@ def test_an_edit_with_a_runtime_variable_state_may_close_or_reopen():
     assert "external:archive:0" in fmap.nodes and "external:review:0" in fmap.nodes
 
 
+def test_a_label_after_a_close_feeds_closed_state_consumers_not_open_ones():
+    # Round-5 review point 2: a LABEL step does not change the state — the hand-off leaves the item
+    # in the state an earlier step put it in. A label after a close must not feed an open-issue
+    # consumer as certain/open; the closed-state PR consumer gets the hand-off instead.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            closer=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "issue", "action": "edit", "number": "{pr_number}", "state": "closed"},
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]},
+                ],
+            ),
+            archive=_pr_loop(["dev", "done"], states=["closed"]),
+            review=_pr_loop(["dev", "done"]),
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert ("closer", "archive") in handoffs  # closed PRs: the label hand-off feeds them
+    assert ("closer", "review") not in handoffs  # open PRs only: the item is closed, no edge
+
+
+def test_a_label_after_a_merge_does_not_feed_open_state_consumers():
+    # Round-5 review point 2, symmetric case: a pr_merge step followed by a label leaves the PR
+    # merged — a closed-state consumer sees it (merged counts as closed), an open one does not.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            merger=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "pr_merge", "pr": "{pr_number}"},
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]},
+                ],
+            ),
+            archive=_pr_loop(["dev", "done"], states=["closed"]),
+            review=_pr_loop(["dev", "done"]),
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert ("merger", "archive") in handoffs
+    assert ("merger", "review") not in handoffs
+
+
+def test_a_label_after_a_runtime_variable_state_edit_is_never_certain():
+    # Round-5 review point 2: after `state: "{st}"` the item may be open or closed — a later label
+    # step inherits that unknown state, so no consumer can be certain of the hand-off.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            editor=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"},
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]},
+                ],
+            ),
+            archive=_pr_loop(["dev", "done"], states=["closed"]),
+            review=_pr_loop(["dev", "done"]),
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert handoffs.get(("editor", "archive")) == "possible"
+    assert handoffs.get(("editor", "review")) == "possible"
+
+
 def test_plugin_steps_declare_their_effects(monkeypatch):
     def handler(ctx, step, emit):
         return {"ok": True, "summary": ""}
@@ -530,6 +610,34 @@ def test_plugin_steps_declare_their_effects(monkeypatch):
     finally:
         registry.unregister_step("jira_sync")
         registry.unregister_step("plain_plugin")
+
+
+def test_a_broken_plugin_return_value_is_contained(monkeypatch):
+    # Round-5 review nit 2: a plugin returning None or non-Effect items must not turn the viewer into a 500 —
+    # the bad return is logged and dropped, like a raising one. The casts model a plugin that ignores the
+    # declared EffectsFn contract — exactly what a broken third-party plugin does.
+    def handler(ctx, step, emit):
+        return {"ok": True, "summary": ""}
+
+    registry.register_step("bad_none", handler, flow_effects=cast(flowmap.EffectsFn, lambda step: None))
+    registry.register_step(
+        "bad_items", handler, flow_effects=cast(flowmap.EffectsFn, lambda step: [None, "not-an-effect", 42])
+    )
+    try:
+        fmap = flowmap.build_flow_map(
+            _spec(
+                broken=_manual({"type": "bad_none"}, {"type": "bad_items"}, {"type": "shell", "cmd": "true"}),
+                work=_issue_loop(["synced"]),
+            )
+        )
+        assert _handoffs(fmap) == {}
+        # All three steps survive in the drill-down; the broken ones simply contribute no edges.
+        steps = fmap.nodes[flowmap.loop_node_id("broken")].detail["steps"]
+        assert [s["index"] for s in steps] == [0, 1, 2]
+        assert all(not s["handoffs"] for s in steps)
+    finally:
+        registry.unregister_step("bad_none")
+        registry.unregister_step("bad_items")
 
 
 def test_entry_point_plugins_keep_their_flow_effects(monkeypatch):

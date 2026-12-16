@@ -58,7 +58,16 @@ An edge is
 - **certain** when every required label of the consumer is known on the item, none of its excluded labels is, the
   repository is the same and the item state (open/closed/merged) is accepted;
 - **possible** when the step adds at least one required label but the others are unknown (the item may carry them
-  from elsewhere), or when the labels contain an unresolved runtime variable (`{label}`).
+  from elsewhere), or when the labels contain an unresolved runtime variable (`{label}`) — in the added **or the
+  removed** list (the handler substitutes both, so a removed `{label}` may take a required label away), or when the
+  item's state comes from a runtime variable (`edit` with `state: "{st}"`: the item ends open or closed, so a
+  consumer for either state may fire but never for certain), or when an excluded label may still be present
+  (inherited via `inherit_labels`, or an unknown label of an item this loop did not create), or when a multi-trigger
+  loop may have started for a trigger whose required labels the item does not surely carry.
+
+A label step does not change the item's state: the hand-off leaves it in the state an earlier step put it in, so a
+label after a close feeds closed-state consumers, not open ones. Labels excluded by every trigger of a kind are
+known-absent on the item the loop started for.
 
 An edge is never drawn when an excluded label is known to be present or the repository differs.
 
@@ -84,7 +93,9 @@ An edge is never drawn when an excluded label is known to be present or the repo
 ### 5. UI: a read-only flow view
 
 - A third view mode next to the loop list and the spec graph: **Flow**. Same vendored Cytoscape, no new dependency.
-- Layout left to right: entries → loops → exits. Certain edges solid, possible edges dashed; edge label = the state
+- Layout top-down in the main view (Cytoscape `breadthfirst`, directed): entries above, loops in the middle, exits
+  below; the drill-down into a loop lays its steps out as one vertical chain with feeders to the left and targets to
+  the right (preset positions). Certain edges solid, possible edges dashed; edge label = the state
   that carries the hand-off (e.g. `issue +ready for development`, `PR merged`).
 - Interaction taken over from the super-board map, adapted to Cytoscape:
   - **Focus panel** on click: what the loop does (description), what starts it, what it hands on, who feeds it,

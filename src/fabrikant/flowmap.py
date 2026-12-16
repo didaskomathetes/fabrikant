@@ -227,7 +227,17 @@ def step_effects(step: Mapping[str, Any]) -> list[Effect]:
     if fn is None:
         return []
     try:
-        return fn(step)
+        effects = fn(step)
+        # Materialise and validate inside the try (round-5 review nit 2): a plugin returning None or
+        # non-Effect items would raise later in _walk_steps/_apply and turn the viewer into a 500 —
+        # a bad return is logged and dropped, like a raising one.
+        out: list[Effect] = []
+        for e in effects:
+            if isinstance(e, Effect):
+                out.append(e)
+            else:
+                _log.warning("flow_effects of step type %r returned a non-Effect %r — ignored", stype, e)
+        return out
     except Exception as exc:  # noqa: BLE001 — a broken plugin must not break the flow map
         _log.warning("flow_effects of step type %r failed: %s", stype, exc)
         return []
@@ -356,6 +366,8 @@ class _Tracked:
     maybe: frozenset[str] = frozenset()
     complete: bool = False
     gone: frozenset[str] = frozenset()  # labels an earlier step took away: surely absent unless re-added
+    state: ItemState = ItemState.OPEN  # the state an earlier step left the item in
+    state_unknown: bool = False  # an earlier `edit` set the state from a runtime variable: open or closed
 
 
 def _repo(raw: object, default: str) -> str:
@@ -402,7 +414,11 @@ def _initial_items(consumers: list[Consumer]) -> dict[str, _Tracked]:
             # A multi-trigger loop may have started for any of its triggers: the labels only some triggers
             # require are possibly on the item (round-1 review: they must not vanish from the picture).
             maybe = frozenset().union(*label_sets) - known
-            items[var] = _Tracked(kind, known, maybe)
+            # Labels every trigger of the kind excludes are surely absent on the started item too
+            # (round-5 review nit 1): seed them as gone, so a later label step does not stay "possible"
+            # towards a consumer that excludes one of them.
+            gone = frozenset.intersection(*[c.exclude for c in consumers if c.item is kind])
+            items[var] = _Tracked(kind, known, maybe, gone=gone)
     return items
 
 
@@ -447,6 +463,8 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             tracked.maybe - removed,
             tracked.complete and not wildcard,
             gone,
+            tracked.state,
+            tracked.state_unknown,
         )
         if effect.target:
             items[effect.target] = tracked
@@ -460,11 +478,26 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             removed,
             maybe=tracked.maybe,
             removed_ever=tracked.gone,
+            # A LABEL step does not change the state: the hand-off leaves the item in the state an
+            # earlier step put it in — a label after a close feeds closed-state consumers, not open ones
+            # (round-5 review point 2).
+            state=tracked.state,
+            state_unknown=tracked.state_unknown,
             complete=tracked.complete,
             wildcard=wildcard,
         )
     if effect.op is EffectOp.REOPEN:
         # An edit back to ``open``: the item is open again, so open-state consumers start from this hand-off.
+        if effect.target:
+            items[effect.target] = _Tracked(
+                kind,
+                tracked.known,
+                tracked.maybe,
+                tracked.complete,
+                tracked.gone,
+                ItemState.OPEN,
+                False,
+            )
         return Handoff(
             loop,
             index,
@@ -477,7 +510,18 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             state_changed=True,
         )
     if effect.op is EffectOp.STATE_CHANGE:
-        # An `edit` that sets the state from a runtime variable: the item ends open or closed.
+        # An `edit` that sets the state from a runtime variable: the item ends open or closed — and every
+        # later step of the loop inherits that unknown state (round-5 review point 2).
+        if effect.target:
+            items[effect.target] = _Tracked(
+                kind,
+                tracked.known,
+                tracked.maybe,
+                tracked.complete,
+                tracked.gone,
+                tracked.state,
+                True,
+            )
         return Handoff(
             loop,
             index,
@@ -491,6 +535,16 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             state_unknown=True,
         )
     state = ItemState.MERGED if effect.op is EffectOp.MERGE else ItemState.CLOSED
+    if effect.target:
+        items[effect.target] = _Tracked(
+            kind,
+            tracked.known,
+            tracked.maybe,
+            tracked.complete,
+            tracked.gone,
+            state,
+            False,
+        )
     return Handoff(
         loop,
         index,

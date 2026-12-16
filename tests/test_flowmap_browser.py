@@ -198,3 +198,43 @@ def test_reload_redraws_a_spec_edit_that_keeps_the_counts(page, fabrikant_home):
         timeout=5000,
     )
     assert page.evaluate("flow.cy.getElementById('loop:refine').empty()")
+
+
+def test_graph_edit_round_trip_invalidates_the_flow_map(page, fabrikant_home):
+    """The advertised round trip Flow -> "edit in graph" -> save -> Flow must show the edited spec
+    (round-5 review point 1): a successful graph save invalidates the flow cache, so re-entering Flow
+    refetches instead of redrawing the pre-edit map."""
+    page.goto(page.url.split("#")[0] + "#/flow/flowtest")
+    _wait_drawn(page)
+    assert page.evaluate("flow.cy.getElementById('loop:refine').length > 0")
+
+    # The round trip's first leg: select the loop, "edit in graph" opens the graph editor.
+    _tap(page, "loop:refine")
+    page.click("#flowpanel [data-act='flow-edit']")
+    page.wait_for_function("document.querySelector('#graphcanvas')._cy !== null", timeout=5000)
+    page.wait_for_timeout(800)  # the layout animation settles before a mouse click lands
+
+    # Rename the loop in the editor and save (card save button, en-US "💾 save").
+    xy = page.evaluate(
+        """(id) => {
+            const el = document.querySelector('#graphcanvas');
+            const pos = el._cy.nodes('[id="' + id + '"]').renderedPosition();
+            const r = el.getBoundingClientRect();
+            return { x: r.left + pos.x, y: r.top + pos.y };
+        }""",
+        "loop:flowtest:refine",
+    )
+    page.mouse.click(xy["x"], xy["y"], button="right")
+    page.wait_for_function("!document.querySelector('#graphctx').classList.contains('hidden')", timeout=3000)
+    page.click("#graphctx button:has-text('edit')")
+    page.wait_for_function("!document.querySelector('#graphnode').classList.contains('hidden')", timeout=3000)
+    page.fill("#graphnode input[data-gn='name']", "polish")
+    page.click("#graphnode button:has-text('save')")
+    page.wait_for_function("document.querySelector('#graphnode').classList.contains('hidden')", timeout=5000)
+    assert "polish:" in (fabrikant_home / "projects" / "flowtest.fabrikant.yaml").read_text()
+
+    # Back to Flow: without the cache invalidation the pre-edit map (loop:refine) would redraw.
+    page.click(".seg button:has-text('flow')")
+    _wait_drawn(page)
+    page.wait_for_function("flow.cy.getElementById('loop:polish').length > 0", timeout=5000)
+    assert page.evaluate("flow.cy.getElementById('loop:refine').empty()")
