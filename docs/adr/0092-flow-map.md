@@ -64,9 +64,10 @@ An edge is
   consumer for either state may fire but never for certain), or when an excluded label may still be present
   (inherited via `inherit_labels`, or an unknown label of an item this loop did not create), or when a multi-trigger
   loop may have started for a trigger whose required labels the item does not surely carry. A required label that
-  is missing is reachable only when the item may still carry it (`inherit_labels`, an incomplete item this step
-  concretely changes) or an added `{label}` may be it: a removed `{label}` or an unknown state never makes a
-  missing label present (round-8 review point 1).
+  is missing is reachable only when an added `{label}` may be it, or when the item may still carry it
+  (`inherit_labels`, an incomplete item) **and** the step concretely changes something — a removed `{label}`, an
+  unknown state or an unrelated step never makes a missing label present, and an unrelated step must not re-emit
+  an inherited label (round-8 review point 1, round-9 review point 2).
 
 A label step does not change the item's state: the hand-off leaves it in the state an earlier step put it in, so a
 label after a close feeds closed-state consumers, not open ones. A carried state is not a change of the step itself:

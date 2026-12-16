@@ -249,16 +249,25 @@ def step_effects(step: Mapping[str, Any]) -> list[Effect]:
 
 def _effect_shape_ok(stype: str, e: Effect) -> bool:
     """Whether an :class:`Effect` from a plugin has the shapes ``_walk_steps``/``_apply`` consume; logs and
-    rejects the malformed ones (round-8 review nit 1)."""
-    if e.op not in set(EffectOp):
-        _log.warning("flow_effects of step type %r returned an unknown op %r — ignored", stype, e.op)
+    rejects the malformed ones (round-8 review nit 1, round-9 review point 1: validate strictly — a plain
+    ``str`` op would match the StrEnum by equality but dispatch with ``is``, a ``str`` labels field is
+    iterable per character, a non-``str`` element raises in the placeholder search, a non-``ItemKind`` item
+    raises at serialisation — all of them would turn the viewer into a 500 or a wrong map)."""
+    if not isinstance(e.op, EffectOp):
+        _log.warning("flow_effects of step type %r returned a non-EffectOp op %r — ignored", stype, e.op)
+        return False
+    if e.item is not None and not isinstance(e.item, ItemKind):
+        _log.warning("flow_effects of step type %r returned a non-ItemKind item %r — ignored", stype, e.item)
+        return False
+    if not isinstance(e.target, str):
+        _log.warning("flow_effects of step type %r returned a non-str target %r — ignored", stype, e.target)
         return False
     for name in ("labels", "remove", "maybe"):
         value = getattr(e, name)
-        try:
-            iter(value)
-        except TypeError:
-            _log.warning("flow_effects of step type %r returned a non-iterable %s %r — ignored", stype, name, value)
+        # str/bytes are iterable (per character) and dict iterates its keys: only tuple/list qualify,
+        # and every element must be a str (the placeholder search and the label set need one).
+        if not isinstance(value, tuple | list) or any(not isinstance(lab, str) for lab in value):
+            _log.warning("flow_effects of step type %r returned a non-str-list %s %r — ignored", stype, name, value)
             return False
     for route in e.routes:
         if not (isinstance(route, tuple) and len(route) == 2 and all(isinstance(part, str) for part in route)):
@@ -361,15 +370,18 @@ class Handoff:
             if self.wildcard or self.state_unknown:
                 return Certainty.POSSIBLE
             return Certainty.POSSIBLE if self._excluded_possibly_present(consumer) else Certainty.CERTAIN
-        # The missing labels are reachable only when the item may still carry them, or this step could put
-        # them there (round-8 review point 1): `maybe` (inherit_labels) covers the first, an ADDED-label
-        # wildcard the second — a remove wildcard can only take labels away, and an unknown state says
-        # nothing about labels, so neither makes a missing label present. The last branch below covers the
-        # remaining case: an incomplete item (one the loop did not create, or a `pr` step that only partially
-        # declares it) this step concretely changes may carry the missing labels from elsewhere.
-        if missing <= self.maybe:
-            return Certainty.POSSIBLE
+        # The missing labels are reachable only when this step could put them there, or the item may
+        # still carry them AND the step changes something (round-8 review point 1, round-9 review point 2):
+        # an ADDED-label wildcard may BE the missing label; `maybe` (inherit_labels) is a possibility of
+        # the ITEM, not a change of the STEP — an unrelated later step must not re-emit it, so the maybe
+        # branch needs the concreteness guard too. A remove wildcard can only take labels away, and an
+        # unknown state says nothing about labels: neither makes a missing label present. The last branch
+        # below covers the remaining case: an incomplete item (one the loop did not create, or a `pr` step
+        # that only partially declares it) this step concretely changes may carry the missing labels from
+        # elsewhere.
         if self.add_wildcard:
+            return Certainty.POSSIBLE
+        if missing <= self.maybe and concrete:
             return Certainty.POSSIBLE
         # An item whose labels the step does not fully declare may carry the missing required labels:
         # decision 2's possible case ("the step adds at least one required label but the others are
@@ -596,7 +608,15 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             state_changed=True,
             state_unknown=True,
         )
-    state = ItemState.MERGED if effect.op is EffectOp.MERGE else ItemState.CLOSED
+    if effect.op is EffectOp.MERGE:
+        state = ItemState.MERGED
+    elif effect.op is EffectOp.CLOSE:
+        state = ItemState.CLOSED
+    else:
+        # Unreachable: the branches above cover CREATE/LABEL/REOPEN/STATE_CHANGE, _walk_steps skips ROUTE,
+        # and _effect_shape_ok admits only EffectOp members. Explicit so a future op cannot silently fall
+        # through to a close (round-9 review point 1); the caller contains any surprise.
+        raise ValueError(f"unhandled effect op: {effect.op!r}")
     if effect.target:
         items[effect.target] = replace(tracked, state=state, state_unknown=False)
     return Handoff(

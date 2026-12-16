@@ -438,9 +438,12 @@ def test_a_multi_trigger_loop_may_carry_a_consumer_excluded_label():
     fmap = flowmap.build_flow_map(_spec(both=loop, blocked=_issue_loop(["a", "go"], exclude=["x"])))
     edges = _handoffs(fmap)
     assert edges[("both", "blocked")] == "possible"
-    # The loop's own first trigger ([a, x]) is a consumer too: `x` may be on the item, so that self-edge is
-    # possible; the second trigger ([a]) changes nothing concrete, so it gets no edge at all.
-    assert edges[("both", "both")] == "possible"
+    # Round-9 review point 2: the step adds `go`, which neither of the loop's own triggers filters on —
+    # it changes nothing they look at, so no self-edge is emitted (the old `maybe` term re-emitted the
+    # variant label through any later step). The first trigger ([a, x]) keeps its external entry node
+    # instead (decision 3): `x` may be on the item, and nothing in this project feeds it for certain.
+    assert ("both", "both") not in edges
+    assert "external:both:0" in fmap.nodes
 
 
 def test_empty_and_malformed_specs():
@@ -817,9 +820,11 @@ def test_only_the_merging_step_exits_to_the_merged_node():
 
 
 def test_malformed_plugin_effect_shapes_are_contained(monkeypatch):
-    # Round-8 review nit 1: a plugin Effect with an unknown op, non-pair routes or non-iterable labels
-    # would raise (or silently mis-branch) downstream. The shapes are validated where the effect is
-    # materialised: a malformed one is logged and dropped like a bad return.
+    # Round-8 review nit 1, round-9 review point 1: a plugin Effect with a malformed field must not turn
+    # the viewer into a 500 or a wrong map — the shapes are validated strictly where the effect is
+    # materialised (a plain-str op matches the StrEnum by equality but dispatches with `is`, a str labels
+    # field iterates per character, a non-str element raises in the placeholder search, a non-ItemKind
+    # item raises at serialisation). A malformed one is logged and dropped like a bad return.
     def handler(ctx, step, emit):
         return {"ok": True, "summary": ""}
 
@@ -832,6 +837,9 @@ def test_malformed_plugin_effect_shapes_are_contained(monkeypatch):
                 # The casts model a plugin that ignores the declared contract — exactly what a broken
                 # third-party plugin does (as in test_a_broken_plugin_return_value_is_contained).
                 Effect(cast(EffectOp, "not-an-op"), ItemKind.ISSUE, "issue_number"),  # unknown op
+                Effect(EffectOp.LABEL, ItemKind.ISSUE, "issue_number", labels=cast(tuple, "ready")),  # str: per-char
+                Effect(EffectOp.LABEL, ItemKind.ISSUE, "issue_number", labels=cast(tuple, (123,))),  # non-str element
+                Effect(EffectOp.CREATE, cast(ItemKind, "banana"), "issue_number", ("synced",)),  # non-ItemKind
                 Effect(EffectOp.ROUTE, routes=cast(tuple, (("cat",),))),  # non-pair route
                 Effect(EffectOp.LABEL, ItemKind.ISSUE, "issue_number", labels=cast(tuple, 42)),  # non-iterable
                 Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",)),  # the one good effect
@@ -840,9 +848,60 @@ def test_malformed_plugin_effect_shapes_are_contained(monkeypatch):
     )
     try:
         fmap = flowmap.build_flow_map(_spec(broken=_manual({"type": "bad_shape"}), work=_issue_loop(["synced"])))
+        fmap.to_dict()  # serialisation must not raise either (the non-ItemKind item would)
         assert _handoffs(fmap) == {("broken", "work"): "certain"}  # only the valid effect contributes
     finally:
         registry.unregister_step("bad_shape")
+
+
+def test_a_plain_str_op_is_not_a_dispatch_member(monkeypatch):
+    # Round-9 review point 1: `op="label"` (a plain str) passes a StrEnum membership check by equality,
+    # but _apply dispatches with `is` — without the strict isinstance check it would fall through to the
+    # close branch and serialise a label step as closed/state-changed.
+    def handler(ctx, step, emit):
+        return {"ok": True, "summary": ""}
+
+    registry.register_step(
+        "str_op",
+        handler,
+        flow_effects=cast(
+            flowmap.EffectsFn,
+            lambda step: [Effect(cast(EffectOp, "label"), ItemKind.ISSUE, "issue_number", ("ready",))],
+        ),
+    )
+    try:
+        fmap = flowmap.build_flow_map(_spec(s=_manual({"type": "str_op"}), work=_issue_loop(["ready"])))
+        assert _handoffs(fmap) == {}  # the malformed effect contributes no edge
+        # ... and no hand-off at all: with a shallow check the plain-str op fell through to the close
+        # branch and the drill-down showed the "label" step as a closed/state-changed hand-off.
+        steps = fmap.nodes[flowmap.loop_node_id("s")].detail["steps"]
+        assert all(not s["handoffs"] for s in steps)
+    finally:
+        registry.unregister_step("str_op")
+
+
+def test_an_unrelated_step_does_not_re_emit_an_inherited_label():
+    # Round-9 review point 2: `maybe` (inherit_labels) is a possibility of the ITEM, not a change of the
+    # STEP. The create step's hand-off feeds the consumer; an unrelated later step (adds no required
+    # label, removes no excluded label, changes no state) must not emit a second edge through `maybe`.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {
+                    "type": "issue",
+                    "action": "create",
+                    "emit": "issue_number",
+                    "labels": ["a"],
+                    "inherit_labels": ["b"],
+                },
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["unrelated"]},
+            ),
+            greedy=_issue_loop(["a", "b"]),
+        )
+    )
+    edges = [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF and e.target == "loop:greedy"]
+    assert [e.step for e in edges] == [0]  # the create step only; the unrelated step (step 1) emits nothing
+    assert edges[0].certainty is Certainty.POSSIBLE  # the item may carry `b` via inherit_labels
 
 
 def test_attach_memories_lowercases_the_reference_repo():
