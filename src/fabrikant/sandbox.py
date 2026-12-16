@@ -33,7 +33,8 @@ steps the spec helpers named in their command):
      afterwards `git add -A` + commit + bundle to `/out/result.bundle` (own,
      empty exchange directory — the only writable mount).
   3. Host (`apply_result`): `git fetch` from the bundle with object check, result must
-     descend from the base commit, no path with a `.git` component, then the diff computed
+     descend from the base commit (or from an anchor the caller named explicitly, #581,
+     ADR 0054 amendment 2026-12-16), no path with a `.git` component, then the diff computed
      by the host via `git apply` into the worktree — result like an agent on the
      host that does not commit. The agent's own commits are squashed in the process.
 
@@ -369,6 +370,9 @@ SANDBOX_SPEC_KEY = "sandbox"
 STEP_IMAGE_KEY = "image"
 _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
 
+# Agent-step key naming branches an isolated result may descend from besides the base (#581, `Exchange.anchors`).
+RESULT_BRANCHES_KEY = "result_branches"
+
 
 def step_image_name(step: Mapping[str, object]) -> str:
     """The step's ``image`` name (stripped), or "" when the step names none (or a non-string, which validation rejects)."""
@@ -466,6 +470,7 @@ class Exchange:
     base: str  # Commit the container gets as its base — the worktree state above the shallow boundary (#148)
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
     session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
+    anchors: tuple[str, ...] = ()  # further commits the result may descend from (#581, `_result_history_is_sound`)
 
     @property
     def in_bundle(self) -> Path:
@@ -723,7 +728,9 @@ def _bundle_exchange(
     _git(str(stage), "bundle", "create", "-q", path, ref, *grafted_refs, *as_is)
 
 
-def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] = ()) -> Exchange:
+def prepare_exchange(
+    session_id: str, workdir: str, extra_refs: tuple[str, ...] = (), result_refs: tuple[str, ...] = ()
+) -> Exchange:
     """Provide the worktree state as a bundle for the container (before `docker run`).
 
     Shallow (#148): the state goes in above a parentless boundary instead of the full repository
@@ -733,7 +740,9 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     three-dot diffs against those refs work in the container; without them the state is one
     parentless commit.
 
-    `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name)."""
+    `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name).
+    `result_refs`: host refs whose current commit the result may descend from instead of the base
+    (#581: a step that checks out the PR branch in the container); refs unknown on the host are skipped."""
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
     ref = _REF_PREFIX + _SLUG_RE.sub("-", session_id)
     try:
@@ -749,7 +758,8 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     except Exception:
         discard_exchange(Exchange(tmpdir, "", ref), workdir)
         raise
-    return Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id)
+    anchors = _resolve_anchors(workdir, result_refs)
+    return Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id, anchors=anchors)
 
 
 def _reject_unsafe_paths(paths: list[str]) -> None:
@@ -783,12 +793,37 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
             raise SandboxError(f"Ergebnis abgewiesen: {kind} {path!r} (Modus {mode})")
 
 
+def _resolve_anchors(workdir: str, refs: tuple[str, ...]) -> tuple[str, ...]:
+    """Commits of the host refs a result may also descend from (#581), pinned at exchange start.
+    Refs the host does not know are skipped: the host can only vouch for history it has."""
+    anchors = []
+    for ref in refs:
+        proc = _run_git(workdir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        if proc.returncode == 0:
+            anchors.append(proc.stdout.decode().strip())
+        else:
+            log.warning("sandbox: result anchor %r unknown on the host — ignored", ref)
+    return tuple(anchors)
+
+
+def _result_history_is_sound(ex: Exchange, workdir: str) -> bool:
+    """Whether the fetched result descends from the base commit or (#581) from one of the
+    exchange's explicitly named anchors (e.g. the PR head the step checks out in the container).
+
+    Without anchors only the base counts. An anchor is the ref's commit at exchange start, so a
+    result that rewrites it (amend, rebase) or ends on any other branch is rejected."""
+    return any(
+        _run_git(workdir, "merge-base", "--is-ancestor", commit, ex.result_ref).returncode == 0
+        for commit in (ex.base, *ex.anchors)
+    )
+
+
 def apply_result(ex: Exchange, workdir: str) -> bool:
     """Take over the container's result bundle into the worktree. False = no result.
 
     Raises:
-        SandboxError: bundle invalid/not a regular file, result does not descend from the
-            base commit, unsafe path or the diff cannot be applied."""
+        SandboxError: bundle invalid/not a regular file, result descends neither from the base
+            commit nor from an anchor, unsafe path or the diff cannot be applied."""
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
@@ -810,10 +845,8 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
         str(bundle),
         f"+HEAD:{ex.result_ref}",
     )
-    try:
-        _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
-    except SandboxError:
-        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
+    if not _result_history_is_sound(ex, workdir):
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True)
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))
@@ -994,6 +1027,11 @@ def sweep_stale_containers() -> int:
 
 
 # ── Shell steps in the sandbox (`sandboxed: true`, ADR 0054: repo code does not run on the host) ──
+
+
+def origin_branch_ref(branch: str) -> str:
+    """The host's remote-tracking ref of `branch` on `origin` (e.g. a result anchor, #581)."""
+    return f"{_REMOTE_REFS}origin/{branch}"
 
 
 def default_branch_refs(workdir: str) -> tuple[str, ...]:

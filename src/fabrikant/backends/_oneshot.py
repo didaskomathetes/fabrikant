@@ -249,6 +249,8 @@ class OneShotCliBackend:
         self.model = model
         self.stale_after = stale_after
         self.extra_env: dict[str, str] = {}
+        # Host refs an isolated result may descend from besides the base (#581; set by the agent step).
+        self.result_refs: tuple[str, ...] = ()
         # Egress profile of an isolated session (`sandbox.EGRESS_AGENT`; the chat copilot sets `EGRESS_CHAT`).
         self.egress = sandbox.EGRESS_AGENT
         self._sessions: dict[str, dict] = {}
@@ -431,7 +433,12 @@ class OneShotCliBackend:
         # in poll() (no mount of the worktree).
         runtime = runtime_for(sandbox.sandbox_enabled())
         request = ExecutionRequest(
-            session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env, egress=self.egress
+            session_id=session_id,
+            cmd=tuple(self._build_cmd()),
+            workdir=directory,
+            env=env,
+            egress=self.egress,
+            result_refs=self.result_refs,
         )
         execution = runtime.start(request)
         kwargs.update(cwd=execution.cwd, env=execution.env)
