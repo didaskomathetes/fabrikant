@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
+  checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
+  The agreed test is pinned: the run fails if the fix changes it. It never merges.
 - `/api/metrics` exports per-step durations, agent-backend sessions, attempts, tokens, tool calls and time to
   first token, and egress requests and denials per host (#284, [docs/metrics.md](docs/metrics.md)). Egress bytes
   per host are not exported yet.
