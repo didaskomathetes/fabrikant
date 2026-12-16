@@ -92,23 +92,24 @@ def build_input(req: PodRequest, stdin: bytes, dest: Path) -> None:
 
 def _started(pod: Any) -> bool | None:
     """True once the container runs; raises when the pod cannot start or has ended."""
-    if reason := cluster.waiting_failure(pod):
+    view = cluster.parse_pod_status(pod)
+    if reason := view.waiting_failure():
         raise cluster.ClusterError(t("k8s.client.cannot_start", reason=reason))
-    if pod.status.phase in _POD_ENDED:
-        raise cluster.ClusterError(t("k8s.client.pod_ended", phase=pod.status.phase, reason=_ended_reason(pod)))
-    for st in pod.status.container_statuses or []:
-        if st.name == manifests.CONTAINER and st.state and st.state.running:
+    if view.phase in _POD_ENDED:
+        raise cluster.ClusterError(t("k8s.client.pod_ended", phase=view.phase, reason=_ended_reason(view)))
+    for st in view.containers:
+        if not st.init and st.name == manifests.CONTAINER and st.state.running is not None:
             return True
     return None
 
 
-def _ended_reason(pod: Any) -> str:
+def _ended_reason(view: cluster.PodStatusView) -> str:
     """Why the pod ended before it ran: the first terminated container's reason and message."""
-    for st in (pod.status.init_container_statuses or []) + (pod.status.container_statuses or []):
-        term = st.state.terminated if st.state else None
+    for st in view.containers:
+        term = st.state.terminated
         if term is not None and term.exit_code:
             return f"{st.name}: {term.reason or ''} {term.message or ''}".strip()
-    return pod.status.reason or ""
+    return view.reason or ""
 
 
 def execute(

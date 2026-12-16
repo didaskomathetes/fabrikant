@@ -18,6 +18,7 @@ import ssl
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -56,6 +57,9 @@ _TERMINAL_WAITING = frozenset(
         "CreateContainerError",
     }
 )
+_STATE_KINDS = ("terminated", "waiting", "running")  # summary order of a container's `state`
+_LAST_STATE_KINDS = ("terminated", "waiting")  # what a restarted container's `lastState` can hold
+_UNKNOWN = "?"  # phase/name of a pod status that lacks them
 _SUCCESS = "Success"
 _MISSING_FILE_EXIT = 3  # exit code of the copy-out script when the file does not exist
 
@@ -90,14 +94,112 @@ def cluster_client(settings: K8sSettings, temp_dir: str) -> Cluster:
     return Cluster(client.CoreV1Api(client.ApiClient(conf)), settings.namespace)
 
 
+@dataclass(frozen=True)
+class StateDetail:
+    """One container state (`running`/`waiting`/`terminated`): the fields the adapter reads."""
+
+    reason: str | None = None
+    exit_code: int | None = None
+    message: str | None = None
+
+    def text(self) -> str:
+        """`reason=… exitCode=… message=…` (each field only when set; message bounded)."""
+        fields = []
+        if self.reason:
+            fields.append(f"reason={self.reason}")
+        if self.exit_code is not None:
+            fields.append(f"exitCode={self.exit_code}")
+        if self.message:
+            fields.append(f"message={self.message[:_STATE_MESSAGE_MAX_CHARS]}")
+        return " ".join(fields)
+
+
+@dataclass(frozen=True)
+class ContainerStateView:
+    """A container's `state` or `lastState`: at most one kind is set by the API server."""
+
+    terminated: StateDetail | None = None
+    waiting: StateDetail | None = None
+    running: StateDetail | None = None
+
+    def parts(self, kinds: tuple[str, ...]) -> list[tuple[str, StateDetail]]:
+        """The set states among ``kinds``, in that order."""
+        return [(kind, part) for kind in kinds if (part := getattr(self, kind)) is not None]
+
+
+@dataclass(frozen=True)
+class ContainerStatusView:
+    """One init or regular container status of a pod."""
+
+    name: str
+    init: bool
+    restart_count: int = 0
+    state: ContainerStateView = ContainerStateView()
+    last_state: ContainerStateView = ContainerStateView()
+
+
+@dataclass(frozen=True)
+class PodStatusView:
+    """The parsed status of a pod; ``containers`` lists init containers first, then regular ones.
+
+    ``phase`` is ``"?"`` when the pod has no status at all."""
+
+    phase: str | None = _UNKNOWN
+    reason: str | None = None
+    containers: tuple[ContainerStatusView, ...] = ()
+
+    def waiting_failure(self) -> str | None:
+        """Reason why a container will never start (image or configuration), else ``None``."""
+        for st in self.containers:
+            waiting = st.state.waiting
+            if waiting is not None and waiting.reason in _TERMINAL_WAITING:
+                return f"{st.name}: {waiting.reason}: {waiting.message or ''}".strip()
+        return None
+
+
+def _parse_detail(part: Any) -> StateDetail | None:
+    if not part:
+        return None
+    message = getattr(part, "message", None)
+    return StateDetail(
+        reason=getattr(part, "reason", None),
+        exit_code=getattr(part, "exit_code", None),
+        message=None if message is None else str(message),
+    )
+
+
+def _parse_state(state: Any) -> ContainerStateView:
+    return ContainerStateView(**{kind: _parse_detail(getattr(state, kind, None)) for kind in _STATE_KINDS})
+
+
+def _parse_container(st: Any, init: bool) -> ContainerStatusView:
+    return ContainerStatusView(
+        name=getattr(st, "name", _UNKNOWN),
+        init=init,
+        restart_count=getattr(st, "restart_count", 0) or 0,
+        state=_parse_state(getattr(st, "state", None)),
+        last_state=_parse_state(getattr(st, "last_state", None)),
+    )
+
+
+def parse_pod_status(pod: Any) -> PodStatusView:
+    """Parse the untrusted pod object of the API (or a duck-typed fake) into a :class:`PodStatusView`.
+
+    The only place that touches the raw object: a missing status, state, status list or restart
+    count becomes the view's default."""
+    status = getattr(pod, "status", None)
+    statuses = [(st, True) for st in getattr(status, "init_container_statuses", None) or []]
+    statuses += [(st, False) for st in getattr(status, "container_statuses", None) or []]
+    return PodStatusView(
+        phase=getattr(status, "phase", _UNKNOWN),
+        reason=getattr(status, "reason", None),
+        containers=tuple(_parse_container(st, init) for st, init in statuses),
+    )
+
+
 def waiting_failure(pod: Any) -> str | None:
     """Reason why a container of ``pod`` will never start (image or configuration), else ``None``."""
-    statuses = (pod.status.init_container_statuses or []) + (pod.status.container_statuses or [])
-    for st in statuses:
-        waiting = st.state.waiting if st.state else None
-        if waiting is not None and waiting.reason in _TERMINAL_WAITING:
-            return f"{st.name}: {waiting.reason}: {waiting.message or ''}".strip()
-    return None
+    return parse_pod_status(pod).waiting_failure()
 
 
 class ExecStream:
@@ -209,38 +311,24 @@ class _Bounded:
 
 
 def _state_text(part: Any) -> str:
-    """One container state (`running`/`waiting`/`terminated`) as `reason=… exitCode=… message=…`."""
-    fields = []
-    if reason := getattr(part, "reason", None):
-        fields.append(f"reason={reason}")
-    if (exit_code := getattr(part, "exit_code", None)) is not None:
-        fields.append(f"exitCode={exit_code}")
-    if message := getattr(part, "message", None):
-        fields.append(f"message={str(message)[:_STATE_MESSAGE_MAX_CHARS]}")
-    return " ".join(fields)
+    """One raw container state (`running`/`waiting`/`terminated`) as `reason=… exitCode=… message=…`."""
+    detail = _parse_detail(part)
+    return detail.text() if detail else ""
 
 
 def pod_status_summary(pod: Any) -> str:
     """Bounded status summary of a pod for the run log (ADR 0081): phase plus, per container,
     restart count and state/lastState — the terminated reason names an `OOMKilled` container,
-    `lastState` a restarted one. Duck-typed like :func:`waiting_failure`."""
-    status = getattr(pod, "status", None)
-    lines = [f"phase={getattr(status, 'phase', '?')}"]
-    if reason := getattr(status, "reason", None):
-        lines[0] += f" reason={reason}"
-    for st in (getattr(status, "init_container_statuses", None) or []) + (
-        getattr(status, "container_statuses", None) or []
-    ):
-        parts = [f"restartCount={getattr(st, 'restart_count', 0) or 0}"]
-        state = getattr(st, "state", None)
-        for kind in ("terminated", "waiting", "running"):
-            if part := getattr(state, kind, None):
-                parts.append(f"state.{kind} {_state_text(part)}".strip())
-        last = getattr(st, "last_state", None)
-        for kind in ("terminated", "waiting"):
-            if part := getattr(last, kind, None):
-                parts.append(f"lastState.{kind} {_state_text(part)}".strip())
-        lines.append(f"{getattr(st, 'name', '?')}: " + "; ".join(parts))
+    `lastState` a restarted one. Parsed by :func:`parse_pod_status`."""
+    view = parse_pod_status(pod)
+    lines = [f"phase={view.phase}"]
+    if view.reason:
+        lines[0] += f" reason={view.reason}"
+    for st in view.containers:
+        parts = [f"restartCount={st.restart_count}"]
+        parts += [f"state.{kind} {part.text()}".strip() for kind, part in st.state.parts(_STATE_KINDS)]
+        parts += [f"lastState.{kind} {part.text()}".strip() for kind, part in st.last_state.parts(_LAST_STATE_KINDS)]
+        lines.append(f"{st.name}: " + "; ".join(parts))
     return "\n".join(lines)
 
 
