@@ -477,6 +477,108 @@ def test_plugin_steps_declare_their_effects(monkeypatch):
         registry.unregister_step("plain_plugin")
 
 
+def test_entry_point_plugins_keep_their_flow_effects(monkeypatch):
+    """A ``StepPlugin`` loaded via an entry point keeps its ``flow_effects`` (round-4 review finding 2).
+
+    ``load_entry_points`` re-registers the plugin's handler itself; it must forward the effect function too,
+    or a packaged plugin (the documented route for schema/worktree plugins, sdk.py) silently contributes
+    no flow edges."""
+    plugin = registry.StepPlugin(
+        "ep_sync",
+        lambda ctx, step, emit: {"ok": True, "summary": ""},
+        flow_effects=lambda step: [Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",))],
+    )
+
+    class _EP:
+        name = "ep_sync"
+
+        def load(self):
+            return plugin
+
+    import importlib.metadata as md
+
+    monkeypatch.setattr(md, "entry_points", lambda group=None: [_EP()])
+    monkeypatch.setattr(registry, "_entry_points_loaded", False)  # the loader runs once per process
+    try:
+        registry.load_entry_points(force=True)
+        assert registry.get_step("ep_sync") is not None
+        fmap = flowmap.build_flow_map(_spec(sync=_manual({"type": "ep_sync"}), work=_issue_loop(["synced"])))
+        assert _handoffs(fmap) == {("sync", "work"): "certain"}
+    finally:
+        registry.unregister_step("ep_sync")
+
+
+def test_a_raising_plugin_effect_does_not_break_the_map(monkeypatch):
+    """A plugin whose ``flow_effects`` raises is logged and skipped, never a 500 (round-4 review nit 3)."""
+    registry.register_step(
+        "broken_sync",
+        lambda ctx, step, emit: {"ok": True, "summary": ""},
+        flow_effects=lambda step: (_ for _ in ()).throw(RuntimeError("plugin bug")),
+    )
+    try:
+        fmap = flowmap.build_flow_map(_spec(sync=_manual({"type": "broken_sync"}), work=_issue_loop(["synced"])))
+        assert _handoffs(fmap) == {}
+    finally:
+        registry.unregister_step("broken_sync")
+
+
+def test_remove_then_label_keeps_the_handoff_certain():
+    """The real label handler adds first and removes afterwards: a label in both lists ends removed
+    (round-4 review nit 1) — `gone` must mirror that remove-wins, or the certainty fix over-downgrades."""
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_issue_loop(
+                [],
+                steps=[
+                    {"type": "issue", "action": "label", "labels": ["hold"], "remove_labels": ["hold"]},
+                    {"type": "issue", "action": "label", "labels": ["ready"]},
+                ],
+            ),
+            develop=_issue_loop(["ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("tidy", "develop"): "certain"}
+    assert "external:develop:0" not in fmap.nodes
+
+
+def test_remove_then_close_keeps_the_handoff_certain():
+    """``removed_ever`` rides on every hand-off, not just the LABEL ones (round-4 review finding 1):
+    removing `hold` and then closing the PR feeds a closed-state consumer that excludes `hold`. The
+    consumer's `dev` label comes from the loop's own trigger (the PR it runs on), as in real loops."""
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "remove_labels": ["hold"]},
+                    {"type": "issue", "action": "close", "number": "{pr_number}"},
+                ],
+            ),
+            after_close=_pr_loop(["dev"], states=["closed"], exclude=["hold"]),
+        )
+    )
+    edges = _handoffs(fmap)
+    assert edges[("tidy", "after_close")] == "certain"
+    assert "external:after_close:0" not in fmap.nodes
+
+
+def test_remove_then_reopen_feeds_the_open_state_consumer():
+    """REOPEN carries the removed labels too, and its state change is concrete for open-state consumers."""
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "remove_labels": ["hold"]},
+                    {"type": "issue", "action": "edit", "number": "{pr_number}", "state": "open"},
+                ],
+            ),
+            after_open=_pr_loop(["dev"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap)[("tidy", "after_open")] == "certain"
+
+
 # ---------------------------------------------------------------- memories
 
 

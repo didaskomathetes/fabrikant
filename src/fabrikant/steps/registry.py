@@ -128,7 +128,12 @@ def load_entry_points(*, force: bool = False) -> None:
             target = ep.load()
             if isinstance(target, StepPlugin):
                 register_step(
-                    ep.name, target.handler, schema=target.schema, needs_worktree=target.needs_worktree, replace=True
+                    ep.name,
+                    target.handler,
+                    schema=target.schema,
+                    needs_worktree=target.needs_worktree,
+                    flow_effects=target.flow_effects,
+                    replace=True,
                 )
             else:
                 register_step(ep.name, target, replace=True)

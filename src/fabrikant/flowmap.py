@@ -13,6 +13,7 @@ therefore not on the map.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -20,6 +21,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from .steps.pr import normalize_labels
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .memory.model import MemoryVersion
@@ -205,7 +208,10 @@ BUILTIN_EFFECTS: dict[str, EffectsFn] = {
 
 
 def step_effects(step: Mapping[str, Any]) -> list[Effect]:
-    """The declared effects of ``step``: a built-in's, a plugin's ``flow_effects`` (ADR 0069), else none."""
+    """The declared effects of ``step``: a built-in's, a plugin's ``flow_effects`` (ADR 0069), else none.
+
+    A plugin whose ``flow_effects`` raises is logged and contributes no effects, like a broken entry point
+    in the registry — a flow map must not turn the read-only viewer endpoint into a 500."""
     stype = str(step.get("type") or "")
     fn = BUILTIN_EFFECTS.get(stype)
     if fn is None:
@@ -213,7 +219,13 @@ def step_effects(step: Mapping[str, Any]) -> list[Effect]:
 
         plugin = get_step(stype)
         fn = plugin.flow_effects if plugin else None
-    return fn(step) if fn else []
+    if fn is None:
+        return []
+    try:
+        return fn(step)
+    except Exception as exc:  # noqa: BLE001 — a broken plugin must not break the flow map
+        _log.warning("flow_effects of step type %r failed: %s", stype, exc)
+        return []
 
 
 def is_gate(step: Mapping[str, Any]) -> bool:
@@ -304,8 +316,7 @@ class Handoff:
         hidden = consumer.exclude - self.known - self.removed_ever
         if not hidden:
             return False
-        if self.wildcard:
-            return True  # labels come from a runtime variable: anything is possible
+        # A wildcard hand-off never reaches here: match() returns POSSIBLE for it before this call.
         return bool(hidden & self.maybe) or not self.complete
 
     def to_dict(self) -> dict[str, Any]:
@@ -408,7 +419,9 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         tracked = _Tracked(kind)  # an item the loop did not start or create: other labels unknown
     if effect.op is EffectOp.LABEL:
         removed = frozenset(effect.remove)
-        gone = (tracked.gone | removed) - added  # re-adding a label brings it back
+        # The issue handler adds first and removes afterwards (steps/issue.py `_label`): a label in both
+        # lists ends removed, so `gone` mirrors the remove-wins of `known`; re-adding brings a removed label back.
+        gone = (tracked.gone - added) | removed
         tracked = _Tracked(
             kind,
             (tracked.known | added) - removed,
@@ -434,10 +447,28 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
     if effect.op is EffectOp.REOPEN:
         # An edit back to ``open``: the item is open again, so open-state consumers start from this hand-off.
         return Handoff(
-            loop, index, kind, repo, tracked.known, maybe=tracked.maybe, complete=tracked.complete, state_changed=True
+            loop,
+            index,
+            kind,
+            repo,
+            tracked.known,
+            maybe=tracked.maybe,
+            removed_ever=tracked.gone,
+            complete=tracked.complete,
+            state_changed=True,
         )
     state = ItemState.MERGED if effect.op is EffectOp.MERGE else ItemState.CLOSED
-    return Handoff(loop, index, kind, repo, tracked.known, maybe=tracked.maybe, state=state, complete=tracked.complete)
+    return Handoff(
+        loop,
+        index,
+        kind,
+        repo,
+        tracked.known,
+        maybe=tracked.maybe,
+        removed_ever=tracked.gone,
+        state=state,
+        complete=tracked.complete,
+    )
 
 
 # ---------------------------------------------------------------- the map

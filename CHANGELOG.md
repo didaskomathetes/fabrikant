@@ -11,6 +11,10 @@ All notable changes to fabrikant are documented here. The format follows
 - Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
   checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
   The agreed test is pinned: the run fails if the fix changes it. It never merges.
+- Flow map (`#/flow/<project>`): the project's loops as a graph — triggers, hand-offs between them, external
+  entries and exits, the memory attached to each loop — from the step specs alone, with certainty per edge
+  (solid = certain, dashed = possible) and a per-loop step drill-down (ADR 0092, #562). New endpoint
+  `GET /api/projects/<name>/flow`.
 - `/api/metrics` exports per-step durations, agent-backend sessions, attempts, tokens, tool calls and time to
   first token, and egress requests and denials per host (#284, [docs/metrics.md](docs/metrics.md)). Egress bytes
   per host are not exported yet.

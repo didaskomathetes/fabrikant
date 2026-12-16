@@ -25,7 +25,9 @@ approval`, `PR merged`.
 
 - **Solid:** every label the trigger requires is known to be on the item, and none it excludes.
 - **Dashed:** possible: the step adds some required labels and the item may carry the rest, the labels come from a
-  runtime variable (`{label}`), or from `inherit_labels`.
+  runtime variable (`{label}`), or from `inherit_labels`; an excluded label the item may still carry (inherited,
+  or an unknown label of a reused item such as a PR opened again on the same branch) downgrades a solid edge
+  here; a multi-trigger loop may carry the labels only some of its triggers require.
 - **Red dashed:** an `alert_route` route (no work item, run to run).
 
 The map knows the labels of the item a loop was started for (its trigger's `labels`) and of the items it creates,
