@@ -259,12 +259,51 @@ def test_intent_fails_never_writes_through_a_symlinked_log(repo, tmp_path):
 
 def test_show_test_lists_an_ignored_test_under_the_pathspec(repo):
     # An ignored test never reaches the commit (git add skips it), but gate 1 must still see it
-    # (round-2 review point 2 — the blind spot of `--exclude-standard`).
+    # (round-2 review point 2 — the blind spot of `--exclude-standard`). The listing comes after the
+    # emptiness guard (round-4 review code-quality point 1), so a real test must exist first.
     _write(repo, ".gitignore", "tests/ignored_*.py\n")
     _write(repo, "tests/ignored_secret.py", "assert 'ignored but shown'\n")
+    _write(repo, "tests/test_real.py", "assert 'real'\n")
     done = _step(repo, "show-test")
     assert done.returncode == 0, done.stderr
     assert "+assert 'ignored but shown'" in done.stdout
+
+
+def test_show_test_guard_rejects_an_ignored_only_diff(repo):
+    # A test run leaves bytecode behind and __pycache__ is usually ignored: an ignored-only listing must
+    # NOT satisfy "there is a new test" (round-4 review code-quality point 1, verified by execution).
+    _write(repo, ".gitignore", "**/__pycache__/\n")
+    _write(repo, "tests/__pycache__/test_old.cpython-312.pyc", "stale bytecode\n")
+    done = _step(repo, "show-test")
+    assert done.returncode == 1
+    assert "no new or changed test" in done.stdout
+
+
+@pytest.mark.parametrize("step_name", ["intent-fails", "show-test", "show-fix"])
+def test_late_planted_symlinked_notes_directory_is_rejected(repo, tmp_path, step_name):
+    # intent-scope rejects a symlinked .fabrikant-notes, but an agent can plant one afterwards; every
+    # step that writes through the notes path re-checks (round-4 review residual point 4).
+    if step_name == "show-fix":
+        _agree_test(repo)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (repo / ".fabrikant-notes").rmdir()
+    (repo / ".fabrikant-notes").symlink_to(elsewhere, target_is_directory=True)
+    done = _intent_fails_with_rc(repo, 1, {}) if step_name == "intent-fails" else _step(repo, step_name)
+    assert done.returncode == 1
+    assert "symlink" in done.stdout
+    assert list(elsewhere.iterdir()) == []  # nothing was written through it
+
+
+def test_pin_intact_fails_when_diff_tree_cannot_read_the_pin(repo):
+    # The temp-file list keeps diff-tree's own status visible: a pin whose commit object is gone must
+    # fail the step, not pass with an empty file list (round-4 review test nit 5).
+    _agree_test(repo)
+    sha = _sh(repo, "git rev-parse refs/fabrikant/intent/r1").stdout.strip()
+    (repo / ".git" / "objects" / sha[:2] / sha[2:]).unlink()  # rev-parse still resolves the ref; the tree is unreadable
+    done = _step(repo, "pin-intact")
+    assert done.returncode == 1
+    assert "diff-tree failed" in done.stdout
 
 
 def test_intent_scope_rejects_a_symlinked_notes_directory(repo, tmp_path):

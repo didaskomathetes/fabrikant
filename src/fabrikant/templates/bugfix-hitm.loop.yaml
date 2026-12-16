@@ -19,7 +19,8 @@
 # can re-point them and so hide a commit or a changed test; a sandboxed agent sees neither (ADR 0054). Shell
 # steps cannot write run variables yet (typed step outputs, ADR 0080); pins in the run record are #211.
 # Files ignored by .gitignore stay invisible to the scope check and the snapshot (`git add` skips them);
-# show-test lists ignored files under the test pathspec so gate 1 still sees them (docs/templates.md).
+# show-test lists ignored files under the test pathspec so gate 1 still sees them, after its emptiness guard
+# (docs/templates.md). An ignored helper the fix imports never ships: keep fix dependencies out of ignored paths.
 #
 # The git plumbing steps are host shell steps (see HOST_SHELL_STEPS in tests/test_templates.py). How host shell
 # steps run under Kubernetes execution (ADR 0075) is still open; this template does not change that plumbing.
@@ -35,7 +36,7 @@ params:
   test_pathspec: null  # git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages
   lint_cmd: null  # lint command (check stage)
   test_cmd: null  # test command; must fail after the intent stage and pass after the fix
-  intent_fail_rc: "1"  # exit codes of test_cmd that count as "the bug is reproduced" (a red test).
+  intent_fail_rc: "1"  # exit codes of test_cmd that count as "the bug is reproduced" (a red test); 126/127 always win.
     # pytest: 1 (failures). An operator whose runner uses other codes (e.g. make exits 2 on a recipe
     # failure) lists them here, space-separated; anything else is a crash/collection error, not a red test.
     # Codes 126/127 (not found/not executable) are always treated as an environment problem BEFORE this
@@ -139,6 +140,10 @@ loop:
       timeout: "{intent_timeout}"
       failure_kind: outcome
       cmd: |
+        if [ -L .fabrikant-notes ]; then
+          echo ".fabrikant-notes is a symlink: refusing to write the test log through it"
+          exit 1
+        fi
         mkdir -p .fabrikant-notes
         rm -f .fabrikant-notes/intent-test.log  # truncate a fresh file: never write through a planted symlink
         {test_cmd} > .fabrikant-notes/intent-test.log 2>&1
@@ -156,6 +161,10 @@ loop:
       type: shell
       failure_kind: outcome
       cmd: |
+        if [ -L .fabrikant-notes ]; then
+          echo ".fabrikant-notes is a symlink: refusing to write through it"  # re-check: planted after intent-scope
+          exit 1
+        fi
         out=.fabrikant-notes/intent.diff
         rm -f "$out"
         list=$(mktemp) || exit 1
@@ -168,17 +177,26 @@ loop:
         # code is a real failure.
         xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
           echo "show-test: diff of the new test files failed"; rm -f "$list"; exit 1; }
-        # Ignored files under the pathspec too: an ignored test never reaches the commit, but the engineer
-        # must see it at gate 1 (round-2 review point 2 — the snapshot's `git add` skips ignored files).
-        git ls-files -z --others --ignored --exclude-standard -- '{test_pathspec}' > "$list" || {
-          echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
-        xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
-          echo "show-test: diff of the ignored test files failed"; rm -f "$list"; exit 1; }
-        rm -f "$list"
+        # The emptiness guard is the tracked/untracked diff only (round-4 review code-quality point 1):
+        # ignored files (a test run leaves bytecode behind, __pycache__ is usually ignored) must not
+        # satisfy "there is a new test". The ignored listing is appended AFTER the guard, informational.
         if [ ! -s "$out" ]; then
           echo "no new or changed test under {test_pathspec}: the suite was already failing without one"
           exit 1
         fi
+        # Ignored files under the pathspec too: an ignored test never reaches the commit, but the engineer
+        # must see it at gate 1 (round-2 review point 2 — the snapshot's `git add` skips ignored files).
+        git ls-files -z --others --ignored --exclude-standard -- '{test_pathspec}' > "$list" || {
+          echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
+        if [ -s "$list" ]; then
+          {
+            echo ""
+            echo "# Ignored files under {test_pathspec} (informational — never committed, shown so gate 1 sees them):"
+          } >> "$out" || { rm -f "$list"; exit 1; }
+          xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+            echo "show-test: diff of the ignored test files failed"; rm -f "$list"; exit 1; }
+        fi
+        rm -f "$list"
         cat "$out"
     # TODO(#340, ADR 0080): the llm schema keys intent_summary, fails_for_right_reason, root_cause and fix_plan
     # are flat run variables; move them to typed step outputs (steps.<name>.outputs.<key>) once ADR 0080 lands.
@@ -337,6 +355,10 @@ loop:
     - name: show-fix
       type: shell
       cmd: |
+        if [ -L .fabrikant-notes ]; then
+          echo ".fabrikant-notes is a symlink: refusing to write through it"  # re-check: planted after intent-scope
+          exit 1
+        fi
         mkdir -p .fabrikant-notes
         out=$PWD/.fabrikant-notes/fix.diff
         rm -f "$out"
@@ -412,4 +434,4 @@ loop:
     - name: drop-pin
       type: shell
       gate: false  # housekeeping: a left-over ref is harmless
-      cmd: git update-ref -d refs/fabrikant/intent/{run_id}; git update-ref -d refs/fabrikant/base/{run_id}; git update-ref -d refs/fabrikant/snapshot/{run_id}
+      cmd: git update-ref -d refs/fabrikant/intent/{run_id} && git update-ref -d refs/fabrikant/base/{run_id} && git update-ref -d refs/fabrikant/snapshot/{run_id}

@@ -77,7 +77,13 @@ def test_template_defaults_cover_all_placeholders(name):
     for part in [tpl["loop"].get("triggers") or [], *tpl["loop"]["steps"]]:
         unresolved |= placeholders(part) - params - emitted
         if isinstance(part, dict) and part.get("type") == "llm":
-            emitted |= set(part.get("schema") or {})
+            new_keys = set(part.get("schema") or {})
+            # The engine injects a schema key only when it is not already in the context
+            # (steps/llm.py `_inject_schema_keys`): a key that collides with a param or an earlier
+            # emitted key would resolve to the pre-existing value at runtime while this guard passes.
+            assert not new_keys & params, f"{name}: llm schema keys collide with params: {new_keys & params}"
+            assert not new_keys & emitted, f"{name}: llm schema key emitted twice: {new_keys & emitted}"
+            emitted |= new_keys
     # Engine runtime variables are allowed to stay (they resolve at run time).
     assert unresolved <= {
         "issue_number",

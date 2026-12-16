@@ -66,11 +66,15 @@ run record are #211. Things to know before you turn it on:
   trigger back, so with a backlog of bug issues waiting runs pile up at gate 1.
 - Files ignored by `.gitignore` stay invisible to the scope check and the snapshot (`git add` skips them): an
   ignored production file can influence the intent test run without appearing in any check, and an ignored test
-  file under the test pathspec is shown at gate 1 (`show-test` lists ignored files) but is never committed.
+  file under the test pathspec is shown at gate 1 (`show-test` lists ignored files after its emptiness guard)
+  but is never committed. Same at the fix stage: an ignored helper the fix imports passes the in-worktree
+  `check`, but `show-fix` does not list it and it never reaches the shipped commit — the PR can be broken on
+  a fresh checkout. Do not put code the fix depends on in ignored paths.
 - The host shell steps run git plumbing on the agent-controlled worktree: `.gitattributes` clean/filter and
   diff drivers and the repository's git config can fire on `git add`/`git status`/`git diff`, and every host
-  step writes through the agent-writable `.fabrikant-notes` path. The scope check rejects a symlinked notes
-  directory and the test log is truncated as a fresh file; the residual driver risk stays on the host.
+  step writes through the agent-writable `.fabrikant-notes` path. Every step that writes through the notes
+  path rejects a symlinked `.fabrikant-notes` (re-checked, not only at intent-scope) and the test log is
+  truncated as a fresh file; the residual driver risk stays on the host.
 
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).
@@ -97,7 +101,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `test_pathspec` | **required** | git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages |
 | `lint_cmd` | **required** | lint command (check stage) |
 | `test_cmd` | **required** | test command; must fail after the intent stage and pass after the fix |
-| `intent_fail_rc` | `"1"` | exit codes of test_cmd that count as "the bug is reproduced" (a red test). |
+| `intent_fail_rc` | `"1"` | exit codes of test_cmd that count as "the bug is reproduced" (a red test); 126/127 always win. |
 | `builder_model` | **required** | model of the intent, root-cause and fix agents (ADR 0022) |
 | `builder_variant` | `""` | opencode: model variant (reasoning effort); empty = model default |
 | `builder_backend` | `"claude_code"` | agent backend of the intent, root-cause and fix agents |
