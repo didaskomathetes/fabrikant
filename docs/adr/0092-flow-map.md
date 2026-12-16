@@ -66,8 +66,10 @@ An edge is
   loop may have started for a trigger whose required labels the item does not surely carry.
 
 A label step does not change the item's state: the hand-off leaves it in the state an earlier step put it in, so a
-label after a close feeds closed-state consumers, not open ones. Labels excluded by every trigger of a kind are
-known-absent on the item the loop started for.
+label after a close feeds closed-state consumers, not open ones. A carried state is not a change of the step itself:
+an edge needs the step to change something the consumer filters on — a new item, a required label added, an excluded
+label taken away, or a state the step changes itself (close, merge, reopen, `edit`). Labels excluded by every trigger
+of a kind are known-absent on the item the loop started for.
 
 An edge is never drawn when an excluded label is known to be present or the repository differs.
 

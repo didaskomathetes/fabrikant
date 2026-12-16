@@ -678,6 +678,61 @@ def test_the_handoff_serialisation_carries_the_state_semantics():
     assert reopened and all(h["state_changed"] and not h["state_unknown"] and h["state"] == "open" for h in reopened)
 
 
+def test_a_label_step_on_an_already_closed_item_starts_nothing():
+    # Round-7 review point 1: the state an earlier step (or the trigger) put the item in is carried, but
+    # it is not a change of this step. A label step adding a label no consumer filters on must not make
+    # a certain hand-off — the close step's edge stays, the label step's disappears.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            closer=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "issue", "action": "close", "number": "{pr_number}"},
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["unrelated"]},
+                ],
+            ),
+            after=_pr_loop(["dev"], states=["closed"]),
+        )
+    )
+    steps = [e.step for e in fmap.edges if e.kind is EdgeKind.HANDOFF]
+    assert steps == [0]  # the close step (a state change of its own); the label step starts nothing
+    close = next(e for e in fmap.edges if e.kind is EdgeKind.HANDOFF)
+    assert close.handoff is not None and close.handoff.state_changed  # the step changed the state itself
+
+
+def test_a_closed_started_loop_with_an_unrelated_label_starts_nothing():
+    # Round-7 review point 1, the trigger-seeded form: a loop started by `on_pr states=[closed]` tracks
+    # its PR as closed; a label step adding a label the consumer does not require must not make a
+    # certain self-edge or a certain edge to the consumer (the old `state is not OPEN` term did).
+    fmap = flowmap.build_flow_map(
+        _spec(
+            archive=_pr_loop(
+                ["dev"],
+                states=["closed"],
+                steps=[{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["unrelated"]}],
+            ),
+            watcher=_pr_loop(["dev"], states=["closed"]),
+        )
+    )
+    assert [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF] == []
+
+
+def test_a_pr_step_may_feed_a_consumer_whose_other_labels_are_unknown():
+    # Round-7 review point 2: the `pr` step reuses an open PR and only adds labels, so the PR may carry
+    # labels the spec does not name. A consumer requiring an extra unknown label gets a possible edge
+    # (decision 2: the step adds a required label, the others are unknown) instead of no edge at all.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            develop=_manual({"type": "pr", "labels": ["dev"]}),
+            review=_pr_loop(["dev", "extra"]),
+            unrelated=_pr_loop(["fabrikant"]),  # the step adds none of these: still no edge
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert handoffs.get(("develop", "review")) == "possible"
+    assert ("develop", "unrelated") not in handoffs
+
+
 def test_plugin_steps_declare_their_effects(monkeypatch):
     def handler(ctx, step, emit):
         return {"ok": True, "summary": ""}

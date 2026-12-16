@@ -307,13 +307,14 @@ class Handoff:
             return None
         if consumer.exclude & self.known:
             return None
-        # The step must change something the consumer looks at: a new item, a required label, an excluded label
-        # taken away, a state change. A step that leaves the filter's inputs untouched starts nothing.
+        # The step must change something the consumer looks at: a new item, a required label, an excluded
+        # label taken away, or a state THIS step changes. A state an earlier step (or the trigger) put the
+        # item in is carried but is not a change (round-7 review point 1): a label step on an already-
+        # closed item leaves the filter's inputs untouched and starts nothing.
         concrete = (
             self.new
             or bool(self.added & consumer.labels)
             or bool(self.removed & consumer.exclude)
-            or self.state is not ItemState.OPEN
             or self.state_changed
         )
         missing = consumer.labels - self.known
@@ -330,8 +331,14 @@ class Handoff:
             return Certainty.POSSIBLE if self._excluded_possibly_present(consumer) else Certainty.CERTAIN
         if self.wildcard or self.state_unknown or missing <= self.maybe:
             return Certainty.POSSIBLE
-        # An item the loop did not create may carry the missing labels already.
-        if concrete and not self.complete and not self.new:
+        # An item whose labels the step does not fully declare may carry the missing required labels:
+        # decision 2's possible case ("the step adds at least one required label but the others are
+        # unknown — the item may carry them from elsewhere", round-7 review point 2). That is an item the
+        # loop did not create, or one a `pr` step only partially declares — it reuses an open PR and only
+        # adds labels (steps/pr.py), so a reused PR may carry labels the spec does not name. The step must
+        # add at least one of the consumer's required labels: a step that adds none of them brings nothing
+        # the consumer filters on.
+        if concrete and not self.complete and (not self.new or bool(self.added & consumer.labels)):
             return Certainty.POSSIBLE
         return None
 
@@ -468,8 +475,8 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             index,
             kind,
             repo,
-            added,
-            added,
+            known=added,
+            added=added,
             maybe=maybe,
             new=True,
             complete=tracked.complete,
@@ -487,14 +494,12 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         # The issue handler adds first and removes afterwards (steps/issue.py `_label`): a label in both
         # lists ends removed, so `gone` mirrors the remove-wins of `known`; re-adding brings a removed label back.
         gone = (tracked.gone - added) | removed
-        tracked = _Tracked(
-            kind,
-            (tracked.known | added) - removed,
-            tracked.maybe - removed,
-            tracked.complete and not wildcard,
-            gone,
-            tracked.state,
-            tracked.state_unknown,
+        tracked = replace(
+            tracked,
+            known=(tracked.known | added) - removed,
+            maybe=tracked.maybe - removed,
+            complete=tracked.complete and not wildcard,
+            gone=gone,
         )
         if effect.target:
             items[effect.target] = tracked
@@ -503,14 +508,15 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             index,
             kind,
             repo,
-            tracked.known,
-            added,
-            removed,
+            known=tracked.known,
+            added=added,
+            removed=removed,
             maybe=tracked.maybe,
             removed_ever=tracked.gone,
             # A LABEL step does not change the state: the hand-off leaves the item in the state an
             # earlier step put it in — a label after a close feeds closed-state consumers, not open ones
-            # (round-5 review point 2).
+            # (round-5 review point 2). The carried state is not a change of this step (round-7 review
+            # point 1): `state_changed` stays False.
             state=tracked.state,
             state_unknown=tracked.state_unknown,
             complete=tracked.complete,
@@ -519,21 +525,13 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
     if effect.op is EffectOp.REOPEN:
         # An edit back to ``open``: the item is open again, so open-state consumers start from this hand-off.
         if effect.target:
-            items[effect.target] = _Tracked(
-                kind,
-                tracked.known,
-                tracked.maybe,
-                tracked.complete,
-                tracked.gone,
-                ItemState.OPEN,
-                False,
-            )
+            items[effect.target] = replace(tracked, state=ItemState.OPEN, state_unknown=False)
         return Handoff(
             loop,
             index,
             kind,
             repo,
-            tracked.known,
+            known=tracked.known,
             maybe=tracked.maybe,
             removed_ever=tracked.gone,
             complete=tracked.complete,
@@ -543,21 +541,13 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         # An `edit` that sets the state from a runtime variable: the item ends open or closed — and every
         # later step of the loop inherits that unknown state (round-5 review point 2).
         if effect.target:
-            items[effect.target] = _Tracked(
-                kind,
-                tracked.known,
-                tracked.maybe,
-                tracked.complete,
-                tracked.gone,
-                tracked.state,
-                True,
-            )
+            items[effect.target] = replace(tracked, state_unknown=True)
         return Handoff(
             loop,
             index,
             kind,
             repo,
-            tracked.known,
+            known=tracked.known,
             maybe=tracked.maybe,
             removed_ever=tracked.gone,
             complete=tracked.complete,
@@ -566,24 +556,19 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         )
     state = ItemState.MERGED if effect.op is EffectOp.MERGE else ItemState.CLOSED
     if effect.target:
-        items[effect.target] = _Tracked(
-            kind,
-            tracked.known,
-            tracked.maybe,
-            tracked.complete,
-            tracked.gone,
-            state,
-            False,
-        )
+        items[effect.target] = replace(tracked, state=state, state_unknown=False)
     return Handoff(
         loop,
         index,
         kind,
         repo,
-        tracked.known,
+        known=tracked.known,
         maybe=tracked.maybe,
         removed_ever=tracked.gone,
         state=state,
+        # A close/merge is a state change the step itself makes (round-7 review point 1): the hand-off is
+        # concrete for closed-state consumers even when it adds no label.
+        state_changed=True,
         complete=tracked.complete,
     )
 
