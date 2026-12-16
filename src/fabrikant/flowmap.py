@@ -230,17 +230,41 @@ def step_effects(step: Mapping[str, Any]) -> list[Effect]:
         effects = fn(step)
         # Materialise and validate inside the try (round-5 review nit 2): a plugin returning None or
         # non-Effect items would raise later in _walk_steps/_apply and turn the viewer into a 500 —
-        # a bad return is logged and dropped, like a raising one.
+        # a bad return is logged and dropped, like a raising one. Round-8 review nit 1: the field
+        # shapes go too — an unknown op would fall through to the close branch, non-pair routes or
+        # non-iterable labels raise downstream; a malformed effect is logged and dropped like a bad one.
         out: list[Effect] = []
         for e in effects:
-            if isinstance(e, Effect):
-                out.append(e)
-            else:
+            if not isinstance(e, Effect):
                 _log.warning("flow_effects of step type %r returned a non-Effect %r — ignored", stype, e)
+            elif not _effect_shape_ok(stype, e):
+                pass  # _effect_shape_ok logged the reason
+            else:
+                out.append(e)
         return out
     except Exception as exc:  # noqa: BLE001 — a broken plugin must not break the flow map
         _log.warning("flow_effects of step type %r failed: %s", stype, exc)
         return []
+
+
+def _effect_shape_ok(stype: str, e: Effect) -> bool:
+    """Whether an :class:`Effect` from a plugin has the shapes ``_walk_steps``/``_apply`` consume; logs and
+    rejects the malformed ones (round-8 review nit 1)."""
+    if e.op not in set(EffectOp):
+        _log.warning("flow_effects of step type %r returned an unknown op %r — ignored", stype, e.op)
+        return False
+    for name in ("labels", "remove", "maybe"):
+        value = getattr(e, name)
+        try:
+            iter(value)
+        except TypeError:
+            _log.warning("flow_effects of step type %r returned a non-iterable %s %r — ignored", stype, name, value)
+            return False
+    for route in e.routes:
+        if not (isinstance(route, tuple) and len(route) == 2 and all(isinstance(part, str) for part in route)):
+            _log.warning("flow_effects of step type %r returned a non-pair route %r — ignored", stype, route)
+            return False
+    return True
 
 
 def is_gate(step: Mapping[str, Any]) -> bool:
@@ -274,7 +298,9 @@ class Handoff:
     """The state a producer step leaves a work item in.
 
     ``known``: labels the item surely has; ``maybe``: labels it may have (``inherit_labels``); ``complete``: no other
-    labels are possible (an item this loop created). ``wildcard``: this step sets labels from a runtime variable.
+    labels are possible (an item this loop created). ``add_wildcard``/``remove_wildcard``: this step sets labels from
+    a runtime variable — an added one may BE any label, a removed one may take any label away (round-8 review point 1:
+    only an added wildcard can make a missing required label present).
     ``state_unknown``: an ``edit`` sets the state from a runtime variable — the item ends open or closed, so a
     consumer for either state may fire, but never for certain."""
 
@@ -290,9 +316,15 @@ class Handoff:
     state: ItemState = ItemState.OPEN
     new: bool = False
     complete: bool = False
-    wildcard: bool = False
+    add_wildcard: bool = False
+    remove_wildcard: bool = False
     state_changed: bool = False
     state_unknown: bool = False
+
+    @property
+    def wildcard(self) -> bool:
+        """Whether the step sets any label from a runtime variable (never certain)."""
+        return self.add_wildcard or self.remove_wildcard
 
     def match(self, consumer: Consumer) -> Certainty | None:
         """Whether this hand-off starts ``consumer``, and how sure that is (decision 2)."""
@@ -329,7 +361,15 @@ class Handoff:
             if self.wildcard or self.state_unknown:
                 return Certainty.POSSIBLE
             return Certainty.POSSIBLE if self._excluded_possibly_present(consumer) else Certainty.CERTAIN
-        if self.wildcard or self.state_unknown or missing <= self.maybe:
+        # The missing labels are reachable only when the item may still carry them, or this step could put
+        # them there (round-8 review point 1): `maybe` (inherit_labels) covers the first, an ADDED-label
+        # wildcard the second — a remove wildcard can only take labels away, and an unknown state says
+        # nothing about labels, so neither makes a missing label present. The last branch below covers the
+        # remaining case: an incomplete item (one the loop did not create, or a `pr` step that only partially
+        # declares it) this step concretely changes may carry the missing labels from elsewhere.
+        if missing <= self.maybe:
+            return Certainty.POSSIBLE
+        if self.add_wildcard:
             return Certainty.POSSIBLE
         # An item whose labels the step does not fully declare may carry the missing required labels:
         # decision 2's possible case ("the step adds at least one required label but the others are
@@ -463,12 +503,13 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
     """Apply ``effect`` (not ``ROUTE``) to the loop's tracked items; the hand-off it makes."""
     kind = effect.item or ItemKind.ISSUE
     added, labels_wildcard = _split_placeholders(effect.labels)
-    wildcard = labels_wildcard
     if effect.op is EffectOp.CREATE:
         maybe, maybe_wildcard = _split_placeholders(effect.maybe)
         # An inherited label from a runtime variable can be anything, and a reused item may carry labels the
-        # spec does not name: the created/used item is then not complete.
-        tracked = _Tracked(kind, added, maybe, complete=not (wildcard or maybe_wildcard or effect.incomplete))
+        # spec does not name: the created/used item is then not complete. An added or inherited wildcard label
+        # may BE a required label the consumer looks for, so both fold into add_wildcard (round-8 review
+        # point 1: only a wildcard that can put a label ON the item makes a missing label reachable).
+        tracked = _Tracked(kind, added, maybe, complete=not (labels_wildcard or maybe_wildcard or effect.incomplete))
         items[effect.target] = tracked
         return Handoff(
             loop,
@@ -480,7 +521,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             maybe=maybe,
             new=True,
             complete=tracked.complete,
-            wildcard=wildcard or maybe_wildcard,
+            add_wildcard=labels_wildcard or maybe_wildcard,
         )
     tracked = items.get(effect.target) if effect.target else None
     if tracked is None or tracked.item is not kind:
@@ -490,7 +531,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         # lists): a `"{label}"` there may take any label away at runtime, so it is no literal removal —
         # it folds into the hand-off's wildcard (never certain) and stays out of `gone`.
         removed, remove_wildcard = _split_placeholders(effect.remove)
-        wildcard = wildcard or remove_wildcard
+        wildcard = labels_wildcard or remove_wildcard
         # The issue handler adds first and removes afterwards (steps/issue.py `_label`): a label in both
         # lists ends removed, so `gone` mirrors the remove-wins of `known`; re-adding brings a removed label back.
         gone = (tracked.gone - added) | removed
@@ -520,7 +561,8 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             state=tracked.state,
             state_unknown=tracked.state_unknown,
             complete=tracked.complete,
-            wildcard=wildcard,
+            add_wildcard=labels_wildcard,
+            remove_wildcard=remove_wildcard,
         )
     if effect.op is EffectOp.REOPEN:
         # An edit back to ``open``: the item is open again, so open-state consumers start from this hand-off.
@@ -715,7 +757,10 @@ def _walk_steps(
                 continue
             h = _apply(effect, items, loop, i, step_repo)
             made.append(h)
-            if h.state is ItemState.MERGED:
+            # Only the step that MERGES exits to the merged node (round-8 review point 2): a label hand-off
+            # carries the merged state of an earlier merge, and attributing the exit to it would draw a
+            # second and third merge edge for every label step after the merge.
+            if effect.op is EffectOp.MERGE:
                 fmap.edges.append(FlowEdge(f"{loop}#{i}->{MERGED_NODE}", src, MERGED_NODE, EdgeKind.MERGE, step=i))
         gate = is_gate(step)
         if gate:
@@ -854,8 +899,10 @@ class MemoryAttachments:
 
 def attach_memories(memories: Iterable[MemoryVersion], loops: Iterable[str], repo: str) -> MemoryAttachments:
     """Attach active memories (``MemoryVersion``) to loops by ``loop`` scope and to issues by ``epic`` scope or an
-    ``issue:<n>`` tag; ``repo`` is the project's repository for references without one."""
+    ``issue:<n>`` tag; ``repo`` is the project's repository for references without one (lowercased here, so
+    every reference carries the same form whatever the caller passed — round-8 review nit 2)."""
     known = set(loops)
+    repo = repo.lower()
     out = MemoryAttachments()
     for mem in memories:
         content = mem.content

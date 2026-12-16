@@ -733,6 +733,125 @@ def test_a_pr_step_may_feed_a_consumer_whose_other_labels_are_unknown():
     assert ("develop", "unrelated") not in handoffs
 
 
+def test_an_unknown_state_does_not_make_a_missing_label_reachable():
+    # Round-8 review point 1: an `edit` with a runtime-variable state says nothing about labels. A complete
+    # item (created with exactly its labels) missing a required label never carries it, so the consumer for
+    # it gets no edge — the old `state_unknown` term made a spurious possible edge here.
+    one = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
+                {"type": "issue", "action": "edit", "number": "{issue_number}", "state": "{st}"},
+            ),
+            greedy=_issue_loop(["a", "b"]),
+        )
+    )
+    assert ("maker", "greedy") not in _handoffs(one)  # `b` is surely absent; the state change adds nothing
+    # The same edit on an item the loop did NOT create stays possible (decision 2): the started item may
+    # carry `b` from elsewhere, and the step changes the state concretely.
+    split = flowmap.build_flow_map(
+        _spec(
+            maker=_manual({"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]}),
+            editor=_issue_loop(["a"], steps=[{"type": "issue", "action": "edit", "state": "{st}"}]),
+            greedy=_issue_loop(["a", "b"]),
+        )
+    )
+    handoffs = _handoffs(split)
+    assert handoffs.get(("maker", "editor")) == "certain"  # the item surely has `a`
+    assert handoffs.get(("editor", "greedy")) == "possible"  # incomplete item, concrete state change
+
+
+def test_a_remove_wildcard_does_not_make_a_missing_label_reachable():
+    # Round-8 review point 1, the remove-only wildcard form: a `"{label}"` in remove_labels may take any
+    # label away, but it can never make one present. A complete item missing a required label starts
+    # nothing for the consumer that requires it.
+    one = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "remove_labels": ["{label}"]},
+            ),
+            greedy=_issue_loop(["a", "b"]),
+        )
+    )
+    assert ("maker", "greedy") not in _handoffs(one)
+
+
+def test_an_added_wildcard_may_reach_a_missing_label():
+    # Round-8 review point 1, the reachable form: a `"{label}"` in the ADD list may be any label at
+    # runtime, including one the consumer requires — the hand-off stays possible.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["{label}"]},
+            ),
+            greedy=_issue_loop(["a", "b"]),
+        )
+    )
+    assert _handoffs(fmap).get(("maker", "greedy")) == "possible"
+
+
+def test_only_the_merging_step_exits_to_the_merged_node():
+    # Round-8 review point 2: since round 5 a label hand-off carries the merged state of an earlier merge.
+    # The exit edge belongs to the step that MERGES (effect.op), not to every later step carrying the
+    # state — merge-then-label-twice draws exactly one merge edge, at the merge step.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            merger=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "pr_merge", "pr": "{pr_number}"},
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]},
+                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["again"]},
+                ],
+            ),
+            archive=_pr_loop(["dev", "done"], states=["closed"]),
+        )
+    )
+    merge_edges = [e for e in fmap.edges if e.kind is EdgeKind.MERGE]
+    assert len(merge_edges) == 1
+    assert merge_edges[0].step == 0
+    # The carried state still feeds the closed-state consumer through the merge hand-off.
+    assert ("merger", "archive") in _handoffs(fmap)
+
+
+def test_malformed_plugin_effect_shapes_are_contained(monkeypatch):
+    # Round-8 review nit 1: a plugin Effect with an unknown op, non-pair routes or non-iterable labels
+    # would raise (or silently mis-branch) downstream. The shapes are validated where the effect is
+    # materialised: a malformed one is logged and dropped like a bad return.
+    def handler(ctx, step, emit):
+        return {"ok": True, "summary": ""}
+
+    registry.register_step(
+        "bad_shape",
+        handler,
+        flow_effects=cast(
+            flowmap.EffectsFn,
+            lambda step: [
+                # The casts model a plugin that ignores the declared contract — exactly what a broken
+                # third-party plugin does (as in test_a_broken_plugin_return_value_is_contained).
+                Effect(cast(EffectOp, "not-an-op"), ItemKind.ISSUE, "issue_number"),  # unknown op
+                Effect(EffectOp.ROUTE, routes=cast(tuple, (("cat",),))),  # non-pair route
+                Effect(EffectOp.LABEL, ItemKind.ISSUE, "issue_number", labels=cast(tuple, 42)),  # non-iterable
+                Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",)),  # the one good effect
+            ],
+        ),
+    )
+    try:
+        fmap = flowmap.build_flow_map(_spec(broken=_manual({"type": "bad_shape"}), work=_issue_loop(["synced"])))
+        assert _handoffs(fmap) == {("broken", "work"): "certain"}  # only the valid effect contributes
+    finally:
+        registry.unregister_step("bad_shape")
+
+
+def test_attach_memories_lowercases_the_reference_repo():
+    # Round-8 review nit 2: the tag path used the raw repo while the scope path lowered it — one form,
+    # whatever the caller passed.
+    out = flowmap.attach_memories([_memory("9", tags=["issue:7"])], ["l"], "Owner/Repo").to_dict()
+    assert [(m["memory_id"], m["issue"], m["link"]) for m in out["issues"]] == [("mem_9", "owner/repo#7", "tag")]
+
+
 def test_plugin_steps_declare_their_effects(monkeypatch):
     def handler(ctx, step, emit):
         return {"ok": True, "summary": ""}
