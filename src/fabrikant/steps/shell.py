@@ -225,7 +225,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     tail_src = stdout.strip() or stderr.strip() or "\n".join(f"WARNING: {w}" for w in warnings)
     tail = _redact("\n".join(tail_src.splitlines()[-8:]))
     if p.returncode != 0:
-        # Last failure marker (e.g. `rot: <package>`, `1 failed`) instead of blindly the last stdout line:
+        # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
         # that can be a green partial result ("851 passed") and is misleading.
         reason = failure_reason(out) or (tail.splitlines()[-1] if tail else "no output")
         return failed(

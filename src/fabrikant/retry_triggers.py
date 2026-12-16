@@ -184,7 +184,7 @@ def validate_retry_cron(spec: dict, lname: str, ldef: dict, policy: RetryPolicy 
             continue
         for value in sorted(set(delays)):
             if value >= interval:
-                errs.append(f"loop {lname}: retry.backoff-Wert {value} >= Cron-Intervall {interval}")
+                errs.append(f"loop {lname}: retry.backoff value {value} >= cron interval {interval}")
         total = sum(delays, timedelta(0))
         if total > interval:
             warns.append(_t("retry_chains.loop_retry_chain_longer_than", lname=lname, total=total, interval=interval))

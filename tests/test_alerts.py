@@ -305,7 +305,7 @@ def test_spec_with_unknown_route_target_is_invalid(incident):
     path = config.PROJECTS_DIR / "incident.fabrikant.yaml"
     path.write_text(path.read_text().replace("routes: {bug: hotfix}", "routes: {bug: hotfx}"))
     err = specs.load_projects()["incident"].get("_error") or ""
-    assert "unbekannter Loop 'hotfx'" in err
+    assert "unknown loop 'hotfx'" in err
 
 
 def test_intake_accepts_sentry_signature_header_case_insensitive(incident, fabrikant_url):  # noqa: F811

@@ -1,10 +1,10 @@
-You are searching for refactoring candidates in the `fabrikant` project (repo `didaskomathetes/fabrikant`) and reporting the best ones as JSON (the `issue` step creates the issues afterwards).
+You are searching for refactoring candidates in the `fabrikant` project (repo `{repo}`) and reporting the best ones as JSON (the `issue` step creates the issues afterwards).
 
 ## Procedure
 1. Follow `AGENTS.md` (already in your context).
 2. Check existing open refactoring issues (no duplicates):
    read the open refactoring issues (labels `fabrikant`,`refactor`) via the GitHub REST API
-   (`GET https://api.github.com/repos/didaskomathetes/fabrikant/issues?labels=fabrikant,refactor&state=open`).
+   (`GET https://api.github.com/repos/{repo}/issues?labels=fabrikant,refactor&state=open`).
 3. Read the SonarQube data of the latest main analysis (primary source for code smells +
    test coverage). **Do not start a scan** — the `sonar-scan` loop analyzes main daily.
    - `SONAR_HOST_URL` and `SONAR_TOKEN_FILE` are already in the env. **Do not source env

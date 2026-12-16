@@ -176,7 +176,7 @@ def test_push_new_branch_recreates_commits_with_identical_trees(remote):
     assert git(repo, "rev-parse", "HEAD") == git(bare, "rev-parse", "feat") == result.sha
     assert git(repo, "status", "--porcelain") == ""
     assert ("POST", "/git/refs") in fake.calls
-    assert "push feat via API (2 Commit(s), signiert" in result.summary
+    assert "push feat via API (2 Commit(s), signed" in result.summary
 
 
 def test_push_existing_branch_only_sends_new_commits(remote):
@@ -288,7 +288,7 @@ def test_push_reports_unverified_commits(remote):
     fake.verified = False
     commit(repo, "one", **{"a.txt": "1\n"})
     result = pusher(repo).push("feat")
-    assert not result.verified and "NICHT signiert" in result.summary
+    assert not result.verified and "NOT signed" in result.summary
 
 
 def test_ref_update_422_becomes_non_fast_forward(remote, monkeypatch):
@@ -329,7 +329,7 @@ def test_push_branch_api_mode_via_project_setting(remote, monkeypatch):
     commit(repo, "one", **{"a.txt": "1\n"})
     with gitops.project_github({gitops.SPEC_COMMIT_VIA_KEY: "api"}):
         summary = push_branch(repo, "feat")
-    assert summary.startswith("push feat via API (1 Commit(s), signiert")
+    assert summary.startswith("push feat via API (1 Commit(s), signed")
     assert git(bare, "log", "--format=%an", "-1", "feat") == "bot[bot]"
 
 

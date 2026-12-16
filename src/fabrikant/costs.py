@@ -75,7 +75,7 @@ class CostTotals:
         self.unpriced_steps += other.unpriced_steps
 
     def as_dict(self) -> CostSummary:
-        """JSON-Form (Kosten auf 6 Nachkommastellen gerundet)."""
+        """JSON form (cost rounded to 6 decimal places)."""
         return {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,

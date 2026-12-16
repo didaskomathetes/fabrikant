@@ -226,7 +226,7 @@ class Fetcher:
         # Detectors are resolved at construction: a missing optional extra fails loudly here.
         self.detectors: Sequence[Detector] = detectors if detectors is not None else build_detectors()
 
-    # --- Auto-Freigabe (ADR 0060 §3) ---
+    # --- Auto-approval (ADR 0060 §3) ---
     def is_approved(self, url: str) -> bool:
         """Provenance (explicit approved_urls) + approved_domains. Otherwise: no fetch."""
         if url in self.approved_urls:

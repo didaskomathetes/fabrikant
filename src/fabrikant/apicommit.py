@@ -137,7 +137,7 @@ class PushResult:
 
     @property
     def summary(self) -> str:
-        sig = "signiert" if self.verified else "NICHT signiert"
+        sig = "signed" if self.verified else "NOT signed"
         return f"push {self.branch} via API ({self.commits} Commit(s), {sig}, {self.sha[:7]})"
 
 
