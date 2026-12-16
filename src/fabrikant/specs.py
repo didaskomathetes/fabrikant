@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
@@ -644,7 +645,40 @@ def identity_warnings(spec: dict) -> list[str]:
                 )
     if not sandbox.sandbox_enabled():
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
-    return found + _host_image_warnings(spec)
+    return found + _host_image_warnings(spec) + _result_anchor_warnings(spec)
+
+
+# A prompt that moves the sandbox's HEAD to another branch (#595): `git checkout <x>` / `git switch <x>`;
+# not `-b`/`-c` (a new branch from the current HEAD still descends from the base) nor `-- <path>`.
+_BRANCH_CHECKOUT_RE = re.compile(r"\bgit\s+(?:checkout|switch)\s+(?!-)\S")
+
+
+def _agent_prompt_text(spec: dict, st: dict) -> str:
+    """The step's inline prompt, else its prompt file's text (resolved like the agent step); "" when unreadable."""
+    if prompt := str(st.get("prompt") or ""):
+        return prompt
+    raw = st.get("prompt_file")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        return spec_sources.resolve_relative(raw, spec.get("_path")).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _result_anchor_warnings(spec: dict) -> list[str]:
+    """Agent steps whose prompt checks out a branch but name no ``result_branches`` (#595).
+
+    The sandbox accepts a result only if it descends from the base (or a named anchor, #581): such a
+    step's result is rejected whenever the agent ends on the branch it checked out. A text heuristic,
+    so a warning only, never an error."""
+    return [
+        _t("specs.result_branches_missing_warning", where=where, key=RESULT_BRANCHES_KEY)
+        for where, st in _walk_spec_steps(spec)
+        if st.get("type") == "agent"
+        and not st.get(RESULT_BRANCHES_KEY)
+        and _BRANCH_CHECKOUT_RE.search(_agent_prompt_text(spec, st))
+    ]
 
 
 def _host_image_warnings(spec: dict) -> list[str]:

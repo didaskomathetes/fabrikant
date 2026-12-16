@@ -27,10 +27,17 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- An agent step with a `github_identity` no longer restarts its session when the sandbox rejects the result
+  ("does not descend from the base commit"): its agent may already have pushed or replied on GitHub, and a
+  fresh session repeated that. The step fails as an `outcome` instead (#595). Steps without an identity
+  still restart, as before.
+- `fabrikant validate` warns about an agent step whose prompt checks out a branch (`git checkout <x>`,
+  `git switch <x>`) but that names no `result_branches`: in the sandbox such a result is rejected (#595).
 - A sandboxed agent result may now also descend from host refs the execution names explicitly
   (`ExecutionRequest.result_refs`, pinned at exchange start), not only from the sandbox base. This is groundwork
   for steps that check out the PR branch inside the container (#581). If no ref is named, the result must still
-  descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried.
+  descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried
+  (not for a step with a `github_identity`, see above).
 - The `scripts/pr-status.py` shim runs again with any `python3`, as it promises: started with a Python older than
   the package's 3.11 (e.g. macOS's system Python 3.9, which specs calling `python3 {fabrikant_home}/scripts/…` get
   on a Mac host), it re-executes the packaged script with the checkout's `.venv` interpreter, or exits 78 with a

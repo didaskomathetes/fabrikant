@@ -141,3 +141,72 @@ def test_result_branches_rejected_on_other_step_types(step_type):
 
 def test_result_branches_allowed_on_agent_steps():
     assert specs._validate_step_common({"type": "agent", agent_step.RESULT_BRANCHES_KEY: ["main"]}, "s") == []
+
+
+def test_rejection_with_github_identity_is_not_restarted(pr_repo, monkeypatch):
+    """#595: with a GitHub identity the agent pushes and replies itself — a rejected result fails the step
+    as an `outcome` instead of restarting a session that would repeat those effects."""
+    _configure_host_exchange(monkeypatch)
+    monkeypatch.setattr(agent_step, "github_env", lambda role: {"GH_TOKEN": ""})
+    be = _CheckoutBackend(pr_repo)
+    assert agent_step._apply_github_identity(cast(AgentBackend, be), {"github_identity": "dev"}) is None
+    assert be.retry_rejected_result is False
+    res = _run(be, pr_repo)
+    assert res["status"] == "failed" and not res.get("retryable")
+    assert res["failure_kind"] == "outcome"
+    assert not (pr_repo / "fix.txt").exists()
+
+
+def test_rejection_without_github_identity_is_still_restarted(monkeypatch):
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda *a: True)
+    be = _CheckoutBackend(Path("."))
+    assert agent_step._apply_github_identity(cast(AgentBackend, be), {}) is None
+    assert be.retry_rejected_result is True
+
+
+def _anchor_warnings(step: dict, path: Path | None = None) -> list[str]:
+    spec: dict = {"loops": {"reply": {"steps": [{"name": "reply", "type": "agent", **step}]}}}
+    if path is not None:
+        spec["_path"] = str(path)
+    return specs._result_anchor_warnings(spec)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "warns"),
+    [
+        ("1. `git checkout <headRefName>` (PR branch)", True),
+        ("then git switch main", True),
+        ("git checkout -b fabrikant/x  # new branch from the base", False),
+        ("git switch -c topic", False),
+        ("git checkout -- src/a.py", False),
+        ("commit and push", False),
+    ],
+)
+def test_checkout_prompt_without_result_branches_warns(prompt, warns):
+    """#595: a prompt that checks out another branch needs `result_branches`, else validate warns."""
+    expected = [
+        _t("specs.result_branches_missing_warning", where="loop reply step 0", key=agent_step.RESULT_BRANCHES_KEY)
+    ]
+    assert _anchor_warnings({"prompt": prompt}) == (expected if warns else [])
+
+
+def test_checkout_prompt_with_result_branches_does_not_warn():
+    assert (
+        _anchor_warnings(
+            {"prompt": "git checkout {pr_head_branch}", agent_step.RESULT_BRANCHES_KEY: ["{pr_head_branch}"]}
+        )
+        == []
+    )
+
+
+def test_checkout_prompt_file_is_read_relative_to_the_spec(tmp_path):
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "reply.md").write_text("git checkout feat/x\n", encoding="utf-8")
+    spec_path = tmp_path / "p.fabrikant.yaml"
+    assert len(_anchor_warnings({"prompt_file": "prompts/reply.md"}, spec_path)) == 1
+    assert _anchor_warnings({"prompt_file": "prompts/missing.md"}, spec_path) == []
+
+
+def test_non_agent_steps_never_warn():
+    spec = {"loops": {"l": {"steps": [{"name": "s", "type": "shell", "cmd": "git checkout main"}]}}}
+    assert specs._result_anchor_warnings(spec) == []
