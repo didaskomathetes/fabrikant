@@ -400,6 +400,8 @@ def test_loop_node_detail_and_serialisation():
         "added": ["b"],
         "removed": [],
         "wildcard": False,
+        "state_changed": False,
+        "state_unknown": False,
     }
     edge = next(e for e in data["edges"] if e["kind"] == "handoff")
     assert edge["id"] == "refine#1->dev@0" and edge["step"] == 1 and edge["trigger"] == 0
@@ -590,6 +592,90 @@ def test_a_label_after_a_runtime_variable_state_edit_is_never_certain():
     handoffs = _handoffs(fmap)
     assert handoffs.get(("editor", "archive")) == "possible"
     assert handoffs.get(("editor", "review")) == "possible"
+
+
+def test_a_closed_state_trigger_seeds_the_item_closed():
+    # Round-6 review point 1: a loop started by `on_pr states=[closed]` tracks its PR as closed (possibly
+    # merged, which also counts as closed) — a following label step must not make a certain/open
+    # hand-off that cannot fire, and the closed-state consumer must get the edge.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            archive=_pr_loop(
+                ["dev"],
+                states=["closed"],
+                steps=[{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["ready"]}],
+            ),
+            review=_pr_loop(["dev", "ready"]),  # default: open only
+            cleanup=_pr_loop(["dev", "ready"], states=["closed"]),
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert ("archive", "review") not in handoffs  # the item is closed: an open-only trigger never fires
+    assert handoffs.get(("archive", "cleanup")) == "certain"
+
+
+def test_mixed_state_triggers_seed_an_unknown_state():
+    # Round-6 review point 1: triggers that disagree on the state (one open, one closed) leave the
+    # started item's state unknown — a later label step is possible, never certain, towards both
+    # open and closed consumers.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mixed={
+                "triggers": [
+                    {"type": "on_pr", "labels": ["dev"]},
+                    {"type": "on_pr", "labels": ["dev"], "states": ["closed"]},
+                ],
+                "steps": [{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["ready"]}],
+            },
+            review=_pr_loop(["dev", "ready"]),
+            cleanup=_pr_loop(["dev", "ready"], states=["closed"]),
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert handoffs.get(("mixed", "review")) == "possible"
+    assert handoffs.get(("mixed", "cleanup")) == "possible"
+
+
+def test_a_states_list_spanning_open_and_closed_seeds_an_unknown_state():
+    # Round-6 review point 1, the single-trigger form of the mixed case.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            both=_pr_loop(
+                ["dev"],
+                states=["open", "closed"],
+                steps=[{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["ready"]}],
+            ),
+            review=_pr_loop(["dev", "ready"]),
+            cleanup=_pr_loop(["dev", "ready"], states=["closed"]),
+        )
+    )
+    handoffs = _handoffs(fmap)
+    assert handoffs.get(("both", "review")) == "possible"
+    assert handoffs.get(("both", "cleanup")) == "possible"
+
+
+def test_the_handoff_serialisation_carries_the_state_semantics():
+    # Round-6 review point 2: to_dict must carry state_changed/state_unknown so the renderer can tell a
+    # reopen and a may-close-or-reopen edit from a no-op label step.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            editor=_pr_loop(
+                ["dev"],
+                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}],
+            ),
+            reopen=_pr_loop(
+                ["dev"],
+                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "open"}],
+            ),
+            archive=_pr_loop(["dev"], states=["closed"]),
+        )
+    )
+    data = fmap.to_dict()
+    by_id = {n["id"]: n for n in data["nodes"]}
+    editor = [h for s in by_id["loop:editor"]["steps"] for h in s["handoffs"]]
+    assert editor and all(h["state_unknown"] and h["state_changed"] for h in editor)
+    reopened = [h for s in by_id["loop:reopen"]["steps"] for h in s["handoffs"]]
+    assert reopened and all(h["state_changed"] and not h["state_unknown"] and h["state"] == "open" for h in reopened)
 
 
 def test_plugin_steps_declare_their_effects(monkeypatch):

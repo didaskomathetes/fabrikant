@@ -44,6 +44,26 @@ loops:
       - {type: shell, cmd: "true"}
 """
 
+# A spec whose hand-offs come from `edit` steps: the edge/step text must carry the state semantics
+# (round-6 review point 2) — a close is not a no-op label, and the labels the step adds still show.
+# (The runtime-variable `state: "{st}"` form is spec-invalid — validation pins state to open/closed —
+# so the browser test pins the literal close; the {st} case stays covered by the unit tests.)
+EDIT_SPEC_YAML = """\
+name: flowtest
+root: __ROOT__
+github: o/r
+loops:
+  closer:
+    triggers: [{type: on_pr, labels: [dev]}]
+    steps:
+      - {type: issue, action: edit, number: "{pr_number}", state: closed}
+      - {type: issue, action: label, number: "{pr_number}", labels: [done]}
+  archive:
+    triggers: [{type: on_pr, labels: [done], states: [closed]}]
+    steps:
+      - {type: shell, cmd: "true"}
+"""
+
 
 @pytest.fixture
 def fabrikant_home(tmp_path, monkeypatch):
@@ -238,3 +258,19 @@ def test_graph_edit_round_trip_invalidates_the_flow_map(page, fabrikant_home):
     _wait_drawn(page)
     page.wait_for_function("flow.cy.getElementById('loop:polish').length > 0", timeout=5000)
     assert page.evaluate("flow.cy.getElementById('loop:refine').empty()")
+
+
+def test_edit_produced_handoffs_carry_their_state_text(page, fabrikant_home):
+    """Round-6 review point 2: edit-produced hand-offs render their state semantics — a close keeps its
+    state text and still carries the labels the step adds, instead of the bare item text a no-op label
+    step would show."""
+    (fabrikant_home / "projects" / "flowtest.fabrikant.yaml").write_text(
+        EDIT_SPEC_YAML.replace("__ROOT__", str(fabrikant_home))
+    )
+    page.goto(page.url.split("#")[0] + "#/flow/flowtest")
+    _wait_drawn(page)
+    labels = page.evaluate("flow.cy.edges('[kind=\"handoff\"]').map((e) => e.data('label'))")
+    # The closer -> archive edge aggregates both hand-off texts (the close itself and the label that
+    # follows it); without the fix the label step rendered as just "PR" — indistinguishable from a no-op.
+    assert any("PR closed +done" in label for label in labels), labels
+    assert not any(label.strip() in ("PR", "issue") for label in labels), labels

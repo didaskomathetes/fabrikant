@@ -86,14 +86,29 @@ function reloadFlow() {
 const flowNodes = () => Object.fromEntries((flow.data?.nodes || []).map((n) => [n.id, n]));
 const flowLoopMemories = (loop) => flow.data?.memories?.loops?.[loop] || [];
 
-// "issue +ready −needs approval", "new PR [fabrikant]", "PR merged" …
+// "issue +ready −needs approval", "new PR [fabrikant]", "PR merged", "PR closed +ready", "PR reopened" …
 function flowHandoffText(h) {
   const item = t(`flow.item.${h.item}`);
-  if (h.state !== "open") return t(`flow.state.${h.state}`, { item });
-  if (h.new) return t("flow.newItem", { item, labels: h.labels.join(", ") || "—" });
   const parts = [...h.added.map((l) => `+${l}`), ...h.removed.map((l) => `−${l}`)];
   if (h.wildcard) parts.push(t("flow.wildcard"));
-  return `${item} ${parts.join(" ")}`.trim();
+  const labels = parts.join(" ");
+  // The state semantics first (round-6 review point 2): a reopen, a may-close-or-reopen edit and a
+  // label-with-state hand-off are not no-ops — the text must say what the step does to the state, and
+  // still carry the labels the step adds/removes.
+  if (h.state_unknown) {
+    const text = t("flow.stateUnknown", { item });
+    return labels ? `${text} ${labels}` : text;
+  }
+  if (h.state_changed) {
+    const text = h.state !== "open" ? t(`flow.state.${h.state}`, { item }) : t("flow.reopened", { item });
+    return labels ? `${text} ${labels}` : text;
+  }
+  if (h.state !== "open") {
+    const text = t(`flow.state.${h.state}`, { item });
+    return labels ? `${text} ${labels}` : text;
+  }
+  if (h.new) return t("flow.newItem", { item, labels: h.labels.join(", ") || "—" });
+  return `${item} ${labels}`.trim();
 }
 
 function flowEdgeText(e) {
@@ -429,7 +444,7 @@ function flowShowNode(id) {
   const section = (title, html) => `<div class="flowsec"><div class="flowsec-h">${esc(title)}</div>${html}</div>`;
   if (n.kind === "loop") {
     const mems = flowLoopMemories(n.loop);
-    const triggers = n.triggers.map((tr) => `<span class="badge trig">${esc(trigLabel(tr.type))}${tr.labels ? ` · ${esc(tr.labels.join(" + "))}` : ""}${tr.exclude_labels ? ` · ¬${esc(tr.exclude_labels.join(", "))}` : ""}</span>`).join(" ");
+    const triggers = n.triggers.map((tr) => `<span class="badge trig">${esc(trigLabel(tr.type))}${tr.labels ? ` · ${esc(tr.labels.join(" + "))}` : ""}${tr.exclude_labels ? ` · ¬${esc(tr.exclude_labels.join(", "))}` : ""}${tr.states ? ` · ${esc(tr.states.join("/"))}` : ""}${tr.repo ? ` · ${esc(tr.repo)}` : ""}</span>`).join(" ");
     const drill = flow.route.loop === n.loop ? "" : `<button class="ghost" data-act="flow-drill" data-loop="${esc(n.loop)}">${esc(t("flow.steps"))}</button>`;
     flowPanel(esc(n.loop), `
       ${n.description ? `<div class="ldesc">${esc(n.description)}</div>` : ""}
@@ -441,7 +456,7 @@ function flowShowNode(id) {
     return;
   }
   if (n.kind === "external") {
-    flowPanel(esc(flowExternalLabel(n)), `<div class="ldesc">${esc(t("flow.externalHint"))}</div>${n.exclude.length ? `<div class="dim">${esc(t("flow.excluding", { labels: n.exclude.join(", ") }))}</div>` : ""}`);
+    flowPanel(esc(flowExternalLabel(n)), `<div class="ldesc">${esc(t("flow.externalHint"))}</div>${n.exclude.length ? `<div class="dim">${esc(t("flow.excluding", { labels: n.exclude.join(", ") }))}</div>` : ""}${n.states && n.states.length ? `<div class="dim">${esc(t("flow.states", { states: n.states.join("/") }))}</div>` : ""}`);
     return;
   }
   if (n.kind === "entry") {

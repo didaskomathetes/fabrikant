@@ -354,6 +354,10 @@ class Handoff:
             "added": sorted(self.added),
             "removed": sorted(self.removed),
             "wildcard": self.wildcard,
+            # The state semantics the renderer needs (round-6 review point 2): a reopen, a may-close-or-
+            # reopen edit and a label-with-state hand-off are not no-ops, and the text must say so.
+            "state_changed": self.state_changed,
+            "state_unknown": self.state_unknown,
         }
 
 
@@ -405,20 +409,46 @@ def consumers_of(loop: str, ldef: Mapping[str, Any], default_repo: str) -> list[
 
 
 def _initial_items(consumers: list[Consumer]) -> dict[str, _Tracked]:
-    """The item a loop was started for: the labels every one of its triggers of that kind requires."""
+    """The item a loop was started for: the labels and state every one of its triggers of that kind agrees on."""
     items: dict[str, _Tracked] = {}
     for kind, var in ((ItemKind.ISSUE, ISSUE_VAR), (ItemKind.PR, PR_VAR)):
-        label_sets = [c.labels for c in consumers if c.item is kind]
-        if label_sets:
-            known = frozenset.intersection(*label_sets)
-            # A multi-trigger loop may have started for any of its triggers: the labels only some triggers
-            # require are possibly on the item (round-1 review: they must not vanish from the picture).
-            maybe = frozenset().union(*label_sets) - known
-            # Labels every trigger of the kind excludes are surely absent on the started item too
-            # (round-5 review nit 1): seed them as gone, so a later label step does not stay "possible"
-            # towards a consumer that excludes one of them.
-            gone = frozenset.intersection(*[c.exclude for c in consumers if c.item is kind])
-            items[var] = _Tracked(kind, known, maybe, gone=gone)
+        of_kind = [c for c in consumers if c.item is kind]
+        if not of_kind:
+            continue
+        label_sets = [c.labels for c in of_kind]
+        known = frozenset.intersection(*label_sets)
+        # A multi-trigger loop may have started for any of its triggers: the labels only some triggers
+        # require are possibly on the item (round-1 review: they must not vanish from the picture).
+        maybe = frozenset().union(*label_sets) - known
+        # Labels every trigger of the kind excludes are surely absent on the started item too
+        # (round-5 review nit 1): seed them as gone, so a later label step does not stay "possible"
+        # towards a consumer that excludes one of them.
+        gone = frozenset.intersection(*[c.exclude for c in of_kind])
+        # The state the triggers agree on (round-6 review point 1): `on_issue` sees open issues only; an
+        # `on_pr` trigger's `states` say which states start the loop — "closed" covers merged too. A loop
+        # waiting on closed PRs must not track its item as open, or a following label step makes a
+        # certain/open hand-off that cannot fire.
+        if kind is ItemKind.ISSUE:
+            state, state_unknown = ItemState.OPEN, False
+        else:
+            # Per trigger: which ItemStates can start the loop — "open" maps to OPEN, "closed" covers
+            # CLOSED and MERGED (both match as closed). A loop may have started for any trigger, so the
+            # possible states are the union: only when every trigger agrees is the state known.
+            possible: set[ItemState] = set()
+            for c in of_kind:
+                if "open" in c.states:
+                    possible.add(ItemState.OPEN)
+                if "closed" in c.states:
+                    possible |= {ItemState.CLOSED, ItemState.MERGED}
+            if possible == {ItemState.OPEN}:
+                state, state_unknown = ItemState.OPEN, False
+            elif possible <= {ItemState.CLOSED, ItemState.MERGED}:
+                # Closed or merged (both count as closed for matching): seed CLOSED.
+                state, state_unknown = ItemState.CLOSED, False
+            else:
+                # Mixed triggers (or a states list spanning open and closed): open or closed.
+                state, state_unknown = ItemState.OPEN, True
+        items[var] = _Tracked(kind, known, maybe, gone=gone, state=state, state_unknown=state_unknown)
     return items
 
 
@@ -768,7 +798,15 @@ def _handoff_edges(fmap: FlowMap, handoffs: list[Handoff], consumers: list[Consu
         if (c.loop, c.trigger) in fed:
             continue
         nid = f"external:{c.loop}:{c.trigger}"
-        detail = {"item": c.item.value, "labels": sorted(c.labels), "exclude": sorted(c.exclude), "repo": c.repo}
+        detail = {
+            "item": c.item.value,
+            "labels": sorted(c.labels),
+            "exclude": sorted(c.exclude),
+            "repo": c.repo,
+            # A closed-only consumer must be distinguishable from an open one in the panel that explains
+            # a missing feed (round-6 review nit 3).
+            "states": sorted(c.states),
+        }
         fmap.nodes[nid] = FlowNode(nid, NodeKind.EXTERNAL, c.item.value, c.loop, detail)
         fmap.edges.append(FlowEdge(f"{nid}->{c.loop}", nid, loop_node_id(c.loop), EdgeKind.ENTRY, trigger=c.trigger))
 
