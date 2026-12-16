@@ -70,7 +70,7 @@ FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
 
 **Browser tests (UI):** `tests/test_ui_browser.py` starts an isolated fabrikant server + Chromium (Playwright)
 and checks the interactive UI behavior (scrollbars, run modal, clickable loop specs, chat overlay). Once:
-`uv run playwright install chromium`. To skip: `uv run pytest -m "not browser"`.
+`uv run playwright install chromium`. To skip: `uv run pytest` (addopts already excludes browser and perf).
 
 **CI:** see [ci.md](ci.md) (`.github/workflows/fabrikant-ci.yml`, PRs + pushes to `main`; jobs `test`,
 `postgres`, `sandbox`, `kubernetes`, `gitlab`, `browser`, `package` and `classifier`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
