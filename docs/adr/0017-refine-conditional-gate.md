@@ -69,7 +69,7 @@ architecture impact / contradiction with ADRs (`needs approval`) or a close:
 |---|---|---|---|
 | `ready for development` | label immediately, **no pause** → `develop` starts | — | — |
 | `needs approval` | label `needs approval` immediately (visible on GitHub) | `needs approval` → `ready for development` (develop starts) | label stays, run ends; human decides manually |
-| `close proposed` | label `close proposed` + section "Close-Vorschlag" (close proposal) in the body immediately | reasoning comment + close | label stays, run ends; human decides manually |
+| `close proposed` | label `close proposed` + section "Close proposal" (close proposal) in the body immediately | reasoning comment + close | label stays, run ends; human decides manually |
 
 **Engine: conditional gate `approval_when`** (step field, `engine._approval_condition`):
 

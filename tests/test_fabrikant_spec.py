@@ -524,7 +524,49 @@ def test_sonar_pr_trigger_reconciles_per_head_and_passes_pr_ref():
     assert steps["gate"]["failure_kind"] == "outcome"
 
 
+def _context_names(loop: str, step: str) -> list[str]:
+    steps = {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
+    return [entry["name"] for entry in steps[step]["extra_context"]]
+
+
+def test_develop_review_sees_acceptance_criteria_and_adr_index():
+    """Audit 2026-12-15 §1.1: the develop review path must judge against the same criteria as review-pr
+    (linked issue ACs) plus the recorded decisions (ADR index)."""
+    names = _context_names("develop", "review")
+    assert {"linked_issues", "adr_index"} <= set(names)
+    review_pr = _context_names("review-pr", "review")
+    assert "linked_issues" in review_pr  # the standalone path keeps loading them
+
+
+def test_adr_index_is_untrusted_context():
+    """The index lives on the PR branch, so the builder can edit it: it must not be `trusted`."""
+    steps = {st["name"]: st for st in _spec()["loops"]["develop"]["steps"]}
+    entry = next(e for e in steps["review"]["extra_context"] if e["name"] == "adr_index")
+    assert not entry.get("trusted")
+
+
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+
+
+def test_prompts_do_not_override_the_default_pytest_marker_filter():
+    """A command-line `-m` replaces the `-m "not browser and not perf"` from addopts and would run the
+    serial wall-clock perf tier; the prompts must call plain `uv run pytest`."""
+    for prompt in PROMPTS.glob("*.md"):
+        assert 'pytest -m "not browser"' not in prompt.read_text(), prompt.name
+
+
+def test_prompts_do_not_assume_a_fabrikant_subpackage_checkout():
+    """The checkout root is the repo root (spec: `root = git repo root`); there is no `fabrikant/` package dir."""
+    for prompt in PROMPTS.glob("*.md"):
+        assert "the repo's `fabrikant/` package" not in prompt.read_text(), prompt.name
+
+
+def test_pr_reply_does_not_reset_the_previous_commit_on_red_checks():
+    """Lint/tests run before the commit, so `git reset --hard HEAD~1` there would drop the pushed previous commit."""
+    text = (PROMPTS / "fabrikant-pr-reply.prompt.md").read_text()
+    revert = text.split("Lint or tests red after the change?", 1)[1]
+    assert "git restore --staged --worktree ." in revert
+    assert "Never `git reset --hard HEAD~1` here" in revert
 
 
 def test_prompts_do_not_hardcode_the_repository():
