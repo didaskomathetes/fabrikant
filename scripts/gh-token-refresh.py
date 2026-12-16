@@ -209,27 +209,27 @@ def main(argv: list[str] | None = None) -> int:
     env_file = Path(os.environ.get("FABRIKANT_ENV_FILE", DEFAULT_ENV_FILE))
     missing = [k for k, v in values.items() if not v]
     if missing:
-        print(f"FEHLER: Config fehlt: {', '.join(missing)}", file=sys.stderr)
+        print(f"ERROR: config missing: {', '.join(missing)}", file=sys.stderr)
         return 1
     key_path = Path(key_file)
     if not key_path.is_file():
-        print(f"FEHLER: Key-Datei fehlt: {key_path}", file=sys.stderr)
+        print(f"ERROR: key file missing: {key_path}", file=sys.stderr)
         return 1
 
     jwt = _make_jwt(app_id, key_path)
     try:
         res = _http("POST", f"{API}/app/installations/{installation_id}/access_tokens", jwt)
     except urllib.error.HTTPError as e:
-        print(f"FEHLER: Token-Request HTTP {e.code}: {e.read().decode()[:300]}", file=sys.stderr)
+        print(f"ERROR: token request HTTP {e.code}: {e.read().decode()[:300]}", file=sys.stderr)
         return 1
     except (urllib.error.URLError, ConnectionError, TimeoutError, json.JSONDecodeError) as e:
         # Targeted: transient network errors (after retries) + broken response.
         # Fail closed: no token → exit != 0 → cron alert, old token expires.
-        print(f"FEHLER: Token-Request: {e}", file=sys.stderr)
+        print(f"ERROR: token request: {e}", file=sys.stderr)
         return 1
     token = res.get("token", "")
     if not token:
-        print(f"FEHLER: kein Token in API-Antwort: {str(res)[:200]}", file=sys.stderr)
+        print(f"ERROR: no token in API response: {str(res)[:200]}", file=sys.stderr)
         return 1
     _write_token(env_file, token, role.token_key)
     expires = res.get("expires_at", "?")

@@ -1,4 +1,4 @@
-You are performing a targeted refactoring in the `fabrikant` project (repo `didaskomathetes/fabrikant`).
+You are performing a targeted refactoring in the `fabrikant` project (repo `{repo}`).
 
 ## Preparation (mandatory)
 1. Follow ALL rules from `AGENTS.md` (already in your context), especially the
@@ -11,9 +11,9 @@ You are performing a targeted refactoring in the `fabrikant` project (repo `dida
 ## Rules for this refactoring
 - **Behavior stays 100% unchanged.** Refactoring ≠ feature work. If you notice
   you want to change features: STOP, only clarify structure/logic, no new capabilities.
-- Only change files in this directory (the repo's `fabrikant/` package).
+- Only change files inside this repository checkout (your working directory).
 - These commands must be green before and after:
-  - `uv run pytest -m "not browser"`
+  - `uv run pytest` (the default `-m` in `addopts` already skips the browser and perf tiers)
   - `uv run ruff format src/ tests/ scripts/`
   - `bash scripts/lint.sh` (ruff, pyright, bandit)
 - Goal: reduce complexity, remove duplication, clearer names, add docs — as far as it

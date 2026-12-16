@@ -33,7 +33,8 @@ steps the spec helpers named in their command):
      afterwards `git add -A` + commit + bundle to `/out/result.bundle` (own,
      empty exchange directory — the only writable mount).
   3. Host (`apply_result`): `git fetch` from the bundle with object check, result must
-     descend from the base commit, no path with a `.git` component, then the diff computed
+     descend from the base commit (or from an anchor the caller named explicitly, #581,
+     ADR 0054 amendment 2026-12-16), no path with a `.git` component, then the diff computed
      by the host via `git apply` into the worktree — result like an agent on the
      host that does not commit. The agent's own commits are squashed in the process.
 
@@ -66,7 +67,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import egress
+from . import egress, token_refresh
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -110,7 +111,7 @@ DEFAULT_WORK_SIZE = "2g"
 DEFAULT_TMP_SIZE = "1g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
-AGENT_LABEL = "fabrikant.agent=1"  # Marker an jedem Agent-Container (Startup-Sweep)
+AGENT_LABEL = "fabrikant.agent=1"  # marker on every agent container (startup sweep)
 # Unprivileged default user when fabrikant itself runs as root (root in the container = root uid
 # on the host as long as no userns remap is active). `out/` is 0777 for that.
 UNPRIVILEGED_USER = "10001:10001"
@@ -128,6 +129,14 @@ IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
 WORK_DIR = "/work"
+# `github_identity` (#573): the host keeps a role-only token file fresh in a directory mounted read-only here;
+# the `gh` wrapper first in PATH reads it per call, so runs > 1h outlive their 1h installation token.
+DOCKER_GH_DIR = "/fabrikant-gh"
+DOCKER_GH_TOKEN_FILE = f"{DOCKER_GH_DIR}/token"
+DOCKER_GH_BIN_DIR = f"{DOCKER_GH_DIR}/bin"
+DOCKER_GH_WRAPPER = f"{DOCKER_GH_BIN_DIR}/gh"
+DOCKER_GH_DIR_NAME = "gh"  # under Exchange.tmpdir on the host
+DOCKER_GH_WRAPPER_SCRIPT = token_refresh.gh_wrapper_script(DOCKER_GH_TOKEN_FILE, DOCKER_GH_BIN_DIR)
 # Helper scripts (relative to FABRIKANT_HOME) that specs call by host path, e.g.
 # `{fabrikant_home}/scripts/ci-matrix-pytest.py`; see `SandboxConfig.helper_scripts`.
 HELPER_SCRIPTS_DIR = "scripts"
@@ -187,6 +196,7 @@ def entrypoint_script(
     return f"""\
 set -u
 ref="$1"; shift
+if [ -x {DOCKER_GH_WRAPPER} ]; then PATH={DOCKER_GH_BIN_DIR}:$PATH; export PATH; fi
 mkdir -p {work_dir}/repo && cd {work_dir}/repo || exit {EX_EXCHANGE}
 {{ git init -q && {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
   && {_ENTRYPOINT_GIT} checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
@@ -200,7 +210,7 @@ rc=0
   && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && {_ENTRYPOINT_GIT} \\
-    commit -q --no-verify --allow-empty -m "fabrikant-sandbox: Ergebnis" \\
+    commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\
   && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
   || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
 exit "$rc"
@@ -369,6 +379,9 @@ SANDBOX_SPEC_KEY = "sandbox"
 STEP_IMAGE_KEY = "image"
 _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
 
+# Agent-step key naming branches an isolated result may descend from besides the base (#581, `Exchange.anchors`).
+RESULT_BRANCHES_KEY = "result_branches"
+
 
 def step_image_name(step: Mapping[str, object]) -> str:
     """The step's ``image`` name (stripped), or "" when the step names none (or a non-string, which validation rejects)."""
@@ -466,6 +479,7 @@ class Exchange:
     base: str  # Commit the container gets as its base — the worktree state above the shallow boundary (#148)
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
     session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
+    anchors: tuple[str, ...] = ()  # further commits the result may descend from (#581, `_result_history_is_sound`)
 
     @property
     def in_bundle(self) -> Path:
@@ -510,7 +524,7 @@ def _git(
     p = _run_git(workdir, *args, env=env, stdin=stdin)
     if p.returncode != 0:
         err = p.stderr.decode(errors="replace").strip()
-        raise SandboxError(f"git {args[0]} fehlgeschlagen (exit {p.returncode}): {err}")
+        raise SandboxError(f"git {args[0]} failed (exit {p.returncode}): {err}")
     return p
 
 
@@ -723,7 +737,9 @@ def _bundle_exchange(
     _git(str(stage), "bundle", "create", "-q", path, ref, *grafted_refs, *as_is)
 
 
-def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] = ()) -> Exchange:
+def prepare_exchange(
+    session_id: str, workdir: str, extra_refs: tuple[str, ...] = (), result_refs: tuple[str, ...] = ()
+) -> Exchange:
     """Provide the worktree state as a bundle for the container (before `docker run`).
 
     Shallow (#148): the state goes in above a parentless boundary instead of the full repository
@@ -733,7 +749,9 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     three-dot diffs against those refs work in the container; without them the state is one
     parentless commit.
 
-    `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name)."""
+    `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name).
+    `result_refs`: host refs whose current commit the result may descend from instead of the base
+    (#581: a step that checks out the PR branch in the container); refs unknown on the host are skipped."""
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
     ref = _REF_PREFIX + _SLUG_RE.sub("-", session_id)
     try:
@@ -749,7 +767,8 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     except Exception:
         discard_exchange(Exchange(tmpdir, "", ref), workdir)
         raise
-    return Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id)
+    anchors = _resolve_anchors(workdir, result_refs)
+    return Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id, anchors=anchors)
 
 
 def _reject_unsafe_paths(paths: list[str]) -> None:
@@ -759,7 +778,7 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
         if any(part.lower() == ".git" for part in path.split("/")):
             raise SandboxError(t("sandbox.result_rejected_path_touches_git", path=path))
         if path.split("/", 1)[0] == HARNESS_PRIVATE_DIR:
-            raise SandboxError(f"Ergebnis abgewiesen: Pfad {path!r} liegt im privaten Harness-Verzeichnis")
+            raise SandboxError(f"result rejected: path {path!r} is in the private harness directory")
 
 
 def _parse_raw_diff(raw: str) -> list[tuple[str, str]]:
@@ -779,16 +798,41 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
     _reject_unsafe_paths([path for _, path in entries])
     for mode, path in entries:
         if mode in _FORBIDDEN_MODES:
-            kind = "Symlink" if mode == "120000" else "Submodul"
-            raise SandboxError(f"Ergebnis abgewiesen: {kind} {path!r} (Modus {mode})")
+            kind = "Symlink" if mode == "120000" else "Submodule"
+            raise SandboxError(f"result rejected: {kind} {path!r} (mode {mode})")
+
+
+def _resolve_anchors(workdir: str, refs: tuple[str, ...]) -> tuple[str, ...]:
+    """Commits of the host refs a result may also descend from (#581), pinned at exchange start.
+    Refs the host does not know are skipped: the host can only vouch for history it has."""
+    anchors = []
+    for ref in refs:
+        proc = _run_git(workdir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        if proc.returncode == 0:
+            anchors.append(proc.stdout.decode().strip())
+        else:
+            log.warning("sandbox: result anchor %r unknown on the host — ignored", ref)
+    return tuple(anchors)
+
+
+def _result_history_is_sound(ex: Exchange, workdir: str) -> bool:
+    """Whether the fetched result descends from the base commit or (#581) from one of the
+    exchange's explicitly named anchors (e.g. the PR head the step checks out in the container).
+
+    Without anchors only the base counts. An anchor is the ref's commit at exchange start, so a
+    result that rewrites it (amend, rebase) or ends on any other branch is rejected."""
+    return any(
+        _run_git(workdir, "merge-base", "--is-ancestor", commit, ex.result_ref).returncode == 0
+        for commit in (ex.base, *ex.anchors)
+    )
 
 
 def apply_result(ex: Exchange, workdir: str) -> bool:
     """Take over the container's result bundle into the worktree. False = no result.
 
     Raises:
-        SandboxError: bundle invalid/not a regular file, result does not descend from the
-            base commit, unsafe path or the diff cannot be applied."""
+        SandboxError: bundle invalid/not a regular file, result descends neither from the base
+            commit nor from an anchor, unsafe path or the diff cannot be applied."""
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
@@ -810,10 +854,8 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
         str(bundle),
         f"+HEAD:{ex.result_ref}",
     )
-    try:
-        _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
-    except SandboxError:
-        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
+    if not _result_history_is_sound(ex, workdir):
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True)
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))
@@ -884,6 +926,11 @@ def render_docker_cmd(
     helpers = shell.helper_files if shell else ()
     for path in dict.fromkeys(cfg.helper_scripts + helpers):
         mounts += ["-v", f"{path}:{path}:ro"]
+    from .gitops import GH_IDENTITY_VAR  # local: keeps sandbox importable without gitops at module load
+
+    if env.get(GH_IDENTITY_VAR):
+        gh_dir = Path(exchange.tmpdir) / DOCKER_GH_DIR_NAME
+        mounts += ["-v", f"{gh_dir}:{DOCKER_GH_DIR}:ro"]
     cmd: list[str] = [
         "docker",
         "run",
@@ -994,6 +1041,11 @@ def sweep_stale_containers() -> int:
 
 
 # ── Shell steps in the sandbox (`sandboxed: true`, ADR 0054: repo code does not run on the host) ──
+
+
+def origin_branch_ref(branch: str) -> str:
+    """The host's remote-tracking ref of `branch` on `origin` (e.g. a result anchor, #581)."""
+    return f"{_REMOTE_REFS}origin/{branch}"
 
 
 def default_branch_refs(workdir: str) -> tuple[str, ...]:

@@ -203,9 +203,9 @@ class _Attempt:
                 chain_key=c.trigger_key,
             )
         except Exception as e:
-            print(f"[fabrikant] Retry-Versuch {self.run_id} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Retry attempt {self.run_id} failed: {e}")
             if not self._finish_crashed(e):
-                self.abort(f"Start fehlgeschlagen: {e}")
+                self.abort(f"Start failed: {e}")
 
     def _finish_crashed(self, exc: Exception) -> bool:
         """``run_loop`` aborted after the record was created (e.g.
@@ -274,7 +274,7 @@ def _spawn_manual(attempt: _Attempt) -> None:
 
 
 def _end_chain(store: ChainStore, chain: RetryChain, to: ChainState, now: datetime, why: str) -> None:
-    """Unclaimed Kette beenden (parallel weiterentwickelt → nichts tun)."""
+    """End an unclaimed chain (developed further in parallel → do nothing)."""
     with contextlib.suppress(InvalidTransition):
         store.transition(
             chain.project, chain.loop, chain.trigger_key, to=to, now=now, next_attempt_at=None, expect_claim=""

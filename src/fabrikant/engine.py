@@ -307,7 +307,7 @@ class _Run:
     emit: Callable[..., None]  # (message, level=Level.INFO): warnings/errors reach the alert tail
     ctx: dict = field(default_factory=dict)
     worktree: bool = True  # False: scratch workdir instead of run worktree (ADR 0020)
-    base: Path | None = None  # Workdir des Runs, sobald angelegt
+    base: Path | None = None  # workdir of the run, once created
     state_snapshot: dict = field(default_factory=dict)  # agent state snapshot at start (ADR 0028)
     aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
@@ -671,7 +671,7 @@ def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -
     step_record.update(from_result(res).fields())
     extra = {"usage": res["usage"]} if "usage" in res else {}  # Usage also on failure (cost/debugging)
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="fail", duration_s=dur, **extra)
-    rn.emit(f"✖ {sname} fehlgeschlagen (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}", Level.WARNING)
+    rn.emit(f"✖ {sname} failed (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}", Level.WARNING)
     out = (res.get("output") or "").strip()
     if out:
         # Failure-aware excerpt into the log (markers + tail, cuts are stated): a plain tail showed only
@@ -1011,7 +1011,7 @@ def _classify_run(rn: _Run) -> None:
         return
     failure = rn.abort_failure or run_failure(record["steps"], rn.aborted_by)
     record.update(failure.fields())
-    rn.emit(f"Fehlerklasse: {failure.kind.value}")
+    rn.emit(f"Failure class: {failure.kind.value}")
 
 
 def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None) -> list[str]:
@@ -1296,7 +1296,7 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
                 }
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text + "\n", encoding="utf-8")
-            emit(f"ℹ Report geschrieben: {p}")
+            emit(f"ℹ Report written: {p}")
             return {"ok": True, "summary": f"Report: {p}"}
         emit(f"ℹ {text}")
         return {"ok": True, "summary": text}

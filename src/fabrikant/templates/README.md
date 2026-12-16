@@ -30,6 +30,7 @@ Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs 
 | `docs` | documentation issues → PR | `repo`, `prompt_file`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
+| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | `repo`, `test_pathspec`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
@@ -39,10 +40,11 @@ ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and 
 verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
 non-gating, so look for it in the run log if PRs are never escalated.
 
-By default the review also sees the linked issue's acceptance criteria and the latest `fabrikant-quality`
-report: the `review_context` param ships with two `cmd` entries that run the same helper script on the host
-(`linked-issues`, `quality-report`; GitHub-only, otherwise a log warning) and reach the prompt as untrusted
-data. Operators can replace the param with their own entries or empty it.
+By default the review also sees the linked issue's acceptance criteria, the latest `fabrikant-quality`
+report and the ADR index: the `review_context` param ships with two `cmd` entries that run the same helper
+script on the host (`linked-issues`, `quality-report`; GitHub-only, otherwise a log warning) and a `file`
+entry (`docs/adr/README.md`); all reach the prompt as untrusted data. Operators can replace the param with
+their own entries or empty it.
 
 Templates carry no version numbers: they are versioned by the repository history.
 Every template is covered by `tests/test_templates.py`, which expands it with

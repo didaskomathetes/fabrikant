@@ -196,14 +196,14 @@ def _start_resume_worker(project: str, run: dict) -> bool:
             # (otherwise requeue_approved_runs would schedule it again on every start)
             # and discard() allows approving again.
             if blocked := pause.manual_block_reason(project, run["loop"]):
-                _logger.warning("resume of %s dropped: %s", run_id, blocked)
+                _logger.warning("Resume %s discarded: %s", run_id, blocked)
                 _revoke_approval(project, run_id)
                 return
             current = get_run(run_id, project)
             if current and current["status"] == "needs_approval":
                 run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope)
         except Exception as e:
-            _logger.warning("resume of %s failed: %s", run_id, e)
+            _logger.warning("Resume %s failed: %s", run_id, e)
         finally:
             discard()
 

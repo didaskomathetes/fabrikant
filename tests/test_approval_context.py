@@ -122,7 +122,7 @@ def test_step_intent_git():
 
 
 def test_step_intent_pr():
-    assert _step_intent({"type": "pr", "repo": "owner/repo", "base": "main"}) == "PR anlegen: owner/repo (base main)"
+    assert _step_intent({"type": "pr", "repo": "owner/repo", "base": "main"}) == "Create PR: owner/repo (base main)"
 
 
 def test_step_intent_unknown_type():
@@ -448,7 +448,7 @@ def test_failure_log_includes_summary_and_output_tail(runs_dir, projects_dir, tm
     assert rec["status"] == "fail"
     log = _log_text(runs_dir, "fail_detail", rec["id"])
     # Exit-Code + Summary-Zeile
-    assert "boom fehlgeschlagen (exit 1)" in log
+    assert "boom failed (exit 1)" in log
     # Output-Tail (letzte Zeilen) landet im Log
     assert "out3" in log
 

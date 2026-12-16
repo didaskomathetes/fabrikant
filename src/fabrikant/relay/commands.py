@@ -439,7 +439,7 @@ def checkin(ctx: RelayContext, issue: int, verify: Callable[[str, Path, int], st
     if outside:
         # Discard, so the same paths do not block again after unblocking.
         ws.revert(outside)
-        more = f" (+{len(outside) - SCOPE_REASON_PATHS} weitere)" if len(outside) > SCOPE_REASON_PATHS else ""
+        more = f" (+{len(outside) - SCOPE_REASON_PATHS} more)" if len(outside) > SCOPE_REASON_PATHS else ""
         handoff.block(
             t(
                 "relay.commands.changes_outside_the_scope_discarded",
@@ -536,11 +536,11 @@ def audit_prepare(ctx: RelayContext, issue: int) -> str:
 
 def audit_reveal(ctx: RelayContext, issue: int) -> str:
     restored = ctx.workspace(issue).reveal()
-    return f"relay #{issue} audit: {len(restored)} Datei(en) wiederhergestellt"
+    return f"relay #{issue} audit: {len(restored)} file(s) restored"
 
 
 def parse_verdict(report: str | None) -> str:
-    """Letzter `<!-- relay-audit verdict=… -->`-Marker; if missing → fail."""
+    """Last `<!-- relay-audit verdict=… -->` marker; if missing → fail."""
     found = _VERDICT_RE.findall(report or "")
     return found[-1] if found else "fail"
 

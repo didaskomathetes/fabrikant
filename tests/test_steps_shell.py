@@ -38,9 +38,9 @@ def test_shell_fail_exit_code(tmp_path):
 
 def test_shell_fail_summary_names_last_failure_marker(tmp_path):
     """Regression: stdout ended with a green partial result, the verdict was on stderr."""
-    cmd = "echo '3 failed, 10 passed'; echo '851 passed'; echo 'warning: noise' >&2; echo 'rot: src/a' >&2; exit 1"
+    cmd = "echo '3 failed, 10 passed'; echo '851 passed'; echo 'warning: noise' >&2; echo 'red: src/a' >&2; exit 1"
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": cmd}, NOOP)
-    assert res["summary"] == "exit 1: rot: src/a"
+    assert res["summary"] == "exit 1: red: src/a"
 
 
 def test_shell_fail_summary_without_marker_uses_last_stdout_line(tmp_path):
@@ -537,6 +537,28 @@ def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "make test", "sandboxed": True}, NOOP)
     assert res["ok"] is True
     assert "GH_TOKEN" not in calls[0]["env"] and "GITHUB_TOKEN" not in calls[0]["env"]
+
+
+def test_shell_sandboxed_passes_the_identity_marker_without_the_token_file_path(tmp_path, monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env",
+        lambda role: {
+            "GH_TOKEN": "tok",
+            "GITHUB_TOKEN": "tok",
+            gitops.GH_IDENTITY_VAR: role,
+            "FABRIKANT_ENV_FILE": "/host/project.env",
+        },
+    )
+    calls = _capture_run_shell(monkeypatch)
+    _step_shell(
+        _ctx(tmp_path), {"type": "shell", "cmd": "gh api user", "sandboxed": True, "github_identity": "dev"}, NOOP
+    )
+    env = calls[0]["env"]
+    assert env[gitops.GH_IDENTITY_VAR] == "dev"
+    assert "FABRIKANT_ENV_FILE" not in env  # agent allowlist (ADR 0050)
 
 
 def test_shell_sandboxed_without_global_switch_runs_on_host(tmp_path, monkeypatch):

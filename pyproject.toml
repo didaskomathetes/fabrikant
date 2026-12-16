@@ -37,7 +37,7 @@ Issues = "https://github.com/didaskomathetes/fabrikant/issues"
 Documentation = "https://github.com/didaskomathetes/fabrikant/tree/main/docs"
 
 [project.optional-dependencies]
-# OIDC-Login (ADR 0046): ID-Token-Signaturprüfung braucht Krypto außerhalb der Stdlib.
+# OIDC login (ADR 0046): ID token signature verification needs crypto outside the stdlib.
 oidc = ["pyjwt[crypto]>=2.8"]
 # Model-based injection detector for the research fetcher (ADR 0060 stage B). Runs on CPU; on Linux, PyPI's torch
 # brings the CUDA libraries unless torch is installed from PyTorch's CPU index first.
@@ -96,7 +96,7 @@ dev = [
 
 [tool.sonar]
 # SonarQube-Projekt-Key (pysonar-Scanner, s. scripts/sonar-scan.sh + Loop `sonar-scan`).
-# sources/test sind KOMMA-getrennte Strings (SonarQube-Scanner-Format), keine Listen.
+# sources/test are COMMA-separated strings (SonarQube scanner format), not lists.
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
 projectVersion = "0.3.0"
@@ -110,21 +110,21 @@ pythonVersion = "3.11"
 typeCheckingMode = "basic"
 venvPath = "."
 venv = ".venv"
-# Tests: Optional-Zugriffe auf Rückgabewerte sind implizite Assertions (None → AttributeError/TypeError
-# lässt den Test ohnehin scheitern); alle übrigen Regeln gelten auch hier (veraltete Aufrufe nach API-Änderungen).
+# Tests: optional access on return values is an implicit assertion (None → AttributeError/TypeError
+# fails the test anyway); all other rules apply here too (stale calls after API changes).
 executionEnvironments = [
   { root = "tests", reportOptionalMemberAccess = false, reportOptionalSubscript = false },
   { root = "." },
 ]
 
 [tool.bandit]
-# SAST-Gate (scripts/lint.sh): gate ab Severity medium, alle übrigen Funde gehen als Report nach Sonar.
-# Übersprungen: subprocess-Familie — die Fabrik orchestriert git/gh/uv per Argumentliste (ohne Shell);
-# B602 (shell=True) bleibt aktiv.
+# SAST gate (scripts/lint.sh): gate from severity medium; all other findings go to Sonar as a report.
+# Skipped: subprocess family — the factory orchestrates git/gh/uv via argument lists (no shell);
+# B602 (shell=True) stays active.
 skips = ["B404", "B603", "B607"]
 
 [tool.coverage.report]
-# Coverage-Gate der CI (AGENTS.md: >= 90 %).
+# CI coverage gate (AGENTS.md: >= 90 %).
 fail_under = 90
 
 [tool.ruff]
@@ -156,10 +156,10 @@ testpaths = ["tests"]
 # `pytest -m browser` / `-m perf` are unchanged.
 addopts = "-q -m \"not browser and not perf\""
 markers = [
-    "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
+    "browser: Playwright/Chromium UI tests (need an installed Chromium)",
     "docker: integration tests with a real agent container; skipped without FABRIKANT_TEST_SANDBOX_IMAGE",
     "k8s: integration tests against a real Kubernetes cluster; skipped without FABRIKANT_TEST_K8S_NAMESPACE (fail with FABRIKANT_TEST_K8S_REQUIRED)",
     "classifier: integration tests with the real injection classifier; skipped without FABRIKANT_TEST_CLASSIFIER",
     "gitlab: integration tests against a real GitLab; skipped without FABRIKANT_TEST_GITLAB_URL (fail with FABRIKANT_TEST_GITLAB_REQUIRED)",
-    "perf: Wall-Clock-Budget-Tests; seriell laufen lassen (nicht mit pytest-xdist -n)",
+    "perf: wall-clock budget tests; run serially (not with pytest-xdist -n)",
 ]

@@ -31,7 +31,7 @@ from fabrikant.steps import issue
 SPEC_PATH = Path(__file__).resolve().parent.parent / "projects" / "fabrikant.fabrikant.yaml"
 REPO = "didaskomathetes/fabrikant"
 MARKER = "<!-- Refine (auto) -->"
-CLOSE_MARKER = "<!-- Close-Vorschlag (auto) -->"
+CLOSE_MARKER = "<!-- Close proposal (auto) -->"
 CLOSE = "close proposed"
 
 
@@ -160,20 +160,20 @@ def test_gate_per_classification():
 def test_classify_prompt_defaults_to_ready():
     """Regressionsschutz (ADR 0017): needs approval nur bei benannten Gründen, nicht 'im Zweifel'."""
     prompt = _refine_steps()["classify"]["prompt"]
-    assert 'Im Zweifel: "needs approval"' not in prompt
-    for reason in ("Architektur:", "Sehr groß:", "Kritisch:", "Security", "DSGVO"):
+    assert 'When in doubt: "needs approval"' not in prompt
+    for reason in ("Architecture:", "Very large:", "Critical:", "security model", "GDPR"):
         assert reason in prompt, reason
-    assert "KEIN Grund" in prompt  # bloßes Berühren von Engine/ADR-Themen gatet nicht
+    assert "is NOT a reason" in prompt  # bloßes Berühren von Engine/ADR-Themen gatet nicht
 
 
 def test_classify_prompt_requires_ac_check_hint_format():
-    """ADR 0013 Stufe 1: AC im Format `- [ ] <Kriterium> — Prüfung: <…>` — der
+    """ADR 0013 Stufe 1: AC im Format `- [ ] <criterion> — Check: <…>` — der
     Prüfhinweis ist ein Reviewer-Hinweis, kein ausführbares Kommando."""
     prompt = _refine_steps()["classify"]["prompt"]
-    assert "- [ ] <Kriterium> — Prüfung: <Test | Befehl | Beobachtung>" in prompt
-    assert "KEIN ausführbares Kommando" in prompt
+    assert "- [ ] <criterion> — Check: <test | command | observation>" in prompt
+    assert "NOT an executable command" in prompt
     # Das Format steht auch im Antwort-Schema (nicht nur als Prosa-Regel).
-    assert "Prüfung: <Test | Befehl | Beobachtung>" in prompt.split("Antwort-Schema:", 1)[1]
+    assert "Check: <test | command | observation>" in prompt.split("Answer schema:", 1)[1]
 
 
 def test_close_issue_closes_not_deletes():
@@ -234,7 +234,7 @@ def test_refine_lists_other_issues_for_duplicate_and_blocker_check():
     assert emitted["open_issues"]["state"] == "open" and emitted["closed_issues"]["state"] == "closed"
     for st in emitted.values():
         assert st["action"] == "list" and st["labels"] == ["fabrikant"]
-    assert "Duplikat" in steps["classify"]["prompt"]
+    assert "Duplicate check" in steps["classify"]["prompt"]
     assert steps["classify"]["untrusted"][-2:] == ["open_issues", "closed_issues"]
 
 
@@ -377,7 +377,7 @@ def test_refine_body_appends_sections(monkeypatch):
     _, gh = _run_step(monkeypatch, "refine-body")
     assert "Original-Body" in gh.body
     assert MARKER in gh.body
-    assert "## Hintergrund (auto)" in gh.body and "Hintergrund-Text" in gh.body
+    assert "## Background (auto)" in gh.body and "Hintergrund-Text" in gh.body
     assert "## Acceptance Criteria (auto)" in gh.body
     assert "- Kriterium 1" in gh.body and "- Kriterium 2" in gh.body
 
@@ -522,3 +522,60 @@ def test_sonar_pr_trigger_reconciles_per_head_and_passes_pr_ref():
     # Kein LLM-Step; erst kommentieren, dann das Gate bewerten — ein rotes Gate soll im PR landen.
     assert list(steps) == ["scan", "post", "gate"]
     assert steps["gate"]["failure_kind"] == "outcome"
+
+
+def _context_names(loop: str, step: str) -> list[str]:
+    steps = {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
+    return [entry["name"] for entry in steps[step]["extra_context"]]
+
+
+def test_both_review_paths_see_acceptance_criteria_and_adr_index():
+    """Audit 2026-12-15 §1.1: develop and standalone review-pr must judge against the same criteria
+    (linked issue ACs) plus the recorded decisions (ADR index)."""
+    for loop in ("develop", "review-pr"):
+        names = _context_names(loop, "review")
+        assert {"linked_issues", "adr_index"} <= set(names), loop
+
+
+def test_adr_index_is_untrusted_context():
+    """The index lives on the PR branch, so the builder can edit it: it must not be `trusted`."""
+    for loop in ("develop", "review-pr"):
+        steps = {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
+        entry = next(e for e in steps["review"]["extra_context"] if e["name"] == "adr_index")
+        assert entry["file"] == "docs/adr/README.md"
+        assert not entry.get("trusted"), loop
+
+
+PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+PROMPT_FILES = sorted(PROMPTS.glob("*.md"))
+# Any `-m` option on a line that calls pytest (double/single quotes, reordered flags, `-m=...`).
+PYTEST_MARKER_OPTION = re.compile(r"\bpytest\b[^\n]*\s-m(?=[\s=\"']|$)")
+# `fabrikant/` assumed to be the package scope (backticked or plain), not e.g. `src/fabrikant/`.
+FABRIKANT_PACKAGE_SCOPE = re.compile(r"(?<![\w/])`?fabrikant/`?\s+package")
+
+
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda p: p.name)
+def test_prompts_do_not_override_the_default_pytest_marker_filter(prompt):
+    """A command-line `-m` replaces the `-m "not browser and not perf"` from addopts and would run the
+    serial wall-clock perf tier; the prompts must call plain `uv run pytest`."""
+    assert not PYTEST_MARKER_OPTION.search(prompt.read_text()), prompt.name
+
+
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda p: p.name)
+def test_prompts_do_not_assume_a_fabrikant_subpackage_checkout(prompt):
+    """The checkout root is the repo root (spec: `root = git repo root`); there is no `fabrikant/` package dir."""
+    assert not FABRIKANT_PACKAGE_SCOPE.search(prompt.read_text()), prompt.name
+
+
+def test_pr_reply_does_not_reset_the_previous_commit_on_red_checks():
+    """Lint/tests run before the commit, so `git reset --hard HEAD~1` there would drop the pushed previous commit."""
+    text = (PROMPTS / "fabrikant-pr-reply.prompt.md").read_text()
+    revert = text.split("Lint or tests red after the change?", 1)[1]
+    assert "git restore --staged --worktree ." in revert
+    assert "Never `git reset --hard HEAD~1` here" in revert
+
+
+def test_prompts_do_not_hardcode_the_repository():
+    """The repo comes from the spec (`{repo}`), so the same prompts serve a fork or a renamed repository."""
+    for prompt in PROMPTS.glob("fabrikant-*.md"):
+        assert "didaskomathetes/fabrikant" not in prompt.read_text(), prompt.name

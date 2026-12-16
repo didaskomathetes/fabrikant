@@ -57,7 +57,7 @@ class Alert:
 
     @property
     def trigger(self) -> str:
-        """Trigger-String des Run-Records (`on_slack:<channel>:<ts>`)."""
+        """Trigger string of the run record (`on_slack:<channel>:<ts>`)."""
         return f"{TRIGGER_PREFIX}{self.channel}:{self.ts}"
 
     def variables(self) -> dict[str, str]:
@@ -184,7 +184,7 @@ def validate_trigger(trig: dict, where: str) -> list[str]:
 
 
 def state_path(project: str, loop: str) -> Path:
-    """State-Datei des Triggers (`state/slack/<projekt>__<loop>.json`)."""
+    """State file of the trigger (`state/slack/<project>__<loop>.json`)."""
     return config.STATE_DIR / "slack" / f"{project}__{loop}.json"
 
 
@@ -247,9 +247,9 @@ def poll(
         try:
             fetched[channel] = client.history(channel, oldest, latest=latest, max_pages=pages)
         except SlackError as e:  # Slack-Fehlercode, nie Request-Details
-            print(f"[fabrikant] on_slack Poll {channel} fehlgeschlagen: {e}")
+            print(f"[fabrikant] on_slack poll {channel} failed: {e}")
         except Exception as e:
-            print(f"[fabrikant] on_slack Poll {channel} fehlgeschlagen: {type(e).__name__}")
+            print(f"[fabrikant] on_slack poll {channel} failed: {type(e).__name__}")
     rules = _MatchRules(pattern=trig.get("pattern"), max_chars=max_alert_chars(trig), defer_seen=defer_seen)
     alerts: list[Alert] = []
     with _state_lock:

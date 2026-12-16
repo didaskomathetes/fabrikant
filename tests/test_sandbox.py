@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -647,7 +648,7 @@ def test_result_touching_private_harness_dir_is_rejected(repo, tmp_path):
     entries = f"040000 tree {harness}\t{HARNESS_PRIVATE_DIR}\n100644 blob {_blob(repo, 'x')}\ta.txt\n"
     _forge_result_head(ex, repo, entries, ex.base)
     before = _sh(repo, "git", "status", "--porcelain")
-    with pytest.raises(sandbox.SandboxError, match="Harness"):
+    with pytest.raises(sandbox.SandboxError, match="harness"):
         sandbox.apply_result(ex, str(repo))
     assert _sh(repo, "git", "status", "--porcelain") == before
     assert not (repo / HARNESS_PRIVATE_DIR).exists()
@@ -690,6 +691,123 @@ def test_descend_rejection_is_retryable(repo):
         sandbox.apply_result(ex, str(repo))
     assert ei.value.retryable is True
     sandbox.discard_exchange(ex, str(repo))
+
+
+def _container_clone(ex: sandbox.Exchange, repo: Path, tmp_path: Path) -> Path:
+    """A container-like clone (#581): the exchange base as `fabrikant-base`/`work`, plus the
+    remote's real history (`origin`, as after `git fetch origin` inside the sandbox)."""
+    clone = tmp_path / "container"
+    _sh(tmp_path, "git", "clone", "-q", str(repo), str(clone))
+    _sh(clone, "git", "config", "user.name", "agent")
+    _sh(clone, "git", "config", "user.email", "agent@x")
+    _sh(clone, "git", "fetch", "-q", str(repo), f"+{ex.ref}:refs/heads/fabrikant-base")
+    _sh(clone, "git", "checkout", "-q", "-b", "work", "fabrikant-base")
+    return clone
+
+
+def _bundle_container_result(ex: sandbox.Exchange, clone: Path) -> None:
+    """The entrypoint's result step: commit everything, bundle `fabrikant-base..HEAD`."""
+    _sh(clone, "git", "add", "-A")
+    _sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "fabrikant-sandbox: Ergebnis")
+    _sh(clone, "git", "bundle", "create", "-q", str(ex.result_bundle), "fabrikant-base..HEAD")
+
+
+_PR_REF = "refs/heads/feat/x"
+
+
+def _prepare_pr_exchange(repo: Path, tmp_path: Path, sid: str, result_refs: tuple[str, ...]):
+    """A PR branch `feat/x` on the host (one commit on main), the exchange from main and a
+    container clone that checked out the PR branch (#581)."""
+    _sh(repo, "git", "checkout", "-q", "-b", "feat/x")
+    (repo / "pr.txt").write_text("pr\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "pr work")
+    _sh(repo, "git", "checkout", "-q", "main")
+    ex = sandbox.prepare_exchange(sid, str(repo), result_refs=result_refs)
+    clone = _container_clone(ex, repo, tmp_path)
+    _sh(clone, "git", "checkout", "-q", "-b", "feat/x", "origin/feat/x")
+    (clone / "fix.txt").write_text("fix\n")
+    _sh(clone, "git", "add", "-A")
+    return ex, clone
+
+
+def _assert_rejected(ex: sandbox.Exchange, repo: Path) -> None:
+    with pytest.raises(sandbox.SandboxResultRejected) as ei:
+        sandbox.apply_result(ex, str(repo))
+    assert ei.value.retryable is True
+    assert not (repo / "fix.txt").exists()
+
+
+def test_result_on_named_pr_branch_is_accepted(repo, tmp_path):
+    """#581: the agent checks out the PR branch the step named (`result_refs`) and commits on it —
+    the result descends from that anchor, not from the shallow base, and is accepted."""
+    ex, clone = _prepare_pr_exchange(repo, tmp_path, "sid-pr", (_PR_REF, "refs/heads/unknown"))
+    try:
+        _sh(clone, "git", "commit", "-q", "-m", "fix(x): review fix")
+        _bundle_container_result(ex, clone)
+        assert len(ex.anchors) == 1  # the unknown ref is skipped
+        assert sandbox.apply_result(ex, str(repo)) is True
+        assert (repo / "fix.txt").read_text() == "fix\n"
+        assert (repo / "pr.txt").read_text() == "pr\n"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_result_on_pr_branch_without_anchor_is_rejected(repo, tmp_path):
+    """Without `result_refs` ADR 0054's rule holds unchanged: only descendants of the base count."""
+    ex, clone = _prepare_pr_exchange(repo, tmp_path, "sid-pr-none", ())
+    try:
+        _sh(clone, "git", "commit", "-q", "-m", "fix(x): review fix")
+        _bundle_container_result(ex, clone)
+        _assert_rejected(ex, repo)
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_amend_of_anchor_is_rejected(repo, tmp_path):
+    """Rewriting the named PR head (amend) leaves its history although every other commit stays real."""
+    ex, clone = _prepare_pr_exchange(repo, tmp_path, "sid-pr-amend", (_PR_REF,))
+    try:
+        _sh(clone, "git", "commit", "-q", "--amend", "--no-edit")
+        _bundle_container_result(ex, clone)
+        _assert_rejected(ex, repo)
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_result_ending_on_unnamed_main_is_rejected(repo, tmp_path):
+    """A result ending on a host branch the step did not name (here main) would silently revert the
+    worktree state (the uncommitted `lokal`) — it is rejected retryably, the worktree stays."""
+    (repo / "a.txt").write_text("lokal\n")  # uncommitted worktree change → base tree ≠ main
+    ex = sandbox.prepare_exchange("sid-main", str(repo), result_refs=(_PR_REF,))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        _sh(clone, "git", "checkout", "-q", "main")
+        _bundle_container_result(ex, clone)
+        _assert_rejected(ex, repo)
+        assert (repo / "a.txt").read_text() == "lokal\n"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_amend_of_grafted_base_is_rejected(tmp_path):
+    """#581: a rewrite of a grafted (non-root) base is rejected even though the rebuilt chain
+    sits on the bundled real history (`origin/main`)."""
+    repo = _deep_repo(tmp_path)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~2")
+    ex = sandbox.prepare_exchange("sid-graft-amend", str(repo), ("refs/remotes/origin/main",))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        (clone / "amended.txt").write_text("x\n")
+        _sh(clone, "git", "add", "-A")
+        _sh(clone, "git", "commit", "-q", "--amend", "--no-edit")
+        _sh(clone, "git", "bundle", "create", "-q", str(ex.result_bundle), "fabrikant-base..HEAD")
+        with pytest.raises(sandbox.SandboxResultRejected) as ei:
+            sandbox.apply_result(ex, str(repo))
+        assert ei.value.retryable is True
+        assert not (repo / "amended.txt").exists()
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
 
 
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])
@@ -767,7 +885,7 @@ def test_result_with_symlink_is_rejected(repo):
 def test_result_with_gitlink_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-sub2", str(repo))
     _forge_result_head(ex, repo, f"160000 commit {ex.base}\tsubmod\n", ex.base)
-    with pytest.raises(sandbox.SandboxError, match="Submodul"):
+    with pytest.raises(sandbox.SandboxError, match="Submodule"):
         sandbox.apply_result(ex, str(repo))
     sandbox.discard_exchange(ex, str(repo))
 
@@ -1019,3 +1137,95 @@ def test_kubernetes_runtime_needs_the_chat_proxy_for_chat():
         runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress=sandbox.EGRESS_CHAT))
     with pytest.raises(sandbox.SandboxError, match="everything"):
         runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress="everything"))
+
+
+# ---------------------------------------------------------------- github_identity token refresh in Docker (#573)
+def test_render_docker_cmd_mounts_the_identity_token_dir_read_only(tmp_path):
+    from fabrikant import gitops
+
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="r", session_id="s")
+    cmd = sandbox.render_docker_cmd(
+        _cfg(proxy_url=""), "s", ["true"], ex, {"PATH": "/usr/bin", gitops.GH_IDENTITY_VAR: "dev"}
+    )
+    mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
+    assert f"{tmp_path / sandbox.DOCKER_GH_DIR_NAME}:{sandbox.DOCKER_GH_DIR}:ro" in mounts
+
+
+def test_docker_gh_wrapper_reads_the_rotated_token_per_call(tmp_path):
+    """Two-phase run: the same long-running process sees the rotated token on its second `gh` call."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "gh").write_text('#!/bin/sh\necho "$GH_TOKEN $GITHUB_TOKEN $PATH"\n')
+    (real / "gh").chmod(0o755)
+    gh_dir = tmp_path / "gh"
+    bin_dir = gh_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    wrapper = bin_dir / "gh"
+    wrapper.write_text(sandbox.DOCKER_GH_WRAPPER_SCRIPT.replace(sandbox.DOCKER_GH_DIR, str(gh_dir)))
+    wrapper.chmod(0o755)
+    env = {"PATH": f"{bin_dir}:{real}:{os.environ['PATH']}", "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}
+
+    def call() -> list[str]:
+        return subprocess.run(["gh"], env=env, check=True, capture_output=True, text=True).stdout.split()
+
+    assert call()[:2] == ["static", "static"]  # no token file yet: the process env applies
+    token = gh_dir / "token"
+    token.write_text("tok-1")
+    first = call()
+    token.write_text("tok-2")
+    assert first[:2] == ["tok-1", "tok-1"] and call()[:2] == ["tok-2", "tok-2"]
+    assert not first[2].startswith(str(bin_dir))  # the real gh runs, never the wrapper again
+
+
+def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monkeypatch):
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+
+    stopped: list[str] = []
+    monkeypatch.setattr(sandbox, "stop_container", stopped.append)
+    source = tmp_path / "fabrikant.env"
+    source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\nGITHUB_REVIEWER_TOKEN=rev\n")
+    env = {
+        "GH_TOKEN": "tok-1",
+        "GITHUB_TOKEN": "tok-1",
+        gitops.GH_IDENTITY_VAR: "dev",
+        gitops.PROJECT_ENV_FILE_VAR: str(source),
+    }
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="r", session_id="sid")
+    ex.tmpdir.mkdir()
+    runtime = docker.DockerRuntime(refresh_interval=0.01)
+    argv = runtime.command(_cfg(proxy_url=""), "sid", ["gh", "api", "user"], ex, env)
+    gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
+    assert (gh_dir / "bin" / "gh").is_file() and (gh_dir / "token").read_text() == "tok-1"
+    assert f"{gh_dir}:{sandbox.DOCKER_GH_DIR}:ro" in argv
+    assert "rev" not in (gh_dir / "token").read_text()
+    source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-2\nGITHUB_REVIEWER_TOKEN=rev\n")
+    deadline = time.monotonic() + 5.0
+    while (gh_dir / "token").read_text() != "tok-2" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (gh_dir / "token").read_text() == "tok-2"
+    runtime.stop("sid")
+    assert stopped == ["sid"] and not gh_dir.exists()
+
+
+def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, capsys):
+    """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+
+    source = tmp_path / "fabrikant.env"
+    source.write_bytes(b"GITHUB_TOKEN=\xff\xfe\n")
+    gh_dir = tmp_path / "gh"
+    gh_dir.mkdir()
+    ref = docker.TokenRefresher(gh_dir, source, gitops.GH_TOKEN_ENV["dev"], interval=0.01)
+    ref.start()
+    try:
+        assert not (gh_dir / "token").exists()
+        assert "UnicodeDecodeError" in capsys.readouterr().err
+        source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\n")
+        deadline = time.monotonic() + 5.0
+        while not (gh_dir / "token").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (gh_dir / "token").read_text() == "tok-1"
+    finally:
+        ref.stop()

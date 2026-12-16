@@ -76,7 +76,7 @@ def test_main_missing_config_fails(mod, monkeypatch, tmp_path, capsys):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(mod, "FABRIKANT_HOME", tmp_path)  # echtes fabrikant.env nicht laden
     assert mod.main() == 1
-    assert "Config fehlt" in capsys.readouterr().err
+    assert "config missing" in capsys.readouterr().err
 
 
 def test_main_missing_key_file_fails(mod, monkeypatch, tmp_path, capsys):
@@ -84,7 +84,7 @@ def test_main_missing_key_file_fails(mod, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(tmp_path / "kein.pem"))
     monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
     assert mod.main() == 1
-    assert "Key-Datei fehlt" in capsys.readouterr().err
+    assert "key file missing" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- Dateirechte
@@ -296,7 +296,7 @@ def test_main_token_request_network_error_fails_closed(mod, monkeypatch, tmp_pat
 
     monkeypatch.setattr(mod, "_http", boom)
     assert mod.main() == 1
-    assert "Token-Request" in capsys.readouterr().err
+    assert "token request" in capsys.readouterr().err
     assert not (tmp_path / ".env").exists()
 
 
@@ -304,7 +304,7 @@ def test_main_token_request_missing_token_fails(mod, monkeypatch, tmp_path, caps
     _main_env(mod, monkeypatch, tmp_path)
     monkeypatch.setattr(mod, "_http", lambda m, u, t, p=None: {"expires_at": "2026-01-01"})
     assert mod.main() == 1
-    assert "kein Token" in capsys.readouterr().err
+    assert "no token" in capsys.readouterr().err
 
 
 def test_main_reviewer_role_writes_reviewer_token(mod, monkeypatch, tmp_path, capsys):

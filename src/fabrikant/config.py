@@ -806,6 +806,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar(
+        "FABRIKANT_GH_IDENTITY",
+        _H,
+        "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
+        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_PROTECTED_PATHS",
         _H,
         "The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: "

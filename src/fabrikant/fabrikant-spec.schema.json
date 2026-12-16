@@ -484,6 +484,11 @@
           "enum": ["dev", "reviewer"],
           "description": "agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps the token is readable by what runs in them; from 0.3.0 this is a validation error unless the step opts in with `allow_agent_token: true`."
         },
+        "result_branches": {
+          "x-types": ["agent"],
+          "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
+          "description": "agent: branches (templated, e.g. [\"{pr_head_ref}\"]) whose head on the host (refs/remotes/origin/<name>, pinned at exchange start) the sandboxed result may descend from besides the base commit — for prompts that check out that branch in the container (#581, ADR 0054 amendment 2026-12-16). Unresolved or unknown branches are skipped."
+        },
         "allow_agent_token": {
           "x-types": ["agent", "shell"],
           "type": "boolean",

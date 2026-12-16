@@ -805,7 +805,7 @@ def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == []  # Poll abgebrochen, nichts gefeuert
     out = logs()
-    assert "on_issue poll of o/r failed" in out
+    assert "on_issue poll o/r failed" in out
 
 
 # ---------------------------------------------------------------- _check_stale_runs

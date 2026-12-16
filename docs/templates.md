@@ -31,6 +31,7 @@ then `fabrikant validate`.
 | `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
+| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
 `{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
@@ -51,6 +52,38 @@ and raw HTML `<img>` is shown as code (no images are rendered); `#123` reference
 are. The `allowed_mentions` parameter of
 the `pr_review` step lists logins whose mentions still notify; the PR author is always allowed.
 
+`bugfix-hitm` asks the engineer three times (agree the failing test, approve the root cause, approve the push
+after the review); the checks in between fail the run instead of asking. Agents must not commit: the run records
+the commit after `prepare` and the pinned test commit, diffs against them and fails if HEAD moved. Both are refs
+in the run worktree's repository, which an agent running on the host (not sandboxed) could re-point; pins in the
+run record are #211. Things to know before you turn it on:
+
+- A rejected or failed run is not restarted automatically. `reconcile` only starts runs for issues the loop has
+  never had a run for; start a new run on the issue by hand (a rejection note reaches it).
+- `fails_for_right_reason` (the judge's verdict on the failing test) is shown at gate 1 but does not block: a
+  `no` or `unclear` still reaches the engineer, who decides.
+- `max_per_poll: 1` starts one new run per poll, not one run at a time. Runs waiting at a gate do not hold the
+  trigger back, so with a backlog of bug issues waiting runs pile up at gate 1.
+- Files ignored by `.gitignore` stay invisible to the scope check and the snapshot (`git add` skips them): an
+  ignored production file can influence the intent test run without appearing in any check, and an ignored test
+  file under the test pathspec is shown at gate 1 (`show-test` lists ignored files after its emptiness guard)
+  but is never committed. Same at the fix stage: an ignored helper the fix imports passes the in-worktree
+  `check`, and `show-fix` lists it (informational, bytecode filtered) so gate 3 sees it — but it never reaches
+  the shipped commit, so the PR can still be broken on a fresh checkout. Do not put code the fix depends on in
+  ignored paths. Both stages' ignored listings show path *names* only, never file contents: the check stage
+  leaves ignored tool caches (ruff/pytest/coverage) and generated trees (`.tox`, `htmlcov`,
+  `.mypy_cache`) behind, and the intent stage runs the test command before `show-test`, so diffing their
+  contents would flood `intent.diff`/`fix.diff` with generated files.
+- Narrowing `commit_add` ships a subset of what gate 3 approved: `show-fix` and the review judge the whole-tree
+  diff against the pin, while the ship commit stages only the `commit_add` paths. A narrowed ship can leave a PR
+  that is broken on a fresh checkout (a file the fix touched outside the narrowed paths never ships). Keep the
+  default (`:/`, the repo root) unless you know exactly which paths the fix touched.
+- The host shell steps run git plumbing on the agent-controlled worktree: `.gitattributes` clean/filter and
+  diff drivers and the repository's git config can fire on `git add`/`git status`/`git diff`, and every host
+  step writes through the agent-writable `.fabrikant-notes` path. Every step that writes through the notes
+  path rejects a symlinked `.fabrikant-notes` (re-checked, not only at intent-scope) and the test log is
+  truncated as a fresh file; the residual driver risk stays on the host.
+
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).
 
@@ -67,6 +100,38 @@ several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a b
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 
 <!-- [[[cog gen.template_parameters() ]]] -->
+
+### `bugfix-hitm`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issue and pull request |
+| `test_pathspec` | **required** | git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages |
+| `lint_cmd` | **required** | lint command (check stage) |
+| `test_cmd` | **required** | test command; must fail after the intent stage and pass after the fix |
+| `intent_fail_rc` | `"1"` | exit codes of test_cmd that count as "the bug is reproduced" (a red test); 126/127 always win. |
+| `builder_model` | **required** | model of the intent, root-cause and fix agents (ADR 0022) |
+| `builder_variant` | `""` | opencode: model variant (reasoning effort); empty = model default |
+| `builder_backend` | `"claude_code"` | agent backend of the intent, root-cause and fix agents |
+| `reviewer_model` | **required** | cross-model reviewer: ≠ builder (ADR 0001) |
+| `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
+| `base` | `"main"` | base branch of the pull request |
+| `branch_prefix` | `"fabrikant/bugfix"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"fix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
+| `issue_label` | `"bug"` | issues with this label are picked up |
+| `pr_label` | `"fabrikant-bugfix"` | label of the pull requests this loop opens |
+| `commit_add` | `[":/"]` | what the fix commit stages; narrowing it ships a subset of what gate 3 approved. |
+| `builder_context` | `[]` | extra_context of the agent steps (e.g. AGENTS.md) |
+| `review_context` | `[]` | extra_context of the review step |
+| `builder_timeout` | `3600` | timeout of each agent step, in seconds |
+| `intent_timeout` | `900` | timeout of the intent test run (intent-fails), in seconds |
+| `test_timeout` | `900` | timeout of the full test suite in the check stage, in seconds |
+| `lint_timeout` | `300` | timeout of the lint run in the check stage, in seconds |
+| `review_timeout` | `1800` | timeout of the cross-model review step, in seconds |
+| `poll` | `60` | seconds between two polls of the trigger |
+| `skip_blocked` | `true` | skip issues with unresolved "blocked by" dependencies (ADR 0031); false on GitLab |
+| `priority_labels` | `["p0", "p1", "p2", "p3"]` | pick order by label, first is most urgent (ADR 0021) |
+| `human_label` | `"needs human"` | do not (re)pick up escalated issues (ADR 0059) |
 
 ### `develop`
 
@@ -184,7 +249,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `pr_label` | `"fabrikant"` | manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010) |
 | `poll` | `300` | seconds between two polls of the trigger |
 | `timeout` | `1800` | timeout of the review agent session, in seconds |
-| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" quality-report {pr_number} --repo \"{repo}\""}]` | extra_context of the review step: linked issue + quality report (untrusted) |
+| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" quality-report {pr_number} --repo \"{repo}\""}, {"name": "adr_index", "file": "docs/adr/README.md"}]` | extra_context of the review step: linked issue + quality report + ADR index (untrusted) |
 | `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 

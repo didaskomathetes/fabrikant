@@ -4,9 +4,28 @@
 import pytest
 import yaml
 
-from fabrikant import config, templates
+from fabrikant import config, pushtarget, templates
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
+
+
+# The unresolved-placeholder guard scopes the trigger part to the template's own trigger types
+# (round-6 nit 4): for an on_issue-only template a stray {pr_number} must not pass the guard.
+def _runtime_vars_for(loop: dict) -> frozenset[str]:
+    """ENGINE_VARS plus the trigger vars of exactly the trigger types this loop declares (round-6 nit 4)."""
+    kinds = {str(tr.get("type", "")) for tr in loop.get("triggers") or []}
+    return pushtarget.ENGINE_VARS | frozenset().union(
+        *(values for kind, values in pushtarget.TRIGGER_VARS.items() if values and kind in kinds)
+    )
+
+
+# The engine's runtime variables — the canonical sets (pushtarget.ENGINE_VARS plus the non-None
+# TRIGGER_VARS values), not a hand-copied list (round-5 review point 2): a schema key colliding with
+# any of them would silently resolve to the pre-existing value instead of the emitted one. Derived
+# from the scoped helper with a loop declaring every trigger kind, so the two expressions cannot
+# drift apart (round-7 review point 3).
+RUNTIME_VARS = _runtime_vars_for({"triggers": [{"type": kind} for kind in pushtarget.TRIGGER_VARS]})
+
 
 # Sample `with:` values that satisfy each template's required params.
 SAMPLE_PARAMS = {
@@ -31,6 +50,14 @@ SAMPLE_PARAMS = {
         "base": "release/1.0",
     },
     "dogfood": {"repo": "o/r", "prompt_file": "p.md", "test_cmd": "true", "builder_model": "b"},
+    "bugfix-hitm": {
+        "repo": "o/r",
+        "test_pathspec": "tests",
+        "lint_cmd": "true",
+        "test_cmd": "true",
+        "builder_model": "b",
+        "reviewer_model": "r",
+    },
 }
 
 
@@ -57,18 +84,34 @@ def test_template_expands_and_validates(name):
 
 @pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))
 def test_template_defaults_cover_all_placeholders(name):
-    """Every `{name}` in the template loop is resolvable from params/with (no stray literals)."""
+    """Every `{name}` in the template loop is resolvable from params/with (no stray literals).
+
+    Keys of an `llm` step's schema become run variables for the steps AFTER it — the engine injects them
+    only when the step runs and only if the key is free (steps/llm.py `_inject_schema_keys`) — so the guard
+    tracks them in step order: a placeholder used before its emitting step does not resolve."""
     tpl = yaml.safe_load(templates.template_files()[name].read_text())
-    unresolved = placeholders(tpl["loop"]) - set(tpl.get("params") or {})
-    # Engine runtime variables are allowed to stay (they resolve at run time).
-    assert unresolved <= {
-        "issue_number",
-        "issue_title",
-        "run_id",
-        "pr_number",
-        "pr_title",
-        "fabrikant_scripts",
-    }, f"{name}: unresolved placeholders {unresolved}"
+    params = set(tpl.get("params") or {})
+    emitted: set[str] = set()
+    unresolved: set[str] = set()
+    # Round-6 nit 4: the placeholder guard proves resolution against the template's OWN trigger types
+    # (a stray `{pr_number}` in an on_issue-only template can only fail at runtime), while the schema-key
+    # collision check keeps the full union — a manual/API start can pass any runtime var as initial var.
+    scoped = _runtime_vars_for(tpl["loop"])
+    for part in [tpl["loop"].get("triggers") or [], *tpl["loop"]["steps"]]:
+        unresolved |= placeholders(part) - params - emitted
+        if isinstance(part, dict) and part.get("type") == "llm":
+            new_keys = set(part.get("schema") or {})
+            # The engine injects a schema key only when it is not already in the context
+            # (steps/llm.py `_inject_schema_keys`): a key that collides with a param, an earlier
+            # emitted key or a runtime variable would resolve to the pre-existing value at runtime
+            # while this guard passes.
+            assert not new_keys & params, f"{name}: llm schema keys collide with params: {new_keys & params}"
+            assert not new_keys & emitted, f"{name}: llm schema key emitted twice: {new_keys & emitted}"
+            assert not new_keys & RUNTIME_VARS, (
+                f"{name}: llm schema keys collide with runtime vars: {new_keys & RUNTIME_VARS}"
+            )
+            emitted |= new_keys
+    assert unresolved <= scoped, f"{name}: unresolved placeholders {unresolved - scoped}"
 
 
 def test_scaffold_writes_valid_yaml(tmp_path):
@@ -283,20 +326,38 @@ def test_commit_add_param_default_and_override(name):
     assert ship_add({"commit_add": ["docs"]}) == ["docs"]
 
 
-# Shell steps that run trusted fabrikant helpers with a token, not repo code: they stay on the host.
-HOST_SHELL_STEPS = {("review-pr", "escalation-check")}
+# Shell steps that stay on the host — trusted fabrikant helpers with a token, or git plumbing and file
+# housekeeping on the run worktree (the pin ref must land in the host repository). They run no repo code
+# of their own, but they are not risk-free: git plumbing reads the worktree's .gitattributes/.git/config
+# (clean/filter and diff drivers can fire on `git add`/`git status`/`git diff`), and every step writes
+# through the agent-writable .fabrikant-notes path (docs/templates.md caveats).
+HOST_SHELL_STEPS = {
+    ("review-pr", "escalation-check"),
+    ("bugfix-hitm", "record-base"),
+    ("bugfix-hitm", "intent-scope"),
+    ("bugfix-hitm", "show-test"),
+    ("bugfix-hitm", "snapshot"),
+    ("bugfix-hitm", "root-cause-unchanged"),
+    ("bugfix-hitm", "show-fix"),
+    ("bugfix-hitm", "pin-ref"),
+    ("bugfix-hitm", "pin-intact"),
+    ("bugfix-hitm", "clean-notes"),
+    ("bugfix-hitm", "drop-pin"),
+}
 
 
 @pytest.mark.parametrize("path", sorted((config.PACKAGE_DIR / "templates").glob("*.loop.yaml")), ids=lambda p: p.stem)
 def test_bundled_templates_run_repo_code_sandboxed_without_identity(path):
     name = path.name.removesuffix(".loop.yaml")
-    for step in yaml.safe_load(path.read_text(encoding="utf-8"))["loop"]["steps"]:
+    steps = yaml.safe_load(path.read_text(encoding="utf-8"))["loop"]["steps"]
+    # A verify check is a step definition of its own and runs repo code just like a top-level step.
+    checks = [check for step in steps if step["type"] == "verify" for check in step["checks"]]
+    for step in steps + checks:
         if step["type"] == "shell" and (name, step["name"]) not in HOST_SHELL_STEPS:
             assert step.get("sandboxed") is True, step["name"]
             assert "github_identity" not in step, step["name"]
         if "fix_checks" in step:
             assert step.get("fix_checks_sandboxed") is True, step["name"]
-        assert step["type"] != "verify", "check the verify steps' checks for repo code, then extend this test"
 
 
 @pytest.mark.parametrize("template", ["develop", "docs", "dogfood", "hotfix"])

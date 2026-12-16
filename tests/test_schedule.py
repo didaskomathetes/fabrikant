@@ -142,7 +142,7 @@ def test_onetime_add_validates_project_loop(projects_dir):
     _write_project(projects_dir)
     with pytest.raises(ValueError, match="unbekanntes Projekt"):
         schedule.add_onetime("ghost", "l", NOW)
-    with pytest.raises(ValueError, match="unbekannter Loop"):
+    with pytest.raises(ValueError, match="unknown loop"):
         schedule.add_onetime("p", "ghost", NOW)
 
 
@@ -174,7 +174,7 @@ def test_fire_onetimes_starts_run_and_removes(projects_dir, monkeypatch):
     name, lname, trigger, run_id, note, actor = started[0]
     assert (name, lname, trigger, actor) == ("p", "l", "once", "scheduler")
     assert run_id.endswith("-l")
-    assert "15:05" not in note and "geplant" in note and "wichtig" in note
+    assert "15:05" not in note and "scheduled" in note and "wichtig" in note
     assert schedule.list_onetimes() == []
 
 

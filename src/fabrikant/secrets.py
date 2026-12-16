@@ -32,7 +32,7 @@ _URL_QUERY_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://.*?[?&](?:ssl)?
 _extra_secrets_cache: list[str] | None = None
 _env_lock = threading.Lock()
 _runtime_secrets: list[str] = []  # spec env values, registered per run
-_sources: list[Callable[[], list[str]]] = []  # weitere Secret-Quellen (z. B. UI-Connections)
+_sources: list[Callable[[], list[str]]] = []  # further secret sources (e.g. UI connections)
 
 
 def register_secret(value: str) -> None:

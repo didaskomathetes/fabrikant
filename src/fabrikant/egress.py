@@ -576,10 +576,10 @@ def _ensure_network(name: str, subnet: str, *, internal: bool) -> None:
     if r.returncode == 0:
         return
     if "already exists" not in r.stderr:
-        raise RuntimeError(f"docker network create {name} fehlgeschlagen: {r.stderr.strip()}")
+        raise RuntimeError(f"docker network create {name} failed: {r.stderr.strip()}")
     r = _docker("network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}} {{end}}", name)
     if r.returncode != 0:
-        raise RuntimeError(f"docker network inspect {name} fehlgeschlagen: {r.stderr.strip()}")
+        raise RuntimeError(f"docker network inspect {name} failed: {r.stderr.strip()}")
     is_internal, *subnets = r.stdout.split()
     if (is_internal == "true") != internal or subnet not in subnets:
         raise RuntimeError(
@@ -646,12 +646,12 @@ def start(cfg: EgressConfig) -> str:
         cfg.image,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"docker run {name} fehlgeschlagen: {r.stderr.strip()}")
+        raise RuntimeError(f"docker run {name} failed: {r.stderr.strip()}")
     # Second network afterwards (`docker run` takes only one --network): the proxy also listens in the sandbox network.
     r = _docker("network", "connect", sandbox_net, name)
     if r.returncode != 0:
         _docker("rm", "-f", name)
-        raise RuntimeError(f"docker network connect {sandbox_net} fehlgeschlagen: {r.stderr.strip()}")
+        raise RuntimeError(f"docker network connect {sandbox_net} failed: {r.stderr.strip()}")
     _wait_ready(cfg)
     return name
 
@@ -695,7 +695,7 @@ def is_running(profile: ProxyProfile = AGENT_PROFILE) -> bool:
 
 
 def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
-    """Menschenlesbarer Status (CLI `fabrikant egress status`)."""
+    """Human-readable status (CLI `fabrikant egress status`)."""
     if is_running(profile):
         cfg = EgressConfig.from_env(profile=profile)
         return t(

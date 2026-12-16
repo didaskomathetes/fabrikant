@@ -23,9 +23,9 @@
 - mark a breaking change with `!` before the colon and explain it in a `BREAKING CHANGE:` footer.
 - see CONTRIBUTING.md for the version bump each type asks for.
 
-## ADRs, Critical descisions, and design docs
+## ADRs, Critical decisions, and design docs
 - all critical decisions should be documented in ADRs (architecture decision records) or design docs.
 - docs are in docs/adr or docs/
 - if you change an ADR numbering, search the codebase for references to it and update them. don't just change the number in the ADR file.
-- when mergeing a PR that containts ADRs, make sure to update the ADR index (docs/adr/README.md) with the new ADRs and their status. Merge to main is status=accepted.
+- when merging a PR that contains ADRs, make sure to update the ADR index (docs/adr/README.md) with the new ADRs and their status. Merge to main is status=accepted.
 - when updating an ADR, make sure to update the status in the index and in the ADR file with the date and a short summary of the change.

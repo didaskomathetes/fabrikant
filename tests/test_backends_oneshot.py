@@ -217,13 +217,13 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["execution"] = _RecordingExecution("Ergebnis abgewiesen: Pfad '.git/x' berührt .git")
+    be._sessions[sid]["execution"] = _RecordingExecution("result rejected: path '.git/x' touches .git")
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
         time.sleep(0.05)
         r = be.poll(sid, str(tmp_path))
-    assert r["status"] == "failed" and "berührt .git" in r["text"]
+    assert r["status"] == "failed" and "touches .git" in r["text"]
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
 
 
@@ -244,6 +244,44 @@ def test_retryable_result_rejection_is_marked_retryable(tmp_path):
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "does not descend" in r["text"]
     assert r.get("retryable") is True
+
+
+def test_rejected_result_keeps_tokens_consumed_so_far(tmp_path):
+    """Regression (token accounting): the SandboxError failure path must not book a session
+    that burned tokens as zero — the failed result keeps the cumulative live view (tokens/
+    cost/tools), like the idle path does. Without it the run record (and the agent-step
+    carry over restarted attempts) shows 0 tokens for sessions that consumed plenty."""
+    from fabrikant import sandbox
+
+    class _TokenStreamingBackend(_EchoBackend):
+        """Child exits like a finished opencode session; `_parse_partial` streams the
+        tokens the way `opencode_cli` does from `step_finish` events."""
+
+        def _build_cmd(self) -> list[str]:
+            return [sys.executable, "-c", "import sys; sys.stdin.read()"]
+
+        def _parse_partial(self, out: str, err: str) -> dict:
+            return {
+                "text": "working…",
+                "tokens": {"input": 1200, "output": 340, "cache_read": 1100, "cache_write": 0},
+                "cost": 0.42,
+                "tools": ["shell"],
+            }
+
+    be = _TokenStreamingBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    rejection = sandbox.SandboxResultRejected("Result rejected: does not descend from the base commit", retryable=True)
+    be._sessions[sid]["execution"] = _RecordingExecution(rejection)
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and "does not descend" in r["text"]
+    assert r["tokens"] == {"input": 1200, "output": 340, "cache_read": 1100, "cache_write": 0}
+    assert r["cost"] == 0.42
+    assert r["tools"] == ["shell"]
 
 
 def test_cancel_discards_sandbox_exchange(tmp_path):
