@@ -45,7 +45,7 @@ SHARED_MODULES = {
 }
 #: Single keys a step type reads through another type's helper: (type, key) → where.
 BORROWED_KEYS = {("human_gate", "pr"): "steps.pr_review._resolve_pr_number"}
-TRIGGER_MODULES = ("alerts", "retry_chains", "scheduler", "server", "slack", "specs", "webhook")
+TRIGGER_MODULES = ("alerts", "retry_chains", "retry_triggers", "scheduler", "server", "slack", "specs", "webhook")
 _STEP_NAMES = {"step", "st"}  # st: the step-dict parameter name used in specs.py validation
 _TRIGGER_NAMES = {"trig", "trigger", "t"}
 
