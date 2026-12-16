@@ -784,6 +784,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.branch_deleted": "Arbeitsbranch {branch} gelöscht",
     "steps.pr_merge.branch_kept": "Arbeitsbranch {branch} nicht gelöscht: {detail}",
     "steps.pr_merge.branch_moved": "der Branch wurde seit dem Merge weiterbewegt",
+    "steps.pr_merge.branch_protected": "es ist der Standard- oder konfigurierte Basisbranch des Repositories",
     "steps.pr_merge.local_branch_kept": "lokaler Branch {branch} nicht entfernt: {detail}",
     "steps.pr_review.comment_verdict": "Urteil: {verdict}",
     "steps.pr_review.verdict_approved": "freigegeben",

@@ -60,7 +60,9 @@ merged with the latest base) and the queue's merge method applies (a different `
 it deletes the run's work branch (`branch` in the context) on the host, and in the server repo the local branch and
 its stale `origin/<branch>` tracking ref, so a later feed of the same issue starts fresh from the base instead of
 continuing the merged branch (issue #323). Only a branch that is the PR's head in the same repository, and not pushed
-again since the merge, is deleted; a failed deletion is a warning, never a failed step (the merge happened). A PR only
+again since the merge, is deleted — and never the repository's default branch, the spec's configured base, or the
+PR's base branch (issue #602: a manual run's `branch` is the configured base, so a release PR whose head is that
+branch must not delete it); a failed deletion is a warning, never a failed step (the merge happened). A PR only
 queued is merged later by the host, so its branch is left to the host (GitHub: `delete_branch_on_merge`). Failed runs
 never reach this, so their branches stay as the checkpoint-recovery source.
 """
@@ -78,7 +80,7 @@ from .. import gitops
 from ..context import _substitute
 from ..failures import ConfigError, Failure, GitError, classify_http, failed
 from ..gitauth import origin_url
-from ..hosting import HostingNotSupported, Provider, get_provider
+from ..hosting import HostingNotSupported, Provider, current_spec, get_provider
 from ..hosting.base import EnqueueRejected, HostingError, HostingRefused, MergeQueue, PullRequest
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -353,7 +355,12 @@ def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int
     Returns a note for the summary ("" = nothing to delete). Only the run's ``branch`` is deleted, and only when it
     is the merged PR's head in this repository (never a fork's branch, never another PR's) and — with a checkout to
     ask origin through — still at the merged head (a branch pushed again since is kept). The local branch and its
-    tracking ref go too (:func:`~fabrikant.gitops.drop_merged_branch`). Failures are warnings."""
+    tracking ref go too (:func:`~fabrikant.gitops.drop_merged_branch`). Failures are warnings.
+
+    Never deleted, whatever the head match: the repository's default branch as the host reports it, the spec's
+    configured base (``repo.branch``, and a ``base`` start variable naming it), and the merged PR's base branch.
+    A manual run fills ``branch`` from ``repo.branch``, so a manual merge of a PR whose head *is* the base or
+    default branch (a release PR ``main → release/x``) would otherwise delete that branch (issue #602)."""
     branch = str(ctx.get("branch") or "").strip()
     if not branch:
         return ""
@@ -362,6 +369,10 @@ def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int
         pr = provider.get_pr(repo, pr_number)
         if pr.head_ref != branch or not pr.same_repository:
             return ""
+        if branch in _never_delete_branches(ctx, provider, repo, pr):
+            return _warn(
+                emit, t("steps.pr_merge.branch_kept", branch=branch, detail=t("steps.pr_merge.branch_protected"))
+            )
         if root is not None and gitops.remote_branch_head(root, branch) not in (None, pr.head_sha):
             return _warn(emit, t("steps.pr_merge.branch_kept", branch=branch, detail=t("steps.pr_merge.branch_moved")))
         provider.delete_branch(repo, branch)
@@ -374,6 +385,21 @@ def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int
         except GitError as e:
             note += _warn(emit, t("steps.pr_merge.local_branch_kept", branch=branch, detail=str(e)[:300]))
     return note
+
+
+def _never_delete_branches(ctx: dict, provider: Provider, repo: str, pr: PullRequest) -> frozenset[str]:
+    """Branches the post-merge deletion must never touch (issue #602), by explicit value only — never by
+    branch-name convention: the merged PR's base branch, a ``base`` start variable, the spec's ``repo.branch``,
+    and the repository's default branch as the host reports it (a host that does not report one, e.g. GitLab,
+    contributes nothing; the PR base and the spec still guard)."""
+    names = {pr.base_ref, str(ctx.get("base") or "").strip()}
+    spec_repo = current_spec().get("repo")
+    if isinstance(spec_repo, dict):
+        names.add(str(spec_repo.get("branch") or "").strip())
+    # A host that does not report a default branch (GitLab) contributes nothing — the other values still guard.
+    with contextlib.suppress(HostingNotSupported):
+        names.add(str(provider.default_branch(repo) or "").strip())
+    return frozenset(name for name in names if name)
 
 
 def _warn(emit: Emit, note: str) -> str:
