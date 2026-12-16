@@ -31,6 +31,16 @@ def test_failed_statuses_match_runmodel(js_name, server):
     assert _js_string_array(js_name) == {s.value for s in server}
 
 
+def test_graph_editor_trigger_types_match_the_server():
+    """The graph edit card offers every server trigger type, each with a field schema."""
+    assert _js_string_array("GE_TRIGGER_TYPES") == set(config.TRIGGER_TYPES)
+    src = _web_js()
+    m = re.search(r"^const GE_TRIGGER_SCHEMAS = \{(.*?)^\};", src, re.MULTILINE | re.DOTALL)
+    assert m, "GE_TRIGGER_SCHEMAS nicht in den web-Skripten gefunden"
+    for trigger_type in config.TRIGGER_TYPES:
+        assert re.search(rf"^\s*{re.escape(trigger_type)}:", m.group(1), re.MULTILINE), trigger_type
+
+
 def test_memory_kinds_and_list_statuses_match_the_server():
     """The memory view's filters (ADR 0079) offer exactly the server's kinds and list statuses."""
     from fabrikant.memory.api import LIST_STATUSES

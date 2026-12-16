@@ -21,6 +21,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/projects/<name>/spec?raw=` | GET | — | viewer | Full (expanded) spec + `_hash` (optimistic lock). With `raw=1` the unexpanded spec (vars verbatim, `use:`/`insert:` un-inlined, all loop keys): the draft source for the UI graph editor |
 | `/api/projects/<name>/spec` | PUT | `{"loops"?,"remove_loops"?,"description"?,"max_parallel"?,"base_hash"?}` | operator | Spec edit (graph view): merge + delete loops per loop, set top-level fields; `base_hash` ≠ current hash → 409. Validation + atomic write, comments preserved |
 | `/api/projects/<name>/spec.yaml` | GET | — | viewer | The spec file as it is on disk (YAML) |
+| `/api/projects/<name>/flow` | GET | — | viewer | Flow map (ADR 0092): how issues and PRs travel between the project's loops — nodes (loops, entries, exits), hand-off edges with certainty, and active memories by loop and by issue |
 | `/api/templates/<name>/params?project=` | GET | — | viewer | Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence |
 | `/api/projects/<name>/branches` | GET | — | viewer | Available branches + current branch (ADR 0004) |
 | `/api/projects/<name>/branch` | POST | `{"branch"}` | admin | Switch the target branch (override, ADR 0004) |

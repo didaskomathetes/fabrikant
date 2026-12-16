@@ -78,7 +78,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     validate_branch_name(head_branch)
     # Duplicate check before create: open PR with the same head branch →
     # reuse (re-runs/resumes do not create a second PR).
-    labels = _normalize_labels(step.get("labels") or [])
+    labels = normalize_labels(step.get("labels") or [])
     existing = _find_open_pr(provider, repo_cfg, head_branch)
     if existing is not None:
         _export_pr(ctx, existing)
@@ -219,7 +219,7 @@ def _label(provider: Provider, repo: str, number: int, labels: list[str]) -> Non
         provider.add_pr_labels(repo, number, labels)
 
 
-def _normalize_labels(labels: Iterable[Any]) -> list[str]:
+def normalize_labels(labels: Iterable[Any]) -> list[str]:
     """labels config → API list: as strings, empties filtered, deduplicated.
 
     Order is preserved; non-string values (e.g. numbers, None,

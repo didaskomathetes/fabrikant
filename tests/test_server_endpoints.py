@@ -58,6 +58,7 @@ EXPECTED = {
         "_get_projects",
         "_get_spec_file",
         "_get_spec",
+        "_get_flow",
         "_get_branches",
         "_get_template_params",
         "_put_spec",
