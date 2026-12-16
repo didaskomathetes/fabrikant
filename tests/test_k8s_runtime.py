@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any, cast
 
 import pytest
 
@@ -298,6 +299,11 @@ def test_agent_cli_is_not_required_on_the_server(monkeypatch, backend_cls):
     assert be.health() is True and be.diagnose() is None
 
 
+def _bound(api: object, namespace: str = "ns") -> cluster.Cluster:
+    """A real :class:`cluster.Cluster` over a fake raw API (exercises the error mapping)."""
+    return cluster.Cluster(cast(Any, api), namespace)
+
+
 def test_stop_sweep_and_diagnose_never_raise(monkeypatch):
     def boom(settings):
         raise RuntimeError("cluster down")
@@ -312,13 +318,13 @@ def test_stop_sweep_and_diagnose_never_raise(monkeypatch):
 def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
     seen = []
     api = NS(list_namespaced_pod=lambda ns, **kw: seen.append((ns, kw.get("limit"))))
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: api)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(api, s.namespace))
     assert runtime.KubernetesRuntime(SETTINGS).diagnose() is None and seen == [("ns", 1)]
 
     def forbidden(ns, **kw):
         raise ApiException(status=403, reason="Forbidden")
 
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(list_namespaced_pod=forbidden))
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(NS(list_namespaced_pod=forbidden)))
     assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
 
 
@@ -342,7 +348,7 @@ def test_the_preflight_reads_the_steps_configmap(monkeypatch, _allowlist_cache):
     """The server's pre-flight reads the ConfigMap the proxy's init container renders its filter from."""
     reads: list = []
     api = _configmap_api(reads, {"FABRIKANT_EGRESS_ALLOWLIST": "llm.example"})
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: api)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(api, s.namespace))
     settings = K8sSettings(namespace="steps", installation="inst")
     assert runtime.KubernetesRuntime(settings).egress_allowlist_env() == {"FABRIKANT_EGRESS_ALLOWLIST": "llm.example"}
     assert reads == [("steps", "inst-9db333d8-egress-allowlist")]
@@ -351,7 +357,7 @@ def test_the_preflight_reads_the_steps_configmap(monkeypatch, _allowlist_cache):
 def test_the_allowlist_value_is_reused_for_its_ttl(monkeypatch, _allowlist_cache):
     reads: list = []
     api = _configmap_api(reads, {"FABRIKANT_EGRESS_ALLOWLIST": ""})
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: api)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(api))
     rt = runtime.KubernetesRuntime(SETTINGS)
     assert rt.egress_allowlist_env() == rt.egress_allowlist_env() == {"FABRIKANT_EGRESS_ALLOWLIST": ""}
     assert len(reads) == 1
@@ -370,7 +376,7 @@ def test_the_allowlist_value_is_reused_for_its_ttl(monkeypatch, _allowlist_cache
 )
 def test_an_unreadable_allowlist_fails_closed(monkeypatch, _allowlist_cache, data, status, expected):
     reads: list = []
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: _configmap_api(reads, data, status))
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(_configmap_api(reads, data, status)))
     rt = runtime.KubernetesRuntime(SETTINGS)
     with pytest.raises(sandbox.SandboxError, match=expected) as exc:
         rt.egress_allowlist_env()
@@ -395,8 +401,7 @@ def test_the_configmap_name_is_dns1123_and_keeps_installations_apart():
 def test_stop_looks_again_for_a_pod_created_late(monkeypatch):
     """A client killed while creating its pod: the pod may appear only after the first look."""
     calls = []
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: "api")
-    monkeypatch.setattr(cluster, "delete_pods", lambda api, ns, sel: calls.append(sel) or 0)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(delete_pods=lambda sel: calls.append(sel) or 0))
     monkeypatch.setattr(runtime, "STOP_RETRY_S", 0.05)
     runtime.KubernetesRuntime(SETTINGS).stop("s1")
     deadline = time.monotonic() + 5
@@ -407,8 +412,9 @@ def test_stop_looks_again_for_a_pod_created_late(monkeypatch):
 
 def test_stop_deletes_only_the_session_pods(monkeypatch):
     calls = []
-    monkeypatch.setattr(runtime, "runtime_api", lambda s: "api")
-    monkeypatch.setattr(cluster, "delete_pods", lambda api, ns, sel: calls.append((ns, sel)) or 1)
+    monkeypatch.setattr(
+        runtime, "runtime_api", lambda s: NS(delete_pods=lambda sel: calls.append((s.namespace, sel)) or 1)
+    )
     rt = runtime.KubernetesRuntime(SETTINGS)
     rt.stop("s1")
     assert rt.sweep() == 1
@@ -536,6 +542,7 @@ class _Kubelet:
         self._near_copy = near.dup()  # still readable after the client closed its socket
         monkeypatch.setattr(ws_client, "create_websocket", lambda *a, **k: ws)
         self.api = k8s_client.CoreV1Api(k8s_client.ApiClient(k8s_client.Configuration(host="https://fake")))
+        self.pod = cluster.Cluster(self.api, "ns").pod("p", "c")
         self.streams: list[cluster.ExecStream] = []
         real = cluster.ExecStream
 
@@ -583,7 +590,16 @@ class _Recording(io.BytesIO):
 
 
 def _run(kubelet: _Kubelet, sinks, limit: int) -> int:
-    return cluster.run(kubelet.api, "ns", "p", "c", ["x"], sinks, limit)
+    return kubelet.pod.run(["x"], sinks, limit)
+
+
+def test_run_drops_a_channel_without_a_sink(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.send(STDERR_CHANNEL, b"dropped")
+    kubelet.send(STDOUT_CHANNEL, b"kept")
+    kubelet.finish()
+    out = io.BytesIO()
+    assert _run(kubelet, {STDOUT_CHANNEL: out}, 10) == 0 and out.getvalue() == b"kept"
 
 
 def test_run_forwards_every_frame_on_its_own_and_returns_the_code(monkeypatch):
@@ -672,7 +688,7 @@ def test_read_file_writes_binary_content_frame_by_frame(monkeypatch, tmp_path):
     kubelet.send(STDERR_CHANNEL, b"noise")
     kubelet.finish()
     dest = tmp_path / "result.bundle"
-    assert cluster.read_file(kubelet.api, "ns", "p", "c", "/out/x", dest, limit=len(content)) is True
+    assert kubelet.pod.read_file("/out/x", dest, limit=len(content)) is True
     assert dest.read_bytes() == content and list(tmp_path.iterdir()) == [dest]
 
 
@@ -682,19 +698,19 @@ def test_read_file_stops_at_the_limit_and_leaves_no_file(monkeypatch, tmp_path):
         kubelet.send(STDOUT_CHANNEL, b"x" * 100)
     kubelet.finish()
     with pytest.raises(cluster.ClusterError, match="/out/x"):
-        cluster.read_file(kubelet.api, "ns", "p", "c", "/out/x", tmp_path / "r", limit=300)
+        kubelet.pod.read_file("/out/x", tmp_path / "r", limit=300)
     assert kubelet.unread() and list(tmp_path.iterdir()) == []  # aborted early; no partial result
 
 
 def test_read_file_missing_and_failed(monkeypatch, tmp_path):
     kubelet = _Kubelet(monkeypatch)
     kubelet.finish(_exit_status(3))
-    assert cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10) is False
+    assert kubelet.pod.read_file("/x", tmp_path / "r", limit=10) is False
     kubelet = _Kubelet(monkeypatch)
     kubelet.send(STDOUT_CHANNEL, b"half")
     kubelet.finish(_exit_status(1))
     with pytest.raises(cluster.ClusterError, match="/x"):
-        cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10)
+        kubelet.pod.read_file("/x", tmp_path / "r", limit=10)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -704,7 +720,7 @@ def test_read_file_bounds_stderr(monkeypatch, tmp_path):
         kubelet.send(STDERR_CHANNEL, b"e" * 1000)
     kubelet.finish()
     with pytest.raises(cluster.ClusterError, match="stderr"):
-        cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10)
+        kubelet.pod.read_file("/x", tmp_path / "r", limit=10)
 
 
 def test_transfers_have_a_deadline(monkeypatch, tmp_path):
@@ -713,19 +729,19 @@ def test_transfers_have_a_deadline(monkeypatch, tmp_path):
     clock = iter([0.0, 0.0, cluster.TRANSFER_TIMEOUT_S + 1.0])
     monkeypatch.setattr(cluster.time, "monotonic", lambda: next(clock))
     with pytest.raises(cluster.ClusterError, match=str(cluster.TRANSFER_TIMEOUT_S)):
-        cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10)
+        kubelet.pod.read_file("/x", tmp_path / "r", limit=10)
 
 
 def test_upload_sends_base64_and_reports_failure(monkeypatch):
     kubelet = _Kubelet(monkeypatch)
     kubelet.finish()
-    cluster.upload(kubelet.api, "ns", "p", "c", io.BytesIO(b"x" * 1000), 1000, "cat >/dev/null")
+    kubelet.pod.upload(io.BytesIO(b"x" * 1000), 1000, "cat >/dev/null")
     assert base64.b64decode(kubelet.stdin()) == b"x" * 1000
     kubelet = _Kubelet(monkeypatch)
     kubelet.send(STDERR_CHANNEL, b"tar: broken")
     kubelet.finish(_exit_status(2))
     with pytest.raises(cluster.ClusterError, match="tar: broken"):
-        cluster.upload(kubelet.api, "ns", "p", "c", io.BytesIO(b"x"), 1, "false")
+        kubelet.pod.upload(io.BytesIO(b"x"), 1, "false")
 
 
 def test_exec_errors_become_cluster_errors(monkeypatch):
@@ -734,7 +750,7 @@ def test_exec_errors_become_cluster_errors(monkeypatch):
 
     monkeypatch.setattr(cluster, "stream", refused)
     with pytest.raises(cluster.ClusterError, match="403") as e:
-        cluster._exec(NS(connect_get_namespaced_pod_exec=None), "ns", "p", "c", ["x"], stdin=False)
+        _bound(NS(connect_get_namespaced_pod_exec=None)).pod("p", "c")._exec(["x"], stdin=False)
     assert not isinstance(e.value, cluster.ClusterUnavailable)
 
     def unreachable(*a, **k):
@@ -742,24 +758,24 @@ def test_exec_errors_become_cluster_errors(monkeypatch):
 
     monkeypatch.setattr(cluster, "stream", unreachable)
     with pytest.raises(cluster.ClusterUnavailable):
-        cluster._exec(NS(connect_get_namespaced_pod_exec=None), "ns", "p", "c", ["x"], stdin=False)
+        _bound(NS(connect_get_namespaced_pod_exec=None)).pod("p", "c")._exec(["x"], stdin=False)
 
 
 def test_wait_pod_times_out(monkeypatch):
     pod = NS(metadata=NS(resource_version="1"))
     api = NS(read_namespaced_pod=lambda name, ns, **kw: pod)
-    monkeypatch.setattr(cluster, "_watch", lambda *a: iter(()))
+    monkeypatch.setattr(cluster.Cluster, "_watch", lambda *a: iter(()))
     times = iter([0.0, 0.0, 10.0])
     with pytest.raises(cluster.ClusterError, match="5s"):
-        cluster.wait_pod(api, "ns", "p", lambda p: None, timeout=5, clock=lambda: next(times))
+        _bound(api).wait_pod("p", lambda p: None, timeout=5, clock=lambda: next(times))
 
 
 def test_wait_pod_returns_on_a_watch_event_and_reports_deletion(monkeypatch):
-    real_watch = cluster._watch
+    real_watch = _bound(NS(list_namespaced_pod=None))._watch
     pod = NS(metadata=NS(resource_version="1"))
     api = NS(read_namespaced_pod=lambda name, ns, **kw: pod)
-    monkeypatch.setattr(cluster, "_watch", lambda *a: iter(["later"]))
-    assert cluster.wait_pod(api, "ns", "p", lambda p: "done" if p == "later" else None, timeout=5) == "done"
+    monkeypatch.setattr(cluster.Cluster, "_watch", lambda *a: iter(["later"]))
+    assert _bound(api).wait_pod("p", lambda p: "done" if p == "later" else None, timeout=5) == "done"
 
     class _W:
         def stream(self, *a, **k):
@@ -770,7 +786,7 @@ def test_wait_pod_returns_on_a_watch_event_and_reports_deletion(monkeypatch):
 
     monkeypatch.setattr(cluster.watch, "Watch", _W)
     with pytest.raises(cluster.ClusterError, match="p"):
-        list(real_watch(NS(list_namespaced_pod=None), "ns", "p", "1", 5))
+        list(real_watch("p", "1", 5))
 
     class _Gone(_W):
         def stream(self, *a, **k):
@@ -778,7 +794,7 @@ def test_wait_pod_returns_on_a_watch_event_and_reports_deletion(monkeypatch):
             yield  # pragma: no cover
 
     monkeypatch.setattr(cluster.watch, "Watch", _Gone)
-    assert list(real_watch(NS(list_namespaced_pod=None), "ns", "p", "1", 5)) == []  # re-read by the caller
+    assert list(real_watch("p", "1", 5)) == []  # re-read by the caller
 
 
 def test_pod_status_summary_names_oom_restart_and_last_state():
@@ -813,7 +829,7 @@ def test_pod_diagnostics_is_best_effort():
         def read_namespaced_pod(self, name, namespace, **kw):
             raise ApiException(status=403, reason="Forbidden")
 
-    text = cluster.pod_diagnostics(_Api(), "ns", "p")  # type: ignore[arg-type]
+    text = _bound(_Api()).pod_diagnostics("p")
     assert text.startswith("p:") and "pod status unavailable" in text and "403" in text
 
 
@@ -856,30 +872,85 @@ class _Api:
 
 def test_delete_pods_and_tolerated_404():
     api = _Api(["a", "b"])
-    assert cluster.delete_pods(api, "ns", "x=y") == 2 and api.deleted == [("a", 0), ("b", 0)]
-    cluster.delete_pod(_Api(fail=ApiException(status=404)), "ns", "gone")  # already gone: fine
+    assert _bound(api).delete_pods("x=y") == 2 and api.deleted == [("a", 0), ("b", 0)]
+    _bound(_Api(fail=ApiException(status=404))).delete_pod("gone")  # already gone: fine
     with pytest.raises(cluster.ClusterError):
-        cluster.delete_pod(_Api(fail=ApiException(status=403, reason="Forbidden")), "ns", "p")
+        _bound(_Api(fail=ApiException(status=403, reason="Forbidden"))).delete_pod("p")
     with pytest.raises(cluster.ClusterError, match="403"):
-        cluster.delete_pods(_Api(fail=ApiException(status=403, reason="Forbidden")), "ns", "x=y")
+        _bound(_Api(fail=ApiException(status=403, reason="Forbidden"))).delete_pods("x=y")
+
+
+def test_list_pods_returns_the_raw_pods_and_maps_errors():
+    assert [p.metadata.name for p in _bound(_Api(["a"])).list_pods("x=y")] == ["a"]
+    with pytest.raises(cluster.ClusterUnavailable):
+        _bound(_Api(fail=ApiException(status=503, reason="Unavailable"))).list_pods("x=y")
+
+
+def test_wait_pod_returns_without_watching_when_the_first_read_decides(monkeypatch):
+    api = NS(read_namespaced_pod=lambda name, ns, **kw: NS(metadata=NS(resource_version="1")))
+    monkeypatch.setattr(cluster.Cluster, "_watch", lambda *a: pytest.fail("watched"))
+    assert _bound(api).wait_pod("p", lambda p: "ready", timeout=5) == "ready"
+
+
+def test_watch_yields_the_event_pods(monkeypatch):
+    class _W:
+        def stream(self, *a, **k):
+            yield {"type": "MODIFIED", "object": "pod"}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cluster.watch, "Watch", _W)
+    assert list(_bound(NS(list_namespaced_pod=None))._watch("p", "1", 5)) == ["pod"]
+
+
+def test_cluster_client_binds_the_settings_namespace(monkeypatch, tmp_path):
+    loaded = []
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(cluster.config, "load_kube_config", lambda **kw: loaded.append(kw["context"]))
+    kube = cluster.cluster_client(K8sSettings(namespace="steps", context="ctx"), str(tmp_path))
+    assert kube.namespace == "steps" and isinstance(kube.api, k8s_client.CoreV1Api) and loaded == ["ctx"]
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    monkeypatch.setattr(cluster.config, "load_incluster_config", lambda **kw: loaded.append("in-cluster"))
+    assert cluster.cluster_client(K8sSettings(namespace="ns"), str(tmp_path)).namespace == "ns"
+    assert loaded[-1] == "in-cluster"
+
+
+def test_runtime_api_creates_one_cluster_client_per_settings(monkeypatch, tmp_path):
+    made = []
+    monkeypatch.setattr(runtime, "_API_CACHE", {})
+    monkeypatch.setattr(runtime.config, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(cluster, "cluster_client", lambda s, tmp: made.append(tmp) or _bound(None, s.namespace))
+    first = runtime.runtime_api(SETTINGS)
+    assert runtime.runtime_api(SETTINGS) is first and first.namespace == "ns"
+    assert made == [str(tmp_path / "k8s")] and (tmp_path / "k8s").is_dir()
 
 
 # ── client flow against a fake cluster ──
-class _FakeCluster:
-    """Stands in for the cluster helpers: records calls, serves the result bundle, runs a scripted command."""
+class _FakeCluster(cluster.Cluster):
+    """Stands in for the cluster: records calls, serves the result bundle, runs a scripted command.
+
+    Its own raw API (``create_namespaced_pod``, ``read_namespaced_pod``) backs the real ``create_pod`` and
+    ``pod_diagnostics``; :meth:`pod` returns the fake itself as the pod handle."""
 
     def __init__(self, result: bytes | None, exit_code=0, output=((STDOUT_CHANNEL, b"out"),)):
+        super().__init__(cast(Any, self), "ns")
         self.result, self.exit_code, self.output = result, exit_code, output
         self.calls: list[tuple[str, str]] = []
         self.uploads: list[bytes] = []
 
     def install(self, monkeypatch):
-        monkeypatch.setattr(cluster, "core_api", lambda settings, tmp: self)
-        monkeypatch.setattr(cluster, "upload", self.upload)
-        monkeypatch.setattr(cluster, "run", self.run)
-        monkeypatch.setattr(cluster, "read_file", self.read_file)
-        monkeypatch.setattr(cluster, "delete_pod", lambda api, ns, name: self.calls.append(("delete", name)))
-        monkeypatch.setattr(cluster, "wait_pod", lambda api, ns, name, decide, timeout: True)
+        monkeypatch.setattr(cluster, "cluster_client", lambda settings, tmp: self)
+
+    def pod(self, name, container) -> Any:
+        assert container == manifests.CONTAINER
+        return self
+
+    def delete_pod(self, name):
+        self.calls.append(("delete", name))
+
+    def wait_pod(self, name, decide, timeout, clock=time.monotonic):
+        return True
 
     def create_namespaced_pod(self, namespace, body, **kw):
         assert kw.get("_request_timeout")  # no API call without a client-side deadline
@@ -904,19 +975,19 @@ class _FakeCluster:
             )
         )
 
-    def read_file(self, api, ns, name, container, path, dest, limit):
+    def read_file(self, path, dest, limit):
         if self.result is None:
             return False
         dest.write_bytes(self.result)
         return True
 
-    def upload(self, api, ns, name, container, source, size, then):
+    def upload(self, source, size, then):
         data = source.read()
         assert len(data) == size
         self.uploads.append(data)
         self.calls.append(("upload", then))
 
-    def run(self, api, ns, name, container, command, sinks, limit):
+    def run(self, command, sinks, limit):
         self.calls.append(("run", command[-1]))
         for ch, data in self.output:
             sinks[ch].write(data)
@@ -985,7 +1056,7 @@ def test_execute_emits_pod_diagnostics_when_the_run_raises(tmp_path, monkeypatch
     def broken(*args):
         raise cluster.ClusterError("stream lost")
 
-    monkeypatch.setattr(cluster, "run", broken)
+    monkeypatch.setattr(fake, "run", broken)
     err = io.BytesIO()
     req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
     with pytest.raises(cluster.ClusterError, match="stream lost"):
@@ -1007,7 +1078,7 @@ def test_execute_without_result_writes_none_and_deletes_the_pod_on_failure(tmp_p
     def broken_run(*a, **k):
         raise cluster.ClusterError("stream lost")
 
-    monkeypatch.setattr(cluster, "run", broken_run)
+    monkeypatch.setattr(fake, "run", broken_run)
     fake.calls.clear()
     with pytest.raises(cluster.ClusterError):
         client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO()})

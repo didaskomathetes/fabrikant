@@ -116,10 +116,9 @@ def _kubernetes_leftovers(session_id: str) -> list[str]:
     from fabrikant.k8s.runtime import KubernetesRuntime, runtime_api
 
     settings = KubernetesRuntime().settings
-    api = runtime_api(settings)
-    pods = api.list_namespaced_pod(settings.namespace, label_selector=manifests.selector(settings, session_id))
+    pods = runtime_api(settings).list_pods(manifests.selector(settings, session_id))
     # A pod being deleted is still listed for a moment; it is gone once it has a deletion timestamp.
-    return [p.metadata.name for p in pods.items if p.metadata.deletion_timestamp is None]
+    return [p.metadata.name for p in pods if p.metadata.deletion_timestamp is None]
 
 
 TARGETS: dict[str, Target] = {
