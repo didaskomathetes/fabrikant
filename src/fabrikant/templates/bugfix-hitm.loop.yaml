@@ -51,9 +51,10 @@ params:
   title_prefix: fix  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
   issue_label: bug  # issues with this label are picked up
   pr_label: fabrikant-bugfix  # label of the pull requests this loop opens
-  commit_add: [":/"]  # what the fix commit stages; the repo root by default — workdir can be a subpath.
-    # Narrowing this ships a subset of what gate 3 (show-fix) approved: the fix commit stages only these
-    # paths, while show-fix displays the whole tree diff against the pin.
+  commit_add: [":/"]  # what the fix commit stages; narrowing it ships a subset of what gate 3 approved.
+    # The repo root by default — workdir can be a subpath. Narrowing ships a subset of what gate 3 (show-fix)
+    # approved: the fix commit stages only these paths, while show-fix displays the whole tree diff against
+    # the pin, so a narrowed ship can leave a PR broken on a fresh checkout (docs/templates.md caveat).
   builder_context: []  # extra_context of the agent steps (e.g. AGENTS.md)
   review_context: []  # extra_context of the review step
   builder_timeout: 3600  # timeout of each agent step, in seconds
@@ -172,7 +173,8 @@ loop:
         rm -f "$out"
         list=$(mktemp) || exit 1
         # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
-        # code is a real failure. One definition serves the untracked and the ignored listing (round-6 nit).
+        # code is a real failure. Serves the untracked listing (the ignored listing is names-only,
+        # round-7 review point 2).
         diff_new() {
           xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list"
         }
@@ -192,17 +194,19 @@ loop:
         fi
         # Ignored files under the pathspec too: an ignored test never reaches the commit, but the engineer
         # must see it at gate 1 (round-2 review point 2 — the snapshot's `git add` skips ignored files).
-        # Bytecode (__pycache__/*.pyc) is filtered: a test run leaves it behind, and diffing every
-        # .pyc would flood intent.diff (round-4 review point 5) without any signal.
+        # NAMES only, never contents (round-7 review point 2, symmetric with show-fix): intent-fails ran
+        # the test command just before this step, so ignored non-bytecode artifacts under the pathspec
+        # (coverage files, generated fixtures) would flood intent.diff — and the intent-judge context —
+        # the same way caches flooded gate 3. An ignored test never ships, so the name is the signal.
+        # Bytecode (__pycache__/*.pyc) is filtered too: a test run leaves it behind.
         git ls-files -z --others --ignored --exclude-standard -- '{test_pathspec}' ':(exclude)*__pycache__/*' ':(exclude)*.pyc' > "$list" || {
           echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
         if [ -s "$list" ]; then
           {
             echo ""
-            echo "# Ignored files under {test_pathspec} (informational — never committed, shown so gate 1 sees them):"
+            echo "# Ignored files under {test_pathspec} (informational — never committed, shown so gate 1 sees them; names only):"
           } >> "$out" || { rm -f "$list"; exit 1; }
-          diff_new >> "$out" || {
-            echo "show-test: diff of the ignored test files failed"; rm -f "$list"; exit 1; }
+          tr '\0' '\n' < "$list" >> "$out" || { rm -f "$list"; exit 1; }
         fi
         rm -f "$list"
         cat "$out"

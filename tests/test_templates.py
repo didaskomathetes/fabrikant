@@ -8,22 +8,23 @@ from fabrikant import config, pushtarget, templates
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
 
-# The engine's runtime variables — the canonical sets (pushtarget.ENGINE_VARS plus the non-None
-# TRIGGER_VARS values), not a hand-copied list (round-5 review point 2): a schema key colliding with
-# any of them would silently resolve to the pre-existing value instead of the emitted one. The
-# unresolved-placeholder guard scopes the trigger part to the template's own trigger types
+
+# The unresolved-placeholder guard scopes the trigger part to the template's own trigger types
 # (round-6 nit 4): for an on_issue-only template a stray {pr_number} must not pass the guard.
-RUNTIME_VARS = pushtarget.ENGINE_VARS | frozenset().union(
-    *(values for values in pushtarget.TRIGGER_VARS.values() if values)
-)
-
-
 def _runtime_vars_for(loop: dict) -> frozenset[str]:
     """ENGINE_VARS plus the trigger vars of exactly the trigger types this loop declares (round-6 nit 4)."""
     kinds = {str(tr.get("type", "")) for tr in loop.get("triggers") or []}
     return pushtarget.ENGINE_VARS | frozenset().union(
         *(values for kind, values in pushtarget.TRIGGER_VARS.items() if values and kind in kinds)
     )
+
+
+# The engine's runtime variables — the canonical sets (pushtarget.ENGINE_VARS plus the non-None
+# TRIGGER_VARS values), not a hand-copied list (round-5 review point 2): a schema key colliding with
+# any of them would silently resolve to the pre-existing value instead of the emitted one. Derived
+# from the scoped helper with a loop declaring every trigger kind, so the two expressions cannot
+# drift apart (round-7 review point 3).
+RUNTIME_VARS = _runtime_vars_for({"triggers": [{"type": kind} for kind in pushtarget.TRIGGER_VARS]})
 
 
 # Sample `with:` values that satisfy each template's required params.

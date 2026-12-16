@@ -329,13 +329,32 @@ def test_intent_fails_never_writes_through_a_symlinked_log(repo, tmp_path):
 def test_show_test_lists_an_ignored_test_under_the_pathspec(repo):
     # An ignored test never reaches the commit (git add skips it), but gate 1 must still see it
     # (round-2 review point 2 — the blind spot of `--exclude-standard`). The listing comes after the
-    # emptiness guard (round-4 review code-quality point 1), so a real test must exist first.
+    # emptiness guard (round-4 review code-quality point 1), so a real test must exist first. Names
+    # only (round-7 review point 2, symmetric with show-fix): an ignored test never ships, so the
+    # name is the signal; its contents stay out of intent.diff and the judge context.
     _write(repo, ".gitignore", "tests/ignored_*.py\n")
     _write(repo, "tests/ignored_secret.py", "assert 'ignored but shown'\n")
     _write(repo, "tests/test_real.py", "assert 'real'\n")
     done = _step(repo, "show-test")
     assert done.returncode == 0, done.stderr
-    assert "+assert 'ignored but shown'" in done.stdout
+    assert "tests/ignored_secret.py" in done.stdout  # the ignored test is named for gate 1
+    assert "+assert 'ignored but shown'" not in done.stdout  # its contents never enter intent.diff
+
+
+def test_show_test_ignored_listing_never_diffs_generated_contents(repo):
+    # Round-7 review point 2, symmetric with the round-6 show-fix fix: intent-fails ran the test
+    # command just before this step, so ignored non-bytecode artifacts under the pathspec (a
+    # coverage file, generated fixtures) can flood intent.diff — and the intent-judge context —
+    # the same way caches flooded gate 3. The listing must name paths only, never contents, while
+    # a real ignored source file is still named.
+    _write(repo, ".gitignore", "tests/ignored_*.py\ntests/coverage.xml\n")
+    _write(repo, "tests/ignored_secret.py", "assert 'ignored'\n")
+    _write(repo, "tests/test_real.py", "assert 'real'\n")
+    _write(repo, "tests/coverage.xml", "<coverage>" * 500 + "\n")
+    done = _step(repo, "show-test")
+    assert done.returncode == 0, done.stderr
+    assert "tests/ignored_secret.py" in done.stdout  # the ignored source file is named
+    assert "<coverage>" not in done.stdout  # the generated contents never enter intent.diff
 
 
 def test_show_test_guard_rejects_an_ignored_only_diff(repo):
@@ -362,10 +381,11 @@ def test_show_test_guard_rejects_an_ignored_source_only_diff(repo):
 
 def test_show_test_ignored_listing_skips_bytecode(repo):
     # The informational ignored-files listing filters __pycache__/*.pyc and stray *.pyc: a test run
-    # leaves bytecode behind and diffing every .pyc would flood intent.diff without signal (round-4
-    # review point 5), while a genuinely ignored source file is still shown. Both ignored files below
-    # are ACTUALLY ignored (round-5 review point 3: the secret file must not pass via the untracked
-    # diff, which would prove nothing about the listing).
+    # leaves bytecode behind and a names-only listing that included it would still name the flood
+    # (round-4 review point 5), while a genuinely ignored source file is still named (round-7 review
+    # point 2: names only, contents never). Both ignored files below are ACTUALLY ignored (round-5
+    # review point 3: the secret file must not pass via the untracked diff, which would prove nothing
+    # about the listing).
     _write(repo, ".gitignore", "**/__pycache__/\ntests/ignored_*.py\nloose.pyc\n")
     _write(repo, "tests/__pycache__/test_old.cpython-312.pyc", "stale bytecode\n")
     _write(repo, "tests/loose.pyc", "stray bytecode\n")
@@ -373,9 +393,12 @@ def test_show_test_ignored_listing_skips_bytecode(repo):
     _write(repo, "tests/test_real.py", "assert 'real'\n")
     done = _step(repo, "show-test")
     assert done.returncode == 0, done.stderr
-    assert "+assert 'ignored but shown'" in done.stdout
+    assert "tests/ignored_secret.py" in done.stdout  # the ignored source file is named
+    assert "+assert 'ignored but shown'" not in done.stdout  # contents never enter intent.diff
     assert "stale bytecode" not in done.stdout
     assert "stray bytecode" not in done.stdout
+    assert "test_old.cpython-312.pyc" not in done.stdout  # bytecode is filtered from the listing
+    assert "loose.pyc" not in done.stdout
 
 
 @pytest.mark.parametrize("step_name", ["intent-fails", "show-test", "show-fix"])

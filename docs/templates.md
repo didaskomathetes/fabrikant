@@ -70,9 +70,14 @@ run record are #211. Things to know before you turn it on:
   but is never committed. Same at the fix stage: an ignored helper the fix imports passes the in-worktree
   `check`, and `show-fix` lists it (informational, bytecode filtered) so gate 3 sees it — but it never reaches
   the shipped commit, so the PR can still be broken on a fresh checkout. Do not put code the fix depends on in
-  ignored paths. At the fix stage the ignored listing shows path *names* only, never file contents: the check
-  stage leaves ignored tool caches (ruff/pytest/coverage) and generated trees (`.tox`, `htmlcov`,
-  `.mypy_cache`) behind, and diffing their contents would flood `fix.diff` with generated files.
+  ignored paths. Both stages' ignored listings show path *names* only, never file contents: the check stage
+  leaves ignored tool caches (ruff/pytest/coverage) and generated trees (`.tox`, `htmlcov`,
+  `.mypy_cache`) behind, and the intent stage runs the test command before `show-test`, so diffing their
+  contents would flood `intent.diff`/`fix.diff` with generated files.
+- Narrowing `commit_add` ships a subset of what gate 3 approved: `show-fix` and the review judge the whole-tree
+  diff against the pin, while the ship commit stages only the `commit_add` paths. A narrowed ship can leave a PR
+  that is broken on a fresh checkout (a file the fix touched outside the narrowed paths never ships). Keep the
+  default (`:/`, the repo root) unless you know exactly which paths the fix touched.
 - The host shell steps run git plumbing on the agent-controlled worktree: `.gitattributes` clean/filter and
   diff drivers and the repository's git config can fire on `git add`/`git status`/`git diff`, and every host
   step writes through the agent-writable `.fabrikant-notes` path. Every step that writes through the notes
@@ -115,7 +120,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `title_prefix` | `"fix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
 | `issue_label` | `"bug"` | issues with this label are picked up |
 | `pr_label` | `"fabrikant-bugfix"` | label of the pull requests this loop opens |
-| `commit_add` | `[":/"]` | what the fix commit stages; the repo root by default — workdir can be a subpath. |
+| `commit_add` | `[":/"]` | what the fix commit stages; narrowing it ships a subset of what gate 3 approved. |
 | `builder_context` | `[]` | extra_context of the agent steps (e.g. AGENTS.md) |
 | `review_context` | `[]` | extra_context of the review step |
 | `builder_timeout` | `3600` | timeout of each agent step, in seconds |
