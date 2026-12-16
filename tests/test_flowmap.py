@@ -483,6 +483,33 @@ def test_empty_and_malformed_specs():
     fmap = flowmap.build_flow_map(_spec(junk={"triggers": 42, "steps": 42}))
     assert list(fmap.nodes) == ["loop:junk"]
     assert fmap.nodes["loop:junk"].detail["triggers"] == []
+    # Trigger-summary fields are normalised to the shapes the panel assumes — strings for the
+    # sub-line fields (`cron`/`glob`/`source`), lists for the label-like fields — and junk values
+    # of the wrong container type are dropped instead of passed through raw.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mixed={
+                "triggers": [
+                    {"type": "cron", "cron": 42, "glob": "src/**", "source": {"x": 1}},
+                    {"type": "on_slack", "channels": "C1,C2", "source": "sentry"},
+                ],
+                "steps": [],
+            }
+        )
+    )
+    assert fmap.nodes["loop:mixed"].detail["triggers"] == [
+        {"type": "cron", "glob": "src/**"},
+        {"channels": ["C1", "C2"], "type": "on_slack", "source": "sentry"},
+    ]
+
+
+def test_flow_node_detail_cannot_shadow_node_fields():
+    # `to_dict` spreads `detail` over the node fields, so a colliding detail key would silently
+    # shadow the node's own value — construction rejects it instead.
+    with pytest.raises(ValueError, match="label"):
+        flowmap.FlowNode("n", NodeKind.LOOP, "L", "L", {"label": "shadow"})
+    node = flowmap.FlowNode("n", NodeKind.LOOP, "L", "L", {"description": "d"})
+    assert node.to_dict() == {"id": "n", "kind": "loop", "label": "L", "loop": "L", "description": "d"}
 
 
 # ---------------------------------------------------------------- effects
@@ -1061,6 +1088,34 @@ def test_plugin_steps_declare_their_effects(monkeypatch):
     finally:
         registry.unregister_step("jira_sync")
         registry.unregister_step("plain_plugin")
+
+
+def test_a_multi_effect_plugin_step_gets_unique_edge_ids():
+    # A plugin step returning several effects can hand off to the same consumer trigger more than
+    # once (CREATE then LABEL of the same label), and a route effect can repeat a (category, target)
+    # pair — edge ids are keyed by producer step + consumer trigger, so repeats must not mint the
+    # same id twice. The first edge keeps the plain id; only repeats are suffixed.
+    def handler(ctx, step, emit):
+        return {"ok": True, "summary": ""}
+
+    registry.register_step(
+        "multi",
+        handler,
+        flow_effects=lambda step: [
+            Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("a",)),
+            Effect(EffectOp.LABEL, ItemKind.ISSUE, "issue_number", ("a",)),
+            Effect(EffectOp.ROUTE, routes=(("bug", "work"), ("bug", "work"))),
+        ],
+    )
+    try:
+        fmap = flowmap.build_flow_map(_spec(src=_manual({"type": "multi"}), work=_issue_loop(["a"])))
+    finally:
+        registry.unregister_step("multi")
+    handoff_ids = [e.id for e in fmap.edges if e.kind is EdgeKind.HANDOFF]
+    route_ids = [e.id for e in fmap.edges if e.kind is EdgeKind.ROUTE]
+    assert handoff_ids == ["src#0->work@0", "src#0->work@0#2"]
+    assert route_ids == ["src#0~bug->work", "src#0~bug->work#2"]
+    assert len({e.id for e in fmap.edges}) == len(fmap.edges)
 
 
 def test_a_broken_plugin_return_value_is_contained(monkeypatch):

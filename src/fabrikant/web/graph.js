@@ -27,10 +27,11 @@ let graphCtxClose = null;  // document listener that closes the menu
 let graphSel = null;     // { kind, id, loop?, index? } — node with an open card
 
 // Trigger type → edge color (literal hex: Cytoscape does not resolve CSS var()).
-// Keys = config.TRIGGER_TYPES (manual, cron, on_file, on_issue, on_pr, on_webhook).
+// Keys = config.TRIGGER_TYPES (manual, cron, on_file, on_issue, on_pr, on_webhook, on_alert, on_slack).
 const TRIGGER_EDGE_COLORS = {
   manual: "#7d8899", cron: "#d9a441", on_file: "#50b867",
   on_issue: "#9b59b6", on_pr: "#56b6c2", on_webhook: "#e05561",
+  on_alert: "#8d6e00", on_slack: "#611f69",
 };
 const EDGE_DEFAULT_COLOR = "#56b6c2";
 // Display name of a trigger type (i18n `trig.<type>`); unknown → raw type.

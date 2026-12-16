@@ -9,7 +9,7 @@
 // opts.default: checkbox state = value (or default); to default → deleted.
 const GE_FIELD = { text: "text", area: "area", num: "num", float: "float", bool: "bool", sel: "sel", list: "list", json: "json" };
 const GE_STEP_TYPES = ["shell", "git", "pr", "agent", "report", "http", "llm", "notify", "state", "verify", "review", "pr_review", "pr_merge", "issue", "alert_route", "escalation", "human_gate"];
-const GE_TRIGGER_TYPES = ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook"];
+const GE_TRIGGER_TYPES = ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack"];
 
 // reconcile (on_pr): true/false/"head" — as a select with conversion.
 const GE_RECONCILE_TO_STORED = (v) => (v === "" ? undefined : v === "true" ? true : v === "false" ? false : v);
@@ -169,6 +169,18 @@ const GE_TRIGGER_SCHEMAS = {
   on_webhook: [
     ["secret_env", "", GE_FIELD.text, { required: true }],
     ["map", "json", GE_FIELD.json],
+  ],
+  on_alert: [
+    ["source", "", GE_FIELD.sel, { options: ["sentry", "cloudwatch"], required: true }],
+    ["secret_env", "", GE_FIELD.text, { required: true }],
+  ],
+  on_slack: [
+    ["token_env", "", GE_FIELD.text, { required: true }],
+    ["channels", "list", GE_FIELD.list, { required: true }],
+    ["pattern", "", GE_FIELD.text],
+    ["poll", "seconds", GE_FIELD.num],
+    ["max_pages", "", GE_FIELD.num],
+    ["max_alert_chars", "", GE_FIELD.num],
   ],
 };
 

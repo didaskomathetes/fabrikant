@@ -732,15 +732,29 @@ class StepInfo:
         }
 
 
+#: The node fields ``to_dict`` emits before spreading ``detail`` over them; a detail key with one of
+#: these names would silently shadow the node's own value, so construction rejects the collision.
+_NODE_FIELDS = frozenset({"id", "kind", "label", "loop"})
+
+
 @dataclass
 class FlowNode:
-    """A node of the map. ``detail`` carries what the focus panel shows (loop: description, triggers, steps)."""
+    """A node of the map. ``detail`` carries what the focus panel shows (loop: description, triggers, steps).
+
+    ``detail`` keys must stay disjoint from the node fields: ``to_dict`` spreads ``detail`` over them,
+    and a future key named e.g. ``label`` would otherwise shadow the node's own value unchecked.
+    """
 
     id: str
     kind: NodeKind
     label: str
     loop: str = ""
     detail: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        clash = _NODE_FIELDS.intersection(self.detail)
+        if clash:
+            raise ValueError(f"FlowNode detail keys collide with node fields: {sorted(clash)}")
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "kind": self.kind.value, "label": self.label, "loop": self.loop, **self.detail}
@@ -794,17 +808,34 @@ def loop_node_id(loop: str) -> str:
     return f"loop:{loop}"
 
 
+def _unique_edge_id(base: str, seen: dict[str, int]) -> str:
+    """``base`` for its first edge, ``base#2``, ``base#3``, … for repeats.
+
+    A step with several effects (a plugin may return more than one) can hand off to the same consumer
+    trigger twice, and a route effect can repeat a ``(category, target)`` pair: both would mint the
+    same edge id, which decision 7 keys edges by. The first edge keeps the plain id built-ins have
+    always produced; only repeats are suffixed, so existing ids do not change."""
+    count = seen.get(base, 0) + 1
+    seen[base] = count
+    return base if count == 1 else f"{base}#{count}"
+
+
 def _trigger_summary(trig: Mapping[str, Any]) -> dict[str, Any]:
-    """The trigger fields the panel shows; the label/state fields are lists (via ``_labels``, junk
-    tolerant like ``consumers_of``), as the frontend assumes when it spreads/joins them."""
+    """The trigger fields the panel shows, junk tolerant like ``consumers_of``.
+
+    The frontend assumes list fields (labels/states/channels: spreads and joins them) and string
+    fields (``cron``/``glob``/``source`` become a card sub-line sized by its length), so list fields
+    go through ``_labels`` like elsewhere and a string field only passes when it actually is one —
+    junk values are dropped instead of passing through raw."""
     out: dict[str, Any] = {}
-    for k in ("type", "cron", "labels", "exclude_labels", "states", "repo", "glob", "source", "channels"):
-        if k in ("labels", "exclude_labels", "states"):
-            values = list(_labels(trig.get(k)))
-            if values:
-                out[k] = values
-        elif trig.get(k) not in (None, "", []):
-            out[k] = trig[k]
+    for k in ("labels", "exclude_labels", "states", "channels"):
+        values = list(_labels(trig.get(k)))
+        if values:
+            out[k] = values
+    for k in ("type", "cron", "repo", "glob", "source"):
+        value = trig.get(k)
+        if isinstance(value, str) and value:
+            out[k] = value
     return out
 
 
@@ -828,6 +859,7 @@ def _walk_steps(
     items = _initial_items(consumers)
     steps: list[StepInfo] = []
     handoffs: list[Handoff] = []
+    edge_ids: dict[str, int] = {}
     src = loop_node_id(loop)
     for i, step in enumerate(_seq(ldef.get("steps"))):
         if not isinstance(step, Mapping):
@@ -839,7 +871,7 @@ def _walk_steps(
                 for cat, target in effect.routes:
                     fmap.edges.append(
                         FlowEdge(
-                            f"{loop}#{i}~{cat}->{target}",
+                            _unique_edge_id(f"{loop}#{i}~{cat}->{target}", edge_ids),
                             src,
                             loop_node_id(target),
                             EdgeKind.ROUTE,
@@ -855,7 +887,15 @@ def _walk_steps(
             # state of an earlier merge, and attributing the exit to it would draw a second and third
             # merge edge for every label step after the merge.
             if effect.op is EffectOp.MERGE:
-                fmap.edges.append(FlowEdge(f"{loop}#{i}->{MERGED_NODE}", src, MERGED_NODE, EdgeKind.MERGE, step=i))
+                fmap.edges.append(
+                    FlowEdge(
+                        _unique_edge_id(f"{loop}#{i}->{MERGED_NODE}", edge_ids),
+                        src,
+                        MERGED_NODE,
+                        EdgeKind.MERGE,
+                        step=i,
+                    )
+                )
         gate = is_gate(step)
         if gate:
             fmap.edges.append(
@@ -904,6 +944,7 @@ def build_flow_map(spec: Mapping[str, Any]) -> FlowMap:
 def _handoff_edges(fmap: FlowMap, handoffs: list[Handoff], consumers: list[Consumer]) -> None:
     """Hand-off edges, and an external entry for every consumer no hand-off feeds for certain (decision 3)."""
     fed: set[tuple[str, int]] = set()
+    edge_ids: dict[str, int] = {}
     for h in handoffs:
         for c in consumers:
             certainty = h.match(c)
@@ -913,7 +954,7 @@ def _handoff_edges(fmap: FlowMap, handoffs: list[Handoff], consumers: list[Consu
                 fed.add((c.loop, c.trigger))
             fmap.edges.append(
                 FlowEdge(
-                    f"{h.loop}#{h.step}->{c.loop}@{c.trigger}",
+                    _unique_edge_id(f"{h.loop}#{h.step}->{c.loop}@{c.trigger}", edge_ids),
                     loop_node_id(h.loop),
                     loop_node_id(c.loop),
                     EdgeKind.HANDOFF,

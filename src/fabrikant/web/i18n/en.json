@@ -131,6 +131,8 @@
   "trig.on_issue": "on_issue",
   "trig.on_pr": "on_pr",
   "trig.on_webhook": "on_webhook",
+  "trig.on_alert": "on_alert",
+  "trig.on_slack": "on_slack",
   "graph.moveUp": "move up",
   "graph.moveDown": "move down",
   "graph.remove": "remove",
