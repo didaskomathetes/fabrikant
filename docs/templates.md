@@ -70,7 +70,9 @@ run record are #211. Things to know before you turn it on:
   but is never committed. Same at the fix stage: an ignored helper the fix imports passes the in-worktree
   `check`, and `show-fix` lists it (informational, bytecode filtered) so gate 3 sees it — but it never reaches
   the shipped commit, so the PR can still be broken on a fresh checkout. Do not put code the fix depends on in
-  ignored paths.
+  ignored paths. At the fix stage the ignored listing shows path *names* only, never file contents: the check
+  stage leaves ignored tool caches (ruff/pytest/coverage) and generated trees (`.tox`, `htmlcov`,
+  `.mypy_cache`) behind, and diffing their contents would flood `fix.diff` with generated files.
 - The host shell steps run git plumbing on the agent-controlled worktree: `.gitattributes` clean/filter and
   diff drivers and the repository's git config can fire on `git add`/`git status`/`git diff`, and every host
   step writes through the agent-writable `.fabrikant-notes` path. Every step that writes through the notes

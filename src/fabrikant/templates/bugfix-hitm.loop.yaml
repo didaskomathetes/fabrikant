@@ -171,14 +171,17 @@ loop:
         out=.fabrikant-notes/intent.diff
         rm -f "$out"
         list=$(mktemp) || exit 1
+        # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
+        # code is a real failure. One definition serves the untracked and the ignored listing (round-6 nit).
+        diff_new() {
+          xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list"
+        }
         # Every command's status is checked: a failing diff must not hide behind a later success.
         git diff --no-ext-diff --no-textconv refs/fabrikant/base/{run_id} -- '{test_pathspec}' > "$out" || {
           echo "show-test: git diff failed"; rm -f "$list"; exit 1; }
         git ls-files -z --others --exclude-standard -- '{test_pathspec}' > "$list" || {
           echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
-        # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
-        # code is a real failure.
-        xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+        diff_new >> "$out" || {
           echo "show-test: diff of the new test files failed"; rm -f "$list"; exit 1; }
         # The emptiness guard is the tracked/untracked diff only (round-4 review code-quality point 1):
         # ignored files (a test run leaves bytecode behind, __pycache__ is usually ignored) must not
@@ -198,7 +201,7 @@ loop:
             echo ""
             echo "# Ignored files under {test_pathspec} (informational — never committed, shown so gate 1 sees them):"
           } >> "$out" || { rm -f "$list"; exit 1; }
-          xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+          diff_new >> "$out" || {
             echo "show-test: diff of the ignored test files failed"; rm -f "$list"; exit 1; }
         fi
         rm -f "$list"
@@ -364,36 +367,42 @@ loop:
           echo ".fabrikant-notes is a symlink: refusing to write through it"  # re-check: planted after intent-scope
           exit 1
         fi
-        mkdir -p .fabrikant-notes
+        mkdir -p .fabrikant-notes || { echo "cannot create .fabrikant-notes: a file is in the way?"; exit 1; }
         out=$PWD/.fabrikant-notes/fix.diff
-        rm -f "$out"
+        rm -f "$out" || { echo "cannot remove the old fix diff"; exit 1; }
         pin=refs/fabrikant/intent/{run_id}
         git rev-parse --verify -q "$pin" >/dev/null || { echo "the pin ref $pin is gone"; exit 1; }
         cd "$(git rev-parse --show-toplevel)" || exit 1
         # Every command's status is checked: a failing diff must not hide behind a later success.
         list=$(mktemp) || exit 1
+        # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
+        # code is a real failure.
+        diff_new() {
+          xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list"
+        }
         # Against the pinned commit, not HEAD: a commit made after the pin is part of what ships.
         git diff --no-ext-diff --no-textconv "$pin" -- . ':(exclude,glob)**/.fabrikant-notes/**' > "$out" || {
           echo "show-fix: git diff failed"; rm -f "$list"; exit 1; }
         git ls-files -z --others --exclude-standard -- . ':(exclude,glob)**/.fabrikant-notes/**' > "$list" || {
           echo "show-fix: git ls-files failed"; rm -f "$list"; exit 1; }
-        # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
-        # code is a real failure.
-        xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+        diff_new >> "$out" || {
           echo "show-fix: diff of the new files failed"; rm -f "$list"; exit 1; }
         # Ignored files too (round-5 review point 4, symmetric with show-test): an ignored helper the
         # fix imports passes the in-worktree check, is invisible at gate 3 and never ships — the PR can
         # be broken on a fresh checkout while every gate looked green. The listing is informational
-        # (fix.diff has no emptiness guard); bytecode is filtered like in show-test.
+        # (fix.diff has no emptiness guard): NAMES only, never contents (round-6 review point 1) —
+        # the check stage leaves ignored tool caches (ruff/pytest/coverage) and generated trees
+        # (.tox, htmlcov, .mypy_cache) behind, and diffing their contents would flood fix.diff with
+        # generated files. The engineer opens a named file in the worktree. Bytecode stays filtered
+        # like in show-test.
         git ls-files -z --others --ignored --exclude-standard -- . ':(exclude,glob)**/.fabrikant-notes/**' ':(exclude)*__pycache__/*' ':(exclude)*.pyc' > "$list" || {
           echo "show-fix: listing the ignored files failed"; rm -f "$list"; exit 1; }
         if [ -s "$list" ]; then
           {
             echo ""
-            echo "# Ignored files (informational — never committed, shown so gate 3 sees them):"
+            echo "# Ignored files (informational — never committed, shown so gate 3 sees them; names only):"
           } >> "$out" || { rm -f "$list"; exit 1; }
-          xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
-            echo "show-fix: diff of the ignored files failed"; rm -f "$list"; exit 1; }
+          tr '\0' '\n' < "$list" >> "$out" || { rm -f "$list"; exit 1; }
         fi
         rm -f "$list"
         cat "$out"

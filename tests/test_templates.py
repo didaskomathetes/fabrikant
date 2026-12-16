@@ -10,10 +10,21 @@ from fabrikant.specschema import validate_spec
 
 # The engine's runtime variables — the canonical sets (pushtarget.ENGINE_VARS plus the non-None
 # TRIGGER_VARS values), not a hand-copied list (round-5 review point 2): a schema key colliding with
-# any of them would silently resolve to the pre-existing value instead of the emitted one.
+# any of them would silently resolve to the pre-existing value instead of the emitted one. The
+# unresolved-placeholder guard scopes the trigger part to the template's own trigger types
+# (round-6 nit 4): for an on_issue-only template a stray {pr_number} must not pass the guard.
 RUNTIME_VARS = pushtarget.ENGINE_VARS | frozenset().union(
     *(values for values in pushtarget.TRIGGER_VARS.values() if values)
 )
+
+
+def _runtime_vars_for(loop: dict) -> frozenset[str]:
+    """ENGINE_VARS plus the trigger vars of exactly the trigger types this loop declares (round-6 nit 4)."""
+    kinds = {str(tr.get("type", "")) for tr in loop.get("triggers") or []}
+    return pushtarget.ENGINE_VARS | frozenset().union(
+        *(values for kind, values in pushtarget.TRIGGER_VARS.items() if values and kind in kinds)
+    )
+
 
 # Sample `with:` values that satisfy each template's required params.
 SAMPLE_PARAMS = {
@@ -81,6 +92,10 @@ def test_template_defaults_cover_all_placeholders(name):
     params = set(tpl.get("params") or {})
     emitted: set[str] = set()
     unresolved: set[str] = set()
+    # Round-6 nit 4: the placeholder guard proves resolution against the template's OWN trigger types
+    # (a stray `{pr_number}` in an on_issue-only template can only fail at runtime), while the schema-key
+    # collision check keeps the full union — a manual/API start can pass any runtime var as initial var.
+    scoped = _runtime_vars_for(tpl["loop"])
     for part in [tpl["loop"].get("triggers") or [], *tpl["loop"]["steps"]]:
         unresolved |= placeholders(part) - params - emitted
         if isinstance(part, dict) and part.get("type") == "llm":
@@ -95,7 +110,7 @@ def test_template_defaults_cover_all_placeholders(name):
                 f"{name}: llm schema keys collide with runtime vars: {new_keys & RUNTIME_VARS}"
             )
             emitted |= new_keys
-    assert unresolved <= RUNTIME_VARS, f"{name}: unresolved placeholders {unresolved}"
+    assert unresolved <= scoped, f"{name}: unresolved placeholders {unresolved - scoped}"
 
 
 def test_scaffold_writes_valid_yaml(tmp_path):
