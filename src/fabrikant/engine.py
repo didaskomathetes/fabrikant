@@ -1171,10 +1171,11 @@ def _run_loop(
     # One observability pipeline (ADR 0091): a run-log line becomes a `log` event, redacted once at emit, and
     # the run-log sink renders it through the run log port (ADR 0083) — byte-identical to before; at the
     # size cap the sink goes quiet and the run is never failed over its log. The session log is a sink of
-    # the same stream (stage 2).
+    # the same stream (stage 2); so are the live sinks — Prometheus counters, alert tail, live run view (stage 3).
     from .observability import Correlation, EventPipeline, RunLogSink, log_event
+    from .observability_live import live_sinks
 
-    events = EventPipeline([RunLogSink(project_name, run_id)])
+    events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
     correlation = Correlation(project=project_name, run_id=run_id)
     log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
     log.start()  # INSERT OR IGNORE — on resume the session already exists

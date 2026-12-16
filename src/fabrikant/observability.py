@@ -11,12 +11,15 @@ Stage 2: the session log is a sink (:class:`fabrikant.sessionlog.SessionLogSink`
 record's evidence is a ``run.record`` event whose redacted payload :class:`RunRecordSink` writes back
 into the stored record (:func:`redact_run_record`); the per-channel record helpers of ``secrets.py``
 are retired.
+Stage 3: the live sinks and consumers (Prometheus counters, alert tail, live run view, kill-switch)
+live in :mod:`fabrikant.observability_live`; process logging (``FABRIKANT_LOG_LEVEL``,
+``FABRIKANT_LOG_FORMAT``, JSON on stderr) is configured once by :mod:`fabrikant.logsetup`.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -88,24 +91,27 @@ class Event:
         }
 
 
-def _redact_value(value: Any) -> Any:
+def _redact_value(value: Any, redact: Callable[[str], str]) -> Any:
     """Known secret values out of every string of ``value`` (recursively), string dict keys included:
     tool payloads carry arbitrary parsed JSON whose keys can quote a secret."""
     if isinstance(value, str):
-        return _redact(value)
+        return redact(value)
     if isinstance(value, dict):
-        return {_redact(k) if isinstance(k, str) else k: _redact_value(v) for k, v in value.items()}
+        return {redact(k) if isinstance(k, str) else k: _redact_value(v, redact) for k, v in value.items()}
     if isinstance(value, list | tuple):
-        return [_redact_value(v) for v in value]
+        return [_redact_value(v, redact) for v in value]
     return value
 
 
-def redact_event(event: Event) -> Event:
+def redact_event(event: Event, redact: Callable[[str], str] | None = None) -> Event:
     """The single redaction step of the pipeline: known secret values out of the message and every
     string attribute (recursively), values of secret-looking keys masked; ``state`` gets the value
-    redaction only (see :class:`Event`)."""
-    attributes = _redact_value(redact_secret_keys(event.attributes))
-    return replace(event, message=_redact(event.message), attributes=attributes, state=_redact_value(event.state))
+    redaction only (see :class:`Event`). ``redact`` replaces the value redaction (default: all secret
+    sources; process logging passes the store-free :func:`fabrikant.secrets.redact_cached`)."""
+    redact = redact or _redact
+    attributes = _redact_value(redact_secret_keys(event.attributes), redact)
+    state = _redact_value(event.state, redact)
+    return replace(event, message=redact(event.message), attributes=attributes, state=state)
 
 
 @dataclass(frozen=True)

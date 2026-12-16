@@ -84,8 +84,9 @@ def refresh_env_secrets() -> None:
         _env_secrets = snapshot
 
 
-def _secrets() -> list[str]:
-    """Secret values for log/record masking (env snapshot + env files + spec env, cached).
+def _cached_secrets() -> list[str]:
+    """Secret values known without store I/O: env snapshot, env files (read once), spec env (with
+    their URL passwords). Never consults the registered sources (which may query a store).
 
     Deliberately does NOT iterate os.environ (segfault hazard with parallel setenv, issue #13).
     """
@@ -102,23 +103,42 @@ def _secrets() -> list[str]:
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
-    registered = list(_runtime_secrets)
-    for source in _sources:
-        registered.extend(source())
-    vals.extend(registered)
-    # Spec env and runtime values are masked whole; a URL among them also hides its password on its own.
-    vals.extend(password for value in registered for password in _secret_values("", value))
-    return vals
+    return vals + _with_url_passwords(list(_runtime_secrets))
 
 
-def _redact(s: str) -> str:
-    for secret in _secrets():
-        if secret in s:
-            s = s.replace(secret, "[REDACTED]")
-    return s
+def _with_url_passwords(registered: list[str]) -> list[str]:
+    """Registered values are masked whole; a URL among them also hides its password on its own."""
+    return registered + [password for value in registered for password in _secret_values("", value)]
+
+
+def _secrets() -> list[str]:
+    """Secret values for log/record masking: :func:`_cached_secrets` plus the registered sources."""
+    registered = [value for source in _sources for value in source()]
+    return _cached_secrets() + _with_url_passwords(registered)
 
 
 REDACTED = "[REDACTED]"
+
+
+def _replace_secrets(s: str, secrets: list[str]) -> str:
+    """``s`` with every occurrence of each of ``secrets`` replaced by :data:`REDACTED`."""
+    for secret in secrets:
+        if secret in s:
+            s = s.replace(secret, REDACTED)
+    return s
+
+
+def _redact(s: str) -> str:
+    """``s`` with every known secret value (all sources) redacted."""
+    return _replace_secrets(s, _secrets())
+
+
+def redact_cached(s: str) -> str:
+    """``s`` with the secret values of :func:`_cached_secrets` redacted. No store I/O, so it is safe
+    inside a logging handler (a store may log mid-migration; ADR 0091 decision 6)."""
+    return _replace_secrets(s, _cached_secrets())
+
+
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
 # value-based `_redact`. Order matters: private-key blocks first.
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

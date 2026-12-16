@@ -248,3 +248,27 @@ def test_token_counts_map_is_not_a_secret_key(value, kept):
     """Bare ``tokens`` holding only numbers is per-call usage (step_finish), anything else stays masked."""
     out = secrets.redact_secret_keys({"tokens": value})["tokens"]
     assert (out == value) is kept
+
+
+def test_redact_cached_masks_env_and_runtime_secrets_without_sources(secret_env, monkeypatch):
+    """The store-free redaction (process logging) masks env and spec-env values, never consults sources."""
+
+    def store_lookup():
+        raise AssertionError("store queried")
+
+    monkeypatch.setattr(secrets, "_sources", [store_lookup])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["postgres://u:runtime-pass-123@h/db"])
+    out = secrets.redact_cached(f"a {SECRET} b runtime-pass-123 c")
+    assert out == f"a {secrets.REDACTED} b {secrets.REDACTED} c"
+
+
+def test_redact_includes_source_values_and_their_url_passwords(monkeypatch):
+    monkeypatch.setattr(secrets, "_sources", [lambda: ["https://u:source-pass-456@h"]])
+    monkeypatch.setattr(secrets, "_runtime_secrets", [])
+    assert secrets._redact("x source-pass-456 y") == f"x {secrets.REDACTED} y"
+
+
+def test_redact_event_uses_the_given_redaction():
+    event = observability.Event(kind="k", message="m1", attributes={"a": ["m1"]}, state={"s": "m1"})
+    out = observability.redact_event(event, lambda s: s.replace("m1", "*"))
+    assert (out.message, out.attributes, out.state) == ("*", {"a": ["*"]}, {"s": "*"})

@@ -54,6 +54,7 @@ from .golden import (
     save_golden,
 )
 from .i18n import t
+from .logsetup import configure_logging
 from .memory import api as memory_api
 from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
@@ -1101,6 +1102,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    configure_logging()  # process logging once at the composition root (ADR 0091 decision 6, #18)
     try:
         # Composition root: resolve profile and adapters once at startup (ADR 0056)
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))

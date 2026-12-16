@@ -32,6 +32,7 @@ from .decisions.store import MAX_PAGE, Query
 from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
 from .observability import Correlation, EventPipeline, RunLogSink, log_event
+from .observability_live import live_sinks
 from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
@@ -144,7 +145,7 @@ _rewake: dict[str, DecisionRequest] = {}
 def _append_run_log(project: str, run_id: str, message: str) -> None:
     """Append a message to a run's log through the observability pipeline (ADR 0091): redacted once at emit and
     rendered by the run-log sink through the run log port (ADR 0083), quiet at the size cap."""
-    pipeline = EventPipeline([RunLogSink(project, run_id)])
+    pipeline = EventPipeline(live_sinks([RunLogSink(project, run_id)]))
     pipeline.emit(log_event(message, Correlation(project=project, run_id=run_id)))
 
 
