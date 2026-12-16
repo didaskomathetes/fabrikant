@@ -144,11 +144,14 @@ loop:
           echo ".fabrikant-notes is a symlink: refusing to write the test log through it"
           exit 1
         fi
-        mkdir -p .fabrikant-notes
-        rm -f .fabrikant-notes/intent-test.log  # truncate a fresh file: never write through a planted symlink
+        # Every command's status is checked (round-5 review point 1): with `.fabrikant-notes` planted as
+        # a regular file, mkdir/rm fail and the log redirect fails with rc 2 — an operator listing 2 in
+        # intent_fail_rc would otherwise get exit 0 without the test command ever having run.
+        mkdir -p .fabrikant-notes || { echo "cannot create .fabrikant-notes: a file is in the way?"; exit 1; }
+        rm -f .fabrikant-notes/intent-test.log || { echo "cannot remove the old test log"; exit 1; }  # truncate a fresh file: never write through a planted symlink
         {test_cmd} > .fabrikant-notes/intent-test.log 2>&1
         rc=$?
-        tail -n 40 .fabrikant-notes/intent-test.log
+        tail -n 40 .fabrikant-notes/intent-test.log || { echo "cannot read the test log"; exit 1; }
         case $rc in
           0) echo "the test suite passes: the bug is not reproduced"; exit 1 ;;
           126|127) exit $rc ;;  # command not found/not executable: an environment problem, not a red test
@@ -378,6 +381,20 @@ loop:
         # code is a real failure.
         xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
           echo "show-fix: diff of the new files failed"; rm -f "$list"; exit 1; }
+        # Ignored files too (round-5 review point 4, symmetric with show-test): an ignored helper the
+        # fix imports passes the in-worktree check, is invisible at gate 3 and never ships — the PR can
+        # be broken on a fresh checkout while every gate looked green. The listing is informational
+        # (fix.diff has no emptiness guard); bytecode is filtered like in show-test.
+        git ls-files -z --others --ignored --exclude-standard -- . ':(exclude,glob)**/.fabrikant-notes/**' ':(exclude)*__pycache__/*' ':(exclude)*.pyc' > "$list" || {
+          echo "show-fix: listing the ignored files failed"; rm -f "$list"; exit 1; }
+        if [ -s "$list" ]; then
+          {
+            echo ""
+            echo "# Ignored files (informational — never committed, shown so gate 3 sees them):"
+          } >> "$out" || { rm -f "$list"; exit 1; }
+          xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+            echo "show-fix: diff of the ignored files failed"; rm -f "$list"; exit 1; }
+        fi
         rm -f "$list"
         cat "$out"
 

@@ -4,9 +4,16 @@
 import pytest
 import yaml
 
-from fabrikant import config, templates
+from fabrikant import config, pushtarget, templates
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
+
+# The engine's runtime variables — the canonical sets (pushtarget.ENGINE_VARS plus the non-None
+# TRIGGER_VARS values), not a hand-copied list (round-5 review point 2): a schema key colliding with
+# any of them would silently resolve to the pre-existing value instead of the emitted one.
+RUNTIME_VARS = pushtarget.ENGINE_VARS | frozenset().union(
+    *(values for values in pushtarget.TRIGGER_VARS.values() if values)
+)
 
 # Sample `with:` values that satisfy each template's required params.
 SAMPLE_PARAMS = {
@@ -72,17 +79,6 @@ def test_template_defaults_cover_all_placeholders(name):
     tracks them in step order: a placeholder used before its emitting step does not resolve."""
     tpl = yaml.safe_load(templates.template_files()[name].read_text())
     params = set(tpl.get("params") or {})
-    # Engine runtime variables are allowed to stay unresolved (they resolve at run time) — and an
-    # llm schema key that collides with one would silently resolve to the runtime value instead.
-    runtime_vars = {
-        "issue_number",
-        "issue_title",
-        "issue_body",
-        "run_id",
-        "pr_number",
-        "pr_title",
-        "fabrikant_scripts",
-    }
     emitted: set[str] = set()
     unresolved: set[str] = set()
     for part in [tpl["loop"].get("triggers") or [], *tpl["loop"]["steps"]]:
@@ -95,11 +91,11 @@ def test_template_defaults_cover_all_placeholders(name):
             # while this guard passes.
             assert not new_keys & params, f"{name}: llm schema keys collide with params: {new_keys & params}"
             assert not new_keys & emitted, f"{name}: llm schema key emitted twice: {new_keys & emitted}"
-            assert not new_keys & runtime_vars, (
-                f"{name}: llm schema keys collide with runtime vars: {new_keys & runtime_vars}"
+            assert not new_keys & RUNTIME_VARS, (
+                f"{name}: llm schema keys collide with runtime vars: {new_keys & RUNTIME_VARS}"
             )
             emitted |= new_keys
-    assert unresolved <= runtime_vars, f"{name}: unresolved placeholders {unresolved}"
+    assert unresolved <= RUNTIME_VARS, f"{name}: unresolved placeholders {unresolved}"
 
 
 def test_scaffold_writes_valid_yaml(tmp_path):

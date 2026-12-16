@@ -41,7 +41,7 @@ def _write(repo: Path, path: str, text: str) -> None:
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
     _write(root, "app.py", "answer = 1\n")
@@ -205,7 +205,23 @@ def test_show_fix_prints_the_whole_change_without_the_notes(repo):
     assert "+answer = 2" in done.stdout and "+x = 1" in done.stdout and "note-text" not in done.stdout
 
 
-def _intent_fails_with_rc(repo: Path, rc: int, extra: dict) -> subprocess.CompletedProcess[str]:
+def test_show_fix_lists_an_ignored_helper_and_filters_bytecode(repo):
+    # Round-5 review point 4 (symmetric with show-test): an ignored helper the fix imports is invisible
+    # at gate 3 and never ships — the informational ignored listing shows it at gate 3, while bytecode
+    # (__pycache__/*.pyc and stray *.pyc) stays filtered out of the flood.
+    _agree_test(repo)
+    _write(repo, ".gitignore", "helper_*.py\n**/__pycache__/\nloose.pyc\n")
+    _write(repo, "app.py", "answer = 2\n")
+    _write(repo, "helper_secret.py", "ANSWER = 42\n")
+    _write(repo, "tests/__pycache__/test_old.cpython-312.pyc", "stale bytecode\n")
+    _write(repo, "loose.pyc", "stray bytecode\n")
+    done = _step(repo, "show-fix")
+    assert done.returncode == 0, done.stderr
+    assert "+ANSWER = 42" in done.stdout  # the ignored helper is listed for gate 3
+    assert "stale bytecode" not in done.stdout and "stray bytecode" not in done.stdout
+
+
+def _intent_fails_with_rc(repo: Path, rc: int, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
     _write(repo, "tests/test_answer.py", "def test_answer():\n    pass\n")
     ctx = {"test_cmd": f"sh -c 'exit {rc}'", **extra}
     return _sh(repo, _substitute(STEPS["intent-fails"]["cmd"], {**CTX, **ctx}))
@@ -221,6 +237,17 @@ def test_intent_fails_rejects_a_code_outside_the_accepted_set(repo):
     done = _intent_fails_with_rc(repo, 2, {})
     assert done.returncode == 1
     assert "not in the accepted set" in done.stdout
+
+
+def test_intent_fails_refuses_when_the_notes_path_is_a_file(repo):
+    # Round-5 review point 1: with `.fabrikant-notes` planted as a regular file, mkdir/rm fail and the
+    # log redirect fails with rc 2 — an operator listing 2 in intent_fail_rc must NOT get exit 0
+    # without the test command ever having run (verified by execution in the review).
+    (repo / ".fabrikant-notes").rmdir()  # the fixture created it as a directory
+    _write(repo, ".fabrikant-notes", "planted\n")
+    done = _intent_fails_with_rc(repo, 2, {"intent_fail_rc": "1 2"})
+    assert done.returncode == 1
+    assert "cannot create .fabrikant-notes" in done.stdout
 
 
 def test_intent_fails_accepts_operator_listed_codes(repo):
@@ -284,18 +311,34 @@ def test_show_test_guard_rejects_an_ignored_only_diff(repo):
     assert "no new or changed test" in done.stdout
 
 
+def test_show_test_guard_rejects_an_ignored_source_only_diff(repo):
+    # Companion case (round-5 review point 3): the bytecode category above is filtered from the listing
+    # anyway, so it passes whatever the guard order is. An ignored tests/*.py SOURCE is NOT filtered —
+    # only this case proves the listing runs after the emptiness guard (the old order listed it and
+    # passed the step).
+    _write(repo, ".gitignore", "tests/ignored_*.py\n")
+    _write(repo, "tests/ignored_secret.py", "assert 'ignored'\n")
+    done = _step(repo, "show-test")
+    assert done.returncode == 1
+    assert "no new or changed test" in done.stdout
+
+
 def test_show_test_ignored_listing_skips_bytecode(repo):
-    # The informational ignored-files listing filters __pycache__/*.pyc: a test run leaves bytecode
-    # behind and diffing every .pyc would flood intent.diff without signal (round-4 review point 5),
-    # while a genuinely ignored source file is still shown.
-    _write(repo, ".gitignore", "**/__pycache__/\n")
+    # The informational ignored-files listing filters __pycache__/*.pyc and stray *.pyc: a test run
+    # leaves bytecode behind and diffing every .pyc would flood intent.diff without signal (round-4
+    # review point 5), while a genuinely ignored source file is still shown. Both ignored files below
+    # are ACTUALLY ignored (round-5 review point 3: the secret file must not pass via the untracked
+    # diff, which would prove nothing about the listing).
+    _write(repo, ".gitignore", "**/__pycache__/\ntests/ignored_*.py\nloose.pyc\n")
     _write(repo, "tests/__pycache__/test_old.cpython-312.pyc", "stale bytecode\n")
+    _write(repo, "tests/loose.pyc", "stray bytecode\n")
     _write(repo, "tests/ignored_secret.py", "assert 'ignored but shown'\n")
     _write(repo, "tests/test_real.py", "assert 'real'\n")
     done = _step(repo, "show-test")
     assert done.returncode == 0, done.stderr
     assert "+assert 'ignored but shown'" in done.stdout
     assert "stale bytecode" not in done.stdout
+    assert "stray bytecode" not in done.stdout
 
 
 @pytest.mark.parametrize("step_name", ["intent-fails", "show-test", "show-fix"])
