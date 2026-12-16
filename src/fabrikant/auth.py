@@ -325,5 +325,5 @@ def cookie_header(name: str, value: str, max_age: int, *, same_site: str = "Stri
 
 
 def set_cookie_header(sid: str, *, clear: bool = False) -> str:
-    """Session-``Set-Cookie`` (SameSite=Strict, Laufzeit ``session_ttl()``)."""
+    """Session ``Set-Cookie`` (SameSite=Strict, lifetime ``session_ttl()``)."""
     return cookie_header(COOKIE_NAME, "" if clear else sid, 0 if clear else session_ttl())

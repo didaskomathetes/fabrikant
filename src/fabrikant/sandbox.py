@@ -789,7 +789,7 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
     _reject_unsafe_paths([path for _, path in entries])
     for mode, path in entries:
         if mode in _FORBIDDEN_MODES:
-            kind = "Symlink" if mode == "120000" else "Submodul"
+            kind = "Symlink" if mode == "120000" else "Submodule"
             raise SandboxError(f"result rejected: {kind} {path!r} (mode {mode})")
 
 

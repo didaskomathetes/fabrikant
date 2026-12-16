@@ -506,7 +506,7 @@ def dismiss_chain(project: str, loop: str, trigger_key: str, actor: str = "unkno
     try:
         updated = store.set_state(project, loop, trigger_key, ChainState.DISMISSED, config.utcnow())
     except InvalidTransition:
-        return store.get(project, loop, trigger_key)  # parallel beendet
+        return store.get(project, loop, trigger_key)  # finished in parallel
     print(f"[fabrikant] Retry chain {chain.key} dismissed ({actor})")
     return updated
 

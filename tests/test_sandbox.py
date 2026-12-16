@@ -884,7 +884,7 @@ def test_result_with_symlink_is_rejected(repo):
 def test_result_with_gitlink_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-sub2", str(repo))
     _forge_result_head(ex, repo, f"160000 commit {ex.base}\tsubmod\n", ex.base)
-    with pytest.raises(sandbox.SandboxError, match="Submodul"):
+    with pytest.raises(sandbox.SandboxError, match="Submodule"):
         sandbox.apply_result(ex, str(repo))
     sandbox.discard_exchange(ex, str(repo))
 

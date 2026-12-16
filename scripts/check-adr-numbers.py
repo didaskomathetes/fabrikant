@@ -38,7 +38,7 @@ ADR_DIR = "docs/adr"
 DEFAULT_BASE = "origin/main"
 DEFAULT_REPO = "didaskomathetes/fabrikant"
 PR_LIMIT = 200  # open PRs whose files are read
-# Laufzeitdaten/Umgebungen: `fix` schreibt dort nie (Run-Transkripte bleiben Historie).
+# Runtime data/environments: `fix` never writes there (run transcripts remain history).
 SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", "runs", "state"})
 ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")

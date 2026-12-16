@@ -53,7 +53,7 @@ def _gate(status, request=""):
     ("step", "shipped"),
     [
         (_git("commit, push feature/x"), 1),
-        (_git("fetch, branch x, commit, push x via API (1 Commit(s), signiert, abc)"), 1),
+        (_git("fetch, branch x, commit, push x via API (1 Commit(s), signed, abc)"), 1),
         (_git("commit (no-op: nothing to commit), push x"), 0),
         (_git("commit"), 0),
         (_git("push x"), 0),
