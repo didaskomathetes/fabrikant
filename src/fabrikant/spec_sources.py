@@ -21,6 +21,8 @@ from .i18n import t
 
 TARGET_SPEC_DIR_NAMES = frozenset(p.parent.name for p in config.TARGET_SPEC_RELPATHS)
 _SCRIPT_PATH_RE = re.compile(r"(?<![\w./-])(?:\./)?scripts/[\w./-]+")
+_PROMPT_FILE_CACHE_MAX = 128
+_PROMPT_FILE_CACHE: dict[str, tuple[tuple[int, int, int, int], str]] = {}
 
 
 def _dir_specs(d: Path) -> list[Path]:
@@ -105,6 +107,32 @@ def resolve_relative(raw: str | Path, spec_path: str | Path | None) -> Path:
         if candidate.is_file():
             return candidate
     return config.FABRIKANT_HOME / p
+
+
+def read_prompt_file(raw: str | Path, spec_path: str | Path | None) -> tuple[Path, str | None]:
+    """Resolve a step's ``prompt_file`` and read its UTF-8 text.
+
+    Shared by the agent step and the spec warnings so both resolve and handle errors identically.
+    Returns ``(path, text)`` with ``text=None`` when the file is missing or unreadable. Successful
+    reads are cached by the file's stat key, because specs are reloaded on every tick/request."""
+    path = resolve_relative(raw, spec_path)
+    try:
+        st = path.stat()
+    except OSError:
+        return path, None
+    key = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    cache_key = str(path)
+    cached = _PROMPT_FILE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == key:
+        return path, cached[1]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return path, None
+    if len(_PROMPT_FILE_CACHE) >= _PROMPT_FILE_CACHE_MAX:
+        _PROMPT_FILE_CACHE.clear()
+    _PROMPT_FILE_CACHE[cache_key] = (key, text)
+    return path, text
 
 
 @dataclass(frozen=True)

@@ -184,6 +184,14 @@ def test_agent_prompt_file_missing_reports_home_path(tmp_path, monkeypatch):
     assert not res["ok"] and str(tmp_path / "home" / "nope.md") in res["summary"]
 
 
+def test_read_prompt_file_is_shared_and_reports_missing(tmp_path):
+    prompt = _write(tmp_path / "prompts" / "p.md", "Hallo")
+    spec_path = tmp_path / "x.fabrikant.yaml"
+    assert spec_sources.read_prompt_file("prompts/p.md", spec_path) == (prompt, "Hallo")
+    missing = spec_sources.resolve_relative("prompts/missing.md", spec_path)
+    assert spec_sources.read_prompt_file("prompts/missing.md", spec_path) == (missing, None)
+
+
 # ---------------------------------------------------------------- vars
 def test_substitute_only_known_keys_and_keeps_types():
     out = spec_expand.substitute(

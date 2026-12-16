@@ -629,7 +629,9 @@ def identity_warnings(spec: dict) -> list[str]:
     ``protected_branches``); push branch templates with variables a trigger does not provide
     (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
-    (:func:`_host_image_warnings`). Warnings only, never validation errors.
+    (:func:`_host_image_warnings`); an agent prompt that checks out a branch without naming
+    ``result_branches`` while the sandbox is on (:func:`_result_anchor_warnings`). Warnings only, never
+    validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -643,47 +645,25 @@ def identity_warnings(spec: dict) -> list[str]:
                 found.append(
                     _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
                 )
-    if not sandbox.sandbox_enabled():
+    sandbox_on = sandbox.sandbox_enabled()
+    if not sandbox_on:
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
-    return found + _host_image_warnings(spec) + _result_anchor_warnings(spec)
+    found += _host_image_warnings(spec)
+    if sandbox_on:
+        found += _result_anchor_warnings(spec)
+    return found
 
 
-# Prompt text that moves the sandbox's HEAD onto another branch (#595). Patterns stay data so new command
-# forms and exclusions are easy to test; this is a text heuristic, so warnings only, never errors.
-_GIT_CHECKOUT_RE = re.compile(
-    r"\bgit\b"
-    r"(?:\s+(?:-[Cc]\s+\S+|--?[A-Za-z][\w-]*(?:=\S+)?))*"
-    r"\s+(?:checkout|switch)\b"
-    r"(?P<args>[^\n;&|`]*)",
-    re.IGNORECASE,
-)
+# Prompt text that moves the sandbox's HEAD onto another branch (#595). The command match stays a
+# simple regex; arguments are tokenized in one linear pass (no nested quantifiers), because prompts are
+# long free text and this runs on every spec load. A text heuristic, so warnings only, never errors.
+_GIT_CMD_RE = re.compile(r"\bgit\b", re.IGNORECASE)
 _PR_CHECKOUT_RE = re.compile(r"\bgh\s+pr\s+checkout\b", re.IGNORECASE)
-
-
-@dataclass(frozen=True)
-class _CheckoutPattern:
-    """One command form that can move the sandbox HEAD to another branch (#595)."""
-
-    regex: re.Pattern[str]
-    args_group: str | None = None  # git args to classify; None means the command is always a PR-head checkout
-
-
-_CHECKOUT_PATTERNS: tuple[_CheckoutPattern, ...] = (
-    _CheckoutPattern(_GIT_CHECKOUT_RE, "args"),
-    _CheckoutPattern(_PR_CHECKOUT_RE),
-)
-
-# Exclusions for the checkout heuristic (#595): base-branch checkouts, path restores and new-branch
-# forms (`-b`/`-c`) do not leave the agent on an unanchored result branch.
-_BASE_BRANCH_RE = re.compile(
-    r"^(?:main|master|trunk|develop|[\{<][^}>]*(?:base|default)[^}>]*[\}>])$",
-    re.IGNORECASE,
-)
-_PATH_TARGET_RE = re.compile(
-    r"^(?:\.|\.\.|\./.*|\.\./.*|/.*|.*\.[A-Za-z][A-Za-z0-9]{0,7}|[\{<][^}>]*(?:file|path)[^}>]*[\}>])$",
-    re.IGNORECASE,
-)
+_COMMAND_BOUNDARY_CHARS = frozenset("\n;&|`")
+_GIT_GLOBAL_SHORT_ARG_OPTS = frozenset({"-C", "-c"})
+_GIT_GLOBAL_LONG_ARG_OPTS = frozenset({"--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
 _NEW_BRANCH_FLAG_CHARS = frozenset({"b", "c"})  # lowercase only: `-B` checks out an existing PR head
+_DEFAULT_BASE_TARGETS = frozenset({"{base}", "{branch}", "HEAD", "origin/HEAD"})
 _NEGATION_RE = re.compile(
     r"\b(?:do\s+not|don['’]?t|never|avoid|without|not|instead\s+of|rather\s+than)\b",
     re.IGNORECASE,
@@ -691,16 +671,88 @@ _NEGATION_RE = re.compile(
 _NEGATION_LOOKBEHIND_CHARS = 40
 
 
-def _checkout_tokens(args: str) -> list[str]:
-    """Whitespace tokens of a git checkout/switch argument tail, with surrounding quotes/punctuation removed."""
+def _command_tokens(text: str, start: int) -> tuple[list[str], int]:
+    """Tokenize one shell command's arguments from ``start`` (shlex-like, linear).
+
+    Stops at the shell separators ``; & |``, a newline or a backtick. Returns the tokens and the end
+    index of this command, so the caller can skip ahead instead of rescanning the tail."""
     tokens: list[str] = []
-    for raw in args.split():
-        token = raw.strip("\"'`").rstrip(",;:")
+    i = start
+    n = len(text)
+    while i < n:
+        if text[i] in _COMMAND_BOUNDARY_CHARS:
+            break
+        if text[i].isspace():
+            i += 1
+            continue
+        buf: list[str] = []
+        quote = ""
+        while i < n:
+            c = text[i]
+            if c in _COMMAND_BOUNDARY_CHARS:
+                break
+            if quote:
+                if c == quote:
+                    quote = ""
+                    i += 1
+                elif quote == '"' and c == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                else:
+                    buf.append(c)
+                    i += 1
+                continue
+            if c.isspace():
+                break
+            if c in "'\"":
+                quote = c
+                i += 1
+                continue
+            if c == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            buf.append(c)
+            i += 1
+        token = "".join(buf).rstrip(",;:")
         if token.endswith(".") and token not in {".", ".."}:
             token = token[:-1]
         if token:
             tokens.append(token)
-    return tokens
+    return tokens, i
+
+
+def _git_subcommand_args(tokens: list[str]) -> tuple[str, list[str]] | None:
+    """The ``checkout``/``switch`` subcommand and its args after any git global options."""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token in {"checkout", "switch"}:
+            return token, tokens[i + 1 :]
+        if not token.startswith("-"):
+            return None
+        if token in _GIT_GLOBAL_SHORT_ARG_OPTS or token in _GIT_GLOBAL_LONG_ARG_OPTS:
+            i += 2
+        elif token.startswith(("-C", "-c")) or any(token.startswith(f"{opt}=") for opt in _GIT_GLOBAL_LONG_ARG_OPTS):
+            i += 1
+        else:
+            i += 1  # a global flag without a separate argument (`--no-pager`, `-p`, ...)
+    return None
+
+
+def _configured_base_branches(spec: dict) -> set[str]:
+    """Checkout targets that count as the configured base (or a detached/remote HEAD), not a result branch."""
+    names = set(_DEFAULT_BASE_TARGETS)
+    repo = spec.get("repo")
+    if isinstance(repo, dict) and isinstance(branch := repo.get("branch"), str) and branch.strip():
+        names.add(branch.strip())
+    spec_vars = spec.get("vars")
+    if isinstance(spec_vars, dict):
+        for key in ("base", "branch"):
+            value = spec_vars.get(key)
+            if isinstance(value, str) and value.strip():
+                names.add(value.strip())
+    return names
 
 
 def _is_new_branch_flag(token: str) -> bool:
@@ -708,50 +760,66 @@ def _is_new_branch_flag(token: str) -> bool:
     return token.startswith("-") and not token.startswith("--") and bool(_NEW_BRANCH_FLAG_CHARS & set(token[1:]))
 
 
-def _is_result_branch_target(target: str) -> bool:
-    """Whether a checkout target names a result branch, not the base, HEAD, or a path to restore."""
+def _is_result_branch_target(target: str, base_branches: set[str] | frozenset[str]) -> bool:
+    """Whether a checkout target names a result branch, not the base/HEAD or an explicit path restore."""
+    if target in {".", ".."} or target.startswith(("./", "../")):
+        return False
     candidate = target.removeprefix("origin/")
-    return not (_BASE_BRANCH_RE.match(target) or _BASE_BRANCH_RE.match(candidate) or _PATH_TARGET_RE.match(target))
+    return target not in base_branches and candidate not in base_branches
 
 
-def _is_warnable_checkout(args: str) -> bool:
+def _is_warnable_checkout(args: list[str], base_branches: set[str] | frozenset[str]) -> bool:
     """Whether git checkout/switch args move HEAD to another branch rather than to the base or a path."""
-    tokens = _checkout_tokens(args)
+    tokens = args
     if not tokens or "--" in tokens or any(_is_new_branch_flag(tok) for tok in tokens):
         return False
     target = next((tok for tok in tokens if not tok.startswith("-")), None)
-    return target is not None and _is_result_branch_target(target)
+    return target is not None and _is_result_branch_target(target, base_branches)
 
 
 def _is_negated(text: str, start: int) -> bool:
-    """Whether a command match is mentioned in negated prose (``do NOT git checkout ...``)."""
-    prefix = text[max(0, start - _NEGATION_LOOKBEHIND_CHARS) : start]
-    clause = re.split(r"[.;\n]", prefix)[-1]
+    """Whether a command match is mentioned in negated prose directly before it (``do NOT git checkout ...``)."""
+    prefix = text[max(0, start - _NEGATION_LOOKBEHIND_CHARS) : start].rstrip()
+    if prefix.endswith("`"):
+        prefix = prefix[:-1]  # opening code delimiter around this command, not a clause boundary
+    clause = re.split(r"[`,.;\n]", prefix)[-1]
     return bool(_NEGATION_RE.search(clause))
 
 
-def _prompt_checks_out_branch(text: str) -> bool:
+def _prompt_checks_out_branch(text: str, base_branches: set[str] | frozenset[str] | None = None) -> bool:
     """Whether prompt text contains a non-negated checkout that moves HEAD onto a result branch."""
-    for entry in _CHECKOUT_PATTERNS:
-        for match in entry.regex.finditer(text):
-            if _is_negated(text, match.start()):
-                continue
-            if entry.args_group is None or _is_warnable_checkout(match.group(entry.args_group) or ""):
-                return True
+    if base_branches is None:
+        base_branches = _DEFAULT_BASE_TARGETS
+    for match in _PR_CHECKOUT_RE.finditer(text):
+        if not _is_negated(text, match.start()):
+            return True
+    skip_until = 0
+    for match in _GIT_CMD_RE.finditer(text):
+        if match.start() < skip_until:
+            continue
+        tokens, end = _command_tokens(text, match.end())
+        skip_until = end
+        if _is_negated(text, match.start()):
+            continue
+        subcommand = _git_subcommand_args(tokens)
+        if (
+            subcommand is not None
+            and subcommand[0] in {"checkout", "switch"}
+            and _is_warnable_checkout(subcommand[1], base_branches)
+        ):
+            return True
     return False
 
 
 def _agent_prompt_text(spec: dict, st: dict) -> str:
-    """The step's inline prompt, else its prompt file's text (resolved like the agent step); "" when unreadable."""
+    """The step's inline prompt, else its prompt file's text (read by the shared agent-step helper); "" when unreadable."""
     if prompt := str(st.get("prompt") or ""):
         return prompt
     raw = st.get("prompt_file")
     if not isinstance(raw, str) or not raw:
         return ""
-    try:
-        return spec_sources.resolve_relative(raw, spec.get("_path")).read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return ""
+    _, text = spec_sources.read_prompt_file(raw, spec.get("_path"))
+    return text or ""
 
 
 def _result_anchor_warnings(spec: dict) -> list[str]:
@@ -760,12 +828,13 @@ def _result_anchor_warnings(spec: dict) -> list[str]:
     The sandbox accepts a result only if it descends from the base (or a named anchor, #581): such a
     step's result is rejected whenever the agent ends on the branch it checked out. A text heuristic,
     so a warning only, never an error."""
+    base_branches = _configured_base_branches(spec)
     return [
         _t("specs.result_branches_missing_warning", where=where, key=RESULT_BRANCHES_KEY)
         for where, st in _walk_spec_steps(spec)
         if st.get("type") == "agent"
         and not st.get(RESULT_BRANCHES_KEY)
-        and _prompt_checks_out_branch(_agent_prompt_text(spec, st))
+        and _prompt_checks_out_branch(_agent_prompt_text(spec, st), base_branches)
     ]
 
 

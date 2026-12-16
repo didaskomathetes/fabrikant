@@ -28,7 +28,7 @@ from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..secrets import _redact
-from ..spec_sources import resolve_relative
+from ..spec_sources import read_prompt_file
 from ..tokens import TokenCounts
 from ..validation import validate_branch_name
 from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
@@ -70,10 +70,10 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     """
     prompt = (step.get("prompt") or "").strip()
     if not prompt and step.get("prompt_file"):
-        pf = resolve_relative(step["prompt_file"], ctx.get("spec_path"))
-        if not pf.is_file():
+        pf, text = read_prompt_file(step["prompt_file"], ctx.get("spec_path"))
+        if text is None:
             return failed(_t("steps.agent.prompt_file_missing", pf=pf), FailureKind.ENVIRONMENT)
-        prompt = pf.read_text(encoding="utf-8").strip()
+        prompt = text.strip()
     if not prompt:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
     if missing := unresolved_issue_vars_failure(prompt, ctx, step):
