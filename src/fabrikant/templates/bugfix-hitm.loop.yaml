@@ -182,11 +182,13 @@ loop:
         # satisfy "there is a new test". The ignored listing is appended AFTER the guard, informational.
         if [ ! -s "$out" ]; then
           echo "no new or changed test under {test_pathspec}: the suite was already failing without one"
-          exit 1
+          rm -f "$list"; exit 1
         fi
         # Ignored files under the pathspec too: an ignored test never reaches the commit, but the engineer
         # must see it at gate 1 (round-2 review point 2 — the snapshot's `git add` skips ignored files).
-        git ls-files -z --others --ignored --exclude-standard -- '{test_pathspec}' > "$list" || {
+        # Bytecode (__pycache__/*.pyc) is filtered: a test run leaves it behind, and diffing every
+        # .pyc would flood intent.diff (round-4 review point 5) without any signal.
+        git ls-files -z --others --ignored --exclude-standard -- '{test_pathspec}' ':(exclude)*__pycache__/*' ':(exclude)*.pyc' > "$list" || {
           echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
         if [ -s "$list" ]; then
           {

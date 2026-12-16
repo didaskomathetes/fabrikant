@@ -184,8 +184,13 @@ def test_show_fix_includes_changes_committed_after_the_pin(repo):
     assert done.returncode == 0 and "+answer = 'committed'" in done.stdout
 
 
-def test_drop_pin_removes_both_refs(repo):
+def test_drop_pin_removes_all_three_refs(repo):
     _agree_test(repo)
+    # The snapshot ref is the third ref drop-pin deletes; create it via the real step so its
+    # deletion is proven, not just the intent/base refs from pin-ref (round-4 review point 4).
+    assert _step(repo, "snapshot").returncode == 0
+    refs_before = _sh(repo, "git for-each-ref refs/fabrikant").stdout
+    assert refs_before.count("refs/fabrikant/") == 3, refs_before
     assert _step(repo, "drop-pin").returncode == 0
     assert _sh(repo, "git for-each-ref refs/fabrikant").stdout == ""
 
@@ -277,6 +282,20 @@ def test_show_test_guard_rejects_an_ignored_only_diff(repo):
     done = _step(repo, "show-test")
     assert done.returncode == 1
     assert "no new or changed test" in done.stdout
+
+
+def test_show_test_ignored_listing_skips_bytecode(repo):
+    # The informational ignored-files listing filters __pycache__/*.pyc: a test run leaves bytecode
+    # behind and diffing every .pyc would flood intent.diff without signal (round-4 review point 5),
+    # while a genuinely ignored source file is still shown.
+    _write(repo, ".gitignore", "**/__pycache__/\n")
+    _write(repo, "tests/__pycache__/test_old.cpython-312.pyc", "stale bytecode\n")
+    _write(repo, "tests/ignored_secret.py", "assert 'ignored but shown'\n")
+    _write(repo, "tests/test_real.py", "assert 'real'\n")
+    done = _step(repo, "show-test")
+    assert done.returncode == 0, done.stderr
+    assert "+assert 'ignored but shown'" in done.stdout
+    assert "stale bytecode" not in done.stdout
 
 
 @pytest.mark.parametrize("step_name", ["intent-fails", "show-test", "show-fix"])
