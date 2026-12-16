@@ -568,7 +568,7 @@ def test_scope_block_reason_counts_paths_beyond_the_listed_ones(repo):
     for i in range(commands.SCOPE_REASON_PATHS + 2):
         (repo / f"f{i}.md").write_text("x")
     commands.checkin(ctx, ISSUE, verify=fake_verify("1"))
-    assert ws.read_handoff().blocked_reason.endswith("(+2 weitere)")
+    assert ws.read_handoff().blocked_reason.endswith("(+2 more)")
 
 
 def test_push_refuses_other_branches(repo):

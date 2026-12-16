@@ -255,7 +255,7 @@ def test_on_pr_no_token_degrades(monkeypatch, capsys):
     assert api_calls == []
     assert fired == []
     assert trigger_health.is_degraded("p")
-    assert "fehlgeschlagen" in capsys.readouterr().out
+    assert "failed" in capsys.readouterr().out
 
 
 def test_on_issue_no_token_degrades(monkeypatch, capsys):
@@ -269,7 +269,7 @@ def test_on_issue_no_token_degrades(monkeypatch, capsys):
     assert api_calls == []
     assert trigger_health.is_degraded("p")
     assert trigger_health.entries("p")[0].status == 401
-    assert "fehlgeschlagen" in capsys.readouterr().out
+    assert "failed" in capsys.readouterr().out
 
 
 def test_on_pr_api_error_no_fire(monkeypatch):
@@ -610,17 +610,17 @@ def test_fire_kind_event_unchanged_none():
 
 def test_fire_kind_event_updated():
     """Event: gleicher State, neues updated_at → 'aktualisiert'."""
-    assert _fk() == "aktualisiert"
+    assert _fk() == "updated"
 
 
 def test_fire_kind_event_state_change():
     """Event: State-Wechsel open→closed → 'state-wechsel' (auch bei neuem updated_at)."""
-    assert _fk(state="closed") == "state-wechsel open→closed"
+    assert _fk(state="closed") == "state-change open→closed"
 
 
 def test_fire_kind_event_new_pr():
     """Event: unbekannte PR-Nummer über dem Wasserstand → 'neu'."""
-    assert _fk(num=2) == "neu"
+    assert _fk(num=2) == "new"
 
 
 def test_fire_kind_event_new_pr_below_floor_none():
@@ -635,7 +635,7 @@ def test_fire_kind_event_new_pr_at_floor_none():
 
 def test_fire_kind_reconcile_first_poll_fires_neu():
     """Reconcile: Erst-Poll feuert AUCH (prev=None) — bestehende PR wird aufgenommen."""
-    assert _fk(reconcile=True, prev=None) == "neu"
+    assert _fk(reconcile=True, prev=None) == "new"
 
 
 def test_fire_kind_reconcile_known_pr():
@@ -645,7 +645,7 @@ def test_fire_kind_reconcile_known_pr():
 
 def test_fire_kind_reconcile_new_above_floor():
     """Reconcile: unbekannte PR über dem Wasserstand → 'neu'."""
-    assert _fk(reconcile=True, num=2) == "neu"
+    assert _fk(reconcile=True, num=2) == "new"
 
 
 def test_fire_kind_reconcile_unknown_at_floor():
@@ -666,7 +666,7 @@ def test_fire_kind_head_fires_per_head_sha():
 
 def test_fire_kind_head_first_poll_fires_neu():
     """reconcile: head → Erst-Poll feuert als 'neu' (auch mit Head-SHA)."""
-    assert _fk(reconcile=True, per_head=True, prev=None, head_sha="abc123def") == "neu"
+    assert _fk(reconcile=True, per_head=True, prev=None, head_sha="abc123def") == "new"
 
 
 def test_fire_kind_head_sha_record_done_none():

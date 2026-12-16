@@ -55,7 +55,7 @@ def test_fail_queued_record_leaves_started_run(runs_dir, monkeypatch):
     laufende Run wird nicht mit error überschrieben."""
     engine.STORE.create("p", "r1", {"id": "r1", "loop": "l", "status": "running", "note": "live"})
     monkeypatch.setattr(engine, "get_run", lambda run_id, project: {"id": run_id, "status": "queued"})
-    engine._fail_queued_record("p", "r1", "Worker-Start fehlgeschlagen")
+    engine._fail_queued_record("p", "r1", "Worker start failed")
     assert stored_run("r1", "p")["status"] == "running"
 
 

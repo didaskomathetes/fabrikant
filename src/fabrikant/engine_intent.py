@@ -109,7 +109,7 @@ def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
             parts.append("push")
         intent = f"Git: {', '.join(parts) or 'no-op'}"
     elif t == "pr":
-        intent = f"PR anlegen: {step.get('repo', '')} (base {step.get('base', 'main')})"
+        intent = f"Create PR: {step.get('repo', '')} (base {step.get('base', 'main')})"
     elif t == "http":
         intent = f"HTTP {step.get('method', 'GET')} {step.get('url', '')}"
     elif t == "llm":

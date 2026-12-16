@@ -184,7 +184,7 @@ steps = Table(
     Column("output", Text),
     Column("failure_kind", Text),
     Column("retry_after", Text),
-    Column("verdict", Text),  # fachliches Ergebnis (Migration 0003)
+    Column("verdict", Text),  # business outcome (migration 0003)
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),

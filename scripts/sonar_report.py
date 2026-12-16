@@ -90,7 +90,7 @@ class Report:
         return json.dumps(asdict(self), indent=2, ensure_ascii=False)
 
     def comment(self, link_base: str) -> str:
-        """PR-Kommentar (Englisch): Gate, Kennzahlen, verletzte Bedingungen, schwerste Issues, Dashboard-Link."""
+        """PR comment: gate, metrics, violated conditions, most severe issues, dashboard link."""
         parts = [f"### SonarQube: Quality Gate {GATE_HEADLINE.get(self.status, self.status)}", self._metrics_table()]
         failed = [c for c in self.conditions if c.get("status") == "ERROR"]
         if failed:

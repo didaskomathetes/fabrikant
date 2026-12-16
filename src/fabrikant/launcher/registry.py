@@ -19,7 +19,7 @@ from ..i18n import t
 from .inprocess import InProcessLauncher
 from .port import RunLauncher
 
-# name → Adapter-Factory. Reihenfolge = Reihenfolge in Fehlermeldungen.
+# name → adapter factory. Order = order in error messages.
 ADAPTERS: dict[str, Callable[..., RunLauncher]] = {
     "inprocess": InProcessLauncher,
 }

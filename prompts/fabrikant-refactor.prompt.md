@@ -1,4 +1,4 @@
-You are performing a targeted refactoring in the `fabrikant` project (repo `didaskomathetes/fabrikant`).
+You are performing a targeted refactoring in the `fabrikant` project (repo `{repo}`).
 
 ## Preparation (mandatory)
 1. Follow ALL rules from `AGENTS.md` (already in your context), especially the

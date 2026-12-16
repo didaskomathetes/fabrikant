@@ -217,13 +217,13 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["execution"] = _RecordingExecution("Ergebnis abgewiesen: Pfad '.git/x' berührt .git")
+    be._sessions[sid]["execution"] = _RecordingExecution("result rejected: path '.git/x' touches .git")
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
         time.sleep(0.05)
         r = be.poll(sid, str(tmp_path))
-    assert r["status"] == "failed" and "berührt .git" in r["text"]
+    assert r["status"] == "failed" and "touches .git" in r["text"]
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
 
 

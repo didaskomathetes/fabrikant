@@ -20,6 +20,7 @@ from typing import Any
 
 from . import config, pause, slack
 from .failures import Failure, classify_exception
+from .i18n import t as _t
 from .launcher import LauncherStatus, RunLauncher, create_launcher
 from .runmodel import RunStatus
 from .runs import (
@@ -416,13 +417,13 @@ def start_run(
             # The claim check itself failed (e.g. store unreadable): fail the placeholder
             # (trigger cleared — it never started) instead of stranding it as `queued`.
             with contextlib.suppress(Exception):
-                _fail_queued_record(name, run_id, "Trigger-Prüfung fehlgeschlagen", clear_trigger=True)
+                _fail_queued_record(name, run_id, _t("engine.trigger_check_failed"), clear_trigger=True)
             _run_callback(on_rejected, name, lname)
             raise
         if claim is None:
             # Fail the placeholder before the callback: when observers are told
             # "rejected", the record already no longer counts as queued/done.
-            _fail_queued_record(name, run_id, reason or "Trigger verworfen", clear_trigger=True)
+            _fail_queued_record(name, run_id, reason or _t("engine.trigger_discarded"), clear_trigger=True)
             _run_callback(on_rejected, name, lname)
             return
         _run_callback(on_claimed, name, lname)
@@ -438,7 +439,7 @@ def start_run(
                 actor=actor,
             )
         except Exception as e:
-            print(f"[fabrikant] Trigger-Run {name}/{lname} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Trigger run {name}/{lname} failed: {e}")
             _fail_queued_record(name, run_id, str(e), classify_exception(e))
         finally:
             claim.release()
@@ -457,7 +458,7 @@ def start_run(
         if done is not None:
             done.set()
         with contextlib.suppress(Exception):
-            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen", clear_trigger=True)
+            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"), clear_trigger=True)
         raise
     return True
 
@@ -476,7 +477,7 @@ def _claim_trigger_run_checked(
     # sat in the pool queue for a long time; the scheduler only checks when
     # queueing — otherwise all waiting triggers would still run after a pause.
     if blocked := _start_block_reason(name, lname, trigger_origin=True):
-        print(f"[fabrikant] Trigger-Run {name}/{lname} ({trigger}) verworfen: {blocked}")
+        print(f"[fabrikant] Trigger run {name}/{lname} ({trigger}) discarded: {blocked}")
         return None, blocked
     # Persistent dedup at execution time (one-off events: on_issue,
     # on_slack, on_pr reconcile keys `@<sha>`/`@u<stamp>`): the work item may have sat in the
@@ -492,7 +493,7 @@ def _claim_trigger_run_checked(
     # poll/cron tick tries again.
     claim = _eng().claim_run(name, lname, initial_vars)
     if claim is None:
-        return None, "kein freier Slot (Limit/Lock)"
+        return None, _t("engine.no_free_slot")
     if not _is_once_trigger(trigger):
         return claim, None
     try:
@@ -507,7 +508,7 @@ def _claim_trigger_run_checked(
         raise
     if seen:
         claim.release()
-        return None, "Trigger bereits gelaufen"
+        return None, _t("engine.trigger_already_ran")
     return claim, None
 
 
@@ -518,7 +519,7 @@ def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) ->
     try:
         callback()
     except Exception as e:
-        print(f"[fabrikant] Trigger-Status {name}/{lname} fehlgeschlagen: {type(e).__name__}")
+        print(f"[fabrikant] Trigger status {name}/{lname} failed: {type(e).__name__}")
 
 
 def _write_queued_record(
@@ -586,7 +587,7 @@ def _start_priority_run(
         try:
             # Disabled while waiting (ADR 0019) → do not start any more.
             if blocked := _start_block_reason(name, lname, trigger_origin=False):
-                print(f"[fabrikant] Run {name}/{lname} verworfen: {blocked}")
+                print(f"[fabrikant] Run {name}/{lname} discarded: {blocked}")
                 _fail_queued_record(name, run_id, blocked)
                 return
             _eng().run_loop(
@@ -600,12 +601,12 @@ def _start_priority_run(
                 actor=actor,
             )
         except Exception as e:
-            print(f"[fabrikant] Run {name}/{lname} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Run {name}/{lname} failed: {e}")
             _fail_queued_record(name, run_id, str(e), classify_exception(e))
 
     def on_start_error() -> None:
         if queued:
-            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen")
+            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"))
 
     def on_queued() -> None:
         nonlocal queued
@@ -783,7 +784,7 @@ def requeue_queued_runs() -> list[str]:
                     actor=run.get("started_by"),
                 )
         except RuntimeError as e:
-            print(f"[fabrikant] Requeue {run['id']} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Requeue {run['id']} failed: {e}")
             continue
         started.append(run["id"])
     return started

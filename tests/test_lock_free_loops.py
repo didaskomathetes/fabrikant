@@ -214,7 +214,7 @@ def test_cleanup_scratch_failure_is_logged_not_raised(scratch_dir, monkeypatch):
 
     monkeypatch.setattr(engine.shutil, "rmtree", boom)
     engine._cleanup_scratch("r1", msgs.append)
-    assert len(msgs) == 1 and "Scratch-Cleanup fehlgeschlagen" in msgs[0] and "denied" in msgs[0]
+    assert len(msgs) == 1 and "Scratch cleanup failed" in msgs[0] and "denied" in msgs[0]
 
 
 def test_run_survives_failing_scratch_cleanup(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
@@ -227,9 +227,9 @@ def test_run_survives_failing_scratch_cleanup(runs_dir, projects_dir, scratch_di
     rec = engine.run_loop("lf_clean", "triage")
     assert rec["status"] == "pass"
     stored = json.dumps(stored_run(rec["id"], "lf_clean"))
-    assert "Scratch-Cleanup fehlgeschlagen" in stored and "busy" in stored
+    assert "Scratch cleanup failed" in stored and "busy" in stored
     log = (runs_dir / "lf_clean" / f"{rec['id']}.log").read_text()
-    assert "Scratch-Cleanup fehlgeschlagen" in log and "busy" in log
+    assert "Scratch cleanup failed" in log and "busy" in log
 
 
 def test_startup_cleanup_failure_is_nonfatal(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
@@ -246,11 +246,11 @@ def test_startup_cleanup_failure_is_nonfatal(runs_dir, projects_dir, scratch_dir
     rec = engine.run_loop("lf_startup_clean", "triage", run_id=run_id)
 
     assert rec["status"] == "pass"
-    assert "Scratch-Cleanup fehlgeschlagen" in rec["scratch_cleanup_error"]
+    assert "Scratch cleanup failed" in rec["scratch_cleanup_error"]
     stored = json.dumps(stored_run(run_id, "lf_startup_clean"))
-    assert "Scratch-Cleanup fehlgeschlagen" in stored and "busy" in stored
+    assert "Scratch cleanup failed" in stored and "busy" in stored
     log = (runs_dir / "lf_startup_clean" / f"{run_id}.log").read_text()
-    assert "Scratch-Cleanup fehlgeschlagen" in log and "busy" in log
+    assert "Scratch cleanup failed" in log and "busy" in log
 
 
 def test_paused_run_cleans_scratch_dir(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
@@ -282,9 +282,9 @@ def test_paused_run_records_scratch_cleanup_failure(runs_dir, projects_dir, scra
     rec = engine.run_loop("lf_paused_error", "triage")
 
     assert rec["status"] == "needs_approval"
-    assert "Scratch-Cleanup fehlgeschlagen" in rec["scratch_cleanup_error"]
+    assert "Scratch cleanup failed" in rec["scratch_cleanup_error"]
     stored = json.dumps(stored_run(rec["id"], "lf_paused_error"))
-    assert "Scratch-Cleanup fehlgeschlagen" in stored
+    assert "Scratch cleanup failed" in stored
 
 
 # ---------------------------------------------------------------- Prioritäts-Queue pro Scope

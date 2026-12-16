@@ -134,7 +134,9 @@ import time
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 # Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
 # on open PRs and issues); they are only ever written as `fabrikant-…`.
@@ -162,7 +164,7 @@ HTTP_UNPROCESSABLE = "HTTP 422"
 DECISIVE_REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED")
 REVIEW_EVENTS = {VERDICT_APPROVED: "APPROVE", "changes_requested": "REQUEST_CHANGES"}
 COMMENT_EVENT = "COMMENT"  # own PRs (GitHub only allows comment reviews) or --comment-only
-OVERFLOW_HEADING = "### Weitere Anmerkungen (nicht inline)"
+OVERFLOW_HEADING = "### Further comments (not inline)"
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 # mergeStateStatus (GitHub GraphQL) → action. Every known status is mapped
@@ -170,8 +172,8 @@ HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 ACTION_MERGE, ACTION_REBASE, ACTION_WAIT = "merge", "resolve_conflicts", "wait"
 MERGE_STATES = ("CLEAN", "HAS_HOOKS")  # mergeable, checks green (HAS_HOOKS: pre-receive hooks only)
 REBASE_STATES = {
-    "DIRTY": "Merge-Konflikt",
-    "BEHIND": "Branch hinter Base (Rebase nötig)",
+    "DIRTY": "Merge conflict",
+    "BEHIND": "Branch behind base (rebase needed)",
 }
 # ADR PRs with this label are merged only by the approval loop after human approval
 # (ADR 0011) — pr-reply must not merge them despite a review approve.
@@ -186,10 +188,10 @@ ESCALATE_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-escalate kind=(\w+)(?: re=
 HUMAN_INPUT_NOTICE_RE = re.compile(r"<!-- fabrikant-human-input id=dr_[0-9a-f]+ event=[\w-]+ -->")
 DEFAULT_STALL_ROUNDS = 2
 WAIT_STATES = {
-    "BLOCKED": "Branch-Protection blockiert (Pflicht-Review/-Checks) — Mensch nötig",
-    "UNSTABLE": "Checks nicht grün",
-    "DRAFT": "PR ist Draft",
-    "UNKNOWN": "GitHub berechnet den Merge-Status noch",
+    "BLOCKED": "Branch protection blocks the merge (required review/checks) — human needed",
+    "UNSTABLE": "Checks not green",
+    "DRAFT": "PR is a draft",
+    "UNKNOWN": "GitHub is still computing the merge status",
 }
 
 THREADS_QUERY = """
@@ -230,7 +232,7 @@ class GhError(subprocess.CalledProcessError):
 
     def __str__(self) -> str:
         detail = " ".join(str(self.stderr or "").split())[:500]
-        return f"gh {' '.join(self.cmd[1:3])} fehlgeschlagen (exit {self.returncode}): {detail}"
+        return f"gh {' '.join(self.cmd[1:3])} failed (exit {self.returncode}): {detail}"
 
     @property
     def transient(self) -> bool:
@@ -259,7 +261,7 @@ def _gh_text(*args: str, stdin: str | None = None) -> str:
             return p.stdout
         if attempt == len(GH_RETRY_DELAYS_S) or not retry_re.search(p.stderr or ""):
             raise GhError(p.returncode, ["gh", *args], p.stdout, p.stderr)
-        warn(f"gh {' '.join(args[:2])}: Netzfehler, Versuch {attempt + 2} in {GH_RETRY_DELAYS_S[attempt]:.0f}s")
+        warn(f"gh {' '.join(args[:2])}: network error, attempt {attempt + 2} in {GH_RETRY_DELAYS_S[attempt]:.0f}s")
         time.sleep(GH_RETRY_DELAYS_S[attempt])
     raise AssertionError("unreachable")  # pragma: no cover
 
@@ -313,6 +315,17 @@ def _login(obj: dict) -> str:
     return normalize_login((obj.get("user") or obj.get("author") or {}).get("login", ""))
 
 
+# ── Machine-readable reason codes ──
+# `reason` is prose for humans (and the agent quoting it back); callers and prompts decide on `code`,
+# never on the wording of `reason`.
+
+
+class ReasonCode(StrEnum):
+    NO_NEW_COMMENTS = "no_new_comments"
+    ADR_COLLISION = "adr_collision"
+    ADR_CHECK_FAILED = "adr_check_failed"
+
+
 # ── ADR number collision (ADR 0032) ──
 
 ADR_DIR = "docs/adr"  # repo-relative, as in `gh pr diff` and the contents API
@@ -339,8 +352,13 @@ def _added_adr_numbers(files: list[dict]) -> list[int]:
     return numbers
 
 
-def adr_collision(repo: str, num: int, pr: dict) -> str | None:
-    """Collision description if PR `num` adds an ADR with a number taken on the base (or
+class AdrProblem(NamedTuple):
+    code: ReasonCode
+    reason: str
+
+
+def adr_collision(repo: str, num: int, pr: dict) -> AdrProblem | None:
+    """Problem (`code` + description) if PR `num` adds an ADR with a number taken on the base (or
     duplicated within the PR) — also catches PR-vs-PR collisions: once the first PR is
     merged, its number is on the base. Without `baseRefName` → None.
 
@@ -354,12 +372,15 @@ def adr_collision(repo: str, num: int, pr: dict) -> str | None:
         base_files = _gh_json("api", f"repos/{repo}/contents/{ADR_DIR}?ref={base}")
         files = fetch_paged(f"repos/{repo}/pulls/{num}/files")
     except (subprocess.CalledProcessError, ValueError) as e:
-        return f"ADR-Nummern-Prüfung fehlgeschlagen ({e}) — merge-check später wiederholen"
+        return AdrProblem(ReasonCode.ADR_CHECK_FAILED, f"ADR number check failed ({e}) — retry merge-check later")
     taken = {int(m.group(1)) for item in base_files if (m := ADR_FILE_RE.match(item.get("name", "")))}
     seen: set[int] = set()
     for number in _added_adr_numbers(files):
         if number in taken or number in seen:
-            return f"ADR-Nummer {number:04d} kollidiert mit {base} — scripts/check-adr-numbers.py fix"
+            return AdrProblem(
+                ReasonCode.ADR_COLLISION,
+                f"ADR number {number:04d} collides with {base} — scripts/check-adr-numbers.py fix",
+            )
         seen.add(number)
     return None
 
@@ -421,34 +442,34 @@ def merge_decision(pr: dict, reviewer: str, open_threads: int, human_label: str 
     if has_label(pr, APPROVAL_LABEL):
         return {
             "action": ACTION_WAIT,
-            "reason": f"Label '{APPROVAL_LABEL}' — Merge nur über den approval-Loop (ADR 0011)",
+            "reason": f"Label '{APPROVAL_LABEL}' — merge only via the approval loop (ADR 0011)",
         }
     if human_label and has_label(pr, human_label):
-        return {"action": ACTION_WAIT, "reason": f"Label '{human_label}' — an einen Menschen eskaliert (ADR 0059)"}
+        return {"action": ACTION_WAIT, "reason": f"Label '{human_label}' — escalated to a human (ADR 0059)"}
 
     reviews = pr.get("reviews") or []
     plain = latest_plain_review_state(reviews)
     marker = review_verdict(reviews, reviewer)
     head = pr.get("headRefOid", "")
     if plain == "CHANGES_REQUESTED":
-        approved, why = False, "GitHub-Review CHANGES_REQUESTED"
+        approved, why = False, "GitHub review CHANGES_REQUESTED"
     elif marker is not None and marker[1] != head:
-        approved, why = False, f"Review-Marker für alten SHA {marker[1][:7]} (Head {head[:7]})"
+        approved, why = False, f"review marker for old SHA {marker[1][:7]} (head {head[:7]})"
     elif marker is not None:
-        approved, why = marker[0] == VERDICT_APPROVED, f"Review-Marker {marker[0]} @ {head[:7]}"
+        approved, why = marker[0] == VERDICT_APPROVED, f"review marker {marker[0]} @ {head[:7]}"
     elif plain == "APPROVED":
-        approved, why = True, "GitHub-Review APPROVED"
+        approved, why = True, "GitHub review APPROVED"
     else:
-        approved, why = False, "kein Review"
+        approved, why = False, "no review"
 
     if approved and open_threads:
-        approved, why = False, f"{why}, aber {open_threads} offene Review-Threads"
+        approved, why = False, f"{why}, but {open_threads} open review threads"
     if not approved:
         return {"action": ACTION_WAIT, "reason": why}
     if status in MERGE_STATES:
         return {"action": ACTION_MERGE, "reason": why}
-    blocker = WAIT_STATES.get(status, "unbekannter Merge-Status")
-    return {"action": ACTION_WAIT, "reason": f"{why}, aber {blocker} (mergeStateStatus={status})"}
+    blocker = WAIT_STATES.get(status, "unknown merge status")
+    return {"action": ACTION_WAIT, "reason": f"{why}, but {blocker} (mergeStateStatus={status})"}
 
 
 # ── Base sync ──
@@ -463,12 +484,12 @@ def sync_decision(pr: dict, behind_by: int) -> dict:
 
     `mergeable: null` means GitHub is still computing → pending (the next run decides)."""
     if pr.get("mergeable") is False or pr.get("mergeable_state") == MERGEABLE_STATE_DIRTY:
-        return {"action": SYNC_CONFLICT, "reason": "Merge-Konflikt mit der Base"}
+        return {"action": SYNC_CONFLICT, "reason": "Merge conflict with the base"}
     if pr.get("mergeable") is None:
-        return {"action": SYNC_PENDING, "reason": "GitHub berechnet die Mergebarkeit noch"}
+        return {"action": SYNC_PENDING, "reason": "GitHub is still computing mergeability"}
     if behind_by:
-        return {"action": "update", "reason": f"{behind_by} Commit(s) hinter der Base"}
-    return {"action": SYNC_CURRENT, "reason": "auf Base-Stand"}
+        return {"action": "update", "reason": f"{behind_by} commit(s) behind the base"}
+    return {"action": SYNC_CURRENT, "reason": "up to date with base"}
 
 
 SYNC_QUEUED, SYNC_QUEUE_MANAGED = "queued", "queue_managed"
@@ -516,12 +537,12 @@ def queue_sync_decision(has_queue: bool, entry: dict | None, mode: str) -> dict 
         position = entry.get("position") or "?"
         return {
             "action": SYNC_QUEUED,
-            "reason": f"in der Merge-Queue (Position {position}) — update-branch würde ihn entfernen",
+            "reason": f"in the merge queue (position {position}) — update-branch would remove it",
         }
     if has_queue and mode == QUEUE_SKIP:
         return {
             "action": SYNC_QUEUE_MANAGED,
-            "reason": "Base mit Merge-Queue — die Queue testet den PR mit der aktuellen Base",
+            "reason": "Base uses a merge queue — the queue tests the PR against the current base",
         }
     return None
 
@@ -547,7 +568,7 @@ def sync_base(repo: str, num: int, conflict_label: str = CONFLICT_LABEL, merge_q
         try:
             result = queue_sync_decision(*fetch_merge_queue(repo, num), merge_queue) or result
         except MergeQueueUnknown as e:
-            result = {"action": SYNC_PENDING, "reason": f"Merge-Queue-Status unbekannt, kein Update ({e})"}
+            result = {"action": SYNC_PENDING, "reason": f"merge queue status unknown, no update ({e})"}
     if result["action"] == "update":
         try:
             _gh_text("api", "-X", "PUT", f"repos/{repo}/pulls/{num}/update-branch", "-f", f"expected_head_sha={head}")
@@ -589,9 +610,9 @@ def with_verdict_marker(payload: dict, sha: str) -> dict:
         return payload
     verdict = str(payload.get("verdict") or "").strip().lower().replace(" ", "_")
     if verdict not in VERDICTS:
-        raise ValueError(f"Review ohne Verdikt: `verdict` muss {' | '.join(VERDICTS)} sein (ist {verdict!r})")
+        raise ValueError(f"review without verdict: `verdict` must be {' | '.join(VERDICTS)} (is {verdict!r})")
     if not _SHA_RE.fullmatch(sha or ""):
-        raise ValueError("Review ohne Marker und ohne --sha: reviewter Commit unbekannt")
+        raise ValueError("Review without marker and without --sha: reviewed commit unknown")
     marker = f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
     return {**payload, "body": f"{_strip_markers(body).rstrip()}\n{marker}"}
 
@@ -640,7 +661,7 @@ def build_review(
     body = payload.get("body") or ""
     m = REVIEW_MARKER_RE.search(body)
     if not m:
-        raise ValueError("Review-Body ohne fabrikant-review-Marker")
+        raise ValueError("Review body without fabrikant-review marker")
     verdict, sha = m.group(1), m.group(2)
     event = COMMENT_EVENT if comment_only else REVIEW_EVENTS[verdict]
 
@@ -687,14 +708,14 @@ def review_check(pr: dict, reviewer: str, sha: str = "") -> dict:
     head = str(pr.get("headRefOid") or "")
     target = sha or head
     if already_reviewed(pr.get("reviews") or [], reviewer, target):
-        return {"reviewed": True, "reason": f"Review von {reviewer} für {target[:7]} vorhanden", "head": head}
+        return {"reviewed": True, "reason": f"review by {reviewer} for {target[:7]} exists", "head": head}
     if sha and sha != head:
         return {
             "reviewed": True,
-            "reason": f"Head {sha[:7]} → {head[:7]} weitergezogen — nächster Run reviewt",
+            "reason": f"head moved {sha[:7]} → {head[:7]} — next run reviews it",
             "head": head,
         }
-    return {"reviewed": False, "reason": f"kein Review von {reviewer} für {target[:7]} gepostet", "head": head}
+    return {"reviewed": False, "reason": f"no review by {reviewer} for {target[:7]} posted", "head": head}
 
 
 def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = False, sha: str = "") -> dict:
@@ -718,9 +739,9 @@ def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = Fals
     sha, head = request["commit_id"], pr.get("headRefOid", "")
     if sha != head:
         # Payload for an old commit: neither post nor report "done" via idempotency.
-        return {"posted": False, "stale": True, "reason": f"Marker-SHA {sha[:7]} ≠ Head {head[:7]} — neu reviewen"}
+        return {"posted": False, "stale": True, "reason": f"marker SHA {sha[:7]} ≠ head {head[:7]} — review again"}
     if already_reviewed(pr.get("reviews") or [], reviewer, head):
-        return {"posted": False, "reason": f"Review für {head[:7]} existiert bereits"}
+        return {"posted": False, "reason": f"review for {head[:7]} already exists"}
 
     endpoint = f"repos/{repo}/pulls/{num}/reviews"
     try:
@@ -916,11 +937,11 @@ class IssueRef:
         relation = raw.get("relation") if isinstance(raw, dict) else None
         why = (raw.get("why") if isinstance(raw, dict) else "") or ""
         if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0:
-            raise ValueError(f"{where}: ref ohne gültige Issue-Nummer: {raw!r:.80}")
+            raise ValueError(f"{where}: ref without valid issue number: {raw!r:.80}")
         if relation not in REF_RELATIONS:
-            raise ValueError(f"{where}: relation {relation!r} nicht erlaubt ({sorted(REF_RELATIONS)})")
+            raise ValueError(f"{where}: relation {relation!r} not allowed ({sorted(REF_RELATIONS)})")
         if not isinstance(why, str) or len(why) > MAX_REF_WHY:
-            raise ValueError(f"{where}: why muss Text mit höchstens {MAX_REF_WHY} Zeichen sein")
+            raise ValueError(f"{where}: why must be text of at most {MAX_REF_WHY} characters")
         return cls(issue, relation, _strip_markers(why).strip())
 
     @classmethod
@@ -931,16 +952,16 @@ class IssueRef:
         if raw is None:
             return ()
         if not isinstance(raw, list):
-            warn(f"{where}: refs ist keine Liste, verworfen: {raw!r:.80}")
+            warn(f"{where}: refs is not a list, discarded: {raw!r:.80}")
             return ()
         refs = []
         for r in raw:
             try:
                 refs.append(cls.parse(r, where))
             except ValueError as e:
-                warn(f"{e} — Verweis verworfen")
+                warn(f"{e} — reference discarded")
         if len(refs) > MAX_REFS:
-            warn(f"{where}: {len(refs)} refs, nur die ersten {MAX_REFS} werden verwendet")
+            warn(f"{where}: {len(refs)} refs, only the first {MAX_REFS} are used")
         return tuple(refs[:MAX_REFS])
 
 
@@ -958,9 +979,9 @@ class FollowUp:
         title = raw.get("title") if isinstance(raw, dict) else None
         body = raw.get("body") if isinstance(raw, dict) else None
         if not isinstance(title, str) or not title.strip() or len(title) > MAX_FOLLOWUP_TITLE:
-            raise ValueError(f"{where}: follow_up.title fehlt oder ist länger als {MAX_FOLLOWUP_TITLE} Zeichen")
+            raise ValueError(f"{where}: follow_up.title missing or longer than {MAX_FOLLOWUP_TITLE} characters")
         if not isinstance(body, str) or not body.strip() or len(body) > MAX_FOLLOWUP_BODY:
-            raise ValueError(f"{where}: follow_up.body fehlt oder ist länger als {MAX_FOLLOWUP_BODY} Zeichen")
+            raise ValueError(f"{where}: follow_up.body missing or longer than {MAX_FOLLOWUP_BODY} characters")
         clean = _strip_markers(body)
         return cls(" ".join(title.split()), FOLLOWUP_MARKER_RE.sub("", clean).strip())
 
@@ -985,16 +1006,16 @@ class RefContext:
         """Why the reference is not valid against the resolved issues (``""`` = valid)."""
         item = self.issues.get(r.issue)
         if item is None:
-            return f"#{r.issue} existiert nicht in diesem Repo"
+            return f"#{r.issue} does not exist in this repo"
         if "pull_request" in item:
-            return f"#{r.issue} ist ein PR, kein Issue"
+            return f"#{r.issue} is a PR, not an issue"
         if r.issue in self.closing:
-            return f"#{r.issue} ist das eigene Issue dieses PRs"
+            return f"#{r.issue} is this PR's own issue"
         state, reason = item.get("state"), item.get("state_reason")
         if r.relation in DEFER_RELATIONS and not (state == "open" or reason == COMPLETED):
-            return f"#{r.issue} ist {state}/{reason} — taugt nicht als {r.relation}"
+            return f"#{r.issue} is {state}/{reason} — not usable as {r.relation}"
         if r.relation == "blocked_by" and state != "open":
-            return f"#{r.issue} ist nicht offen — kein Blocker"
+            return f"#{r.issue} is not open — not a blocker"
         return ""
 
     def valid(self, refs: tuple[IssueRef, ...], where: str) -> tuple[IssueRef, ...]:
@@ -1002,7 +1023,7 @@ class RefContext:
         keep = []
         for r in refs:
             if why := self.problem(r):
-                warn(f"{where}: {why} — Verweis verworfen")
+                warn(f"{where}: {why} — reference discarded")
             else:
                 keep.append(r)
         return tuple(keep)
@@ -1186,18 +1207,18 @@ def reply_context(
     """(result, comments for the agent) from the PR state and the new comments."""
     head_ref = str(pr.get("headRefName") or "")
     if head_prefix and not head_ref.startswith(head_prefix):
-        return {"action": "skip", "reason": f"Branch {head_ref!r} ist kein {head_prefix}*-PR"}, []
+        return {"action": "skip", "reason": f"branch {head_ref!r} is not a {head_prefix}* PR"}, []
     if human_label and has_label(pr, human_label):
-        return {"action": "skip", "reason": f"Label '{human_label}' — wartet auf einen Menschen (ADR 0059)"}, []
+        return {"action": "skip", "reason": f"Label '{human_label}' — waiting for a human (ADR 0059)"}, []
     if not comments:
-        return {"action": "skip", "reason": "keine neuen Kommentare"}, []
+        return {"action": "skip", "code": ReasonCode.NO_NEW_COMMENTS, "reason": "no new comments"}, []
     # Humans first (stable sort, otherwise chronological): an instruction from the team lands in the next
     # round, even if machine reviewers would already fill the limit.
     by_priority = sorted(comments, key=lambda c: bool(c.get("bot")))
     picked = [{k: c.get(k) for k in _COMMENT_FIELDS} for c in by_priority[:max_comments]]
     ctx = {
         "action": "reply",
-        "reason": f"{len(picked)} von {len(comments)} neuen Kommentar(en)",
+        "reason": f"{len(picked)} of {len(comments)} new comment(s)",
         "pr": pr.get("number"),
         "head_ref": head_ref,
         "head_sha": pr.get("headRefOid", ""),
@@ -1258,7 +1279,7 @@ def write_reply_context(
     pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", fields)
     limits = {"head_prefix": head_prefix, "max_comments": max_comments, "max_rounds": max_rounds}
     gate = reply_context(pr, [], [], **limits, human_label=human_label)[0]
-    if gate["reason"] != "keine neuen Kommentare":
+    if gate.get("code") != ReasonCode.NO_NEW_COMMENTS:
         return gate  # branch prefix or escalation: do not even load the comments
     issue_comments = fetch_paged(f"repos/{repo}/issues/{num}/comments")
     items = collect_comments(
@@ -1297,22 +1318,22 @@ class ReplyDraft:
     def parse(cls, raw: object, known: dict[str, dict]) -> ReplyDraft:
         """Check a draft (agent output = untrusted). ValueError on an invalid draft."""
         if not isinstance(raw, dict):
-            raise ValueError(f"Entwurf ist kein Objekt: {raw!r:.80}")
+            raise ValueError(f"Draft is not an object: {raw!r:.80}")
         keys = raw.get("keys")
         if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
-            raise ValueError(f"Entwurf ohne gültige keys: {raw!r:.80}")
+            raise ValueError(f"Draft without valid keys: {raw!r:.80}")
         if unknown := [k for k in keys if k not in known]:
-            raise ValueError(f"unbekannte keys {unknown} (nur aus comments.json)")
+            raise ValueError(f"unknown keys {unknown} (only from comments.json)")
         body = raw.get("body")
         if not isinstance(body, str) or not body.strip():
-            raise ValueError(f"Entwurf für {keys} ohne Text")
+            raise ValueError(f"Draft for {keys} without text")
         if len(body) > MAX_REPLY_CHARS:
-            raise ValueError(f"Entwurf für {keys} zu lang ({len(body)} > {MAX_REPLY_CHARS} Zeichen)")
+            raise ValueError(f"Draft for {keys} too long ({len(body)} > {MAX_REPLY_CHARS} characters)")
         escalate = raw.get("escalate") or ""
         if escalate not in ("", *BUILDER_ESCALATION_KINDS):
-            raise ValueError(f"Entwurf für {keys}: escalate {escalate!r} nicht erlaubt ({BUILDER_ESCALATION_KINDS})")
+            raise ValueError(f"Draft for {keys}: escalate {escalate!r} not allowed ({BUILDER_ESCALATION_KINDS})")
         body = _strip_markers(body).strip()
-        where = f"Entwurf für {keys}"
+        where = f"Draft for {keys}"
         raw_refs = raw.get("refs")
         refs = IssueRef.parse_all(raw_refs, where)
         follow_up = FollowUp.parse(raw.get("follow_up"), where)
@@ -1379,19 +1400,19 @@ def plan_replies(
     known = {c["key"]: c for c in comments}
     ctx = refs or RefContext()
     if not isinstance(drafts_raw, list):
-        raise ValueError("replies.json muss eine Liste von Entwürfen sein")
+        raise ValueError("replies.json must be a list of drafts")
     drafts = [ReplyDraft.parse(d, known) for d in drafts_raw]
     if not commit and any(COMMIT_PLACEHOLDER in d.body for d in drafts):
-        raise ValueError(f"Entwurf nennt {COMMIT_PLACEHOLDER}, aber dieser Run hat nichts committet")
+        raise ValueError(f"Draft mentions {COMMIT_PLACEHOLDER}, but this run committed nothing")
     covered = {k for d in drafts for k in d.keys}
     if dup := [k for k in covered if sum(k in d.keys for d in drafts) > 1]:
-        raise ValueError(f"keys mehrfach beantwortet: {sorted(dup)}")
-    drafts = [replace(d, refs=ctx.valid(d.refs, f"Entwurf für {list(d.keys)}")) for d in drafts]
+        raise ValueError(f"keys answered more than once: {sorted(dup)}")
+    drafts = [replace(d, refs=ctx.valid(d.refs, f"Draft for {list(d.keys)}")) for d in drafts]
     new_followups = [d for d in drafts if d.follow_up and d.key_str not in ctx.followups]
     if len(new_followups) > followups_left:
         raise ValueError(
-            f"{len(new_followups)} neue Follow-ups, erlaubt noch {followups_left} (max. {MAX_FOLLOWUPS_PER_PR} pro PR)"
-            " — bei mehr Restarbeit eskalieren (scope)"
+            f"{len(new_followups)} new follow-ups, {followups_left} still allowed (max. {MAX_FOLLOWUPS_PER_PR} per PR)"
+            " — escalate (scope) if more work remains"
         )
     todo: list[tuple[ReplyDraft, str | None]] = [
         (d, d.render(known, commit, ctx) if not set(d.keys) <= answered else None)
@@ -1542,7 +1563,7 @@ def escalation_decision(
                at the current head is still `changes_requested`."""
     verdicts = _verdicts(reviews, reviewer, since)
     if not verdicts or verdicts[-1][0] == VERDICT_APPROVED:
-        return {"action": CONTINUE, "reason": "kein offenes changes_requested"}
+        return {"action": CONTINUE, "reason": "no open changes_requested"}
     rounds = max(2, stall_rounds)
     tail = verdicts[-rounds:]
     stuck = (
@@ -1559,7 +1580,7 @@ def escalation_decision(
         return {
             "action": ESCALATE,
             "kind": "stalled",
-            "reason": f"{rounds} Runden changes_requested ohne Code-Änderung des Builders ({shas})",
+            "reason": f"{rounds} rounds of changes_requested without a code change by the builder ({shas})",
         }
     fixes = sum(1 for c in commits if _in_budget(c, since))
     if max_rounds and fixes >= max_rounds and verdicts[-1] == ("changes_requested", head):
@@ -1567,19 +1588,19 @@ def escalation_decision(
             "action": ESCALATE,
             "kind": "exhausted",
             "reason": (
-                f"{fixes} Fix-Runden verbraucht (Limit {max_rounds}) seit der letzten Eskalation, "
-                f"Verdikt am Head {head[:7]} weiter changes_requested"
+                f"{fixes} fix rounds used (limit {max_rounds}) since the last escalation, "
+                f"verdict still changes_requested at head {head[:7]}"
             ),
         }
-    return {"action": CONTINUE, "reason": f"Verdikt changes_requested, {fixes} Fix-Runde(n), kein Stillstand"}
+    return {"action": CONTINUE, "reason": f"verdict changes_requested, {fixes} fix round(s), no stall"}
 
 
 def escalation_comment(kind: str, why: str) -> str:
     """Text of the escalation comment (visible + marker for the escalation loop)."""
     return (
-        f"**fabrikant: an einen Menschen eskaliert** (`{kind}`)\n\n{why}\n\n"
-        "Review, Reply und Merge pausieren, bis die Frage in fabrikant beantwortet ist "
-        "(Freigabe-Inbox; ein Kommentar hier beantwortet sie nicht).\n\n"
+        f"**fabrikant: escalated to a human** (`{kind}`)\n\n{why}\n\n"
+        "Review, reply and merge are paused until the question is answered in fabrikant "
+        "(approval inbox; a comment here does not answer it).\n\n"
         f"{escalate_marker(kind)}"
     )
 
@@ -1594,12 +1615,12 @@ def escalate(
     This gives the agent no additional rights."""
     allowed = BUILDER_ESCALATION_KINDS if builder else ESCALATION_KINDS
     if kind not in allowed:
-        raise ValueError(f"unbekannte Eskalationsart {kind!r} (erlaubt: {allowed})")
+        raise ValueError(f"unknown escalation kind {kind!r} (allowed: {allowed})")
     if (provider := hosting_provider(repo)) is not None:
         return _escalate_merge_request(provider, repo, num, kind, why, human_label)
     item = _gh_json("api", f"repos/{repo}/issues/{num}")
     if has_label(item, human_label):
-        return {"escalated": False, "reason": f"Label '{human_label}' schon gesetzt"}
+        return {"escalated": False, "reason": f"Label '{human_label}' already set"}
     res = _gh_json(
         "api",
         "--method",
@@ -1623,7 +1644,7 @@ def escalation_check(
         )
     pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", "headRefOid,reviews,labels")
     if human_label and has_label(pr, human_label):
-        return {"action": CONTINUE, "reason": f"Label '{human_label}' schon gesetzt"}
+        return {"action": CONTINUE, "reason": f"Label '{human_label}' already set"}
     result = escalation_decision(
         pr.get("reviews") or [],
         fetch_paged(f"repos/{repo}/pulls/{num}/commits"),
@@ -1746,7 +1767,7 @@ def _escalate_merge_request(provider, repo: str, num: int, kind: str, why: str, 
     """`escalate` through the provider: note with marker + label on the merge request; idempotent via the label."""
     pr = provider.get_pr(repo, num)
     if human_label in pr.labels:
-        return {"escalated": False, "reason": f"Label '{human_label}' schon gesetzt"}
+        return {"escalated": False, "reason": f"Label '{human_label}' already set"}
     comment = provider.create_pr_comment(repo, num, escalation_comment(kind, why))
     provider.add_pr_labels(repo, num, [human_label])
     return {"escalated": True, "kind": kind, "url": comment.url or pr.url}
@@ -1758,7 +1779,7 @@ def _escalation_check_merge_request(
     """`escalation-check` through the provider: verdict markers from the reviewer account's notes."""
     pr = provider.get_pr(repo, num)
     if human_label and human_label in pr.labels:
-        return {"action": CONTINUE, "reason": f"Label '{human_label}' schon gesetzt"}
+        return {"action": CONTINUE, "reason": f"Label '{human_label}' already set"}
     notes = _all_pr_comments(provider, repo, num)
     reviewer = normalize_login(os.environ.get(REVIEWER_LOGIN_ENV, "").strip() or provider.authenticated_login())
     result = escalation_decision(
@@ -1870,7 +1891,7 @@ def main(argv: list[str] | None = None) -> int:
         pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", fields)
         collision = adr_collision(repo, num, pr)
         result = (
-            {"action": ACTION_WAIT, "reason": collision}
+            {"action": ACTION_WAIT, "code": collision.code, "reason": collision.reason}
             if collision
             else merge_decision(pr, reviewer_login(), len(open_threads(fetch_threads(repo, num))), args.human_label)
         )
@@ -1925,7 +1946,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         thread = thread_for_comment(fetch_threads(repo, num), args.comment_id)
         if thread is None:
-            print(f"kein Review-Thread mit Kommentar {args.comment_id}", file=sys.stderr)
+            print(f"no review thread with comment {args.comment_id}", file=sys.stderr)
             return 1
         _gh_json("api", "graphql", "-f", f"query={RESOLVE_MUTATION}", "-f", f"id={thread['id']}")
         result = {"resolved": True, "thread": thread["id"]}

@@ -721,7 +721,7 @@ def _shutdown() -> None:
         previous = _ignore_exit_signals()
         try:
             if n := procs.kill_all():
-                print(f"[fabrikant] {n} laufende Step-Prozessgruppe(n) beendet")
+                print(f"[fabrikant] terminated {n} running step process group(s)")
         finally:
             for sig, handler in previous.items():
                 if handler is not None:  # None: installed outside Python, cannot be restored

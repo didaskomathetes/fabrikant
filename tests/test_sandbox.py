@@ -648,7 +648,7 @@ def test_result_touching_private_harness_dir_is_rejected(repo, tmp_path):
     entries = f"040000 tree {harness}\t{HARNESS_PRIVATE_DIR}\n100644 blob {_blob(repo, 'x')}\ta.txt\n"
     _forge_result_head(ex, repo, entries, ex.base)
     before = _sh(repo, "git", "status", "--porcelain")
-    with pytest.raises(sandbox.SandboxError, match="Harness"):
+    with pytest.raises(sandbox.SandboxError, match="harness"):
         sandbox.apply_result(ex, str(repo))
     assert _sh(repo, "git", "status", "--porcelain") == before
     assert not (repo / HARNESS_PRIVATE_DIR).exists()
@@ -885,7 +885,7 @@ def test_result_with_symlink_is_rejected(repo):
 def test_result_with_gitlink_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-sub2", str(repo))
     _forge_result_head(ex, repo, f"160000 commit {ex.base}\tsubmod\n", ex.base)
-    with pytest.raises(sandbox.SandboxError, match="Submodul"):
+    with pytest.raises(sandbox.SandboxError, match="Submodule"):
         sandbox.apply_result(ex, str(repo))
     sandbox.discard_exchange(ex, str(repo))
 

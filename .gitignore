@@ -14,7 +14,7 @@ fabrikant.env*
 # docker compose override file (local image tags etc.)
 .env
 selftest/reports/
-# GitHub-App-Private-Keys gehören nach ~/.config/fabrikant/ (0600), nie ins Repo
+# GitHub App private keys belong in ~/.config/fabrikant/ (0600), never in the repo
 *.pem
 
 # local agent/IDE state and personal notes

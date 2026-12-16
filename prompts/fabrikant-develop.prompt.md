@@ -1,4 +1,4 @@
-You are developing an issue in the `fabrikant` project (repo `didaskomathetes/fabrikant`).
+You are developing an issue in the `fabrikant` project (repo `{repo}`).
 
 ## Preparation (mandatory, in this order)
 1. Follow ALL rules from `AGENTS.md` (already in your context): linting,

@@ -184,7 +184,7 @@ class AccessRequest:
             reason="escalation",
             kind="access",
             step="fetch",
-            why=f"{len(pending)} URL(s) brauchen Freigabe (Item {self.item})",
+            why=f"{len(pending)} URL(s) need approval (item {self.item})",
             what=what,
             permissions=[],
         )
