@@ -27,9 +27,10 @@ approval`, `PR merged`.
 - **Dashed:** possible: the step adds some required labels and the item may carry the rest, the added labels (or an
   excluded label) come from a runtime variable (`{label}`), the item's state is unknown (`edit` with
   `state: "{st}"`), or the item may carry labels from `inherit_labels`; a required label the item lacks is reachable
-  only through an added `{label}`, or through `inherit_labels` / an incomplete item that the step concretely changes
-  — a removed `{label}`, an unknown state or an unrelated step never makes a missing label present; an excluded
-  label the item may still carry
+  only through an added `{label}` — each entry substitutes to exactly one label, so wildcards and `inherit_labels`
+  together must explain every missing label the step does not add — or through `inherit_labels` / an incomplete item
+  that the step concretely changes; a removed `{label}`, an unknown state or an unrelated step never makes a missing
+  label present; an excluded label the item may still carry
   (inherited, or an unknown label of a reused item such as a PR opened again on the same branch) downgrades a solid
   edge here; a multi-trigger loop may carry the labels only some of its triggers require.
 - **Red dashed:** an `alert_route` route (no work item, run to run).

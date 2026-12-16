@@ -64,16 +64,20 @@ An edge is
   consumer for either state may fire but never for certain), or when an excluded label may still be present
   (inherited via `inherit_labels`, or an unknown label of an item this loop did not create), or when a multi-trigger
   loop may have started for a trigger whose required labels the item does not surely carry. A required label that
-  is missing is reachable only when an added `{label}` may be it, or when the item may still carry it
-  (`inherit_labels`, an incomplete item) **and** the step concretely changes something — a removed `{label}`, an
-  unknown state or an unrelated step never makes a missing label present, and an unrelated step must not re-emit
-  an inherited label (round-8 review point 1, round-9 review point 2).
+  is missing is reachable only when an added `{label}` may be it — and each added `{label}` entry substitutes to
+  exactly one label, so the missing labels the wildcards and `inherit_labels` cannot between them explain block
+  the edge — or when the item may still carry it (`inherit_labels`, an incomplete item) **and** the step
+  concretely changes something. A removed `{label}`, an unknown state or an unrelated step never makes a missing
+  label present, and an unrelated step must not re-emit an inherited label.
 
 A label step does not change the item's state: the hand-off leaves it in the state an earlier step put it in, so a
 label after a close feeds closed-state consumers, not open ones. A carried state is not a change of the step itself:
 an edge needs the step to change something the consumer filters on — a new item, a required label added, an excluded
-label taken away, or a state the step changes itself (close, merge, reopen, `edit`). Labels excluded by every trigger
-of a kind are known-absent on the item the loop started for.
+label taken away, or a state the step visibly changes. A state step (close, merge, reopen, an `edit` with a state)
+changes the state only when the item is not already in that state family — closing a closed item, merging an
+already merged PR or reopening an already open one is not a visible change and starts nothing; an item whose state
+the loop never saw (one it did not start or create) is tracked as state-unknown, so its state steps are changes.
+Labels excluded by every trigger of a kind are known-absent on the item the loop started for.
 
 An edge is never drawn when an excluded label is known to be present or the repository differs.
 

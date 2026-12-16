@@ -235,14 +235,33 @@ def test_a_label_removed_in_an_earlier_step_stays_gone():
 
 
 def test_reopening_a_pr_feeds_an_open_pr_consumer():
+    # A manual loop's item is one the loop did not start or create: its state is unknown to the loop, so
+    # reopening it is a state change of the step (the item may have been closed) and the open-PR consumer
+    # gets a possible edge — the reopen names no labels, so the required `dev` is only possibly there.
     fmap = flowmap.build_flow_map(
         _spec(
             reopen=_manual({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "open"}),
             review=_pr_loop(["dev"]),
         )
     )
-    # The reopen names no labels, so the required `dev` is only possibly there.
     assert _handoffs(fmap) == {("reopen", "review"): "possible"}
+
+
+def test_reopening_an_item_already_open_changes_nothing():
+    # The state-change rule: a step must change the state itself to be concrete. A loop started for open
+    # items (an on_issue trigger sees open issues only) tracks its issue as open; reopening it sets the
+    # state it already is in — no visible change, no edge, even for an open-state consumer of the same
+    # item. (A closed-seeded loop's reopen does change the state and still feeds open consumers.)
+    fmap = flowmap.build_flow_map(
+        _spec(
+            keeper=_issue_loop(
+                ["dev"],
+                steps=[{"type": "issue", "action": "edit", "number": "{issue_number}", "state": "open"}],
+            ),
+            watcher=_issue_loop(["dev"]),
+        )
+    )
+    assert [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF] == []
 
 
 def test_steps_after_create_label_the_created_issue_and_emit_keeps_the_started_one():
@@ -287,7 +306,7 @@ def test_pr_labels_merge_and_closed_state():
         )
     )
     edges = _handoffs(fmap)
-    # The pr step reuses an open PR of the same head and may leave other labels on it (round-2 review point 2):
+    # The pr step reuses an open PR of the same head and may leave other labels on it:
     # the hand-off is incomplete, so it downgrades only when the consumer excludes a label we cannot rule out.
     assert edges[("develop", "review")] == "certain"  # no exclude: `dev` is surely there
     assert ("develop", "other") not in edges  # `fabrikant` is not added by the step and no exclude makes it certain
@@ -301,7 +320,7 @@ def test_pr_labels_merge_and_closed_state():
 def test_a_reused_pr_may_carry_an_excluded_label():
     # The pr step reuses an open PR of the same head and only adds labels (steps/pr.py duplicate-check):
     # the reused PR may carry an excluded label, so the edge downgrades to possible and the consumer keeps
-    # its external entry (round-2 review point 2 — false-certain edges suppress the entry, decision 3).
+    # its external entry (false-certain edges suppress the entry, decision 3).
     fmap = flowmap.build_flow_map(
         _spec(
             develop=_manual({"type": "pr", "labels": ["dev"]}),
@@ -430,7 +449,7 @@ def test_several_triggers_of_a_kind_know_only_their_common_labels():
 
 def test_a_multi_trigger_loop_may_carry_a_consumer_excluded_label():
     # The loop started for one of its two triggers, so `x` may be on the item: a consumer excluding `x`
-    # gets a possible edge, not a certain one (round-1 review: variant trigger labels stay in the picture).
+    # gets a possible edge, not a certain one (variant trigger labels stay in the picture).
     loop = {
         "triggers": [{"type": "on_issue", "labels": ["a", "x"]}, {"type": "on_issue", "labels": ["a"]}],
         "steps": [{"type": "issue", "action": "label", "labels": ["go"]}],
@@ -448,6 +467,9 @@ def test_a_multi_trigger_loop_may_carry_a_consumer_excluded_label():
 
 def test_empty_and_malformed_specs():
     assert flowmap.build_flow_map({}).to_dict() == {"project": "", "nodes": [], "edges": []}
+    # A non-mapping loops value (a list, a string) is junk like a junk loop: skipped, not an AttributeError.
+    assert flowmap.build_flow_map({"name": "p", "loops": ["junk"]}).to_dict()["nodes"] == []
+    assert flowmap.build_flow_map({"name": "p", "loops": "not-a-mapping"}).to_dict()["nodes"] == []
     fmap = flowmap.build_flow_map(_spec(bad="not a loop", ok={"steps": None, "triggers": None}))
     assert list(fmap.nodes) == ["loop:ok"]
     # A junk trigger is skipped like a junk loop or step — it must not turn the viewer route into a 500.
@@ -658,8 +680,9 @@ def test_a_states_list_spanning_open_and_closed_seeds_an_unknown_state():
 
 
 def test_the_handoff_serialisation_carries_the_state_semantics():
-    # Round-6 review point 2: to_dict must carry state_changed/state_unknown so the renderer can tell a
-    # reopen and a may-close-or-reopen edit from a no-op label step.
+    # to_dict must carry state_changed/state_unknown so the renderer can tell a real reopen and a
+    # may-close-or-reopen edit from a no-op label step. The reopen is on a closed-seeded item (a reopen
+    # of an item already open is not a visible state change and carries state_changed=False).
     fmap = flowmap.build_flow_map(
         _spec(
             editor=_pr_loop(
@@ -668,16 +691,18 @@ def test_the_handoff_serialisation_carries_the_state_semantics():
             ),
             reopen=_pr_loop(
                 ["dev"],
+                states=["closed"],
                 steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "open"}],
             ),
             archive=_pr_loop(["dev"], states=["closed"]),
         )
     )
     data = fmap.to_dict()
-    by_id = {n["id"]: n for n in data["nodes"]}
-    editor = [h for s in by_id["loop:editor"]["steps"] for h in s["handoffs"]]
+    nodes = {n["id"]: n for n in data["nodes"]}
+    assert "loop:editor" in nodes and "loop:reopen" in nodes
+    editor = [h for s in nodes["loop:editor"]["steps"] for h in s["handoffs"]]
     assert editor and all(h["state_unknown"] and h["state_changed"] for h in editor)
-    reopened = [h for s in by_id["loop:reopen"]["steps"] for h in s["handoffs"]]
+    reopened = [h for s in nodes["loop:reopen"]["steps"] for h in s["handoffs"]]
     assert reopened and all(h["state_changed"] and not h["state_unknown"] and h["state"] == "open" for h in reopened)
 
 
@@ -795,6 +820,74 @@ def test_an_added_wildcard_may_reach_a_missing_label():
     assert _handoffs(fmap).get(("maker", "greedy")) == "possible"
 
 
+def test_one_wildcard_never_covers_two_missing_labels():
+    # Each runtime-variable entry substitutes to exactly one label, so one `{label}` entry can place at
+    # most one label: a complete item (created with exactly its labels) missing TWO required labels is
+    # not reachable through a single wildcard — no edge, however the wildcard branches down.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["{label}"]},
+            ),
+            greedy=_issue_loop(["a", "b", "c"]),
+        )
+    )
+    assert ("maker", "greedy") not in _handoffs(fmap)
+
+
+def test_a_wildcard_covers_the_missing_labels_it_can_number():
+    # The count is a budget: the wildcards plus `maybe` (inherit_labels) must explain every missing label
+    # the step does not otherwise add. One wildcard + one inherited label explains two missing labels.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {
+                    "type": "issue",
+                    "action": "create",
+                    "emit": "issue_number",
+                    "labels": ["a", "{label}"],
+                    "inherit_labels": ["b"],
+                },
+            ),
+            greedy=_issue_loop(["a", "b", "c"]),
+        )
+    )
+    # missing = {c}; the added wildcard may BE `c` (the inherited `b` is not missing).
+    assert _handoffs(fmap).get(("maker", "greedy")) == "possible"
+    # Two missing labels, one wildcard and no inheritance: not explainable, no edge.
+    two = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"], "inherit_labels": ["b"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["{label}"]},
+            ),
+            greedy=_issue_loop(["a", "b", "c", "d"]),
+        )
+    )
+    # missing = {c, d}; the single wildcard explains at most one of them, `maybe` ({b}) is not missing.
+    assert ("maker", "greedy") not in _handoffs(two)
+
+
+def test_close_then_close_emits_exactly_one_edge():
+    # A step must change the state itself to be concrete: the first close changes open -> closed, the
+    # second close sets the state the item is already in — it emits nothing.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            closer=_pr_loop(
+                ["dev"],
+                steps=[
+                    {"type": "issue", "action": "close", "number": "{pr_number}"},
+                    {"type": "issue", "action": "close", "number": "{pr_number}"},
+                ],
+            ),
+            archive=_pr_loop(["dev"], states=["closed"]),
+        )
+    )
+    steps = [e.step for e in fmap.edges if e.kind is EdgeKind.HANDOFF]
+    assert steps == [0]  # the first close only
+
+
 def test_only_the_merging_step_exits_to_the_merged_node():
     # Round-8 review point 2: since round 5 a label hand-off carries the merged state of an earlier merge.
     # The exit edge belongs to the step that MERGES (effect.op), not to every later step carrying the
@@ -820,7 +913,7 @@ def test_only_the_merging_step_exits_to_the_merged_node():
 
 
 def test_malformed_plugin_effect_shapes_are_contained(monkeypatch):
-    # Round-8 review nit 1, round-9 review point 1: a plugin Effect with a malformed field must not turn
+    # A plugin Effect with a malformed field must not turn
     # the viewer into a 500 or a wrong map — the shapes are validated strictly where the effect is
     # materialised (a plain-str op matches the StrEnum by equality but dispatches with `is`, a str labels
     # field iterates per character, a non-str element raises in the placeholder search, a non-ItemKind
@@ -842,6 +935,9 @@ def test_malformed_plugin_effect_shapes_are_contained(monkeypatch):
                 Effect(EffectOp.CREATE, cast(ItemKind, "banana"), "issue_number", ("synced",)),  # non-ItemKind
                 Effect(EffectOp.ROUTE, routes=cast(tuple, (("cat",),))),  # non-pair route
                 Effect(EffectOp.LABEL, ItemKind.ISSUE, "issue_number", labels=cast(tuple, 42)),  # non-iterable
+                # A non-list routes container raised inside the validator before the per-field check: the
+                # outer try then dropped the plugin's WHOLE return, valid siblings included.
+                Effect(EffectOp.ROUTE, routes=cast(tuple, 42)),
                 Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",)),  # the one good effect
             ],
         ),
@@ -960,7 +1056,7 @@ def test_a_broken_plugin_return_value_is_contained(monkeypatch):
 
 
 def test_entry_point_plugins_keep_their_flow_effects(monkeypatch):
-    """A ``StepPlugin`` loaded via an entry point keeps its ``flow_effects`` (round-4 review finding 2).
+    """A ``StepPlugin`` loaded via an entry point keeps its ``flow_effects``.
 
     ``load_entry_points`` re-registers the plugin's handler itself; it must forward the effect function too,
     or a packaged plugin (the documented route for schema/worktree plugins, sdk.py) silently contributes
@@ -991,7 +1087,7 @@ def test_entry_point_plugins_keep_their_flow_effects(monkeypatch):
 
 
 def test_a_raising_plugin_effect_does_not_break_the_map(monkeypatch):
-    """A plugin whose ``flow_effects`` raises is logged and skipped, never a 500 (round-4 review nit 3)."""
+    """A plugin whose ``flow_effects`` raises is logged and skipped, never a 500."""
     registry.register_step(
         "broken_sync",
         lambda ctx, step, emit: {"ok": True, "summary": ""},
@@ -1006,7 +1102,7 @@ def test_a_raising_plugin_effect_does_not_break_the_map(monkeypatch):
 
 def test_remove_then_label_keeps_the_handoff_certain():
     """The real label handler adds first and removes afterwards: a label in both lists ends removed
-    (round-4 review nit 1) — `gone` must mirror that remove-wins, or the certainty fix over-downgrades."""
+    — `gone` must mirror that remove-wins, or the certainty fix over-downgrades."""
     fmap = flowmap.build_flow_map(
         _spec(
             tidy=_issue_loop(
@@ -1024,7 +1120,7 @@ def test_remove_then_label_keeps_the_handoff_certain():
 
 
 def test_remove_then_close_keeps_the_handoff_certain():
-    """``removed_ever`` rides on every hand-off, not just the LABEL ones (round-4 review finding 1):
+    """``removed_ever`` rides on every hand-off, not just the LABEL ones:
     removing `hold` and then closing the PR feeds a closed-state consumer that excludes `hold`. The
     consumer's `dev` label comes from the loop's own trigger (the PR it runs on), as in real loops."""
     fmap = flowmap.build_flow_map(

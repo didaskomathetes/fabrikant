@@ -45,7 +45,7 @@ loops:
 """
 
 # A spec whose hand-offs come from `edit` steps: the edge/step text must carry the state semantics
-# (round-6 review point 2) — a close is not a no-op label, and the labels the step adds still show.
+# — a close is not a no-op label, and the labels the step adds still show.
 # (The runtime-variable `state: "{st}"` form is spec-invalid — validation pins state to open/closed —
 # so the browser test pins the literal close; the {st} case stays covered by the unit tests.)
 EDIT_SPEC_YAML = """\
@@ -221,9 +221,9 @@ def test_reload_redraws_a_spec_edit_that_keeps_the_counts(page, fabrikant_home):
 
 
 def test_graph_edit_round_trip_invalidates_the_flow_map(page, fabrikant_home):
-    """The advertised round trip Flow -> "edit in graph" -> save -> Flow must show the edited spec
-    (round-5 review point 1): a successful graph save invalidates the flow cache, so re-entering Flow
-    refetches instead of redrawing the pre-edit map."""
+    """The advertised round trip Flow -> "edit in graph" -> save -> Flow must show the edited spec:
+    a successful graph save invalidates the flow cache, so re-entering Flow refetches instead of
+    redrawing the pre-edit map."""
     page.goto(page.url.split("#")[0] + "#/flow/flowtest")
     _wait_drawn(page)
     assert page.evaluate("flow.cy.getElementById('loop:refine').length > 0")
