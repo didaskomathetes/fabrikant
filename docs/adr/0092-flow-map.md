@@ -1,6 +1,6 @@
 # ADR 0092: Flow map — how work items travel between a project's loops
 
-**Status:** Proposed (2026-12-15)
+**Status:** Accepted (2026-12-16, #562)
 **Relates to:** ADR 0018 (`issue` step), ADR 0010 (develop pipeline, human gate), ADR 0037 (relay), ADR 0047
 (templates), ADR 0059 (escalation), ADR 0069 (step plugins), ADR 0085 (specs as database versions)
 
