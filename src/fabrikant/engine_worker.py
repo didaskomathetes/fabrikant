@@ -439,7 +439,7 @@ def start_run(
                 actor=actor,
             )
         except Exception as e:
-            print(f"[fabrikant] Trigger-Run {name}/{lname} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Trigger run {name}/{lname} failed: {e}")
             _fail_queued_record(name, run_id, str(e), classify_exception(e))
         finally:
             claim.release()
@@ -458,7 +458,7 @@ def start_run(
         if done is not None:
             done.set()
         with contextlib.suppress(Exception):
-            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen", clear_trigger=True)
+            _fail_queued_record(name, run_id, "Worker start failed", clear_trigger=True)
         raise
     return True
 
@@ -477,7 +477,7 @@ def _claim_trigger_run_checked(
     # sat in the pool queue for a long time; the scheduler only checks when
     # queueing — otherwise all waiting triggers would still run after a pause.
     if blocked := _start_block_reason(name, lname, trigger_origin=True):
-        print(f"[fabrikant] Trigger-Run {name}/{lname} ({trigger}) discarded: {blocked}")
+        print(f"[fabrikant] Trigger run {name}/{lname} ({trigger}) discarded: {blocked}")
         return None, blocked
     # Persistent dedup at execution time (one-off events: on_issue,
     # on_slack, on_pr reconcile keys `@<sha>`/`@u<stamp>`): the work item may have sat in the
@@ -508,7 +508,7 @@ def _claim_trigger_run_checked(
         raise
     if seen:
         claim.release()
-        return None, "Trigger bereits gelaufen"
+        return None, "trigger already ran"
     return claim, None
 
 
@@ -519,7 +519,7 @@ def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) ->
     try:
         callback()
     except Exception as e:
-        print(f"[fabrikant] Trigger-Status {name}/{lname} fehlgeschlagen: {type(e).__name__}")
+        print(f"[fabrikant] Trigger status {name}/{lname} failed: {type(e).__name__}")
 
 
 def _write_queued_record(
@@ -601,12 +601,12 @@ def _start_priority_run(
                 actor=actor,
             )
         except Exception as e:
-            print(f"[fabrikant] Run {name}/{lname} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Run {name}/{lname} failed: {e}")
             _fail_queued_record(name, run_id, str(e), classify_exception(e))
 
     def on_start_error() -> None:
         if queued:
-            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen")
+            _fail_queued_record(name, run_id, "Worker start failed")
 
     def on_queued() -> None:
         nonlocal queued
@@ -784,7 +784,7 @@ def requeue_queued_runs() -> list[str]:
                     actor=run.get("started_by"),
                 )
         except RuntimeError as e:
-            print(f"[fabrikant] Requeue {run['id']} fehlgeschlagen: {e}")
+            print(f"[fabrikant] Requeue {run['id']} failed: {e}")
             continue
         started.append(run["id"])
     return started

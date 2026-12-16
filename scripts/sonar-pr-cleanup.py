@@ -83,7 +83,7 @@ def _http_json(url: str, token: str, method: str = "GET") -> dict:
 
 
 def list_project_keys(host_url: str, token: str) -> list[str]:
-    """Alle Projekt-Keys (`api/projects/search`, paginiert)."""
+    """All project keys (`api/projects/search`, paginated)."""
     keys: list[str] = []
     page = 1
     while True:

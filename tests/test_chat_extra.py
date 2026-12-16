@@ -175,12 +175,12 @@ def test_chat_resume_reject_updates_retry_chain(runs_dir, monkeypatch):
 def test_chat_resume_reject_logs_scratch_cleanup_failure(runs_dir, monkeypatch):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
 
-    monkeypatch.setattr(engine, "_cleanup_scratch", lambda _run_id, emit: emit("Scratch-Cleanup fehlgeschlagen"))
+    monkeypatch.setattr(engine, "_cleanup_scratch", lambda _run_id, emit: emit("Scratch cleanup failed"))
     out, resumed = chat._chat_resume("p", "r1", False, note="nicht jetzt")
 
     assert "abgelehnt" in out
     assert resumed is False
-    assert "Scratch-Cleanup fehlgeschlagen" in (runs_dir / "p" / "r1.log").read_text()
+    assert "Scratch cleanup failed" in (runs_dir / "p" / "r1.log").read_text()
 
 
 def test_chat_resume_approve(runs_dir, monkeypatch):

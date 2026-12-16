@@ -117,7 +117,7 @@ __all__ = [
 ]
 
 
-# ---------------------------------------------------------------- Ketten-Updates
+# ---------------------------------------------------------------- Chain updates
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,9 +157,9 @@ class RunEnd:
 
 
 class ChainAction(StrEnum):
-    NONE = "none"  # nichts schreiben
-    CREATE = "create"  # neue Kette
-    TRANSITION = "transition"  # Zustandswechsel (+ Claim-Freigabe)
+    NONE = "none"  # write nothing
+    CREATE = "create"  # new chain
+    TRANSITION = "transition"  # state change (+ claim release)
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,7 +320,7 @@ def record_run_end(project: str, record: dict, projects: Mapping[str, dict] | No
     return on_run_finished_safe(spec, project, str(record.get("loop") or ""), record)
 
 
-# ---------------------------------------------------------------- Versuche starten
+# ---------------------------------------------------------------- Starting attempts
 
 
 def _attempt_vars(
@@ -485,7 +485,7 @@ def backfill_chains(
                     )
                     summary.exhausted += 1
                     print(
-                        f"[fabrikant] Bestandsabgleich {name}/{lname} {key}: Kette exhausted "
+                        f"[fabrikant] Backfill {name}/{lname} {key}: chain exhausted "
                         f"(class {kind.value if kind else 'none'})"
                     )
     return summary
@@ -549,6 +549,6 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
     try:
         _spawn_manual(attempt)
     except RuntimeError as e:
-        attempt.abort(f"Worker-Start fehlgeschlagen: {e}")
-        raise RetryBlocked(f"Worker-Start fehlgeschlagen: {e}") from e
+        attempt.abort(f"Worker start failed: {e}")
+        raise RetryBlocked(f"Worker start failed: {e}") from e
     return run_id

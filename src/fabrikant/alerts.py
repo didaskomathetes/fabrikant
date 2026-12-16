@@ -250,7 +250,7 @@ def validate_route_step(step: dict, spec: dict, where: str) -> list[str]:
     errs = []
     for key, target in _route_targets(step):
         if target not in loops:
-            errs.append(f"{where}: alert_route {key} → unbekannter Loop {target!r}")
+            errs.append(f"{where}: alert_route {key} → unknown loop {target!r}")
     errs += _route_cycle_errors(spec)
     return errs
 

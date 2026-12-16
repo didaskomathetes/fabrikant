@@ -739,7 +739,7 @@ def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = Fals
     sha, head = request["commit_id"], pr.get("headRefOid", "")
     if sha != head:
         # Payload for an old commit: neither post nor report "done" via idempotency.
-        return {"posted": False, "stale": True, "reason": f"Marker-SHA {sha[:7]} ≠ Head {head[:7]} — neu reviewen"}
+        return {"posted": False, "stale": True, "reason": f"marker SHA {sha[:7]} ≠ head {head[:7]} — review again"}
     if already_reviewed(pr.get("reviews") or [], reviewer, head):
         return {"posted": False, "reason": f"review for {head[:7]} already exists"}
 
@@ -1406,7 +1406,7 @@ def plan_replies(
         raise ValueError(f"Draft mentions {COMMIT_PLACEHOLDER}, but this run committed nothing")
     covered = {k for d in drafts for k in d.keys}
     if dup := [k for k in covered if sum(k in d.keys for d in drafts) > 1]:
-        raise ValueError(f"keys mehrfach beantwortet: {sorted(dup)}")
+        raise ValueError(f"keys answered more than once: {sorted(dup)}")
     drafts = [replace(d, refs=ctx.valid(d.refs, f"Draft for {list(d.keys)}")) for d in drafts]
     new_followups = [d for d in drafts if d.follow_up and d.key_str not in ctx.followups]
     if len(new_followups) > followups_left:

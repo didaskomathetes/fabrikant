@@ -255,7 +255,7 @@ def test_run_entry_with_rerun_retries_only_crashes(mod, monkeypatch, tmp_path, c
     [
         ([("a", "pass"), ("b", "pass")], 0, ""),
         ([("a", "crash"), ("b", "pass")], 75, "crashed: a"),
-        ([("a", "crash"), ("b", "fail")], 1, "rot: b"),  # a real red result beats the crash
+        ([("a", "crash"), ("b", "fail")], 1, "red: b"),  # a real red result beats the crash
     ],
 )
 def test_exit_status(mod, capsys, outcomes, code, stderr):

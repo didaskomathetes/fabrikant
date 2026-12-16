@@ -84,7 +84,7 @@ class RunEndpointsMixin(HandlerBase):
             )
         except RuntimeError as e:
             # 5xx with a clear message so clients react deterministically.
-            return RunStartResult({"error": f"Worker-Start fehlgeschlagen: {e}"}, 500)
+            return RunStartResult({"error": f"Worker start failed: {e}"}, 500)
         payload = {"started": not queued, "queued": queued, "project": name, "loop": lname, "run_id": run_id}
         return RunStartResult(payload, 202 if queued else 200)
 

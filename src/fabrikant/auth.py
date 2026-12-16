@@ -266,7 +266,7 @@ def session_principal(sid: str | None) -> Principal | None:
 
 
 def logout(sid: str | None) -> None:
-    """Session beenden (idempotent)."""
+    """End the session (idempotent)."""
     with _sessions_lock, contextlib.suppress(KeyError):
         del _sessions[sid or ""]
 

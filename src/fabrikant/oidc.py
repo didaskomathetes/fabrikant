@@ -54,7 +54,7 @@ class NoRoleError(OidcError):
 
 @dataclass(frozen=True)
 class OidcConfig:
-    """OIDC-Konfiguration (``from_env``). ``role_map`` bildet IdP-Gruppen auf Fabrikant-Rollen ab."""
+    """OIDC configuration (``from_env``). ``role_map`` maps IdP groups to Fabrikant roles."""
 
     issuer: str
     client_id: str
@@ -89,7 +89,7 @@ _REQUIRED_ENV = ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ROLE_M
 
 
 def parse_role_map(spec: str) -> dict[str, str]:
-    """``"gruppe=rolle,gruppe2=rolle2"`` → Dict; unbekannte Rollen/Syntaxfehler → ``OidcError``."""
+    """``"gruppe=rolle,gruppe2=rolle2"`` → dict; unknown roles/syntax errors → ``OidcError``."""
     mapping: dict[str, str] = {}
     for part in filter(None, (p.strip() for p in spec.split(","))):
         group, sep, role = part.rpartition("=")
@@ -132,7 +132,7 @@ def _http_json(url: str, form: dict[str, str] | None = None) -> dict[str, Any]:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:  # noqa: S310  # nosec: B310 — scheme checked
             doc = json.loads(r.read())
     except (OSError, ValueError) as e:  # URLError/HTTPError are OSError
-        raise OidcError(f"IdP-Anfrage an {url} fehlgeschlagen: {e}") from e
+        raise OidcError(f"IdP request to {url} failed: {e}") from e
     if not isinstance(doc, dict):
         raise OidcError(t("oidc.idp_response_from_is_not", url=url))
     return doc
@@ -170,7 +170,7 @@ def _signing_key(jwks_uri: str, token: str) -> Any:
 
 
 def reset_caches() -> None:
-    """Discovery-/JWKS-/Login-Zustand verwerfen (Tests, Konfigurationswechsel)."""
+    """Drop discovery/JWKS/login state (tests, configuration change)."""
     with _cache_lock:
         _discovery_cache.clear()
         _jwks_clients.clear()
@@ -186,7 +186,7 @@ class _Pending:
     expires: float
 
 
-_pending: dict[str, _Pending] = {}  # state → laufender Login-Versuch
+_pending: dict[str, _Pending] = {}  # state → login attempt in flight
 _pending_lock = threading.Lock()
 
 
@@ -212,7 +212,7 @@ def clear_state_cookie() -> str:
 
 
 def begin_login(cfg: OidcConfig) -> LoginRedirect:
-    """Neuen Login-Versuch anlegen (state, nonce, PKCE); liefert Authorize-URL + ``state``."""
+    """Start a new login attempt (state, nonce, PKCE); returns the authorize URL + ``state``."""
     endpoint = discovery(cfg)["authorization_endpoint"]
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
     now = time.time()

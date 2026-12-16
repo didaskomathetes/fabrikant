@@ -168,7 +168,7 @@ def exit_status(outcomes: list[tuple[str, Outcome]]) -> int:
     if crashed:
         print(f"crashed: {', '.join(crashed)}", file=sys.stderr)
     if failed:
-        print(f"rot: {', '.join(failed)}", file=sys.stderr)
+        print(f"red: {', '.join(failed)}", file=sys.stderr)
         return EXIT_RED
     if crashed:
         return EX_TEMPFAIL

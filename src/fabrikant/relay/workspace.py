@@ -297,7 +297,7 @@ class Workspace:
         if restore:
             self.git("checkout", target, "--", *restore)
 
-    # ── Dateien ──────────────────────────────────────────────────────────────
+    # ── Files ──────────────────────────────────────────────────────────────
     def prepare(self) -> None:
         self.session.mkdir(parents=True, exist_ok=True)
         self.private.mkdir(parents=True, exist_ok=True)

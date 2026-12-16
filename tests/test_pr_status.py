@@ -1079,7 +1079,7 @@ def test_plan_replies_renders_marker_commit_and_refs(mod):
         ([{"keys": ["7-1"], "body": " "}], "without text"),
         ([{"keys": ["7-1"], "body": "x" * 7000}], "too long"),
         ([{"keys": ["7-1"], "body": "in {commit}"}], "committed nothing"),
-        ([{"keys": ["7-1"], "body": "a"}, {"keys": ["7-1"], "body": "b"}], "mehrfach"),
+        ([{"keys": ["7-1"], "body": "a"}, {"keys": ["7-1"], "body": "b"}], "more than once"),
     ],
 )
 def test_plan_replies_rejects_invalid_drafts(mod, drafts, match):
@@ -1836,3 +1836,25 @@ def test_adr_dir_matches_repo_layout_and_check_script(mod):
     assert (repo_root / mod.ADR_DIR).is_dir()
     script = (repo_root / "scripts" / "check-adr-numbers.py").read_text()
     assert f'ADR_DIR = "{mod.ADR_DIR}"' in script
+
+
+# ── Marker literals that live in more than one module must not drift apart ──
+
+
+def test_review_marker_is_defined_identically_in_script_and_step(mod):
+    """`pr-status.py` (standalone) and the `pr_review` step both read and write the verdict marker."""
+    from fabrikant.steps import pr_review
+
+    assert mod.REVIEW_MARKER_RE.pattern == pr_review.REVIEW_MARKER_RE.pattern
+    written = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD)["body"]
+    assert pr_review.REVIEW_MARKER_RE.search(written)
+    assert mod.REVIEW_MARKER_RE.search(pr_review._review_marker("approved", HEAD))
+
+
+def test_quality_marker_is_defined_identically_in_script_and_sonar_report(mod):
+    """The quality comment marker is read by `pr-status.py` and written by `scripts/quality_comment.py`."""
+    quality_comment = load_script("quality_comment.py", "quality_comment_for_marker_sync")
+
+    assert quality_comment.MARKER_RE.pattern.replace("(", "").replace(")", "") == mod.QUALITY_MARKER_RE.pattern.replace(
+        "(", ""
+    ).replace(")", "")

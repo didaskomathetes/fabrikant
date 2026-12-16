@@ -290,7 +290,7 @@ def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, capsys):
     monkeypatch.setattr(slack, "poll", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("xoxb-secret")))
     _Sched().check(_trig(poll=0), FakeSlack({}))
     out = capsys.readouterr().out
-    assert "fehlgeschlagen" in out and "xoxb-secret" not in out
+    assert "failed" in out and "xoxb-secret" not in out
 
 
 def test_invalid_ts_and_text_are_ignored(state):

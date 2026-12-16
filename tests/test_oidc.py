@@ -343,7 +343,7 @@ def test_pending_limit(idp, monkeypatch):
 
 def test_bad_code_surfaces_idp_error(idp):
     cfg, _, state = _start(idp)
-    with pytest.raises(oidc.OidcError, match="fehlgeschlagen"):
+    with pytest.raises(oidc.OidcError, match="failed"):
         oidc.complete_login(cfg, "bogus", state, state)
 
 
@@ -355,7 +355,7 @@ def test_discovery_issuer_mismatch(idp):
 
 def test_discovery_unreachable(idp, monkeypatch):
     monkeypatch.setenv("FABRIKANT_OIDC_ISSUER", "http://127.0.0.1:1")
-    with pytest.raises(oidc.OidcError, match="fehlgeschlagen"):
+    with pytest.raises(oidc.OidcError, match="failed"):
         oidc.begin_login(oidc.OidcConfig.from_env())
 
 

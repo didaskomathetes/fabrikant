@@ -301,10 +301,12 @@ loops:
         only_if:
           label: "close proposed"
         append: true
-        unless_contains: "<!-- Close-Vorschlag (auto) -->"
+        # The marker text is an identifier (idempotency key, ADR 0017): issues annotated before the
+        # rename to English carry the old German marker and may get one more proposal comment.
+        unless_contains: "<!-- Close proposal (auto) -->"
         body: |
-          <!-- Close-Vorschlag (auto) -->
-          ## Close-Vorschlag (auto)
+          <!-- Close proposal (auto) -->
+          ## Close proposal (auto)
           {close_reason}
       # Human gate only for needs approval and close proposed (ADR 0017): ready for
       # development runs through without a pause — develop is safeguarded by human_gate +

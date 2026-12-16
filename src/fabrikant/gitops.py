@@ -110,7 +110,7 @@ def project_github(spec: dict | None) -> Iterator[None]:
 
 
 def token_env_file() -> Path:
-    """Aktuelle Token-Datei: Projekt-Override → FABRIKANT_ENV_FILE → Default."""
+    """Current token file: project override → FABRIKANT_ENV_FILE → default."""
     return _current().env_file or Path(os.environ.get(ENV_FILE_VAR, DEFAULT_ENV_FILE))
 
 
@@ -243,10 +243,10 @@ def _git_remote(repo_root: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -
     token = _gh_token_safe()
     token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
     if token_env is None:
-        raise GitError(f"git {verb} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+        raise GitError(f"git {verb} failed: {_redact(p.stderr.strip())}", p.stderr)
     p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
     if p2.returncode not in ok_codes:
-        raise GitError(f"git {verb} (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+        raise GitError(f"git {verb} (token) failed: {_redact(p2.stderr.strip())}", p2.stderr)
     return p2
 
 
@@ -299,7 +299,7 @@ def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
         env=hardened_git_env(),
     )
     if p.returncode != 0:
-        raise GitError(f"git update-ref -d fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+        raise GitError(f"git update-ref -d failed: {_redact(p.stderr.strip())}", p.stderr)
     return False
 
 
@@ -391,7 +391,7 @@ def ensure_worktree(spec: dict, run_id: str) -> Path:
             )
         if p.returncode != 0:
             output = p.stderr.strip() or p.stdout.strip()
-            raise GitError(f"worktree add fehlgeschlagen: {_redact(output)}", output)
+            raise GitError(f"worktree add failed: {_redact(output)}", output)
     sub = repo.get("subpath")
     base = wt / sub if sub else wt
     if not base.is_dir():

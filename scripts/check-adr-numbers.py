@@ -222,14 +222,14 @@ def _move(old_path: str, new_path: str) -> None:
 
 
 def fix(base: str, reserved: frozenset[int] = frozenset()) -> list[tuple[str, str]]:
-    """Kollidierende neue ADRs umbenennen; liefert [(alter Pfad, neuer Pfad)].
+    """Rename colliding new ADRs; returns [(old path, new path)].
 
     `reserved`: additionally taken numbers (open PRs) that new numbers skip."""
     clashing = collisions(base)
     if not clashing:
         return []
     taken = base_numbers(base) | reserved | {_new_adr_number(p) for p in new_adrs(base) if p not in clashing}
-    renames: dict[str, tuple[int, int]] = {}  # alter Stem → (alte, neue Nummer)
+    renames: dict[str, tuple[int, int]] = {}  # old stem → (old, new number)
     moves: list[tuple[str, str]] = []
     for path in clashing:
         number = next_free(taken)

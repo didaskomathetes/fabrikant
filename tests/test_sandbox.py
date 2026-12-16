@@ -647,7 +647,7 @@ def test_result_touching_private_harness_dir_is_rejected(repo, tmp_path):
     entries = f"040000 tree {harness}\t{HARNESS_PRIVATE_DIR}\n100644 blob {_blob(repo, 'x')}\ta.txt\n"
     _forge_result_head(ex, repo, entries, ex.base)
     before = _sh(repo, "git", "status", "--porcelain")
-    with pytest.raises(sandbox.SandboxError, match="Harness"):
+    with pytest.raises(sandbox.SandboxError, match="harness"):
         sandbox.apply_result(ex, str(repo))
     assert _sh(repo, "git", "status", "--porcelain") == before
     assert not (repo / HARNESS_PRIVATE_DIR).exists()

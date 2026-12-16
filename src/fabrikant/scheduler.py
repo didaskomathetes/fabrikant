@@ -383,21 +383,21 @@ def _pr_fire_kind(
 
     - Reconcile mode: ``None`` if the trigger (with `per_head` incl.
       `head_sha`) is already in `done` — without `head_sha` every
-      ``on_pr:#N@…`` record also counts as done (ADR 0023). Otherwise ``"neu"`` (PR unknown
+      ``on_pr:#N@…`` record also counts as done (ADR 0023). Otherwise ``"new"`` (PR unknown
       and above `floor`) or ``"head <sha[:7]">`` (`per_head`) or
       ``"reconcile"`` (catch up a known PR).
     - `per_update` (`reconcile: updated`): like `per_head`, keyed per observed `updated_at`
       (``on_pr:#N@u<stamp>``, one run per snapshot, not per change); kind ``"update <updated_at>"``.
     - Event mode: ``None`` on the first poll, for an unchanged PR (state +
       change key equal) and for PRs displaced below `floor`. Otherwise
-      ``"neu"``, ``"state-wechsel <old>→<new>"`` or ``"aktualisiert"``.
+      ``"new"``, ``"state-change <old>→<new>"`` or ``"updated"``.
     """
     if reconcile:
         trigger = _pr_run_trigger(num, head_sha, updated_at, per_head=per_head, per_update=per_update)
         if trigger in done or (per_head and not head_sha and any(t.startswith(f"{trigger}@") for t in done)):
             return None
         if prev is None or (num not in prev and num > floor):
-            return "neu"
+            return "new"
         if per_head and head_sha:
             return f"head {head_sha[:7]}"
         return f"update {updated_at}" if per_update and updated_at else "reconcile"
@@ -409,10 +409,10 @@ def _pr_fire_kind(
     if old is None and num <= floor:
         return None  # displaced, already seen PR (watermark)
     if old is None:
-        return "neu"
+        return "new"
     if old[0] != state:
-        return f"state-wechsel {old[0]}→{state}"
-    return "aktualisiert"
+        return f"state-change {old[0]}→{state}"
+    return "updated"
 
 
 class Scheduler(threading.Thread):
@@ -525,7 +525,7 @@ class Scheduler(threading.Thread):
         # restart; exactly one starter per chain (atomic claim).
         try:
             retry_chains.start_due_attempts(projects)
-        except (OSError, ValueError) as e:  # z. B. defekter Ketten-Store: Trigger laufen weiter
+        except (OSError, ValueError) as e:  # e.g. a broken chain store: triggers keep running
             print(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
         self._first_tick = False
         self._warn_slow_tick(time.monotonic() - started)
@@ -656,7 +656,7 @@ class Scheduler(threading.Thread):
         for entry in schedule.pop_due(local):
             name, lname = entry["project"], entry["loop"]
             if pause.effective_state(name, lname) == pause.DISABLED:
-                print(f"[fabrikant] One-time {name}/{lname} verworfen: disabled")
+                print(f"[fabrikant] One-time {name}/{lname} discarded: disabled")
                 continue
             run_id = config.now_id() + "-" + lname
             try:
@@ -665,13 +665,13 @@ class Scheduler(threading.Thread):
                     lname,
                     "once",
                     run_id=run_id,
-                    note=f"one-time (geplant {entry['at']})" + (f": {entry['note']}" if entry.get("note") else ""),
+                    note=f"one-time (scheduled {entry['at']})" + (f": {entry['note']}" if entry.get("note") else ""),
                     actor="scheduler",
                 )
                 print(_t("scheduler.fabrikant_one_time_started", name=name, lname=lname, run_id=run_id))
             except Exception as e:
                 retry = schedule.requeue_failed(entry, local)
-                outcome = f"neuer Versuch {retry['at']}" if retry else "verworfen"
+                outcome = f"new attempt {retry['at']}" if retry else "discarded"
                 print(_t("scheduler.fabrikant_one_time_not_started", name=name, lname=lname, outcome=outcome, e=e))
 
     def _active_loops(self, name: str, spec: dict) -> list[tuple[str, list[dict]]]:
@@ -773,10 +773,10 @@ class Scheduler(threading.Thread):
         returns ``False`` on every further failed poll)."""
         status = trigger_health.auth_status(error)
         if status is None:
-            print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: {error}")
+            print(f"[fabrikant] {trigger} poll {repo} failed: {error}")
             return
         new_outage = trigger_health.record_failure(name, lname, trigger, repo, status)
-        print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: HTTP {status} (Trigger {trigger}, Repo {repo})")
+        print(f"[fabrikant] {trigger} poll {repo} failed: HTTP {status} (Trigger {trigger}, Repo {repo})")
         if new_outage:
             print(f"[fabrikant] {name} degraded: {trigger} rejected {repo} with HTTP {status}")
             self._notify_outage(spec, name, lname, trigger, repo, status)
@@ -874,7 +874,7 @@ class Scheduler(threading.Thread):
             self._poll_failed(name, lname, "on_issue", repo, spec, e)
             return
         for it in todo:
-            print(f"[fabrikant] neues Issue {repo}#{it.number}: {it.title}")
+            print(f"[fabrikant] new issue {repo}#{it.number}: {it.title}")
             # Issue content as variable (untrusted! — only marked in LLM prompts,
             # triage → deterministic mapping, no free LLM action)
             _safe_run(name, lname, f"on_issue:#{it.number}", initial_vars=issue_vars(it))
@@ -899,7 +899,7 @@ class Scheduler(threading.Thread):
         try:
             alerts = slack.poll(client, trig, path, f"{time.time():.6f}", include_pending=True, defer_seen=True)
         except Exception as e:
-            print(f"[fabrikant] on_slack Poll {name}/{lname} fehlgeschlagen: {type(e).__name__}")
+            print(f"[fabrikant] on_slack poll {name}/{lname} failed: {type(e).__name__}")
             return
         for alert in alerts:
             self._start_slack_run(name, lname, path, alert)
@@ -909,7 +909,7 @@ class Scheduler(threading.Thread):
         pending_key = (name, lname, alert.trigger)
         if pending_key in self._slack_pending:
             return
-        print(f"[fabrikant] neuer Slack-Alert {alert.channel}@{alert.ts}")
+        print(f"[fabrikant] new Slack alert {alert.channel}@{alert.ts}")
         self._slack_pending.add(pending_key)
 
         def claimed() -> None:

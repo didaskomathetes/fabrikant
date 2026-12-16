@@ -31,7 +31,7 @@ from fabrikant.steps import issue
 SPEC_PATH = Path(__file__).resolve().parent.parent / "projects" / "fabrikant.fabrikant.yaml"
 REPO = "didaskomathetes/fabrikant"
 MARKER = "<!-- Refine (auto) -->"
-CLOSE_MARKER = "<!-- Close-Vorschlag (auto) -->"
+CLOSE_MARKER = "<!-- Close proposal (auto) -->"
 CLOSE = "close proposed"
 
 
@@ -522,3 +522,12 @@ def test_sonar_pr_trigger_reconciles_per_head_and_passes_pr_ref():
     # Kein LLM-Step; erst kommentieren, dann das Gate bewerten — ein rotes Gate soll im PR landen.
     assert list(steps) == ["scan", "post", "gate"]
     assert steps["gate"]["failure_kind"] == "outcome"
+
+
+PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+
+
+def test_prompts_do_not_hardcode_the_repository():
+    """The repo comes from the spec (`{repo}`), so the same prompts serve a fork or a renamed repository."""
+    for prompt in PROMPTS.glob("fabrikant-*.md"):
+        assert "didaskomathetes/fabrikant" not in prompt.read_text(), prompt.name

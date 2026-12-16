@@ -342,7 +342,7 @@ def load_spec(path: Path, *, check_root: bool = True) -> dict:
         # so a scaffolded spec stays portable.
         data["root"] = str(root if root.is_absolute() else (config.FABRIKANT_HOME / root).resolve())
     data["_path"] = str(path)
-    expand_relay_loops(data)  # `relay:` → generierte Relay-Loops (ADR 0037), danach normal validiert
+    expand_relay_loops(data)  # `relay:` → generated relay loops (ADR 0037), validated normally afterwards
     _validate_spec(data, check_root=check_root)
     return data
 
