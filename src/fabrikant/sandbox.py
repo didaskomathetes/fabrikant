@@ -136,7 +136,9 @@ CARRY_DIRS: tuple[str, ...] = (HARNESS_DIR,)
 # Exit code of the entrypoint when the git exchange in the container fails (EX_SOFTWARE).
 EX_EXCHANGE = 70
 
-_REF_PREFIX = "refs/fabrikant/sandbox/"
+#: fabrikant's own ref namespace: synthetic history (exchange, checkpoints), not the host's real history (#581)
+_REF_NAMESPACE = "refs/fabrikant/"
+_REF_PREFIX = _REF_NAMESPACE + "sandbox/"
 # Remote-tracking refs that `prepare_exchange(extra_refs=…)` adds to the bundle (e.g. `origin/main` as
 # the diff base of test steps); the entrypoint fetches them into the clone when present. They travel
 # shallow like the base (#148): rebuilt above the boundary at their merge-base with the state, so
@@ -783,12 +785,31 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
             raise SandboxError(f"Ergebnis abgewiesen: {kind} {path!r} (Modus {mode})")
 
 
+def _result_history_is_sound(ex: Exchange, workdir: str) -> bool:
+    """Whether the fetched result's history is sound: it descends from the base commit, or (#581)
+    it is anchored in the host's real history.
+
+    The agent may legally end on a branch other than the sandbox base — a PR branch or `main`
+    fetched from the remote inside the container (reply-pr protocol). Such a result does not
+    descend from the synthetic shallow base, but every commit it adds sits on history the host
+    already has. A history rewrite (amending the base, forging a result) does not: the shallow
+    base and the graft boundary are parentless, so a rewrite always brings a new root commit
+    that no real host ref reaches (the exchange's own synthetic `refs/fabrikant/` refs do not
+    count). The applied change is always the host-computed diff base → result tree."""
+    if _run_git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref).returncode == 0:
+        return True
+    new_roots = _git(
+        workdir, "rev-list", "--max-parents=0", ex.result_ref, "--not", f"--exclude={_REF_NAMESPACE}*", "--all"
+    ).stdout.split()
+    return not new_roots
+
+
 def apply_result(ex: Exchange, workdir: str) -> bool:
     """Take over the container's result bundle into the worktree. False = no result.
 
     Raises:
-        SandboxError: bundle invalid/not a regular file, result does not descend from the
-            base commit, unsafe path or the diff cannot be applied."""
+        SandboxError: bundle invalid/not a regular file, result history unsound (see
+            :func:`_result_history_is_sound`), unsafe path or the diff cannot be applied."""
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
@@ -810,10 +831,8 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
         str(bundle),
         f"+HEAD:{ex.result_ref}",
     )
-    try:
-        _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
-    except SandboxError:
-        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
+    if not _result_history_is_sound(ex, workdir):
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True)
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))

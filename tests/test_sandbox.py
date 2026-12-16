@@ -692,6 +692,90 @@ def test_descend_rejection_is_retryable(repo):
     sandbox.discard_exchange(ex, str(repo))
 
 
+def _container_clone(ex: sandbox.Exchange, repo: Path, tmp_path: Path) -> Path:
+    """A container-like clone (#581): the exchange base as `fabrikant-base`/`work`, plus the
+    remote's real history (`origin`, as after `git fetch origin` inside the sandbox)."""
+    clone = tmp_path / "container"
+    _sh(tmp_path, "git", "clone", "-q", str(repo), str(clone))
+    _sh(clone, "git", "config", "user.name", "agent")
+    _sh(clone, "git", "config", "user.email", "agent@x")
+    _sh(clone, "git", "fetch", "-q", str(repo), f"+{ex.ref}:refs/heads/fabrikant-base")
+    _sh(clone, "git", "checkout", "-q", "-b", "work", "fabrikant-base")
+    return clone
+
+
+def _bundle_container_result(ex: sandbox.Exchange, clone: Path) -> None:
+    """The entrypoint's result step: commit everything, bundle `fabrikant-base..HEAD`."""
+    _sh(clone, "git", "add", "-A")
+    _sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "fabrikant-sandbox: Ergebnis")
+    _sh(clone, "git", "bundle", "create", "-q", str(ex.result_bundle), "fabrikant-base..HEAD")
+
+
+@pytest.mark.parametrize("remote_only", [False, True])
+def test_result_on_checked_out_pr_branch_is_accepted(repo, tmp_path, remote_only):
+    """#581: the agent checks out the PR branch inside the sandbox and commits on it — the
+    result does not descend from the shallow base but from the real history, so it is accepted
+    and the host worktree gets the result tree. `remote_only`: the PR branch head is unknown to
+    the host (fetched from GitHub in the container); its history still meets the host's."""
+    _sh(repo, "git", "checkout", "-q", "-b", "feat/x")
+    (repo / "pr.txt").write_text("pr\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "pr work")
+    _sh(repo, "git", "checkout", "-q", "main")
+    ex = sandbox.prepare_exchange("sid-pr", str(repo))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        _sh(clone, "git", "checkout", "-q", "-b", "feat/x", "origin/feat/x")
+        if remote_only:
+            _sh(repo, "git", "branch", "-q", "-D", "feat/x")
+            _sh(repo, "git", "reflog", "expire", "--expire=now", "--all")
+            _sh(repo, "git", "gc", "-q", "--prune=now")
+        (clone / "fix.txt").write_text("fix\n")
+        _sh(clone, "git", "add", "-A")
+        _sh(clone, "git", "commit", "-q", "-m", "fix(x): review fix")
+        _bundle_container_result(ex, clone)
+        assert sandbox.apply_result(ex, str(repo)) is True
+        assert (repo / "fix.txt").read_text() == "fix\n"
+        assert (repo / "pr.txt").read_text() == "pr\n"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_result_ending_on_fresh_main_is_accepted(repo, tmp_path):
+    """#581: the reply-pr protocol ends with `git checkout main` — a clean main tracking
+    origin/main is a legal end state, not a history rewrite."""
+    (repo / "a.txt").write_text("lokal\n")  # uncommitted worktree change → base tree ≠ main
+    ex = sandbox.prepare_exchange("sid-main", str(repo))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        _sh(clone, "git", "checkout", "-q", "main")
+        _bundle_container_result(ex, clone)
+        assert sandbox.apply_result(ex, str(repo)) is True
+        assert (repo / "a.txt").read_text() == "eins\n"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_amend_of_grafted_base_is_rejected(tmp_path):
+    """#581: the relaxed check must not accept a rewrite of a grafted (non-root) base — the
+    rebuilt chain ends in the parentless graft boundary, a root no real host ref reaches."""
+    repo = _deep_repo(tmp_path)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~2")
+    ex = sandbox.prepare_exchange("sid-graft-amend", str(repo), ("refs/remotes/origin/main",))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        (clone / "amended.txt").write_text("x\n")
+        _sh(clone, "git", "add", "-A")
+        _sh(clone, "git", "commit", "-q", "--amend", "--no-edit")
+        _sh(clone, "git", "bundle", "create", "-q", str(ex.result_bundle), "fabrikant-base..HEAD")
+        with pytest.raises(sandbox.SandboxResultRejected) as ei:
+            sandbox.apply_result(ex, str(repo))
+        assert ei.value.retryable is True
+        assert not (repo / "amended.txt").exists()
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])
 def test_reject_unsafe_paths(path):
     with pytest.raises(sandbox.SandboxError):
