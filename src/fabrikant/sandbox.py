@@ -33,8 +33,8 @@ steps the spec helpers named in their command):
      afterwards `git add -A` + commit + bundle to `/out/result.bundle` (own,
      empty exchange directory — the only writable mount).
   3. Host (`apply_result`): `git fetch` from the bundle with object check, result must
-     descend from the base commit (or from an anchor the caller named explicitly, #581 —
-     pending approval as an ADR 0054 amendment), no path with a `.git` component, then the diff computed
+     descend from the base commit (or from an anchor the caller named explicitly, #581,
+     ADR 0054 amendment 2026-12-16), no path with a `.git` component, then the diff computed
      by the host via `git apply` into the worktree — result like an agent on the
      host that does not commit. The agent's own commits are squashed in the process.
 
@@ -1024,6 +1024,11 @@ def sweep_stale_containers() -> int:
 
 
 # ── Shell steps in the sandbox (`sandboxed: true`, ADR 0054: repo code does not run on the host) ──
+
+
+def origin_branch_ref(branch: str) -> str:
+    """The host's remote-tracking ref of `branch` on `origin` (e.g. a result anchor, #581)."""
+    return f"{_REMOTE_REFS}origin/{branch}"
 
 
 def default_branch_refs(workdir: str) -> tuple[str, ...]:

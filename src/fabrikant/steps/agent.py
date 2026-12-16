@@ -13,7 +13,7 @@ from ..backends import AgentBackend, agent_backend_name, create_backend, known_b
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
-from ..context import _cap, _substitute, step_workdir
+from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..execution.port import DIAGNOSTICS_MARKER
 from ..failures import (
     ConfigError,
@@ -30,6 +30,7 @@ from ..runmodel import FailureKind
 from ..secrets import _redact
 from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
+from ..validation import validate_branch_name
 from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
 from .shell import _step_shell
 
@@ -424,6 +425,34 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
     return None
 
 
+RESULT_BRANCHES_KEY = "result_branches"
+
+
+def _apply_result_anchors(be: AgentBackend, ctx: dict, step: dict) -> str | None:
+    """`result_branches: [...]` → the isolated result may descend from these branches' heads (#581).
+
+    For a step whose prompt checks out another branch in the container (e.g. the PR branch of a reply
+    loop): each name is rendered with the run context and becomes the host ref `refs/remotes/origin/<name>`,
+    which `sandbox.prepare_exchange` pins at exchange start (ADR 0054 amendment 2026-12-16). Names that
+    stay empty or unresolved (`{var}` unknown in this run) are skipped — the base alone applies, as before.
+    Only one-shot CLI backends exchange via the sandbox; for others the key has no effect. Returns an
+    error message (invalid branch name) or None."""
+    if not isinstance(be, OneShotCliBackend):
+        return None
+    raw = step.get(RESULT_BRANCHES_KEY) or []
+    refs = []
+    for item in [raw] if isinstance(raw, str) else raw:
+        name = _substitute(str(item), ctx).strip()
+        if not name or _PLACEHOLDER_RE.search(name):
+            continue
+        try:
+            refs.append(sandbox.origin_branch_ref(validate_branch_name(name)))
+        except ValueError as e:
+            return f"{RESULT_BRANCHES_KEY}: {e}"
+    be.result_refs = tuple(refs)
+    return None
+
+
 def _detected_billing(be: AgentBackend) -> Billing:
     """Billing mode the backend derives from its auth (optional part of the port)."""
     detect = getattr(be, "billing", None)
@@ -527,7 +556,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             _t("steps.agent.backend_model_missing_step_model", backend_name=backend_name), FailureKind.ENVIRONMENT
         )
     be: AgentBackend = create_backend(backend_name, step, endpoint, model, stale_after)
-    identity_err = _apply_github_identity(be, step)
+    identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
     # Billing mode: spec `billing:` takes precedence over detection from the auth (backends without detection: unknown).
     billing = billing_for_step(step, _detected_billing(be))
     if identity_err:
