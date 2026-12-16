@@ -22,12 +22,15 @@ WEB_DIR = config.WEB_DIR
 # app.js-Sektionen in ihrer ursprünglichen Reihenfolge (panels.js enthält den Boot).
 EXPECTED_SCRIPTS = [
     "dashboard.js",
+    "cardstyle.js",
+    "flowmap.js",
     "app.js",
     "inbox.js",
     "memory.js",
     "history.js",
     "graph.js",
     "editor.js",
+    "editor-forms.js",
     "loopspec.js",
     "runview.js",
     "panels.js",
