@@ -1285,3 +1285,17 @@ def test_github_env_names_its_identity_and_the_runtime_carries_the_token_source(
     req = PodRequest.from_json(argv[-1])
     assert (req.gh_token_file, req.gh_token_key) == (str(path), KEY)
     assert "tok-1" not in " ".join(argv)
+
+
+def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, capsys):
+    path = _token_file(tmp_path, "tok-1")
+    pod = _FakePod(fail=1)
+    ref = _refresher(pod, path, interval=0.01)
+    ref.start()
+    try:
+        assert pod.uploaded.wait(5)
+    finally:
+        ref.stop()
+    assert pod.uploads[0] == (client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())
+    assert pod.tokens() == [b"tok-1"]
+    assert "exec failed" in capsys.readouterr().err

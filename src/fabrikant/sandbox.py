@@ -129,6 +129,21 @@ IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
 WORK_DIR = "/work"
+# `github_identity` (#573): the host keeps a role-only token file fresh in a directory mounted read-only here;
+# the `gh` wrapper first in PATH reads it per call, so runs > 1h outlive their 1h installation token.
+DOCKER_GH_DIR = "/fabrikant-gh"
+DOCKER_GH_TOKEN_FILE = f"{DOCKER_GH_DIR}/token"
+DOCKER_GH_BIN_DIR = f"{DOCKER_GH_DIR}/bin"
+DOCKER_GH_WRAPPER = f"{DOCKER_GH_BIN_DIR}/gh"
+DOCKER_GH_DIR_NAME = "gh"  # under Exchange.tmpdir on the host
+DOCKER_GH_WRAPPER_SCRIPT = f"""#!/bin/sh
+# fabrikant: gh with the identity token the host refreshes in {DOCKER_GH_TOKEN_FILE} (1h installation token).
+tok=$(cat {DOCKER_GH_TOKEN_FILE} 2>/dev/null)
+if [ -n "$tok" ]; then GH_TOKEN=$tok; GITHUB_TOKEN=$tok; export GH_TOKEN GITHUB_TOKEN; fi
+PATH=${{PATH#{DOCKER_GH_BIN_DIR}:}}
+export PATH
+exec gh "$@"
+"""
 # Helper scripts (relative to FABRIKANT_HOME) that specs call by host path, e.g.
 # `{fabrikant_home}/scripts/ci-matrix-pytest.py`; see `SandboxConfig.helper_scripts`.
 HELPER_SCRIPTS_DIR = "scripts"
@@ -188,6 +203,7 @@ def entrypoint_script(
     return f"""\
 set -u
 ref="$1"; shift
+if [ -x {DOCKER_GH_WRAPPER} ]; then PATH={DOCKER_GH_BIN_DIR}:$PATH; export PATH; fi
 mkdir -p {work_dir}/repo && cd {work_dir}/repo || exit {EX_EXCHANGE}
 {{ git init -q && {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
   && {_ENTRYPOINT_GIT} checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
@@ -917,6 +933,11 @@ def render_docker_cmd(
     helpers = shell.helper_files if shell else ()
     for path in dict.fromkeys(cfg.helper_scripts + helpers):
         mounts += ["-v", f"{path}:{path}:ro"]
+    from .gitops import GH_IDENTITY_VAR  # local: keeps sandbox importable without gitops at module load
+
+    if env.get(GH_IDENTITY_VAR):
+        gh_dir = Path(exchange.tmpdir) / DOCKER_GH_DIR_NAME
+        mounts += ["-v", f"{gh_dir}:{DOCKER_GH_DIR}:ro"]
     cmd: list[str] = [
         "docker",
         "run",

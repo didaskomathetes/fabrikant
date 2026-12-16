@@ -856,6 +856,7 @@ MESSAGES: dict[str, str] = {
     "execution.registry.runtime_unavailable": "sandbox runtime '{name}' cannot be loaded (missing extra?): {error}",
     "execution.registry.runtime_needs_sandbox": "sandbox runtime '{name}' is set ({runtime_var}) but the sandbox is off: set {sandbox_var}=1, or remove {runtime_var} to run on the host",
     "execution.docker.cli_missing": "sandbox runtime docker: `{cli}` is not on PATH",
+    "docker.token_refresh_failed": "fabrikant: refreshing the GitHub token in the container failed (retried): {error}",
     "k8s.settings.namespace_missing": "Kubernetes sandbox runtime: {var} is not set",
     "k8s.settings.invalid_value": "Kubernetes sandbox runtime: invalid {var}={value!r}",
     "k8s.cluster.timeout": "pod {name} did not reach the expected state within {seconds}s",

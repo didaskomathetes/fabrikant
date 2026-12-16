@@ -81,12 +81,25 @@ class TokenRefresher:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="gh-token-refresh", daemon=True)
         self._last = ""
+        self._wrapper = False
 
-    def start(self) -> None:
-        """Upload the wrapper and the current token, then start refreshing."""
+    def _upload_wrapper(self) -> None:
+        if self._wrapper:
+            return
         wrapper = manifests.GH_WRAPPER_SCRIPT.encode()
         self._pod.upload(io.BytesIO(wrapper), len(wrapper), _STORE_WRAPPER)
-        self.refresh()
+        self._wrapper = True
+
+    def start(self) -> None:
+        """Upload the wrapper and the current token best-effort, then start refreshing.
+
+        A failed initial upload is reported and retried by the thread; the command still runs on its static
+        token meanwhile (``github_identity`` must not abort the whole execution)."""
+        try:
+            self._upload_wrapper()
+            self.refresh()
+        except (cluster.ClusterError, OSError, *_UNAVAILABLE_ERRORS) as e:
+            print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
         self._thread.start()
 
     def stop(self) -> None:
@@ -106,6 +119,7 @@ class TokenRefresher:
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
             try:
+                self._upload_wrapper()
                 self.refresh()
             except (cluster.ClusterError, OSError, *_UNAVAILABLE_ERRORS) as e:
                 print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
