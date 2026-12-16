@@ -285,12 +285,12 @@ def test_scheduler_poll_interval_and_missing_token(monkeypatch):
     assert built == []
 
 
-def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, capsys):
+def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, logs):
     monkeypatch.setattr(scheduler, "_safe_run", lambda *a, **k: pytest.fail("kein Run"))
     monkeypatch.setattr(slack, "poll", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("xoxb-secret")))
     _Sched().check(_trig(poll=0), FakeSlack({}))
-    out = capsys.readouterr().out
-    assert "fehlgeschlagen" in out and "xoxb-secret" not in out
+    out = logs()
+    assert "failed" in out and "xoxb-secret" not in out
 
 
 def test_invalid_ts_and_text_are_ignored(state):

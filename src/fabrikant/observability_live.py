@@ -6,10 +6,14 @@
 - :class:`LiveRunView` — bounded per-run tail of recent events for the live run view.
 - :class:`KillSwitch` — the orchestrator kill-switch (decision 5): trusted signals only, a missing
   sample counts as a breach, hysteresis on trip and re-arm, a defined consequence, every decision
-  audited.
+  audited. :class:`OrchestratorKillSwitch` wires it into the scheduler (``FABRIKANT_KILL_SWITCH``):
+  each tick it samples the error rate of the alert tail as the trusted ``scheduler`` source and the
+  scheduler holds back new runs while it is tripped.
 
 All of them only ever see redacted events (they are pipeline sinks), so they need no redaction of
-their own. :func:`live_sinks` returns the process-wide instances to register on a run's pipeline.
+their own. :func:`live_sinks` returns the process-wide instances to register on a run's pipeline;
+:data:`PROCESS_PIPELINE` feeds warning/error process-log records into the same sinks
+(:mod:`fabrikant.logsetup`). The control plane reads them at ``/api/observability/*``.
 """
 
 from __future__ import annotations
@@ -17,14 +21,16 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from .config import KILL_SWITCH_ENV
 from .metrics import FABRIKANT_EVENTS_TOTAL, Counter
-from .observability import Event, EventSink, Level
+from .observability import Event, EventPipeline, EventSink, Level
+from .secrets import redact_cached
 
 _logger = logging.getLogger(__name__)
 
@@ -37,6 +43,16 @@ LIVE_EVENTS_PER_RUN = 100
 LIVE_RUNS = 50
 #: Event kind of one kill-switch signal sample (attributes: ``signal``, ``source``, ``healthy``).
 KILL_SWITCH_SAMPLE_KIND = "killswitch.sample"
+#: The orchestrator's own (trusted) kill-switch signal: error events in the alert tail per tick.
+SCHEDULER_SOURCE = "scheduler"
+ERROR_RATE_SIGNAL = "error_events"
+#: A scheduler tick with more error events than this is an unhealthy sample.
+KILL_SWITCH_MAX_ERRORS = 10
+#: Hysteresis of the orchestrator kill-switch, in scheduler ticks (~2 s each).
+KILL_SWITCH_TRIP_TICKS = 3
+KILL_SWITCH_REARM_TICKS = 30
+#: ``FABRIKANT_KILL_SWITCH`` value that disables the orchestrator kill-switch (the default).
+KILL_SWITCH_OFF = "off"
 
 
 class MetricsSink:
@@ -56,12 +72,16 @@ class AlertTailSink:
     def __init__(self, size: int = ALERT_TAIL_SIZE):
         self._events: deque[Event] = deque(maxlen=size)
         self._lock = threading.Lock()
+        #: Error events seen since start (monotonic; not bounded by the tail size).
+        self.errors_seen = 0
 
     def handle(self, event: Event) -> None:
         """Append warning/error events; other levels are not alerts."""
         if event.level in ALERT_LEVELS:
             with self._lock:
                 self._events.append(event)
+                if event.level is Level.ERROR:
+                    self.errors_seen += 1
 
     def tail(self, limit: int | None = None) -> list[dict[str, Any]]:
         """The newest ``limit`` alerts (all if None), oldest first."""
@@ -195,13 +215,124 @@ class KillSwitch:
         self.audit.append(decision)
         _logger.warning("kill-switch %s: %s (signal=%s, source=%s)", action, reason, signal, source)
 
+    def decisions(self) -> list[dict[str, str]]:
+        """The audit trail as JSON dicts (oldest first)."""
+        with self._lock:
+            audit = list(self.audit)
+        return [
+            {
+                "action": d.action,
+                "reason": d.reason,
+                "signal": d.signal,
+                "source": d.source,
+                "timestamp": d.timestamp.isoformat(),
+            }
+            for d in audit
+        ]
+
 
 #: Process-wide live sinks (one stream feeds them all; read by the control plane).
 METRICS_SINK = MetricsSink()
 ALERT_TAIL = AlertTailSink()
 LIVE_RUN_VIEW = LiveRunView()
+#: Pipeline of the process-log bridge (stdlib warning/error records): store-free redaction, since a
+#: store may log while it opens or migrates (ADR 0091 decision 6).
+PROCESS_PIPELINE = EventPipeline([METRICS_SINK, ALERT_TAIL], redact=redact_cached)
+
+
+class OrchestratorKillSwitch:
+    """The scheduler's kill-switch: producer, tick driver and consequence around a :class:`KillSwitch`.
+
+    :meth:`tick` (once per scheduler tick) samples the error events the alert tail saw since the
+    previous tick as the trusted ``scheduler`` source and closes the interval; a failing producer
+    leaves the interval without a sample, which counts as a breach. :attr:`blocked` is the
+    consequence: while true the scheduler starts no new runs — ``pause`` lifts once the switch
+    re-arms, ``stop`` holds until the process restarts. Every decision is in :meth:`decisions`.
+    """
+
+    def __init__(
+        self,
+        consequence: Consequence,
+        tail: AlertTailSink = ALERT_TAIL,
+        max_errors: int = KILL_SWITCH_MAX_ERRORS,
+    ):
+        policy = KillSwitchPolicy(
+            trusted_sources=frozenset({SCHEDULER_SOURCE}),
+            trip_after=KILL_SWITCH_TRIP_TICKS,
+            reset_after=KILL_SWITCH_REARM_TICKS,
+            consequence=consequence,
+        )
+        self.switch = KillSwitch(policy, on_trip=self._on_trip)
+        self._pipeline = EventPipeline([self.switch], redact=redact_cached)
+        self._tail = tail
+        self._max_errors = max_errors
+        self._last_errors = tail.errors_seen
+        self.stopped = False
+
+    def _on_trip(self, consequence: Consequence) -> None:
+        if consequence is Consequence.STOP:
+            self.stopped = True
+        _logger.error("kill-switch tripped: scheduler holds back new runs (%s)", consequence.value)
+
+    @property
+    def blocked(self) -> bool:
+        """True while the scheduler must not start new runs."""
+        return self.stopped or self.switch.tripped
+
+    def _sample(self) -> None:
+        errors = self._tail.errors_seen
+        delta, self._last_errors = errors - self._last_errors, errors
+        attributes = {"signal": ERROR_RATE_SIGNAL, "source": SCHEDULER_SOURCE, "healthy": delta <= self._max_errors}
+        self._pipeline.emit(Event(kind=KILL_SWITCH_SAMPLE_KIND, attributes={**attributes, "value": delta}))
+
+    def tick(self) -> None:
+        """Sample once and close the interval (a failing producer is a missing sample)."""
+        try:
+            self._sample()
+        except Exception:  # noqa: BLE001 - the missing sample is the signal; the tick below counts it
+            _logger.warning("kill-switch sample failed", exc_info=True)
+        self.switch.tick()
+
+    def status(self) -> dict[str, Any]:
+        """State and audit trail for the control plane."""
+        return {
+            "enabled": True,
+            "consequence": self.switch.policy.consequence.value,
+            "tripped": self.switch.tripped,
+            "blocked": self.blocked,
+            "decisions": self.switch.decisions(),
+        }
+
+
+def kill_switch_from_env(env: Mapping[str, str]) -> OrchestratorKillSwitch | None:
+    """The orchestrator kill-switch configured by ``FABRIKANT_KILL_SWITCH`` (``off`` default, ``pause``
+    or ``stop``); None when off. An unknown value is logged and keeps it off."""
+    value = env.get(KILL_SWITCH_ENV, KILL_SWITCH_OFF).strip().lower() or KILL_SWITCH_OFF
+    if value == KILL_SWITCH_OFF:
+        return None
+    try:
+        return OrchestratorKillSwitch(Consequence(value))
+    except ValueError:
+        _logger.warning("unknown %s=%r: kill-switch off", KILL_SWITCH_ENV, value)
+        return None
 
 
 def live_sinks(extra: Iterable[EventSink] = ()) -> list[EventSink]:
     """The process-wide live sinks to register on a run's pipeline (plus ``extra``)."""
     return [METRICS_SINK, ALERT_TAIL, LIVE_RUN_VIEW, *extra]
+
+
+#: The orchestrator kill-switch of this process (set by :func:`configure_kill_switch` at server start).
+_kill_switch: OrchestratorKillSwitch | None = None
+
+
+def configure_kill_switch(env: Mapping[str, str]) -> OrchestratorKillSwitch | None:
+    """Configure this process's orchestrator kill-switch from ``env`` (see :func:`kill_switch_from_env`)."""
+    global _kill_switch
+    _kill_switch = kill_switch_from_env(env)
+    return _kill_switch
+
+
+def kill_switch_status() -> dict[str, Any]:
+    """The control-plane view of the kill-switch (``enabled: false`` when off)."""
+    return _kill_switch.status() if _kill_switch is not None else {"enabled": False}

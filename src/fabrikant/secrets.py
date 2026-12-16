@@ -111,10 +111,19 @@ def _with_url_passwords(registered: list[str]) -> list[str]:
     return registered + [password for value in registered for password in _secret_values("", value)]
 
 
+#: The values of the registered sources as last queried (by :func:`_secrets`): the store-free
+#: :func:`redact_cached` masks them too, so process logs miss at most a value added since then.
+_source_snapshot: list[str] = []
+
+
 def _secrets() -> list[str]:
-    """Secret values for log/record masking: :func:`_cached_secrets` plus the registered sources."""
-    registered = [value for source in _sources for value in source()]
-    return _cached_secrets() + _with_url_passwords(registered)
+    """Secret values for log/record masking: :func:`_cached_secrets` plus the registered sources
+    (whose values are kept as the snapshot for :func:`redact_cached`)."""
+    global _source_snapshot
+    registered = _with_url_passwords([value for source in _sources for value in source()])
+    with _env_lock:
+        _source_snapshot = registered
+    return _cached_secrets() + registered
 
 
 REDACTED = "[REDACTED]"
@@ -134,9 +143,10 @@ def _redact(s: str) -> str:
 
 
 def redact_cached(s: str) -> str:
-    """``s`` with the secret values of :func:`_cached_secrets` redacted. No store I/O, so it is safe
-    inside a logging handler (a store may log mid-migration; ADR 0091 decision 6)."""
-    return _replace_secrets(s, _cached_secrets())
+    """``s`` with every known secret value redacted — :func:`_cached_secrets` plus the last snapshot
+    of the registered sources — without querying them. No store I/O, so it is safe inside a logging
+    handler (a store may log mid-migration; ADR 0091 decision 6)."""
+    return _replace_secrets(s, _cached_secrets() + _source_snapshot)
 
 
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the

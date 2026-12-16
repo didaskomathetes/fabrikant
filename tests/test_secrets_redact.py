@@ -272,3 +272,20 @@ def test_redact_event_uses_the_given_redaction():
     event = observability.Event(kind="k", message="m1", attributes={"a": ["m1"]}, state={"s": "m1"})
     out = observability.redact_event(event, lambda s: s.replace("m1", "*"))
     assert (out.message, out.attributes, out.state) == ("*", {"a": ["*"]}, {"s": "*"})
+
+
+def test_redact_cached_masks_the_last_source_snapshot_without_querying(monkeypatch):
+    """Process logs mask the registered sources' values as last seen, never querying them while formatting."""
+    calls: list[int] = []
+
+    def source():
+        calls.append(1)
+        return ["store-secret-789"]
+
+    monkeypatch.setattr(secrets, "_sources", [source])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    assert secrets.redact_cached("x store-secret-789") == "x store-secret-789"  # not seen yet
+    secrets._redact("prime")
+    assert calls == [1]
+    assert secrets.redact_cached("x store-secret-789") == f"x {secrets.REDACTED}"
+    assert calls == [1]

@@ -1,6 +1,7 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import functools
+import logging
 import os
 import shutil
 import sys
@@ -66,6 +67,20 @@ K8S_GATE_IMAGE_ENV = "FABRIKANT_TEST_K8S_GATE_IMAGE"
 # Set in the CI jobs that install a pinned helm: a missing binary fails the chart rendering tests instead of
 # skipping them.
 HELM_REQUIRED_ENV = "FABRIKANT_TEST_HELM_REQUIRED"
+
+
+@pytest.fixture
+def logs(caplog):
+    """Reader of the process log (all levels): each call returns the messages logged since the last call, one
+    per line (the operational messages of server, scheduler and runs go to module loggers, ADR 0091 decision 6)."""
+    caplog.set_level(logging.DEBUG)
+
+    def read() -> str:
+        text = "".join(record.getMessage() + "\n" for record in caplog.records)
+        caplog.clear()
+        return text
+
+    return read
 
 
 @pytest.fixture

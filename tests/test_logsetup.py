@@ -37,7 +37,7 @@ def test_text_format_level_and_idempotent(root_restore):
     logsetup.configure_logging({logsetup.LOG_LEVEL_ENV: "debug", logsetup.LOG_FORMAT_ENV: "text"}, stream=buf)
     logsetup.configure_logging({logsetup.LOG_LEVEL_ENV: "debug", logsetup.LOG_FORMAT_ENV: "text"}, stream=buf)
     ours = [h for h in root_restore.handlers if getattr(h, logsetup._HANDLER_MARK, False)]
-    assert len(ours) == 1
+    assert len(ours) == 2  # the log handler and the alert-tail bridge, not duplicated
     assert root_restore.level == logging.DEBUG
     logging.getLogger("fabrikant.y").debug("dbg")
     assert buf.getvalue().count("DEBUG fabrikant.y: dbg") == 1
@@ -94,3 +94,45 @@ def test_stderr_handler_ignores_stream_assignment():
     handler = logsetup._StderrHandler()
     handler.stream = io.StringIO()
     assert handler.stream is __import__("sys").stderr
+
+
+def test_warnings_and_errors_reach_the_alert_tail(monkeypatch, root_restore):
+    from fabrikant import observability_live as live
+    from fabrikant.observability import EventPipeline
+
+    tail = live.AlertTailSink()
+    monkeypatch.setattr(logsetup, "PROCESS_PIPELINE", EventPipeline([tail], redact=lambda s: s.replace("pw1", "*")))
+    logsetup.configure_logging({}, stream=io.StringIO())
+    logging.getLogger("fabrikant.a").info("routine")
+    logging.getLogger("fabrikant.a").error("broken pw1")
+    assert [(a["message"], a["kind"]) for a in tail.tail()] == [("broken *", logsetup.PROCESS_LOG_KIND)]
+
+
+def test_bridge_drops_reentry_and_never_raises():
+    from fabrikant.observability import EventPipeline
+
+    class Logging:
+        def handle(self, event):
+            logging.getLogger("fabrikant.sink").warning("sink logs while handling")
+            seen.append(event.message)
+
+    seen: list[str] = []
+    bridge = logsetup.PipelineBridgeHandler(EventPipeline([Logging()]))
+    logger = logging.getLogger("fabrikant.bridge_test")
+    logger.addHandler(bridge)
+    logger.propagate = False
+    try:
+        logger.warning("outer")
+    finally:
+        logger.removeHandler(bridge)
+        logger.propagate = True
+    assert seen == ["outer"]
+
+    class Broken:
+        def emit(self, _event):
+            raise RuntimeError("pipeline down")
+
+    broken = logsetup.PipelineBridgeHandler(Broken())  # type: ignore[arg-type]
+    broken.handleError = lambda record: seen.append("handled")  # type: ignore[method-assign]
+    broken.emit(logging.LogRecord("n", logging.ERROR, "p", 1, "m", None, None))
+    assert seen[-1] == "handled"

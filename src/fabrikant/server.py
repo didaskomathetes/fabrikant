@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import signal
 import urllib.parse
@@ -15,6 +16,7 @@ from . import (
     alerts,
     auth,
     config,
+    observability_live,
     oidc,
     procs,
     retry_chains,
@@ -52,6 +54,8 @@ from .server_endpoints_decisions import DecisionEndpointsMixin
 from .server_endpoints_projects import ProjectEndpointsMixin
 from .server_endpoints_runs import RunEndpointsMixin
 from .steps.escalation import migrate_waiting_runs
+
+_logger = logging.getLogger(__name__)
 
 DECISIONS_PATH = "/api/decision-requests"
 MEMORIES_PATH = "/api/memories"
@@ -360,6 +364,13 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         "GET",
+        "/api/run/<id>/live",
+        _H._run_live,
+        "Live run view: the recent pipeline events of a run in this process (bounded, redacted, oldest first; "
+        "empty for a run not seen since the server started) (ADR 0091)",
+    ),
+    Route(
+        "GET",
         "/api/run/<id>/events",
         _H._run_events,
         "Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON "
@@ -575,6 +586,21 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         "GET",
+        "/api/observability/alerts",
+        _H._get_alerts,
+        "Alert tail: the newest warning/error events of this process (run-log lines and process log), "
+        "redacted, oldest first; `limit` caps the count (ADR 0091)",
+        query="limit=",
+    ),
+    Route(
+        "GET",
+        "/api/observability/kill-switch",
+        _H._get_kill_switch,
+        "Orchestrator kill-switch (`FABRIKANT_KILL_SWITCH`): `enabled`, `consequence`, `tripped`, `blocked` "
+        "and the audited `decisions` (ADR 0091)",
+    ),
+    Route(
+        "GET",
         "/api/metrics",
         _H._get_metrics,
         "Prometheus text format: server metrics, KPIs, per-step durations, agent-backend and egress "
@@ -619,12 +645,12 @@ def _check_sandbox_runtime() -> None:
     try:
         runtime = create_runtime()
     except sandbox.SandboxError as e:
-        print(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
+        _logger.warning(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
         return
     if problem := runtime.diagnose():
-        print(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
+        _logger.warning(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
     if n := runtime.sweep():
-        print(f"[fabrikant] removed {n} orphaned sandbox executions")
+        _logger.info("removed %s orphaned sandbox executions", n)
 
 
 def _pending_spec_changes():
@@ -637,11 +663,11 @@ def _migrate_spec_proposals() -> None:
     try:
         for done in spec_proposals.migrate_pending():
             if done.request_id:
-                print(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
+                _logger.info(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
             else:
-                print(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
+                _logger.warning(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
     except DecisionError as e:  # a store failure: the proposals wait for the next start
-        print(t("server.proposals_not_migrated", error=e))
+        _logger.warning(t("server.proposals_not_migrated", error=e))
 
 
 def serve(port: int | None = None, host: str | None = None):
@@ -661,34 +687,41 @@ def serve(port: int | None = None, host: str | None = None):
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
-        print(warning)
+        _logger.warning(warning)
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]
-        print(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
+        _logger.info(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
     for wt in cleanup_orphaned_worktrees():  # Reste gecrashter Runs (ADR 0028)
-        print(f"[fabrikant] removed orphaned worktree: {wt}")
+        _logger.info("removed orphaned worktree: %s", wt)
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
     for rid in migrate_waiting_runs():  # ADR 0078 stage 2: open escalation runs wait on a human_input request
-        print(t("server.escalation_migrated", run_id=rid))
+        _logger.info(t("server.escalation_migrated", run_id=rid))
     _migrate_spec_proposals()  # ADR 0078 stage 3: the old JSON proposals become spec_change requests
     for rid in step_run.migrate_waiting_runs():  # ADR 0078 stage 2: open run gates wait on a step_run request
-        print(t("server.gate_migrated", run_id=rid))
+        _logger.info(t("server.gate_migrated", run_id=rid))
     set_decision_waker(wake_waiting_run)  # a gate decided while its run was still pausing is woken after the pause
     start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
-        print(t("server.approval_still_waiting", run_id=rid))
+        _logger.info(t("server.approval_still_waiting", run_id=rid))
     for rid in requeue_queued_runs():
-        print(t("server.queued_still_waiting", run_id=rid))
-    sched = Scheduler()
+        _logger.info(t("server.queued_still_waiting", run_id=rid))
+    sched = Scheduler(observability_live.configure_kill_switch(os.environ))  # FABRIKANT_KILL_SWITCH
     sched.start()
     workers = config.configured_workers()
-    print(
-        f"fabrikant: http://{host}:{port}  (Auth: {auth.mode()}, Specs: {config.PROJECTS_DIR} (+ FABRIKANT_PROJECTS_PATH, registrierte Zielrepos), Runs: {config.RUNS_DIR}, Workers: {workers})"
+    _logger.info(
+        "fabrikant: http://%s:%s  (Auth: %s, Specs: %s (+ FABRIKANT_PROJECTS_PATH, registered target repos), "
+        "Runs: %s, Workers: %s)",
+        host,
+        port,
+        auth.mode(),
+        config.PROJECTS_DIR,
+        config.RUNS_DIR,
+        workers,
     )
     try:
         with contextlib.suppress(KeyboardInterrupt):
@@ -714,7 +747,7 @@ def _shutdown() -> None:
         previous = _ignore_exit_signals()
         try:
             if n := procs.kill_all():
-                print(f"[fabrikant] {n} laufende Step-Prozessgruppe(n) beendet")
+                _logger.info("killed %s running step process group(s)", n)
         finally:
             for sig, handler in previous.items():
                 if handler is not None:  # None: installed outside Python, cannot be restored

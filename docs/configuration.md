@@ -29,6 +29,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_PROFILE` | `homelab` | Deployment profile: `homelab` or `cloud` (`--profile` wins) |
 | `FABRIKANT_LOG_LEVEL` | `INFO` | Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
+| `FABRIKANT_KILL_SWITCH` | `off` | Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back until it re-arms) or `stop` (held back until restart) |
 
 ### Server, authentication and API
 

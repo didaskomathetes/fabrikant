@@ -240,10 +240,14 @@ class EventSink(Protocol):
 
 
 class EventPipeline:
-    """Fan-out of redacted events to sinks. ``emit`` never raises because of a sink."""
+    """Fan-out of redacted events to sinks. ``emit`` never raises because of a sink.
 
-    def __init__(self, sinks: Iterable[EventSink] = ()):
+    ``redact`` replaces the value redaction of :func:`redact_event` (the process-log bridge passes the
+    store-free :func:`fabrikant.secrets.redact_cached`)."""
+
+    def __init__(self, sinks: Iterable[EventSink] = (), redact: Callable[[str], str] | None = None):
         self._sinks: list[EventSink] = list(sinks)
+        self._redact = redact
 
     def add_sink(self, sink: EventSink) -> None:
         """Register another sink; it sees every event emitted from now on."""
@@ -251,7 +255,7 @@ class EventPipeline:
 
     def emit(self, event: Event) -> Event:
         """Redact ``event`` once and deliver it to every sink; returns the redacted event."""
-        redacted = redact_event(event)
+        redacted = redact_event(event, self._redact)
         for sink in self._sinks:
             try:
                 sink.handle(redacted)

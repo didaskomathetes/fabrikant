@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 import threading
 import time
@@ -42,6 +43,8 @@ from .steps.notify import ChannelResult, alert_summary
 
 if TYPE_CHECKING:  # pragma: no cover
     from .copilot.scope import ChatScope
+
+_logger = logging.getLogger(__name__)
 
 _CHAT_MAX_TOKENS = 8000
 # Config hint for the copilot (details: docstring of `llm`). CLI providers
@@ -193,14 +196,14 @@ def _start_resume_worker(project: str, run: dict) -> bool:
             # (otherwise requeue_approved_runs would schedule it again on every start)
             # and discard() allows approving again.
             if blocked := pause.manual_block_reason(project, run["loop"]):
-                print(f"[fabrikant] Resume {run_id} verworfen: {blocked}")
+                _logger.warning("resume of %s dropped: %s", run_id, blocked)
                 _revoke_approval(project, run_id)
                 return
             current = get_run(run_id, project)
             if current and current["status"] == "needs_approval":
                 run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope)
         except Exception as e:
-            print(f"[fabrikant] Resume {run_id} fehlgeschlagen: {e}")
+            _logger.warning("resume of %s failed: %s", run_id, e)
         finally:
             discard()
 
@@ -413,7 +416,7 @@ def wake_waiting_run(req: DecisionRequest) -> None:
             _rewake[req.run_id] = req
             return
     if not _start_resume_worker(req.project, run):
-        print(t("chat.wake_not_started", run_id=req.run_id, id=req.id))
+        _logger.warning(t("chat.wake_not_started", run_id=req.run_id, id=req.id))
 
 
 def runs_waiting_on_decided(project: str | None = None, loop: str | None = None) -> list[tuple[dict, DecisionRequest]]:
@@ -457,12 +460,12 @@ def recover_decisions() -> list[str]:
     :func:`fabrikant.decisions.service.recover`). Returns the request ids."""
 
     def settled(req: DecisionRequest) -> None:
-        print(t("server.decision_recovered", id=req.id))
+        _logger.info(t("server.decision_recovered", id=req.id))
 
     try:
         return [req.id for req in decisions.recover(wake=wake_waiting_run, on_settled=settled)]
     except Exception as e:  # noqa: BLE001 — a background thread: report, the next start tries again
-        print(t("server.decision_recovery_failed", error=e))
+        _logger.warning(t("server.decision_recovery_failed", error=e))
         return []
 
 

@@ -1238,3 +1238,29 @@ def test_spec_file_stays_inside_the_projects_directory(fabrikant_url, fabrikant_
     (fabrikant_home / "outside.fabrikant.yaml").write_text("name: outside\n")
     assert _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")[0] == 200
     assert _get(f"{fabrikant_url}/api/projects/../outside/spec.yaml")[0] == 404
+
+
+def test_observability_endpoints_read_the_live_sinks(fabrikant_url, monkeypatch):
+    """Alert tail, live run view and kill-switch status are consumable from the control plane (ADR 0091)."""
+    from fabrikant import observability_live as live
+    from fabrikant.observability import Correlation, Level, log_event
+
+    monkeypatch.setattr(live, "ALERT_TAIL", live.AlertTailSink())
+    monkeypatch.setattr(live, "LIVE_RUN_VIEW", live.LiveRunView())
+    sinks = [live.ALERT_TAIL, live.LIVE_RUN_VIEW]
+    for level in (Level.INFO, Level.ERROR):
+        event = log_event(f"line {level.value}", Correlation(project="p", run_id="r1"), level)
+        for sink in sinks:
+            sink.handle(event)
+    status, body, _ = _get(f"{fabrikant_url}/api/observability/alerts?limit=5")
+    assert status == 200 and [a["message"] for a in json.loads(body)["alerts"]] == ["line error"]
+    status, body, _ = _get(f"{fabrikant_url}/api/observability/alerts?limit=x")  # ignored
+    assert status == 200 and len(json.loads(body)["alerts"]) == 1
+    status, body, _ = _get(f"{fabrikant_url}/api/run/r1/live")
+    assert status == 200 and [e["message"] for e in json.loads(body)["events"]] == ["line info", "line error"]
+    monkeypatch.setattr(live, "_kill_switch", None)
+    status, body, _ = _get(f"{fabrikant_url}/api/observability/kill-switch")
+    assert status == 200 and json.loads(body) == {"enabled": False}
+    live.configure_kill_switch({live.KILL_SWITCH_ENV: "pause"})
+    status, body, _ = _get(f"{fabrikant_url}/api/observability/kill-switch")
+    assert json.loads(body)["consequence"] == "pause" and json.loads(body)["blocked"] is False

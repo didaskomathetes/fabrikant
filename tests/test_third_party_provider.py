@@ -115,12 +115,12 @@ def test_step_runs_on_old_provider(provider):
     assert provider.created == ["hello"]
 
 
-def test_on_pr_does_not_trust_unknown_origin_and_says_why(provider, started, capsys):
+def test_on_pr_does_not_trust_unknown_origin_and_says_why(provider, started, logs):
     sched = fabrikant.scheduler.Scheduler()
     _poll(sched)
     _poll(sched)
     assert started == []
-    [line] = [line for line in capsys.readouterr().out.splitlines() if "PullRequest.from_fork" in line]
+    [line] = [line for line in logs().splitlines() if "PullRequest.from_fork" in line]
     assert "OldProvider" in line and "forks: true" in line
 
 
@@ -137,11 +137,11 @@ def test_on_pr_with_forks_accepted(provider, started, reconcile):
     assert len(started) - len(first) == (0 if reconcile is True else 1)
 
 
-def test_missing_updated_at_is_reported_once(provider, started, capsys):
+def test_missing_updated_at_is_reported_once(provider, started, logs):
     sched = fabrikant.scheduler.Scheduler()
     _poll(sched, forks=True, reconcile="updated")
     _poll(sched, forks=True, reconcile="updated")
-    [line] = [line for line in capsys.readouterr().out.splitlines() if "PullRequest.updated_at" in line]
+    [line] = [line for line in logs().splitlines() if "PullRequest.updated_at" in line]
     assert "OldProvider" in line
     assert started == ["on_pr:#7@abc123"]
 

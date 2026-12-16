@@ -54,6 +54,9 @@ EXPECTED_ACCESS = {
         "GET /api/kpis/costs",
         "GET /api/kpis/dashboard",
         "GET /api/metrics",
+        "GET /api/observability/alerts",
+        "GET /api/observability/kill-switch",
+        "GET /api/run/<id>/live",
     ],
     OPER: [
         "PUT /api/projects/<name>/spec",

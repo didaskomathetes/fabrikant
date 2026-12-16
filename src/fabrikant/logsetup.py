@@ -6,6 +6,10 @@ cluster log collectors) or ``text`` (human-readable). Records pass the pipeline'
 (:func:`fabrikant.observability.redact_event`) with the store-free secret set
 (:func:`fabrikant.secrets.redact_cached`): formatting a record must never do database I/O, since a
 store logs while it opens or migrates and a lookup there would re-enter it.
+
+Warning and error records are also bridged into the event stream (:class:`PipelineBridgeHandler` →
+:data:`fabrikant.observability_live.PROCESS_PIPELINE`): they reach the alert tail and the event
+counters like any pipeline event.
 """
 
 from __future__ import annotations
@@ -14,12 +18,14 @@ import json
 import logging
 import os
 import sys
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TextIO
 
 from .config import LOG_FORMAT_ENV, LOG_LEVEL_ENV
-from .observability import Event, Level, redact_event
+from .observability import Event, EventPipeline, Level, redact_event
+from .observability_live import PROCESS_PIPELINE
 from .secrets import redact_cached
 
 FORMAT_JSON = "json"
@@ -45,22 +51,47 @@ def _event_level(levelno: int) -> Level:
     return _LEVELS.get(levelno, Level.DEBUG if levelno < logging.INFO else Level.INFO)
 
 
-def record_event(record: logging.LogRecord) -> Event:
-    """A stdlib log record as a redacted ``process.log`` event (logger name and exception text as
-    attributes)."""
+def _raw_event(record: logging.LogRecord) -> Event:
+    """A stdlib log record as an (unredacted) ``process.log`` event."""
     attributes: dict[str, str] = {"logger": record.name}
     if record.exc_info:
         attributes["exc"] = logging.Formatter().formatException(record.exc_info)
-    return redact_event(
-        Event(
-            kind=PROCESS_LOG_KIND,
-            message=record.getMessage(),
-            level=_event_level(record.levelno),
-            attributes=attributes,
-            timestamp=datetime.fromtimestamp(record.created, UTC),
-        ),
-        redact_cached,
+    return Event(
+        kind=PROCESS_LOG_KIND,
+        message=record.getMessage(),
+        level=_event_level(record.levelno),
+        attributes=attributes,
+        timestamp=datetime.fromtimestamp(record.created, UTC),
     )
+
+
+def record_event(record: logging.LogRecord) -> Event:
+    """A stdlib log record as a redacted ``process.log`` event (logger name and exception text as
+    attributes)."""
+    return redact_event(_raw_event(record), redact_cached)
+
+
+class PipelineBridgeHandler(logging.Handler):
+    """Emits warning/error records into an event pipeline (the alert tail of the running process).
+
+    Re-entry is dropped: a sink failure is itself logged as a warning, which must not loop back."""
+
+    def __init__(self, pipeline: EventPipeline | None = None, level: int = logging.WARNING):
+        super().__init__(level)
+        self._pipeline = PROCESS_PIPELINE if pipeline is None else pipeline
+        self._local = threading.local()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Forward the record as a ``process.log`` event (the pipeline redacts it, store-free)."""
+        if getattr(self._local, "active", False):
+            return
+        self._local.active = True
+        try:
+            self._pipeline.emit(_raw_event(record))
+        except Exception:  # noqa: BLE001 - logging must never raise into the caller
+            self.handleError(record)
+        finally:
+            self._local.active = False
 
 
 class JsonFormatter(logging.Formatter):
@@ -96,7 +127,8 @@ class _StderrHandler(logging.StreamHandler):
 
 
 def configure_logging(env: Mapping[str, str] | None = None, stream: TextIO | None = None) -> logging.Handler:
-    """Install the process log handler on the root logger (once; a repeated call replaces it).
+    """Install the process log handler and the alert-tail bridge on the root logger (once; a repeated
+    call replaces them). Returns the log handler.
 
     An unknown level or format falls back to the default instead of failing startup.
     """
@@ -106,10 +138,12 @@ def configure_logging(env: Mapping[str, str] | None = None, stream: TextIO | Non
     fmt = env.get(LOG_FORMAT_ENV, FORMAT_JSON).strip().lower()
     handler = logging.StreamHandler(stream) if stream is not None else _StderrHandler()
     handler.setFormatter(RedactingTextFormatter(TEXT_FORMAT) if fmt == FORMAT_TEXT else JsonFormatter())
-    setattr(handler, _HANDLER_MARK, True)
+    bridge = PipelineBridgeHandler()
     root = logging.getLogger()
     for old in [h for h in root.handlers if getattr(h, _HANDLER_MARK, False)]:
         root.removeHandler(old)
-    root.addHandler(handler)
+    for new in (handler, bridge):
+        setattr(new, _HANDLER_MARK, True)
+        root.addHandler(new)
     root.setLevel(level)
     return handler

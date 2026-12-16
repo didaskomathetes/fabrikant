@@ -110,3 +110,50 @@ def test_kill_switch_missing_samples_count_as_breach():
 def test_kill_switch_policy_rejects_zero_thresholds(trip, reset):
     with pytest.raises(ValueError):
         live.KillSwitchPolicy(trusted_sources=frozenset(), trip_after=trip, reset_after=reset)
+
+
+def _errors(tail: live.AlertTailSink, n: int) -> None:
+    for _ in range(n):
+        tail.handle(Event(kind="log", level=Level.ERROR))
+
+
+def test_orchestrator_kill_switch_pauses_on_error_rate_and_rearms(monkeypatch):
+    monkeypatch.setattr(live, "KILL_SWITCH_REARM_TICKS", 2)
+    tail = live.AlertTailSink()
+    tail.handle(Event(kind="log", level=Level.WARNING))  # warnings are not counted as errors
+    ks = live.OrchestratorKillSwitch(live.Consequence.PAUSE, tail=tail, max_errors=1)
+    for _ in range(live.KILL_SWITCH_TRIP_TICKS):
+        assert not ks.blocked
+        _errors(tail, 2)
+        ks.tick()
+    assert ks.blocked and not ks.stopped
+    ks.tick()
+    ks.tick()  # two quiet ticks re-arm (pause lifts)
+    status = ks.status()
+    assert not status["blocked"] and status["consequence"] == "pause"
+    assert [d["action"] for d in status["decisions"]] == ["pause", "rearm"]
+    assert all(d["source"] == live.SCHEDULER_SOURCE for d in status["decisions"])
+
+
+def test_orchestrator_kill_switch_stop_holds_and_failing_producer_is_a_breach(monkeypatch):
+    ks = live.OrchestratorKillSwitch(live.Consequence.STOP, tail=live.AlertTailSink())
+
+    def broken():
+        raise RuntimeError("probe down")
+
+    monkeypatch.setattr(ks, "_sample", broken)
+    for _ in range(live.KILL_SWITCH_TRIP_TICKS):
+        ks.tick()
+    assert ks.stopped and ks.blocked
+    assert "missing sample" in ks.switch.audit[-1].reason
+    ks.switch.tripped = False  # even a re-armed switch keeps a stopped scheduler blocked
+    assert ks.blocked
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("", None), ("off", None), ("bogus", None), ("pause", "pause"), (" STOP ", "stop")]
+)
+def test_kill_switch_from_env(value, expected):
+    ks = live.kill_switch_from_env({live.KILL_SWITCH_ENV: value})
+    assert (ks.switch.policy.consequence.value if ks else None) == expected
+    assert live.kill_switch_from_env({}) is None

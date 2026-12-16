@@ -28,6 +28,9 @@ class _InterruptedServer:
 
 
 class _IdleScheduler:
+    def __init__(self, *_args):
+        pass
+
     def start(self):
         pass
 
