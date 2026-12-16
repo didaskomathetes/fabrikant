@@ -81,11 +81,11 @@ def test_credential_is_neither_on_disk_nor_in_the_pod_object(monkeypatch, repo):
             lines.append(line)
         assert lines == [READY]  # nothing found on disk, env file gone, token reached the command
         settings = KubernetesRuntime().settings
-        pods = runtime_api(settings).list_namespaced_pod(
+        pods = runtime_api(settings).api.list_namespaced_pod(
             settings.namespace, label_selector=manifests.selector(settings, request.session_id)
         )
         assert len(pods.items) == 1
-        pod_json = json.dumps(runtime_api(settings).api_client.sanitize_for_serialization(pods.items[0]))
+        pod_json = json.dumps(runtime_api(settings).api.api_client.sanitize_for_serialization(pods.items[0]))
         assert SECRET not in pod_json and "CONTRACT_TOKEN" not in pod_json
     finally:
         procs.kill_group(proc)
