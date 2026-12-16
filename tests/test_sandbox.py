@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1136,3 +1137,95 @@ def test_kubernetes_runtime_needs_the_chat_proxy_for_chat():
         runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress=sandbox.EGRESS_CHAT))
     with pytest.raises(sandbox.SandboxError, match="everything"):
         runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress="everything"))
+
+
+# ---------------------------------------------------------------- github_identity token refresh in Docker (#573)
+def test_render_docker_cmd_mounts_the_identity_token_dir_read_only(tmp_path):
+    from fabrikant import gitops
+
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="r", session_id="s")
+    cmd = sandbox.render_docker_cmd(
+        _cfg(proxy_url=""), "s", ["true"], ex, {"PATH": "/usr/bin", gitops.GH_IDENTITY_VAR: "dev"}
+    )
+    mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
+    assert f"{tmp_path / sandbox.DOCKER_GH_DIR_NAME}:{sandbox.DOCKER_GH_DIR}:ro" in mounts
+
+
+def test_docker_gh_wrapper_reads_the_rotated_token_per_call(tmp_path):
+    """Two-phase run: the same long-running process sees the rotated token on its second `gh` call."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "gh").write_text('#!/bin/sh\necho "$GH_TOKEN $GITHUB_TOKEN $PATH"\n')
+    (real / "gh").chmod(0o755)
+    gh_dir = tmp_path / "gh"
+    bin_dir = gh_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    wrapper = bin_dir / "gh"
+    wrapper.write_text(sandbox.DOCKER_GH_WRAPPER_SCRIPT.replace(sandbox.DOCKER_GH_DIR, str(gh_dir)))
+    wrapper.chmod(0o755)
+    env = {"PATH": f"{bin_dir}:{real}:{os.environ['PATH']}", "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}
+
+    def call() -> list[str]:
+        return subprocess.run(["gh"], env=env, check=True, capture_output=True, text=True).stdout.split()
+
+    assert call()[:2] == ["static", "static"]  # no token file yet: the process env applies
+    token = gh_dir / "token"
+    token.write_text("tok-1")
+    first = call()
+    token.write_text("tok-2")
+    assert first[:2] == ["tok-1", "tok-1"] and call()[:2] == ["tok-2", "tok-2"]
+    assert not first[2].startswith(str(bin_dir))  # the real gh runs, never the wrapper again
+
+
+def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monkeypatch):
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+
+    stopped: list[str] = []
+    monkeypatch.setattr(sandbox, "stop_container", stopped.append)
+    source = tmp_path / "fabrikant.env"
+    source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\nGITHUB_REVIEWER_TOKEN=rev\n")
+    env = {
+        "GH_TOKEN": "tok-1",
+        "GITHUB_TOKEN": "tok-1",
+        gitops.GH_IDENTITY_VAR: "dev",
+        gitops.PROJECT_ENV_FILE_VAR: str(source),
+    }
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="r", session_id="sid")
+    ex.tmpdir.mkdir()
+    runtime = docker.DockerRuntime(refresh_interval=0.01)
+    argv = runtime.command(_cfg(proxy_url=""), "sid", ["gh", "api", "user"], ex, env)
+    gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
+    assert (gh_dir / "bin" / "gh").is_file() and (gh_dir / "token").read_text() == "tok-1"
+    assert f"{gh_dir}:{sandbox.DOCKER_GH_DIR}:ro" in argv
+    assert "rev" not in (gh_dir / "token").read_text()
+    source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-2\nGITHUB_REVIEWER_TOKEN=rev\n")
+    deadline = time.monotonic() + 5.0
+    while (gh_dir / "token").read_text() != "tok-2" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (gh_dir / "token").read_text() == "tok-2"
+    runtime.stop("sid")
+    assert stopped == ["sid"] and not gh_dir.exists()
+
+
+def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, capsys):
+    """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+
+    source = tmp_path / "fabrikant.env"
+    source.write_bytes(b"GITHUB_TOKEN=\xff\xfe\n")
+    gh_dir = tmp_path / "gh"
+    gh_dir.mkdir()
+    ref = docker.TokenRefresher(gh_dir, source, gitops.GH_TOKEN_ENV["dev"], interval=0.01)
+    ref.start()
+    try:
+        assert not (gh_dir / "token").exists()
+        assert "UnicodeDecodeError" in capsys.readouterr().err
+        source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\n")
+        deadline = time.monotonic() + 5.0
+        while not (gh_dir / "token").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (gh_dir / "token").read_text() == "tok-1"
+    finally:
+        ref.stop()

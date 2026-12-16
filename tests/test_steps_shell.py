@@ -539,6 +539,28 @@ def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
     assert "GH_TOKEN" not in calls[0]["env"] and "GITHUB_TOKEN" not in calls[0]["env"]
 
 
+def test_shell_sandboxed_passes_the_identity_marker_without_the_token_file_path(tmp_path, monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env",
+        lambda role: {
+            "GH_TOKEN": "tok",
+            "GITHUB_TOKEN": "tok",
+            gitops.GH_IDENTITY_VAR: role,
+            "FABRIKANT_ENV_FILE": "/host/project.env",
+        },
+    )
+    calls = _capture_run_shell(monkeypatch)
+    _step_shell(
+        _ctx(tmp_path), {"type": "shell", "cmd": "gh api user", "sandboxed": True, "github_identity": "dev"}, NOOP
+    )
+    env = calls[0]["env"]
+    assert env[gitops.GH_IDENTITY_VAR] == "dev"
+    assert "FABRIKANT_ENV_FILE" not in env  # agent allowlist (ADR 0050)
+
+
 def test_shell_sandboxed_without_global_switch_runs_on_host(tmp_path, monkeypatch):
     monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
     calls = _capture_run_shell(monkeypatch)

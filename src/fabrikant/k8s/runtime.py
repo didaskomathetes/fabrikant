@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from .. import config, egress
 from ..execution import exchange
+from ..gitops import token_source
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
 from . import cluster, manifests
@@ -89,6 +90,7 @@ class KubernetesRuntime:
     ) -> list[str]:
         helpers = cfg.helper_scripts + (shell.helper_files if shell else ())
         chat = cfg.egress == EGRESS_CHAT  # the k8s profile vocabulary (settings.PROFILES) has no "agent"
+        gh_token_file, gh_token_key = token_source(env)
         req = PodRequest(
             session_id=session_id,
             image=cfg.image,
@@ -105,6 +107,8 @@ class KubernetesRuntime:
             user=cfg.user,
             profile=EGRESS_CHAT if chat else "",
             mcp_url=self.settings.chat_mcp_url if chat else "",
+            gh_token_file=gh_token_file,
+            gh_token_key=gh_token_key,
         )
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 
