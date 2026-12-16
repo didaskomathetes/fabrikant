@@ -26,7 +26,7 @@ import tarfile
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import IO, Any
 
 import websocket
 from kubernetes.stream.ws_client import STDERR_CHANNEL, STDOUT_CHANNEL
@@ -118,36 +118,37 @@ def execute(
 
     The result bundle lands in ``req.out_dir``. The pod is deleted whatever happens."""
     settings = settings.with_proxy_ip()  # the pod has no DNS
-    name, ns = pod_name(req.session_id), settings.namespace
+    name = pod_name(req.session_id)
     env = env_file(req.env_keys, environ, manifests.container_env(settings, req.profile))
     if len(env) > manifests.SECRETS_VOLUME_BYTES:
         raise cluster.ClusterError(t("k8s.client.env_too_large", size=len(env), limit=manifests.SECRETS_VOLUME_BYTES))
     # Inside the exchange's private directory: removed with the exchange even when this process is killed.
     with tempfile.TemporaryDirectory(prefix="k8s-client-", dir=os.path.dirname(req.out_dir)) as tmp:
-        api = cluster.core_api(settings, tmp)
+        kube = cluster.cluster_client(settings, tmp)
+        pod = kube.pod(name, manifests.CONTAINER)
         archive = Path(tmp) / "input.tar"
         build_input(req, stdin, archive)
-        cluster.create_pod(api, ns, cast(Any, manifests.execution_pod(settings, req)))
+        kube.create_pod(manifests.execution_pod(settings, req))
         failed = True  # until the command finished successfully: capture diagnostics before deleting the pod
         try:
-            cluster.wait_pod(api, ns, name, _started, settings.startup_timeout)
+            kube.wait_pod(name, _started, settings.startup_timeout)
             with archive.open("rb") as f:
-                cluster.upload(api, ns, name, manifests.CONTAINER, f, archive.stat().st_size, _EXTRACT)
+                pod.upload(f, archive.stat().st_size, _EXTRACT)
             archive.unlink()
-            cluster.upload(api, ns, name, manifests.CONTAINER, io.BytesIO(env), len(env), _STORE_ENV)
-            code = cluster.run(api, ns, name, manifests.CONTAINER, manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+            pod.upload(io.BytesIO(env), len(env), _STORE_ENV)
+            code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
             bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
             dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
-            cluster.read_file(api, ns, name, manifests.CONTAINER, bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
+            pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
             failed = code != 0
             return code
         finally:
             if failed:
-                _emit_diagnostics(api, ns, name, sinks)
-            cluster.delete_pod(api, ns, name)
+                _emit_diagnostics(kube, name, sinks)
+            kube.delete_pod(name)
 
 
-def _emit_diagnostics(api: Any, namespace: str, name: str, sinks: dict[int, IO[bytes]]) -> None:
+def _emit_diagnostics(kube: cluster.Cluster, name: str, sinks: dict[int, IO[bytes]]) -> None:
     """Pod status onto the stderr sink before the pod is deleted (ADR 0081, #466).
 
     The sink is the caller's pipe: the lines land in the drain snapshot/`stderr_tail` and
@@ -155,7 +156,7 @@ def _emit_diagnostics(api: Any, namespace: str, name: str, sinks: dict[int, IO[b
     sink = sinks.get(STDERR_CHANNEL)
     if sink is None:
         return
-    text = cluster.pod_diagnostics(api, namespace, name)
+    text = kube.pod_diagnostics(name)
     if not text:
         return
     try:
