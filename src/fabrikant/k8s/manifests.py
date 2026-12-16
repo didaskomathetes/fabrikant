@@ -27,7 +27,7 @@ from typing import Any
 from .. import sandbox
 from . import netcheck
 from .request import PodRequest, pod_name, session_label
-from .settings import PROFILE_CHAT, K8sSettings, proxy_address
+from .settings import K8sSettings, check_profile, proxy_address
 
 PREFIX = "fabrikant.dev/"
 LABEL_INSTALLATION = f"{PREFIX}installation"
@@ -91,8 +91,11 @@ def quantity(docker_size: str) -> str:
 
 
 def component(profile: str) -> str:
-    """The component label of an execution of egress ``profile``."""
-    return CHAT_COMPONENT if profile == PROFILE_CHAT else COMPONENT
+    """The component label of an execution of egress ``profile``.
+
+    Raises:
+        ValueError: ``profile`` is not one of :data:`~fabrikant.k8s.settings.PROFILES`."""
+    return CHAT_COMPONENT if check_profile(profile) == sandbox.EGRESS_CHAT else COMPONENT
 
 
 def labels(settings: K8sSettings, session_id: str | None = None, profile: str = "") -> dict[str, str]:
@@ -178,7 +181,7 @@ def gate_container(settings: K8sSettings, req: PodRequest | None = None) -> dict
     profile = req.profile if req else ""
     host, port = proxy_address(settings.profile_proxy(profile))
     env = [{"name": netcheck.PROXY_ENV, "value": f"{host}:{port}"}]
-    if profile == PROFILE_CHAT:
+    if profile == sandbox.EGRESS_CHAT:
         step_host, step_port = proxy_address(settings.proxy_url)
         env.append({"name": netcheck.UNREACHABLE_ENV, "value": f"{step_host}:{step_port}"})
         if req and req.mcp_url:
