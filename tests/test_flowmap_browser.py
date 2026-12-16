@@ -100,7 +100,8 @@ def _ids(page, selector):
 
 
 def _tap(page, node_id):
-    page.evaluate(f"flow.cy.getElementById('{node_id}').emit('tap')")
+    # void: never return a Cytoscape object from evaluate — Playwright serializes it.
+    page.evaluate(f"void flow.cy.getElementById('{node_id}').emit('tap')")
     page.wait_for_function(f"location.hash.includes('node={node_id.replace(':', '%3A')}')", timeout=3000)
 
 
@@ -149,7 +150,7 @@ def test_flow_map_navigation(page):
     errors: list[str] = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
     chain = page.evaluate("flow.cy.edges('[kind=\"next\"]')[0].id()")
-    page.evaluate(f"flow.cy.getElementById('{chain}').emit('tap')")
+    page.evaluate(f"void flow.cy.getElementById('{chain}').emit('tap')")
     page.wait_for_timeout(100)
     assert errors == []
 
@@ -198,11 +199,11 @@ def test_flow_panels_without_a_selected_node_close(page):
     page.goto(page.url.split("#")[0] + "#/flow/flowtest")
     _wait_drawn(page)
     edge = page.evaluate("flow.cy.edges('[kind=\"handoff\"]')[0].id()")
-    page.evaluate(f"flow.cy.getElementById('{edge}').emit('tap')")
+    page.evaluate(f"void flow.cy.getElementById('{edge}').emit('tap')")
     page.wait_for_selector("#flowpanel:not(.hidden)")
     page.click("#flowpanel [data-act='flow-close']")
     page.wait_for_selector("#flowpanel.hidden", state="attached")
-    page.evaluate(f"flow.cy.getElementById('{edge}').emit('tap')")
+    page.evaluate(f"void flow.cy.getElementById('{edge}').emit('tap')")
     page.wait_for_selector("#flowpanel:not(.hidden)")
     page.keyboard.press("Escape")
     page.wait_for_selector("#flowpanel.hidden", state="attached")
