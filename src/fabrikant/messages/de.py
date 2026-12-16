@@ -1233,6 +1233,7 @@ MESSAGES: dict[str, str] = {
     "mcp.hosted_needs_auth": "der gehostete MCP-Endpunkt braucht Authentifizierung (FABRIKANT_AUTH=local oder oidc): {var} entfernen oder Authentifizierung einschalten",
     "mcp.hosted_unauthorized": "nicht autorisiert: ein gültiges API-Token als `Authorization: Bearer <token>` senden (anlegen mit `fabrikant token create <user>`)",
     "mcp.hosted_forbidden": "für Rolle {role} nicht erlaubt: {tool} (erlaubt: {allowed})",
+    "mcp.hosted_origin": "Anfragen mit Origin-Header werden abgelehnt: der gehostete MCP-Endpunkt ist nicht für Webseiten",
     "mcp.hosted_method": "der gehostete MCP-Endpunkt ist zustandslos: nur POST",
     "tokens.no_self_service_oidc": "mit OIDC-Anmeldung verwalten hier nur Admins API-Tokens; bitte einen Admin fragen, auch `fabrikant token create <user>` ist möglich",
     "tokens.unknown_user": "Benutzer '{user}' unbekannt (API-Tokens gehören Benutzern des lokalen Benutzer-Stores: `fabrikant user add`)",

@@ -13,7 +13,7 @@ from typing import Any
 
 from . import api_tokens, auth, mcp_hosted
 from .i18n import t
-from .mcp_asgi import INVALID_REQUEST, MAX_BODY_BYTES, HttpResponse, jsonrpc_error
+from .mcp_asgi import FORBIDDEN, INVALID_REQUEST, MAX_BODY_BYTES, HttpResponse, jsonrpc_error
 from .server_handler_base import HandlerBase
 
 #: Path of the token API (all methods: role ``viewer``, ownership checked per token).
@@ -35,10 +35,22 @@ class McpEndpointsMixin(HandlerBase):
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(resp.body)
 
-    def _post_mcp(self) -> None:
-        """POST /api/mcp — one JSON-RPC message (or batch) of an MCP client, with its API token."""
+    def _mcp_refused(self) -> bool:
+        """Answer a request ``/api/mcp`` does not serve at all: ``404`` when off, ``403`` with an ``Origin`` header.
+
+        No origin is valid: MCP clients are no web pages and send none, and the endpoint offers no CORS. Comparing
+        with ``Host`` (:meth:`_origin_ok`) would not do, as a DNS-rebinding page sends matching ones."""
         if not mcp_hosted.active():
             self._json({"error": t("api.unknown_route")}, 404)
+        elif self.headers.get("Origin") is not None:
+            self._send_raw(jsonrpc_error(403, FORBIDDEN, t("mcp.hosted_origin")))
+        else:
+            return False
+        return True
+
+    def _post_mcp(self) -> None:
+        """POST /api/mcp — one JSON-RPC message (or batch) of an MCP client, with its API token."""
+        if self._mcp_refused():
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -52,8 +64,7 @@ class McpEndpointsMixin(HandlerBase):
 
     def _mcp_not_allowed(self) -> None:
         """GET/DELETE /api/mcp — no server-initiated stream and no session in stateless mode: ``405``."""
-        if not mcp_hosted.active():
-            self._json({"error": t("api.unknown_route")}, 404)
+        if self._mcp_refused():
             return
         self._json({"error": t("mcp.hosted_method")}, 405, headers={"Allow": mcp_hosted.ALLOWED_METHODS})
 

@@ -308,6 +308,19 @@ def test_get_and_delete_are_405(project, url):
     assert _status(url, "DELETE") == 405
 
 
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", "", "same"])
+@pytest.mark.parametrize("method", ["POST", "GET", "DELETE"])
+def test_a_request_with_an_origin_header_is_403(project, url, origin, method):
+    """Also the server's own origin: a DNS-rebinding page sends an ``Origin`` that matches ``Host``."""
+    headers = {"Origin": url if origin == "same" else origin, "Authorization": f"Bearer {_token(auth.ADMIN)}"}
+    data = json.dumps(LIST).encode() if method == "POST" else None
+    req = urllib.request.Request(url + mcp_hosted.PATH, data=data, method=method, headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req)
+    assert e.value.code == 403
+    assert json.loads(e.value.read())["error"]["code"] == FORBIDDEN
+
+
 def test_an_oversized_body_is_413_before_it_is_read(project, url):
     conn = http.client.HTTPConnection(urlsplit(url).netloc, timeout=10)
     try:

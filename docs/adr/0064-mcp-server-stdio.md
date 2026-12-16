@@ -111,7 +111,8 @@ tools of this server over the SDK's streamable-HTTP app in stateless JSON mode, 
   the alternative "a `/mcp` route" rejected below was about the *local* profile and its unauthenticated stdio
   trust.) The route checks its own bearer credential instead of the session gate; the webhook tunnel host never
   reaches it. Opt-in with `FABRIKANT_MCP_HTTP=1`; with `FABRIKANT_AUTH=none` the server refuses to start, as
-  `auth.check_bind` does.
+  `auth.check_bind` does. A request with an `Origin` header is `403` (the transport's DNS-rebinding rule): MCP
+  clients send none, and a comparison with `Host` would not stop a rebinding page.
 - **Credential:** per-user API tokens (deferred "for later" in ADR 0030), table `api_tokens` in the store: a
   `fbk_` prefix plus 256 random bits, shown once, stored only as its SHA-256 (a high-entropy secret needs no slow
   KDF); optional expiry in days; revocation is a timestamp. Every request is authenticated (stateless), so a

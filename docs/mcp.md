@@ -125,7 +125,8 @@ decision request (ADR 0078). Every action is audited as `mcp:<user>` (`started_b
 request), and every result is masked as in the local profile.
 
 **Errors:** `401` (with `WWW-Authenticate: Bearer`) for a missing, unknown, revoked or expired token or one of a
-deleted user, or an outdated token; `403` for a tool outside the role (a name that is no tool gets the protocol's
+deleted user, or an outdated token; `403` for any request with an `Origin` header (web pages are not clients of
+this endpoint; a reverse proxy must not add one) and for a tool outside the role (a name that is no tool gets the protocol's
 own error); `405` for `GET`/`DELETE` (the endpoint is stateless: no
 server-initiated stream, no session); `413` for a body over 1 MiB.
 

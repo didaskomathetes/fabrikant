@@ -1233,6 +1233,7 @@ MESSAGES: dict[str, str] = {
     "mcp.hosted_needs_auth": "the hosted MCP endpoint needs authentication (FABRIKANT_AUTH=local or oidc): unset {var} or turn authentication on",
     "mcp.hosted_unauthorized": "unauthorized: send a valid API token as `Authorization: Bearer <token>` (create one with `fabrikant token create <user>`)",
     "mcp.hosted_forbidden": "not allowed for role {role}: {tool} (allowed: {allowed})",
+    "mcp.hosted_origin": "requests with an Origin header are refused: the hosted MCP endpoint is not for web pages",
     "mcp.hosted_method": "the hosted MCP endpoint is stateless: only POST",
     "tokens.no_self_service_oidc": "with an OIDC login only admins manage API tokens here; ask an admin, who can also use `fabrikant token create <user>`",
     "tokens.unknown_user": "user '{user}' unknown (API tokens belong to users of the local user store: `fabrikant user add`)",
