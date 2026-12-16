@@ -524,7 +524,55 @@ def test_sonar_pr_trigger_reconciles_per_head_and_passes_pr_ref():
     assert steps["gate"]["failure_kind"] == "outcome"
 
 
+def _context_names(loop: str, step: str) -> list[str]:
+    steps = {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
+    return [entry["name"] for entry in steps[step]["extra_context"]]
+
+
+def test_both_review_paths_see_acceptance_criteria_and_adr_index():
+    """Audit 2026-12-15 §1.1: develop and standalone review-pr must judge against the same criteria
+    (linked issue ACs) plus the recorded decisions (ADR index)."""
+    for loop in ("develop", "review-pr"):
+        names = _context_names(loop, "review")
+        assert {"linked_issues", "adr_index"} <= set(names), loop
+
+
+def test_adr_index_is_untrusted_context():
+    """The index lives on the PR branch, so the builder can edit it: it must not be `trusted`."""
+    for loop in ("develop", "review-pr"):
+        steps = {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
+        entry = next(e for e in steps["review"]["extra_context"] if e["name"] == "adr_index")
+        assert entry["file"] == "docs/adr/README.md"
+        assert not entry.get("trusted"), loop
+
+
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+PROMPT_FILES = sorted(PROMPTS.glob("*.md"))
+# Any `-m` option on a line that calls pytest (double/single quotes, reordered flags, `-m=...`).
+PYTEST_MARKER_OPTION = re.compile(r"\bpytest\b[^\n]*\s-m(?=[\s=\"']|$)")
+# `fabrikant/` assumed to be the package scope (backticked or plain), not e.g. `src/fabrikant/`.
+FABRIKANT_PACKAGE_SCOPE = re.compile(r"(?<![\w/])`?fabrikant/`?\s+package")
+
+
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda p: p.name)
+def test_prompts_do_not_override_the_default_pytest_marker_filter(prompt):
+    """A command-line `-m` replaces the `-m "not browser and not perf"` from addopts and would run the
+    serial wall-clock perf tier; the prompts must call plain `uv run pytest`."""
+    assert not PYTEST_MARKER_OPTION.search(prompt.read_text()), prompt.name
+
+
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda p: p.name)
+def test_prompts_do_not_assume_a_fabrikant_subpackage_checkout(prompt):
+    """The checkout root is the repo root (spec: `root = git repo root`); there is no `fabrikant/` package dir."""
+    assert not FABRIKANT_PACKAGE_SCOPE.search(prompt.read_text()), prompt.name
+
+
+def test_pr_reply_does_not_reset_the_previous_commit_on_red_checks():
+    """Lint/tests run before the commit, so `git reset --hard HEAD~1` there would drop the pushed previous commit."""
+    text = (PROMPTS / "fabrikant-pr-reply.prompt.md").read_text()
+    revert = text.split("Lint or tests red after the change?", 1)[1]
+    assert "git restore --staged --worktree ." in revert
+    assert "Never `git reset --hard HEAD~1` here" in revert
 
 
 def test_prompts_do_not_hardcode_the_repository():

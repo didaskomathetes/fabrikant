@@ -45,7 +45,8 @@ notify:
 
 # Prompt context for LLM nodes that write/review code (extra_context, README).
 # Not project-wide: worktree:false loops (refine, approval) have no AGENTS.md in the workdir.
-# Not for pure Copilot nodes (review-pr): Copilot loads AGENTS.md itself.
+# Not for the review-pr loop: its review prompt inlines the evaluation standard (the one-shot
+# backend does not read files).
 x-context:
   agents-md: &agents_md {name: agents_md, file: AGENTS.md, trusted: true}
 
@@ -376,8 +377,15 @@ loops:
       # re-runs every round (advisory, README "sonar-scan PR mode"). agents_md stays: the
       # same context also goes to the fix round (builder claude_code), which does not load
       # AGENTS.md itself.
+      # Review criteria of the standalone review-pr loop (§1.1 of the 2026-12-15 audit): the
+      # linked issue's acceptance criteria (the PR body carries `Closes #N`) and the ADR index,
+      # so the high-volume develop path can catch "contradicts a recorded decision" and unmet
+      # criteria. The issue text and the PR branch's index are untrusted data (no `trusted`):
+      # both are editable.
       review_context:
         - *agents_md
+        - {name: linked_issues, cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'}
+        - {name: adr_index, file: docs/adr/README.md}
         - {name: quality, cmd: "bash $PWD/scripts/sonar-scan.sh --pr {pr_number} --post", trusted: true, timeout: 1800}
     # Safeguard ADR numbers deterministically (ADR 0032): rename new ADRs whose number is
     # already taken on main (the new number also skips open PRs; their
@@ -552,7 +560,9 @@ loops:
     with:
       prompt_file: prompts/fabrikant-review.prompt.md
       reviewer_model: "{reviewer_model}"
-      # No review_context with AGENTS.md: Copilot loads it itself (otherwise it is doubled in the context).
+      # Default review_context of the template (linked issue + quality report + ADR index). No
+      # AGENTS.md here: the review prompt inlines the evaluation standard (the one-shot backend
+      # does not read files).
     # Auto-retry (ADR 0036): hanging review sessions/network errors heal
     # themselves; every attempt passes the on_pr gate again (reconcile: head).
     retry:

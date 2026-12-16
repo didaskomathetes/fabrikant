@@ -149,12 +149,14 @@ def test_loop_templates_pass_context_params_to_llm_steps():
     assert steps["d"]["review"][xc.KEY] == [agents]
     assert steps["d0"]["changes"][xc.KEY] == []
     review_context = steps["r"]["review"][xc.KEY]
-    assert [e["name"] for e in review_context] == ["linked_issues", "quality_report"]
-    assert all(set(e) & set(xc.SOURCE_KINDS) == {"cmd"} for e in review_context)  # cmd source …
-    assert all("trusted" not in e for e in review_context)  # … untrusted (ADR 0071 s.2)
-    assert all(
-        "pr-status.py" in e["cmd"] and "{pr_number}" in e["cmd"] and "{repo}" in e["cmd"] for e in review_context
-    )
+    assert [e["name"] for e in review_context] == ["linked_issues", "quality_report", "adr_index"]
+    assert all("trusted" not in e for e in review_context)  # untrusted (ADR 0071 s.2)
+    by_name = {e["name"]: e for e in review_context}
+    assert by_name["adr_index"] == {"name": "adr_index", "file": "docs/adr/README.md"}
+    for name in ("linked_issues", "quality_report"):
+        entry = by_name[name]
+        assert set(entry) & set(xc.SOURCE_KINDS) == {"cmd"}
+        assert "pr-status.py" in entry["cmd"] and "{pr_number}" in entry["cmd"] and "{repo}" in entry["cmd"]
 
 
 # ---------------------------------------------------------------- Quellen + Trust
