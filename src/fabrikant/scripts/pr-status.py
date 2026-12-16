@@ -315,7 +315,7 @@ def _login(obj: dict) -> str:
 
 # ── ADR number collision (ADR 0032) ──
 
-ADR_DIR = "fabrikant/docs/adr"  # repo-relative, as in `gh pr diff` and the contents API
+ADR_DIR = "docs/adr"  # repo-relative, as in `gh pr diff` and the contents API
 ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
 
 

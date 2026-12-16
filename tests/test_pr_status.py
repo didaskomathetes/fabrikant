@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 from helpers import load_script
@@ -699,7 +700,7 @@ def test_gh_json_parses_stdout_and_passes_stdin(mod, monkeypatch):
 
 # ── ADR-Kollisionsprüfung (ADR 0032, aus PR #204) ──
 
-ADR = "fabrikant/docs/adr"
+ADR = "docs/adr"
 
 
 def _adr_added(name: str, adr_dir: str = ADR) -> list[dict]:
@@ -716,7 +717,7 @@ def _adr_renamed(old: str, new: str) -> list[dict]:
 
 def _collision(mod, fake_gh, files: list[dict]):
     responses, _ = fake_gh
-    responses["contents/fabrikant/docs/adr"] = [{"name": "0005-existing.md"}, {"name": "README.md"}]
+    responses["contents/docs/adr"] = [{"name": "0005-existing.md"}, {"name": "README.md"}]
     responses["pulls/7/files"] = files
     return mod.adr_collision(REPO, 7, {"baseRefName": "main"})
 
@@ -760,7 +761,7 @@ def test_adr_collision_without_base_skips_lookup(mod, fake_gh):
 def test_cli_merge_check_waits_on_adr_collision(mod, fake_gh, capsys):
     """Kollision schlägt jede Freigabe: kein Merge, bevor die Nummer repariert ist."""
     responses, _ = fake_gh
-    responses["contents/fabrikant/docs/adr"] = [{"name": "0005-existing.md"}]
+    responses["contents/docs/adr"] = [{"name": "0005-existing.md"}]
     responses["pulls/124/files"] = _adr_added("0005-other.md")
     responses["pr view"] = {**_pr(reviews=[_review(_marker("approved"))]), "baseRefName": "main"}
     assert mod.main(["merge-check", "124", "--repo", REPO]) == 0
@@ -775,7 +776,7 @@ def test_adr_collision_api_error_waits_instead_of_crashing(mod, fake_gh):
     def boom(stdin):
         raise subprocess.CalledProcessError(1, ["gh"])
 
-    responses["contents/fabrikant/docs/adr"] = boom
+    responses["contents/docs/adr"] = boom
     assert "fehlgeschlagen" in mod.adr_collision(REPO, 7, {"baseRefName": "main"})
 
 
@@ -783,7 +784,7 @@ def test_adr_collision_reads_all_file_pages(mod, fake_gh, monkeypatch):
     """Große PRs: die Dateiliste wird paginiert gelesen (kein `gh pr diff`)."""
     responses, _ = fake_gh
     monkeypatch.setattr(mod, "PAGE_SIZE", 1)
-    responses["contents/fabrikant/docs/adr"] = [{"name": "0005-existing.md"}]
+    responses["contents/docs/adr"] = [{"name": "0005-existing.md"}]
     responses["files?per_page=1&page=1"] = _adr_modified("0001-a.md")
     responses["files?per_page=1&page=2"] = _adr_added("0005-late.md")
     responses["files?per_page=1&page=3"] = []
@@ -1819,3 +1820,13 @@ def test_cli_linked_issues_and_quality_report(mod, fake_gh, capsys):
     assert json.loads(capsys.readouterr().out)["issues"][0]["number"] == 3
     assert mod.main(["quality-report", "5", "--repo", REPO]) == 0
     assert "fabrikant-quality" in json.loads(capsys.readouterr().out)["report"]
+
+
+def test_adr_dir_matches_repo_layout_and_check_script(mod):
+    """Regression: ADR_DIR was `fabrikant/docs/adr` (nonexistent in this repo) → every
+    merge-check 404'd on the contents API and waited forever. Pin it to the real
+    directory and to the constant of scripts/check-adr-numbers.py."""
+    repo_root = Path(__file__).resolve().parent.parent
+    assert (repo_root / mod.ADR_DIR).is_dir()
+    script = (repo_root / "scripts" / "check-adr-numbers.py").read_text()
+    assert f'ADR_DIR = "{mod.ADR_DIR}"' in script
