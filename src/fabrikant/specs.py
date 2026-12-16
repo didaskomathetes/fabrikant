@@ -648,9 +648,97 @@ def identity_warnings(spec: dict) -> list[str]:
     return found + _host_image_warnings(spec) + _result_anchor_warnings(spec)
 
 
-# A prompt that moves the sandbox's HEAD to another branch (#595): `git checkout <x>` / `git switch <x>`;
-# not `-b`/`-c` (a new branch from the current HEAD still descends from the base) nor `-- <path>`.
-_BRANCH_CHECKOUT_RE = re.compile(r"\bgit\s+(?:checkout|switch)\s+(?!-)\S")
+# Prompt text that moves the sandbox's HEAD onto another branch (#595). Patterns stay data so new command
+# forms and exclusions are easy to test; this is a text heuristic, so warnings only, never errors.
+_GIT_CHECKOUT_RE = re.compile(
+    r"\bgit\b"
+    r"(?:\s+(?:-[Cc]\s+\S+|--?[A-Za-z][\w-]*(?:=\S+)?))*"
+    r"\s+(?:checkout|switch)\b"
+    r"(?P<args>[^\n;&|`]*)",
+    re.IGNORECASE,
+)
+_PR_CHECKOUT_RE = re.compile(r"\bgh\s+pr\s+checkout\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _CheckoutPattern:
+    """One command form that can move the sandbox HEAD to another branch (#595)."""
+
+    regex: re.Pattern[str]
+    args_group: str | None = None  # git args to classify; None means the command is always a PR-head checkout
+
+
+_CHECKOUT_PATTERNS: tuple[_CheckoutPattern, ...] = (
+    _CheckoutPattern(_GIT_CHECKOUT_RE, "args"),
+    _CheckoutPattern(_PR_CHECKOUT_RE),
+)
+
+# Exclusions for the checkout heuristic (#595): base-branch checkouts, path restores and new-branch
+# forms (`-b`/`-c`) do not leave the agent on an unanchored result branch.
+_BASE_BRANCH_RE = re.compile(
+    r"^(?:main|master|trunk|develop|[\{<][^}>]*(?:base|default)[^}>]*[\}>])$",
+    re.IGNORECASE,
+)
+_PATH_TARGET_RE = re.compile(
+    r"^(?:\.|\.\.|\./.*|\.\./.*|/.*|.*\.[A-Za-z][A-Za-z0-9]{0,7}|[\{<][^}>]*(?:file|path)[^}>]*[\}>])$",
+    re.IGNORECASE,
+)
+_NEW_BRANCH_FLAG_CHARS = frozenset({"b", "c"})  # lowercase only: `-B` checks out an existing PR head
+_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don['’]?t|never|avoid|without|not|instead\s+of|rather\s+than)\b",
+    re.IGNORECASE,
+)
+_NEGATION_LOOKBEHIND_CHARS = 40
+
+
+def _checkout_tokens(args: str) -> list[str]:
+    """Whitespace tokens of a git checkout/switch argument tail, with surrounding quotes/punctuation removed."""
+    tokens: list[str] = []
+    for raw in args.split():
+        token = raw.strip("\"'`").rstrip(",;:")
+        if token.endswith(".") and token not in {".", ".."}:
+            token = token[:-1]
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _is_new_branch_flag(token: str) -> bool:
+    """Whether a short flag creates a new branch (`-b` checkout or `-c` switch; combined flags included)."""
+    return token.startswith("-") and not token.startswith("--") and bool(_NEW_BRANCH_FLAG_CHARS & set(token[1:]))
+
+
+def _is_result_branch_target(target: str) -> bool:
+    """Whether a checkout target names a result branch, not the base, HEAD, or a path to restore."""
+    candidate = target.removeprefix("origin/")
+    return not (_BASE_BRANCH_RE.match(target) or _BASE_BRANCH_RE.match(candidate) or _PATH_TARGET_RE.match(target))
+
+
+def _is_warnable_checkout(args: str) -> bool:
+    """Whether git checkout/switch args move HEAD to another branch rather than to the base or a path."""
+    tokens = _checkout_tokens(args)
+    if not tokens or "--" in tokens or any(_is_new_branch_flag(tok) for tok in tokens):
+        return False
+    target = next((tok for tok in tokens if not tok.startswith("-")), None)
+    return target is not None and _is_result_branch_target(target)
+
+
+def _is_negated(text: str, start: int) -> bool:
+    """Whether a command match is mentioned in negated prose (``do NOT git checkout ...``)."""
+    prefix = text[max(0, start - _NEGATION_LOOKBEHIND_CHARS) : start]
+    clause = re.split(r"[.;\n]", prefix)[-1]
+    return bool(_NEGATION_RE.search(clause))
+
+
+def _prompt_checks_out_branch(text: str) -> bool:
+    """Whether prompt text contains a non-negated checkout that moves HEAD onto a result branch."""
+    for entry in _CHECKOUT_PATTERNS:
+        for match in entry.regex.finditer(text):
+            if _is_negated(text, match.start()):
+                continue
+            if entry.args_group is None or _is_warnable_checkout(match.group(entry.args_group) or ""):
+                return True
+    return False
 
 
 def _agent_prompt_text(spec: dict, st: dict) -> str:
@@ -677,7 +765,7 @@ def _result_anchor_warnings(spec: dict) -> list[str]:
         for where, st in _walk_spec_steps(spec)
         if st.get("type") == "agent"
         and not st.get(RESULT_BRANCHES_KEY)
-        and _BRANCH_CHECKOUT_RE.search(_agent_prompt_text(spec, st))
+        and _prompt_checks_out_branch(_agent_prompt_text(spec, st))
     ]
 
 

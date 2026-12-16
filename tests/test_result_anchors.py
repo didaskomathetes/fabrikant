@@ -175,15 +175,32 @@ def _anchor_warnings(step: dict, path: Path | None = None) -> list[str]:
     ("prompt", "warns"),
     [
         ("1. `git checkout <headRefName>` (PR branch)", True),
-        ("then git switch main", True),
+        ("git checkout {pr_head_branch}", True),
+        ("git checkout feat/x", True),
+        ("please run `gh pr checkout 42` first", True),
+        ("git checkout --track origin/x", True),
+        ("git checkout -t origin/x", True),
+        ("git checkout -B feat origin/feat", True),
+        ("git switch --detach origin/x", True),
+        ("git -C repo checkout feat", True),
         ("git checkout -b fabrikant/x  # new branch from the base", False),
         ("git switch -c topic", False),
         ("git checkout -- src/a.py", False),
+        ("git checkout main", False),
+        ("git checkout {base}", False),
+        ("git checkout .", False),
+        ("git checkout HEAD -- a.py", False),
+        ("git checkout <file>", False),
+        ("do NOT git checkout main", False),
+        ("do NOT run `git checkout feat/x`", False),
+        ("do NOT `gh pr checkout 42`", False),
         ("commit and push", False),
     ],
 )
 def test_checkout_prompt_without_result_branches_warns(prompt, warns):
-    """#595: a prompt that checks out another branch needs `result_branches`, else validate warns."""
+    """#595: a prompt that checks out another branch needs `result_branches`, else validate warns.
+
+    Base-branch checkouts, file restores, new-branch flags and negated prose are not result checkouts."""
     expected = [
         _t("specs.result_branches_missing_warning", where="loop reply step 0", key=agent_step.RESULT_BRANCHES_KEY)
     ]

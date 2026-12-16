@@ -624,7 +624,7 @@ MESSAGES: dict[str, str] = {
     "specs.max_parallel_must_be_int": "max_parallel must be int >= 1 (is {mp!r})",
     "specs.sandbox_image_name_not_configured": "sandbox.image '{name}': the deployment does not configure this image name — set {env_var} to its reference",
     "specs.sandbox_image_name_unconfigured_warning": "sandbox.image '{name}': not configured in this environment ({env_var} is not set) — a spec error once the sandbox is on",
-    "specs.result_branches_missing_warning": "{where}: the prompt checks out a branch (git checkout/switch) but the step names no {key}: in the sandbox its result is rejected if the agent ends on that branch (#595)",
+    "specs.result_branches_missing_warning": "{where}: the prompt checks out a branch (git checkout/switch, gh pr checkout) but the step names no {key}: in the sandbox its result is rejected if the agent ends on that branch (#595)",
     "specs.result_branches_only_for_agent": "{where}: result_branches applies only to agent steps",
     "specs.step_image_wrong_step_type": "{where}: image is only allowed on step types {types}",
     "specs.step_image_not_a_name": "{where}: image must name an operator-configured sandbox image (a non-empty string)",
