@@ -89,12 +89,14 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
         return jsonrpc_error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES))
     caller = _caller(principal)
     permitted = mcp_server.hosted_tools(caller)
-    if refused := [name for name in tool_calls(body) if name not in permitted]:
+    called = tool_calls(body)
+    # A name that is no tool at all goes on to the app, which answers it with the protocol's error.
+    if refused := [name for name in called if name in mcp_server.TOOL_NAMES and name not in permitted]:
         message = t(
             "mcp.hosted_forbidden", tool=", ".join(refused), role=caller.role, allowed=", ".join(sorted(permitted))
         )
         return jsonrpc_error(403, FORBIDDEN, message)
-    for name in tool_calls(body):
+    for name in called:
         log.info("mcp tool %s by %s (%s)", name, caller.actor, caller.role)  # the audit names the user
     resp = _bridge.get().request(lambda: mcp_server.acting_as(caller), headers, body)
     return only_tools(resp, permitted.__contains__)

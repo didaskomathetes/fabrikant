@@ -2,7 +2,8 @@
 
 ``/api/mcp`` authenticates its own bearer token (:mod:`fabrikant.mcp_hosted`): the route is marked ``bearer`` and
 skips the session gate. ``/api/tokens`` is a normal API route for a logged-in user: everyone manages their own
-tokens, an admin also those of other users (:mod:`fabrikant.api_tokens`).
+tokens, an admin also those of other users (:mod:`fabrikant.api_tokens`). An OIDC session has no own tokens: only
+an OIDC admin may use the route.
 """
 
 from __future__ import annotations
@@ -58,10 +59,15 @@ class McpEndpointsMixin(HandlerBase):
 
     # ------------------------------------------------------------------ /api/tokens
     def _token_caller(self) -> auth.Principal | None:
-        """The logged-in caller, or ``None`` after answering ``401`` (tokens need a user, also in mode ``none``)."""
-        if self._who is None:
+        """The logged-in caller, or ``None`` after answering ``401`` (tokens need a user, also in mode ``none``) or
+        ``403`` (an OIDC session below admin: its name is not tied to the local account of that name)."""
+        who = self._who
+        if who is None:
             self._json({"error": t("api.login_required")}, 401)
-        return self._who
+        elif who.external and not who.allows(auth.ADMIN):
+            self._json({"error": t("tokens.no_self_service_oidc")}, 403)
+            return None
+        return who
 
     def _may_manage(self, who: auth.Principal, user: str) -> bool:
         """Own tokens: everyone; another user's: admins only (answers ``403`` otherwise)."""

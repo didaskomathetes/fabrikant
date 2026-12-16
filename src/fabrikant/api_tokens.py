@@ -3,6 +3,8 @@
 ADR 0030 deferred per-user tokens; this module adds them for one use, the hosted MCP endpoint
 (:mod:`fabrikant.mcp_hosted`). A token belongs to one user of the local user store and acts with that user's role,
 read from the store on every call: a role change or a deleted user takes effect on the next call, as for a session.
+A token also belongs to the password the account had when it was created: after a password change, or when the name is
+removed and added again, it is ``outdated`` and refused (the row keeps a hash of the salted password hash).
 
 - **Secret:** :data:`PREFIX` + 256 random bits (``secrets.token_urlsafe``). It is shown once, at creation, and never
   stored: the store keeps its SHA-256 (a high-entropy secret needs no slow KDF) and looks it up by that hash.
@@ -57,18 +59,22 @@ class ApiToken:
     last_used_at: datetime | None = None
     revoked_at: datetime | None = None
     revoked_by: str | None = None
+    #: The account's password changed since the token was created, or the account is gone.
+    outdated: bool = False
 
     def expired(self, now: datetime) -> bool:
         return self.expires_at is not None and now >= self.expires_at
 
     def usable(self, now: datetime) -> bool:
-        """Neither revoked nor expired."""
-        return self.revoked_at is None and not self.expired(now)
+        """Neither revoked, nor outdated, nor expired."""
+        return self.revoked_at is None and not self.outdated and not self.expired(now)
 
     def status(self, now: datetime) -> str:
-        """``active``, ``expired`` or ``revoked`` (revoked wins)."""
+        """``active``, ``expired``, ``outdated`` or ``revoked`` (revoked wins, then outdated)."""
         if self.revoked_at is not None:
             return "revoked"
+        if self.outdated:
+            return "outdated"
         return "expired" if self.expired(now) else "active"
 
     def to_payload(self, now: datetime | None = None) -> dict[str, str | None]:
@@ -108,14 +114,21 @@ def _hash(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+def _stamp(user: auth.UserEntry) -> str:
+    """What ties a token to its account: the salted password hash, so a new password or a re-created user differs."""
+    return _hash(user["hash"])
+
+
 def _store():
     from .runstore_sql import store_for_url  # local: load SQLAlchemy only when used
 
     return store_for_url(config.db_url())
 
 
-def _from_row(row) -> ApiToken:
+def _from_row(row, users: dict[str, auth.UserEntry]) -> ApiToken:
+    user = users.get(row["username"])
     return ApiToken(
+        outdated=user is None or _stamp(user) != row["user_stamp"],
         id=row["id"],
         user=row["username"],
         name=row["name"],
@@ -128,9 +141,11 @@ def _from_row(row) -> ApiToken:
     )
 
 
-def _check_user(user: str) -> None:
-    if user not in auth.load_users():
+def _require_user(user: str) -> auth.UserEntry:
+    entry = auth.load_users().get(user)
+    if entry is None:
         raise TokenError(t("tokens.unknown_user", user=user))
+    return entry
 
 
 def create(user: str, *, name: str = "", expires_days: int | None = None, created_by: str) -> CreatedToken:
@@ -144,7 +159,7 @@ def create(user: str, *, name: str = "", expires_days: int | None = None, create
         isinstance(expires_days, int) and not isinstance(expires_days, bool) and 1 <= expires_days <= MAX_EXPIRY_DAYS
     ):
         raise TokenError(t("tokens.bad_expiry", limit=MAX_EXPIRY_DAYS))
-    _check_user(user)
+    entry = _require_user(user)
     now = config.utcnow()
     token = ApiToken(
         id=ID_PREFIX + uuid.uuid4().hex[:ID_HEX_CHARS],
@@ -162,6 +177,7 @@ def create(user: str, *, name: str = "", expires_days: int | None = None, create
                 username=user,
                 name=name,
                 token_hash=_hash(secret),
+                user_stamp=_stamp(entry),
                 created_at=now.isoformat(),
                 created_by=created_by,
                 expires_at=_iso(token.expires_at),
@@ -175,15 +191,16 @@ def list_tokens(user: str | None = None) -> list[ApiToken]:
     query = select(_table).order_by(_table.c.created_at.desc(), _table.c.id)
     if user is not None:
         query = query.where(_table.c.username == user)
+    users = auth.load_users()
     with _store().read_tx() as conn:
-        return [_from_row(row) for row in conn.execute(query).mappings()]
+        return [_from_row(row, users) for row in conn.execute(query).mappings()]
 
 
 def get(token_id: str) -> ApiToken | None:
     """One token by id (``None`` if unknown)."""
     with _store().read_tx() as conn:
         row = conn.execute(select(_table).where(_table.c.id == token_id)).mappings().first()
-    return _from_row(row) if row else None
+    return _from_row(row, auth.load_users()) if row else None
 
 
 def revoke(token_id: str, *, revoked_by: str) -> ApiToken:
@@ -199,26 +216,25 @@ def revoke(token_id: str, *, revoked_by: str) -> ApiToken:
         row = conn.execute(select(_table).where(_table.c.id == token_id)).mappings().first()
     if row is None:
         raise TokenError(t("tokens.unknown_token", id=token_id))
-    return _from_row(row)
+    return _from_row(row, auth.load_users())
 
 
 def authenticate(secret: str) -> auth.Principal | None:
     """The principal a bearer ``secret`` stands for: its user with the role the user store gives them now.
 
     ``None`` for anything that is not a usable token: no or a malformed secret, an unknown, revoked or expired
-    token, or a user who no longer exists. Records the use (at most every :data:`LAST_USED_RESOLUTION_S`)."""
+    token, a user who no longer exists, or one whose password changed since. Records the use (at most every :data:`LAST_USED_RESOLUTION_S`)."""
     if not secret.startswith(PREFIX):
         return None
     with _store().read_tx() as conn:
         row = conn.execute(select(_table).where(_table.c.token_hash == _hash(secret))).mappings().first()
     if row is None:
         return None
-    token = _from_row(row)
+    users = auth.load_users()
+    token = _from_row(row, users)
     now = config.utcnow()
-    if not token.usable(now):
-        return None
-    user = auth.load_users().get(token.user)
-    if user is None:
+    user = users.get(token.user)
+    if user is None or not token.usable(now):
         return None
     if token.last_used_at is None or (now - token.last_used_at).total_seconds() >= LAST_USED_RESOLUTION_S:
         with _store().write_tx() as conn:

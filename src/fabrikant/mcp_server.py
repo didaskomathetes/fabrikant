@@ -27,6 +27,7 @@ by the user's ADR 0030 role (:attr:`ToolDef.min_role`) — instead of the local 
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib.metadata
 import os
 import sys
@@ -34,7 +35,7 @@ import threading
 import traceback
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -791,10 +792,26 @@ def build_server(options: McpOptions | None = None) -> MCPServer:
     return _server_with([tool for tool in TOOLS if options.offers(tool.gate)])
 
 
+def _needs_caller(tool: ToolDef) -> ToolDef:
+    """``tool`` refusing to run without a bound caller: on the hosted server a lost context must not fall back to the
+    trusted local profile."""
+
+    @functools.wraps(tool.fn)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        if current_caller() is None:
+            raise ToolError(t("mcp.no_caller", tool=tool.name))
+        return tool.fn(*args, **kwargs)
+
+    return replace(tool, fn=guarded)
+
+
 def build_hosted_server() -> MCPServer:
     """MCP server with every tool, for the hosted profile: what a caller may call is decided per call by their
     role (:meth:`HostedCaller.may_use`), not by registration."""
-    return _server_with(list(TOOLS))
+    return _server_with([_needs_caller(tool) for tool in TOOLS])
+
+
+TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
 
 
 def hosted_tools(caller: HostedCaller) -> frozenset[str]:

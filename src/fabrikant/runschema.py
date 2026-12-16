@@ -645,6 +645,7 @@ api_tokens = Table(
     Column("username", Text, nullable=False),
     Column("name", Text, nullable=False, server_default=""),
     Column("token_hash", Text, nullable=False, unique=True),
+    Column("user_stamp", Text, nullable=False),
     Column("created_at", Text, nullable=False),
     Column("created_by", Text, nullable=False),
     Column("expires_at", Text, nullable=True),

@@ -61,6 +61,7 @@ class Principal:
     name: str
     role: str
     csrf: str | None = None  # only with session auth; token callers are CSRF-immune
+    external: bool = False  # OIDC session: the name is the IdP's and says nothing about a local account
 
     def allows(self, required: str) -> bool:
         return ROLES.index(self.role) >= ROLES.index(required)
@@ -248,7 +249,7 @@ def create_session(name: str, role: str, *, stored: bool = False) -> tuple[str, 
         for key in [k for k, s in _sessions.items() if s.expires <= now]:
             del _sessions[key]
         _sessions[sid] = _Session(name, csrf, now + session_ttl(), None if stored else role)
-    return sid, Principal(name, role, csrf)
+    return sid, Principal(name, role, csrf, external=not stored)
 
 
 def session_principal(sid: str | None) -> Principal | None:
@@ -261,7 +262,7 @@ def session_principal(sid: str | None) -> Principal | None:
             del _sessions[sid]
             sess = None
     if sess and sess.role is not None:
-        return Principal(sess.user, sess.role, sess.csrf)
+        return Principal(sess.user, sess.role, sess.csrf, external=True)
     user = load_users().get(sess.user) if sess else None
     if not (sess and user):
         return None

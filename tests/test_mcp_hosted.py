@@ -23,9 +23,11 @@ from helpers import put_run
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import TextContent
 
 from fabrikant import api_tokens, auth, config, mcp_hosted, mcp_server, server
 from fabrikant.decisions import service as decisions
+from fabrikant.i18n import t
 from fabrikant.mcp_asgi import FORBIDDEN, MAX_BODY_BYTES, UNAUTHORIZED
 from fabrikant.secrets import MASKED_VALUE
 
@@ -154,8 +156,35 @@ def test_a_batch_with_one_forbidden_call_is_refused_whole(project, url):
     assert _post(url, batch, _token(auth.VIEWER))[0] == 403
 
 
-def test_an_unknown_tool_is_refused_like_a_forbidden_one(project, url):
-    assert _post(url, _call("approve_run"), _token(auth.ADMIN))[0] == 403
+def test_an_unknown_tool_gets_the_protocol_s_error_not_403(project, url):
+    status, body, _ = _post(url, _call("approve_run"), _token(auth.VIEWER))
+    assert status != 403
+    assert "approve_run" in json.dumps(body) and "not allowed" not in json.dumps(body)
+
+
+def test_a_body_nested_too_deeply_is_a_bad_request(project):
+    headers = {
+        "Authorization": f"Bearer {_token(auth.VIEWER)}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    assert mcp_hosted.handle(headers, b"[" * 100_000).status == 400
+
+
+def test_the_hosted_server_refuses_a_writing_tool_without_a_bound_caller(project, monkeypatch):
+    started = []
+    monkeypatch.setattr(mcp_server, "start_priority_run", lambda *a, **k: started.append(a) or False)
+
+    async def call():
+        async with Client(mcp_server.build_hosted_server()) as client:  # in memory: nobody bound a caller
+            return await client.call_tool("start_run", {"project": "p", "loop": "build"})
+
+    result = asyncio.run(call())
+
+    content = result.content[0]
+    assert result.is_error and isinstance(content, TextContent)
+    assert t("mcp.no_caller", tool="start_run") in content.text
+    assert started == []
 
 
 def test_a_role_change_takes_effect_on_the_next_call(project, url):

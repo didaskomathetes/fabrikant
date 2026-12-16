@@ -94,7 +94,9 @@ it behind the same reverse proxy with TLS as the UI (`FABRIKANT_COOKIE_SECURE=1`
 webhook tunnel host never reach it. Off, `/api/mcp` is an unknown path.
 
 **Tokens:** a token belongs to one user of the local user store and acts with that user's role, looked up on
-every call (a role change or a deleted user takes effect on the next call). Only its SHA-256 is stored; the secret
+every call (a role change or a deleted user takes effect on the next call). It also belongs to the password that
+account had at creation: after `fabrikant user passwd`, or when a user is removed and added again, the old tokens are
+listed as `outdated` and refused; create new ones. Only its SHA-256 is stored; the secret
 (`fbk_…`) is shown once, at creation. Expiry is optional; a revoked token cuts off a connected client on its next
 call.
 
@@ -106,7 +108,8 @@ fabrikant token revoke tok_0123456789abcdef
 
 The CLI is a local admin and manages every user's tokens. Over the HTTP API (`GET|POST /api/tokens`,
 `DELETE /api/tokens/<id>`, [API](api.md)) a logged-in user manages their own tokens and an admin anyone's
-(`user`, `all=1`). The shared `FABRIKANT_TOKEN` is not accepted by `/api/mcp`: it names no user.
+(`user`, `all=1`). With an OIDC login only admins may use these routes: the identity provider's user name is not
+tied to the local account of the same name. The shared `FABRIKANT_TOKEN` is not accepted by `/api/mcp`: it names no user.
 
 **Roles** (ADR 0030), checked on every call; `tools/list` names only what the caller may call, and any other
 `tools/call` is answered `403`:
@@ -122,7 +125,8 @@ decision request (ADR 0078). Every action is audited as `mcp:<user>` (`started_b
 request), and every result is masked as in the local profile.
 
 **Errors:** `401` (with `WWW-Authenticate: Bearer`) for a missing, unknown, revoked or expired token or one of a
-deleted user; `403` for a tool outside the role; `405` for `GET`/`DELETE` (the endpoint is stateless: no
+deleted user, or an outdated token; `403` for a tool outside the role (a name that is no tool gets the protocol's
+own error); `405` for `GET`/`DELETE` (the endpoint is stateless: no
 server-initiated stream, no session); `413` for a body over 1 MiB.
 
 **Client configuration** (the token in an environment variable, not in the file):
@@ -136,6 +140,6 @@ server-initiated stream, no session); `413` for a body over 1 MiB.
 "headers": { "Authorization": "Bearer {env:FABRIKANT_MCP_TOKEN}" } } }`.)
 
 **Limits of this step:** tokens belong to users of the local user store, so with `FABRIKANT_AUTH=oidc` only users
-also created with `fabrikant user add` can hold one; OAuth 2.1 through the SDK's resource-server integration is a
+also created with `fabrikant user add` can hold one, and an admin or the CLI creates it; OAuth 2.1 through the SDK's resource-server integration is a
 later step. Token management in the web UI is a follow-up; until then use the CLI or `/api/tokens`.
 

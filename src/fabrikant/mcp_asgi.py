@@ -65,10 +65,10 @@ def bearer_token(headers: Mapping[str, str]) -> str:
 
 def tool_calls(body: bytes) -> list[str]:
     """The tool names of the ``tools/call`` requests a JSON-RPC body holds (a batch lists each; a malformed body
-    none — the app answers it with the protocol's error)."""
+    none — the app answers it with the protocol's error; so does one nested too deeply to parse)."""
     try:
         message = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return []
     messages = message if isinstance(message, list) else [message]
     calls = [m for m in messages if isinstance(m, dict) and m.get("method") == "tools/call"]

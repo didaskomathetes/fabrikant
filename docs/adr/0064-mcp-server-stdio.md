@@ -117,7 +117,9 @@ tools of this server over the SDK's streamable-HTTP app in stateless JSON mode, 
   KDF); optional expiry in days; revocation is a timestamp. Every request is authenticated (stateless), so a
   revoked or expired token — or one of a deleted user — gets `401` on the client's next call. A token belongs to
   a user of the local user store; the role is read from there on every call. Managed with
-  `fabrikant token create|list|revoke` (a local admin) and `/api/tokens` (own tokens; an admin anyone's). The
+  `fabrikant token create|list|revoke` (a local admin) and `/api/tokens` (own tokens; an admin anyone's; an OIDC
+  session only as admin, since its name is not tied to the local account). A token is bound to the account's salted
+  password hash (column `user_stamp`): a new password or a re-created user makes it `outdated`. The
   shared `FABRIKANT_TOKEN` is not accepted: it names no user. OAuth 2.1 via the SDK stays a later step.
 - **RBAC on every call:** `viewer` the read tools; `operator` also `start_run`, decision requests — **including
   `spec_change`**, which the local profile keeps behind `--allow-spec-write` — and memory proposals; `admin`

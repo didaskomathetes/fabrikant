@@ -98,6 +98,29 @@ def test_a_deleted_user_s_token_no_longer_authenticates():
     assert api_tokens.authenticate(secret) is None
 
 
+def test_a_re_created_user_does_not_get_the_old_token_back():
+    created = api_tokens.create(auth.VIEWER, created_by="t")
+    remaining = auth.load_users()
+    del remaining[auth.VIEWER]
+    auth._save_users(remaining)
+    auth.add_user(auth.VIEWER, PASSWORD, auth.ADMIN)
+
+    assert api_tokens.authenticate(created.secret) is None
+    assert api_tokens.get(created.token.id).status(config.utcnow()) == "outdated"
+
+
+def test_a_password_change_ends_the_user_s_tokens_but_a_role_change_does_not():
+    old = api_tokens.create(auth.VIEWER, created_by="t")
+    auth.set_role(auth.VIEWER, auth.OPERATOR)
+    assert api_tokens.authenticate(old.secret) is not None
+
+    auth.set_password(auth.VIEWER, "another-long-password")
+
+    assert api_tokens.authenticate(old.secret) is None
+    assert [t.status(config.utcnow()) for t in api_tokens.list_tokens(auth.VIEWER)] == ["outdated"]
+    assert api_tokens.authenticate(api_tokens.create(auth.VIEWER, created_by="t").secret) is not None
+
+
 @pytest.mark.parametrize(
     ("user", "kw", "match"),
     [
@@ -267,6 +290,37 @@ def test_tokens_need_a_logged_in_user(as_user, monkeypatch):
     assert as_user().call("GET", auth.TOKENS_PATH)[0] == 401
     assert as_user().call("POST", auth.TOKENS_PATH, {})[0] == 401
     assert as_user().call("DELETE", f"{auth.TOKENS_PATH}/tok_x")[0] == 401
+
+
+def _oidc_session(base: str, name: str, role: str) -> Session:
+    """A caller logged in through OIDC as ``name`` (no password login; the role is the IdP's)."""
+    session = Session(base, None)
+    sid, who = auth.create_session(name, role)
+    assert who.csrf
+    session.cookie, session.csrf = f"{auth.COOKIE_NAME}={sid}", who.csrf
+    return session
+
+
+@pytest.mark.parametrize("role", [auth.VIEWER, auth.OPERATOR])
+def test_an_oidc_session_cannot_use_the_local_account_of_its_name(live_server, monkeypatch, role):
+    monkeypatch.setenv("FABRIKANT_AUTH", "oidc")
+    theirs = api_tokens.create(auth.ADMIN, created_by="t").token
+    intruder = _oidc_session(live_server(), auth.ADMIN, role)  # the IdP name equals the local admin's
+
+    assert intruder.call("POST", auth.TOKENS_PATH, {})[0] == 403
+    assert intruder.call("GET", auth.TOKENS_PATH)[0] == 403
+    assert intruder.call("DELETE", f"{auth.TOKENS_PATH}/{theirs.id}")[0] == 403
+    assert [t.id for t in api_tokens.list_tokens()] == [theirs.id]
+    assert api_tokens.get(theirs.id).revoked_at is None
+
+
+def test_an_oidc_admin_manages_tokens(live_server, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AUTH", "oidc")
+    admin = _oidc_session(live_server(), "sso-admin", auth.ADMIN)
+
+    status, created, _ = admin.call("POST", auth.TOKENS_PATH, {"user": auth.VIEWER})
+
+    assert status == 201 and created["token"]["created_by"] == "sso-admin"
 
 
 # ---------------------------------------------------------------- fabrikant token
