@@ -7,158 +7,57 @@ refuses to run without it); each token belongs to one logged-in user's chat requ
 
 The protocol is the official SDK's (ADR 0064): its streamable-HTTP app in stateless JSON mode. The fabrikant
 server is a threading stdlib HTTP server, so a small ASGI bridge hands each request to the app, which runs on one
-event loop in a daemon thread (:class:`_Bridge`). Before the app sees a request, :func:`handle` authenticates it:
+event loop in a daemon thread (:class:`fabrikant.mcp_asgi.AsgiBridge`). Before the app sees a request, :func:`handle` authenticates it:
 the ``Authorization: Bearer`` token of one chat request (:mod:`.scope`) and nothing else. The tool calls then act
 as that request's chat agent, and each counts against the token's call budget.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import json
 import logging
 import os
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from mcp.server.transport_security import TransportSecuritySettings
-from starlette.types import ASGIApp, Message
-
 from .. import auth, egress, sandbox
 from ..execution import registry as execution_registry
 from ..i18n import t
+from ..mcp_asgi import (
+    BUDGET,
+    FORBIDDEN,
+    INVALID_REQUEST,
+    MAX_BODY_BYTES,
+    UNAUTHORIZED,
+    AsgiBridge,
+    HttpResponse,
+    LazyBridge,
+    bearer_token,
+    jsonrpc_error,
+    only_tools,
+    tool_calls,
+)
 from . import scope as _scope
 from . import tools
 
 #: The path the fabrikant server serves the endpoint at (``FABRIKANT_CHAT_MCP_URL`` + this path).
 PATH = "/api/chat/mcp"
-#: A JSON-RPC message larger than this is refused before it is parsed.
-MAX_BODY_BYTES = 1024 * 1024
-#: How long one request may take in the app (a tool call included).
-REQUEST_TIMEOUT_S = 120.0
-BEARER = "bearer "
-# JSON-RPC error codes (the SDK's own codes for the protocol; these two are ours, before the app).
-_UNAUTHORIZED = -32001
-_BUDGET = -32002
-_FORBIDDEN = -32003
-_INVALID_REQUEST = -32600
+#: ``WWW-Authenticate`` realm of a refused request.
+REALM = "fabrikant-chat"
 
 log = logging.getLogger("fabrikant.copilot")
 
-# The SDK logs every stateless exchange at INFO; the server's log stays for warnings.
-for _name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
-    logging.getLogger(_name).setLevel(logging.WARNING)
-
-
-@dataclass
-class HttpResponse:
-    """What the HTTP handler sends: status, headers, body."""
-
-    status: int
-    body: bytes = b""
-    headers: dict[str, str] = field(default_factory=dict)
+__all__ = ["MAX_BODY_BYTES", "PATH", "HttpResponse", "bearer_token", "handle", "start_listener"]
 
 
 def _error(status: int, code: int, message: str, *, auth: bool = False) -> HttpResponse:
-    body = json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}).encode()
-    headers = {"Content-Type": "application/json"}
-    if auth:
-        headers["WWW-Authenticate"] = 'Bearer realm="fabrikant-chat"'
-    return HttpResponse(status, body, headers)
+    return jsonrpc_error(status, code, message, realm=REALM if auth else "")
 
 
-class _Bridge:
-    """The SDK's ASGI app on one event loop in a daemon thread; :meth:`request` is called from any thread."""
-
-    def __init__(self) -> None:
-        mcp = tools.server()
-        security = TransportSecuritySettings(enable_dns_rebinding_protection=False)  # the bearer token authenticates
-        self.app: ASGIApp = mcp.streamable_http_app(
-            streamable_http_path=PATH, json_response=True, stateless_http=True, transport_security=security
-        )
-        self.loop = asyncio.new_event_loop()
-        ready = threading.Event()
-
-        async def serve() -> None:
-            async with mcp.session_manager.run():
-                ready.set()
-                await asyncio.Event().wait()  # until the process ends
-
-        threading.Thread(
-            target=self.loop.run_until_complete, args=(serve(),), daemon=True, name="fabrikant-chat-mcp"
-        ).start()
-        ready.wait()
-
-    async def _call(self, scope: _scope.ChatScope, headers: list[tuple[bytes, bytes]], body: bytes) -> HttpResponse:
-        with _scope.acting(scope):  # the tool calls the app runs for this request act for this scope
-            sent: list[Message] = []
-            pending: list[Message] = [{"type": "http.request", "body": body, "more_body": False}]
-
-            async def receive() -> Message:
-                return pending.pop(0) if pending else {"type": "http.disconnect"}
-
-            async def send(message: Message) -> None:
-                sent.append(message)
-
-            asgi_scope = {
-                "type": "http",
-                "asgi": {"version": "3.0"},
-                "http_version": "1.1",
-                "method": "POST",
-                "scheme": "http",
-                "path": PATH,
-                "raw_path": PATH.encode(),
-                "query_string": b"",
-                "root_path": "",
-                "headers": headers,
-                "client": ("127.0.0.1", 0),
-                "server": ("fabrikant", 0),
-            }
-            await self.app(asgi_scope, receive, send)
-        start = next(m for m in sent if m["type"] == "http.response.start")
-        out = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-        resp_headers = {k.decode(): v.decode() for k, v in start.get("headers", [])}
-        resp_headers.pop("content-length", None)
-        return HttpResponse(int(start["status"]), out, resp_headers)
-
-    def request(self, scope: _scope.ChatScope, headers: list[tuple[bytes, bytes]], body: bytes) -> HttpResponse:
-        future = asyncio.run_coroutine_threadsafe(self._call(scope, headers, body), self.loop)
-        return future.result(REQUEST_TIMEOUT_S)
-
-
-_bridge: _Bridge | None = None
-_bridge_guard = threading.Lock()
-
-
-def _app() -> _Bridge:
-    global _bridge
-    with _bridge_guard:
-        if _bridge is None:
-            _bridge = _Bridge()
-        return _bridge
-
-
-def bearer_token(headers: Mapping[str, str]) -> str:
-    """The token of an ``Authorization: Bearer <token>`` header ("" without one)."""
-    value = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
-    return value[len(BEARER) :].strip() if value.lower().startswith(BEARER) else ""
-
-
-def _tool_calls(body: bytes) -> list[str]:
-    """The tool names of the ``tools/call`` requests a JSON-RPC body holds (a batch lists each; a malformed body
-    none — the app answers it with the protocol's error)."""
-    try:
-        message = json.loads(body)
-    except ValueError:
-        return []
-    messages = message if isinstance(message, list) else [message]
-    calls = [m for m in messages if isinstance(m, dict) and m.get("method") == "tools/call"]
-    return [str((m.get("params") or {}).get("name", "")) if isinstance(m.get("params"), dict) else "" for m in calls]
+_bridge = LazyBridge(lambda: AsgiBridge(tools.server(), PATH, "fabrikant-chat-mcp"))
 
 
 def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
@@ -170,37 +69,19 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
     token = bearer_token(headers)
     scope = _scope.resolve(token)
     if scope is None:
-        return _error(401, _UNAUTHORIZED, t("copilot.mcp_unauthorized"), auth=True)
+        return _error(401, UNAUTHORIZED, t("copilot.mcp_unauthorized"), auth=True)
     if len(body) > MAX_BODY_BYTES:
-        return _error(413, _INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES))
-    called = _tool_calls(body)
+        return _error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES))
+    called = tool_calls(body)
     if refused := [name for name in called if not tools.permitted(scope, name)]:
         allowed = ", ".join(sorted(scope.tools & tools.tools_for(scope.role)))
-        return _error(403, _FORBIDDEN, t("copilot.tool_not_allowed", tool=", ".join(refused), allowed=allowed))
+        return _error(403, FORBIDDEN, t("copilot.tool_not_allowed", tool=", ".join(refused), allowed=allowed))
     for _ in called:
         if not _scope.charge(token):
-            return _error(429, _BUDGET, t("copilot.mcp_budget", limit=scope.max_calls))
-    forwarded = [
-        (k.lower().encode("latin-1"), v.encode("latin-1"))
-        for k, v in headers.items()
-        if k.lower() not in ("authorization", "cookie", "host")
-    ]
-    forwarded.append((b"host", b"fabrikant"))
-    resp = _app().request(scope, forwarded, body)
-    return _only_permitted_tools(resp, scope)
-
-
-def _only_permitted_tools(resp: HttpResponse, scope: _scope.ChatScope) -> HttpResponse:
-    """``tools/list`` names only what the scope's role may call (the calls themselves are refused above)."""
-    try:
-        message = json.loads(resp.body)
-    except ValueError:
-        return resp
-    result = message.get("result") if isinstance(message, dict) else None
-    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
-        return resp
-    result["tools"] = [tool for tool in result["tools"] if tools.permitted(scope, str(tool.get("name", "")))]
-    return HttpResponse(resp.status, json.dumps(message).encode(), resp.headers)
+            return _error(429, BUDGET, t("copilot.mcp_budget", limit=scope.max_calls))
+    resp = _bridge.get().request(lambda: _scope.acting(scope), headers, body)
+    # ``tools/list`` names only what the scope's role may call (the calls themselves are refused above).
+    return only_tools(resp, lambda name: tools.permitted(scope, name))
 
 
 def endpoint_url() -> str:
@@ -269,7 +150,7 @@ class _ListenerHandler(BaseHTTPRequestHandler):
             self.wfile.write(resp.body)
 
     def _not_found(self) -> None:
-        self._send(_error(404, _INVALID_REQUEST, t("api.unknown_route")))
+        self._send(_error(404, INVALID_REQUEST, t("api.unknown_route")))
 
     def do_POST(self) -> None:  # noqa: N802 — http.server's name
         # A proxy may forward the absolute form (`POST http://host:port/api/chat/mcp`): compare the path only.
@@ -281,7 +162,7 @@ class _ListenerHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = -1
         if length < 0 or length > MAX_BODY_BYTES:
-            self._send(_error(413, _INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES)))
+            self._send(_error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES)))
             return
         self._send(handle(dict(self.headers.items()), self.rfile.read(length) if length else b""))
 
