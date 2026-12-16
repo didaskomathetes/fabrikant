@@ -998,6 +998,75 @@ def test_a_wildcard_on_a_pr_step_may_reach_a_missing_label():
     assert _handoffs(fmap).get(("develop", "review")) == "possible"
 
 
+def test_a_created_wildcard_label_is_remembered_by_a_later_label_step():
+    # A wildcard label placed by an earlier step can still explain a missing required label in a later
+    # hand-off: the created item may carry `c` from the `{label}`, and the label step adds `b`.
+    for step_labels, required in ((["b"], ["b", "c"]), (["x"], ["x", "c"])):
+        fmap = flowmap.build_flow_map(
+            _spec(
+                maker=_manual(
+                    {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["{label}"]},
+                    {"type": "issue", "action": "label", "number": "{issue_number}", "labels": step_labels},
+                ),
+                greedy=_issue_loop(required),
+            )
+        )
+        edges = [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF and e.target == "loop:greedy"]
+        assert [(e.step, e.certainty) for e in edges] == [(1, Certainty.POSSIBLE)]
+
+
+def test_a_wildcard_from_an_earlier_label_step_is_remembered():
+    # The wildcard from step 1 is not forgotten by step 2: the item may carry `c` and the later label adds `b`.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["{label}"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["b"]},
+            ),
+            greedy=_issue_loop(["a", "b", "c"]),
+        )
+    )
+    edges = [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF and e.target == "loop:greedy"]
+    assert [(e.step, e.certainty) for e in edges] == [(2, Certainty.POSSIBLE)]
+
+
+def test_a_carried_wildcard_does_not_re_place_a_removed_label():
+    # A wildcard label from an earlier step is gone once a later step removes it: the carried budget must
+    # not explain the removed label again (only a wildcard added by the removing step could re-place it).
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a", "{label}"]},
+                {
+                    "type": "issue",
+                    "action": "label",
+                    "number": "{issue_number}",
+                    "labels": ["b"],
+                    "remove_labels": ["c"],
+                },
+            ),
+            greedy=_issue_loop(["a", "b", "c"]),
+        )
+    )
+    # The label step adds `b` but surely removed `c`; the earlier wildcard cannot put `c` back.
+    assert _handoffs(fmap) == {}
+
+
+def test_a_wildcard_followed_by_a_close_feeds_a_closed_consumer_possibly():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "pr", "labels": ["{label}"]},
+                {"type": "issue", "action": "close", "number": "{pr_number}"},
+            ),
+            archive=_pr_loop(["c"], states=["closed"]),
+        )
+    )
+    edges = [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF and e.target == "loop:archive"]
+    assert any(e.step == 1 and e.certainty is Certainty.POSSIBLE for e in edges)
+
+
 def test_close_then_close_emits_exactly_one_edge():
     # A step must change the state itself to be concrete: the first close changes open -> closed, the
     # second close sets the state the item is already in — it emits nothing.

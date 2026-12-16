@@ -338,6 +338,9 @@ class Handoff:
     #: only adds labels, so even a PR the loop's own `pr` step created is not declared.
     declared: bool = False
     add_wildcards: int = 0
+    #: wildcard labels the item may carry from this or an earlier step (each entry substitutes to one
+    #: label); a carried wildcard can explain a missing label on a declared item in a later hand-off.
+    wildcard_budget: int = 0
     remove_wildcard: bool = False
     state_changed: bool = False
     state_unknown: bool = False
@@ -394,16 +397,22 @@ class Handoff:
         # wildcard may re-place it, at most `add_wildcards` such labels.
         gone = self.removed_ever - net_added
         maybe = self.maybe - gone
-        if self.add_wildcards:
-            # Each runtime-variable entry substitutes to exactly one label, so the step can place at most
-            # `add_wildcards` labels. On an item the loop CREATED (`declared`), those are the only labels
-            # it can ever carry — the budget bounds the wildcards there and nothing else can explain a
-            # missing label: one wildcard never covers two missing labels. On a started or reused item
-            # the item may also carry labels no spec names, so the budget is only one possibility, not
-            # the bound: the last branch below covers the rest (a wildcard counts as the step's concrete
-            # change — it may BE a required label).
+        if self.wildcard_budget:
+            # Each runtime-variable entry substitutes to exactly one label, so the item can carry at most
+            # `wildcard_budget` labels from wildcards (including inherited wildcards and wildcards of
+            # earlier steps). On an item the loop CREATED (`declared`), those are the only labels it can
+            # ever carry — the budget bounds the wildcards there and nothing else can explain a missing
+            # label: one wildcard never covers two missing labels. On a started or reused item the item
+            # may also carry labels no spec names, so the budget is only one possibility, not the bound:
+            # the last branch below covers the rest (a wildcard counts as the step's concrete change — it
+            # may BE a required label). Only a wildcard added by THIS step can re-place a removed label:
+            # a carried wildcard label was set earlier and is gone after a removal.
             unexplained = missing - maybe - net_added
-            if self.declared and len(unexplained) <= self.add_wildcards:
+            if (
+                self.declared
+                and len(unexplained) <= self.wildcard_budget
+                and len(unexplained & gone) <= self.add_wildcards
+            ):
                 return Certainty.POSSIBLE
         if missing <= maybe and concrete:
             return Certainty.POSSIBLE
@@ -463,6 +472,7 @@ class _Tracked:
     gone: frozenset[str] = frozenset()  # labels an earlier step took away: surely absent unless re-added
     state: ItemState = ItemState.OPEN  # the state an earlier step left the item in
     state_unknown: bool = False  # an earlier `edit` set the state from a runtime variable: open or closed
+    wildcards: int = 0  # wildcard labels the item may carry from this or earlier steps
 
 
 def _repo(raw: object, default: str) -> str:
@@ -575,6 +585,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             maybe,
             complete=not (labels_wildcards or maybe_wildcards or effect.incomplete),
             declared=not effect.incomplete,
+            wildcards=labels_wildcards + maybe_wildcards,
         )
         items[effect.target] = tracked
         return Handoff(
@@ -589,6 +600,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             complete=tracked.complete,
             declared=tracked.declared,
             add_wildcards=labels_wildcards + maybe_wildcards,
+            wildcard_budget=tracked.wildcards,
         )
     tracked = items.get(effect.target) if effect.target else None
     if tracked is None or tracked.item is not kind:
@@ -611,6 +623,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             maybe=tracked.maybe - removed,
             complete=tracked.complete and not wildcard,
             gone=gone,
+            wildcards=tracked.wildcards + labels_wildcards,
         )
         if effect.target:
             items[effect.target] = tracked
@@ -632,6 +645,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             complete=tracked.complete,
             declared=tracked.declared,
             add_wildcards=labels_wildcards,
+            wildcard_budget=tracked.wildcards,
             remove_wildcard=remove_wildcards > 0,
         )
     if effect.op is EffectOp.REOPEN:
@@ -651,6 +665,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             removed_ever=tracked.gone,
             complete=tracked.complete,
             declared=tracked.declared,
+            wildcard_budget=tracked.wildcards,
             state_changed=changed,
         )
     if effect.op is EffectOp.STATE_CHANGE:
@@ -671,6 +686,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             removed_ever=tracked.gone,
             complete=tracked.complete,
             declared=tracked.declared,
+            wildcard_budget=tracked.wildcards,
             state_changed=True,
             state_unknown=True,
         )
@@ -703,6 +719,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         state_changed=changed,
         complete=tracked.complete,
         declared=tracked.declared,
+        wildcard_budget=tracked.wildcards,
     )
 
 

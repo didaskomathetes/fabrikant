@@ -146,6 +146,14 @@ def test_flow_map_navigation(page):
     _tap(page, "step:develop:0")
     assert "new PR [dev]" in page.inner_text("#flowpanel")
 
+    # Tapping a chain edge (no aggregated `edges` array) must not raise a page error.
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    chain = page.evaluate("flow.cy.edges('[kind=\"next\"]')[0].id()")
+    page.evaluate(f"flow.cy.getElementById('{chain}').emit('tap')")
+    page.wait_for_timeout(100)
+    assert errors == []
+
     # Finder jumps to another loop; back returns.
     page.fill("#flow-find", "refine")
     page.dispatch_event("#flow-find", "change")

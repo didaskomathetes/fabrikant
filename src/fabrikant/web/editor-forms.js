@@ -118,7 +118,7 @@ const GE_STEP_SCHEMAS = {
     ["action", "", GE_FIELD.text],
     ["labels", "list", GE_FIELD.list],
     ["remove_labels", "list", GE_FIELD.list],
-    ["inherit_labels", "", GE_FIELD.bool],
+    ["inherit_labels", "list", GE_FIELD.list],
     ["limit", "", GE_FIELD.num],
     ["only_if", "", GE_FIELD.text],
     ["append", "", GE_FIELD.area],

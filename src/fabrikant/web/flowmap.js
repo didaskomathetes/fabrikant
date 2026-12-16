@@ -470,6 +470,7 @@ function flowShowEdge(agg) {
   if (!agg) return;
   const byId = flowNodes();
   const name = (id) => (byId[id] ? flowNodeLabel(byId[id]).split("\n")[0] : id.replace(/^step:[^:]*:/, "#"));
+  if (!agg.edges) return;
   flowPanel(`${esc(name(agg.source))} → ${esc(name(agg.target))}`, flowEdgeList(agg.edges, "target"));
 }
 
