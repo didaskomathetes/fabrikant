@@ -547,19 +547,24 @@ def test_adr_index_is_untrusted_context():
 
 
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+PROMPT_FILES = sorted(PROMPTS.glob("*.md"))
+# Any `-m` option on a line that calls pytest (double/single quotes, reordered flags, `-m=...`).
+PYTEST_MARKER_OPTION = re.compile(r"\bpytest\b[^\n]*\s-m(?=[\s=\"']|$)")
+# `fabrikant/` assumed to be the package scope (backticked or plain), not e.g. `src/fabrikant/`.
+FABRIKANT_PACKAGE_SCOPE = re.compile(r"(?<![\w/])`?fabrikant/`?\s+package")
 
 
-def test_prompts_do_not_override_the_default_pytest_marker_filter():
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda p: p.name)
+def test_prompts_do_not_override_the_default_pytest_marker_filter(prompt):
     """A command-line `-m` replaces the `-m "not browser and not perf"` from addopts and would run the
     serial wall-clock perf tier; the prompts must call plain `uv run pytest`."""
-    for prompt in PROMPTS.glob("*.md"):
-        assert 'pytest -m "not browser"' not in prompt.read_text(), prompt.name
+    assert not PYTEST_MARKER_OPTION.search(prompt.read_text()), prompt.name
 
 
-def test_prompts_do_not_assume_a_fabrikant_subpackage_checkout():
+@pytest.mark.parametrize("prompt", PROMPT_FILES, ids=lambda p: p.name)
+def test_prompts_do_not_assume_a_fabrikant_subpackage_checkout(prompt):
     """The checkout root is the repo root (spec: `root = git repo root`); there is no `fabrikant/` package dir."""
-    for prompt in PROMPTS.glob("*.md"):
-        assert "the repo's `fabrikant/` package" not in prompt.read_text(), prompt.name
+    assert not FABRIKANT_PACKAGE_SCOPE.search(prompt.read_text()), prompt.name
 
 
 def test_pr_reply_does_not_reset_the_previous_commit_on_red_checks():
