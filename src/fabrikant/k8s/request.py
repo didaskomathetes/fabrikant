@@ -11,6 +11,8 @@ import json
 import re
 from dataclasses import asdict, dataclass
 
+from .settings import check_profile
+
 _NAME_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 _NAME_PREFIX = "fab-exec-"
 _NAME_SLUG_MAX = 40  # leaves room for the prefix and the hash within the 63-character limit
@@ -35,7 +37,7 @@ class PodRequest:
     work_size: str = ""
     tmp_size: str = ""  # /tmp volume; empty: the sandbox default
     user: str = ""  # "uid:gid"; empty: the unprivileged default
-    profile: str = ""  # egress profile: "" (steps and agents) or "chat" (the chat copilot's CLI, ADR 0078)
+    profile: str = ""  # egress profile (settings.PROFILES): "" (steps and agents) or "chat" (chat copilot, ADR 0078)
     mcp_url: str = ""  # chat: the MCP endpoint the pod must reach through the chat proxy (its gate checks it)
 
     def to_json(self) -> str:
@@ -43,9 +45,14 @@ class PodRequest:
 
     @classmethod
     def from_json(cls, raw: str) -> PodRequest:
+        """Parse the client argv's request.
+
+        Raises:
+            ValueError: malformed JSON or an unknown ``profile`` (refused at the client-process boundary)."""
         data = json.loads(raw)
         for key in _TUPLE_FIELDS:
             data[key] = tuple(data.get(key) or ())
+        check_profile(data.get("profile", ""))
         return cls(**data)
 
 
