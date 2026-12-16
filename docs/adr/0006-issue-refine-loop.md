@@ -88,7 +88,7 @@ implemented automatically.
 ## Addendum 2026-11-04 (ADR 0013, stage 1)
 
 `classify` writes **every** acceptance criterion in the format
-`- [ ] <criterion> — Prüfung: <test | command | observation>` (prompt +
+`- [ ] <criterion> — Check: <test | command | observation>` (prompt +
 response schema). The verification hint is a pointer for reviewers/QA, **not an
 executable command** — deterministic checks only run as `shell` steps defined
 in the spec. Existing issues without a verification hint stay

@@ -64,7 +64,7 @@ def test_from_workflow_takes_env_of_the_step_that_runs_pytest(mod):
 
 @pytest.mark.parametrize(
     ("workflow", "message"),
-    [({"jobs": {}}, "fehlt"), ({"jobs": {"python-test": {"steps": []}}}, "keine matrix")],
+    [({"jobs": {}}, "missing"), ({"jobs": {"python-test": {"steps": []}}}, "no matrix")],
 )
 def test_from_workflow_rejects_missing_job_or_matrix(mod, workflow, message):
     with pytest.raises(ValueError, match=message):
@@ -121,7 +121,7 @@ def test_changed_paths_includes_committed_unstaged_and_untracked(mod, repo):
 def test_main_nothing_affected(mod, repo, capsys):
     (repo / "README.md").write_text("doc")
     assert mod.main(["--root", str(repo), "--base", "main"]) == 0
-    assert "nichts zu tun" in capsys.readouterr().out
+    assert "nothing to do" in capsys.readouterr().out
 
 
 def test_main_dry_run_lists_selection(mod, repo, capsys):
@@ -247,14 +247,14 @@ def test_run_entry_with_rerun_retries_only_crashes(mod, monkeypatch, tmp_path, c
     monkeypatch.setattr(mod, "run_entry", fake_run)
     assert mod.run_entry_with_rerun(mod.MatrixEntry("p", "src/p"), {}, tmp_path) is mod.Outcome(expected)
     assert len(seen) == calls
-    assert ("abgestürzt" in capsys.readouterr().out) is (runs[0] == "crash")
+    assert ("crashed" in capsys.readouterr().out) is (runs[0] == "crash")
 
 
 @pytest.mark.parametrize(
     ("outcomes", "code", "stderr"),
     [
         ([("a", "pass"), ("b", "pass")], 0, ""),
-        ([("a", "crash"), ("b", "pass")], 75, "abgestürzt: a"),
+        ([("a", "crash"), ("b", "pass")], 75, "crashed: a"),
         ([("a", "crash"), ("b", "fail")], 1, "rot: b"),  # a real red result beats the crash
     ],
 )

@@ -93,11 +93,11 @@ class TestMatrix:
     def from_workflow(cls, workflow: dict, job: str) -> TestMatrix:
         jobdef = (workflow.get("jobs") or {}).get(job)
         if not jobdef:
-            raise ValueError(f"Job {job!r} fehlt im Workflow")
+            raise ValueError(f"Job {job!r} missing from the workflow")
         include = ((jobdef.get("strategy") or {}).get("matrix") or {}).get("include") or []
         entries = [MatrixEntry(str(e["package"]), str(e["test_home"])) for e in include]
         if not entries:
-            raise ValueError(f"Job {job!r}: keine matrix.include-Einträge mit package/test_home")
+            raise ValueError(f"Job {job!r}: no matrix.include entries with package/test_home")
         step = next((s for s in jobdef.get("steps") or [] if PYTEST_RUN.search(str(s.get("run", "")))), {})
         env = {k: str(v) for k, v in (step.get("env") or {}).items() if GH_EXPRESSION not in str(v)}
         return cls(entries, env)
@@ -155,7 +155,7 @@ def run_entry_with_rerun(entry: MatrixEntry, env: dict[str, str], root: Path, co
     for attempt in range(CRASH_RERUNS):
         if outcome is not Outcome.CRASH:
             break
-        print(f"⚠ {entry.test_home}: pytest abgestürzt (Signal) — Neustart {attempt + 1}/{CRASH_RERUNS}", flush=True)
+        print(f"⚠ {entry.test_home}: pytest crashed (signal) — restart {attempt + 1}/{CRASH_RERUNS}", flush=True)
         outcome = run_entry(entry, env, root, cov_xml)
     return outcome
 
@@ -166,13 +166,13 @@ def exit_status(outcomes: list[tuple[str, Outcome]]) -> int:
     failed = [home for home, o in outcomes if o is Outcome.FAIL]
     crashed = [home for home, o in outcomes if o is Outcome.CRASH]
     if crashed:
-        print(f"abgestürzt: {', '.join(crashed)}", file=sys.stderr)
+        print(f"crashed: {', '.join(crashed)}", file=sys.stderr)
     if failed:
         print(f"rot: {', '.join(failed)}", file=sys.stderr)
         return EXIT_RED
     if crashed:
         return EX_TEMPFAIL
-    print(f"grün: {len(outcomes)} Paket(e)")
+    print(f"green: {len(outcomes)} package(s)")
     return 0
 
 
@@ -190,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     matrix = TestMatrix.from_workflow(yaml.safe_load((args.root / args.workflow).read_text()), args.job)
     selected = list(matrix.entries) if args.all else matrix.affected(changed_paths(args.base, args.root))
     if not selected:
-        print("keine Test-Komponente betroffen — nichts zu tun")
+        print("no test component affected — nothing to do")
         return 0
     if args.dry_run:
         for e in selected:

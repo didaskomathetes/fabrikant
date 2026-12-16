@@ -160,20 +160,20 @@ def test_gate_per_classification():
 def test_classify_prompt_defaults_to_ready():
     """Regressionsschutz (ADR 0017): needs approval nur bei benannten Gründen, nicht 'im Zweifel'."""
     prompt = _refine_steps()["classify"]["prompt"]
-    assert 'Im Zweifel: "needs approval"' not in prompt
-    for reason in ("Architektur:", "Sehr groß:", "Kritisch:", "Security", "DSGVO"):
+    assert 'When in doubt: "needs approval"' not in prompt
+    for reason in ("Architecture:", "Very large:", "Critical:", "security model", "GDPR"):
         assert reason in prompt, reason
-    assert "KEIN Grund" in prompt  # bloßes Berühren von Engine/ADR-Themen gatet nicht
+    assert "is NOT a reason" in prompt  # bloßes Berühren von Engine/ADR-Themen gatet nicht
 
 
 def test_classify_prompt_requires_ac_check_hint_format():
-    """ADR 0013 Stufe 1: AC im Format `- [ ] <Kriterium> — Prüfung: <…>` — der
+    """ADR 0013 Stufe 1: AC im Format `- [ ] <criterion> — Check: <…>` — der
     Prüfhinweis ist ein Reviewer-Hinweis, kein ausführbares Kommando."""
     prompt = _refine_steps()["classify"]["prompt"]
-    assert "- [ ] <Kriterium> — Prüfung: <Test | Befehl | Beobachtung>" in prompt
-    assert "KEIN ausführbares Kommando" in prompt
+    assert "- [ ] <criterion> — Check: <test | command | observation>" in prompt
+    assert "NOT an executable command" in prompt
     # Das Format steht auch im Antwort-Schema (nicht nur als Prosa-Regel).
-    assert "Prüfung: <Test | Befehl | Beobachtung>" in prompt.split("Antwort-Schema:", 1)[1]
+    assert "Check: <test | command | observation>" in prompt.split("Answer schema:", 1)[1]
 
 
 def test_close_issue_closes_not_deletes():
@@ -234,7 +234,7 @@ def test_refine_lists_other_issues_for_duplicate_and_blocker_check():
     assert emitted["open_issues"]["state"] == "open" and emitted["closed_issues"]["state"] == "closed"
     for st in emitted.values():
         assert st["action"] == "list" and st["labels"] == ["fabrikant"]
-    assert "Duplikat" in steps["classify"]["prompt"]
+    assert "Duplicate check" in steps["classify"]["prompt"]
     assert steps["classify"]["untrusted"][-2:] == ["open_issues", "closed_issues"]
 
 

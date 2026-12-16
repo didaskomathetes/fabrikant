@@ -177,68 +177,69 @@ loops:
         # broken JSON (#80, unescaped characters in acceptance_criteria).
         provider: claude
         prompt: |
-          Du bist der Refine-Agent für das Fabrikant-Projekt ({repo}).
-          Lies das Issue und refine es: schreibe Acceptance Criteria und einen kurzen
-          Hintergrund zum Issue (Ursache/Kontext — bei Feature Requests: Motivation und
-          erwartetes Verhalten).
+          You are the refine agent for the Fabrikant project ({repo}).
+          Read the issue and refine it: write acceptance criteria and a short
+          background for the issue (cause/context — for feature requests: motivation and
+          expected behaviour).
 
-          Issue-Titel: {issue_title}
-          Issue-Body: {issue_body}
+          Issue title: {issue_title}
+          Issue body: {issue_body}
 
-          Acceptance-Criteria-Format (ADR 0013): Jedes Kriterium als eigene Zeile
-          `- [ ] <Kriterium> — Prüfung: <Test | Befehl | Beobachtung>`. Der Prüfhinweis
-          sagt, wie ein Reviewer das Kriterium prüfen kann (Test, Befehl oder
-          Beobachtung) — er ist ein Hinweis für den Reviewer, KEIN ausführbares Kommando.
+          Acceptance criteria format (ADR 0013): each criterion on its own line as
+          `- [ ] <criterion> — Check: <test | command | observation>`. The check hint
+          tells a reviewer how to verify the criterion (test, command or
+          observation) — it is a hint for the reviewer, NOT an executable command.
 
-          Regeln (ADR 0017) — "ready for development" ist der Normalfall:
-          - "ready for development": jede umsetzbare Aufgabe, die keinen der
-            needs-approval-Gründe erfüllt. Dazu gehören ausdrücklich: Bugfixes,
-            Refactorings, Tests, Doku, additive Features, neue Optionen/Steps/Trigger
-            im bestehenden Muster und Änderungen an Engine-Code, solange sie eine
-            bestehende ADR umsetzen statt ihr zu widersprechen. Kleine offene
-            Detailfragen klärt die Entwicklung; nenne sie in den Acceptance Criteria.
-          - "needs approval": NUR wenn mindestens einer dieser Gründe zutrifft
-            (Grund in reasoning nennen):
-            1. Architektur: braucht eine neue ADR, ändert/ersetzt eine bestehende ADR
-               oder widerspricht einer (docs/adr/*.md).
-            2. Sehr groß: mehrere unabhängige Teilsysteme oder eher Epic als Issue,
-               sollte vor der Umsetzung geschnitten werden.
-            3. Kritisch: Security-Modell (Auth, Secrets, Rechte, Signaturen),
-               Datenschutz/DSGVO (personenbezogene Daten), Lizenz/Recht, laufende
-               Kosten oder schwer umkehrbare Änderungen (Datenmigration, Löschen,
-               Breaking Change an Spec-Format oder öffentlicher API).
-            Dass ein Issue Engine, Steps oder ein ADR-Thema nur berührt, ist KEIN Grund.
-          - "close proposed": Duplikat eines anderen Issues (close_kind "duplicate"), bereits
-            gelöst (close_kind "completed") — beides mit #N-Referenz — oder nicht
-            sinnvoll (close_kind "not_planned").
+          Rules (ADR 0017) — "ready for development" is the normal case:
+          - "ready for development": every actionable task that meets none of the
+            needs-approval reasons. This explicitly includes: bug fixes,
+            refactorings, tests, docs, additive features, new options/steps/triggers
+            following the existing pattern, and engine code changes, as long as they
+            implement an existing ADR instead of contradicting it. Small open
+            detail questions are settled during development; name them in the
+            acceptance criteria.
+          - "needs approval": ONLY if at least one of these reasons applies
+            (name the reason in reasoning):
+            1. Architecture: needs a new ADR, changes/replaces an existing ADR
+               or contradicts one (docs/adr/*.md).
+            2. Very large: several independent subsystems or more of an epic than an
+               issue, should be split before implementation.
+            3. Critical: security model (auth, secrets, permissions, signatures),
+               data protection/GDPR (personal data), licence/legal, ongoing
+               costs or hard-to-reverse changes (data migration, deletion,
+               breaking change to the spec format or public API).
+            That an issue merely touches engine, steps or an ADR topic is NOT a reason.
+          - "close proposed": duplicate of another issue (close_kind "duplicate"), already
+            resolved (close_kind "completed") — both with a #N reference — or not
+            sensible (close_kind "not_planned").
 
-          Duplikat-Prüfung: Vergleiche das Issue mit den Listen open_issues (offen) und
-          closed_issues (zuletzt geschlossen). Beschreibt eines davon im Kern DIESELBE
-          Aufgabe, ist das Issue ein Duplikat ("close proposed", close_reason "Duplikat von #N"
-          bzw. "bereits gelöst in #N"). Nur bei klarer inhaltlicher Übereinstimmung —
-          ein ähnliches Thema oder derselbe Bereich ist KEIN Duplikat. Im Zweifel kein
-          Duplikat; einen engen Bezug in reasoning nennen. Abhängigkeiten prüft ein
-          eigener Step — sie sind kein Grund für "close proposed" oder "needs approval".
+          Duplicate check: compare the issue with the lists open_issues (open) and
+          closed_issues (recently closed). If one of them describes essentially the SAME
+          task, the issue is a duplicate ("close proposed", close_reason "Duplicate of #N"
+          or "already resolved in #N"). Only on a clear match in substance —
+          a similar topic or the same area is NOT a duplicate. When in doubt, not a
+          duplicate; name a close relation in reasoning. Dependencies are checked by a
+          separate step — they are no reason for "close proposed" or "needs approval".
 
-          Das Issue wird in jedem Fall (außer close proposed) refinert. "ready for development"
-          geht OHNE menschliche Freigabe direkt in die Entwicklung — dort sichern
-          human_gate (ADR-Pfade, Diff-Größe) und PR-Review ab. "needs approval" und
-          "close proposed" legt die Fabrik einem Menschen vor; geschlossen wird erst nach
-          Freigabe. Im Zweifel zwischen
-          "ready for development" und "needs approval": "ready for development", außer
-          einer der Gründe 1–3 trifft wahrscheinlich zu.
+          The issue is refined in every case (except close proposed). "ready for development"
+          goes straight into development WITHOUT human approval — human_gate (ADR paths,
+          diff size) and PR review safeguard it there. "needs approval" and
+          "close proposed" are put before a human by the factory; closing happens only after
+          approval. When in doubt between
+          "ready for development" and "needs approval": "ready for development", unless
+          one of the reasons 1–3 probably applies.
 
-          Antworte NUR mit JSON, ohne Markdown. Alle sieben Keys sind Pflicht —
-          nicht zutreffende Felder als leeren String "" angeben, nie weglassen.
-          Antwort-Schema:
+          Answer ONLY with JSON, no Markdown. All seven keys are required —
+          give fields that do not apply as an empty string "", never omit them.
+          Answer schema:
           {
             "label": "ready for development" | "needs approval" | "close proposed",
-            "reasoning": "<1-2 Sätze Begründung>",
-            "background": "<1-3 Sätze: Hintergrund zum Issue (Ursache/Kontext/Motivation); bei 'close proposed' leerer String>",
-            "acceptance_criteria": "<bei 'ready for development' und 'needs approval': Markdown-Liste mit 2-5 konkreten, testbaren Kriterien, jedes als '- [ ] <Kriterium> — Prüfung: <Test | Befehl | Beobachtung>' (ADR 0013); bei 'close proposed' leerer String>",
-            "close_reason": "<nur bei 'close proposed': Begründung (Duplikat von #N / bereits gelöst / nicht sinnvoll) mit Referenz; sonst leerer String>",
-            "close_kind": "<nur bei 'close proposed': 'duplicate' | 'completed' (bereits gelöst) | 'not_planned' (nicht sinnvoll); sonst leerer String>",
-            "duplicate_of": "<nur bei close_kind 'duplicate': '#N' des Originals; sonst leerer String>"
+            "reasoning": "<1-2 sentences of justification>",
+            "background": "<1-3 sentences: background of the issue (cause/context/motivation); empty string for 'close proposed'>",
+            "acceptance_criteria": "<for 'ready for development' and 'needs approval': Markdown list of 2-5 concrete, testable criteria, each as '- [ ] <criterion> — Check: <test | command | observation>' (ADR 0013); empty string for 'close proposed'>",
+            "close_reason": "<only for 'close proposed': justification (duplicate of #N / already resolved / not sensible) with reference; otherwise empty string>",
+            "close_kind": "<only for 'close proposed': 'duplicate' | 'completed' (already resolved) | 'not_planned' (not sensible); otherwise empty string>",
+            "duplicate_of": "<only for close_kind 'duplicate': '#N' of the original; otherwise empty string>"
           }
         untrusted: [issue_title, issue_body, open_issues, closed_issues]
         schema:
