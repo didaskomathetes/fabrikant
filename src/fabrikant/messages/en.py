@@ -298,6 +298,8 @@ MESSAGES: dict[str, str] = {
     "engine.trigger_check_failed": "Trigger check failed",
     "engine.trigger_discarded": "Trigger discarded",
     "engine.no_free_slot": "No free slot (limit/lock)",
+    "engine.trigger_already_ran": "Trigger already ran",
+    "engine.worker_start_failed": "Worker start failed",
     "engine.unknown_project": "Unknown project: {project_name}",
     "engine.unknown_loop_available": "Unknown loop: {loop_name} (available: {v2})",
     "engine.resume_run_not_found": "Resume: run {resume_id} not found",

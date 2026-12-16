@@ -549,6 +549,6 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
     try:
         _spawn_manual(attempt)
     except RuntimeError as e:
-        attempt.abort(f"Worker start failed: {e}")
-        raise RetryBlocked(f"Worker start failed: {e}") from e
+        attempt.abort(f"{_t('engine.worker_start_failed')}: {e}")
+        raise RetryBlocked(f"{_t('engine.worker_start_failed')}: {e}") from e
     return run_id

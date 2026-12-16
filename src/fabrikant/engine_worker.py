@@ -458,7 +458,7 @@ def start_run(
         if done is not None:
             done.set()
         with contextlib.suppress(Exception):
-            _fail_queued_record(name, run_id, "Worker start failed", clear_trigger=True)
+            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"), clear_trigger=True)
         raise
     return True
 
@@ -508,7 +508,7 @@ def _claim_trigger_run_checked(
         raise
     if seen:
         claim.release()
-        return None, "trigger already ran"
+        return None, _t("engine.trigger_already_ran")
     return claim, None
 
 
@@ -606,7 +606,7 @@ def _start_priority_run(
 
     def on_start_error() -> None:
         if queued:
-            _fail_queued_record(name, run_id, "Worker start failed")
+            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"))
 
     def on_queued() -> None:
         nonlocal queued
