@@ -7,7 +7,7 @@ import sys
 import time
 import types
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from kubernetes.stream.ws_client import STDERR_CHANNEL
@@ -817,10 +817,10 @@ def test_client_diagnostics_are_recognised_by_the_backend(monkeypatch):
     stderr is what the backend splits off, also when the CLI itself quoted the marker before."""
     from fabrikant.k8s import client, cluster
 
-    monkeypatch.setattr(cluster, "pod_diagnostics", lambda api, ns, name: "fab-exec:\nphase=Failed")
+    monkeypatch.setattr(cluster.Cluster, "pod_diagnostics", lambda self, name: f"{name}:\nphase=Failed")
     err = io.BytesIO()
     err.write(f"the CLI quoted {DIAGNOSTICS_MARKER} itself\n".encode())
-    client._emit_diagnostics(None, "ns", "fab-exec", {STDERR_CHANNEL: err})
+    client._emit_diagnostics(cluster.Cluster(cast(Any, None), "ns"), "fab-exec", {STDERR_CHANNEL: err})
     assert _pod_diagnostics_from_stderr(err.getvalue().decode()) == "fab-exec:\nphase=Failed"
 
 

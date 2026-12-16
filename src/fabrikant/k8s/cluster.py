@@ -17,6 +17,8 @@ import selectors
 import ssl
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -55,7 +57,11 @@ _TERMINAL_WAITING = frozenset(
         "CreateContainerError",
     }
 )
+_STATE_KINDS = ("terminated", "waiting", "running")  # summary order of a container's `state`
+_LAST_STATE_KINDS = ("terminated", "waiting")  # what a restarted container's `lastState` can hold
+_UNKNOWN = "?"  # phase/name of a pod status that lacks them
 _SUCCESS = "Success"
+_MISSING_FILE_EXIT = 3  # exit code of the copy-out script when the file does not exist
 
 
 class ClusterError(RuntimeError):
@@ -71,8 +77,9 @@ def _api_error(operation: str, e: ApiException) -> ClusterError:
     return kind(t("k8s.cluster.api_error", operation=operation, status=e.status, reason=e.reason))
 
 
-def core_api(settings: K8sSettings, temp_dir: str) -> client.CoreV1Api:
-    """API client: the kubeconfig context if one is set, in-cluster config inside a pod, else the current context.
+def cluster_client(settings: K8sSettings, temp_dir: str) -> Cluster:
+    """Client for ``settings.namespace``: the kubeconfig context if one is set, in-cluster config inside a pod,
+    else the current context.
 
     ``temp_dir`` receives the certificate files the client library writes for inline kubeconfig data
     (it keeps them until the process exits); callers pass a private directory they own. The global
@@ -84,93 +91,115 @@ def core_api(settings: K8sSettings, temp_dir: str) -> client.CoreV1Api:
         config.load_kube_config(
             context=settings.context or None, client_configuration=conf, persist_config=False, temp_file_path=temp_dir
         )
-    return client.CoreV1Api(client.ApiClient(conf))
+    return Cluster(client.CoreV1Api(client.ApiClient(conf)), settings.namespace)
+
+
+@dataclass(frozen=True)
+class StateDetail:
+    """One container state (`running`/`waiting`/`terminated`): the fields the adapter reads."""
+
+    reason: str | None = None
+    exit_code: int | None = None
+    message: str | None = None
+
+    def text(self) -> str:
+        """`reason=… exitCode=… message=…` (each field only when set; message bounded)."""
+        fields = []
+        if self.reason:
+            fields.append(f"reason={self.reason}")
+        if self.exit_code is not None:
+            fields.append(f"exitCode={self.exit_code}")
+        if self.message:
+            fields.append(f"message={self.message[:_STATE_MESSAGE_MAX_CHARS]}")
+        return " ".join(fields)
+
+
+@dataclass(frozen=True)
+class ContainerStateView:
+    """A container's `state` or `lastState`: at most one kind is set by the API server."""
+
+    terminated: StateDetail | None = None
+    waiting: StateDetail | None = None
+    running: StateDetail | None = None
+
+    def parts(self, kinds: tuple[str, ...]) -> list[tuple[str, StateDetail]]:
+        """The set states among ``kinds``, in that order."""
+        return [(kind, part) for kind in kinds if (part := getattr(self, kind)) is not None]
+
+
+@dataclass(frozen=True)
+class ContainerStatusView:
+    """One init or regular container status of a pod."""
+
+    name: str
+    init: bool
+    restart_count: int = 0
+    state: ContainerStateView = ContainerStateView()
+    last_state: ContainerStateView = ContainerStateView()
+
+
+@dataclass(frozen=True)
+class PodStatusView:
+    """The parsed status of a pod; ``containers`` lists init containers first, then regular ones.
+
+    ``phase`` is ``"?"`` when the pod has no status at all."""
+
+    phase: str | None = _UNKNOWN
+    reason: str | None = None
+    containers: tuple[ContainerStatusView, ...] = ()
+
+    def waiting_failure(self) -> str | None:
+        """Reason why a container will never start (image or configuration), else ``None``."""
+        for st in self.containers:
+            waiting = st.state.waiting
+            if waiting is not None and waiting.reason in _TERMINAL_WAITING:
+                return f"{st.name}: {waiting.reason}: {waiting.message or ''}".strip()
+        return None
+
+
+def _parse_detail(part: Any) -> StateDetail | None:
+    if not part:
+        return None
+    message = getattr(part, "message", None)
+    return StateDetail(
+        reason=getattr(part, "reason", None),
+        exit_code=getattr(part, "exit_code", None),
+        message=None if message is None else str(message),
+    )
+
+
+def _parse_state(state: Any) -> ContainerStateView:
+    return ContainerStateView(**{kind: _parse_detail(getattr(state, kind, None)) for kind in _STATE_KINDS})
+
+
+def _parse_container(st: Any, init: bool) -> ContainerStatusView:
+    return ContainerStatusView(
+        name=getattr(st, "name", _UNKNOWN),
+        init=init,
+        restart_count=getattr(st, "restart_count", 0) or 0,
+        state=_parse_state(getattr(st, "state", None)),
+        last_state=_parse_state(getattr(st, "last_state", None)),
+    )
+
+
+def parse_pod_status(pod: Any) -> PodStatusView:
+    """Parse the untrusted pod object of the API (or a duck-typed fake) into a :class:`PodStatusView`.
+
+    The only place that touches the raw object: a missing status, state, status list or restart
+    count becomes the view's default."""
+    status = getattr(pod, "status", None)
+    statuses = [(st, True) for st in getattr(status, "init_container_statuses", None) or []]
+    statuses += [(st, False) for st in getattr(status, "container_statuses", None) or []]
+    return PodStatusView(
+        phase=getattr(status, "phase", _UNKNOWN),
+        reason=getattr(status, "reason", None),
+        containers=tuple(_parse_container(st, init) for st, init in statuses),
+    )
 
 
 def waiting_failure(pod: Any) -> str | None:
     """Reason why a container of ``pod`` will never start (image or configuration), else ``None``."""
-    statuses = (pod.status.init_container_statuses or []) + (pod.status.container_statuses or [])
-    for st in statuses:
-        waiting = st.state.waiting if st.state else None
-        if waiting is not None and waiting.reason in _TERMINAL_WAITING:
-            return f"{st.name}: {waiting.reason}: {waiting.message or ''}".strip()
-    return None
-
-
-def wait_pod(
-    api: Any,
-    namespace: str,
-    name: str,
-    decide: Callable[[Any], Any],
-    timeout: float,
-    clock: Callable[[], float] = time.monotonic,
-) -> Any:
-    """Watch pod ``name`` until ``decide(pod)`` returns something other than ``None``; returns that.
-
-    Raises:
-        ClusterError: the pod is gone, or ``timeout`` seconds passed."""
-    deadline = clock() + timeout
-    while True:
-        pod = _read(api, namespace, name)
-        if (result := decide(pod)) is not None:
-            return result
-        remaining = deadline - clock()
-        if remaining <= 0:
-            raise ClusterError(t("k8s.cluster.timeout", name=name, seconds=int(timeout)))
-        for event_pod in _watch(api, namespace, name, pod.metadata.resource_version, remaining):
-            if (result := decide(event_pod)) is not None:
-                return result
-
-
-def _read(api: Any, namespace: str, name: str, timeout: float = API_TIMEOUT_S) -> Any:
-    try:
-        return api.read_namespaced_pod(name, namespace, _request_timeout=timeout)
-    except ApiException as e:
-        raise _api_error("read pod", e) from e
-
-
-def _watch(api: Any, namespace: str, name: str, version: str, remaining: float) -> Iterator[Any]:
-    w = watch.Watch()
-    window = max(1, int(min(remaining, WATCH_WINDOW_S)))
-    try:
-        for event in w.stream(
-            api.list_namespaced_pod,
-            namespace,
-            field_selector=f"metadata.name={name}",
-            resource_version=version,
-            timeout_seconds=window,
-            _request_timeout=window + API_TIMEOUT_S,  # the server ends the watch; this bounds a silent one
-        ):
-            ev = cast(dict[str, Any], event)
-            if ev["type"] == "DELETED":
-                raise ClusterError(t("k8s.cluster.pod_gone", name=name))
-            yield ev["object"]
-    except ApiException as e:
-        if e.status != HTTP_GONE:  # resource version too old: the caller re-reads the pod
-            raise _api_error("watch pod", e) from e
-    finally:
-        w.stop()
-
-
-def _exec(api: Any, namespace: str, name: str, container: str, command: list[str], *, stdin: bool) -> ExecStream:
-    """Open an exec stream with binary channels (the caller bounds what it reads)."""
-    try:
-        resp = stream(
-            api.connect_get_namespaced_pod_exec,
-            name,
-            namespace,
-            container=container,
-            command=command,
-            stdin=stdin,
-            stdout=True,
-            stderr=True,
-            tty=False,
-            binary=True,
-            _preload_content=False,
-        )
-    except ApiException as e:
-        raise _api_error("exec", e) from e
-    return ExecStream(resp)
+    return parse_pod_status(pod).waiting_failure()
 
 
 class ExecStream:
@@ -281,213 +310,286 @@ class _Bounded:
         self.data += data
 
 
-def upload(api: Any, namespace: str, name: str, container: str, source: IO[bytes], size: int, then: str) -> None:
-    """Stream ``size`` bytes of ``source`` into the container, where the shell command ``then`` reads them on stdin.
-
-    The data travels base64-encoded and the receiving side reads exactly its length (``head -c``): the
-    exec channel cannot signal the end of stdin on older clusters.
-
-    Raises:
-        ClusterError: the command failed, wrote too much to stderr, or the transfer took longer than
-            :data:`TRANSFER_TIMEOUT_S`."""
-    encoded_len = 4 * ((size + 2) // 3)
-    script = f"head -c {encoded_len} | base64 -d | {then}"
-    deadline = time.monotonic() + TRANSFER_TIMEOUT_S
-    err = _Bounded(STDERR_CHANNEL, STDERR_LIMIT, "stderr")
-    resp = _exec(api, namespace, name, container, ["sh", "-c", script], stdin=True)
-    try:
-        while chunk := source.read(UPLOAD_CHUNK):
-            resp.write(base64.b64encode(chunk))
-            _pump(resp, err, deadline, wait=0)
-        _pump(resp, err, deadline)
-        code = resp.exit_code()
-    finally:
-        resp.close()
-    if code != 0:
-        raise ClusterError(t("k8s.cluster.upload_failed", code=code, stderr=err.data.decode(errors="replace")[-500:]))
-
-
-def read_file(api: Any, namespace: str, name: str, container: str, path: str, dest: Path, limit: int) -> bool:
-    """Copy ``path`` in the container to the host file ``dest``, at most ``limit`` bytes; False if it does not exist.
-
-    The content is written to disk frame by frame, never held in memory as a whole. ``dest`` appears only
-    once the copy is complete (a partial copy is removed), so its existence means "a whole file came back".
-
-    Raises:
-        ClusterError: the file is larger than ``limit`` (reading stops there), the exec failed, or the
-            copy took longer than :data:`TRANSFER_TIMEOUT_S`."""
-    script = 'test -f "$1" || exit 3; exec cat "$1"'
-    deadline = time.monotonic() + TRANSFER_TIMEOUT_S
-    part = dest.with_name(dest.name + ".part")
-    err = _Bounded(STDERR_CHANNEL, STDERR_LIMIT, "stderr")
-    written = 0
-    resp = _exec(api, namespace, name, container, ["sh", "-c", script, "read", path], stdin=False)
-    try:
-        with part.open("xb") as f:
-
-            def handle(channel: int, data: bytes) -> None:
-                nonlocal written
-                if channel != STDOUT_CHANNEL:
-                    err(channel, data)
-                    return
-                written += len(data)
-                if written > limit:
-                    raise ClusterError(t("k8s.cluster.too_large", path=path, limit=limit))
-                f.write(data)
-
-            _pump(resp, handle, deadline)
-        code = resp.exit_code()
-    except BaseException:
-        part.unlink(missing_ok=True)
-        raise
-    finally:
-        resp.close()
-    if code != 0:
-        part.unlink(missing_ok=True)
-        if code == 3:
-            return False
-        raise ClusterError(t("k8s.cluster.read_failed", path=path, code=code))
-    os.replace(part, dest)
-    return True
-
-
-def run(
-    api: Any,
-    namespace: str,
-    name: str,
-    container: str,
-    command: list[str],
-    sinks: dict[int, IO[bytes]],
-    limit: int,
-) -> int:
-    """Run ``command`` in the container and forward stdout and stderr to ``sinks`` *as they arrive*.
-
-    Every frame is written and flushed before the next one is read; the output bound is checked per
-    frame. Returns the command's exit code. What was forwarded stays forwarded, also when the stream breaks.
-
-    Raises:
-        ClusterError: more than ``limit`` bytes of output (stdout and stderr together), or no exit status."""
-    total = 0
-
-    def forward(channel: int, data: bytes) -> None:
-        nonlocal total
-        sink = sinks.get(channel)
-        if sink is None:
-            return
-        total += len(data)
-        if total > limit:
-            raise ClusterError(t("k8s.cluster.too_large", path="output", limit=limit))
-        sink.write(data)
-        sink.flush()
-
-    resp = _exec(api, namespace, name, container, command, stdin=False)
-    try:
-        _pump(resp, forward, deadline=None)
-        return resp.exit_code()
-    finally:
-        resp.close()
-
-
-def create_pod(api: Any, namespace: str, manifest: dict[str, Any]) -> None:
-    """Create a pod from ``manifest``.
-
-    Raises:
-        ClusterError: the API refused it (``ClusterUnavailable``: the API server is not reachable)."""
-    try:
-        api.create_namespaced_pod(namespace, manifest, _request_timeout=API_TIMEOUT_S)
-    except ApiException as e:
-        raise _api_error("create pod", e) from e
-
-
-def delete_pod(api: Any, namespace: str, name: str) -> None:
-    """Delete immediately; a pod that is already gone is fine."""
-    try:
-        api.delete_namespaced_pod(name, namespace, grace_period_seconds=0, _request_timeout=API_TIMEOUT_S)
-    except ApiException as e:
-        if e.status != HTTP_NOT_FOUND:
-            raise _api_error("delete pod", e) from e
-
-
-def delete_pods(api: Any, namespace: str, label_selector: str) -> int:
-    """Delete every pod matching ``label_selector`` immediately; returns how many there were."""
-    try:
-        pods = api.list_namespaced_pod(namespace, label_selector=label_selector, _request_timeout=API_TIMEOUT_S).items
-    except ApiException as e:
-        raise _api_error("list pods", e) from e
-    names = [pod.metadata.name for pod in pods if pod.metadata and pod.metadata.name]
-    for name in names:
-        delete_pod(api, namespace, name)
-    return len(names)
-
-
-def read_configmap(api: Any, namespace: str, name: str) -> dict[str, str]:
-    """The data of ConfigMap ``name`` (empty when it has none).
-
-    Raises:
-        ClusterError: the API refused or failed the request (also: the ConfigMap does not exist)."""
-    try:
-        cm = api.read_namespaced_config_map(name, namespace, _request_timeout=API_TIMEOUT_S)
-    except ApiException as e:
-        raise _api_error("read configmap", e) from e
-    return dict(cm.data or {})
-
-
 def _state_text(part: Any) -> str:
-    """One container state (`running`/`waiting`/`terminated`) as `reason=… exitCode=… message=…`."""
-    fields = []
-    if reason := getattr(part, "reason", None):
-        fields.append(f"reason={reason}")
-    if (exit_code := getattr(part, "exit_code", None)) is not None:
-        fields.append(f"exitCode={exit_code}")
-    if message := getattr(part, "message", None):
-        fields.append(f"message={str(message)[:_STATE_MESSAGE_MAX_CHARS]}")
-    return " ".join(fields)
+    """One raw container state (`running`/`waiting`/`terminated`) as `reason=… exitCode=… message=…`."""
+    detail = _parse_detail(part)
+    return detail.text() if detail else ""
 
 
 def pod_status_summary(pod: Any) -> str:
     """Bounded status summary of a pod for the run log (ADR 0081): phase plus, per container,
     restart count and state/lastState — the terminated reason names an `OOMKilled` container,
-    `lastState` a restarted one. Duck-typed like :func:`waiting_failure`."""
-    status = getattr(pod, "status", None)
-    lines = [f"phase={getattr(status, 'phase', '?')}"]
-    if reason := getattr(status, "reason", None):
-        lines[0] += f" reason={reason}"
-    for st in (getattr(status, "init_container_statuses", None) or []) + (
-        getattr(status, "container_statuses", None) or []
-    ):
-        parts = [f"restartCount={getattr(st, 'restart_count', 0) or 0}"]
-        state = getattr(st, "state", None)
-        for kind in ("terminated", "waiting", "running"):
-            if part := getattr(state, kind, None):
-                parts.append(f"state.{kind} {_state_text(part)}".strip())
-        last = getattr(st, "last_state", None)
-        for kind in ("terminated", "waiting"):
-            if part := getattr(last, kind, None):
-                parts.append(f"lastState.{kind} {_state_text(part)}".strip())
-        lines.append(f"{getattr(st, 'name', '?')}: " + "; ".join(parts))
+    `lastState` a restarted one. Parsed by :func:`parse_pod_status`."""
+    view = parse_pod_status(pod)
+    lines = [f"phase={view.phase}"]
+    if view.reason:
+        lines[0] += f" reason={view.reason}"
+    for st in view.containers:
+        parts = [f"restartCount={st.restart_count}"]
+        parts += [f"state.{kind} {part.text()}".strip() for kind, part in st.state.parts(_STATE_KINDS)]
+        parts += [f"lastState.{kind} {part.text()}".strip() for kind, part in st.last_state.parts(_LAST_STATE_KINDS)]
+        lines.append(f"{st.name}: " + "; ".join(parts))
     return "\n".join(lines)
 
 
-def pod_diagnostics(api: Any, namespace: str, name: str) -> str:
-    """Status summary of a pod, captured before it is deleted (ADR 0081).
+class Cluster:
+    """The cluster port of this adapter (ADR 0075): the Kubernetes API bound to one namespace.
 
-    Not the container log: the container's main process is the hold loop, the CLI output
-    arrives over the exec stream. Best effort by design: a failed read degrades to an
-    `… unavailable: …` line instead of raising, so diagnostics never fail or mask the
-    step/failure they diagnose."""
-    try:
-        summary = pod_status_summary(_read(api, namespace, name, DIAGNOSTICS_TIMEOUT_S))
-    except Exception as e:  # noqa: BLE001 - best effort, see docstring
-        summary = f"pod status unavailable: {e}"
-    return f"{name}:\n{summary}"
+    Every API call goes through :meth:`_mapped`, the one place an ``ApiException`` becomes a
+    :class:`ClusterError` (:class:`ClusterUnavailable` for :data:`UNAVAILABLE_STATUSES`)."""
+
+    def __init__(self, api: client.CoreV1Api, namespace: str) -> None:
+        self._api = api
+        self.namespace = namespace
+
+    @property
+    def api(self) -> client.CoreV1Api:
+        """The raw client (for callers that need an API this port does not offer, e.g. cluster tests)."""
+        return self._api
+
+    @staticmethod
+    @contextmanager
+    def _mapped(operation: str, tolerated: int | None = None) -> Iterator[None]:
+        """Map an ``ApiException`` of the block to a :class:`ClusterError`; status ``tolerated`` is swallowed."""
+        try:
+            yield
+        except ApiException as e:
+            if e.status != tolerated:
+                raise _api_error(operation, e) from e
+
+    def pod(self, name: str, container: str) -> Pod:
+        """Handle on ``container`` of pod ``name`` (exec-based transfers and commands)."""
+        return Pod(self, name, container)
+
+    def create_pod(self, manifest: dict[str, Any]) -> None:
+        """Create a pod from ``manifest``.
+
+        Raises:
+            ClusterError: the API refused it (``ClusterUnavailable``: the API server is not reachable)."""
+        with self._mapped("create pod"):
+            self._api.create_namespaced_pod(
+                self.namespace, cast(Any, manifest), _request_timeout=API_TIMEOUT_S
+            )  # a plain manifest dict is serialised as is
+
+    def delete_pod(self, name: str) -> None:
+        """Delete immediately; a pod that is already gone is fine."""
+        with self._mapped("delete pod", tolerated=HTTP_NOT_FOUND):
+            self._api.delete_namespaced_pod(
+                name, self.namespace, grace_period_seconds=0, _request_timeout=API_TIMEOUT_S
+            )
+
+    def list_pods(self, label_selector: str) -> list[Any]:
+        """The pod objects matching ``label_selector``."""
+        with self._mapped("list pods"):
+            return list(
+                self._api.list_namespaced_pod(
+                    self.namespace, label_selector=label_selector, _request_timeout=API_TIMEOUT_S
+                ).items
+            )
+
+    def delete_pods(self, label_selector: str) -> int:
+        """Delete every pod matching ``label_selector`` immediately; returns how many there were."""
+        names = [pod.metadata.name for pod in self.list_pods(label_selector) if pod.metadata and pod.metadata.name]
+        for name in names:
+            self.delete_pod(name)
+        return len(names)
+
+    def read_configmap(self, name: str) -> dict[str, str]:
+        """The data of ConfigMap ``name`` (empty when it has none).
+
+        Raises:
+            ClusterError: the API refused or failed the request (also: the ConfigMap does not exist)."""
+        with self._mapped("read configmap"):
+            cm = self._api.read_namespaced_config_map(name, self.namespace, _request_timeout=API_TIMEOUT_S)
+        return dict(cm.data or {})
+
+    def can_list_pods(self) -> None:
+        """Cheap reachability and permission check for ``diagnose()``.
+
+        Raises:
+            ClusterError: the API refused or failed the request."""
+        with self._mapped("list pods"):
+            self._api.list_namespaced_pod(self.namespace, limit=1, _request_timeout=API_TIMEOUT_S)
+
+    def wait_pod(
+        self, name: str, decide: Callable[[Any], Any], timeout: float, clock: Callable[[], float] = time.monotonic
+    ) -> Any:
+        """Watch pod ``name`` until ``decide(pod)`` returns something other than ``None``; returns that.
+
+        Raises:
+            ClusterError: the pod is gone, or ``timeout`` seconds passed."""
+        deadline = clock() + timeout
+        while True:
+            pod = self._read(name)
+            if (result := decide(pod)) is not None:
+                return result
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise ClusterError(t("k8s.cluster.timeout", name=name, seconds=int(timeout)))
+            for event_pod in self._watch(name, pod.metadata.resource_version, remaining):
+                if (result := decide(event_pod)) is not None:
+                    return result
+
+    def pod_diagnostics(self, name: str) -> str:
+        """Status summary of a pod, captured before it is deleted (ADR 0081).
+
+        Not the container log: the container's main process is the hold loop, the CLI output
+        arrives over the exec stream. Best effort by design: a failed read degrades to an
+        `… unavailable: …` line instead of raising, so diagnostics never fail or mask the
+        step/failure they diagnose."""
+        try:
+            summary = pod_status_summary(self._read(name, DIAGNOSTICS_TIMEOUT_S))
+        except Exception as e:  # noqa: BLE001 - best effort, see docstring
+            summary = f"pod status unavailable: {e}"
+        return f"{name}:\n{summary}"
+
+    def _read(self, name: str, timeout: float = API_TIMEOUT_S) -> Any:
+        with self._mapped("read pod"):
+            return self._api.read_namespaced_pod(name, self.namespace, _request_timeout=timeout)
+
+    def _watch(self, name: str, version: str, remaining: float) -> Iterator[Any]:
+        w = watch.Watch()
+        window = max(1, int(min(remaining, WATCH_WINDOW_S)))
+        try:
+            # 410: the resource version is too old, the caller re-reads the pod.
+            with self._mapped("watch pod", tolerated=HTTP_GONE):
+                for event in w.stream(
+                    self._api.list_namespaced_pod,
+                    self.namespace,
+                    field_selector=f"metadata.name={name}",
+                    resource_version=version,
+                    timeout_seconds=window,
+                    _request_timeout=window + API_TIMEOUT_S,  # the server ends the watch; this bounds a silent one
+                ):
+                    ev = cast(dict[str, Any], event)
+                    if ev["type"] == "DELETED":
+                        raise ClusterError(t("k8s.cluster.pod_gone", name=name))
+                    yield ev["object"]
+        finally:
+            w.stop()
+
+    def _exec(self, name: str, container: str, command: list[str], *, stdin: bool) -> ExecStream:
+        """Open an exec stream with binary channels (the caller bounds what it reads)."""
+        with self._mapped("exec"):
+            resp = stream(
+                self._api.connect_get_namespaced_pod_exec,
+                name,
+                self.namespace,
+                container=container,
+                command=command,
+                stdin=stdin,
+                stdout=True,
+                stderr=True,
+                tty=False,
+                binary=True,
+                _preload_content=False,
+            )
+        return ExecStream(resp)
 
 
-def can_list_pods(api: Any, namespace: str) -> None:
-    """Cheap reachability and permission check for ``diagnose()``.
+class Pod:
+    """One container of one pod in a :class:`Cluster`: bounded uploads, copy-outs and commands over exec."""
 
-    Raises:
-        ClusterError: the API refused or failed the request."""
-    try:
-        api.list_namespaced_pod(namespace, limit=1, _request_timeout=API_TIMEOUT_S)
-    except ApiException as e:
-        raise _api_error("list pods", e) from e
+    def __init__(self, cluster: Cluster, name: str, container: str) -> None:
+        self.cluster, self.name, self.container = cluster, name, container
+
+    def _exec(self, command: list[str], *, stdin: bool) -> ExecStream:
+        return self.cluster._exec(self.name, self.container, command, stdin=stdin)  # noqa: SLF001 - its own port
+
+    def upload(self, source: IO[bytes], size: int, then: str) -> None:
+        """Stream ``size`` bytes of ``source`` into the container, where the shell command ``then`` reads them on stdin.
+
+        The data travels base64-encoded and the receiving side reads exactly its length (``head -c``): the
+        exec channel cannot signal the end of stdin on older clusters.
+
+        Raises:
+            ClusterError: the command failed, wrote too much to stderr, or the transfer took longer than
+                :data:`TRANSFER_TIMEOUT_S`."""
+        encoded_len = 4 * ((size + 2) // 3)
+        script = f"head -c {encoded_len} | base64 -d | {then}"
+        deadline = time.monotonic() + TRANSFER_TIMEOUT_S
+        err = _Bounded(STDERR_CHANNEL, STDERR_LIMIT, "stderr")
+        resp = self._exec(["sh", "-c", script], stdin=True)
+        try:
+            while chunk := source.read(UPLOAD_CHUNK):
+                resp.write(base64.b64encode(chunk))
+                _pump(resp, err, deadline, wait=0)
+            _pump(resp, err, deadline)
+            code = resp.exit_code()
+        finally:
+            resp.close()
+        if code != 0:
+            raise ClusterError(
+                t("k8s.cluster.upload_failed", code=code, stderr=err.data.decode(errors="replace")[-500:])
+            )
+
+    def read_file(self, path: str, dest: Path, limit: int) -> bool:
+        """Copy ``path`` in the container to the host file ``dest``, at most ``limit`` bytes; False if it does not exist.
+
+        The content is written to disk frame by frame, never held in memory as a whole. ``dest`` appears only
+        once the copy is complete (a partial copy is removed), so its existence means "a whole file came back".
+
+        Raises:
+            ClusterError: the file is larger than ``limit`` (reading stops there), the exec failed, or the
+                copy took longer than :data:`TRANSFER_TIMEOUT_S`."""
+        script = f'test -f "$1" || exit {_MISSING_FILE_EXIT}; exec cat "$1"'
+        deadline = time.monotonic() + TRANSFER_TIMEOUT_S
+        part = dest.with_name(dest.name + ".part")
+        err = _Bounded(STDERR_CHANNEL, STDERR_LIMIT, "stderr")
+        written = 0
+        resp = self._exec(["sh", "-c", script, "read", path], stdin=False)
+        try:
+            with part.open("xb") as f:
+
+                def handle(channel: int, data: bytes) -> None:
+                    nonlocal written
+                    if channel != STDOUT_CHANNEL:
+                        err(channel, data)
+                        return
+                    written += len(data)
+                    if written > limit:
+                        raise ClusterError(t("k8s.cluster.too_large", path=path, limit=limit))
+                    f.write(data)
+
+                _pump(resp, handle, deadline)
+            code = resp.exit_code()
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+        finally:
+            resp.close()
+        if code != 0:
+            part.unlink(missing_ok=True)
+            if code == _MISSING_FILE_EXIT:
+                return False
+            raise ClusterError(t("k8s.cluster.read_failed", path=path, code=code))
+        os.replace(part, dest)
+        return True
+
+    def run(self, command: list[str], sinks: dict[int, IO[bytes]], limit: int) -> int:
+        """Run ``command`` in the container and forward stdout and stderr to ``sinks`` *as they arrive*.
+
+        Every frame is written and flushed before the next one is read; the output bound is checked per
+        frame. Returns the command's exit code. What was forwarded stays forwarded, also when the stream breaks.
+
+        Raises:
+            ClusterError: more than ``limit`` bytes of output (stdout and stderr together), or no exit status."""
+        total = 0
+
+        def forward(channel: int, data: bytes) -> None:
+            nonlocal total
+            sink = sinks.get(channel)
+            if sink is None:
+                return
+            total += len(data)
+            if total > limit:
+                raise ClusterError(t("k8s.cluster.too_large", path="output", limit=limit))
+            sink.write(data)
+            sink.flush()
+
+        resp = self._exec(command, stdin=False)
+        try:
+            _pump(resp, forward, deadline=None)
+            return resp.exit_code()
+        finally:
+            resp.close()

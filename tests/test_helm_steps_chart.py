@@ -101,6 +101,23 @@ def test_proxy_init_container_carries_the_max_clients_value(needs_helm):
     assert _max_clients((*CHAT, "--set", "egressProxy.maxClients=256"), chat) == "256"
 
 
+def test_proxy_init_container_carries_the_idle_timeout_value(needs_helm):
+    """``egressProxy.idleTimeout`` reaches both proxies' init containers as ``FABRIKANT_EGRESS_IDLE_TIMEOUT``
+    (default 600 = the former hardcoded tinyproxy ``Timeout``)."""
+
+    def _timeout(args: tuple[str, ...], deployment: str) -> str:
+        spec = _by_name(_render(*args), "Deployment")[deployment]["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in spec["initContainers"][0]["env"]}
+        return env["FABRIKANT_EGRESS_IDLE_TIMEOUT"]
+
+    agent = "steps-fabrikant-steps-egress-proxy"
+    assert _timeout((), agent) == "600"
+    assert _timeout(("--set", "egressProxy.idleTimeout=120"), agent) == "120"
+    chat = "steps-fabrikant-steps-chat-egress-proxy"
+    assert _timeout(tuple(CHAT), chat) == "600"
+    assert _timeout((*CHAT, "--set", "egressProxy.idleTimeout=120"), chat) == "120"
+
+
 def test_executor_role_is_limited_to_pods_exec_and_the_allowlist(needs_helm):
     assert not _by_name(_render(), "Role")  # no account named: no Role
     objects = _render(*EXECUTOR)

@@ -129,7 +129,7 @@ def measure_k8s(ex: sandbox.Exchange) -> None:
     name = pod_name(req.session_id)
     with tempfile.TemporaryDirectory(prefix="fabrikant-measure-k8s-") as tmp:
         try:
-            api = cluster.core_api(settings, tmp)
+            kube = cluster.cluster_client(settings, tmp)
         except Exception as e:  # noqa: BLE001 - a measurement tool reports, it does not crash
             print(f"  k8s pod phases skipped: cluster not reachable ({e})")
             return
@@ -139,23 +139,21 @@ def measure_k8s(ex: sandbox.Exchange) -> None:
             # the client's own predicate and extract command: the pod behaves as in a real execution
             timed(
                 "k8s create_pod",
-                lambda: cluster.create_pod(api, settings.namespace, manifests.execution_pod(settings, req)),
+                lambda: kube.create_pod(manifests.execution_pod(settings, req)),
             )
             timed(
                 "k8s wait_pod (pod start)",
-                lambda: cluster.wait_pod(api, settings.namespace, name, client._started, settings.startup_timeout),
+                lambda: kube.wait_pod(name, client._started, settings.startup_timeout),
             )
             with archive.open("rb") as f:
                 timed(
                     "k8s upload (transfer)",
-                    lambda: cluster.upload(
-                        api, settings.namespace, name, manifests.CONTAINER, f, archive.stat().st_size, client._EXTRACT
-                    ),
+                    lambda: kube.pod(name, manifests.CONTAINER).upload(f, archive.stat().st_size, client._EXTRACT),
                 )
         except cluster.ClusterError as e:
             print(f"  k8s pod phases failed: {e}")
         finally:
-            cluster.delete_pod(api, settings.namespace, name)
+            kube.delete_pod(name)
 
 
 def _dir_mb(path: Path) -> float:

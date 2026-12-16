@@ -8,12 +8,11 @@ adapter is only the transport. Its client process is :mod:`fabrikant.k8s.client`
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from .. import config, egress
 from ..execution import exchange
@@ -22,10 +21,8 @@ from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
-    CHAT_MCP_URL_VAR,
     CHAT_PROXY_URL_VAR,
     ISOLATION_VAR,
-    PROFILE_CHAT,
     ClientProcessEnv,
     K8sSettings,
     SettingsError,
@@ -41,7 +38,7 @@ CLIENT_MODULE = "fabrikant.k8s.client"
 # `stop` looks once more after this delay: a client killed while creating its pod may have sent the request
 # that creates it just before the first look (the pod would otherwise wait for its claim timeout). 0: no retry.
 STOP_RETRY_S = 5.0
-_API_CACHE: dict[K8sSettings, Any] = {}
+_API_CACHE: dict[K8sSettings, cluster.Cluster] = {}
 _API_LOCK = threading.Lock()
 #: How long a read allowlist value is reused (seconds). It changes only with a `helm upgrade` of the steps chart.
 ALLOWLIST_TTL_S = 30.0
@@ -49,15 +46,15 @@ _ALLOWLIST_CACHE: dict[K8sSettings, tuple[float, dict[str, str]]] = {}
 _ALLOWLIST_LOCK = threading.Lock()
 
 
-def runtime_api(settings: K8sSettings) -> Any:
-    """In-process API client for ``settings`` (stop, sweep, diagnose), created once per process.
+def runtime_api(settings: K8sSettings) -> cluster.Cluster:
+    """In-process cluster client for ``settings`` (stop, sweep, diagnose), created once per process.
 
     Certificate files of the client library go to a private directory under the state directory."""
     with _API_LOCK:
         if settings not in _API_CACHE:
             temp_dir = config.STATE_DIR / "k8s"
             temp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _API_CACHE[settings] = cluster.core_api(settings, str(temp_dir))
+            _API_CACHE[settings] = cluster.cluster_client(settings, str(temp_dir))
         return _API_CACHE[settings]
 
 
@@ -91,6 +88,7 @@ class KubernetesRuntime:
         shell: ShellOptions | None = None,
     ) -> list[str]:
         helpers = cfg.helper_scripts + (shell.helper_files if shell else ())
+        chat = cfg.egress == EGRESS_CHAT  # the k8s profile vocabulary (settings.PROFILES) has no "agent"
         req = PodRequest(
             session_id=session_id,
             image=cfg.image,
@@ -105,8 +103,8 @@ class KubernetesRuntime:
             work_size=cfg.work_size,
             tmp_size=cfg.tmp_size,
             user=cfg.user,
-            profile=PROFILE_CHAT if cfg.egress == EGRESS_CHAT else "",
-            mcp_url=os.environ.get(CHAT_MCP_URL_VAR, "").strip() if cfg.egress == EGRESS_CHAT else "",
+            profile=EGRESS_CHAT if chat else "",
+            mcp_url=self.settings.chat_mcp_url if chat else "",
         )
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 
@@ -118,14 +116,14 @@ class KubernetesRuntime:
         """Pod status (OOMKilled/restarts) of the session's pod (ADR 0081).
 
         Captured by callers before `stop`/`finish` deletes the pod; best effort — a cluster
-        error degrades to an unavailable line inside :func:`cluster.pod_diagnostics` and a
+        error degrades to an unavailable line inside :meth:`cluster.Cluster.pod_diagnostics` and a
         client error to an empty string here."""
         try:
-            api = runtime_api(self.settings)
+            kube = runtime_api(self.settings)
         except Exception as e:  # noqa: BLE001 - diagnostics are best effort
             log.warning(t("k8s.runtime.cleanup_failed", selector=session_id, error=e))
             return ""
-        return cluster.pod_diagnostics(api, self.settings.namespace, pod_name(session_id))
+        return kube.pod_diagnostics(pod_name(session_id))
 
     def stop(self, session_id: str) -> None:
         selector = manifests.selector(self.settings, session_id)
@@ -143,7 +141,7 @@ class KubernetesRuntime:
         if not self.settings.isolated:
             log.warning(t("k8s.runtime.isolation_off", var=ISOLATION_VAR))
         try:
-            cluster.can_list_pods(runtime_api(self.settings), self.settings.namespace)
+            runtime_api(self.settings).can_list_pods()
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
             return t("k8s.runtime.unreachable", namespace=self.settings.namespace, error=e)
         return None
@@ -163,7 +161,7 @@ class KubernetesRuntime:
                 return dict(cached[1])
         name = manifests.allowlist_configmap(self.settings)
         try:
-            data = cluster.read_configmap(runtime_api(self.settings), self.settings.namespace, name)
+            data = runtime_api(self.settings).read_configmap(name)
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
             raise self._allowlist_error(name, e) from e
         if egress.ALLOWLIST_VAR not in data:
@@ -185,7 +183,7 @@ class KubernetesRuntime:
     def _delete(self, selector: str) -> int:
         """Best effort: a cluster error is logged, never raised (stop and sweep must not fail a step)."""
         try:
-            return cluster.delete_pods(runtime_api(self.settings), self.settings.namespace, selector)
+            return runtime_api(self.settings).delete_pods(selector)
         except Exception as e:  # noqa: BLE001 - config, API and transport errors alike
             log.warning(t("k8s.runtime.cleanup_failed", selector=selector, error=e))
             return 0
