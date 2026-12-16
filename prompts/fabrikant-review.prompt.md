@@ -18,7 +18,7 @@ Your assessment follows the project rules:
 - Change specs/ADRs only with explicit confirmation
 - Code quality: no smells, duplication (DRY) or unnecessary complexity
 - Boy-scout rule: leave the codebase cleaner than you found it
-- Language and format: English for code, comments, docs, commits and PR text; Conventional Commits for the PR title
+- Language: English for code, comments and docs in the diff
 - Critical/architectural decisions need an ADR (`docs/adr/`); the change must not contradict an existing
   ADR (check the ADR index if it is part of the context) — a contradiction is a high-severity finding
 - No hard-coded constants — use configuration/constants
