@@ -330,6 +330,13 @@ class Handoff:
     state: ItemState = ItemState.OPEN
     new: bool = False
     complete: bool = False
+    #: the loop CREATED the item, so its labels are exactly the declared ones: no unnamed label can be
+    #: carried from elsewhere, and the wildcard budget bounds what a `{label}` entry can place there. A
+    #: started or reused item (the loop never saw its trigger, or a `pr` step reuses an open PR) is NOT
+    #: declared: it may carry labels no spec names, so a wildcard may place one required label and the
+    #: item the rest (decision 2's possible case, not budget-bound). A `pr` step reuses an open PR and
+    #: only adds labels, so even a PR the loop's own `pr` step created is not declared.
+    declared: bool = False
     add_wildcards: int = 0
     remove_wildcard: bool = False
     state_changed: bool = False
@@ -385,22 +392,35 @@ class Handoff:
         # elsewhere.
         if self.add_wildcards:
             # Each runtime-variable entry substitutes to exactly one label, so the step can place at most
-            # `add_wildcards` labels: the missing labels it cannot explain (not in `maybe`, not added by the
-            # step) are reachable only through the branches below. One wildcard never covers two missing
-            # labels on a complete item.
+            # `add_wildcards` labels. On an item the loop CREATED (`declared`), those are the only labels
+            # it can ever carry — the budget bounds the wildcards there and nothing else can explain a
+            # missing label: one wildcard never covers two missing labels. On a started or reused item
+            # the item may also carry labels no spec names, so the budget is only one possibility, not
+            # the bound: the last branch below covers the rest (a wildcard counts as the step's concrete
+            # change — it may BE a required label).
             unexplained = missing - self.maybe - self.added
-            if len(unexplained) <= self.add_wildcards:
+            if self.declared and len(unexplained) <= self.add_wildcards:
                 return Certainty.POSSIBLE
         if missing <= self.maybe and concrete:
             return Certainty.POSSIBLE
         # An item whose labels the step does not fully declare may carry the missing required labels:
         # decision 2's possible case ("the step adds at least one required label but the others are
-        # unknown — the item may carry them from elsewhere"). That is an item the
-        # loop did not create, or one a `pr` step only partially declares — it reuses an open PR and only
-        # adds labels (steps/pr.py), so a reused PR may carry labels the spec does not name. The step must
-        # add at least one of the consumer's required labels: a step that adds none of them brings nothing
-        # the consumer filters on.
-        if concrete and not self.complete and (not self.new or bool(self.added & consumer.labels)):
+        # unknown — the item may carry them from elsewhere"). That is an item the loop did not create,
+        # or one a `pr` step only partially declares — it reuses an open PR and only adds labels
+        # (steps/pr.py), so a reused PR may carry labels the spec does not name. The step must change
+        # something the consumer looks at: a concrete required label, an excluded label taken away, a
+        # state change — or an added wildcard, a `{label}` that may BE the required label the item
+        # lacks while the incomplete item carries the rest from elsewhere (decision 2's possible case).
+        # A remove-only wildcard takes labels away and never makes one present. The wildcard budget
+        # above bounds the wildcards only on an item the loop CREATED with exactly its declared labels
+        # (``declared``): there a `{label}` can place at most `add_wildcards` labels and nothing more,
+        # so a failed budget means no edge. A started or reused item carries labels no spec names, so
+        # there the wildcards are not budget-bound.
+        if (
+            not self.declared
+            and (concrete or self.add_wildcards > 0)
+            and (not self.new or bool(self.added & consumer.labels) or self.add_wildcards > 0)
+        ):
             return Certainty.POSSIBLE
         return None
 
@@ -438,6 +458,11 @@ class _Tracked:
     known: frozenset[str] = frozenset()
     maybe: frozenset[str] = frozenset()
     complete: bool = False
+    #: the loop CREATED this item, so its labels are exactly the declared ones: no unnamed label can be
+    #: carried from elsewhere, and the wildcard budget bounds what a `{label}` entry can place. A started
+    #: or reused item (the loop never saw its trigger, or a `pr` step reuses an open PR) is NOT declared:
+    #: it may carry labels no spec names.
+    declared: bool = False
     gone: frozenset[str] = frozenset()  # labels an earlier step took away: surely absent unless re-added
     state: ItemState = ItemState.OPEN  # the state an earlier step left the item in
     state_unknown: bool = False  # an earlier `edit` set the state from a runtime variable: open or closed
@@ -453,6 +478,13 @@ def _state_class(state: ItemState) -> str:
     return "open" if state is ItemState.OPEN else "closed"
 
 
+def _seq(raw: object) -> list:
+    """``raw`` as an enumerable sequence for the spec's list fields (``loops``, ``triggers``, ``steps``):
+    a non-list container (a number, a string, a mapping) is junk like a junk entry — skipped, never a
+    ``TypeError``/``AttributeError`` that would turn the read-only viewer route into a 500."""
+    return list(raw) if isinstance(raw, list | tuple) else []
+
+
 def _split_placeholders(labels: Iterable[str]) -> tuple[frozenset[str], int]:
     """Literal labels, and how many entries are set from a runtime variable (``{label}``).
 
@@ -466,7 +498,7 @@ def _split_placeholders(labels: Iterable[str]) -> tuple[frozenset[str], int]:
 def consumers_of(loop: str, ldef: Mapping[str, Any], default_repo: str) -> list[Consumer]:
     """The item triggers of ``loop``; junk triggers are skipped like junk loops and steps."""
     out = []
-    for i, trig in enumerate(ldef.get("triggers") or []):
+    for i, trig in enumerate(_seq(ldef.get("triggers"))):
         if not isinstance(trig, Mapping):
             continue
         kind = ITEM_TRIGGERS.get(str(trig.get("type")))
@@ -540,7 +572,13 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         # spec does not name: the created/used item is then not complete. An added or inherited wildcard label
         # may BE a required label the consumer looks for, so both fold into the added-wildcard slots (only a
         # wildcard that can put a label ON the item makes a missing label reachable).
-        tracked = _Tracked(kind, added, maybe, complete=not (labels_wildcards or maybe_wildcards or effect.incomplete))
+        tracked = _Tracked(
+            kind,
+            added,
+            maybe,
+            complete=not (labels_wildcards or maybe_wildcards or effect.incomplete),
+            declared=not effect.incomplete,
+        )
         items[effect.target] = tracked
         return Handoff(
             loop,
@@ -552,6 +590,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             maybe=maybe,
             new=True,
             complete=tracked.complete,
+            declared=tracked.declared,
             add_wildcards=labels_wildcards + maybe_wildcards,
         )
     tracked = items.get(effect.target) if effect.target else None
@@ -594,6 +633,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             state=tracked.state,
             state_unknown=tracked.state_unknown,
             complete=tracked.complete,
+            declared=tracked.declared,
             add_wildcards=labels_wildcards,
             remove_wildcard=remove_wildcards > 0,
         )
@@ -613,6 +653,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             maybe=tracked.maybe,
             removed_ever=tracked.gone,
             complete=tracked.complete,
+            declared=tracked.declared,
             state_changed=changed,
         )
     if effect.op is EffectOp.STATE_CHANGE:
@@ -632,6 +673,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             maybe=tracked.maybe,
             removed_ever=tracked.gone,
             complete=tracked.complete,
+            declared=tracked.declared,
             state_changed=True,
             state_unknown=True,
         )
@@ -663,6 +705,7 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
         # itself, even when it adds no label.
         state_changed=changed,
         complete=tracked.complete,
+        declared=tracked.declared,
     )
 
 
@@ -766,7 +809,7 @@ def _trigger_summary(trig: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _entry_edges(fmap: FlowMap, loop: str, ldef: Mapping[str, Any]) -> None:
-    for i, trig in enumerate(ldef.get("triggers") or []):
+    for i, trig in enumerate(_seq(ldef.get("triggers"))):
         if not isinstance(trig, Mapping):
             continue  # junk triggers are skipped, like junk loops and steps
         if str(trig.get("type")) in ITEM_TRIGGERS:
@@ -786,7 +829,7 @@ def _walk_steps(
     steps: list[StepInfo] = []
     handoffs: list[Handoff] = []
     src = loop_node_id(loop)
-    for i, step in enumerate(ldef.get("steps") or []):
+    for i, step in enumerate(_seq(ldef.get("steps"))):
         if not isinstance(step, Mapping):
             continue
         made: list[Handoff] = []
@@ -848,7 +891,7 @@ def build_flow_map(spec: Mapping[str, Any]) -> FlowMap:
             name,
             {
                 "description": str(ldef.get("description") or ""),
-                "triggers": [_trigger_summary(t) for t in ldef.get("triggers") or [] if isinstance(t, Mapping)],
+                "triggers": [_trigger_summary(t) for t in _seq(ldef.get("triggers")) if isinstance(t, Mapping)],
                 "steps": [s.to_dict() for s in steps],
             },
         )

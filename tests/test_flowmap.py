@@ -478,6 +478,11 @@ def test_empty_and_malformed_specs():
     )
     assert "loop:mixed" in fmap.nodes
     assert fmap.nodes["loop:mixed"].detail["triggers"] == [{"type": "on_issue", "labels": ["a"]}]
+    # Round-11 review point 1: a junk CONTAINER is junk like a junk entry — `triggers: 42` / `steps: 42`
+    # are skipped, not a TypeError that would turn the viewer route into a 500.
+    fmap = flowmap.build_flow_map(_spec(junk={"triggers": 42, "steps": 42}))
+    assert list(fmap.nodes) == ["loop:junk"]
+    assert fmap.nodes["loop:junk"].detail["triggers"] == []
 
 
 # ---------------------------------------------------------------- effects
@@ -867,6 +872,37 @@ def test_a_wildcard_covers_the_missing_labels_it_can_number():
     )
     # missing = {c, d}; the single wildcard explains at most one of them, `maybe` ({b}) is not missing.
     assert ("maker", "greedy") not in _handoffs(two)
+
+
+def test_a_wildcard_on_a_started_item_may_reach_a_missing_label():
+    # Round-11 review point 2, the started-item form: the loop never created the item (it was started
+    # for a trigger with no labels), so it may carry labels no spec names. A wildcard-only step counts
+    # as the step's concrete change — the `{label}` may BE one required label and the started item may
+    # carry the rest (ADR 0092 decision 2's possible case): a possible edge, not none.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_issue_loop(
+                None, steps=[{"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["{label}"]}]
+            ),
+            greedy=_issue_loop(["a", "b"]),
+        )
+    )
+    assert _handoffs(fmap).get(("maker", "greedy")) == "possible"
+
+
+def test_a_wildcard_on_a_pr_step_may_reach_a_missing_label():
+    # Round-11 review point 2, the pr-step form: a `pr` step reuses an open PR (incomplete=True) and
+    # adds its labels, so the PR may carry labels the spec does not name. A wildcard label counts as
+    # the step's concrete change — the `{label}` may BE the label the consumer requires and the reused
+    # PR may carry the rest: a possible edge. The budget does NOT bound this (the item is not declared),
+    # so a consumer whose only label the wildcard could be still gets a possible edge.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            develop=_manual({"type": "pr", "labels": ["dev", "{label}"]}),
+            review=_pr_loop(["dev", "extra"]),
+        )
+    )
+    assert _handoffs(fmap).get(("develop", "review")) == "possible"
 
 
 def test_close_then_close_emits_exactly_one_edge():
