@@ -28,12 +28,14 @@ def _issue_loop(labels=None, exclude=None, steps=None) -> dict:
     return {"triggers": [trig], "steps": steps or []}
 
 
-def _pr_loop(labels=None, states=None, steps=None) -> dict:
+def _pr_loop(labels=None, states=None, steps=None, exclude=None) -> dict:
     trig: dict[str, Any] = {"type": "on_pr"}
     if labels is not None:
         trig["labels"] = labels
     if states is not None:
         trig["states"] = states
+    if exclude is not None:
+        trig["exclude_labels"] = exclude
     return {"triggers": [trig], "steps": steps or []}
 
 
@@ -157,6 +159,57 @@ def test_an_inherited_excluded_label_downgrades_the_edge():
     assert "external:develop:0" in fmap.nodes
 
 
+def test_an_inherited_label_from_a_runtime_variable_is_not_complete():
+    # inherit_labels: "{labels}" is a runtime variable — the created item may carry any label, `hold` included.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mk=_manual({"type": "issue", "action": "create", "labels": ["ready"], "inherit_labels": ["{labels}"]}),
+            develop=_issue_loop(["ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("mk", "develop"): "possible"}
+
+
+def test_a_runtime_variable_label_never_makes_an_excluded_hand_off_certain():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            mk=_manual({"type": "issue", "action": "label", "number": "3", "labels": ["{label}"]}),
+            develop=_issue_loop(["a"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("mk", "develop"): "possible"}
+
+
+def test_a_label_removed_in_an_earlier_step_stays_gone():
+    # Step 1 removes `hold`, step 2 adds `ready`: at step 2 the excluded `hold` is surely gone (the removal
+    # is remembered across the loop's steps), so the hand-off is certain again.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            tidy=_issue_loop(
+                ["a"],
+                steps=[
+                    {"type": "issue", "action": "label", "remove_labels": ["hold"]},
+                    {"type": "issue", "action": "label", "labels": ["ready"]},
+                ],
+            ),
+            develop=_issue_loop(["a", "ready"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("tidy", "develop"): "certain"}
+    assert "external:develop:0" not in fmap.nodes
+
+
+def test_reopening_a_pr_feeds_an_open_pr_consumer():
+    fmap = flowmap.build_flow_map(
+        _spec(
+            reopen=_manual({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "open"}),
+            review=_pr_loop(["dev"]),
+        )
+    )
+    # The reopen names no labels, so the required `dev` is only possibly there.
+    assert _handoffs(fmap) == {("reopen", "review"): "possible"}
+
+
 def test_steps_after_create_label_the_created_issue_and_emit_keeps_the_started_one():
     fmap = flowmap.build_flow_map(
         _spec(
@@ -199,13 +252,29 @@ def test_pr_labels_merge_and_closed_state():
         )
     )
     edges = _handoffs(fmap)
-    assert edges[("develop", "review")] == "certain"
-    assert ("develop", "other") not in edges
+    # The pr step reuses an open PR of the same head and may leave other labels on it (round-2 review point 2):
+    # the hand-off is incomplete, so it downgrades only when the consumer excludes a label we cannot rule out.
+    assert edges[("develop", "review")] == "certain"  # no exclude: `dev` is surely there
+    assert ("develop", "other") not in edges  # `fabrikant` is not added by the step and no exclude makes it certain
     assert edges[("approve", "after_merge")] == "certain"
     assert ("develop", "after_merge") not in edges  # an open PR does not start a closed-only trigger
     kinds = {(e.source, e.target, e.kind) for e in fmap.edges}
     assert ("loop:approve", flowmap.MERGED_NODE, EdgeKind.MERGE) in kinds
     assert ("loop:approve", flowmap.HUMAN_NODE, EdgeKind.GATE) in kinds
+
+
+def test_a_reused_pr_may_carry_an_excluded_label():
+    # The pr step reuses an open PR of the same head and only adds labels (steps/pr.py duplicate-check):
+    # the reused PR may carry an excluded label, so the edge downgrades to possible and the consumer keeps
+    # its external entry (round-2 review point 2 — false-certain edges suppress the entry, decision 3).
+    fmap = flowmap.build_flow_map(
+        _spec(
+            develop=_manual({"type": "pr", "labels": ["dev"]}),
+            review=_pr_loop(["dev"], exclude=["hold"]),
+        )
+    )
+    assert _handoffs(fmap) == {("develop", "review"): "possible"}
+    assert "external:review:0" in fmap.nodes
 
 
 def test_labelling_the_runs_pr_and_closing_issues():
@@ -312,10 +381,31 @@ def test_several_triggers_of_a_kind_know_only_their_common_labels():
     assert edges[("both", "need_x")] == "possible"
 
 
+def test_a_multi_trigger_loop_may_carry_a_consumer_excluded_label():
+    # The loop started for one of its two triggers, so `x` may be on the item: a consumer excluding `x`
+    # gets a possible edge, not a certain one (round-1 review: variant trigger labels stay in the picture).
+    loop = {
+        "triggers": [{"type": "on_issue", "labels": ["a", "x"]}, {"type": "on_issue", "labels": ["a"]}],
+        "steps": [{"type": "issue", "action": "label", "labels": ["go"]}],
+    }
+    fmap = flowmap.build_flow_map(_spec(both=loop, blocked=_issue_loop(["a", "go"], exclude=["x"])))
+    edges = _handoffs(fmap)
+    assert edges[("both", "blocked")] == "possible"
+    # The loop's own first trigger ([a, x]) is a consumer too: `x` may be on the item, so that self-edge is
+    # possible; the second trigger ([a]) changes nothing concrete, so it gets no edge at all.
+    assert edges[("both", "both")] == "possible"
+
+
 def test_empty_and_malformed_specs():
     assert flowmap.build_flow_map({}).to_dict() == {"project": "", "nodes": [], "edges": []}
     fmap = flowmap.build_flow_map(_spec(bad="not a loop", ok={"steps": None, "triggers": None}))
     assert list(fmap.nodes) == ["loop:ok"]
+    # A junk trigger is skipped like a junk loop or step — it must not turn the viewer route into a 500.
+    fmap = flowmap.build_flow_map(
+        _spec(mixed={"triggers": ["junk", {"type": "on_issue", "labels": ["a"]}], "steps": []})
+    )
+    assert "loop:mixed" in fmap.nodes
+    assert fmap.nodes["loop:mixed"].detail["triggers"] == [{"type": "on_issue", "labels": ["a"]}]
 
 
 # ---------------------------------------------------------------- effects
@@ -340,16 +430,18 @@ def test_issue_effects_of_other_actions_and_literal_numbers():
 
 
 def test_issue_edit_with_a_state_change_is_a_producer():
-    # ADR 0092 decision 1: `edit` on the item changes its state; the map must see the close.
+    # ADR 0092 decision 1: `edit` on the item changes its state; the map must see the close — and the reopen.
     assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "closed"}) == [
         Effect(EffectOp.CLOSE, ItemKind.PR, "pr_number")
     ]
     assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "9", "state": "CLOSED"}) == [
         Effect(EffectOp.CLOSE, ItemKind.ISSUE, "")
     ]
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "state": "open"}) == [
+        Effect(EffectOp.REOPEN, ItemKind.ISSUE, "issue_number")
+    ]
     # An edit without a state change (title/body only) changes no work-item state the map can see.
     assert flowmap.step_effects({"type": "issue", "action": "edit", "title": "x"}) == []
-    assert flowmap.step_effects({"type": "issue", "action": "edit", "state": "open"}) == []
 
 
 def test_editing_the_runs_pr_closed_feeds_a_closed_state_consumer():

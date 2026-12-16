@@ -77,6 +77,7 @@ function closeFlow() {
 // Reload the map (e.g. after a spec change): the next openFlow fetches again.
 function reloadFlow() {
   flow.data = null;
+  flow.drawn = "";  // the draw cache keys on counts alone: a spec edit keeping them equal must redraw
   if (flow.route) void openFlow(flow.route);
 }
 
@@ -271,7 +272,7 @@ const FLOW_STYLE = [
   { selector: 'edge[kind="handoff"], edge[kind="route"]', style: { "line-style": "dashed", "line-dash-pattern": FLOW_DASH } },
   { selector: 'edge[certainty="possible"]', style: { "line-dash-pattern": [2, 5], "opacity": 0.75, "color": FC.dim } },
   { selector: 'edge[kind="route"]', style: { "line-color": FC.red, "target-arrow-color": FC.red } },
-  { selector: 'edge[kind="entry"]', style: { "line-color": "#4a5260", "target-arrow-color": "#4a5260", "width": 1.2 } },
+  { selector: 'edge[kind="entry"]', style: { "line-color": FC.entryLine, "target-arrow-color": FC.entryLine, "width": 1.2 } },
   { selector: 'edge[kind="gate"]', style: { "line-color": FC.orange, "target-arrow-color": FC.orange, "width": 1.2 } },
   { selector: 'edge[kind="merge"]', style: { "line-color": FC.blue, "target-arrow-color": FC.blue, "width": 1.2 } },
   { selector: 'edge[kind="next"]', style: { "curve-style": "straight", "line-color": FC.step, "target-arrow-color": FC.step, "width": 1.2, "arrow-scale": 0.7 } },
@@ -406,7 +407,8 @@ function flowMemoryList(mems, withIssue = false) {
 // A step of the drilled loop: its type and what it hands on.
 function flowShowStep(id) {
   const loop = flowNodes()[`loop:${flow.route.loop}`];
-  const step = loop?.steps[Number(id.slice(id.lastIndexOf(":") + 1))];
+  // Steps carry their original spec index (the backend skips junk steps), so look the step up by index.
+  const step = loop?.steps.find((s) => s.index === Number(id.slice(id.lastIndexOf(":") + 1)));
   if (!step) { flowHidePanel(); return; }
   const handoffs = step.handoffs.map((h) => `<li>${esc(flowHandoffText(h))}</li>`).join("");
   const out = flow.data.edges.filter((e) => e.source === loop.id && e.step === step.index);

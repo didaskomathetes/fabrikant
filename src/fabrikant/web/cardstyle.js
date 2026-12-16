@@ -6,7 +6,7 @@ const CARD_COLORS = {
   text: "#d8dee7", dim: "#9aa5b4", card: "#1b1f26", page: "#0d0f12", pillBorder: "#2c333d",
   green: "#50b867", greenFill: "#1a2620", purple: "#9b59b6", purpleFill: "#221b2b", grey: "#7d8899",
   orange: "#ffb454", orangeFill: "#2b2315", blue: "#4a90d9", blueFill: "#16212d", amber: "#e0a030", amberFill: "#29231a",
-  red: "#e05561", redFill: "#2b1a1d", cyan: "#56b6c2", step: "#3a4250", memory: "#c792ea",
+  red: "#e05561", redFill: "#2b1a1d", cyan: "#56b6c2", step: "#3a4250", memory: "#c792ea", entryLine: "#4a5260",
 };
 
 const CARD_SIZE = { charPx: 7, padPx: 28, minW: 92, maxW: 250, h1: 32, h2: 48 };

@@ -180,3 +180,21 @@ def test_flow_panels_without_a_selected_node_close(page):
     page.keyboard.press("Escape")
     page.wait_for_selector("#flowpanel.hidden", state="attached")
     assert "node=" not in page.evaluate("location.hash")
+
+
+def test_reload_redraws_a_spec_edit_that_keeps_the_counts(page, fabrikant_home):
+    """reloadFlow clears the draw cache: a spec edit with equal node/edge counts must still redraw (regression).
+
+    The rename keeps every node and edge count — only the ids change — so a cache keyed on the counts alone
+    would leave the old graph drawn while the panels already read the new data."""
+    page.goto(page.url.split("#")[0] + "#/flow/flowtest")
+    _wait_drawn(page)
+    assert page.evaluate("flow.cy.getElementById('loop:refine').length > 0")
+    spec = fabrikant_home / "projects" / "flowtest.fabrikant.yaml"
+    spec.write_text(SPEC_YAML.replace("__ROOT__", str(fabrikant_home)).replace("  refine:", "  polish:"))
+    page.click("[data-act='flow-reload']")
+    page.wait_for_function(
+        "typeof flow !== 'undefined' && flow.cy !== null && flow.cy.getElementById('loop:polish').length > 0",
+        timeout=5000,
+    )
+    assert page.evaluate("flow.cy.getElementById('loop:refine').empty()")
