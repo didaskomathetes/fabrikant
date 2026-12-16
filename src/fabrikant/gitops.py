@@ -40,6 +40,8 @@ GH_TOKEN_ENV = {"dev": "GITHUB_TOKEN", "reviewer": "GITHUB_REVIEWER_TOKEN"}
 GITHUB_API = "https://api.github.com"
 GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105
 ENV_FILE_VAR = "FABRIKANT_ENV_FILE"
+# Set by `github_env`: the identity of the agent env, so an isolated runtime can keep the token fresh (#573).
+GH_IDENTITY_VAR = "FABRIKANT_GH_IDENTITY"
 # Project token file for subprocesses: marks FABRIKANT_ENV_FILE as a project override so that
 # fabrikant code in the subprocess (`fabrikant.push`, relay CLI) ignores inherited global token env values.
 PROJECT_ENV_FILE_VAR = "FABRIKANT_PROJECT_ENV_FILE"
@@ -173,13 +175,23 @@ def _gh_token_safe(role: str = "dev") -> str:
     tok = "" if _current().env_file else os.environ.get(env_key, "").strip()
     if tok:
         return tok
-    env_file = token_env_file()
+    return token_from_env_file(token_env_file(), env_key)
+
+
+def token_from_env_file(env_file: Path, env_key: str) -> str:
+    """The value of ``env_key`` in the token file ``env_file``; empty if the file or the key is missing."""
     if env_file.is_file():
         for line in env_file.read_text().splitlines():
             m = re.match(rf'^{env_key}=["\']?([^"\']+)', line)
             if m:
                 return m.group(1)
     return ""
+
+
+def token_source(env: Mapping[str, str]) -> tuple[str, str]:
+    """Where a fresh token of ``env``'s identity (`GH_IDENTITY_VAR`) is read: (token file, key); empty without one."""
+    env_key = GH_TOKEN_ENV.get(env.get(GH_IDENTITY_VAR, ""))
+    return (str(token_env_file()), env_key) if env_key else ("", "")
 
 
 def tracking_refspec(branch: str) -> str:
@@ -781,9 +793,10 @@ def github_env(role: str) -> dict[str, str]:
     For agent subprocesses (`github_identity:`): without these variables `gh` uses the
     OS user's local login. RuntimeError if the role's token is missing.
     In addition a `gh` wrapper is put at the front of the PATH that reads the token fresh per call from
-    FABRIKANT_ENV_FILE — so the agent process also survives runtimes > 1h."""
+    FABRIKANT_ENV_FILE — so the agent process also survives runtimes > 1h. In the Kubernetes sandbox the
+    wrapper is not visible; there the client process keeps a token file in the pod fresh (`GH_IDENTITY_VAR`)."""
     tok = _gh_token(role)
-    env = {"GH_TOKEN": tok, "GITHUB_TOKEN": tok, **subprocess_env()}
+    env = {"GH_TOKEN": tok, "GITHUB_TOKEN": tok, GH_IDENTITY_VAR: role, **subprocess_env()}
     path = os.environ.get("PATH", os.defpath)
     wrapper_dir = _gh_wrapper_dir(role, path)
     if wrapper_dir:

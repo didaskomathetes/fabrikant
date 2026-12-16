@@ -869,6 +869,7 @@ MESSAGES: dict[str, str] = {
     "k8s.client.cannot_start": "Ausführungs-Pod kann nicht starten: {reason}",
     "k8s.client.pod_ended": "Ausführungs-Pod vorzeitig beendet ({phase}): {reason}",
     "k8s.client.env_too_large": "Ausführungs-Umgebung hat {size} Bytes, mehr als die {limit} Bytes des Speicher-Volumes",
+    "k8s.client.token_refresh_failed": "fabrikant: Auffrischen des GitHub-Tokens im Pod fehlgeschlagen (wird wiederholt): {error}",
     "k8s.client.unavailable": "die Kubernetes-API ist nicht erreichbar: {error}",
     "k8s.cluster.transfer_timeout": "das Kopieren in den oder aus dem Pod dauerte länger als {seconds}s",
     "k8s.settings.installation_missing": "Kubernetes-Sandbox-Runtime: {var} ist nicht gesetzt (ein Name, der unter den Servern im selben Namespace eindeutig ist)",

@@ -12,6 +12,10 @@ The execution environment comes from this process's environment under its own pr
 never mixed with what this process reads itself. It travels over the exec stream into a memory-backed
 volume and is never written to a disk, neither here nor in the pod.
 
+With ``github_identity`` (``PodRequest.gh_token_file``) the client also uploads a ``gh`` wrapper and the
+identity's token into that volume and re-uploads the token whenever the server's token file rotates, for as
+long as the command runs (:class:`TokenRefresher`): the 1h installation token would otherwise expire mid-run.
+
 Stdin is read to its end before the pod is created (the callers write it and close it, as
 ``docker run -i`` sees it); it reaches the command as a file.
 """
@@ -24,6 +28,7 @@ import shlex
 import sys
 import tarfile
 import tempfile
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
@@ -34,6 +39,7 @@ from urllib3.exceptions import HTTPError as Urllib3Error
 
 from .. import sandbox
 from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE
+from ..gitops import token_from_env_file
 from ..i18n import t
 from . import cluster, manifests
 from .request import PodRequest, pod_name
@@ -54,6 +60,55 @@ _UNAVAILABLE_ERRORS = (
     websocket.WebSocketException,
 )
 _STORE_ENV = f"(umask 077 && cat > {manifests.ENV_FILE})"
+# Atomic replace: the wrapper never reads a half-written token.
+_STORE_TOKEN = f"(umask 077 && cat > {manifests.GH_TOKEN_FILE}.new && mv -f {manifests.GH_TOKEN_FILE}.new {manifests.GH_TOKEN_FILE})"
+_STORE_WRAPPER = f"(umask 077 && mkdir -p {manifests.GH_BIN_DIR} && cat > {manifests.GH_WRAPPER} && chmod 700 {manifests.GH_WRAPPER})"
+TOKEN_REFRESH_S = 60.0  # how often the token file is checked for a rotated token (only a change is uploaded)
+
+
+class TokenRefresher:
+    """Keeps the identity token in the pod fresh while the command runs (``github_identity``, #573).
+
+    :meth:`start` uploads the ``gh`` wrapper and the current token, then a daemon thread re-reads the server's
+    token file every ``interval`` seconds and uploads the token when it changed. A failed refresh is reported on
+    stderr and retried at the next check; it never ends the execution."""
+
+    def __init__(self, pod: cluster.Pod, req: PodRequest, interval: float = TOKEN_REFRESH_S) -> None:
+        self._pod = pod
+        self._file = Path(req.gh_token_file)
+        self._key = req.gh_token_key
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="gh-token-refresh", daemon=True)
+        self._last = ""
+
+    def start(self) -> None:
+        """Upload the wrapper and the current token, then start refreshing."""
+        wrapper = manifests.GH_WRAPPER_SCRIPT.encode()
+        self._pod.upload(io.BytesIO(wrapper), len(wrapper), _STORE_WRAPPER)
+        self.refresh()
+        self._thread.start()
+
+    def stop(self) -> None:
+        """End the refreshing (idempotent)."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=self._interval)
+
+    def refresh(self) -> None:
+        """Upload the token from the token file if it differs from the last uploaded one."""
+        token = token_from_env_file(self._file, self._key)
+        if token and token != self._last:
+            data = token.encode()
+            self._pod.upload(io.BytesIO(data), len(data), _STORE_TOKEN)
+            self._last = token
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                self.refresh()
+            except (cluster.ClusterError, OSError, *_UNAVAILABLE_ERRORS) as e:
+                print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
 
 
 def env_file(keys: tuple[str, ...], source: Mapping[str, str], fixed: Mapping[str, str]) -> bytes:
@@ -137,7 +192,14 @@ def execute(
                 pod.upload(f, archive.stat().st_size, _EXTRACT)
             archive.unlink()
             pod.upload(io.BytesIO(env), len(env), _STORE_ENV)
-            code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+            refresher = TokenRefresher(pod, req) if req.gh_token_file and req.gh_token_key else None
+            if refresher:
+                refresher.start()
+            try:
+                code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+            finally:
+                if refresher:
+                    refresher.stop()
             bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
             dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
             pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)

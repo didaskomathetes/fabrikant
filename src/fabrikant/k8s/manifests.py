@@ -47,6 +47,19 @@ STDIN_FILE = f"{IN_DIR}/stdin"
 CLAIM_FILE = f"{IN_DIR}/.claimed"  # created by the client's first upload
 CLAIM_TIMEOUT_S = 120  # from the container's start; the client uploads as soon as it sees it running
 ENV_FILE = f"{SECRETS_DIR}/env"
+# `github_identity` (#573): the client keeps the token in GH_TOKEN_FILE fresh while the command runs; the `gh`
+# wrapper in GH_BIN_DIR (first in PATH) reads it per call, so runs > 1h outlive their 1h installation token.
+GH_TOKEN_FILE = f"{SECRETS_DIR}/gh-token"  # nosec B105 - a path, not a secret
+GH_BIN_DIR = f"{SECRETS_DIR}/bin"
+GH_WRAPPER = f"{GH_BIN_DIR}/gh"
+GH_WRAPPER_SCRIPT = f"""#!/bin/sh
+# fabrikant: gh with the identity token the client keeps fresh in {GH_TOKEN_FILE} (1h installation token).
+tok=$(cat {GH_TOKEN_FILE} 2>/dev/null)
+if [ -n "$tok" ]; then GH_TOKEN=$tok; GITHUB_TOKEN=$tok; export GH_TOKEN GITHUB_TOKEN; fi
+PATH=${{PATH#{GH_BIN_DIR}:}}
+export PATH
+exec gh "$@"
+"""
 UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
@@ -76,6 +89,7 @@ set -u
 entry="$1"; shift
 set -a; . {ENV_FILE} || exit {sandbox.EX_EXCHANGE}; set +a
 rm -f {ENV_FILE}
+if [ -x {GH_WRAPPER} ]; then PATH={GH_BIN_DIR}:$PATH; export PATH; fi
 sh -c "$entry" fabrikant-sandbox "$@" <{STDIN_FILE}
 code=$?
 {KILL_LEFTOVERS}

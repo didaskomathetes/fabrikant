@@ -35,7 +35,7 @@ from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CH
 from urllib3.exceptions import MaxRetryError  # noqa: E402
 from websocket import ABNF  # noqa: E402
 
-from fabrikant import sandbox  # noqa: E402
+from fabrikant import gitops, sandbox  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
@@ -1125,3 +1125,163 @@ def test_execute_refuses_an_environment_larger_than_the_memory_volume(tmp_path, 
     with pytest.raises(cluster.ClusterError, match=str(manifests.SECRETS_VOLUME_BYTES)):
         client.execute(_req(), SETTINGS, b"", big, {})
     assert fake.calls == []  # refused before a pod exists
+
+
+# ── #573: a fresh GitHub token for `github_identity` runs > 1h (two-phase, simulated rotation) ──
+KEY = gitops.GH_TOKEN_ENV["dev"]
+
+
+class _FakePod:
+    """Records uploads by their receiving command; optionally fails the next ones."""
+
+    def __init__(self, fail: int = 0) -> None:
+        self.uploads: list[tuple[str, bytes]] = []
+        self.fail = fail
+        self.uploaded = threading.Event()
+
+    def upload(self, source, size, then):
+        if self.fail:
+            self.fail -= 1
+            raise cluster.ClusterError("exec failed")
+        data = source.read()
+        assert len(data) == size
+        self.uploads.append((then, data))
+        self.uploaded.set()
+
+    def tokens(self) -> list[bytes]:
+        return [data for then, data in self.uploads if manifests.GH_TOKEN_FILE in then and "bin" not in then]
+
+
+def _token_file(tmp_path: Path, token: str) -> Path:
+    path = tmp_path / "fabrikant.env"
+    path.write_text(f"GITHUB_REVIEWER_TOKEN=rev\n{KEY}='{token}'\n")
+    return path
+
+
+def _refresher(pod: _FakePod, path: Path, interval: float = 60.0) -> client.TokenRefresher:
+    req = _req(gh_token_file=str(path), gh_token_key=KEY)
+    return client.TokenRefresher(cast(Any, pod), req, interval)
+
+
+def test_refresh_uploads_only_a_changed_builder_token(tmp_path):
+    path = _token_file(tmp_path, "tok-1")
+    pod = _FakePod()
+    ref = _refresher(pod, path)
+    ref.refresh()
+    ref.refresh()  # unchanged: no second upload
+    path.write_text(f"{KEY}=tok-2\n")  # the hourly rotation
+    ref.refresh()
+    path.unlink()  # a missing file keeps the last token in the pod
+    ref.refresh()
+    assert pod.tokens() == [b"tok-1", b"tok-2"]
+    assert all(b"rev" not in data for _, data in pod.uploads)  # ADR 0050: never the reviewer token
+    assert "umask 077" in pod.uploads[0][0] and "mv -f" in pod.uploads[0][0]
+
+
+def test_the_thread_picks_up_a_rotation_and_survives_failed_refreshes(tmp_path, capsys):
+    path = _token_file(tmp_path, "tok-1")
+    pod = _FakePod()
+    ref = _refresher(pod, path, interval=0.01)
+    ref.start()
+    try:
+        assert pod.uploads[0] == (client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())
+        pod.uploaded.clear()
+        pod.fail = 1
+        path.write_text(f"{KEY}=tok-2\n")
+        assert pod.uploaded.wait(5)
+    finally:
+        ref.stop()
+    ref.stop()  # idempotent
+    assert pod.tokens() == [b"tok-1", b"tok-2"]
+    assert "exec failed" in capsys.readouterr().err
+
+
+def test_execute_with_an_identity_refreshes_while_the_command_runs(tmp_path, monkeypatch):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(b"R")
+    fake.install(monkeypatch)
+    path = _token_file(tmp_path, "tok-1")
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir), gh_token_file=str(path), gh_token_key=KEY)
+    assert client.execute(req, SETTINGS, b"", {}, {1: io.BytesIO()}) == 0
+    kinds = [c[1] if c[0] == "upload" else c[0] for c in fake.calls]
+    assert kinds.index(client._STORE_WRAPPER) < kinds.index(client._STORE_TOKEN) < kinds.index("run")
+    assert fake.uploads[-1] == b"tok-1"
+
+
+def test_execute_without_an_identity_uploads_no_token(tmp_path, monkeypatch):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    fake = _FakeCluster(b"R")
+    fake.install(monkeypatch)
+    req = _req(in_bundle=str(bundle), out_dir=str(tmp_path))
+    client.execute(req, SETTINGS, b"", {}, {1: io.BytesIO()})
+    assert not any(manifests.GH_TOKEN_FILE in c[1] for c in fake.calls)
+
+
+def _pod_paths(text: str, tmp_path: Path) -> str:
+    """The pod's /secrets paths moved under ``tmp_path`` (the scripts run on the host here)."""
+    return text.replace(manifests.SECRETS_DIR, str(tmp_path / "secrets"))
+
+
+def test_the_wrapper_reads_the_rotated_token_per_call(tmp_path):
+    """Two-phase run: the same long-running process sees the rotated token on its second `gh` call."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "gh").write_text('#!/bin/sh\necho "$GH_TOKEN $GITHUB_TOKEN $PATH"\n')
+    (real / "gh").chmod(0o755)
+    bin_dir = tmp_path / "secrets" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "gh").write_text(_pod_paths(manifests.GH_WRAPPER_SCRIPT, tmp_path))
+    (bin_dir / "gh").chmod(0o700)
+    token = tmp_path / "secrets" / "gh-token"
+    env = {"PATH": f"{bin_dir}:{real}:{os.environ['PATH']}", "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}
+
+    def call() -> list[str]:
+        return subprocess.run(["gh"], env=env, check=True, capture_output=True, text=True).stdout.split()
+
+    assert call()[:2] == ["static", "static"]  # no token file yet: the process env applies
+    token.write_text("tok-1")
+    first = call()
+    token.write_text("tok-2")
+    assert first[:2] == ["tok-1", "tok-1"] and call()[:2] == ["tok-2", "tok-2"]
+    assert not first[2].startswith(str(bin_dir))  # the real gh runs, never the wrapper again
+
+
+def test_the_run_script_puts_the_wrapper_first_in_path(tmp_path):
+    script = manifests.RUN_SCRIPT.replace(manifests.KILL_LEFTOVERS, ":")
+    script = _pod_paths(script, tmp_path).replace(manifests.STDIN_FILE, str(tmp_path / "stdin"))
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "env").write_text("")
+    (tmp_path / "stdin").write_text("")
+    bin_dir = tmp_path / "secrets" / "bin"
+
+    def path_in_command() -> str:
+        argv = ["sh", "-c", script, "x", 'printf %s "$PATH"']
+        return subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+
+    assert not path_in_command().startswith(str(bin_dir))
+    (tmp_path / "secrets" / "env").write_text("")
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text("#!/bin/sh\n")
+    (bin_dir / "gh").chmod(0o700)
+    assert path_in_command().startswith(f"{bin_dir}:")
+
+
+def test_github_env_names_its_identity_and_the_runtime_carries_the_token_source(tmp_path, monkeypatch):
+    path = _token_file(tmp_path, "tok-1")
+    monkeypatch.delenv(KEY, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(path))
+    env = gitops.github_env("dev")
+    assert env[gitops.GH_IDENTITY_VAR] == "dev" and env["GH_TOKEN"] == "tok-1"
+    assert gitops.token_source(env) == (str(path), KEY)
+    assert gitops.token_source({}) == ("", "") and gitops.token_source({gitops.GH_IDENTITY_VAR: "x"}) == ("", "")
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/r", session_id="s")
+    argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+    req = PodRequest.from_json(argv[-1])
+    assert (req.gh_token_file, req.gh_token_key) == (str(path), KEY)
+    assert "tok-1" not in " ".join(argv)
