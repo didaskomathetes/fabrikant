@@ -711,29 +711,40 @@ def _bundle_container_result(ex: sandbox.Exchange, clone: Path) -> None:
     _sh(clone, "git", "bundle", "create", "-q", str(ex.result_bundle), "fabrikant-base..HEAD")
 
 
-@pytest.mark.parametrize("remote_only", [False, True])
-def test_result_on_checked_out_pr_branch_is_accepted(repo, tmp_path, remote_only):
-    """#581: the agent checks out the PR branch inside the sandbox and commits on it — the
-    result does not descend from the shallow base but from the real history, so it is accepted
-    and the host worktree gets the result tree. `remote_only`: the PR branch head is unknown to
-    the host (fetched from GitHub in the container); its history still meets the host's."""
+_PR_REF = "refs/heads/feat/x"
+
+
+def _prepare_pr_exchange(repo: Path, tmp_path: Path, sid: str, result_refs: tuple[str, ...]):
+    """A PR branch `feat/x` on the host (one commit on main), the exchange from main and a
+    container clone that checked out the PR branch (#581)."""
     _sh(repo, "git", "checkout", "-q", "-b", "feat/x")
     (repo / "pr.txt").write_text("pr\n")
     _sh(repo, "git", "add", "-A")
     _sh(repo, "git", "commit", "-q", "-m", "pr work")
     _sh(repo, "git", "checkout", "-q", "main")
-    ex = sandbox.prepare_exchange("sid-pr", str(repo))
+    ex = sandbox.prepare_exchange(sid, str(repo), result_refs=result_refs)
+    clone = _container_clone(ex, repo, tmp_path)
+    _sh(clone, "git", "checkout", "-q", "-b", "feat/x", "origin/feat/x")
+    (clone / "fix.txt").write_text("fix\n")
+    _sh(clone, "git", "add", "-A")
+    return ex, clone
+
+
+def _assert_rejected(ex: sandbox.Exchange, repo: Path) -> None:
+    with pytest.raises(sandbox.SandboxResultRejected) as ei:
+        sandbox.apply_result(ex, str(repo))
+    assert ei.value.retryable is True
+    assert not (repo / "fix.txt").exists()
+
+
+def test_result_on_named_pr_branch_is_accepted(repo, tmp_path):
+    """#581: the agent checks out the PR branch the step named (`result_refs`) and commits on it —
+    the result descends from that anchor, not from the shallow base, and is accepted."""
+    ex, clone = _prepare_pr_exchange(repo, tmp_path, "sid-pr", (_PR_REF, "refs/heads/unknown"))
     try:
-        clone = _container_clone(ex, repo, tmp_path)
-        _sh(clone, "git", "checkout", "-q", "-b", "feat/x", "origin/feat/x")
-        if remote_only:
-            _sh(repo, "git", "branch", "-q", "-D", "feat/x")
-            _sh(repo, "git", "reflog", "expire", "--expire=now", "--all")
-            _sh(repo, "git", "gc", "-q", "--prune=now")
-        (clone / "fix.txt").write_text("fix\n")
-        _sh(clone, "git", "add", "-A")
         _sh(clone, "git", "commit", "-q", "-m", "fix(x): review fix")
         _bundle_container_result(ex, clone)
+        assert len(ex.anchors) == 1  # the unknown ref is skipped
         assert sandbox.apply_result(ex, str(repo)) is True
         assert (repo / "fix.txt").read_text() == "fix\n"
         assert (repo / "pr.txt").read_text() == "pr\n"
@@ -741,24 +752,46 @@ def test_result_on_checked_out_pr_branch_is_accepted(repo, tmp_path, remote_only
         sandbox.discard_exchange(ex, str(repo))
 
 
-def test_result_ending_on_fresh_main_is_accepted(repo, tmp_path):
-    """#581: the reply-pr protocol ends with `git checkout main` — a clean main tracking
-    origin/main is a legal end state, not a history rewrite."""
+def test_result_on_pr_branch_without_anchor_is_rejected(repo, tmp_path):
+    """Without `result_refs` ADR 0054's rule holds unchanged: only descendants of the base count."""
+    ex, clone = _prepare_pr_exchange(repo, tmp_path, "sid-pr-none", ())
+    try:
+        _sh(clone, "git", "commit", "-q", "-m", "fix(x): review fix")
+        _bundle_container_result(ex, clone)
+        _assert_rejected(ex, repo)
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_amend_of_anchor_is_rejected(repo, tmp_path):
+    """Rewriting the named PR head (amend) leaves its history although every other commit stays real."""
+    ex, clone = _prepare_pr_exchange(repo, tmp_path, "sid-pr-amend", (_PR_REF,))
+    try:
+        _sh(clone, "git", "commit", "-q", "--amend", "--no-edit")
+        _bundle_container_result(ex, clone)
+        _assert_rejected(ex, repo)
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_result_ending_on_unnamed_main_is_rejected(repo, tmp_path):
+    """A result ending on a host branch the step did not name (here main) would silently revert the
+    worktree state (the uncommitted `lokal`) — it is rejected retryably, the worktree stays."""
     (repo / "a.txt").write_text("lokal\n")  # uncommitted worktree change → base tree ≠ main
-    ex = sandbox.prepare_exchange("sid-main", str(repo))
+    ex = sandbox.prepare_exchange("sid-main", str(repo), result_refs=(_PR_REF,))
     try:
         clone = _container_clone(ex, repo, tmp_path)
         _sh(clone, "git", "checkout", "-q", "main")
         _bundle_container_result(ex, clone)
-        assert sandbox.apply_result(ex, str(repo)) is True
-        assert (repo / "a.txt").read_text() == "eins\n"
+        _assert_rejected(ex, repo)
+        assert (repo / "a.txt").read_text() == "lokal\n"
     finally:
         sandbox.discard_exchange(ex, str(repo))
 
 
 def test_amend_of_grafted_base_is_rejected(tmp_path):
-    """#581: the relaxed check must not accept a rewrite of a grafted (non-root) base — the
-    rebuilt chain ends in the parentless graft boundary, a root no real host ref reaches."""
+    """#581: a rewrite of a grafted (non-root) base is rejected even though the rebuilt chain
+    sits on the bundled real history (`origin/main`)."""
     repo = _deep_repo(tmp_path)
     _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~2")
     ex = sandbox.prepare_exchange("sid-graft-amend", str(repo), ("refs/remotes/origin/main",))
