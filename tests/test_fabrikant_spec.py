@@ -529,20 +529,21 @@ def _context_names(loop: str, step: str) -> list[str]:
     return [entry["name"] for entry in steps[step]["extra_context"]]
 
 
-def test_develop_review_sees_acceptance_criteria_and_adr_index():
-    """Audit 2026-12-15 §1.1: the develop review path must judge against the same criteria as review-pr
+def test_both_review_paths_see_acceptance_criteria_and_adr_index():
+    """Audit 2026-12-15 §1.1: develop and standalone review-pr must judge against the same criteria
     (linked issue ACs) plus the recorded decisions (ADR index)."""
-    names = _context_names("develop", "review")
-    assert {"linked_issues", "adr_index"} <= set(names)
-    review_pr = _context_names("review-pr", "review")
-    assert "linked_issues" in review_pr  # the standalone path keeps loading them
+    for loop in ("develop", "review-pr"):
+        names = _context_names(loop, "review")
+        assert {"linked_issues", "adr_index"} <= set(names), loop
 
 
 def test_adr_index_is_untrusted_context():
     """The index lives on the PR branch, so the builder can edit it: it must not be `trusted`."""
-    steps = {st["name"]: st for st in _spec()["loops"]["develop"]["steps"]}
-    entry = next(e for e in steps["review"]["extra_context"] if e["name"] == "adr_index")
-    assert not entry.get("trusted")
+    for loop in ("develop", "review-pr"):
+        steps = {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
+        entry = next(e for e in steps["review"]["extra_context"] if e["name"] == "adr_index")
+        assert entry["file"] == "docs/adr/README.md"
+        assert not entry.get("trusted"), loop
 
 
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
