@@ -9,11 +9,13 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("kubernetes")
 
+from fabrikant import sandbox  # noqa: E402
 from fabrikant.k8s import manifests, netcheck  # noqa: E402
 from fabrikant.k8s.request import PodRequest  # noqa: E402
 from fabrikant.k8s.settings import (  # noqa: E402
@@ -322,3 +324,37 @@ def test_netcheck_knows_the_mcp_path_without_importing_it():
     seen = []
     netcheck.mcp_reachable(("p", 1), "http://mcp:8766/", lambda proxy, url: seen.append(url) or "")
     assert seen == ["http://mcp:8766/api/chat/mcp"]
+
+
+def test_chat_command_takes_the_mcp_url_from_the_settings_snapshot(monkeypatch):
+    """An explicitly constructed K8sSettings is honoured: the environment is not read again."""
+    from fabrikant.k8s.runtime import KubernetesRuntime
+
+    monkeypatch.delenv("FABRIKANT_CHAT_MCP_URL", raising=False)
+    settings = K8sSettings(
+        namespace="ns", chat_proxy_url="http://10.0.0.9:8888", chat_mcp_url="http://mcp.srv.svc:8766"
+    )
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/x", session_id="s")
+    rt = KubernetesRuntime(settings)
+    chat = PodRequest.from_json(
+        rt.command(sandbox.SandboxConfig(image="i", egress=sandbox.EGRESS_CHAT), "s", ["c"], ex, {})[-1]
+    )
+    assert (chat.profile, chat.mcp_url) == (sandbox.EGRESS_CHAT, "http://mcp.srv.svc:8766")
+    agent = PodRequest.from_json(
+        rt.command(sandbox.SandboxConfig(image="i", egress=sandbox.EGRESS_AGENT), "s", ["c"], ex, {})[-1]
+    )
+    assert (agent.profile, agent.mcp_url) == ("", "")
+
+
+def test_unknown_profiles_fail_closed():
+    settings = K8sSettings.from_env(CHAT_SETTINGS)
+    with pytest.raises(SettingsError, match="agent"):
+        settings.profile_proxy("agent")
+    with pytest.raises(ValueError, match="Chat"):
+        manifests.component("Chat")
+    with pytest.raises(ValueError, match="bogus"):
+        manifests.execution_pod(settings, _chat_request(profile="bogus"))
+    with pytest.raises(ValueError, match="bogus"):
+        PodRequest.from_json(_chat_request(profile="bogus").to_json())
+    assert PodRequest.from_json(_chat_request().to_json()).profile == sandbox.EGRESS_CHAT
+    assert settings.profile_proxy("") == settings.proxy_url

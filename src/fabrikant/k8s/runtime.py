@@ -8,7 +8,6 @@ adapter is only the transport. Its client process is :mod:`fabrikant.k8s.client`
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import threading
 import time
@@ -22,10 +21,8 @@ from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
-    CHAT_MCP_URL_VAR,
     CHAT_PROXY_URL_VAR,
     ISOLATION_VAR,
-    PROFILE_CHAT,
     ClientProcessEnv,
     K8sSettings,
     SettingsError,
@@ -91,6 +88,7 @@ class KubernetesRuntime:
         shell: ShellOptions | None = None,
     ) -> list[str]:
         helpers = cfg.helper_scripts + (shell.helper_files if shell else ())
+        chat = cfg.egress == EGRESS_CHAT  # the k8s profile vocabulary (settings.PROFILES) has no "agent"
         req = PodRequest(
             session_id=session_id,
             image=cfg.image,
@@ -105,8 +103,8 @@ class KubernetesRuntime:
             work_size=cfg.work_size,
             tmp_size=cfg.tmp_size,
             user=cfg.user,
-            profile=PROFILE_CHAT if cfg.egress == EGRESS_CHAT else "",
-            mcp_url=os.environ.get(CHAT_MCP_URL_VAR, "").strip() if cfg.egress == EGRESS_CHAT else "",
+            profile=EGRESS_CHAT if chat else "",
+            mcp_url=self.settings.chat_mcp_url if chat else "",
         )
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 

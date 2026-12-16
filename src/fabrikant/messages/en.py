@@ -878,6 +878,7 @@ MESSAGES: dict[str, str] = {
     "k8s.runtime.unreachable": "cannot list pods in namespace {namespace}: {error}",
     "k8s.settings.isolation_needs": "Kubernetes sandbox runtime: {var} is required while network isolation is on ({isolation_var}=off turns it off)",
     "k8s.settings.proxy_unresolved": "Kubernetes sandbox runtime: the egress proxy host {host} does not resolve here: {error}",
+    "k8s.settings.unknown_profile": "Kubernetes sandbox runtime: unknown egress profile {profile!r}",
     "k8s.runtime.isolation_off": "Kubernetes sandbox runtime: network isolation is off ({var}=off): execution pods are not checked and may reach the network directly",
     "server.sandbox_runtime_problem": "[fabrikant] sandbox runtime {name}: {problem}",
     "launcher.registry.unknown_substrate": "run launcher: unknown substrate '{name}' (available: {available})",

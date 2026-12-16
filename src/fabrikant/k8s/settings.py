@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..i18n import t
+from ..sandbox import EGRESS_CHAT
 
 NAMESPACE_VAR = "FABRIKANT_K8S_NAMESPACE"
 CONTEXT_VAR = "FABRIKANT_K8S_CONTEXT"
@@ -41,10 +42,23 @@ ISOLATION_REQUIRED = "required"
 ISOLATION_OFF = "off"
 ISOLATION_MODES = (ISOLATION_REQUIRED, ISOLATION_OFF)
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
+#: Egress profiles of an execution pod (``PodRequest.profile``): ``""`` (steps and agents) or
+#: :data:`~fabrikant.sandbox.EGRESS_CHAT` (the chat copilot's CLI, ADR 0078).
+PROFILES = ("", EGRESS_CHAT)
 
 
 class SettingsError(ValueError):
     """Missing or invalid ``FABRIKANT_K8S_*`` setting."""
+
+
+def check_profile(profile: str) -> str:
+    """``profile`` if it is one of :data:`PROFILES`; fails closed instead of falling back to the steps profile.
+
+    Raises:
+        SettingsError: an unknown profile (a ``ValueError``)."""
+    if profile not in PROFILES:
+        raise SettingsError(t("k8s.settings.unknown_profile", profile=profile))
+    return profile
 
 
 @dataclass(frozen=True)
@@ -125,12 +139,11 @@ class K8sSettings:
         return replace(self, proxy_url=proxy_url, chat_proxy_url=chat_proxy_url)
 
     def profile_proxy(self, profile: str) -> str:
-        """The proxy URL of an execution of egress ``profile`` (the chat proxy for chat pods)."""
-        return self.chat_proxy_url if profile == PROFILE_CHAT else self.proxy_url
+        """The proxy URL of an execution of egress ``profile`` (the chat proxy for chat pods).
 
-
-#: Egress profile of chat executions (``sandbox.EGRESS_CHAT``).
-PROFILE_CHAT = "chat"
+        Raises:
+            SettingsError: ``profile`` is not one of :data:`PROFILES`."""
+        return self.chat_proxy_url if check_profile(profile) == EGRESS_CHAT else self.proxy_url
 
 
 def _with_ip(url: str) -> str:
