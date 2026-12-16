@@ -394,9 +394,13 @@ class Handoff:
         # One surely-absent set serves every branch below: `removed_ever` is net of this step (a re-added
         # label leaves `gone`, a same-step removal enters it; subtracting `net_added` keeps that true here
         # too). A surely-absent label cannot be carried from elsewhere or be a mere `maybe` — but an added
-        # wildcard may re-place it, at most `add_wildcards` such labels.
+        # wildcard may re-place it, at most `add_wildcards` such labels. Labels the current step removes
+        # literally are the exception: the handler adds first and removes afterwards (remove wins), so
+        # its own wildcard cannot re-place them; only labels removed by an earlier step are replaceable.
         gone = self.removed_ever - net_added
         maybe = self.maybe - gone
+        unrecoverable = gone & self.removed
+        replaceable = gone - self.removed
         if self.wildcard_budget:
             # Each runtime-variable entry substitutes to exactly one label, so the item can carry at most
             # `wildcard_budget` labels from wildcards (including inherited wildcards and wildcards of
@@ -405,13 +409,18 @@ class Handoff:
             # label: one wildcard never covers two missing labels. On a started or reused item the item
             # may also carry labels no spec names, so the budget is only one possibility, not the bound:
             # the last branch below covers the rest (a wildcard counts as the step's concrete change — it
-            # may BE a required label). Only a wildcard added by THIS step can re-place a removed label:
-            # a carried wildcard label was set earlier and is gone after a removal.
+            # may BE a required label). A carried wildcard is a possibility of the item, not a change of
+            # this step: an unrelated later step must not re-emit it, so the branch needs the concreteness
+            # guard (while this step's added wildcard still counts as a change). Only a wildcard added by
+            # THIS step can re-place a label removed by an earlier step; the step's own removals can never
+            # be undone by its wildcard.
             unexplained = missing - maybe - net_added
             if (
                 self.declared
+                and (concrete or self.add_wildcards > 0)
+                and not (unexplained & unrecoverable)
                 and len(unexplained) <= self.wildcard_budget
-                and len(unexplained & gone) <= self.add_wildcards
+                and len(unexplained & replaceable) <= self.add_wildcards
             ):
                 return Certainty.POSSIBLE
         if missing <= maybe and concrete:
@@ -420,12 +429,14 @@ class Handoff:
         # elsewhere (decision 2's possible case), provided the step concretely changes something the
         # consumer looks at — or adds a wildcard, which may BE a required label while the item carries
         # the rest. Surely-absent labels are the exception: they cannot be carried, only re-placed by
-        # the added wildcards, so they must fit the wildcard count.
+        # the added wildcards, so they must fit the wildcard count; a label this step itself removes
+        # cannot be re-placed at all.
         if (
             not self.declared
             and (concrete or self.add_wildcards > 0)
             and (not self.new or bool(net_added & consumer.labels) or self.add_wildcards > 0)
-            and len(missing & gone) <= self.add_wildcards
+            and not (missing & unrecoverable)
+            and len(missing & replaceable) <= self.add_wildcards
         ):
             return Certainty.POSSIBLE
         return None

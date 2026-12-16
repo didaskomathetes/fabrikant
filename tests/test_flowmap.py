@@ -1053,6 +1053,44 @@ def test_a_carried_wildcard_does_not_re_place_a_removed_label():
     assert _handoffs(fmap) == {}
 
 
+def test_an_unrelated_step_does_not_re_emit_a_carried_wildcard():
+    # Round-14 review point 1a: a carried wildcard is a possibility of the ITEM, not a change of the
+    # STEP. As with `inherit_labels`, an unrelated later step must not re-emit a possible edge; the
+    # create step's own wildcard is still a change, so step 0 emits and step 1 does not.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a", "{label}"]},
+                {"type": "issue", "action": "label", "number": "{issue_number}", "labels": ["unrelated"]},
+            ),
+            greedy=_issue_loop(["a", "c"]),
+        )
+    )
+    edges = [e for e in fmap.edges if e.kind is EdgeKind.HANDOFF and e.target == "loop:greedy"]
+    assert [(e.step, e.certainty) for e in edges] == [(0, Certainty.POSSIBLE)]
+
+
+def test_a_same_step_remove_wins_over_its_added_wildcard():
+    # Round-14 review point 1b: `_label` adds first and removes afterwards, so a label this step
+    # literally removes cannot be re-placed by the same step's `{label}` wildcard.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            maker=_manual(
+                {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
+                {
+                    "type": "issue",
+                    "action": "label",
+                    "number": "{issue_number}",
+                    "labels": ["{label}"],
+                    "remove_labels": ["c"],
+                },
+            ),
+            greedy=_issue_loop(["a", "c"]),
+        )
+    )
+    assert _handoffs(fmap) == {}
+
+
 def test_a_wildcard_followed_by_a_close_feeds_a_closed_consumer_possibly():
     fmap = flowmap.build_flow_map(
         _spec(
