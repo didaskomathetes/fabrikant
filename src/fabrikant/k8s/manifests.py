@@ -24,7 +24,7 @@ import os
 import re
 from typing import Any
 
-from .. import sandbox
+from .. import sandbox, token_refresh
 from . import netcheck
 from .request import PodRequest, pod_name, session_label
 from .settings import K8sSettings, check_profile, proxy_address
@@ -47,6 +47,12 @@ STDIN_FILE = f"{IN_DIR}/stdin"
 CLAIM_FILE = f"{IN_DIR}/.claimed"  # created by the client's first upload
 CLAIM_TIMEOUT_S = 120  # from the container's start; the client uploads as soon as it sees it running
 ENV_FILE = f"{SECRETS_DIR}/env"
+# `github_identity` (#573): the client keeps the token in GH_TOKEN_FILE fresh while the command runs; the `gh`
+# wrapper in GH_BIN_DIR (first in PATH) reads it per call, so runs > 1h outlive their 1h installation token.
+GH_TOKEN_FILE = f"{SECRETS_DIR}/gh-token"  # nosec B105 - a path, not a secret
+GH_BIN_DIR = f"{SECRETS_DIR}/bin"
+GH_WRAPPER = f"{GH_BIN_DIR}/gh"
+GH_WRAPPER_SCRIPT = token_refresh.gh_wrapper_script(GH_TOKEN_FILE, GH_BIN_DIR)
 UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
@@ -76,6 +82,7 @@ set -u
 entry="$1"; shift
 set -a; . {ENV_FILE} || exit {sandbox.EX_EXCHANGE}; set +a
 rm -f {ENV_FILE}
+if [ -x {GH_WRAPPER} ]; then PATH={GH_BIN_DIR}:$PATH; export PATH; fi
 sh -c "$entry" fabrikant-sandbox "$@" <{STDIN_FILE}
 code=$?
 {KILL_LEFTOVERS}

@@ -542,7 +542,12 @@ class OneShotCliBackend:
             try:
                 execution.finish()
             except sandbox.SandboxError as e:
-                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}", **partial}
+                # The failed session still consumed tokens — merge the cumulative live
+                # view (tokens/cost/tools, as the idle path does) so the run record does
+                # not book a session that burned tokens as zero (the `_parse` below never
+                # runs on this path, and the agent-step carry would accumulate zeros).
+                live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
+                res = {**base, **live, "status": "failed", "text": f"{self.name}: Sandbox — {e}", **partial}
                 if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
                     if self.retry_rejected_result:
                         # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
@@ -555,8 +560,11 @@ class OneShotCliBackend:
         if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
             # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
             text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
+            # Same as the SandboxError path: keep the tokens consumed before the CLI died.
+            live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
             failure = {
                 **base,
+                **live,
                 "status": "failed",
                 "text": text,
                 "failure_kind": FailureKind.ENVIRONMENT.value,
