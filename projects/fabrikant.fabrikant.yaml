@@ -45,7 +45,8 @@ notify:
 
 # Prompt context for LLM nodes that write/review code (extra_context, README).
 # Not project-wide: worktree:false loops (refine, approval) have no AGENTS.md in the workdir.
-# Not for pure Copilot nodes (review-pr): Copilot loads AGENTS.md itself.
+# Not for the review-pr loop: its review prompt inlines the evaluation standard (the one-shot
+# backend does not read files).
 x-context:
   agents-md: &agents_md {name: agents_md, file: AGENTS.md, trusted: true}
 
