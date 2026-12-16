@@ -41,6 +41,9 @@ TOKEN_USER = "token"  # Principal name for FABRIKANT_TOKEN callers  # nosec B105
 PUBLIC_API = ("/api/health", "/api/login", "/api/session", "/api/login/oidc", "/api/oidc/callback")
 PUBLIC_API_PREFIXES = ("/api/webhook/",)
 CONNECTIONS_PREFIX = "/api/connections"  # writes (PUT/DELETE) admin only (ADR 0052)
+# Per-user API tokens (ADR 0064 hosted profile): every user manages their own, so every method is viewer; the
+# endpoints check ownership (another user's tokens: admin).
+TOKENS_PATH = "/api/tokens"
 _ROLE_OVERRIDES = {"/api/logout": VIEWER}  # POST routes below operator
 
 _users_lock = threading.Lock()
@@ -282,13 +285,16 @@ def drop_user_sessions(name: str) -> None:
 def required_role(method: str, path: str) -> str | None:
     """Minimum role for a route; ``None`` = public.
 
-    GET → viewer; write routes → operator; settings (LLM provider, branch, connections) → admin."""
+    GET → viewer; write routes → operator (own API tokens: viewer); settings (LLM provider, branch,
+    connections) → admin."""
     if not path.startswith("/api/") or path in PUBLIC_API or path.startswith(PUBLIC_API_PREFIXES):
         return None
     if method in ("GET", "HEAD"):
         return VIEWER
     if path in _ROLE_OVERRIDES:
         return _ROLE_OVERRIDES[path]
+    if path == TOKENS_PATH or path.startswith(TOKENS_PATH + "/"):
+        return VIEWER
     if path == "/api/llm" or path.endswith("/branch") or path.startswith(CONNECTIONS_PREFIX):
         return ADMIN
     return OPERATOR
