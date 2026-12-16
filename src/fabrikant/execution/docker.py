@@ -19,19 +19,19 @@ import threading
 from collections.abc import Mapping
 from pathlib import Path
 
-from .. import sandbox
-from ..gitops import token_from_env_file, token_source
+from .. import sandbox, token_refresh
+from ..gitops import token_source
 from ..i18n import t
 from . import exchange
 from .port import ExecutionRequest
 
 DOCKER_CLI = "docker"
-TOKEN_REFRESH_S = 60.0  # how often the source token file is checked for a rotated token (only a change is copied)
+TOKEN_REFRESH_S = token_refresh.TOKEN_REFRESH_S
 _LOCK = threading.Lock()
 _REFRESHERS: dict[str, tuple[TokenRefresher, Path]] = {}
 
 
-class TokenRefresher:
+class TokenRefresher(token_refresh.TokenRefresher):
     """Keeps the identity token file in the host directory mounted into a Docker container fresh (#573).
 
     :meth:`start` writes the current token into the mounted directory and a daemon thread re-reads the
@@ -41,47 +41,23 @@ class TokenRefresher:
     def __init__(self, gh_dir: Path, source: Path, key: str, interval: float = TOKEN_REFRESH_S) -> None:
         self._dir = gh_dir
         self._file = gh_dir / "token"
-        self._source = source
-        self._key = key
-        self._interval = interval
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, name="docker-gh-token-refresh", daemon=True)
-        self._last = ""
+        super().__init__(
+            source,
+            key,
+            publish=self._publish,
+            warn=self._warn,
+            interval=interval,
+            thread_name="docker-gh-token-refresh",
+        )
 
-    def start(self) -> None:
-        """Write the current token best-effort, then start refreshing."""
-        try:
-            self.refresh()
-        except (OSError, UnicodeError) as e:
-            _warn(e)
-        self._thread.start()
+    def _publish(self, token: str) -> None:
+        tmp = self._dir / f".token.{os.getpid()}.{threading.get_ident()}"
+        tmp.write_text(token)
+        tmp.chmod(0o644)
+        tmp.replace(self._file)
 
-    def stop(self) -> None:
-        """End the refreshing (idempotent)."""
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=self._interval)
-
-    def refresh(self) -> None:
-        """Replace the mounted token file if the source token changed since the last copy."""
-        token = token_from_env_file(self._source, self._key)
-        if token and token != self._last:
-            tmp = self._dir / f".token.{os.getpid()}.{threading.get_ident()}"
-            tmp.write_text(token)
-            tmp.chmod(0o644)
-            tmp.replace(self._file)
-            self._last = token
-
-    def _loop(self) -> None:
-        while not self._stop.wait(self._interval):
-            try:
-                self.refresh()
-            except (OSError, UnicodeError) as e:
-                _warn(e)
-
-
-def _warn(e: BaseException) -> None:
-    print(t("docker.token_refresh_failed", error=f"{type(e).__name__}: {e}"), file=sys.stderr)
+    def _warn(self, e: BaseException) -> None:
+        print(t("docker.token_refresh_failed", error=token_refresh.describe_error(e)), file=sys.stderr)
 
 
 class DockerRuntime:

@@ -28,7 +28,6 @@ import shlex
 import sys
 import tarfile
 import tempfile
-import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
@@ -37,9 +36,8 @@ import websocket
 from kubernetes.stream.ws_client import STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from .. import sandbox
+from .. import sandbox, token_refresh
 from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE
-from ..gitops import token_from_env_file
 from ..i18n import t
 from . import cluster, manifests
 from .request import PodRequest, pod_name
@@ -63,10 +61,10 @@ _STORE_ENV = f"(umask 077 && cat > {manifests.ENV_FILE})"
 # Atomic replace: the wrapper never reads a half-written token.
 _STORE_TOKEN = f"(umask 077 && cat > {manifests.GH_TOKEN_FILE}.new && mv -f {manifests.GH_TOKEN_FILE}.new {manifests.GH_TOKEN_FILE})"
 _STORE_WRAPPER = f"(umask 077 && mkdir -p {manifests.GH_BIN_DIR} && cat > {manifests.GH_WRAPPER} && chmod 700 {manifests.GH_WRAPPER})"
-TOKEN_REFRESH_S = 60.0  # how often the token file is checked for a rotated token (only a change is uploaded)
+TOKEN_REFRESH_S = token_refresh.TOKEN_REFRESH_S
 
 
-class TokenRefresher:
+class TokenRefresher(token_refresh.TokenRefresher):
     """Keeps the identity token in the pod fresh while the command runs (``github_identity``, #573).
 
     :meth:`start` uploads the ``gh`` wrapper and the current token, then a daemon thread re-reads the server's
@@ -75,13 +73,17 @@ class TokenRefresher:
 
     def __init__(self, pod: cluster.Pod, req: PodRequest, interval: float = TOKEN_REFRESH_S) -> None:
         self._pod = pod
-        self._file = Path(req.gh_token_file)
-        self._key = req.gh_token_key
-        self._interval = interval
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, name="gh-token-refresh", daemon=True)
-        self._last = ""
         self._wrapper = False
+        super().__init__(
+            Path(req.gh_token_file),
+            req.gh_token_key,
+            publish=self._publish,
+            warn=self._warn,
+            interval=interval,
+            extra_errors=(cluster.ClusterError, *_UNAVAILABLE_ERRORS),
+            thread_name="gh-token-refresh",
+            prepare=self._upload_wrapper,
+        )
 
     def _upload_wrapper(self) -> None:
         if self._wrapper:
@@ -90,39 +92,12 @@ class TokenRefresher:
         self._pod.upload(io.BytesIO(wrapper), len(wrapper), _STORE_WRAPPER)
         self._wrapper = True
 
-    def start(self) -> None:
-        """Upload the wrapper and the current token best-effort, then start refreshing.
+    def _publish(self, token: str) -> None:
+        data = token.encode()
+        self._pod.upload(io.BytesIO(data), len(data), _STORE_TOKEN)
 
-        A failed initial upload is reported and retried by the thread; the command still runs on its static
-        token meanwhile (``github_identity`` must not abort the whole execution)."""
-        try:
-            self._upload_wrapper()
-            self.refresh()
-        except (cluster.ClusterError, OSError, UnicodeError, *_UNAVAILABLE_ERRORS) as e:
-            print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
-        self._thread.start()
-
-    def stop(self) -> None:
-        """End the refreshing (idempotent)."""
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=self._interval)
-
-    def refresh(self) -> None:
-        """Upload the token from the token file if it differs from the last uploaded one."""
-        token = token_from_env_file(self._file, self._key)
-        if token and token != self._last:
-            data = token.encode()
-            self._pod.upload(io.BytesIO(data), len(data), _STORE_TOKEN)
-            self._last = token
-
-    def _loop(self) -> None:
-        while not self._stop.wait(self._interval):
-            try:
-                self._upload_wrapper()
-                self.refresh()
-            except (cluster.ClusterError, OSError, UnicodeError, *_UNAVAILABLE_ERRORS) as e:
-                print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
+    def _warn(self, e: BaseException) -> None:
+        print(t("k8s.client.token_refresh_failed", error=token_refresh.describe_error(e)), file=sys.stderr)
 
 
 def env_file(keys: tuple[str, ...], source: Mapping[str, str], fixed: Mapping[str, str]) -> bytes:

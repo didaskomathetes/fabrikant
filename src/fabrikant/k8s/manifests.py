@@ -24,7 +24,7 @@ import os
 import re
 from typing import Any
 
-from .. import sandbox
+from .. import sandbox, token_refresh
 from . import netcheck
 from .request import PodRequest, pod_name, session_label
 from .settings import K8sSettings, check_profile, proxy_address
@@ -52,14 +52,7 @@ ENV_FILE = f"{SECRETS_DIR}/env"
 GH_TOKEN_FILE = f"{SECRETS_DIR}/gh-token"  # nosec B105 - a path, not a secret
 GH_BIN_DIR = f"{SECRETS_DIR}/bin"
 GH_WRAPPER = f"{GH_BIN_DIR}/gh"
-GH_WRAPPER_SCRIPT = f"""#!/bin/sh
-# fabrikant: gh with the identity token the client keeps fresh in {GH_TOKEN_FILE} (1h installation token).
-tok=$(cat {GH_TOKEN_FILE} 2>/dev/null)
-if [ -n "$tok" ]; then GH_TOKEN=$tok; GITHUB_TOKEN=$tok; export GH_TOKEN GITHUB_TOKEN; fi
-PATH=${{PATH#{GH_BIN_DIR}:}}
-export PATH
-exec gh "$@"
-"""
+GH_WRAPPER_SCRIPT = token_refresh.gh_wrapper_script(GH_TOKEN_FILE, GH_BIN_DIR)
 UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
