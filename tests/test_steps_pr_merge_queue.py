@@ -168,7 +168,9 @@ def test_auto_failed_pr_read_merges_directly(monkeypatch):
 def test_no_queue_never_merges_directly(monkeypatch):
     host = QueueHost()
     assert _run(host, monkeypatch, {"queue": "never"})["ok"] is True
-    assert host.calls == ["merge_pr"]
+    # `queue: never` skips the queue check and its read, but the engine still reads the PR once to
+    # wait for the head's required checks before merging (this host cannot report any: no wait).
+    assert host.calls == ["get_pr", "merge_pr"]
 
 
 def test_queue_on_another_branch_keeps_direct_merge(monkeypatch):

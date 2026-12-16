@@ -31,6 +31,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `pr_merge` waits for the required checks of the head it merges — also when a required check has not
+  started yet (right after `update_branch` the new head may have no check runs at all while GitHub reports
+  a non-blocking state; `RequiredChecks.missing`, filled from the base branch's protection/rulesets) and
+  also without `update_branch` (bounded by `update_branch_checks_timeout`); a merge refused with HTTP 405
+  because required checks are in progress waits and retries inside the timeout instead of failing (#606).
 - A sandboxed agent result may now also descend from host refs the execution names explicitly
   (`ExecutionRequest.result_refs`, pinned at exchange start), not only from the sandbox base. This is groundwork
   for steps that check out the PR branch inside the container (#581). If no ref is named, the result must still

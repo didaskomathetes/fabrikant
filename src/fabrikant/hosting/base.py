@@ -259,12 +259,16 @@ class RequiredChecks:
     """The required checks on a pull request's head commit (:meth:`Provider.required_checks`).
 
     ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of required
-    checks that finished red and are not running again; ``pending``: names of required checks still running. A
-    required check that has not started yet may be in neither (the host lists checks once they exist)."""
+    checks that finished red and are not running again; ``pending``: names of required checks still running;
+    ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on the head
+    yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a required
+    check that has not started yet is in ``missing`` (when the host can list the required contexts; a host that
+    cannot reports neither, as before)."""
 
     head_sha: str
     failed: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
 
 
 @dataclass

@@ -223,6 +223,7 @@ _REQUIRED_CHECKS_QUERY = f"""
 query($owner: String!, $name: String!, $number: Int!) {{
   repository(owner: $owner, name: $name) {{
     pullRequest(number: $number) {{
+      baseRefName
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
         ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
@@ -249,28 +250,75 @@ def _check_state(node: dict) -> tuple[str, bool, bool]:
     return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
 
 
-def _required_checks_from(pr: dict) -> RequiredChecks:
+def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
-    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red."""
+    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red.
+    ``required_names`` are the required contexts the base branch's protection/rulesets name: those with no
+    context on the head at all (not started yet, e.g. right after an update-branch) are ``missing``."""
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
     failed: set[str] = set()
     pending: set[str] = set()
+    present: set[str] = set()
     for node in contexts:
-        if not isinstance(node, dict) or node.get("isRequired") is not True:
+        if not isinstance(node, dict):
             continue
         name, is_failed, is_pending = _check_state(node)
+        if name:
+            present.add(name)
+        if node.get("isRequired") is not True:
+            continue
         if is_failed:
             failed.add(name)
         if is_pending:
             pending.add(name)
+    missing = {str(name) for name in required_names or () if name} - present
     return RequiredChecks(
         head_sha=str(commit.get("oid") or ""),
         failed=tuple(sorted(failed - pending)),
         pending=tuple(sorted(pending)),
+        missing=tuple(sorted(missing)),
     )
+
+
+def _required_names_from_rules(rules: Any) -> set[str]:
+    """Required status-check contexts of a ruleset ``required_status_checks`` rule list (branch rules API)."""
+    names: set[str] = set()
+    if not isinstance(rules, list):
+        return names
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("type") not in ("required_status_checks", "status_checks"):
+            continue
+        params = rule.get("parameters")
+        entries = []
+        if isinstance(params, dict):
+            entries = params.get("required_status_checks") or params.get("checks") or []
+        elif isinstance(params, list):
+            entries = params
+        if not entries:
+            entries = rule.get("required_status_checks") or []
+        for entry in entries or []:
+            name = entry.get("context") if isinstance(entry, dict) else entry
+            if isinstance(name, str) and name:
+                names.add(name)
+    return names
+
+
+def _required_names_from_protection(payload: Any) -> set[str]:
+    """Required status-check contexts of classic branch protection (``required_status_checks`` of the payload)."""
+    names: set[str] = set()
+    required = payload.get("required_status_checks") if isinstance(payload, dict) else None
+    if not isinstance(required, dict):
+        return names
+    for name in required.get("contexts") or []:
+        if isinstance(name, str) and name:
+            names.add(name)
+    for check in required.get("checks") or []:
+        if isinstance(check, dict) and isinstance(check.get("context"), str) and check["context"]:
+            names.add(check["context"])
+    return names
 
 
 def _graphql_errors(res: Any) -> str:
@@ -483,7 +531,24 @@ class GitHubProvider(Provider, SignedPush):
         return _entry_from(payload.get("mergeQueueEntry")) or MergeQueueEntry(state="QUEUED")
 
     def required_checks(self, ref, number):
-        return _required_checks_from(self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY))
+        pr = self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY)
+        required_names = self._configured_required_checks(ref, str(pr.get("baseRefName") or ""))
+        return _required_checks_from(pr, required_names)
+
+    def _configured_required_checks(self, ref: str, branch: str) -> frozenset[str]:
+        """The required check contexts the base ``branch`` names — from its rulesets (branch rules API) and
+        its classic branch protection, unioned. Best effort per source: a source the token cannot read (classic
+        protection needs administration rights; no protection at all answers 404) contributes nothing, so the
+        caller falls back to the rollup plus ``mergeable_state``."""
+        if not branch:
+            return frozenset()
+        quoted = urllib.parse.quote(branch, safe="")
+        names: set[str] = set()
+        with contextlib.suppress(HostingError, urllib.error.HTTPError):
+            names |= _required_names_from_rules(self._api("GET", f"/repos/{ref}/rules/branches/{quoted}"))
+        with contextlib.suppress(HostingError, urllib.error.HTTPError):
+            names |= _required_names_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection"))
+        return frozenset(names)
 
     def _repo_vars(self, ref: str) -> dict[str, Any]:
         r = self.parse_repo(ref)

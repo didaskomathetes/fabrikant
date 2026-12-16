@@ -765,6 +765,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.update_rejected": "update-branch abgelehnt (HTTP {status})",
     "steps.pr_merge.update_head_moved": "pr_merge: PR #{pr_number}: der Head hat sich von {expected} (dem Commit aus update-branch) auf {head} bewegt, während der Step auf die Checks wartete — nicht gemerged; der nächste Run prüft den neuen Head",
     "steps.pr_merge.update_checks_failed": "pr_merge: PR #{pr_number}: Pflicht-Checks auf dem aktualisierten Head {head} fehlgeschlagen: {checks} — nicht gemerged",
+    "steps.pr_merge.checks_failed": "pr_merge: PR #{pr_number}: Pflicht-Checks auf Head {head} fehlgeschlagen: {checks} — nicht gemerged",
     "steps.pr_merge.update_base_kept_moving": "pr_merge: PR #{pr_number}: die Base bewegt sich weiter — nach {rounds} update-branch-Runden noch immer hinterher; nicht gemerged, der nächste Run versucht es erneut",
     "steps.pr_merge.queue_invalid": "pr_merge: queue '{mode}' ungültig (erlaubt: {allowed})",
     "steps.pr_merge.queue_never_refused": "pr_merge: PR #{pr_number}: der Base-Branch verlangt eine Merge-Queue, der Step hat `queue: never` — `queue: auto` (oder `always`) setzen, damit der PR in die Queue kommt",

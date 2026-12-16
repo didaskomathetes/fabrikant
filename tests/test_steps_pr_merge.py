@@ -6,7 +6,7 @@ import pytest
 from helpers import http_error
 
 from fabrikant import gitops
-from fabrikant.hosting import GitHubProvider
+from fabrikant.hosting import GitHubProvider, HostingNotSupported, PullRequest, RequiredChecks
 from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
@@ -362,6 +362,157 @@ def test_update_branch_unreadable_checks_fall_back_to_mergeable_state(monkeypatc
     assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
 
 
+def test_update_branch_missing_checks_wait_even_when_mergeable_clean(monkeypatch):
+    """Issue #606: right after update-branch the new head has no check runs yet and GitHub can report
+    `mergeable_state: clean`; the step must still wait until the required checks exist and finish
+    (`RequiredChecks.missing`), not merge at once (the merge API would refuse with HTTP 405)."""
+    answers = [RequiredChecks(head_sha=NEW, missing=("test",)), RequiredChecks(head_sha=NEW)]
+    asked: list[int] = []
+
+    def required(self, ref, number):
+        asked.append(number)
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    monkeypatch.setattr(GitHubProvider, "required_checks", required)
+    calls = _patch_update(
+        monkeypatch,
+        pr_seq=[_pr(OLD), _pr(OLD, None, "unknown"), _pr(NEW, True, "clean")],
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 3600})
+    assert res["ok"] is True
+    assert len(asked) >= 2  # missing first, then green — the merge did not race the missing check
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+class _ChecksHost:
+    """Fake host for the required-checks waits: reports scripted `RequiredChecks`, merges on script."""
+
+    def __init__(self, checks=(), merge_errors=(), pr=None, prs=()):
+        self.checks = list(checks)
+        self.merge_errors = list(merge_errors)
+        self.prs = list(prs)
+        self.pr = pr or PullRequest(
+            7, "t", "", "open", [], "https://host/o/r/pull/7", "f", OLD, "main", raw={"mergeable_state": "clean"}
+        )
+        self.merge_calls = 0
+        self.check_calls = 0
+
+    def get_pr(self, repo, number):
+        if self.prs:
+            return self.prs.pop(0) if len(self.prs) > 1 else self.prs[0]
+        return self.pr
+
+    def required_checks(self, repo, number):
+        self.check_calls += 1
+        if len(self.checks) > 1:
+            return self.checks.pop(0)
+        return self.checks[0] if self.checks else RequiredChecks(head_sha=self.pr.head_sha)
+
+    def merge_queue(self, repo, branch):
+        raise HostingNotSupported("no merge queues")
+
+    def merge_pr(self, repo, number, *, method="squash", sha=None):
+        self.merge_calls += 1
+        if self.merge_errors:
+            raise self.merge_errors.pop(0)
+        return PullRequest(7, "t", "", "closed", [], "https://host/m", "f", OLD, "main", raw={"merged": True})
+
+
+def _run_checks_host(monkeypatch, host, step=None):
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0)
+    return pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r", **(step or {})})
+
+
+def test_without_update_branch_waits_for_missing_and_pending_checks(monkeypatch):
+    """Without `update_branch` the engine itself waits: missing, then pending, then green — no
+    `wait-ci` gate in the spec needed. The merge happens only after green."""
+
+    def _pr_state(state):
+        return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": state})
+
+    host = _ChecksHost(
+        checks=[
+            RequiredChecks(head_sha=OLD, missing=("test",)),
+            RequiredChecks(head_sha=OLD, pending=("test",)),
+            RequiredChecks(head_sha=OLD),
+        ],
+        prs=[_pr_state("blocked"), _pr_state("blocked"), _pr_state("clean")],
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True
+    assert host.check_calls == 3 and host.merge_calls == 1
+
+
+def test_without_update_branch_red_required_check_fails_at_once(monkeypatch):
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, failed=("test",))])
+    res = _run_checks_host(monkeypatch, host)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "test" in res["summary"]
+    assert host.merge_calls == 0
+
+
+def test_405_required_checks_in_progress_waits_and_retries(monkeypatch):
+    err = http_error(
+        405,
+        "u",
+        "Method Not Allowed",
+        body=b'{"message": "2 of 7 required status checks are in progress"}',
+    )
+    host = _ChecksHost(merge_errors=[err])
+    res = _run_checks_host(monkeypatch, host)
+    assert res["ok"] is True
+    assert host.merge_calls == 2
+
+
+def test_405_required_checks_in_progress_after_timeout_is_outcome(monkeypatch):
+    err = http_error(
+        405,
+        "u",
+        "Method Not Allowed",
+        body=b'{"message": "Required status checks are in progress"}',
+    )
+    host = _ChecksHost(merge_errors=[err])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 0})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "HTTP 405" in res["summary"]
+    assert host.merge_calls == 1
+
+
+def test_wait_before_merge_skips_merged_or_unmergeable_pr(monkeypatch):
+    """An already-merged (or proven unmergeable) PR is not waited on: the merge call confirms/decides."""
+    merged_pr = PullRequest(7, "t", "", "closed", [], "https://host/p/7", "f", OLD, "main", raw={"merged": True})
+    host = _ChecksHost(pr=merged_pr)
+    res = _run_checks_host(monkeypatch, host, {"queue": "never"})
+    assert res["ok"] is True and host.merge_calls == 1 and host.check_calls == 0
+
+
+def test_wait_before_merge_deadline_merges_anyway(monkeypatch):
+    """Checks that never appear: the wait is bounded by the timeout, then the step merges anyway."""
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 1})
+    assert res["ok"] is True and host.merge_calls == 1 and host.check_calls > 1
+
+
+def test_wait_before_merge_poll_read_failure_merges_anyway(monkeypatch):
+    """A PR read that fails mid-wait ends the wait; the merge API decides (it answers for itself)."""
+
+    class _FlakyHost(_ChecksHost):
+        def __init__(self):
+            super().__init__(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+            self.reads = 0
+
+        def get_pr(self, repo, number):
+            self.reads += 1
+            if self.reads > 1:
+                raise HostingNotSupported("read gone")  # a _HOST_ERRORS-class read failure ends the wait
+            return self.pr
+
+    host = _FlakyHost()
+    res = _run_checks_host(monkeypatch, host)
+    assert res["ok"] is True and host.merge_calls == 1
+
+
 def test_update_branch_not_behind_skips_update(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)], behind_by=0)
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
@@ -373,7 +524,10 @@ def test_update_branch_not_behind_skips_update(monkeypatch):
 def test_update_branch_disabled_by_default(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)])
     pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
-    assert [c[0] for c in calls] == ["GET", "PUT"]  # read the PR (already merged?), then only the merge
+    # queue:auto reads the PR (already merged?), the engine reuses that read and polls the head's
+    # required checks once (nothing outstanding), then merges — still no update-branch anywhere.
+    assert [c[0] for c in calls] == ["GET", "GRAPHQL", "PUT"]
+    assert not _updates(calls)
 
 
 def test_update_branch_422_is_conflict(monkeypatch):
