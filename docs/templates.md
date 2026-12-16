@@ -64,6 +64,13 @@ run record are #211. Things to know before you turn it on:
   `no` or `unclear` still reaches the engineer, who decides.
 - `max_per_poll: 1` starts one new run per poll, not one run at a time. Runs waiting at a gate do not hold the
   trigger back, so with a backlog of bug issues waiting runs pile up at gate 1.
+- Files ignored by `.gitignore` stay invisible to the scope check and the snapshot (`git add` skips them): an
+  ignored production file can influence the intent test run without appearing in any check, and an ignored test
+  file under the test pathspec is shown at gate 1 (`show-test` lists ignored files) but is never committed.
+- The host shell steps run git plumbing on the agent-controlled worktree: `.gitattributes` clean/filter and
+  diff drivers and the repository's git config can fire on `git add`/`git status`/`git diff`, and every host
+  step writes through the agent-writable `.fabrikant-notes` path. The scope check rejects a symlinked notes
+  directory and the test log is truncated as a fresh file; the residual driver risk stays on the host.
 
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).
@@ -101,10 +108,14 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `title_prefix` | `"fix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
 | `issue_label` | `"bug"` | issues with this label are picked up |
 | `pr_label` | `"fabrikant-bugfix"` | label of the pull requests this loop opens |
-| `commit_add` | `[":/"]` | what the fix commit stages; the repo root by default — workdir can be a subpath |
+| `commit_add` | `[":/"]` | what the fix commit stages; the repo root by default — workdir can be a subpath. |
 | `builder_context` | `[]` | extra_context of the agent steps (e.g. AGENTS.md) |
 | `review_context` | `[]` | extra_context of the review step |
 | `builder_timeout` | `3600` | timeout of each agent step, in seconds |
+| `intent_timeout` | `900` | timeout of the intent test run (intent-fails), in seconds |
+| `test_timeout` | `900` | timeout of the full test suite in the check stage, in seconds |
+| `lint_timeout` | `300` | timeout of the lint run in the check stage, in seconds |
+| `review_timeout` | `1800` | timeout of the cross-model review step, in seconds |
 | `poll` | `60` | seconds between two polls of the trigger |
 | `skip_blocked` | `true` | skip issues with unresolved "blocked by" dependencies (ADR 0031); false on GitLab |
 | `priority_labels` | `["p0", "p1", "p2", "p3"]` | pick order by label, first is most urgent (ADR 0021) |

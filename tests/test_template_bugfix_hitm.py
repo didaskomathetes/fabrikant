@@ -7,6 +7,7 @@ root-cause stage cannot edit. The agents' part is played by writing files.
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -23,15 +24,17 @@ STEPS = {
 }
 
 
-def _sh(repo, cmd: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["sh", "-c", cmd], cwd=repo, capture_output=True, text=True)
+def _sh(repo: Path, cmd: str) -> subprocess.CompletedProcess[str]:
+    # A timeout: a hanging snippet (e.g. a FIFO handed to git diff --no-index) must fail the test at the
+    # step instead of hanging until the outer CI timeout.
+    return subprocess.run(["sh", "-c", cmd], cwd=repo, capture_output=True, text=True, timeout=120)
 
 
-def _step(repo, name: str) -> subprocess.CompletedProcess[str]:
+def _step(repo: Path, name: str) -> subprocess.CompletedProcess[str]:
     return _sh(repo, _substitute(STEPS[name]["cmd"], CTX))
 
 
-def _write(repo, path: str, text: str) -> None:
+def _write(repo: Path, path: str, text: str) -> None:
     target = repo / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
@@ -54,13 +57,13 @@ def repo(tmp_path):
     return root
 
 
-def _commit(repo, message: str = "agent commit") -> None:
+def _commit(repo: Path, message: str = "agent commit") -> None:
     """What an agent on the host could do despite the prompt: commit its own changes."""
     done = _sh(repo, f"git add -A && git commit -qm '{message}'")
     assert done.returncode == 0, done.stderr
 
 
-def _agree_test(repo, path: str = "tests/test_answer.py") -> None:
+def _agree_test(repo: Path, path: str = "tests/test_answer.py") -> None:
     _write(repo, path, "def test_answer():\n    assert False\n")
     done = _sh(repo, "git add -A tests && git commit -qm 'test: reproduce #7'")
     assert done.returncode == 0, done.stderr
@@ -197,7 +200,7 @@ def test_show_fix_prints_the_whole_change_without_the_notes(repo):
     assert "+answer = 2" in done.stdout and "+x = 1" in done.stdout and "note-text" not in done.stdout
 
 
-def _intent_fails_with_rc(repo, rc: int, extra: dict) -> subprocess.CompletedProcess[str]:
+def _intent_fails_with_rc(repo: Path, rc: int, extra: dict) -> subprocess.CompletedProcess[str]:
     _write(repo, "tests/test_answer.py", "def test_answer():\n    pass\n")
     ctx = {"test_cmd": f"sh -c 'exit {rc}'", **extra}
     return _sh(repo, _substitute(STEPS["intent-fails"]["cmd"], {**CTX, **ctx}))
@@ -224,3 +227,59 @@ def test_intent_fails_passing_suite_is_not_a_reproduction(repo):
     done = _intent_fails_with_rc(repo, 0, {})
     assert done.returncode == 1
     assert "not reproduced" in done.stdout
+
+
+@pytest.mark.parametrize("rc", [126, 127])
+def test_intent_fails_treats_126_127_as_environment_before_the_accepted_set(repo, rc):
+    # The precedence is pinned: 126/127 always mean "command not found / not executable", even when the
+    # operator lists them in intent_fail_rc (the step exits with the code; the engine classifies it).
+    done = _intent_fails_with_rc(repo, rc, {"intent_fail_rc": f"1 {rc}"})
+    assert done.returncode == rc
+    assert "not in the accepted set" not in done.stdout
+
+
+def test_intent_fails_with_an_empty_accepted_set_rejects_every_red_code(repo):
+    done = _intent_fails_with_rc(repo, 1, {"intent_fail_rc": ""})
+    assert done.returncode == 1
+    assert "not in the accepted set" in done.stdout
+
+
+def test_intent_fails_never_writes_through_a_symlinked_log(repo, tmp_path):
+    # The log file is removed before the redirect: a symlink planted by an agent must not leak the test
+    # output through it (round-2 review, code-quality point 2).
+    secret = tmp_path / "secret.log"
+    secret.write_text("old\n")
+    (repo / ".fabrikant-notes").mkdir(exist_ok=True)
+    (repo / ".fabrikant-notes/intent-test.log").symlink_to(secret)
+    done = _intent_fails_with_rc(repo, 1, {})
+    assert done.returncode == 0, done.stderr
+    assert secret.read_text() == "old\n"  # untouched: the symlink was replaced, not written through
+    assert not (repo / ".fabrikant-notes/intent-test.log").is_symlink()
+
+
+def test_show_test_lists_an_ignored_test_under_the_pathspec(repo):
+    # An ignored test never reaches the commit (git add skips it), but gate 1 must still see it
+    # (round-2 review point 2 — the blind spot of `--exclude-standard`).
+    _write(repo, ".gitignore", "tests/ignored_*.py\n")
+    _write(repo, "tests/ignored_secret.py", "assert 'ignored but shown'\n")
+    done = _step(repo, "show-test")
+    assert done.returncode == 0, done.stderr
+    assert "+assert 'ignored but shown'" in done.stdout
+
+
+def test_intent_scope_rejects_a_symlinked_notes_directory(repo, tmp_path):
+    # The notes path is agent-writable: a symlinked directory would let host steps write through it.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (repo / ".fabrikant-notes").rmdir()
+    (repo / ".fabrikant-notes").symlink_to(elsewhere, target_is_directory=True)
+    done = _step(repo, "intent-scope")
+    assert done.returncode == 1 and "symlink" in done.stdout
+
+
+def test_intent_scope_fails_when_git_status_fails(repo):
+    # A corrupt index must fail the step, not pass with an empty change list (fail-closed, round-2 review
+    # code-quality point 1).
+    (repo / ".git/index").write_bytes(b"garbage")
+    done = _step(repo, "intent-scope")
+    assert done.returncode == 1 and "git status failed" in done.stdout

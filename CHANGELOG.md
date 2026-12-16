@@ -63,6 +63,7 @@ All notable changes to fabrikant are documented here. The format follows
   (`pass`/`rejected`); the full policy is #493. Recovery is best effort and never fails a run;
   replays/golden evals always start from their pinned base. A checkpoint ref on the code host is not
   part of this release (#495).
+
 - Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
   chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
   listed private CIDRs on the listed ports; the chart's values schema keeps every entry to a `/32` or a small

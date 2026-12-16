@@ -18,6 +18,8 @@
 # Residual risk: both refs live in the run worktree's repository. An agent running on the host (not sandboxed)
 # can re-point them and so hide a commit or a changed test; a sandboxed agent sees neither (ADR 0054). Shell
 # steps cannot write run variables yet (typed step outputs, ADR 0080); pins in the run record are #211.
+# Files ignored by .gitignore stay invisible to the scope check and the snapshot (`git add` skips them);
+# show-test lists ignored files under the test pathspec so gate 1 still sees them (docs/templates.md).
 #
 # The git plumbing steps are host shell steps (see HOST_SHELL_STEPS in tests/test_templates.py). How host shell
 # steps run under Kubernetes execution (ADR 0075) is still open; this template does not change that plumbing.
@@ -36,6 +38,8 @@ params:
   intent_fail_rc: "1"  # exit codes of test_cmd that count as "the bug is reproduced" (a red test).
     # pytest: 1 (failures). An operator whose runner uses other codes (e.g. make exits 2 on a recipe
     # failure) lists them here, space-separated; anything else is a crash/collection error, not a red test.
+    # Codes 126/127 (not found/not executable) are always treated as an environment problem BEFORE this
+    # set is consulted: listing them here has no effect.
   builder_model: null  # model of the intent, root-cause and fix agents (ADR 0022)
   builder_variant: ""  # opencode: model variant (reasoning effort); empty = model default
   builder_backend: claude_code  # agent backend of the intent, root-cause and fix agents
@@ -46,10 +50,16 @@ params:
   title_prefix: fix  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
   issue_label: bug  # issues with this label are picked up
   pr_label: fabrikant-bugfix  # label of the pull requests this loop opens
-  commit_add: [":/"]  # what the fix commit stages; the repo root by default — workdir can be a subpath
+  commit_add: [":/"]  # what the fix commit stages; the repo root by default — workdir can be a subpath.
+    # Narrowing this ships a subset of what gate 3 (show-fix) approved: the fix commit stages only these
+    # paths, while show-fix displays the whole tree diff against the pin.
   builder_context: []  # extra_context of the agent steps (e.g. AGENTS.md)
   review_context: []  # extra_context of the review step
   builder_timeout: 3600  # timeout of each agent step, in seconds
+  intent_timeout: 900  # timeout of the intent test run (intent-fails), in seconds
+  test_timeout: 900  # timeout of the full test suite in the check stage, in seconds
+  lint_timeout: 300  # timeout of the lint run in the check stage, in seconds
+  review_timeout: 1800  # timeout of the cross-model review step, in seconds
   poll: 60  # seconds between two polls of the trigger
   skip_blocked: true  # skip issues with unresolved "blocked by" dependencies (ADR 0031); false on GitLab
   priority_labels: [p0, p1, p2, p3]  # pick order by label, first is most urgent (ADR 0021)
@@ -112,7 +122,12 @@ loop:
           echo "HEAD moved since prepare (or $base is gone): the intent agent committed; agents must not commit"
           exit 1
         fi
-        changed=$(git status --porcelain --untracked-files=all -- . ':!.fabrikant-notes' ':!{test_pathspec}')
+        if [ -L .fabrikant-notes ]; then
+          echo ".fabrikant-notes is a symlink: the notes path must not write through to elsewhere"
+          exit 1
+        fi
+        changed=$(git status --porcelain --untracked-files=all -- . ':!.fabrikant-notes' ':!{test_pathspec}') || {
+          echo "git status failed: the scope check cannot run"; exit 1; }
         if [ -n "$changed" ]; then
           echo "the intent stage may only change {test_pathspec}; also changed:"
           echo "$changed"
@@ -121,10 +136,11 @@ loop:
     - name: intent-fails
       type: shell
       sandboxed: true  # runs repo code (ADR 0054)
-      timeout: 900
+      timeout: "{intent_timeout}"
       failure_kind: outcome
       cmd: |
         mkdir -p .fabrikant-notes
+        rm -f .fabrikant-notes/intent-test.log  # truncate a fresh file: never write through a planted symlink
         {test_cmd} > .fabrikant-notes/intent-test.log 2>&1
         rc=$?
         tail -n 40 .fabrikant-notes/intent-test.log
@@ -142,10 +158,23 @@ loop:
       cmd: |
         out=.fabrikant-notes/intent.diff
         rm -f "$out"
-        {
-          git diff --no-ext-diff --no-textconv refs/fabrikant/base/{run_id} -- '{test_pathspec}'
-          git ls-files -z --others --exclude-standard -- '{test_pathspec}' | xargs -0 -r -n1 git diff --no-ext-diff --no-textconv --no-index -- /dev/null
-        } > "$out"
+        list=$(mktemp) || exit 1
+        # Every command's status is checked: a failing diff must not hide behind a later success.
+        git diff --no-ext-diff --no-textconv refs/fabrikant/base/{run_id} -- '{test_pathspec}' > "$out" || {
+          echo "show-test: git diff failed"; rm -f "$list"; exit 1; }
+        git ls-files -z --others --exclude-standard -- '{test_pathspec}' > "$list" || {
+          echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
+        # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
+        # code is a real failure.
+        xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+          echo "show-test: diff of the new test files failed"; rm -f "$list"; exit 1; }
+        # Ignored files under the pathspec too: an ignored test never reaches the commit, but the engineer
+        # must see it at gate 1 (round-2 review point 2 — the snapshot's `git add` skips ignored files).
+        git ls-files -z --others --ignored --exclude-standard -- '{test_pathspec}' > "$list" || {
+          echo "show-test: git ls-files failed"; rm -f "$list"; exit 1; }
+        xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+          echo "show-test: diff of the ignored test files failed"; rm -f "$list"; exit 1; }
+        rm -f "$list"
         if [ ! -s "$out" ]; then
           echo "no new or changed test under {test_pathspec}: the suite was already failing without one"
           exit 1
@@ -195,8 +224,12 @@ loop:
       cmd: |
         idx=$(git rev-parse --git-dir)/fabrikant-snapshot
         export GIT_INDEX_FILE="$idx"
-        git read-tree HEAD && git add -A :/ && git rm -r -q --cached --ignore-unmatch .fabrikant-notes >/dev/null
-        git update-ref refs/fabrikant/snapshot/{run_id} "$(git write-tree)"
+        git read-tree HEAD || { echo "snapshot: read-tree failed"; rm -f "$idx"; exit 1; }
+        git add -A :/ || { echo "snapshot: git add failed"; rm -f "$idx"; exit 1; }
+        git rm -r -q --cached --ignore-unmatch .fabrikant-notes >/dev/null || {
+          echo "snapshot: removing the notes from the index failed"; rm -f "$idx"; exit 1; }
+        git update-ref refs/fabrikant/snapshot/{run_id} "$(git write-tree)" || {
+          echo "snapshot: write-tree failed"; rm -f "$idx"; exit 1; }
         rm -f "$idx"
     - name: root-cause
       type: agent
@@ -224,8 +257,11 @@ loop:
       cmd: |
         idx=$(git rev-parse --git-dir)/fabrikant-snapshot
         export GIT_INDEX_FILE="$idx"
-        git read-tree HEAD && git add -A :/ && git rm -r -q --cached --ignore-unmatch .fabrikant-notes >/dev/null
-        now=$(git write-tree)
+        git read-tree HEAD || { echo "root-cause-unchanged: read-tree failed"; rm -f "$idx"; exit 1; }
+        git add -A :/ || { echo "root-cause-unchanged: git add failed"; rm -f "$idx"; exit 1; }
+        git rm -r -q --cached --ignore-unmatch .fabrikant-notes >/dev/null || {
+          echo "root-cause-unchanged: removing the notes from the index failed"; rm -f "$idx"; exit 1; }
+        now=$(git write-tree) || { echo "root-cause-unchanged: write-tree failed"; rm -f "$idx"; exit 1; }
         rm -f "$idx"
         if [ "$(git rev-parse HEAD)" != "$(git rev-parse --verify -q refs/fabrikant/intent/{run_id})" ]; then
           echo "HEAD moved since the agreed test was pinned: the root-cause agent committed; agents must not commit"
@@ -282,18 +318,21 @@ loop:
           exit 1
         fi
         cd "$(git rev-parse --show-toplevel)" || exit 1  # diff-tree lists paths from the root
-        if ! git diff-tree --no-commit-id --name-only -r -z "$pin" |
-          xargs -0 -r git --literal-pathspecs diff --exit-code "$pin" --; then
-          echo "the fix changed the agreed test (diff above): the goalposts moved"
-          exit 1
-        fi
+        # The file list goes through a temp file: a shell variable strips the NULs of -z, and the pipeline
+        # status must be diff-tree's, not xargs's (a diff-tree failure with empty output would pass).
+        list=$(mktemp) || exit 1
+        git diff-tree --no-commit-id --name-only -r -z "$pin" > "$list" || {
+          echo "pin-intact: diff-tree failed"; rm -f "$list"; exit 1; }
+        xargs -0 -r git --literal-pathspecs diff --no-ext-diff --no-textconv --exit-code "$pin" -- < "$list" || {
+          echo "the fix changed the agreed test (diff above): the goalposts moved"; rm -f "$list"; exit 1; }
+        rm -f "$list"
 
     # --- Check: measured results, not agent claims -------------------------------------------------------
     - name: check
       type: verify
       checks:
-        - {type: shell, name: test, cmd: "{test_cmd}", sandboxed: true, timeout: 900, failure_kind: outcome}
-        - {type: shell, name: lint, cmd: "{lint_cmd}", sandboxed: true, timeout: 300, failure_kind: outcome}
+        - {type: shell, name: test, cmd: "{test_cmd}", sandboxed: true, timeout: "{test_timeout}", failure_kind: outcome}
+        - {type: shell, name: lint, cmd: "{lint_cmd}", sandboxed: true, timeout: "{lint_timeout}", failure_kind: outcome}
 
     - name: show-fix
       type: shell
@@ -304,12 +343,18 @@ loop:
         pin=refs/fabrikant/intent/{run_id}
         git rev-parse --verify -q "$pin" >/dev/null || { echo "the pin ref $pin is gone"; exit 1; }
         cd "$(git rev-parse --show-toplevel)" || exit 1
-        {
-          # Against the pinned commit, not HEAD: a commit made after the pin is part of what ships.
-          git diff --no-ext-diff --no-textconv "$pin" -- . ':(exclude,glob)**/.fabrikant-notes/**'
-          git ls-files -z --others --exclude-standard -- . ':(exclude,glob)**/.fabrikant-notes/**' |
-            xargs -0 -r -n1 git diff --no-ext-diff --no-textconv --no-index -- /dev/null
-        } > "$out"
+        # Every command's status is checked: a failing diff must not hide behind a later success.
+        list=$(mktemp) || exit 1
+        # Against the pinned commit, not HEAD: a commit made after the pin is part of what ships.
+        git diff --no-ext-diff --no-textconv "$pin" -- . ':(exclude,glob)**/.fabrikant-notes/**' > "$out" || {
+          echo "show-fix: git diff failed"; rm -f "$list"; exit 1; }
+        git ls-files -z --others --exclude-standard -- . ':(exclude,glob)**/.fabrikant-notes/**' > "$list" || {
+          echo "show-fix: git ls-files failed"; rm -f "$list"; exit 1; }
+        # git diff --no-index exits 1 for "files differ" — the normal case for a new file; only a bigger
+        # code is a real failure.
+        xargs -0 -r -n1 sh -c 'git diff --no-ext-diff --no-textconv --no-index -- /dev/null "$0"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' < "$list" >> "$out" || {
+          echo "show-fix: diff of the new files failed"; rm -f "$list"; exit 1; }
+        rm -f "$list"
         cat "$out"
 
     # --- Review: independent reviewer, the engineer judges -----------------------------------------------
@@ -317,6 +362,7 @@ loop:
       type: review
       backend: "{reviewer_backend}"
       model: "{reviewer_model}"
+      timeout: "{review_timeout}"
       extra_context: "{review_context}"
       # Findings must reach the engineer, not end the run: the ship gate below is where they are judged.
       # Caveat: with findings the run still ends `fail` after shipping (gate: false semantics).
@@ -366,4 +412,4 @@ loop:
     - name: drop-pin
       type: shell
       gate: false  # housekeeping: a left-over ref is harmless
-      cmd: git update-ref -d refs/fabrikant/intent/{run_id}; git update-ref -d refs/fabrikant/base/{run_id}
+      cmd: git update-ref -d refs/fabrikant/intent/{run_id}; git update-ref -d refs/fabrikant/base/{run_id}; git update-ref -d refs/fabrikant/snapshot/{run_id}

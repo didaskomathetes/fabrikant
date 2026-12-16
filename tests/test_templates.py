@@ -65,11 +65,19 @@ def test_template_expands_and_validates(name):
 
 @pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))
 def test_template_defaults_cover_all_placeholders(name):
-    """Every `{name}` in the template loop is resolvable from params/with (no stray literals)."""
+    """Every `{name}` in the template loop is resolvable from params/with (no stray literals).
+
+    Keys of an `llm` step's schema become run variables for the steps AFTER it — the engine injects them
+    only when the step runs and only if the key is free (steps/llm.py `_inject_schema_keys`) — so the guard
+    tracks them in step order: a placeholder used before its emitting step does not resolve."""
     tpl = yaml.safe_load(templates.template_files()[name].read_text())
-    # Keys of an `llm` step's schema become run variables for the steps after it.
-    emitted = {key for step in tpl["loop"]["steps"] if step["type"] == "llm" for key in step.get("schema") or {}}
-    unresolved = placeholders(tpl["loop"]) - set(tpl.get("params") or {}) - emitted
+    params = set(tpl.get("params") or {})
+    emitted: set[str] = set()
+    unresolved: set[str] = set()
+    for part in [tpl["loop"].get("triggers") or [], *tpl["loop"]["steps"]]:
+        unresolved |= placeholders(part) - params - emitted
+        if isinstance(part, dict) and part.get("type") == "llm":
+            emitted |= set(part.get("schema") or {})
     # Engine runtime variables are allowed to stay (they resolve at run time).
     assert unresolved <= {
         "issue_number",
@@ -294,8 +302,11 @@ def test_commit_add_param_default_and_override(name):
     assert ship_add({"commit_add": ["docs"]}) == ["docs"]
 
 
-# Shell steps that run no repo code — trusted fabrikant helpers with a token, or git plumbing and file
-# housekeeping on the run worktree (the pin ref must land in the host repository): they stay on the host.
+# Shell steps that stay on the host — trusted fabrikant helpers with a token, or git plumbing and file
+# housekeeping on the run worktree (the pin ref must land in the host repository). They run no repo code
+# of their own, but they are not risk-free: git plumbing reads the worktree's .gitattributes/.git/config
+# (clean/filter and diff drivers can fire on `git add`/`git status`/`git diff`), and every step writes
+# through the agent-writable .fabrikant-notes path (docs/templates.md caveats).
 HOST_SHELL_STEPS = {
     ("review-pr", "escalation-check"),
     ("bugfix-hitm", "record-base"),
