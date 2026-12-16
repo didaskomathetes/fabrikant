@@ -45,9 +45,8 @@ loops:
 """
 
 # A spec whose hand-offs come from `edit` steps: the edge/step text must carry the state semantics
-# — a close is not a no-op label, and the labels the step adds still show.
-# (The runtime-variable `state: "{st}"` form is spec-invalid — validation pins state to open/closed —
-# so the browser test pins the literal close; the {st} case stays covered by the unit tests.)
+# — a close is not a no-op label, and the labels the step adds still show. The schema pins `state`
+# to open/closed, so the edit step uses a literal close.
 EDIT_SPEC_YAML = """\
 name: flowtest
 root: __ROOT__

@@ -37,8 +37,7 @@ All notable changes to fabrikant are documented here. The format follows
   descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried.
 - Flow map (ADR 0092): a placeholder in `remove_labels` (`"{label}"`) now downgrades the hand-off to possible
   like one in the added labels — the issue handler substitutes both lists, so it may take a required label
-  away. An `edit` whose `state` is a runtime variable (`"{st}"`) is a possible close/reopen hand-off (to
-  open- or closed-state consumers, never merged) instead of no edge at all (#562).
+  away (#562).
 - The `scripts/pr-status.py` shim runs again with any `python3`, as it promises: started with a Python older than
   the package's 3.11 (e.g. macOS's system Python 3.9, which specs calling `python3 {fabrikant_home}/scripts/…` get
   on a Mac host), it re-executes the packaged script with the checkout's `.venv` interpreter, or exits 78 with a

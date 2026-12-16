@@ -70,7 +70,6 @@ class EffectOp(StrEnum):
     CLOSE = "close"
     MERGE = "merge"
     REOPEN = "reopen"
-    STATE_CHANGE = "state_change"  # an `edit` whose state is a runtime variable: open or closed, unknown here
     ROUTE = "route"
 
 
@@ -170,10 +169,6 @@ def _issue_effects(step: Mapping[str, Any]) -> list[Effect]:
         if state == "open":
             # Reopening an item makes it visible to open-state consumers again.
             return [Effect(EffectOp.REOPEN, kind, target)]
-        if _PLACEHOLDER_RE.search(state):
-            # `state: "{st}"` is substituted at runtime (steps/issue.py `_text`): it may close or reopen
-            # the item — an unknown state change, a possible hand-off to either kind of consumer.
-            return [Effect(EffectOp.STATE_CHANGE, kind, target)]
         return []  # a title/body-only edit changes no work-item state the map can see
     if action != "label":
         return []
@@ -315,8 +310,9 @@ class Handoff:
     labels are possible (an item this loop created). ``add_wildcards``: how many entries this step sets from a
     runtime variable — each substitutes to exactly one label, so at most that many labels can appear; ``remove_wildcard``:
     a removed entry may take any label away (only an added wildcard can make a missing required label present).
-    ``state_unknown``: an ``edit`` sets the state from a runtime variable — the item ends open or closed, so a
-    consumer for either state may fire, but never for certain."""
+    ``state_unknown``: the loop cannot know the item's state (it did not start or create it, or its triggers
+    accept both open and closed PRs) — it may be open or closed, so a consumer for either state may fire, but
+    never for certain."""
 
     loop: str
     step: int
@@ -356,7 +352,7 @@ class Handoff:
             return None
         if self.state_unknown:
             # Open or closed, never merged: a consumer for either state may fire — certainty is
-            # downgraded below, because the other state may be the one the edit leaves behind.
+            # downgraded below, because the item may actually be in the other state.
             if not (consumer.accepts_state(ItemState.OPEN) or consumer.accepts_state(ItemState.CLOSED)):
                 return None
         elif not consumer.accepts_state(self.state):
@@ -482,7 +478,7 @@ class _Tracked:
     declared: bool = False
     gone: frozenset[str] = frozenset()  # labels an earlier step took away: surely absent unless re-added
     state: ItemState = ItemState.OPEN  # the state an earlier step left the item in
-    state_unknown: bool = False  # an earlier `edit` set the state from a runtime variable: open or closed
+    state_unknown: bool = False  # the loop cannot know the state: open or closed
     wildcards: int = 0  # wildcard labels the item may carry from this or earlier steps
 
 
@@ -679,35 +675,13 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             wildcard_budget=tracked.wildcards,
             state_changed=changed,
         )
-    if effect.op is EffectOp.STATE_CHANGE:
-        # An `edit` that sets the state from a runtime variable: the item ends open or closed — and every
-        # later step of the loop inherits that unknown state. The step IS the state-setting step: whether
-        # it visibly changes the state cannot be known (the variable may resolve to the state the item is
-        # already in), so the hand-off stays concrete; the unknown state downgrades the certainty to
-        # possible in match().
-        if effect.target:
-            items[effect.target] = replace(tracked, state_unknown=True)
-        return Handoff(
-            loop,
-            index,
-            kind,
-            repo,
-            known=tracked.known,
-            maybe=tracked.maybe,
-            removed_ever=tracked.gone,
-            complete=tracked.complete,
-            declared=tracked.declared,
-            wildcard_budget=tracked.wildcards,
-            state_changed=True,
-            state_unknown=True,
-        )
     if effect.op is EffectOp.MERGE:
         state = ItemState.MERGED
     elif effect.op is EffectOp.CLOSE:
         state = ItemState.CLOSED
     else:
-        # Unreachable: the branches above cover CREATE/LABEL/REOPEN/STATE_CHANGE, _walk_steps skips ROUTE,
-        # and _effect_shape_ok admits only EffectOp members. Explicit so a future op cannot silently fall
+        # Unreachable: the branches above cover CREATE/LABEL/REOPEN, _walk_steps skips ROUTE, and
+        # _effect_shape_ok admits only EffectOp members. Explicit so a future op cannot silently fall
         # through to a close; the caller contains any surprise.
         raise ValueError(f"unhandled effect op: {effect.op!r}")
     # A close/merge is a state change the step itself makes — but only when the item is not already in

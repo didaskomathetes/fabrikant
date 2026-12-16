@@ -25,8 +25,8 @@ approval`, `PR merged`.
 
 - **Solid:** every label the trigger requires is known to be on the item, and none it excludes.
 - **Dashed:** possible: the step adds some required labels and the item may carry the rest, the added labels (or an
-  excluded label) come from a runtime variable (`{label}`), the item's state is unknown (`edit` with
-  `state: "{st}"`), or the item may carry labels from `inherit_labels`; a required label the item lacks is reachable
+  excluded label) come from a runtime variable (`{label}`), the item's state is unknown (a loop that may have
+  started for an open or closed PR), or the item may carry labels from `inherit_labels`; a required label the item lacks is reachable
   only through an added `{label}` — each entry substitutes to exactly one label, so wildcards and `inherit_labels`
   together must explain every missing label the step does not add — or through `inherit_labels` / an incomplete item
   that the step concretely changes; a removed `{label}`, an unknown state or an unrelated step never makes a missing

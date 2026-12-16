@@ -60,8 +60,8 @@ An edge is
 - **possible** when the step adds at least one required label but the others are unknown (the item may carry them
   from elsewhere), or when the labels contain an unresolved runtime variable (`{label}`) — in the added **or the
   removed** list (the handler substitutes both, so a removed `{label}` may take a required label away), or when the
-  item's state comes from a runtime variable (`edit` with `state: "{st}"`: the item ends open or closed, so a
-  consumer for either state may fire but never for certain), or when an excluded label may still be present
+  item's state is unknown (a loop that may have started for an open or closed PR: the item may be open or closed,
+  so a consumer for either state may fire but never for certain), or when an excluded label may still be present
   (inherited via `inherit_labels`, or an unknown label of an item this loop did not create), or when a multi-trigger
   loop may have started for a trigger whose required labels the item does not surely carry. A required label that
   is missing is reachable only when an added `{label}` may be it — and each added `{label}` entry substitutes to

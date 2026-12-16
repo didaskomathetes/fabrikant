@@ -610,10 +610,8 @@ def test_issue_edit_with_a_state_change_is_a_producer():
     assert flowmap.step_effects({"type": "issue", "action": "edit", "state": "open"}) == [
         Effect(EffectOp.REOPEN, ItemKind.ISSUE, "issue_number")
     ]
-    # A state from a runtime variable (`{st}`, substituted by the real `_edit`) may close or reopen.
-    assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}) == [
-        Effect(EffectOp.STATE_CHANGE, ItemKind.PR, "pr_number")
-    ]
+    # The schema allows only open/closed; any other edit state is not a state change the map can see.
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}) == []
     # An edit without a state change (title/body only) changes no work-item state the map can see.
     assert flowmap.step_effects({"type": "issue", "action": "edit", "title": "x"}) == []
 
@@ -629,28 +627,6 @@ def test_editing_the_runs_pr_closed_feeds_a_closed_state_consumer():
         )
     )
     assert _handoffs(fmap) == {("approve", "archive"): "certain"}
-
-
-def test_an_edit_with_a_runtime_variable_state_may_close_or_reopen():
-    # `state: "{st}"` is substituted at runtime: the PR may end open or closed (never merged),
-    # so consumers for either state get a possible edge — and a merged-only consumer none.
-    fmap = flowmap.build_flow_map(
-        _spec(
-            approve=_pr_loop(
-                ["dev"],
-                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}],
-            ),
-            archive=_pr_loop(["dev"], states=["closed"]),
-            review=_pr_loop(["dev"]),
-            merged=_pr_loop(["dev"], states=["merged"]),
-        )
-    )
-    assert _handoffs(fmap) == {
-        ("approve", "approve"): "possible",
-        ("approve", "archive"): "possible",
-        ("approve", "review"): "possible",
-    }
-    assert "external:archive:0" in fmap.nodes and "external:review:0" in fmap.nodes
 
 
 def test_a_label_after_a_close_feeds_closed_state_consumers_not_open_ones():
@@ -696,17 +672,15 @@ def test_a_label_after_a_merge_does_not_feed_open_state_consumers():
     assert ("merger", "review") not in handoffs
 
 
-def test_a_label_after_a_runtime_variable_state_edit_is_never_certain():
-    # Round-5 review point 2: after `state: "{st}"` the item may be open or closed — a later label
-    # step inherits that unknown state, so no consumer can be certain of the hand-off.
+def test_a_label_after_a_mixed_state_trigger_is_never_certain():
+    # A loop that may have started for an open or closed PR tracks the state as unknown: a later
+    # label step inherits that unknown state, so no consumer can be certain of the hand-off.
     fmap = flowmap.build_flow_map(
         _spec(
             editor=_pr_loop(
                 ["dev"],
-                steps=[
-                    {"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"},
-                    {"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]},
-                ],
+                states=["open", "closed"],
+                steps=[{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]}],
             ),
             archive=_pr_loop(["dev", "done"], states=["closed"]),
             review=_pr_loop(["dev", "done"]),
@@ -778,14 +752,15 @@ def test_a_states_list_spanning_open_and_closed_seeds_an_unknown_state():
 
 
 def test_the_handoff_serialisation_carries_the_state_semantics():
-    # to_dict must carry state_changed/state_unknown so the renderer can tell a real reopen and a
-    # may-close-or-reopen edit from a no-op label step. The reopen is on a closed-seeded item (a reopen
+    # to_dict must carry state_changed/state_unknown so the renderer can tell a real reopen and an
+    # unknown-state hand-off from a no-op label step. The reopen is on a closed-seeded item (a reopen
     # of an item already open is not a visible state change and carries state_changed=False).
     fmap = flowmap.build_flow_map(
         _spec(
-            editor=_pr_loop(
+            mixed=_pr_loop(
                 ["dev"],
-                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}],
+                states=["open", "closed"],
+                steps=[{"type": "issue", "action": "label", "number": "{pr_number}", "labels": ["done"]}],
             ),
             reopen=_pr_loop(
                 ["dev"],
@@ -797,9 +772,9 @@ def test_the_handoff_serialisation_carries_the_state_semantics():
     )
     data = fmap.to_dict()
     nodes = {n["id"]: n for n in data["nodes"]}
-    assert "loop:editor" in nodes and "loop:reopen" in nodes
-    editor = [h for s in nodes["loop:editor"]["steps"] for h in s["handoffs"]]
-    assert editor and all(h["state_unknown"] and h["state_changed"] for h in editor)
+    assert "loop:mixed" in nodes and "loop:reopen" in nodes
+    mixed = [h for s in nodes["loop:mixed"]["steps"] for h in s["handoffs"]]
+    assert mixed and all(h["state_unknown"] and not h["state_changed"] for h in mixed)
     reopened = [h for s in nodes["loop:reopen"]["steps"] for h in s["handoffs"]]
     assert reopened and all(h["state_changed"] and not h["state_unknown"] and h["state"] == "open" for h in reopened)
 
@@ -859,15 +834,15 @@ def test_a_pr_step_may_feed_a_consumer_whose_other_labels_are_unknown():
     assert ("develop", "unrelated") not in handoffs
 
 
-def test_an_unknown_state_does_not_make_a_missing_label_reachable():
-    # Round-8 review point 1: an `edit` with a runtime-variable state says nothing about labels. A complete
-    # item (created with exactly its labels) missing a required label never carries it, so the consumer for
-    # it gets no edge — the old `state_unknown` term made a spurious possible edge here.
+def test_a_state_change_does_not_make_a_missing_label_reachable():
+    # A state change says nothing about labels. A complete item (created with exactly its labels)
+    # missing a required label never carries it, so the consumer for it gets no edge.
     one = flowmap.build_flow_map(
         _spec(
             maker=_manual(
                 {"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]},
-                {"type": "issue", "action": "edit", "number": "{issue_number}", "state": "{st}"},
+                {"type": "issue", "action": "edit", "number": "{issue_number}", "state": "closed"},
+                {"type": "issue", "action": "edit", "number": "{issue_number}", "state": "open"},
             ),
             greedy=_issue_loop(["a", "b"]),
         )
@@ -877,13 +852,14 @@ def test_an_unknown_state_does_not_make_a_missing_label_reachable():
     # carry `b` from elsewhere, and the step changes the state concretely.
     split = flowmap.build_flow_map(
         _spec(
-            maker=_manual({"type": "issue", "action": "create", "emit": "issue_number", "labels": ["a"]}),
-            editor=_issue_loop(["a"], steps=[{"type": "issue", "action": "edit", "state": "{st}"}]),
-            greedy=_issue_loop(["a", "b"]),
+            editor=_pr_loop(
+                ["a"],
+                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "closed"}],
+            ),
+            greedy=_pr_loop(["a", "b"], states=["closed"]),
         )
     )
     handoffs = _handoffs(split)
-    assert handoffs.get(("maker", "editor")) == "certain"  # the item surely has `a`
     assert handoffs.get(("editor", "greedy")) == "possible"  # incomplete item, concrete state change
 
 
