@@ -854,6 +854,39 @@ def test_waiting_failure_names_the_container():
     assert cluster.waiting_failure(_pod(containers=[_st("sandbox", running=True)])) is None
 
 
+def test_parse_pod_status_absorbs_missing_fields():
+    """The parser is the one place that tolerates a missing status, state, status list or restart count."""
+    assert cluster.parse_pod_status(NS()) == cluster.PodStatusView(phase="?")
+    view = cluster.parse_pod_status(
+        NS(status=NS(phase=None, init_container_statuses=None, container_statuses=[NS(state=None, restart_count=None)]))
+    )
+    assert view.phase is None and view.reason is None
+    assert view.containers == (cluster.ContainerStatusView(name="?", init=False),)
+    assert cluster.pod_status_summary(NS()) == "phase=?"
+    assert cluster.waiting_failure(NS()) is None
+
+
+def test_parse_pod_status_orders_init_first_and_bounds_messages():
+    pod = _pod("Failed", reason="Evicted", init=[_st("init", terminated=1)], containers=[_st("sandbox", running=True)])
+    view = cluster.parse_pod_status(pod)
+    assert [(c.name, c.init) for c in view.containers] == [("init", True), ("sandbox", False)]
+    assert view.containers[0].state.terminated == cluster.StateDetail("Error", 1, "gate: egress open")
+    assert cluster.pod_status_summary(pod) == (
+        "phase=Failed reason=Evicted\n"
+        "init: restartCount=0; state.terminated reason=Error exitCode=1 message=gate: egress open\n"
+        "sandbox: restartCount=0; state.running"
+    )
+    long = NS(reason=None, exit_code=None, message="x" * 600)
+    assert cluster._state_text(long) == "message=" + "x" * 500
+    assert cluster._state_text(None) == ""
+
+
+def test_started_ignores_an_init_container_named_like_the_main_one():
+    assert client._started(_pod("Pending", init=[_st(manifests.CONTAINER, running=True)])) is None
+    with pytest.raises(cluster.ClusterError, match="DeadlineExceeded"):
+        client._started(_pod("Failed", reason="DeadlineExceeded", containers=[_st("sandbox", terminated=0)]))
+
+
 # ── cluster helpers with a fake API ──
 class _Api:
     def __init__(self, pods=(), fail=None):
