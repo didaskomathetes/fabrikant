@@ -98,7 +98,7 @@ class TokenRefresher:
         try:
             self._upload_wrapper()
             self.refresh()
-        except (cluster.ClusterError, OSError, *_UNAVAILABLE_ERRORS) as e:
+        except (cluster.ClusterError, OSError, UnicodeError, *_UNAVAILABLE_ERRORS) as e:
             print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
         self._thread.start()
 
@@ -121,7 +121,7 @@ class TokenRefresher:
             try:
                 self._upload_wrapper()
                 self.refresh()
-            except (cluster.ClusterError, OSError, *_UNAVAILABLE_ERRORS) as e:
+            except (cluster.ClusterError, OSError, UnicodeError, *_UNAVAILABLE_ERRORS) as e:
                 print(t("k8s.client.token_refresh_failed", error=_describe(e)), file=sys.stderr)
 
 

@@ -1299,3 +1299,21 @@ def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, 
     assert pod.uploads[0] == (client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())
     assert pod.tokens() == [b"tok-1"]
     assert "exec failed" in capsys.readouterr().err
+
+
+def test_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, capsys):
+    """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
+    path = tmp_path / "fabrikant.env"
+    path.write_bytes(b"GITHUB_TOKEN=\xff\xfe\n")
+    pod = _FakePod()
+    ref = _refresher(pod, path, interval=0.01)
+    ref.start()
+    try:
+        assert pod.uploads == [(client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())]
+        assert "UnicodeDecodeError" in capsys.readouterr().err
+        pod.uploaded.clear()
+        path.write_text(f"{KEY}=tok-2\n")
+        assert pod.uploaded.wait(5)
+    finally:
+        ref.stop()
+    assert pod.tokens() == [b"tok-2"]
