@@ -70,6 +70,7 @@ class EffectOp(StrEnum):
     CLOSE = "close"
     MERGE = "merge"
     REOPEN = "reopen"
+    STATE_CHANGE = "state_change"  # an `edit` whose state is a runtime variable: open or closed, unknown here
     ROUTE = "route"
 
 
@@ -169,6 +170,10 @@ def _issue_effects(step: Mapping[str, Any]) -> list[Effect]:
         if state == "open":
             # Reopening an item makes it visible to open-state consumers again.
             return [Effect(EffectOp.REOPEN, kind, target)]
+        if _PLACEHOLDER_RE.search(state):
+            # `state: "{st}"` is substituted at runtime (steps/issue.py `_text`): it may close or reopen
+            # the item — an unknown state change, a possible hand-off to either kind of consumer.
+            return [Effect(EffectOp.STATE_CHANGE, kind, target)]
         return []  # a title/body-only edit changes no work-item state the map can see
     if action != "label":
         return []
@@ -259,7 +264,9 @@ class Handoff:
     """The state a producer step leaves a work item in.
 
     ``known``: labels the item surely has; ``maybe``: labels it may have (``inherit_labels``); ``complete``: no other
-    labels are possible (an item this loop created). ``wildcard``: this step sets labels from a runtime variable."""
+    labels are possible (an item this loop created). ``wildcard``: this step sets labels from a runtime variable.
+    ``state_unknown``: an ``edit`` sets the state from a runtime variable — the item ends open or closed, so a
+    consumer for either state may fire, but never for certain."""
 
     loop: str
     step: int
@@ -275,10 +282,18 @@ class Handoff:
     complete: bool = False
     wildcard: bool = False
     state_changed: bool = False
+    state_unknown: bool = False
 
     def match(self, consumer: Consumer) -> Certainty | None:
         """Whether this hand-off starts ``consumer``, and how sure that is (decision 2)."""
-        if consumer.item is not self.item or consumer.repo != self.repo or not consumer.accepts_state(self.state):
+        if consumer.item is not self.item or consumer.repo != self.repo:
+            return None
+        if self.state_unknown:
+            # Open or closed, never merged: a consumer for either state may fire — certainty is
+            # downgraded below, because the other state may be the one the edit leaves behind.
+            if not (consumer.accepts_state(ItemState.OPEN) or consumer.accepts_state(ItemState.CLOSED)):
+                return None
+        elif not consumer.accepts_state(self.state):
             return None
         if consumer.exclude & self.known:
             return None
@@ -300,10 +315,10 @@ class Handoff:
             # or an unknown label of an item this loop did not create) may keep the trigger from firing:
             # the hand-off downgrades to possible. Downgrading also keeps the consumer's external entry node
             # visible (decision 3).
-            if self.wildcard:
+            if self.wildcard or self.state_unknown:
                 return Certainty.POSSIBLE
             return Certainty.POSSIBLE if self._excluded_possibly_present(consumer) else Certainty.CERTAIN
-        if self.wildcard or missing <= self.maybe:
+        if self.wildcard or self.state_unknown or missing <= self.maybe:
             return Certainty.POSSIBLE
         # An item the loop did not create may carry the missing labels already.
         if concrete and not self.complete and not self.new:
@@ -418,7 +433,11 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
     if tracked is None or tracked.item is not kind:
         tracked = _Tracked(kind)  # an item the loop did not start or create: other labels unknown
     if effect.op is EffectOp.LABEL:
-        removed = frozenset(effect.remove)
+        # The handler substitutes placeholders in the remove list too (steps/issue.py `_labels` on both
+        # lists): a `"{label}"` there may take any label away at runtime, so it is no literal removal —
+        # it folds into the hand-off's wildcard (never certain) and stays out of `gone`.
+        removed, remove_wildcard = _split_placeholders(effect.remove)
+        wildcard = wildcard or remove_wildcard
         # The issue handler adds first and removes afterwards (steps/issue.py `_label`): a label in both
         # lists ends removed, so `gone` mirrors the remove-wins of `known`; re-adding brings a removed label back.
         gone = (tracked.gone - added) | removed
@@ -456,6 +475,20 @@ def _apply(effect: Effect, items: dict[str, _Tracked], loop: str, index: int, re
             removed_ever=tracked.gone,
             complete=tracked.complete,
             state_changed=True,
+        )
+    if effect.op is EffectOp.STATE_CHANGE:
+        # An `edit` that sets the state from a runtime variable: the item ends open or closed.
+        return Handoff(
+            loop,
+            index,
+            kind,
+            repo,
+            tracked.known,
+            maybe=tracked.maybe,
+            removed_ever=tracked.gone,
+            complete=tracked.complete,
+            state_changed=True,
+            state_unknown=True,
         )
     state = ItemState.MERGED if effect.op is EffectOp.MERGE else ItemState.CLOSED
     return Handoff(
@@ -557,8 +590,17 @@ def loop_node_id(loop: str) -> str:
 
 
 def _trigger_summary(trig: Mapping[str, Any]) -> dict[str, Any]:
-    keys = ("type", "cron", "labels", "exclude_labels", "states", "repo", "glob", "source", "channels")
-    return {k: trig[k] for k in keys if trig.get(k) not in (None, "", [])}
+    """The trigger fields the panel shows; the label/state fields are lists (via ``_labels``, junk
+    tolerant like ``consumers_of``), as the frontend assumes when it spreads/joins them."""
+    out: dict[str, Any] = {}
+    for k in ("type", "cron", "labels", "exclude_labels", "states", "repo", "glob", "source", "channels"):
+        if k in ("labels", "exclude_labels", "states"):
+            values = list(_labels(trig.get(k)))
+            if values:
+                out[k] = values
+        elif trig.get(k) not in (None, "", []):
+            out[k] = trig[k]
+    return out
 
 
 def _entry_edges(fmap: FlowMap, loop: str, ldef: Mapping[str, Any]) -> None:

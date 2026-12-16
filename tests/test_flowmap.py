@@ -180,6 +180,25 @@ def test_a_runtime_variable_label_never_makes_an_excluded_hand_off_certain():
     assert _handoffs(fmap) == {("mk", "develop"): "possible"}
 
 
+def test_a_placeholder_in_remove_labels_never_makes_a_certain_hand_off():
+    # The handler substitutes placeholders in the remove list too (steps/issue.py `_labels`):
+    # "{label}" may take the required `ready` away at runtime, so the hand-off is only possible,
+    # and the placeholder is neither a literal removal nor something surely gone.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            refine=_issue_loop(
+                ["ready"], steps=[{"type": "issue", "action": "label", "labels": ["x"], "remove_labels": ["{label}"]}]
+            ),
+            develop=_issue_loop(["ready", "x"]),
+        )
+    )
+    assert _handoffs(fmap) == {("refine", "develop"): "possible"}
+    assert "external:develop:0" in fmap.nodes
+    handoff = next(e.handoff for e in fmap.edges if e.kind is EdgeKind.HANDOFF)
+    assert handoff is not None
+    assert handoff.removed == frozenset() and "{label}" not in handoff.removed_ever and handoff.wildcard
+
+
 def test_a_label_removed_in_an_earlier_step_stays_gone():
     # Step 1 removes `hold`, step 2 adds `ready`: at step 2 the excluded `hold` is surely gone (the removal
     # is remembered across the loop's steps), so the hand-off is certain again.
@@ -370,6 +389,16 @@ def test_loop_node_detail_and_serialisation():
     assert edge["id"] == "refine#1->dev@0" and edge["step"] == 1 and edge["trigger"] == 0
 
 
+def test_trigger_summaries_carry_label_fields_as_lists():
+    # The frontend spreads `labels` and joins `labels`/`exclude_labels`; like `consumers_of`,
+    # the summary normalizes them via `_labels` (a comma string or a scalar counts as one field).
+    fmap = flowmap.build_flow_map(_spec(l=_pr_loop(labels="dev, ready", exclude="hold", states="closed")))
+    node = next(n for n in fmap.to_dict()["nodes"] if n["id"] == "loop:l")
+    assert node["triggers"] == [
+        {"type": "on_pr", "labels": ["dev", "ready"], "exclude_labels": ["hold"], "states": ["closed"]}
+    ]
+
+
 def test_several_triggers_of_a_kind_know_only_their_common_labels():
     loop = {
         "triggers": [{"type": "on_issue", "labels": ["a", "x"]}, {"type": "on_issue", "labels": ["a"]}],
@@ -440,6 +469,10 @@ def test_issue_edit_with_a_state_change_is_a_producer():
     assert flowmap.step_effects({"type": "issue", "action": "edit", "state": "open"}) == [
         Effect(EffectOp.REOPEN, ItemKind.ISSUE, "issue_number")
     ]
+    # A state from a runtime variable (`{st}`, substituted by the real `_edit`) may close or reopen.
+    assert flowmap.step_effects({"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}) == [
+        Effect(EffectOp.STATE_CHANGE, ItemKind.PR, "pr_number")
+    ]
     # An edit without a state change (title/body only) changes no work-item state the map can see.
     assert flowmap.step_effects({"type": "issue", "action": "edit", "title": "x"}) == []
 
@@ -455,6 +488,28 @@ def test_editing_the_runs_pr_closed_feeds_a_closed_state_consumer():
         )
     )
     assert _handoffs(fmap) == {("approve", "archive"): "certain"}
+
+
+def test_an_edit_with_a_runtime_variable_state_may_close_or_reopen():
+    # `state: "{st}"` is substituted at runtime: the PR may end open or closed (never merged),
+    # so consumers for either state get a possible edge — and a merged-only consumer none.
+    fmap = flowmap.build_flow_map(
+        _spec(
+            approve=_pr_loop(
+                ["dev"],
+                steps=[{"type": "issue", "action": "edit", "number": "{pr_number}", "state": "{st}"}],
+            ),
+            archive=_pr_loop(["dev"], states=["closed"]),
+            review=_pr_loop(["dev"]),
+            merged=_pr_loop(["dev"], states=["merged"]),
+        )
+    )
+    assert _handoffs(fmap) == {
+        ("approve", "approve"): "possible",
+        ("approve", "archive"): "possible",
+        ("approve", "review"): "possible",
+    }
+    assert "external:archive:0" in fmap.nodes and "external:review:0" in fmap.nodes
 
 
 def test_plugin_steps_declare_their_effects(monkeypatch):
