@@ -65,7 +65,7 @@ from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
 from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
-from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
+from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
 from ..runmodel import (
     FailureKind,
@@ -93,6 +93,8 @@ def container_env(identity_env: dict[str, str] | None, step_env: dict[str, str])
     GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
     a step without `github_identity` gets no token unless its own `env:` sets one."""
     tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
+    if (identity := (identity_env or {}).get(GH_IDENTITY_VAR)) is not None:
+        tokens[GH_IDENTITY_VAR] = identity  # not masked, not a secret: tells an isolated runtime which token to refresh
     inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens()}
     return {**inherited, **tokens, **step_env}
 

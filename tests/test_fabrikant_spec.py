@@ -377,7 +377,7 @@ def test_refine_body_appends_sections(monkeypatch):
     _, gh = _run_step(monkeypatch, "refine-body")
     assert "Original-Body" in gh.body
     assert MARKER in gh.body
-    assert "## Hintergrund (auto)" in gh.body and "Hintergrund-Text" in gh.body
+    assert "## Background (auto)" in gh.body and "Hintergrund-Text" in gh.body
     assert "## Acceptance Criteria (auto)" in gh.body
     assert "- Kriterium 1" in gh.body and "- Kriterium 2" in gh.body
 

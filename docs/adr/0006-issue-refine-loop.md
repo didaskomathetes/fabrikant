@@ -35,7 +35,7 @@ The `triage` loop becomes the **`refine` loop** (`projects/fabrikant.fabrikant.y
 |---|---|---|
 | `classify` | llm | Read issue → `label` + `reasoning` + `background` + `acceptance_criteria` + `close_reason` (JSON, untrusted marking) |
 | `ensure-labels` | shell | Ensure labels `needs approval` + `ready for development` exist |
-| `refine-body` | shell | Append `## Hintergrund (auto)` + `## Acceptance Criteria (auto)` to the issue body (idempotency guard via the `<!-- Refine (auto) -->` marker, mktemp + trap cleanup, 60 s timeout) |
+| `refine-body` | shell | Append `## Background (auto)` + `## Acceptance Criteria (auto)` to the issue body (idempotency guard via the `<!-- Refine (auto) -->` marker, mktemp + trap cleanup, 60 s timeout) |
 | `apply-label` | shell, ~~**approval: true**~~ (ADR 0017: no gate) | Apply label (human gate); no-op on `close` |
 | `close-issue` | shell | On `close`: reason as comment + `gh issue close` (never delete) |
 | `report` | report | Summary into the run record |

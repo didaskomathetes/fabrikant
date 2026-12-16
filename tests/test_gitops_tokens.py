@@ -71,3 +71,20 @@ def test_missing_dev_token_raises(monkeypatch):
 def test_unknown_role_raises():
     with pytest.raises(ValueError, match="role"):
         gitops._gh_token_safe("hacker")
+
+
+def test_token_source_prefers_the_env_files_carried_in_the_mapping(tmp_path, monkeypatch):
+    ambient = tmp_path / "ambient.env"
+    project = tmp_path / "project.env"
+    explicit = tmp_path / "explicit.env"
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(ambient))
+    env = {gitops.GH_IDENTITY_VAR: "dev", gitops.ENV_FILE_VAR: str(project)}
+    assert gitops.token_source(env) == (str(project), gitops.GH_TOKEN_ENV["dev"])
+    # The project override marker wins over an inherited FABRIKANT_ENV_FILE.
+    env[gitops.PROJECT_ENV_FILE_VAR] = str(explicit)
+    assert gitops.token_source(env) == (str(explicit), gitops.GH_TOKEN_ENV["dev"])
+    # Without a path in the mapping the ambient token file stays the fallback.
+    assert gitops.token_source({gitops.GH_IDENTITY_VAR: "reviewer"}) == (
+        str(ambient),
+        gitops.GH_TOKEN_ENV["reviewer"],
+    )

@@ -198,7 +198,7 @@ def iter_run_events(
             last_status = status
             yield sse("status", {"status": status})
             last_sent = clock()
-        while True:  # Log leerlesen (in Chunks), durch den Run-Log-Port (ADR 0083)
+        while True:  # read the log incrementally (in chunks), through the run-log port (ADR 0083)
             text, new_offset, boundaries = _read_port_chunk_with_offsets(
                 configured_store(), project, run_id, offset, final=done
             )

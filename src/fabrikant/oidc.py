@@ -66,7 +66,7 @@ class OidcConfig:
 
     @classmethod
     def from_env(cls) -> OidcConfig:
-        """Aus ``FABRIKANT_OIDC_ISSUER/_CLIENT_ID/_CLIENT_SECRET/_REDIRECT_URI/_ROLE_MAP[/_SCOPES/_GROUPS_CLAIM]``."""
+        """Read the config from ``FABRIKANT_OIDC_ISSUER/_CLIENT_ID/_CLIENT_SECRET/_REDIRECT_URI/_ROLE_MAP[/_SCOPES/_GROUPS_CLAIM]``."""
         env = {k: os.environ.get(f"FABRIKANT_OIDC_{k}", "").strip() for k in _ENV_KEYS}
         missing = [f"FABRIKANT_OIDC_{k}" for k in _REQUIRED_ENV if not env[k]]
         if missing:
@@ -89,7 +89,7 @@ _REQUIRED_ENV = ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ROLE_M
 
 
 def parse_role_map(spec: str) -> dict[str, str]:
-    """``"gruppe=rolle,gruppe2=rolle2"`` → dict; unknown roles/syntax errors → ``OidcError``."""
+    """``"group=role,group2=role2"`` → dict; unknown roles/syntax errors → ``OidcError``."""
     mapping: dict[str, str] = {}
     for part in filter(None, (p.strip() for p in spec.split(","))):
         group, sep, role = part.rpartition("=")

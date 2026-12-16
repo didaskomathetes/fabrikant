@@ -480,7 +480,7 @@ def _validate_pr_review_mentions(st: dict, where: str) -> list[str]:
 
 
 def _validate_pr_review_fix(st: dict, where: str) -> list[str]:
-    """pr_review-Fix-Runden: ``fix_variant`` String, ``fix_timeout``/``fix_check_timeout`` int >= 1,
+    """pr_review fix rounds: ``fix_variant`` string, ``fix_timeout``/``fix_check_timeout`` int >= 1,
     ``fix_checks`` list of non-empty strings."""
     errs = _validate_int_field(st, "fix_timeout", where, 1) + _validate_int_field(st, "fix_check_timeout", where, 1)
     if st.get("fix_variant") is not None and not isinstance(st["fix_variant"], str):

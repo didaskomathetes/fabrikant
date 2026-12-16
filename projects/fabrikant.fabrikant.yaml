@@ -281,7 +281,7 @@ loops:
         unless_contains: "<!-- Refine (auto) -->"
         body: |
           <!-- Refine (auto) -->
-          ## Hintergrund (auto)
+          ## Background (auto)
           {background}
 
           ## Acceptance Criteria (auto)

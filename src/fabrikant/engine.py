@@ -1010,7 +1010,7 @@ def _classify_run(rn: _Run) -> None:
         return
     failure = rn.abort_failure or run_failure(record["steps"], rn.aborted_by)
     record.update(failure.fields())
-    rn.emit(f"Fehlerklasse: {failure.kind.value}")
+    rn.emit(f"Failure class: {failure.kind.value}")
 
 
 def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None) -> list[str]:
@@ -1294,7 +1294,7 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
                 }
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text + "\n", encoding="utf-8")
-            emit(f"ℹ Report geschrieben: {p}")
+            emit(f"ℹ Report written: {p}")
             return {"ok": True, "summary": f"Report: {p}"}
         emit(f"ℹ {text}")
         return {"ok": True, "summary": text}
