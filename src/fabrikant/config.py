@@ -561,6 +561,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "the runs directory",
     ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
+    EnvVar(
+        "FABRIKANT_RUN_ID",
+        _R,
+        "Id of the current run, set by fabrikant in every shell step's env (a step's own `env:` wins); "
+        "`pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608)",
+        internal=True,
+    ),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
     EnvVar(
         "FABRIKANT_MCP_ALLOW_APPROVALS",

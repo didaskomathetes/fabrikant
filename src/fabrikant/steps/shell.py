@@ -46,6 +46,9 @@ class for them via `failure_kind` (e.g. `outcome` for a test step), otherwise `u
 Identity (ADR 0010): `github_identity: dev|reviewer` makes `gh` (and `git` with `gh` as credential helper)
 run as that role, like the agent step. Without it the step keeps the project env.
 
+Every shell step's env carries `FABRIKANT_RUN_ID` (this run's id, unless the step's own `env:`
+sets it) — e.g. `pr-status.py review-check` matches the review marker of this run against it.
+
 Sandbox (ADR 0054): `sandboxed: true` runs the command in the agent container when `FABRIKANT_SANDBOX`
 is on — for steps that execute repo code (lint, tests). The container gets the scrubbed agent env
 (ADR 0050) plus the step's `env:` and, with `github_identity`, only that role's token; file changes
@@ -79,6 +82,7 @@ from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
+RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
 
 
@@ -108,6 +112,8 @@ def _mask_tokens(identity_env: dict[str, str] | None) -> None:
 def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, sandboxed: bool) -> dict[str, str]:
     """Build the host or sandbox environment with the selected GitHub identity."""
     step_vals = {str(k): _substitute(str(v), ctx) for k, v in env_step.items()}
+    if run_id := str(ctx.get("run_id") or ""):
+        step_vals.setdefault(RUN_ID_ENV, run_id)  # this run's id; a step's own env: wins
     if sandboxed:
         return container_env(identity_env, step_vals)
     policy = pushpolicy.subprocess_env()  # `python -m fabrikant.push` enforces it (ADR proposal 0078)
