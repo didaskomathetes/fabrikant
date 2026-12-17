@@ -117,10 +117,10 @@ class JsonFormatter(logging.Formatter):
 
 
 class RedactingTextFormatter(logging.Formatter):
-    """The plain text format, with known secret values redacted."""
+    """The plain text format, with known secret values and token shapes redacted."""
 
     def format(self, record: logging.LogRecord) -> str:
-        """The record in :data:`TEXT_FORMAT`, secret values redacted."""
+        """The record in :data:`TEXT_FORMAT`, secret values and token shapes redacted."""
         return redact_cached(super().format(record))
 
 

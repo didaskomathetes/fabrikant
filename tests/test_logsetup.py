@@ -93,6 +93,29 @@ def test_record_event_levels_and_exception():
         assert logsetup._event_level(levelno).value == expected
 
 
+@pytest.mark.parametrize("fmt", ("json", "text"))
+def test_secret_token_shapes_are_redacted_in_message_arg_and_alert_tail(monkeypatch, root_restore, fmt):
+    from fabrikant import observability_live as live
+    from fabrikant import secrets
+    from fabrikant.observability import EventPipeline
+
+    fbk_token = "fbk_" + "1234567890abcdefghijklmnopqrstuvwxyzABCDEFG"
+    sk_token = "sk-" + "test1234567890abcdef"
+    tail = live.AlertTailSink()
+    monkeypatch.setattr(logsetup, "PROCESS_PIPELINE", EventPipeline([tail], redact=secrets.redact_cached))
+    buf = io.StringIO()
+    logsetup.configure_logging({logsetup.LOG_FORMAT_ENV: fmt}, stream=buf)
+    logger = logging.getLogger("fabrikant.token_shapes")
+    logger.error(f"in message: {fbk_token} and {sk_token}")
+    logger.error("in arg: %s and %s", fbk_token, sk_token)
+    out = buf.getvalue()
+    assert fbk_token not in out and sk_token not in out
+    assert out.count(secrets.REDACTED) >= 4
+    tail_text = json.dumps(tail.tail())
+    assert fbk_token not in tail_text and sk_token not in tail_text
+    assert tail_text.count(secrets.REDACTED) >= 4
+
+
 def test_primed_source_snapshot_redacts_process_logs_without_full_redact(monkeypatch, root_restore):
     """The snapshot is primed at the composition root before any formatting; a registered-source secret is
     redacted in a process log line before any full :func:`_redact` call, and formatting never queries it."""

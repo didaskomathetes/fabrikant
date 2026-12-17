@@ -271,6 +271,14 @@ def test_redact_cached_masks_env_and_runtime_secrets_without_sources(secret_env,
     assert out == f"a {secrets.REDACTED} b {secrets.REDACTED} c"
 
 
+def test_redact_cached_masks_token_shapes(monkeypatch):
+    """The store-free redaction also masks token shapes, not only known secret values."""
+    monkeypatch.setattr(secrets, "_cached_secrets", lambda: [])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    token = "fbk_" + "1234567890abcdefghijklmnopqrstuvwxyzABCDEFG"
+    assert secrets.redact_cached(f"Authorization: {token}") == f"Authorization: {secrets.REDACTED}"
+
+
 def test_redact_includes_source_values_and_their_url_passwords(monkeypatch):
     monkeypatch.setattr(secrets, "_sources", [lambda: ["https://u:source-pass-456@h"]])
     monkeypatch.setattr(secrets, "_runtime_secrets", [])

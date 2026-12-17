@@ -186,9 +186,10 @@ def _redact(s: str) -> str:
 
 def redact_cached(s: str) -> str:
     """``s`` with every known secret value redacted — :func:`_cached_secrets` plus the last snapshot
-    of the registered sources — without querying them. No store I/O, so it is safe inside a logging
-    handler (a store may log mid-migration; ADR 0091 decision 6)."""
-    return _redact_values(s, _ordered_secrets(_cached_secrets(), list(_source_snapshot)))
+    of the registered sources — and known token shapes (:func:`redact_text`) masked, without querying
+    the sources. No store I/O, so it is safe inside a logging handler (a store may log mid-migration;
+    ADR 0091 decision 6)."""
+    return redact_text(_redact_values(s, _ordered_secrets(_cached_secrets(), list(_source_snapshot))))
 
 
 # Known API-key prefixes (OpenAI/Anthropic sk-, GitHub, Slack, fabrikant's own API tokens fbk_): masked in text and
