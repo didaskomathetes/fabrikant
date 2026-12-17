@@ -222,16 +222,14 @@ session's run token never outlives the attempt's code-host token.
    end; events. The token file stays as the fallback for static tokens. On GitLab nothing changes (section 6).
 2. **No write tokens in the sandbox.** `allow_agent_token` with write access becomes a validation error; the
    remaining agent-driven GitHub work (the `reply-pr` loop: replies, thread resolution, follow-up issues) moves to
-   agent results plus host steps (`pr-status.py post-replies`, `resolve-thread`, `issue`). No repository template
-   sets `github_identity`; only the live k3d spec (`fabrikant-k8s`) does. Stage 2 breaks these of its steps:
-   - agent steps with `github_identity` and `allow_agent_token: true`: `review-pr` and `review-pr-b` (`review`,
-     reviewer), `reply-pr` (`reply`, dev);
-   - sandboxed `shell` steps with `github_identity: dev` and `allow_agent_token: true`: `check-adr` in `develop`,
-     `develop-sonnet` and `doc-sweeper` (`python3 scripts/check-adr-numbers.py fix && ... check`), which does not
-     need a code-host token at all and only has to drop the two keys.
-   Host `shell` steps with `github_identity` in the same spec (`posted` in `review-pr` / `review-pr-b`, `existing`
-   and `create` in `sonar-main` and `refactor-sweep`) break already in stage 1 until they declare
-   `github_permissions:`.
+   agent results plus host steps (`pr-status.py post-replies`, `resolve-thread`, `issue`). No shipped loop template
+   (`src/fabrikant/templates/`) sets `github_identity` or `allow_agent_token`, so the breakage is in project specs
+   that added them. Stage 2 breaks, in any spec:
+   - agent steps with `github_identity` and `allow_agent_token: true`, for example a PR review or PR reply agent
+     step that posts or pushes itself; they move to results plus host steps;
+   - sandboxed `shell` steps with `github_identity` and `allow_agent_token: true`; one that does not talk to the
+     code host only has to drop the two keys.
+   Host `shell` steps with `github_identity` break already in stage 1 until they declare `github_permissions:`.
 3. **Retire the shared role tokens.** The token-file refresh (`gh-token-refresh.py` and the deployment's cron)
    is removed for app identities; the token file only carries static tokens.
 
@@ -268,7 +266,7 @@ session's run token never outlives the attempt's code-host token.
    gateway can serve, and if so, is a per-attempt read-only token in the sandbox acceptable for it, given the
    exfiltration path of section 7?
 2. **Transition length** for `allow_agent_token` with write access: warning in 0.4.x and error in 0.5.0, or error
-   right away (the only users are the k3d dogfood loops)?
+   right away (no shipped template uses it)?
 3. **Per step or per attempt** for steps that pause for approval: revoke at the pause and mint again on resume
    (this ADR), or keep the token across the pause?
 4. **GitLab:** which token type gives the same scope and lifetime, and who can mint and revoke it? Project access
