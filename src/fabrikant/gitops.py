@@ -277,10 +277,12 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
     _git_remote(repo_root, "fetch", ORIGIN, *([tracking_refspec(ref)] if ref else []))
 
 
-def _git_push(repo_root: Path, branch: str, *, force: bool = False) -> None:
+def _git_push(repo_root: Path, branch: str, *, force: bool = False, source_ref: str | None = None) -> None:
     """push ``branch`` to origin (``--force-with-lease`` with ``force``), authenticated with the GitHub token
-    fallback of :func:`_git_remote`."""
-    _git_remote(repo_root, "push", *(["--force-with-lease"] if force else []), ORIGIN, branch)
+    fallback of :func:`_git_remote`. ``source_ref``: push that ref to ``branch`` instead (``HEAD:<branch>`` for a
+    detached checkout whose branch another worktree holds; issue #611)."""
+    refspec = f"{source_ref}:{branch}" if source_ref else branch
+    _git_remote(repo_root, "push", *(["--force-with-lease"] if force else []), ORIGIN, refspec)
 
 
 def remote_branch_head(repo_root: Path, branch: str) -> str | None:

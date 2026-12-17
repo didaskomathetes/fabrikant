@@ -187,11 +187,13 @@ class ApiPusher:
         return str(ref["object"]["sha"])
 
     # ── Push ─────────────────────────────────────────────────────────────────
-    def push(self, branch: str, *, force: bool = False) -> PushResult:
+    def push(self, branch: str, *, force: bool = False, head_ref: str | None = None) -> PushResult:
         """Push the local `branch` as signed commits (like `git push origin <branch>`).
 
-        `force` overwrites a diverging remote state."""
-        head = self.git("rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
+        `force` overwrites a diverging remote state. `head_ref`: read the head from that ref instead of
+        `refs/heads/<branch>` (`HEAD` for a detached checkout pushing to `branch`; issue #611) — the remote
+        ref set is still `branch`, and the local branch another worktree holds is left untouched."""
+        head = self.git("rev-parse", "--verify", f"{head_ref or f'refs/heads/{branch}'}^{{commit}}").strip()
         remote = self.remote_head(branch)
         if remote:
             self.fetch(branch)
@@ -200,7 +202,7 @@ class ApiPusher:
             if not self._is_ancestor(remote, head):
                 if self._same_tree(remote, head):
                     # An earlier push went through, only the local alignment did not: catch up.
-                    self._sync_local(branch, remote)
+                    self._sync_local(branch, remote, head_ref=head_ref)
                     return PushResult(branch=branch, sha=remote)
                 if not force:
                     msg = t("apicommit.has_commits_on_github_that", v1=NON_FAST_FORWARD, branch=branch)
@@ -213,7 +215,7 @@ class ApiPusher:
         result.sha = result.replaced.get(head, head)
         result.commits = len(result.replaced)
         self._set_ref(branch, result.sha, exists=remote is not None, force=force)
-        self._sync_local(branch, result.sha)
+        self._sync_local(branch, result.sha, head_ref=head_ref)
         return result
 
     def push_commit(self, branch: str, commit: str, *, base: str, create: bool) -> PushResult:
@@ -286,9 +288,18 @@ class ApiPusher:
                 raise GitError(msg, msg) from e
             raise
 
-    def _sync_local(self, branch: str, sha: str) -> None:
-        """Set the local branch to the signed commits; index/working tree stay (same tree)."""
+    def _sync_local(self, branch: str, sha: str, *, head_ref: str | None = None) -> None:
+        """Set the local branch to the signed commits; index/working tree stay (same tree).
+
+        A detached source (`head_ref="HEAD"`, issue #611): align only this worktree's HEAD — the local
+        `branch` another worktree holds must not move under the paused run sitting on it."""
         self.fetch(branch)
+        if head_ref and head_ref != f"refs/heads/{branch}":
+            if head_ref == "HEAD":
+                _git(self.root, "reset", "-q", "--soft", sha)
+            else:
+                _git(self.root, "update-ref", head_ref, sha)
+            return
         checkout = pushpolicy.checkout_dir(self.root, branch)
         if checkout:  # also another worktree: there the index/working tree stay consistent
             _git(checkout, "reset", "--soft", sha)
@@ -302,6 +313,7 @@ def push_branch(
     *,
     force: bool = False,
     repo: str | None = None,
+    head_ref: str | None = None,
 ) -> str:
     """Push `branch` — via `git push origin` or (project `commit_via: api`) via the API. Returns a summary.
 
@@ -309,12 +321,14 @@ def push_branch(
     only to the run's bound branch, never to a protected branch (`PushRefused`); a `block` path in the net patch
     raises `PushBlocked`, a `decide` path `PushNeedsDecision` (nothing pushed); protected paths only in the pending
     history squash the pending commits into one first. `commit_via: api` is GitHub-specific (GitHub signs the API
-    commits); on other hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
+    commits); on other hosts it raises `HostingNotSupported` (documented gap, ADR 0062). `head_ref`: push that
+    ref to `branch` (`HEAD` for a detached checkout whose branch another worktree holds; issue #611) — the policy
+    still binds and protects the target `branch`."""
 
     root = Path(root)
-    pushpolicy.authorize(root, branch)
+    pushpolicy.authorize(root, branch, head_ref=head_ref)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
-        gitops._git_push(root, branch, force=force)
+        gitops._git_push(root, branch, force=force, source_ref=head_ref)
         return f"push {branch}"
     remote_url = repo or _git(root, "remote", "get-url", "origin")
     # Decide on the host before a provider (and its credentials) is built.
@@ -334,7 +348,7 @@ def push_branch(
         )
     if repo is None:
         repo = repo_from_remote(remote_url)
-    return ApiPusher(root, repo, gitops._gh_token("dev")).push(branch, force=force).summary
+    return ApiPusher(root, repo, gitops._gh_token("dev")).push(branch, force=force, head_ref=head_ref).summary
 
 
 def main(argv: list[str] | None = None) -> int:

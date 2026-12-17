@@ -390,6 +390,50 @@ def _remote_url_override(real_run, url):
     return run
 
 
+def test_push_branch_api_mode_detached_head_pushes_to_branch(remote, monkeypatch):
+    """Issue #611: a detached HEAD pushes to `feat` (`HEAD:feat`) while the local `feat` ref — held by a paused
+    run's worktree — stays untouched; only this worktree's HEAD aligns to the signed commit."""
+    repo, bare, _fake = remote
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(
+        apicommit.subprocess,
+        "run",
+        _remote_url_override(subprocess.run, "https://github.com/o/r.git"),
+    )
+    commit(repo, "one", **{"a.txt": "1\n"})
+    git(repo, "push", "-q", "origin", "feat")
+    local_before = git(repo, "rev-parse", "refs/heads/feat")
+    git(repo, "checkout", "-q", "--detach", "feat")
+    commit(repo, "two", **{"b.txt": "2\n"})
+    with gitops.project_github({gitops.SPEC_COMMIT_VIA_KEY: "api"}):
+        summary = push_branch(repo, "feat", head_ref="HEAD")
+    assert summary.startswith("push feat via API (1 Commit(s), signed")
+    assert git(bare, "rev-parse", "feat") == git(repo, "rev-parse", "HEAD")  # aligned to the signed commit
+    assert git(repo, "rev-parse", "refs/heads/feat") == local_before  # the held local branch did not move
+    assert git(bare, "rev-parse", "feat^{tree}") == git(repo, "rev-parse", "HEAD^{tree}")
+
+
+def test_push_branch_api_mode_named_head_ref_pushes_to_branch(remote, monkeypatch):
+    """A named source ref (`refs/heads/<work>`) pushes to `feat` and aligns only that ref."""
+    repo, bare, _fake = remote
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(
+        apicommit.subprocess,
+        "run",
+        _remote_url_override(subprocess.run, "https://github.com/o/r.git"),
+    )
+    commit(repo, "one", **{"a.txt": "1\n"})
+    git(repo, "push", "-q", "origin", "feat")
+    local_before = git(repo, "rev-parse", "refs/heads/feat")
+    git(repo, "checkout", "-q", "-b", "replywork")
+    commit(repo, "two", **{"b.txt": "2\n"})
+    with gitops.project_github({gitops.SPEC_COMMIT_VIA_KEY: "api"}):
+        summary = push_branch(repo, "feat", head_ref="refs/heads/replywork")
+    assert summary.startswith("push feat via API (1 Commit(s), signed")
+    assert git(bare, "rev-parse", "feat") == git(repo, "rev-parse", "refs/heads/replywork")
+    assert git(repo, "rev-parse", "refs/heads/feat") == local_before
+
+
 @pytest.mark.parametrize("branch", ["main", "HEAD"])
 def test_push_branch_refuses_protected_and_detached(tmp_path, branch):
     with pytest.raises(GitError, match="BLOCKED"):

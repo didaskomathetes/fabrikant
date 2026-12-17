@@ -306,6 +306,9 @@ root); a glob that can never match a repository path fails validation.
   its variables (they hold step, LLM and agent outputs); only the pull request's head from the code host's answer
   binds it then. A loop whose pushing steps name different branches fails validation, as does a pushing step
   (`git` with `push`, `pr_review` with fix rounds) after a `detach: true` checkout: a detached HEAD has no branch.
+  (Not to be confused with the `git` step's automatic fallback, ADR 0096: when another worktree holds the
+  checkout branch — a run paused at its gate — the step detaches at the start point, remembers the branch and
+  pushes `HEAD:<branch>`; the policy binds that target as usual.)
   A template whose variables one of the loop's triggers does not pass is warned about at load (runs that trigger
   starts stay unbound). Start variables are as trusted as whoever starts runs: a manual, API or MCP start passes
   `initial_vars` and so picks the branch within the template ([security](security.md)).

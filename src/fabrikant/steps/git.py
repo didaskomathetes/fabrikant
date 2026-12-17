@@ -10,6 +10,12 @@ else at the workdir's HEAD (the project branch). A checkpoint the engine recover
 the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
 diverged from it; that step consumes it and turns the checkpoint's snapshot commit back into uncommitted changes.
 
+If the branch is checked out in another worktree — a paused run waiting at its gate, say (issue #611) — this run
+cannot check it out (git allows a branch in one worktree only): it detaches at the start point instead, remembers
+the branch (:data:`DETACHED_PUSH_BRANCH_VAR`), and a later `push` sends `HEAD:<branch>`. The other worktree and
+the shared local branch ref stay untouched; the paused run merges the pushed head through the host, not its
+stale local state.
+
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`). The push policy applies (ADR proposal 0078, `pushpolicy.evaluate`): only to
 the run's bound branch, never to a protected branch; a net patch touching a `block` path fails; one touching a
@@ -40,7 +46,8 @@ from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
-from ..pushpolicy import PushNeedsDecision, PushRefused
+from ..pushpolicy import PushNeedsDecision, PushRefused, checkout_dir
+from ..pushtarget import bound_branch
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -55,6 +62,10 @@ PUSH_SUMMARY_PREFIX = "push "
 CHECKPOINT_SUMMARY = "from checkpoint"  # the work branch starts at a recovered checkpoint (ADR 0082)
 CHECKPOINT_DISCARDED_SUMMARY = "checkpoint discarded (conflicts with the base)"
 CHECKPOINT_UNCOMMITTED_SUMMARY = "uncommitted changes restored"
+#: Ctx variable naming the branch a detached checkout (branch held by another worktree, issue #611) pushes to.
+#: A plain string var: the engine persists it like every run variable, so the push step still finds the target
+#: after a resume; a normal branch checkout clears it.
+DETACHED_PUSH_BRANCH_VAR = "detached_push_branch"
 
 
 # git subcommands with network access: retry on transient errors (netretry).
@@ -184,6 +195,16 @@ def _origin_head(base: Path, branch: str) -> str | None:
         return _resolve_ref(base, ref) if sync_tracking_ref(base, branch) else None
 
 
+def _held_by_other_worktree(base: Path, branch: str) -> bool:
+    """True if ``branch`` is checked out in a worktree other than this run's (a paused run at its gate, issue #611):
+    git refuses to check the same branch out twice, so the caller detaches instead of ``checkout -B``."""
+    holder = checkout_dir(base, branch)
+    if holder is None:
+        return False
+    top = Path(_run_git(base, ("rev-parse", "--show-toplevel")).stdout.strip())
+    return holder.resolve() != top.resolve()
+
+
 def request_push_decision(ctx: dict, needs: PushNeedsDecision, *, wait: bool) -> dict:
     """Step result for a push the policy stopped at a `decide` path: a `git_push` decision request is made.
 
@@ -276,12 +297,26 @@ def _step_git(ctx: dict, step: dict) -> dict:
                 options = ["--no-track"]
             if note:
                 summary_parts.append(note)
-            _git(ctx, base, "checkout", *options, "-B", branch, start_point)
+            # Another worktree holds the branch (a paused run at its gate, issue #611): `checkout -B` would fail
+            # ("already used by worktree") — detach at the same start point and push `HEAD:<branch>` later. The
+            # other worktree and the shared local branch ref stay untouched.
+            detached_sha = _resolve_ref(base, start_point) if _held_by_other_worktree(base, branch) else None
+            if detached_sha:
+                _git(ctx, base, "checkout", "--detach", detached_sha)
+                ctx[DETACHED_PUSH_BRANCH_VAR] = branch
+            else:
+                ctx.pop(DETACHED_PUSH_BRANCH_VAR, None)
+                _git(ctx, base, "checkout", *options, "-B", branch, start_point)
             if note == CHECKPOINT_SUMMARY and checkpoint.unsnapshot(base):
                 # The checkpoint's snapshot commit becomes uncommitted changes again: only the run's real commits
                 # stay on the branch, the commit step commits the rest as usual.
                 summary_parts.append(CHECKPOINT_UNCOMMITTED_SUMMARY)
-            summary_parts.append(f"branch {branch}")
+            if detached_sha:
+                summary_parts.append(
+                    f"detached at {detached_sha[:12]} (branch {branch} held by another worktree; push targets {branch})"
+                )
+            else:
+                summary_parts.append(f"branch {branch}")
     commit = step.get("commit")
     if commit:
         for target in commit.get("add", [STAGE_ALL]):
@@ -301,10 +336,19 @@ def _step_git(ctx: dict, step: dict) -> dict:
             summary_parts.append(COMMIT_SUMMARY)
     if step.get("push"):
         cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-        if cur != DETACHED:
+        # Detached checkout because another worktree holds the branch (issue #611): push `HEAD:<branch>` — the
+        # target is the branch the checkout step remembered, else the run's bound branch; the push policy binds
+        # and protects that target, never the detached HEAD.
+        target = str(ctx.get(DETACHED_PUSH_BRANCH_VAR) or bound_branch() or "") if cur == DETACHED else ""
+        if target:
+            validate_branch_name(target)
+        elif cur != DETACHED:
             validate_branch_name(cur)
         try:
-            summary_parts.append(push_branch(base, cur))
+            if target:
+                summary_parts.append(push_branch(base, target, head_ref=DETACHED))
+            else:
+                summary_parts.append(push_branch(base, cur))
         except PushRefused as e:  # another branch than the run's, or a protected one
             return failed(str(e), FailureKind.ENVIRONMENT, output="")
         except PushNeedsDecision as needs:

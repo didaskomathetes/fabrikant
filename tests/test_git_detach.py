@@ -134,3 +134,72 @@ def test_detach_refuses_a_branch_that_exists_only_locally(tmp_path):
     _sh(repo, "branch", "local/only")
     with pytest.raises(ValueError, match="origin"):
         git._step_git(_ctx(repo), {"branch": "local/only", "detach": True})
+
+
+# ── issue #611: a writable checkout while a paused run holds the branch ─────────────────────────────
+
+
+def test_held_branch_falls_back_to_detached_and_pushes_the_head(held_branch):
+    """The reply run detaches at `origin/<branch>`, commits there and pushes `HEAD:<branch>`; the paused run's
+    worktree and the shared local branch ref stay untouched, and the pushed head is what the paused run merges
+    after approval (through the host, never its stale local state)."""
+    _repo, run_wt, pushed_sha = held_branch
+    paused = run_wt.parent / "paused"
+    unpushed_sha = _sh(paused, "rev-parse", "HEAD")
+
+    ctx = _ctx(run_wt)
+    res = git._step_git(ctx, {"branch": "fabrik/7"})
+    assert res["ok"] and "detached at" in res["summary"] and "held by another worktree" in res["summary"]
+    assert ctx[git.DETACHED_PUSH_BRANCH_VAR] == "fabrik/7"
+    assert _sh(run_wt, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # detached
+    assert _sh(run_wt, "rev-parse", "HEAD") == pushed_sha  # origin's commit, not the holder's unpushed one
+
+    (run_wt / "fix.txt").write_text("fix\n")  # the agent's edit
+    res = git._step_git(ctx, {"commit": {"message": "reply fix"}, "push": True})
+    assert res["ok"] and "push fabrik/7" in res["summary"]
+    new_head = _sh(run_wt, "rev-parse", "HEAD")
+    assert _sh(run_wt, "rev-parse", "HEAD^") == pushed_sha
+    assert _sh(run_wt, "ls-remote", "origin", "refs/heads/fabrik/7").split()[0] == new_head  # on origin
+
+    # The paused run is undisturbed: same HEAD, same local branch ref, clean worktree.
+    assert _sh(paused, "rev-parse", "HEAD") == unpushed_sha
+    assert _sh(paused, "rev-parse", "refs/heads/fabrik/7") == unpushed_sha
+    assert _sh(paused, "status", "--porcelain") == ""
+    assert (paused / "unpushed.txt").read_text() == "unpushed"
+    # Approved later, it fetches/merges the remote head (the API merge) — the new head, not its local branch.
+    _sh(paused, "fetch", "-q", "origin", "fabrik/7")
+    assert _sh(paused, "rev-parse", "refs/remotes/origin/fabrik/7") == new_head
+    assert _sh(paused, "rev-parse", "HEAD") == unpushed_sha
+
+
+def test_held_branch_fallback_in_one_step_branch_commit_push(held_branch):
+    """A single git step (branch + commit + push) detaches, commits and pushes `HEAD:<branch>`."""
+    _repo, run_wt, pushed_sha = held_branch
+    (run_wt / "fix.txt").write_text("fix\n")  # untracked: survives the detached checkout
+    res = git._step_git(_ctx(run_wt), {"branch": "fabrik/7", "commit": {"message": "reply fix"}, "push": True})
+    assert res["ok"] and "detached at" in res["summary"] and "push fabrik/7" in res["summary"]
+    assert _sh(run_wt, "rev-parse", "HEAD^") == pushed_sha
+    assert _sh(run_wt, "ls-remote", "origin", "refs/heads/fabrik/7").split()[0] == _sh(run_wt, "rev-parse", "HEAD")
+
+
+def test_no_fallback_when_this_worktree_holds_the_branch(tmp_path):
+    """`checkout -B` in the holding worktree itself stays a branch checkout (and clears a stale target)."""
+    repo = _make_repo(tmp_path)
+    run_wt = tmp_path / "run"
+    _sh(repo, "worktree", "add", "-q", "-b", "fabrik/9", str(run_wt), "main")
+    _commit(run_wt, "pr")
+    _sh(run_wt, "push", "-q", "origin", "fabrik/9")
+    ctx = _ctx(run_wt)
+    ctx[git.DETACHED_PUSH_BRANCH_VAR] = "stale/branch"
+    res = git._step_git(ctx, {"branch": "fabrik/9"})
+    assert res["ok"] and "branch fabrik/9" in res["summary"] and "detached" not in res["summary"]
+    assert _sh(run_wt, "rev-parse", "--abbrev-ref", "HEAD") == "fabrik/9"
+    assert git.DETACHED_PUSH_BRANCH_VAR not in ctx
+
+
+def test_detached_push_without_a_target_is_refused(tmp_path):
+    """A detached HEAD whose branch nobody named has nothing to push to: the policy refuses it (protected)."""
+    repo = _make_repo(tmp_path)
+    _sh(repo, "checkout", "-q", "--detach")
+    res = git._step_git(_ctx(repo), {"push": True})
+    assert not res["ok"]

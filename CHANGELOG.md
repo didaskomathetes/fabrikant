@@ -31,6 +31,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `git` step no longer fails its checkout when a paused run holds the branch in its worktree (a reply run
+  fixing a PR while the develop run waits at its gate): it detaches at the same start point and pushes
+  `HEAD:<branch>` — the other worktree and the shared local branch ref stay untouched, and the paused run
+  merges the pushed head after approval (#611, ADR 0096).
 - `pr_merge` waits for the required checks of the head it merges — also when a required check has not
   started yet (right after `update_branch` the new head may have no check runs at all while GitHub reports
   a non-blocking state; `RequiredChecks.missing`, filled from the base branch's protection/rulesets) and

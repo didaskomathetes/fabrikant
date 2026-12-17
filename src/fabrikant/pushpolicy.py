@@ -340,6 +340,9 @@ class PushPlan:
     net: tuple[str, ...] = ()
     merged: tuple[str, ...] = ()
     own_base: str = ""
+    #: Ref the head was read from when it is not ``refs/heads/<branch>`` (``"HEAD"`` for a detached checkout
+    #: whose branch another worktree holds; issue #611); ``""``: the branch itself.
+    head_ref: str = ""
 
     @property
     def touched(self) -> tuple[str, ...]:
@@ -397,12 +400,13 @@ def own_base_tree(root: Path, base: str, merged: Iterable[str] = ()) -> str:
     return tree
 
 
-def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
+def plan_push(root: Path, branch: str, *, tracked: bool, head_ref: str | None = None) -> PushPlan:
     """The commits ``branch`` would push (not on any ``origin`` ref) and the paths of the run's own change.
 
-    ``tracked``: ``origin/<branch>`` exists and was just synced with the remote."""
+    ``tracked``: ``origin/<branch>`` exists and was just synced with the remote. ``head_ref``: read the head from
+    that ref instead of ``refs/heads/<branch>`` (``HEAD`` for a detached checkout pushing to ``branch``; #611)."""
     root = Path(root)
-    head = git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
+    head = git(root, "rev-parse", "--verify", f"{head_ref or f'refs/heads/{branch}'}^{{commit}}").strip()
     rev_args = [head, "--not", f"--remotes={gitops.ORIGIN}"]
     commits = tuple(git(root, "rev-list", "--reverse", "--topo-order", *rev_args).split())
     if tracked:
@@ -410,14 +414,24 @@ def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
     else:
         base = _new_branch_base(root, head) if commits else head
     if not commits:
-        return PushPlan(root, branch, head, base, new_branch=not tracked)
+        return PushPlan(root, branch, head, base, new_branch=not tracked, head_ref=head_ref or "")
     merged = _merged_published(root, rev_args, base)
     own = own_base_tree(root, base, merged)
     log_args = ("log", "-z", "--format=", "--name-only", "--remerge-diff", "--no-renames", *rev_args)
     history = _names(git(root, *log_args))
     net = _names(git(root, "diff", "-z", "--name-only", "--no-renames", own, head))  # git knows the empty tree
     return PushPlan(
-        root, branch, head, base, not tracked, commits, tuple(sorted(history)), tuple(sorted(net)), merged, own
+        root,
+        branch,
+        head,
+        base,
+        not tracked,
+        commits,
+        tuple(sorted(history)),
+        tuple(sorted(net)),
+        merged,
+        own,
+        head_ref or "",
     )
 
 
@@ -562,12 +576,18 @@ def squash(plan: PushPlan) -> str:
     tree = git(root, "rev-parse", f"{plan.head}^{{tree}}").strip()
     parents = [arg for parent in plan.parents for arg in ("-p", parent)]
     new = git(root, "commit-tree", tree, *parents, stdin=message, env=env).strip()
+    # CAS: only from the planned head. A detached source (`HEAD`) moves this worktree's HEAD, never the local
+    # branch another worktree holds (issue #611).
+    ref = plan.head_ref or f"refs/heads/{plan.branch}"
     try:
-        git(root, "update-ref", f"refs/heads/{plan.branch}", new, plan.head)  # CAS: only from the planned head
+        git(root, "update-ref", ref, new, plan.head)
     except GitError as e:
         raise _refuse(t("pushpolicy.squash_branch_moved", branch=plan.branch, head=plan.head[:12])) from e
-    if (checkout := checkout_dir(root, plan.branch)) is not None:
+    if plan.head_ref:
         with contextlib.suppress(GitError):  # same tree: only the index's stat data may be stale
+            git(root, "update-index", "-q", "--refresh")
+    elif (checkout := checkout_dir(root, plan.branch)) is not None:
+        with contextlib.suppress(GitError):
             git(checkout, "update-index", "-q", "--refresh")
     return new
 
@@ -603,18 +623,20 @@ def squash_message(root: Path, commits: Iterable[str]) -> str:
 
 
 def authorize(
-    root: Path, branch: str, *, context: PushContext | None = None, may_squash: bool = True
+    root: Path, branch: str, *, context: PushContext | None = None, may_squash: bool = True, head_ref: str | None = None
 ) -> PushPlan | None:
     """Apply :func:`evaluate` to a push of the local ``branch``; returns the plan (``None`` without path rules).
 
     :data:`Verdict.DECIDE` raises :class:`PushNeedsDecision`; :data:`Verdict.SQUASH` squashes the pending commits
     (:func:`squash`) — or, with ``may_squash=False``, raises :class:`PushNeedsSquash`. Refusals raise as
-    :func:`evaluate` does. ``context`` defaults to :meth:`PushContext.current`."""
+    :func:`evaluate` does. ``context`` defaults to :meth:`PushContext.current`. ``head_ref``: the head is read from
+    that ref (``HEAD`` for a detached checkout pushing to ``branch``; issue #611) — the *target* ``branch`` is
+    still what the policy binds and protects."""
     context = PushContext.current() if context is None else context
     if not context.policy.active:
         evaluate(context, PushSubject(branch))
         return None
-    plan = plan_push(root, branch, tracked=_synced(Path(root), branch))
+    plan = plan_push(root, branch, tracked=_synced(Path(root), branch), head_ref=head_ref)
     verdict = evaluate(context, PushSubject(branch, frozenset(plan.net), frozenset(plan.history)))
     if verdict is Verdict.DECIDE:
         raise PushNeedsDecision(plan, context.policy.matched(plan.net, PolicyAction.DECIDE), context.policy)
@@ -624,6 +646,6 @@ def authorize(
             msg = t("pushpolicy.needs_squash", branch=branch, paths=paths)
             raise PushNeedsSquash(msg, msg)
         squash(plan)
-        plan = plan_push(root, branch, tracked=_synced(Path(root), branch))
+        plan = plan_push(root, branch, tracked=_synced(Path(root), branch), head_ref=head_ref)
         evaluate(context, PushSubject(branch, frozenset(plan.net), frozenset(plan.history)))
     return plan

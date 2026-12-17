@@ -225,6 +225,25 @@ def test_squash_on_a_checked_out_branch_keeps_the_worktree(repo):
     assert _git(repo, "status", "--porcelain") == "?? untracked.txt"
 
 
+def test_squash_of_a_detached_head_moves_only_the_head(repo):
+    """Issue #611: a detached checkout pushes to `feature` — the squash moves this HEAD (compare-and-set),
+    never the local `feature` ref another worktree holds."""
+    _commit(repo, "touch workflow", **{".github__workflows__ci.yml": "tmp\n"})
+    _commit(repo, "revert workflow", **{".github__workflows__ci.yml": "on: push\n"})
+    _git(repo, "checkout", "-q", "--detach")
+    feature_before = _git(repo, "rev-parse", "refs/heads/feature")
+    tree_before = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    plan = pushpolicy.authorize(repo, "feature", context=_context("block"), head_ref="HEAD")
+
+    assert plan.head_ref == "HEAD" and plan.branch == "feature"
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # still detached
+    assert _git(repo, "rev-parse", "HEAD^{tree}") == tree_before  # same tree, one squashed commit
+    assert _git(repo, "rev-list", "--count", "origin/feature..HEAD") == "1"
+    assert _git(repo, "rev-parse", "refs/heads/feature") == feature_before  # the held branch did not move
+    assert _git(repo, "status", "--porcelain") == ""
+
+
 # ── L4: the squashed message ─────────────────────────────────────────────────
 
 
