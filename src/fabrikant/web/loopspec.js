@@ -132,28 +132,35 @@ function formatRunMeta(meta) {
   return rows.length ? `<div class="runmetabox">${rows.join("")}</div>` : "";
 }
 
-// Channels an audit name can carry as prefix (ADR 0030, 0064): `cli:<os user>`, `mcp:<user>` (hosted MCP) or
-// `mcp:<pid>` (local MCP), `chat:<user>`. A bare name is a logged-in user of the web UI/API.
-const ACTOR_CHANNELS = ["cli", "mcp", "chat"];
+// Channels an audit name can carry (ADR 0030, 0064): `cli:<os user>` (CLI), `mcp:<user>` (hosted MCP), or the bare
+// channel name `mcp` (local MCP profile, no user). Any other bare name is a logged-in user of the web UI/API or the
+// chat (chat-started runs store the bare user name).
+const ACTOR_CHANNELS = ["cli", "mcp"];
 
-// `{who, via}` of a run's `started_by` (via "" = web UI/API session); null for runs a trigger started.
+// `{who, via}` of a run's `started_by`: via "" = web UI/API session or chat, who "" = channel without a user (local
+// MCP); null for runs a trigger started.
 function runActor(startedBy) {
   if (!startedBy) return null;
+  if (ACTOR_CHANNELS.includes(startedBy)) return { who: "", via: startedBy };
   const i = startedBy.indexOf(":");
   const via = i > 0 ? startedBy.slice(0, i) : "";
   return ACTOR_CHANNELS.includes(via) ? { who: startedBy.slice(i + 1), via } : { who: startedBy, via: "" };
 }
 
-// "dom via MCP" / "dom": who started a run and through which channel; "" for trigger runs.
+// "dom via MCP" / "via MCP" / "dom": who started a run and through which channel; "" for trigger runs.
 function fmtRunActor(startedBy) {
   const a = runActor(startedBy);
   if (!a) return "";
-  return a.via ? t("run.origin.via", { who: a.who, via: t(`run.origin.channel.${a.via}`) }) : a.who;
+  if (!a.via) return a.who;
+  const via = t(`run.origin.channel.${a.via}`);
+  return a.who ? t("run.origin.via", { who: a.who, via }) : t("run.origin.viaOnly", { via });
 }
 
-// "by dom via MCP" for a list row or trace line; "" for trigger runs.
+// "by dom via MCP" / "via MCP" for a list row or trace line; "" for trigger runs.
 function fmtRunBy(startedBy) {
-  return startedBy ? t("run.origin.by", { who: fmtRunActor(startedBy) }) : "";
+  const a = runActor(startedBy);
+  if (!a) return "";
+  return a.who ? t("run.origin.by", { who: fmtRunActor(startedBy) }) : fmtRunActor(startedBy);
 }
 
 // Who and what started a run, and who decided it (audit fields of the record): rows only for what is set.

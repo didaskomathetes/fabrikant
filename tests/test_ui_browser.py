@@ -873,21 +873,51 @@ def test_history_and_run_overview_show_who_started_a_run(page, fabrikant_home):
 
 
 def test_run_actor_parses_channels(page):
-    """runActor: known channel prefixes split off, anything else (incl. a colon in a bare name) is the user."""
+    """runActor: known channel prefixes split off, a bare channel name (local MCP profile stores ``mcp``) is the
+    channel without a user, anything else (incl. ``chat:…`` or a colon in a bare name) is the user."""
     got = page.evaluate(
-        """() => ["mcp:dom", "cli:alice", "chat:bob", "mcp:4242", "dom", "x:y", "", null]
+        """() => ["mcp:dom", "cli:alice", "mcp", "chat:bob", "dom", "x:y", "", null]
             .map((s) => runActor(s))"""
     )
     assert got == [
         {"who": "dom", "via": "mcp"},
         {"who": "alice", "via": "cli"},
-        {"who": "bob", "via": "chat"},
-        {"who": "4242", "via": "mcp"},
+        {"who": "", "via": "mcp"},
+        {"who": "chat:bob", "via": ""},
         {"who": "dom", "via": ""},
         {"who": "x:y", "via": ""},
         None,
         None,
     ]
+
+
+def test_history_and_trace_label_local_mcp_runs_as_channel(page, fabrikant_home):
+    """A run the local MCP profile started stores the bare ``mcp`` (no user): history row and trace say "über MCP",
+    not "von mcp"; a hosted MCP run's trace start line names the user and the channel."""
+    from fabrikant import sessionlog
+
+    local_id, hosted_id = "20260108T000000Z-uitest-mcplocal", "20260109T000000Z-uitest-mcphosted"
+    base = {"project": "uitest", "loop": "lint", "status": "pass", "steps": [], "trigger": "mcp"}
+    put_run("uitest", {**base, "id": local_id, "started": "2026-01-08T00:00:00Z", "started_by": "mcp"})
+    put_run("uitest", {**base, "id": hosted_id, "started": "2026-01-09T00:00:00Z", "started_by": "mcp:dom"})
+    for run_id in (local_id, hosted_id):
+        lg = sessionlog.SessionLog(run_id, "uitest", "lint")
+        lg.start()
+        lg.finish("pass")
+    _open_history(page)
+    page.wait_for_selector(f"#h-list .histrow[data-run='{local_id}']")
+    assert page.inner_text(f"#h-list .histrow[data-run='{local_id}'] .histby") == "über MCP"
+    for run_id, want in ((local_id, "über MCP"), (hosted_id, "von dom über MCP")):
+        _open_run(page, run_id)
+        page.wait_for_selector("#runpanel:not(.hidden)")
+        page.click('#runtabs [data-tab="trace"]')
+        page.wait_for_selector("#runlog .trace-runstart")
+        line = page.inner_text("#runlog .trace-runstart")
+        assert line.endswith(f"· {want}"), line
+        page.click("#runclose")
+    _open_run(page, local_id)
+    page.wait_for_selector("#runlog .runorigin")
+    assert "über MCP" in page.inner_text("#runlog .runorigin")
 
 
 # ---- XSS regression (issue #268): no inline handlers, names in data-* ----
