@@ -262,8 +262,10 @@ def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
     page.click("#inbox [data-act=inbox-run]")
     page.wait_for_selector("#runpanel:not(.hidden)")
     page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
-    # The run modal decides nothing itself: it links to where the gate is decided (ADR 0078 stage 2).
-    assert page.locator("#runactions button").count() == 0
+    # The run modal decides nothing itself: it links to where the gate is decided (ADR 0078 stage 2),
+    # and offers only cancelling the waiting run (ADR 0098).
+    assert page.locator("#runactions button:not([data-act=run-cancel])").count() == 0
+    assert page.locator("#runactions button[data-act=run-cancel]").count() == 1
     assert page.locator("#runactions a[data-act=run-to-inbox]").count() == 1
 
 
@@ -501,7 +503,7 @@ def test_run_modal_links_the_gate_instead_of_deciding_it(page):
     _select_project(page)
     _open_run(page, RUN_ID_APPROVAL)
     page.wait_for_selector("#runpanel:not(.hidden) #runactions a")
-    assert page.locator("#runactions button").count() == 0
+    assert page.locator("#runactions button:not([data-act=run-cancel])").count() == 0
     link = page.locator("#runactions a[data-act=run-to-inbox]")
     assert link.get_attribute("href") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
     link.click()

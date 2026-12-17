@@ -161,6 +161,9 @@ runs = Table(
     Column("worktree_cleanup_error", Text),
     Column("scratch_cleanup_error", Text),
     Column("state_merge_error", Text),
+    # Cancel request (ADR 0098): recorded when a human asks to cancel, acted on by the orchestrator.
+    Column("cancel_requested_at", Text),
+    Column("cancel_requested_by", Text),
     CheckConstraint("id <> ''", name="id_not_empty"),
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint(in_enum("status", RunStatus), name="status"),

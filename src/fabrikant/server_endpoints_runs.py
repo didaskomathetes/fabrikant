@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 
 from . import (
     auth,
+    cancellation,
     config,
     costs,
     dashboard,
@@ -40,6 +41,7 @@ from .i18n import t as _t
 from .observability import mask_run_state
 from .runmeta import run_meta
 from .runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
+from .runstore import PreconditionError
 from .server_handler_base import HandlerBase
 from .specs import load_projects
 
@@ -358,6 +360,27 @@ class RunEndpointsMixin(HandlerBase):
     def _post_reject(self) -> None:
         """POST /api/reject"""
         self._decide_approval(False)
+
+    def _post_cancel(self, rid: str) -> None:
+        """POST /api/run/<id>/cancel (ADR 0098): record a cancel request.
+
+        Only records the request and returns — the orchestrator acts on it between steps / while it
+        waits for an execution. Operator role (write route); the actor is audited
+        (``cancel_requested_by``)."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        project = str(payload.get("project") or self._query_param("project") or "")
+        run = get_run(rid, project or None)
+        if not run:
+            self._json({"error": t("api.run_not_found", run_id=rid)}, 404)
+            return
+        try:
+            record = cancellation.request_cancel(run["project"], rid, actor=self._actor or self._audit_actor)
+        except PreconditionError as e:
+            self._json({"error": str(e)}, 409)
+            return
+        self._json({"ok": True, "cancelled": True, "run_id": rid, "status": record.get("status")})
 
     def _post_llm(self) -> None:
         """POST /api/llm: set the active provider (and optionally its model). One persisted active

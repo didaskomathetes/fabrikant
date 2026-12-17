@@ -270,6 +270,7 @@ ROUTES = [  # (method, path, body, minimum role)
     ("POST", "/api/chat/cancel", {}, OPER),
     ("POST", "/api/approve", {}, OPER),
     ("POST", "/api/reject", {}, OPER),
+    ("POST", f"/api/run/{RUN_ID}/cancel", {}, OPER),
     ("POST", "/api/projects/uitest/state", {"state": "active"}, OPER),
     ("POST", "/api/llm", {}, ADM),
     ("POST", "/api/projects/uitest/branch", {}, ADM),

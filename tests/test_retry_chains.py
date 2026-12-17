@@ -675,6 +675,18 @@ def test_decide_rejected_attempt_dismisses():
     assert d.next_attempt_at is None
 
 
+def test_decide_canceled_attempt_dismisses():
+    chain, run = _attempt_run("canceled", kind=FailureKind.UNKNOWN)
+    d = _decide_outcome(chain, _policy(), run)
+    assert (d.action, d.target) == (ChainAction.TRANSITION, ChainState.DISMISSED)
+    assert d.next_attempt_at is None
+
+
+def test_decide_canceled_foreign_run_is_none():
+    d = _decide_outcome(_chain(ChainState.PENDING), _policy(), _end("canceled"))
+    assert d.action is ChainAction.NONE and d.in_chain is False
+
+
 def test_decide_rejected_foreign_run_is_none():
     d = _decide_outcome(_chain(ChainState.PENDING), _policy(), _end("rejected"))
     assert d.action is ChainAction.NONE and d.in_chain is False
@@ -1163,6 +1175,14 @@ def test_on_run_finished_rejected_attempt_dismisses(store, monkeypatch):
     assert (chain.state, chain.claimed_run_id) == (ChainState.DISMISSED, "")
 
 
+def test_on_run_finished_canceled_attempt_dismisses(store, monkeypatch):
+    monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
+    _write_chain(store, key=ISSUE_KEY, claimed_run_id="r1", last_run_id="r0")
+    on_run_finished(_spec(loop_retry={"max": 3}), "p", "l", _fail_record(attempt=1, retry_of="r0", status="canceled"))
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert (chain.state, chain.claimed_run_id) == (ChainState.DISMISSED, "")
+
+
 def test_on_run_finished_dismissed_mid_attempt_plans_nothing(store, monkeypatch):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     _write_chain(store, key=ISSUE_KEY, claimed_run_id="r1", last_run_id="r0")
@@ -1368,6 +1388,15 @@ def test_release_stale_claims_records_finished_run(store, monkeypatch, runs_dir,
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})
     _write_chain(store, key=ISSUE_KEY, claimed_run_id="r1", last_run_id="r0")
     _write_run(runs_dir, {"id": "r1", "status": "rejected", "trigger": "on_issue:#42", "retry_of": "r0"})
+    assert release_stale_claims() == 1
+    assert store.get("p", "l", ISSUE_KEY).state is ChainState.DISMISSED
+
+
+def test_release_stale_claims_records_canceled_run(store, monkeypatch, runs_dir, fake_now):
+    monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
+    monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})
+    _write_chain(store, key=ISSUE_KEY, claimed_run_id="r1", last_run_id="r0")
+    _write_run(runs_dir, {"id": "r1", "status": "canceled", "trigger": "on_issue:#42", "retry_of": "r0"})
     assert release_stale_claims() == 1
     assert store.get("p", "l", ISSUE_KEY).state is ChainState.DISMISSED
 
@@ -1858,7 +1887,7 @@ def test_backfill_uses_kind_of_last_run(runs_dir, store):
     assert store.get("p", "l", ISSUE_KEY).last_run_id == "r2"
 
 
-@pytest.mark.parametrize("status", ["pass", "rejected", "queued"])
+@pytest.mark.parametrize("status", ["pass", "rejected", "canceled", "queued"])
 def test_backfill_skips_group_with_non_failed_run(runs_dir, store, status):
     run, backfill = _mk_backfill(runs_dir, store)
     run("r1", 42, kind="transient", started="2026-01-01T00:00:00+00:00")

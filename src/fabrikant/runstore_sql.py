@@ -174,6 +174,8 @@ _RUN_FIELDS: Mapping[str, str] = {
     "worktree_cleanup_error": _TEXT,
     "scratch_cleanup_error": _TEXT,
     "state_merge_error": _TEXT,
+    "cancel_requested_at": _TEXT,
+    "cancel_requested_by": _OPT_TEXT,
 }
 _RUN_NESTED = ("steps", "approval", *VarScope)
 _RUN_IGNORED = frozenset({"id", "project", "steps_output"})

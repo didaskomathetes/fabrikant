@@ -14,6 +14,7 @@ from pathlib import Path
 from . import (
     api_tokens,
     auth,
+    cancellation,
     config,
     pause,
     profiles,
@@ -733,6 +734,23 @@ def cmd_reject(args):
     _decide_gate(args, False)
 
 
+def cmd_cancel(args):
+    """``fabrikant cancel <run_id> [--note]`` (ADR 0098): record a cancel request.
+
+    Only records the request and returns — it executes nothing in this process (#605); the
+    orchestrator of the running server acts on the request between steps / while it waits."""
+    run = get_run(args.run_id, args.project)
+    if not run:
+        print(t("cli.run_not_found_short", run_id=args.run_id))
+        sys.exit(1)
+    try:
+        cancellation.request_cancel(run["project"], run["id"], actor=_cli_actor())
+    except PreconditionError as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    print(t("cli.cancel_requested", run_id=run["id"], project=run["project"]))
+
+
 def cmd_state(args):
     """pause|resume|disable <project> [loop] [--until ISO]."""
     state = {"pause": pause.PAUSED, "resume": pause.ACTIVE, "disable": pause.DISABLED}[args.cmd]
@@ -1064,6 +1082,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project", default=None)
     p.add_argument("--note", default=None, help=t("cli.help.reject_note"))
     p.set_defaults(func=cmd_reject)
+
+    p = sub.add_parser("cancel", help=t("cli.help.cancel"))
+    p.add_argument("run_id")
+    p.add_argument("--project", default=None)
+    p.add_argument("--note", default=None, help=t("cli.help.cancel_note"))
+    p.set_defaults(func=cmd_cancel)
 
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))
     p.add_argument("--dry-run", action="store_true", help=t("cli.help.migrate_dry_run"))

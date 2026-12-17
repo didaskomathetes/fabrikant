@@ -1,0 +1,154 @@
+"""Cooperative cancellation of a running run (ADR 0098).
+
+A cancel request is a run-store transition (:meth:`RunStore.request_cancel`). The orchestrator
+checks it between steps and while it waits for an execution. Each active run has a
+:class:`CancelToken`: wait loops poll :meth:`CancelToken.check` and stop their execution when the
+token is set. Stopping goes through the launcher port (:meth:`RunLauncher.stop`) so a remote
+launcher can implement it by cancelling the job/pod instead.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+
+from .runstore import STORE, RunStoreError
+
+#: Minimum interval between two store lookups while an execution waits (seconds).
+POLL_INTERVAL_S = 0.5
+
+
+class RunCanceled(Exception):
+    """The run was cancelled by a human; the orchestrator books it as ``canceled``.
+
+    ``output``/``stderr`` carry what the stopped execution had written so far (ADR 0081), so the step
+    record and run log keep the partial output at the cancel point."""
+
+    def __init__(self, output: str = "", stderr: str = "") -> None:
+        super().__init__()
+        self.output = output
+        self.stderr = stderr
+
+
+class CancelToken:
+    """Cancellation signal of one active run: set by a cancel request or by the launcher."""
+
+    def __init__(self, project: str, run_id: str, on_stop: Callable[[], None] | None = None):
+        self.project = project
+        self.run_id = run_id
+        self.event = threading.Event()
+        self._on_stop = on_stop
+        self._last_check = 0.0
+
+    def stop(self) -> None:
+        """Mark the run as cancelled (idempotent)."""
+        self.event.set()
+
+    def check(self, *, force: bool = False) -> bool:
+        """Whether a cancel request exists; polls the store at most every :data:`POLL_INTERVAL_S`.
+
+        When a request is found the launcher is asked to stop the run (``on_stop``), so the stop
+        goes through the launcher port. The signal event is set for the waiting execution."""
+        if self.event.is_set():
+            return True
+        now = time.monotonic()
+        if not force and now - self._last_check < POLL_INTERVAL_S:
+            return False
+        self._last_check = now
+        try:
+            rec = STORE.get_record(self.run_id, self.project)
+        except RunStoreError:
+            return False
+        if not rec or not rec.get("cancel_requested_at"):
+            return False
+        if self._on_stop is not None:
+            self._on_stop()
+        self.event.set()
+        return True
+
+
+_tokens: dict[tuple[str, str], CancelToken] = {}
+_tokens_lock = threading.Lock()
+
+
+def current(project: str, run_id: str) -> CancelToken | None:
+    """The active token of a run, if this process runs it."""
+    with _tokens_lock:
+        return _tokens.get((project, run_id))
+
+
+def requested(project: str, run_id: str) -> bool:
+    """Whether the run's cancellation was requested (False when no token is active)."""
+    token = current(project, run_id)
+    return bool(token and token.check())
+
+
+@contextmanager
+def active(
+    project: str,
+    run_id: str,
+    *,
+    on_stop: Callable[[], None] | None = None,
+    launcher: object | None = None,
+) -> Iterator[CancelToken]:
+    """Hold the cancel token of a run while the orchestrator executes it, registered with the launcher."""
+    token = CancelToken(project, run_id, on_stop=on_stop)
+    with _tokens_lock:
+        _tokens[(project, run_id)] = token
+    register = getattr(launcher, "register_run", None) if launcher is not None else None
+    unregister = getattr(launcher, "unregister_run", None) if launcher is not None else None
+    if callable(register):
+        register(run_id, token.stop)
+    try:
+        yield token
+    finally:
+        if callable(unregister):
+            unregister(run_id)
+        with _tokens_lock:
+            if _tokens.get((project, run_id)) is token:
+                _tokens.pop((project, run_id), None)
+
+
+def request_cancel(project: str, run_id: str, *, actor: str | None = None) -> dict:
+    """Record a cancel request and act on the states that no orchestrator loop handles (ADR 0098).
+
+    A queued run is booked ``canceled`` directly (it never starts); a paused run
+    (``needs_approval``) is booked ``canceled``, its pending decision request goes stale and its
+    worktree is cleaned up. A running run only gets the request recorded — the orchestrator
+    stops the execution and books the run."""
+    from .decisions import service as decisions_service
+    from .i18n import t
+    from .runmodel import RunStatus
+
+    record = STORE.request_cancel(project, run_id, actor=actor)
+    status = record.get("status")
+    if status not in (RunStatus.QUEUED.value, RunStatus.NEEDS_APPROVAL.value):
+        return record
+    if status == RunStatus.NEEDS_APPROVAL.value:
+        approval = record.get("approval") if isinstance(record.get("approval"), dict) else {}
+        request_id = str(approval.get("decision_request") or "")
+        if request_id:
+            with contextlib.suppress(Exception):
+                decisions_service.mark_stale(
+                    request_id,
+                    actor_name=actor,
+                    reason=t("decisions.stale_run_canceled", run_id=run_id),
+                )
+    record = STORE.book_canceled(project, run_id)
+    if status == RunStatus.NEEDS_APPROVAL.value:
+        with contextlib.suppress(Exception):
+            from .engine_checkpoint import _CHECKPOINT_CLEARED, _drop_run_checkpoint, cleanup_rejected_run
+
+            if _drop_run_checkpoint(project, run_id, str(record.get("checkpoint_store") or ""), lambda _msg: None):
+                record = STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
+            errors = cleanup_rejected_run(project, run_id, lambda _msg: None)
+            if errors:
+                record = STORE.update_fields(project, run_id, errors)
+    with contextlib.suppress(Exception):
+        from . import retry_chains
+
+        retry_chains.record_run_end(project, record)
+    return record
