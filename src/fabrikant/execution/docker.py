@@ -12,9 +12,9 @@ token would otherwise expire mid-run.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
-import sys
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -29,6 +29,7 @@ DOCKER_CLI = "docker"
 TOKEN_REFRESH_S = token_refresh.TOKEN_REFRESH_S
 _LOCK = threading.Lock()
 _REFRESHERS: dict[str, tuple[TokenRefresher, Path]] = {}
+_logger = logging.getLogger(__name__)
 
 
 class TokenRefresher(token_refresh.TokenRefresher):
@@ -57,7 +58,7 @@ class TokenRefresher(token_refresh.TokenRefresher):
         tmp.replace(self._file)
 
     def _warn(self, e: BaseException) -> None:
-        print(t("docker.token_refresh_failed", error=token_refresh.describe_error(e)), file=sys.stderr)
+        _logger.warning("%s", t("docker.token_refresh_failed", error=token_refresh.describe_error(e)))
 
 
 class DockerRuntime:

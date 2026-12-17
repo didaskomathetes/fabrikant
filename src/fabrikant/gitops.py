@@ -1,16 +1,16 @@
-"""Git-Worktrees + GitHub-API + generischer HTTP-POST (fetch, worktree, Token, REST)."""
+"""Git worktrees + GitHub API + generic HTTP POST (fetch, worktree, token, REST)."""
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -59,6 +59,7 @@ DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detach
 ORIGIN = "origin"  # the remote every worktree fetches from and pushes to
 # `ls-remote --exit-code`: 0 = ref found, 2 = no matching ref (anything else is a failure)
 LS_REMOTE_OK_CODES = (0, 2)
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -117,7 +118,7 @@ def token_env_file() -> Path:
 
 
 def commit_via() -> str:
-    """Commit-Weg: Projekt (`commit_via`) → Env FABRIKANT_COMMIT_VIA (Subprozesse) → `git`."""
+    """Commit path: project (`commit_via`) → env FABRIKANT_COMMIT_VIA (subprocesses) → `git`."""
     return _current().commit_via or os.environ.get(COMMIT_VIA_VAR, "").strip() or COMMIT_VIA_GIT
 
 
@@ -143,7 +144,7 @@ def token_overrides() -> dict[str, str]:
     if dev:
         overrides[GH_CLI_TOKEN_VAR] = overrides[GH_TOKEN_ENV["dev"]] = dev
     else:
-        print(t("gitops.fabrikant_warning_missing_in", v1=GH_TOKEN_ENV["dev"], v2=token_env_file()), file=sys.stderr)
+        _logger.warning("%s", t("gitops.fabrikant_warning_missing_in", v1=GH_TOKEN_ENV["dev"], v2=token_env_file()))
     return overrides
 
 
@@ -881,7 +882,7 @@ def _gh_dependencies(repo: str, number: int | str, token: str, kind: str = "bloc
 
 
 def _gh_diff(repo: str, pr_number: int, token: str) -> str:
-    """PR-Diff als Text (Accept: application/vnd.github.diff)."""
+    """PR diff as text (Accept: application/vnd.github.diff)."""
     req = urllib.request.Request(
         f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
         method="GET",

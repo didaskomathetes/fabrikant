@@ -1,8 +1,8 @@
-"""KPI-Metriken (src/fabrikant/metrics.py): Prometheus-Textformat + Label-Escaping.
+"""KPI metrics (src/fabrikant/metrics.py): Prometheus text format + label escaping.
 
-Review PR 141: Label-Werte mit Backslash, Anführungszeichen oder
-Zeilenumbruch durften ungültige Samples erzeugen. Diese Tests pinnen das
-Escaping (Exposition-Format-Regeln) und die Grund-Render-Semantik.
+Review PR 141: label values with backslash, quote or
+newline could produce invalid samples. These tests pin the
+escaping (exposition format rules) and the basic render semantics.
 """
 
 import math
@@ -17,7 +17,7 @@ from fabrikant.metrics import Counter, Histogram, _escape_label_value
 
 @pytest.fixture
 def clean_registry():
-    """Isoliert die globale Counter-Registry (Snapshot + Restore)."""
+    """Isolates the global counter registry (snapshot + restore)."""
     saved = list(metrics._counters)
     saved_h = list(metrics._histograms)
     metrics._counters.clear()
@@ -28,11 +28,11 @@ def clean_registry():
 
 
 def test_escape_label_value_backslash_quote_newline():
-    # Reihenfolge: erst Backslash, dann Anführungszeichen, dann Zeilenumbruch.
+    # Order: backslash first, then quote, then newline.
     assert _escape_label_value("a\\b") == "a\\\\b"
     assert _escape_label_value('a"b') == 'a\\"b'
     assert _escape_label_value("a\nb") == "a\\nb"
-    # Kombination: Backslash vor Anführungszeichen wird korrekt doppelt.
+    # Combination: a backslash before a quote is correctly doubled.
     assert _escape_label_value('a\\"b') == 'a\\\\\\"b'
     assert _escape_label_value("") == ""
     assert _escape_label_value("plain") == "plain"
@@ -43,11 +43,11 @@ def test_render_escapes_label_values():
     c.inc(tier="t\\1", reason='r"2')
     c.inc(tier="t3", reason="r\n4")
     out = c.render()
-    # Ungeschützte Sonderzeichen dürfen nicht mehr im Sample stehen.
+    # Unescaped special characters must no longer appear in the sample.
     assert 'tier="t\\\\1"' in out
     assert 'reason="r\\"2"' in out
     assert 'reason="r\\n4"' in out
-    # Jedes Sample ist eine eigene Zeile (kein rohes Zeilenumbruch im Wert).
+    # Every sample is its own line (no raw newline in the value).
     sample_lines = [ln for ln in out.splitlines() if ln.startswith("m_total{")]
     assert len(sample_lines) == 2
     for ln in sample_lines:
@@ -63,17 +63,17 @@ def test_render_plain_values_unchanged():
 
 
 def test_inc_rejects_negative_amount():
-    """Prometheus-Counter sind monoton: negative Werte werden abgelehnt."""
+    """Prometheus counters are monotonic: negative values are rejected."""
     c = Counter("m_total", "help", ["tier"])
     c.inc(tier="fast")
     with pytest.raises(ValueError):
         c.inc(-1, tier="fast")
-    # Ablehnung verändert den Wert nicht.
+    # The rejection does not change the value.
     assert c.value(tier="fast") == 1.0
 
 
 def test_inc_rejects_nan_and_inf():
-    """NaN/inf würden ungültige Samples exportieren — werden abgelehnt."""
+    """NaN/inf would export invalid samples — they are rejected."""
     c = Counter("m_total", "help", ["tier"])
     for bad in (math.nan, math.inf, -math.inf):
         with pytest.raises(ValueError):
@@ -82,27 +82,27 @@ def test_inc_rejects_nan_and_inf():
 
 
 def test_multiple_label_combinations():
-    """Jede Label-Kombination ist eine eigene Zeitreihe."""
+    """Every label combination is its own time series."""
     c = Counter("m_total", "help", ["tier", "reason"])
     c.inc(tier="fast", reason="timeout")
     c.inc(tier="fast", reason="timeout")
     c.inc(tier="slow", reason="crash")
     assert c.value(tier="fast", reason="timeout") == 2.0
     assert c.value(tier="slow", reason="crash") == 1.0
-    # Unbelegte Kombination bleibt 0.0.
+    # An unused combination stays 0.0.
     assert c.value(tier="fast", reason="crash") == 0.0
 
 
 def test_missing_labels_treated_as_empty():
-    """Fehlende Labels werden zu leeren Strings (stabile Keys)."""
+    """Missing labels become empty strings (stable keys)."""
     c = Counter("m_total", "help", ["tier", "reason"])
-    c.inc(tier="fast")  # `reason` fehlt → ""
+    c.inc(tier="fast")  # `reason` missing → ""
     assert c.value(tier="fast", reason="") == 1.0
     assert c.value(tier="fast") == 1.0
 
 
 def test_concurrent_inc():
-    """Parallele inc()s dürfen keine Inkremente verlieren (Lock pro Counter)."""
+    """Parallel inc()s must not lose increments (lock per counter)."""
     c = Counter("m_total", "help", ["tier"])
     per_thread, threads_n = 1000, 8
 
@@ -128,45 +128,45 @@ def test_register_returns_counter_and_renders(clean_registry):
 
 
 def test_render_empty_registry(clean_registry):
-    """Ohne Counter liefert render() nur den trennenden Zeilenumbruch."""
+    """With no counters, render() yields only the separating newline."""
     assert clean_registry.render() == "\n"
 
 
 def test_register_duplicate_name_rejected(clean_registry):
-    """Doppelte Registrierung desselben Namens erzeugt doppelte Samples — abgelehnt."""
+    """Registering the same name twice would create duplicate samples — rejected."""
     c = Counter("m_total", "help", ["tier"])
     clean_registry.register(c)
     with pytest.raises(ValueError):
         clean_registry.register(Counter("m_total", "help", ["tier"]))
-    # Der erste Counter bleibt der einzige im Export.
+    # The first counter remains the only one in the export.
     c.inc(tier="fast")
     out = clean_registry.render()
     assert out.count('m_total{tier="fast"} 1.0') == 1
 
 
 def test_counter_rejects_invalid_names():
-    """Ungültige Metriknamen würden den Text-Export ungültig machen — abgelehnt."""
+    """Invalid metric names would make the text export invalid — rejected."""
     for bad in ("", "123abc", "abc-def", "abc def", "abc.def", "äbc"):
         with pytest.raises(ValueError):
             Counter(bad, "help", ["tier"])
 
 
 def test_counter_accepts_valid_names():
-    """Gültige Prometheus-Namen (inkl. ':' und '_') werden akzeptiert."""
+    """Valid Prometheus names (incl. ':' and '_') are accepted."""
     for good in ("m_total", "fabrikant_reaped_runs_total", "job:metric:name", "_leading", "A1_b2"):
-        Counter(good, "help", ["tier"])  # darf nicht werfen
+        Counter(good, "help", ["tier"])  # must not raise
 
 
 def test_counter_rejects_help_with_newline():
-    """HELP mit Zeilenumbruch bricht das Exposition-Format — abgelehnt."""
+    """HELP with a newline breaks the exposition format — rejected."""
     with pytest.raises(ValueError):
-        Counter("m_total", "zeile1\nzeile2", ["tier"])
-    # Einzeiliger HELP ist erlaubt.
-    Counter("m_total", "zeile1 zeile2", ["tier"])
+        Counter("m_total", "line1\nline2", ["tier"])
+    # Single-line HELP is allowed.
+    Counter("m_total", "line1 line2", ["tier"])
 
 
 def test_counter_rejects_name_with_trailing_newline():
-    """`$` matcht vor abschließendem Newline — der Randfall muss abgelehnt werden."""
+    """`$` matches before a trailing newline — this edge case must be rejected."""
     with pytest.raises(ValueError):
         Counter("valid\n", "help", ["tier"])
     with pytest.raises(ValueError):
@@ -174,27 +174,27 @@ def test_counter_rejects_name_with_trailing_newline():
 
 
 def test_counter_rejects_invalid_label_names():
-    """Ungültige Label-Namen erzeugen ungültige Samples — abgelehnt."""
+    """Invalid label names produce invalid samples — rejected."""
     for bad in ("", "1abc", "a-b", "a b", "a.b", "a:b", "äbc"):
         with pytest.raises(ValueError):
             Counter("m_total", "help", [bad])
 
 
 def test_counter_rejects_duplicate_labels():
-    """Doppelte Label-Namen erzeugen mehrdeutige Samples — abgelehnt."""
+    """Duplicate label names produce ambiguous samples — rejected."""
     with pytest.raises(ValueError):
         Counter("m_total", "help", ["tier", "tier"])
-    # Gleiche Namen in anderer Reihenfolge sind ebenfalls Duplikate.
+    # The same names in a different order are duplicates too.
     with pytest.raises(ValueError):
         Counter("m_total", "help", ["tier", "reason", "tier"])
 
 
 def test_render_escapes_help_backslash():
-    """HELP-Backslash wird gemäß Expositionsformat escaped (\\ → \\\\)."""
+    """HELP backslash is escaped per the exposition format (\\ → \\\\)."""
     c = Counter("m_total", "help with \\ backslash", ["tier"])
     out = c.render()
     assert "# HELP m_total help with \\\\ backslash" in out
-    # Kein roher Backslash im HELP.
+    # No raw backslash in the HELP.
     assert "# HELP m_total help with \\ backslash" not in out
 
 
@@ -212,7 +212,7 @@ def test_histogram_render_buckets_sum_count():
     assert 'h_seconds_bucket{step="a",le="+Inf"} 3' in out
     assert 'h_seconds_sum{step="a"} 102.5' in out
     assert 'h_seconds_count{step="a"} 3' in out
-    # Label-Kombinationen sind getrennte Zeitreihen.
+    # Label combinations are separate time series.
     h.observe(0.25, step="b")
     assert 'h_seconds_count{step="b"} 1' in h.render()
 
@@ -238,7 +238,7 @@ def test_histogram_rejects_bad_values():
     for bad in (-1.0, math.nan, math.inf, -math.inf):
         with pytest.raises(ValueError):
             h.observe(bad, step="a")
-    assert "h_seconds_count" not in h.render()  # abgelehnter Wert hinterlässt keine Reihe
+    assert "h_seconds_count" not in h.render()  # a rejected value leaves no series behind
 
 
 def test_histogram_validates_like_counter():
@@ -303,7 +303,7 @@ def test_register_histogram_renders_and_rejects_duplicates(clean_registry):
     assert 'h_seconds_count{step="a"} 1' in out
     with pytest.raises(ValueError):
         clean_registry.register_histogram(Histogram("h_seconds", "help", []))
-    # Ein Counter gleichen Namens ist ebenfalls ein Duplikat — in beide Richtungen.
+    # A counter with the same name is also a duplicate — in both directions.
     with pytest.raises(ValueError):
         clean_registry.register(Counter("h_seconds", "help", []))
     clean_registry.register(Counter("dup_total", "help", []))
@@ -315,7 +315,7 @@ def test_agent_metric_helpers():
     kw = dict(backend="metrics-test-backend", model="metrics-test-model")
     before = metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="ä-test-tool", **kw)
     metrics.record_agent_tool_call(kw["backend"], kw["model"], "ä-test-tool")
-    metrics.record_agent_tool_call(kw["backend"], kw["model"], "")  # leer → "tool"
+    metrics.record_agent_tool_call(kw["backend"], kw["model"], "")  # empty → "tool"
     assert metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="ä-test-tool", **kw) == before + 1
     assert metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="tool", **kw) >= 1
 
@@ -327,7 +327,7 @@ def test_agent_metric_helpers():
     assert count() > rendered_before.count("metrics-test-model")
     after_valid = metrics.AGENT_TIME_TO_FIRST_TOKEN_SECONDS.render()
     for bad in (-1.0, math.nan, math.inf):
-        metrics.observe_agent_time_to_first_token(kw["backend"], kw["model"], bad)  # wird verworfen, nie geworfen
+        metrics.observe_agent_time_to_first_token(kw["backend"], kw["model"], bad)  # is discarded, never raised
     assert metrics.AGENT_TIME_TO_FIRST_TOKEN_SECONDS.render() == after_valid
 
 
@@ -340,7 +340,7 @@ def test_tool_name_extraction():
     assert _tool_name({"name": "edit"}) == "edit"
     assert _tool_name({"call": {"name": "grep"}, "tool": "x"}) == "grep"
     assert _tool_name({"call": {"tool": "ls"}}) == "ls"
-    assert _tool_name({"call": "kein-dict"}) == "tool"
+    assert _tool_name({"call": "not-a-dict"}) == "tool"
     assert _tool_name({"other": 1}) == "tool"
     assert _tool_name(None) == "tool"
     assert _tool_name(42) == "tool"

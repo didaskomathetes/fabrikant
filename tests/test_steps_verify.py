@@ -1,6 +1,6 @@
-"""Steps: verify (Check-Liste-Semantik, Issue #13).
+"""Steps: verify (checklist semantics, issue #13).
 
-Läuft über den echten Engine-Dispatch, damit Sub-Checks (shell) real ausgeführt werden.
+Runs through the real engine dispatch so sub-checks (shell) really execute.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from fabrikant.engine import _dispatch_step
 
 @pytest.fixture
 def clean_llm(monkeypatch, tmp_path):
-    """Isoliert LLM-Env + Persistenz; konfiguriert einen Dummy-Provider."""
+    """Isolates LLM env + persistence; configures a dummy provider."""
     import os
 
     for k in list(os.environ):
@@ -85,7 +85,7 @@ def test_one_red_fails_with_name(tmp_path):
     )
     assert res["ok"] is False
     assert "bad" in res["summary"]
-    # alle Checks wurden durchlaufen (Checkliste, kein Fail-Fast)
+    # all checks ran through (checklist, no fail-fast)
     assert len(res["verify"]) == 3
     by_name = {c["name"]: c for c in res["verify"]}
     assert by_name["good"]["ok"] is True
@@ -136,7 +136,7 @@ def test_invalid_check_def_fails(tmp_path):
 
 # ---------------------------------------------------------------- Engine-Level
 def test_failed_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
-    """Auch bei status=fail muss der 'verify'-Key mit Pro-Check-Daten im Record stehen."""
+    """Even with status=fail, the 'verify' key with per-check data must be in the record."""
     root = tmp_path / "proj"
     root.mkdir()
     (projects_dir / "tverifyfail.fabrikant.yaml").write_text(
@@ -151,7 +151,7 @@ def test_failed_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
 
 
 def test_verify_with_llm_subcheck(clean_llm, monkeypatch, runs_dir, projects_dir, tmp_path):
-    """llm-Sub-Check (der spätere LLM-Judge-Pfad) läuft über verify korrekt durch."""
+    """llm sub-check (the later LLM-judge path) runs correctly through verify."""
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
@@ -172,53 +172,51 @@ def test_verify_with_llm_subcheck(clean_llm, monkeypatch, runs_dir, projects_dir
     assert v["verify"][0]["name"] == "judge"
 
 
-# ---------------------------------------------------------------- Fehlerklasse (ADR 0035)
+# ---------------------------------------------------------------- Failure class (ADR 0035)
 def test_red_check_without_cause_is_outcome(tmp_path):
     step = {"checks": [{"name": "ac1", "type": "shell", "cmd": "exit 1"}]}
     assert _dispatch_step(_ctx(tmp_path), step | {"type": "verify"}, lambda m: None)["failure_kind"] == "outcome"
 
 
 def test_red_check_with_known_cause_keeps_it(tmp_path):
-    step = {"type": "verify", "checks": [{"name": "ac1", "type": "shell", "cmd": "gibt-es-nicht-xyz"}]}
+    step = {"type": "verify", "checks": [{"name": "ac1", "type": "shell", "cmd": "does-not-exist-xyz"}]}
     assert _dispatch_step(_ctx(tmp_path), step, lambda m: None)["failure_kind"] == "environment"
 
 
 def test_invalid_check_is_environment(tmp_path):
-    step = {"type": "verify", "checks": [{"name": "kaputt"}]}
+    step = {"type": "verify", "checks": [{"name": "broken"}]}
     assert _dispatch_step(_ctx(tmp_path), step, lambda m: None)["failure_kind"] == "environment"
 
 
 def test_unclassified_exception_stays_unknown(tmp_path, monkeypatch):
-    """Eine Exception ohne Klasse (Timeout, Bug) ist kein unerfülltes Kriterium (ADR 0035 Nr. 4)."""
+    """An exception without a class (timeout, bug) is not an unmet criterion (ADR 0035 no. 4)."""
 
     def boom(*_a, **_k):
         raise subprocess.TimeoutExpired("sh", 1)
 
     monkeypatch.setattr("fabrikant.engine._step_shell", boom)
-    step = {"type": "verify", "checks": [{"name": "hängt", "type": "shell", "cmd": "sleep 9"}]}
+    step = {"type": "verify", "checks": [{"name": "hangs", "type": "shell", "cmd": "sleep 9"}]}
     assert _dispatch_step(_ctx(tmp_path), step, lambda m: None)["failure_kind"] == "unknown"
 
 
 def test_interrupted_check_is_classified(tmp_path, monkeypatch):
-    """Jede FailureKind hat einen Rang — ein abgebrochener Check lässt verify nicht selbst scheitern."""
+    """Every FailureKind has a rank — an aborted check does not make verify itself fail."""
     from fabrikant.failures import failed
     from fabrikant.runmodel import FailureKind
     from fabrikant.steps import verify
 
     assert set(verify._KIND_PRIORITY) == set(FailureKind)
-    monkeypatch.setattr(
-        "fabrikant.engine._step_shell", lambda *_a, **_k: failed("abgebrochen", FailureKind.INTERRUPTED)
-    )
+    monkeypatch.setattr("fabrikant.engine._step_shell", lambda *_a, **_k: failed("aborted", FailureKind.INTERRUPTED))
     checks = [{"name": "ac1", "type": "shell", "cmd": "exit 1"}]
     res = _dispatch_step(_ctx(tmp_path), {"type": "verify", "checks": checks}, lambda m: None)
     assert res["failure_kind"] == "interrupted"
 
 
 def test_environment_check_outranks_outcome(tmp_path):
-    """Rote Kriterien verdecken nicht, dass ein Check gar nicht laufen konnte (braucht einen Menschen)."""
+    """Red criteria must not mask that a check could not run at all (needs a human)."""
     checks = [
         {"name": "ac1", "type": "shell", "cmd": "exit 1"},
-        {"name": "ac2", "type": "shell", "cmd": "gibt-es-nicht-xyz"},
+        {"name": "ac2", "type": "shell", "cmd": "does-not-exist-xyz"},
     ]
     res = _dispatch_step(_ctx(tmp_path), {"type": "verify", "checks": checks}, lambda m: None)
     assert res["failure_kind"] == "environment"

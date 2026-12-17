@@ -1,4 +1,4 @@
-"""OneShotCliBackend: Pipe-Mechanik gegen einen ECHTEN Subprozess (kein Fake)."""
+"""OneShotCliBackend: pipe mechanics against a REAL subprocess (no fake)."""
 
 import io
 import shutil
@@ -20,14 +20,14 @@ from fabrikant.execution.exchange import ExchangeExecution
 from fabrikant.execution.port import DIAGNOSTICS_MARKER
 from fabrikant.runmodel import FailureKind
 
-# Deutlich größer als der Linux-Pipe-Puffer (64 KiB).
+# Much larger than the Linux pipe buffer (64 KiB).
 _BIG_OUTPUT_BYTES = 1_000_000
 _MARKER = "END-OF-STREAM"
 _POLL_DEADLINE_S = 20.0
 
 
 class _EchoBackend(OneShotCliBackend):
-    """Kind schreibt viel stdout + stderr und beendet sich dann."""
+    """Child writes lots of stdout + stderr and then exits."""
 
     name = "echo"
 
@@ -47,10 +47,10 @@ class _EchoBackend(OneShotCliBackend):
 
 
 def test_large_output_does_not_block_child_and_is_complete(tmp_path):
-    """Regression (issue #153): stdout wurde erst nach Prozessende gelesen →
-    Pipe voll, CLI blockiert beim Schreiben (copilot verwirft dann beim
-    Shutdown den Rest inkl. `result`-Event). Der Drain-Thread muss das
-    verhindern: Kind terminiert, Output ist vollständig."""
+    """Regression (issue #153): stdout was only read after the process ended →
+    pipe full, CLI blocks on writing (copilot then discards the rest incl. the
+    `result` event on shutdown). The drain thread must prevent that: the child
+    terminates, output is complete."""
     be = _EchoBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
@@ -66,7 +66,7 @@ def test_large_output_does_not_block_child_and_is_complete(tmp_path):
 
 
 class _EnvBackend(_EchoBackend):
-    """Kind gibt zwei Env-Variablen aus (prüft extra_env + Basis-Env)."""
+    """Child outputs two env vars (checks extra_env + base env)."""
 
     def _build_cmd(self) -> list[str]:
         script = (
@@ -94,8 +94,8 @@ def test_extra_env_overlays_process_env(tmp_path, monkeypatch):
 
 
 def test_extra_env_overlays_adapter_env(tmp_path, monkeypatch):
-    """ADR 0050: `_env()` liefert ZUSÄTZE (kein `os.environ`-Klon) — der Subprozess
-    sieht Allowlist + Adapter-Zusatz, aber KEINE Host-Secrets."""
+    """ADR 0050: `_env()` returns ADDITIONS (no `os.environ` clone) — the subprocess
+    sees the allowlist + adapter additions, but NO host secrets."""
     monkeypatch.setenv("GITHUB_TOKEN", "host-secret")
 
     class _LeakProbe(_EchoBackend):
@@ -117,8 +117,8 @@ def test_extra_env_overlays_adapter_env(tmp_path, monkeypatch):
 
 
 def test_base_env_is_scrubbed_for_subprocess(tmp_path, monkeypatch):
-    """ADR 0050: Der Subprozess sieht nur die Allowlist — Secrets aus `os.environ`
-    (z. B. GITHUB_TOKEN) landen NICHT in der Agent-Umgebung."""
+    """ADR 0050: The subprocess sees only the allowlist — secrets from `os.environ`
+    (e.g. GITHUB_TOKEN) do NOT land in the agent environment."""
     monkeypatch.setenv("GITHUB_TOKEN", "leak-check")
     monkeypatch.delenv("FABRIKANT_AGENT_ENV_EXTRA", raising=False)
     be = _EnvBackend()
@@ -136,9 +136,9 @@ def _git_repo(path) -> None:
 
 
 def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
-    """ADR 0054: Mit `FABRIKANT_SANDBOX=1` wird der Agent-Befehl in `docker run`
-    gehüllt (Hardening-Flags, git-Austausch statt Worktree-Mount, gescrubte Env als -e-Flags);
-    poll() übernimmt das Ergebnis und räumt den Austausch auf."""
+    """ADR 0054: With `FABRIKANT_SANDBOX=1` the agent command is wrapped in `docker run`
+    (hardening flags, git exchange instead of a worktree mount, scrubbed env as -e flags);
+    poll() takes over the result and cleans up the exchange."""
     import io
 
     from fabrikant import sandbox
@@ -168,7 +168,7 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
 
     from fabrikant.backends import _oneshot
 
-    # Nur das Backend bekommt den Fake — die git-Aufrufe der Sandbox laufen echt.
+    # Only the backend gets the fake — the sandbox's git calls run for real.
     fake_subprocess = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in dir(subprocess) if k.isupper()})
     fake_subprocess.Popen = _FakeProc
     monkeypatch.setattr(_oneshot, "subprocess", fake_subprocess)
@@ -179,15 +179,15 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
     cmd = captured["cmd"]
     assert cmd[0] == "docker" and cmd[1] == "run"
     assert sandbox.container_name(sid) in cmd
-    assert not any(str(tmp_path) + ":" in arg for arg in cmd)  # kein Worktree-Mount
+    assert not any(str(tmp_path) + ":" in arg for arg in cmd)  # no worktree mount
     assert f"{exchange.in_bundle}:/in/base.bundle:ro" in cmd and exchange.in_bundle.is_file()
     assert "test/img:1" in cmd
-    assert cmd[-1].startswith("import os, sys")  # Agent-Command überlebt die Hülle
-    # gescrubte Env: kein GITHUB_TOKEN; Container-Defaults gewinnen (HOME=/home/agent,
-    # Host-HOME wird gestrippt) — s. ADR 0054
+    assert cmd[-1].startswith("import os, sys")  # agent command survives the wrapping
+    # scrubbed env: no GITHUB_TOKEN; container defaults win (HOME=/home/agent,
+    # host HOME is stripped) — see ADR 0054
     assert "GITHUB_TOKEN" not in " ".join(cmd)
     assert "HOME=/home/agent" in cmd
-    # Prozessende: kein Ergebnis-Bundle → nichts übernommen, Austausch aufgeräumt.
+    # process ended: no result bundle → nothing taken over, exchange cleaned up.
     assert be.poll(sid, str(tmp_path))["status"] == "done"
     assert not exchange.tmpdir.exists() and "execution" not in be._sessions[sid]
 
@@ -285,7 +285,7 @@ def test_rejected_result_keeps_tokens_consumed_so_far(tmp_path):
 
 
 def test_cancel_discards_sandbox_exchange(tmp_path):
-    """Abgebrochener Run: Ergebnis wird nicht übernommen, die Execution wird verworfen (nicht beendet)."""
+    """Cancelled run: the result is not taken over, the execution is discarded (not finished)."""
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
@@ -296,10 +296,10 @@ def test_cancel_discards_sandbox_exchange(tmp_path):
 
 
 def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
-    """cancel() muss den Agent-Container mit `docker rm -f` beenden — ein
-    killpg auf die docker-CLI-Prozessgruppe beendet das laufende Image NICHT
-    (der Agent würde nur vom Prozess-Handle entkoppelt, läuft aber weiter).
-    Maßgeblich ist, ob DIESER Run einen Austausch hat — nicht das aktuelle Env-Flag."""
+    """cancel() must stop the agent container with `docker rm -f` — a killpg on
+    the docker CLI process group does NOT stop the running image (the agent
+    would only be detached from the process handle, but keeps running).
+    What matters is whether THIS run has an exchange — not the current env flag."""
     from fabrikant import sandbox
 
     class _SlowBackend(OneShotCliBackend):
@@ -317,7 +317,7 @@ def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
     be = _SlowBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    time.sleep(0.3)  # Prozess ist alive
+    time.sleep(0.3)  # process is alive
     from fabrikant.execution.docker import DockerRuntime
     from fabrikant.execution.exchange import ExchangeExecution
 
@@ -326,14 +326,14 @@ def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox, "stop_container", lambda session_id: stopped.append(session_id))
     monkeypatch.setattr(sandbox, "discard_exchange", lambda ex, wd: discarded.append(ex))
     marker = cast(sandbox.Exchange, types.SimpleNamespace(session_id=sid))
-    # Run lief in der Sandbox (Env-Flag ist hier aus): eine Docker-Execution mit Austausch.
+    # Run ran in the sandbox (env flag is off here): a Docker execution with an exchange.
     be._sessions[sid]["execution"] = ExchangeExecution(
         exchange=marker, top=str(tmp_path), transport=DockerRuntime(), argv=[], env={}, cwd=str(tmp_path)
     )
     be.cancel(sid, str(tmp_path))
     assert stopped == [sid] and discarded == [marker]
-    assert "execution" not in be._sessions[sid]  # zuerst entfernt: poll() übernimmt nichts mehr
-    # SIGKILL-Wirkung: bis zur Reapung ein Tick
+    assert "execution" not in be._sessions[sid]  # removed first: poll() takes over nothing more
+    # SIGKILL effect: one tick until reaping
     deadline = time.monotonic() + 5.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -353,7 +353,7 @@ def test_cancel_without_sandbox_does_not_touch_docker(monkeypatch, tmp_path):
 
 
 class _CrashBackend(_EchoBackend):
-    """Kind schreibt einen langen Crash-Banner nach stderr und stirbt an SIGSEGV."""
+    """Child writes a long crash banner to stderr and dies from SIGSEGV."""
 
     def _build_cmd(self) -> list[str]:
         script = (
@@ -364,13 +364,13 @@ class _CrashBackend(_EchoBackend):
         return [sys.executable, "-c", script]
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        # wie die echten Adapter: nur der ANFANG von stderr im Text
+        # like the real adapters: only the START of stderr in the text
         return {"status": "done" if returncode == 0 else "failed", "text": err[:300]}
 
 
 def test_failed_result_keeps_exit_code_and_stderr_tail(tmp_path):
-    """Ein Absturz der CLI: `_parse` behält nur den Banner-Anfang, die Ursache steht am Ende von
-    stderr — `poll` liefert Exit-Code und dieses Ende mit (zeilenweise abgeschnitten, begrenzt)."""
+    """A CLI crash: `_parse` keeps only the banner start, the cause is at the end of
+    stderr — `poll` delivers the exit code and that end along (truncated by lines, bounded)."""
     from fabrikant.backends._oneshot import STDERR_TAIL_CHARS
 
     r = _final(_CrashBackend(), tmp_path)
@@ -392,7 +392,7 @@ def test_done_result_has_no_exit_fields(tmp_path):
 def test_tail_short_text_and_no_newline():
     from fabrikant.backends._oneshot import _tail
 
-    assert _tail("kurz\n") == "kurz"
+    assert _tail("short\n") == "short"
     assert _tail("x" * 50, limit=10) == "x" * 10
     assert _tail("a\nbb\nccc", limit=6) == "ccc"
 

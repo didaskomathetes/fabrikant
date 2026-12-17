@@ -1,4 +1,4 @@
-"""procs: Prozessgruppen — Timeout/Shutdown beenden den ganzen Baum (keine Waisen)."""
+"""procs: process groups — timeout/shutdown terminate the whole tree (no orphans)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 
 from fabrikant import procs
 
-# Grandchild im Hintergrund starten, PID ablegen, dann warten (hält die Gruppe am Leben).
+# Start the grandchild in the background, record its PID, then wait (keeps the group alive).
 SPAWN_GRANDCHILD = 'sleep 30 & echo $! > "$PIDFILE"; wait'
 DEATH_WAIT_S = 3.0
 
@@ -30,7 +30,7 @@ def _wait_dead(pid: int) -> bool:
 def _grandchild_pid(pidfile) -> int:
     deadline = time.time() + DEATH_WAIT_S
     while not (pidfile.is_file() and pidfile.read_text().strip()):
-        assert time.time() < deadline, "Grandchild hat keine PID geschrieben"
+        assert time.time() < deadline, "grandchild wrote no PID"
         time.sleep(0.02)
     return int(pidfile.read_text())
 
@@ -38,12 +38,12 @@ def _grandchild_pid(pidfile) -> int:
 def test_run_group_returns_output_and_code():
     p = procs.run_group(["sh", "-c", "echo out; echo err >&2; exit 3"], timeout=10)
     assert (p.returncode, p.stdout, p.stderr) == (3, "out\n", "err\n")
-    assert not procs._live  # nach Ende nicht mehr vorgemerkt
+    assert not procs._live  # no longer registered after exit
 
 
 @pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_run_group_timeout_kills_grandchildren(tmp_path):
-    """Regression: subprocess.run tötete nur `sh`; der eigentliche Befehl lief weiter."""
+    """Regression: subprocess.run killed only `sh`; the actual command kept running."""
     pidfile = tmp_path / "pid"
     env = {**os.environ, "PIDFILE": str(pidfile)}
     t0 = time.time()
@@ -60,7 +60,7 @@ def test_kill_all_kills_tracked_groups():
     try:
         assert procs.kill_all() == 1
         assert proc.wait(timeout=DEATH_WAIT_S) != 0
-        assert procs.kill_all() == 0  # Registry ist danach leer
+        assert procs.kill_all() == 0  # registry is empty afterwards
     finally:
         procs.untrack(proc)
         if proc.poll() is None:
@@ -77,4 +77,4 @@ def test_kill_all_skips_finished():
 def test_kill_group_tolerates_gone_process():
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()
-    procs.kill_group(proc)  # kein Fehler, obwohl die Gruppe weg ist
+    procs.kill_group(proc)  # no error, although the group is gone

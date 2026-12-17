@@ -76,6 +76,23 @@ class RunLauncher(Protocol):
         """Substrate observability (see :class:`LauncherStatus`)."""
         ...
 
+    def register_run(self, run_id: str, stop: Callable[[], None]) -> None:
+        """Register the stop callback of an active run (ADR 0098).
+
+        In-process: kept in a map and called by :meth:`stop`. Remote substrates may ignore it
+        and stop the job/pod by ``run_id`` in :meth:`stop`."""
+        ...
+
+    def unregister_run(self, run_id: str) -> None:
+        """Forget the stop callback of a run that ended (ADR 0098)."""
+        ...
+
+    def stop(self, run_id: str) -> bool:
+        """Stop the execution of a run (ADR 0098), idempotent; whether something was active.
+
+        In-process: invokes the registered stop callback (sets the run's cancel token)."""
+        ...
+
     def shutdown(self, timeout: float = ...) -> bool:
         """Drain the substrate (server end): refuse new system-lane work, drop
         the queued (not yet started) system-lane work and wait up to ``timeout`` s

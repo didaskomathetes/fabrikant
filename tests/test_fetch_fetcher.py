@@ -1,4 +1,4 @@
-"""Tests für den Fetcher (ADR 0060 §1): SSRF, Auto-Freigabe, Ledger, End-to-End.
+"""Tests for the fetcher (ADR 0060 §1): SSRF, auto-approval, ledger, end-to-end.
 
 No real network access: ``Fetcher._http_get`` is monkeypatched per test, and the test domain's
 DNS lookup (done by the SSRF guard before any request) is stubbed for the whole module.
@@ -45,7 +45,7 @@ def _mk(approved_domains=(), approved_urls=(), out_dir=None, ledger=None):
 
 
 def test_not_approved_is_not_fetched(tmp_path):
-    f = _mk()  # keine Freigaben
+    f = _mk()  # no approvals
     res = f.fetch("https://evil.example/page")
     assert res.status == "not_fetched"
     assert res.reason
@@ -62,7 +62,7 @@ def test_approved_domain_fetches_clean(tmp_path, monkeypatch):
     assert res.source_path.parent.name == "sources"
     text = res.source_path.read_text(encoding="utf-8")
     assert "A normal page." in text
-    assert "UNTRUSTED" in text  # Header-Markierung
+    assert "UNTRUSTED" in text  # header marking
 
 
 def test_subdomain_matches_approved_domain():
@@ -91,7 +91,7 @@ def test_quarantined_on_injection_override(tmp_path, monkeypatch):
 
 
 def test_ssrf_blocked_loopback(tmp_path, monkeypatch):
-    # Host auflösung liefert Loopback → muss blockiert werden.
+    # Host resolution returns loopback → must be blocked.
     def fake_getaddrinfo(host, port, *a, **k):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
 
@@ -137,7 +137,7 @@ def test_ledger_written(tmp_path, monkeypatch):
 
 
 def test_redirect_to_blocked_target_raises():
-    # Ein Redirect auf eine blockierte URL muss abgefangen werden.
+    # A redirect to a blocked URL must be intercepted.
     handler = _SafeRedirectHandler()
     import http.client
     import io

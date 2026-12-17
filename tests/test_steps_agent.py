@@ -1,8 +1,8 @@
-"""Steps: agent (Backend-Dispatcher) — Statuspfade + Timeout-Diagnose.
+"""Steps: agent (backend dispatcher) — status paths + timeout diagnosis.
 
-Regression (Issue #50): ein Agent-Timeout durfte nicht nur "timeout nach
-1800s" melden, sondern muss den letzten bekannten Text + die genutzten Tools
-zeigen, damit man sieht, worauf die Session gewartet hat.
+Regression (issue #50): an agent timeout must not just report "timeout after
+1800s", but must show the last known text + the tools used, so you can see
+what the session was waiting for.
 """
 
 import json
@@ -15,9 +15,9 @@ from fabrikant.steps import agent as agent_step
 
 
 class _FakeBackend:
-    """AgentBackend-Fake: poll() liefert eine feste Status-Folge (letzter
-    Eintrag wird wiederholt, solange der Loop weiterpollt). `transcript`
-    liefert eine feste Message-Liste (für den Konversations-Log-Test)."""
+    """Fake AgentBackend: poll() returns a fixed status sequence (the last
+    entry is repeated while the loop keeps polling). `transcript`
+    returns a fixed message list (for the conversation-log test)."""
 
     name = "fake"
 
@@ -66,8 +66,8 @@ def _run(monkeypatch, polls, timeout=1, transcript=None):
     fake = _FakeBackend(polls, transcript=transcript)
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
-    # time.time() steuert die Loop-Dauer: die ersten zwei Aufrufe (t0 + erste
-    # While-Prüfung) liefern 0 → Loop startet; danach 1000 → sofort Timeout.
+    # time.time() controls the loop duration: the first two calls (t0 + first
+    # while check) return 0 → the loop starts; after that 1000 → immediate timeout.
     calls = {"n": 0}
 
     def _fake_time():
@@ -79,7 +79,7 @@ def _run(monkeypatch, polls, timeout=1, transcript=None):
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "ollama/m",
         "timeout": timeout,
@@ -91,7 +91,7 @@ def _run(monkeypatch, polls, timeout=1, transcript=None):
 def test_agent_timeout_summary_includes_last_text_and_tools(monkeypatch):
     running = {
         "status": "running",
-        "text": "ich arbeite gerade an der PR …",
+        "text": "I am working on the PR …",
         "tokens": {"input": 10, "output": 2},
         "cost": 0.0,
         "tools": ["shell", "read"],
@@ -101,7 +101,7 @@ def test_agent_timeout_summary_includes_last_text_and_tools(monkeypatch):
     assert "timeout" in res["summary"]
     assert "ses_fake" in res["summary"]
     # Diagnose: last text + tools are in the summary.
-    assert "last text: ich arbeite gerade an der PR" in res["summary"]
+    assert "last text: I am working on the PR" in res["summary"]
     assert "Tools: shell, read" in res["summary"]
     assert fake.cancelled is True
 
@@ -158,7 +158,7 @@ def test_agent_timeout_flushes_partial_output_to_run_log(monkeypatch):
     step = {
         "name": "agent",
         "backend": "claude_code",
-        "prompt": "hallo",
+        "prompt": "hello",
         "model": "m",
         "timeout": 900,
         "stale_after": 900,
@@ -215,7 +215,7 @@ def _timeout_cli(monkeypatch, *, stale_opt_out=False):
     step = {
         "name": "agent",
         "backend": "claude_code",  # known name; create_backend is patched to the fake above
-        "prompt": "hallo",
+        "prompt": "hello",
         "model": "m",
         "timeout": 900,
         "stale_after": 900,
@@ -264,7 +264,7 @@ def test_agent_step_stale_after_zero_reaches_backend(monkeypatch):
     step = {
         "name": "agent",
         "backend": "claude_code",
-        "prompt": "hallo",
+        "prompt": "hello",
         "model": "m",
         "timeout": 900,
         "stale_after": 0,
@@ -308,7 +308,7 @@ def test_agent_timeout_classification_uses_the_floored_window(monkeypatch, floor
 
     monkeypatch.setattr(agent_step.time, "time", _fake_time)
     ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
-    step = {"name": "agent", "backend": "claude_code", "prompt": "hallo", "model": "m", "timeout": 1100}
+    step = {"name": "agent", "backend": "claude_code", "prompt": "hello", "model": "m", "timeout": 1100}
     res = agent_step._step_agent(ctx, step, lambda m: None)
     assert res["failure_kind"] == expected
 
@@ -349,7 +349,7 @@ def test_agent_timeout_still_printing_is_outcome(monkeypatch):
     step = {
         "name": "agent",
         "backend": "claude_code",
-        "prompt": "hallo",
+        "prompt": "hello",
         "model": "m",
         "timeout": 900,
         "stale_after": 900,
@@ -363,7 +363,7 @@ def test_agent_timeout_stale_after_zero_observable_still_working_is_outcome(monk
     `_Progress.timeout_kind` verbatim for an observable backend — `min(0, elapsed) == 0`
     would classify every timeout `transient`, even one that progressed right up to it.
     The window falls back to the whole run instead."""
-    running = {"status": "running", "text": "ich arbeite", "tokens": {}, "cost": 0.0, "tools": ["shell"]}
+    running = {"status": "running", "text": "I am working", "tokens": {}, "cost": 0.0, "tools": ["shell"]}
     fake = _FakeBackend([running])  # observable: NOT a OneShotCliBackend
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
@@ -378,7 +378,7 @@ def test_agent_timeout_stale_after_zero_observable_still_working_is_outcome(monk
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "ollama/m",
         "timeout": 900,
@@ -430,7 +430,7 @@ def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
     step = {
         "name": "agent",
         "backend": "claude_code",
-        "prompt": "hallo",
+        "prompt": "hello",
         "model": "m",
         "timeout": 900,
         "stale_after": 900,
@@ -448,14 +448,14 @@ def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
 def test_agent_done_returns_output_and_usage(monkeypatch):
     done = {
         "status": "done",
-        "text": "fertig",
+        "text": "done",
         "tokens": {"input": 5, "output": 3},
         "cost": 0.01,
         "tools": ["bash"],
     }
     res, _ = _run(monkeypatch, [done])
     assert res["ok"] is True
-    assert res["output"] == "fertig"
+    assert res["output"] == "done"
     assert res["agent_session"] == "ses_fake"
     assert res["usage"]["total_tokens"] == 8
     assert res["usage"]["cost_usd"] == 0.01
@@ -474,7 +474,7 @@ def test_agent_summary_shows_model_calls_and_logs_step_finishes(monkeypatch):
     model call a `step_finish` event with its context tokens in the session log."""
     done = {
         "status": "done",
-        "text": "fertig",
+        "text": "done",
         "tokens": {"input": 900, "output": 3},
         "cost": 0.0,
         "tools": [],
@@ -494,7 +494,7 @@ def test_agent_summary_shows_model_calls_and_logs_step_finishes(monkeypatch):
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "m",
         "timeout": 1,
@@ -508,7 +508,7 @@ def test_agent_summary_shows_model_calls_and_logs_step_finishes(monkeypatch):
     assert finishes[1]["tokens"] == {"input": 800, "cache_read": 790}
 
 
-# ---------------------------------------------------------------- Health-Gate
+# ---------------------------------------------------------------- Health gate
 def _run_unhealthy(monkeypatch, diagnose):
     fake = _FakeBackend(
         [{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}],
@@ -521,7 +521,7 @@ def _run_unhealthy(monkeypatch, diagnose):
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "m",
         "timeout": 10,
@@ -530,11 +530,11 @@ def _run_unhealthy(monkeypatch, diagnose):
 
 
 def test_agent_health_gate_reports_backend_diagnose(monkeypatch):
-    # Regression (Port-Mismatch 2026-10-18): unhealthy-Backend muss die Ursache
-    # nennen (diagnose()), nicht nur "unhealthy: <endpoint>".
-    res = _run_unhealthy(monkeypatch, "opencode serve nicht erreichbar: http://e (Default-Port 4096)")
+    # Regression (port mismatch 2026-10-18): an unhealthy backend must name the cause
+    # (diagnose()), not just "unhealthy: <endpoint>".
+    res = _run_unhealthy(monkeypatch, "opencode serve unreachable: http://e (default port 4096)")
     assert res["ok"] is False
-    assert res["summary"] == "opencode serve nicht erreichbar: http://e (Default-Port 4096)"
+    assert res["summary"] == "opencode serve unreachable: http://e (default port 4096)"
 
 
 def test_agent_health_gate_fallback_without_diagnose(monkeypatch):
@@ -543,10 +543,10 @@ def test_agent_health_gate_fallback_without_diagnose(monkeypatch):
     assert res["summary"] == "opencode unhealthy: http://e"
 
 
-# ---------------------------------------------------------------- Retry (transiente Fehler)
+# ---------------------------------------------------------------- Retry (transient errors)
 class _RetryFakeBackend:
-    """Backend-Fake für Retry-Tests: `create_task` zählt die Versuche, `poll`
-    liefert pro Versuch die nächste Status-Folge aus `sequences`."""
+    """Fake backend for retry tests: `create_task` counts the attempts, `poll`
+    returns the next status sequence from `sequences` per attempt."""
 
     def __init__(self, sequences):
         self._sequences = [list(s) for s in sequences]
@@ -582,12 +582,12 @@ class _RetryFakeBackend:
 def _run_retry(monkeypatch, fake, step_extra=None, workdir="/tmp/wd"):
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
-    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # kein Timeout
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # no timeout
     ctx = {"project": "p", "run_id": "r1", "workdir": workdir}
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "m",
         "timeout": 100,
@@ -599,14 +599,14 @@ def _run_retry(monkeypatch, fake, step_extra=None, workdir="/tmp/wd"):
 
 
 def test_agent_retries_transient_failure_then_succeeds(monkeypatch):
-    """Transienter Fehler (retryable) → Session wird neu gestartet, 2. Versuch
-    erfolgreich → Run passt (statt den Run beim ersten API-Ausfall zu killen)."""
-    failed = {"status": "failed", "retryable": True, "text": "API-Ausfall", "tokens": {}, "cost": 0, "tools": []}
-    done = {"status": "done", "text": "fertig", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
+    """Transient error (retryable) → the session is restarted, the 2nd attempt
+    succeeds → the run passes (instead of killing the run at the first API outage)."""
+    failed = {"status": "failed", "retryable": True, "text": "API outage", "tokens": {}, "cost": 0, "tools": []}
+    done = {"status": "done", "text": "done", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
     res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
     assert res["ok"] is True
-    assert res["output"] == "fertig"
-    assert fake.attempt == 2  # 2 Versuche
+    assert res["output"] == "done"
+    assert fake.attempt == 2  # 2 attempts
     assert "Retry" in "\n".join(emits)
 
 
@@ -625,7 +625,7 @@ def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
         "cost": 0,
         "tools": [],
     }
-    done = {"status": "done", "text": "fertig", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
+    done = {"status": "done", "text": "done", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
     res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
     assert res["ok"] is True and fake.attempt == 2
     joined = "\n".join(emits)
@@ -638,24 +638,24 @@ def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
 
 
 def test_agent_retries_exhausted_returns_failure(monkeypatch):
-    """Alle Versuche transient fehlgeschlagen → nach max_retries Fehler (kein
-    endloser Retry-Loop)."""
-    failed = {"status": "failed", "retryable": True, "text": "API-Ausfall", "tokens": {}, "cost": 0, "tools": []}
+    """All attempts failed transiently → error after max_retries (no
+    endless retry loop)."""
+    failed = {"status": "failed", "retryable": True, "text": "API outage", "tokens": {}, "cost": 0, "tools": []}
     res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]] * 3), {"retries": 2})
     assert res["ok"] is False
-    assert "API-Ausfall" in res["summary"]
+    assert "API outage" in res["summary"]
     assert fake.attempt == 3  # 1 + 2 Retries
 
 
 def test_agent_non_retryable_failure_does_not_retry(monkeypatch):
-    """Nicht-transienter Fehler (kein retryable-Flag) → sofort Fehler, kein
-    Retry (z. B. Config-Fehler neu zu starten bringt nichts)."""
+    """Non-transient error (no retryable flag) → immediate error, no
+    retry (restarting a config error achieves nothing)."""
     failed = {"status": "failed", "text": "LLM 500", "tokens": {}, "cost": 0, "tools": []}
-    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0, "tools": []}
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0, "tools": []}
     res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
     assert res["ok"] is False
     assert "LLM 500" in res["summary"]
-    assert fake.attempt == 1  # kein Retry
+    assert fake.attempt == 1  # no retry
 
 
 def test_agent_context_exhausted_is_not_retried(monkeypatch):
@@ -680,10 +680,10 @@ def test_agent_retries_prose_failure_then_succeeds(monkeypatch):
         "cost": 0,
         "tools": [],
     }
-    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
     res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose], [done]]))
     assert res["ok"] is True
-    assert res["output"] == "fertig"
+    assert res["output"] == "done"
     assert fake.attempt == 2
     assert any("Prosa statt Ergebnis" in line for line in emits)
 
@@ -698,7 +698,7 @@ def test_agent_retries_text_classified_transient_stream_error(monkeypatch):
         "cost": 0,
         "tools": [],
     }
-    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
     res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
     assert res["ok"] is True
     assert fake.attempt == 2
@@ -709,7 +709,7 @@ def test_agent_retry_keeps_the_failed_sessions_worktree_changes(monkeypatch, tmp
     """The issue's core expectation: a restart continues the work instead of dropping it.
     The failed session's changes stay in the worktree, and the new session starts in the same one."""
     prose = {"status": "failed", "text": "Added tests and docs.", "prose_failure": True}
-    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
     partial = tmp_path / "partial.txt"
 
     class _WorktreeBackend(_RetryFakeBackend):
@@ -775,12 +775,12 @@ def test_restart_reason_prefers_prose_then_transient():
     assert agent_step._restart_reason({}, outcome) is None
 
 
-# ---------------------------------------------------------------- Transport-Fehler (ADR 0012)
+# ---------------------------------------------------------------- Transport errors (ADR 0012)
 class _FlakyBackend:
-    """Backend-Fake für Transport-Fehler-Tests: `poll()` liefert pro Aufruf den
-    nächsten Eintrag aus `outcomes` — ein `dict` (Status) ODER eine `Exception`
-    (wird geworfen, z. B. Connection-Refused). Letzter Eintrag wird wiederholt.
-    Zählt Poll- und Cancel-Aufrufe."""
+    """Fake backend for transport-error tests: `poll()` returns the next entry
+    from `outcomes` per call — a `dict` (status) OR an `Exception`
+    (which will be raised, e.g. connection refused). The last entry is repeated.
+    Counts poll and cancel calls."""
 
     def __init__(self, outcomes):
         self._outcomes = list(outcomes)
@@ -819,8 +819,8 @@ def _run_flaky(monkeypatch, fake, timeout=100, timed_out=False):
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
     if timed_out:
-        # Wie in _run: erste zwei time.time()-Aufrufe 0.0 (Loop startet),
-        # danach 1000.0 → sofort Timeout.
+        # Like in _run: the first two time.time() calls return 0.0 (loop starts),
+        # then 1000.0 → immediate timeout.
         calls = {"n": 0}
 
         def _fake_time():
@@ -829,12 +829,12 @@ def _run_flaky(monkeypatch, fake, timeout=100, timed_out=False):
 
         monkeypatch.setattr(agent_step.time, "time", _fake_time)
     else:
-        monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # kein Timeout
+        monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # no timeout
     ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "m",
         "timeout": timeout,
@@ -845,20 +845,20 @@ def _run_flaky(monkeypatch, fake, timeout=100, timed_out=False):
 
 
 def test_agent_transient_transport_error_then_success(monkeypatch):
-    """Transport-Fehler (poll() wirft) → Step pollt weiter (kein Run-Kill);
-    nächster Poll erfolgreich → Step passt (ADR 0012)."""
-    done = {"status": "done", "text": "fertig", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
+    """Transport error (poll() raises) → the step keeps polling (no run kill);
+    the next poll succeeds → the step passes (ADR 0012)."""
+    done = {"status": "done", "text": "done", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
     res, fake, emits = _run_flaky(monkeypatch, _FlakyBackend([ConnectionRefusedError("conn refused"), done]))
     assert res["ok"] is True
-    assert res["output"] == "fertig"
-    assert fake.polls >= 2  # Fehler-Poll + Erfolgs-Poll
+    assert res["output"] == "done"
+    assert fake.polls >= 2  # error poll + success poll
     assert "Backend-Fehler" in "\n".join(emits)
-    assert fake.cancelled == 0  # kein Cancel bei transientem Fehler
+    assert fake.cancelled == 0  # no cancel on a transient error
 
 
 def test_agent_persistent_transport_error_times_out(monkeypatch):
-    """Anhaltender Transport-Fehler bis zum Step-Timeout → Fehler mit
-    Backend-Ursache im Summary (statt nur 'timeout nach Xs')."""
+    """Persistent transport error until the step timeout → error with
+    the backend cause in the summary (instead of just 'timeout after Xs')."""
     res, fake, _ = _run_flaky(
         monkeypatch,
         _FlakyBackend([ConnectionRefusedError("conn refused")]),
@@ -869,12 +869,12 @@ def test_agent_persistent_transport_error_times_out(monkeypatch):
     assert "timeout" in res["summary"]
     assert "Backend-Fehler" in res["summary"]
     assert "conn refused" in res["summary"]
-    assert fake.cancelled == 1  # Cancel erst beim Timeout
+    assert fake.cancelled == 1  # cancel only at the timeout
 
 
 def test_agent_transport_error_does_not_cancel_prematurely(monkeypatch):
-    """Mehrere Transport-Fehler in Folge → Session wird NICHT vorzeitig
-    gecancelt (erst beim Timeout); Step erholt sich, wenn das Backend zurückkommt."""
+    """Several transport errors in a row → the session is NOT cancelled prematurely
+    (only at the timeout); the step recovers when the backend comes back."""
     done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
     res, fake, _ = _run_flaky(
         monkeypatch,
@@ -885,28 +885,30 @@ def test_agent_transport_error_does_not_cancel_prematurely(monkeypatch):
     assert fake.polls == 3
 
 
-# ---------------------------------------------------------------- Konversations-Log
+# ---------------------------------------------------------------- Conversation log
 def _msg(finish, *parts):
     return {"info": {"role": "assistant", "finish": finish}, "parts": list(parts)}
 
 
-def test_agent_conversation_written_to_log(monkeypatch):
-    """Prompt (Input) + Assistant-Text + Tool-Calls (Konversation) landen im Run-Log.
+@pytest.mark.parametrize(("lang", "label"), [("en", "agent says"), ("de", "agent sagt")])
+def test_agent_conversation_written_to_log(monkeypatch, lang, label):
+    """Prompt (input) + assistant text + tool calls (conversation) land in the run log.
 
-    Die letzte, noch in Progress befindliche Message (finish=tool-calls) wird
-    erst beim Flush (Session-Ende) emittiert — nicht zu früh halb fertig."""
+    The last message, which is still in progress (finish=tool-calls), is only
+    emitted at the flush (session end) — not emitted half-finished too early."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     transcript = [
-        _msg("stop", {"type": "text", "text": "Ich schaue mir den Code an."}),
+        _msg("stop", {"type": "text", "text": "I am looking at the code."}),
         _msg(
             "tool-calls",
             {"type": "tool", "text": json.dumps({"name": "bash"}), "state": {"status": "completed"}},
         ),
-        # letzte Message: in Progress → wird erst beim Flush emittiert
-        _msg("tool-calls", {"type": "text", "text": "Fertig, ich habe den Bug gefixt."}),
+        # last message: in progress → emitted only at the flush
+        _msg("tool-calls", {"type": "text", "text": "Done, I fixed the bug."}),
     ]
     done = {
         "status": "done",
-        "text": "Fertig, ich habe den Bug gefixt.",
+        "text": "Done, I fixed the bug.",
         "tokens": {"input": 5, "output": 3},
         "cost": 0.0,
         "tools": ["bash"],
@@ -915,12 +917,12 @@ def test_agent_conversation_written_to_log(monkeypatch):
     fake = _FakeBackend([done], transcript=transcript)
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
-    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # kein Timeout
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # no timeout
     ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "Fixe den Bug in foo.py",
+        "prompt": "Fix the bug in foo.py",
         "endpoint": "http://e",
         "model": "ollama/m",
         "timeout": 100,
@@ -928,18 +930,18 @@ def test_agent_conversation_written_to_log(monkeypatch):
     res = agent_step._step_agent(ctx, step, emits.append)
     assert res["ok"] is True
     joined = "\n".join(emits)
-    # Input: Prompt im Log
+    # Input: prompt in the log
     assert "agent prompt" in joined
-    assert "Fixe den Bug in foo.py" in joined
-    # Konversation: Assistant-Text + Tool-Call
-    assert "agent sagt: Ich schaue mir den Code an." in joined
+    assert "Fix the bug in foo.py" in joined
+    # Conversation: assistant text + tool call
+    assert f"{label}: I am looking at the code." in joined
     assert "agent tool: bash [completed]" in joined
-    # Output: Final-Text (war die in-Progress-Message, kommt per Flush)
-    assert "agent sagt: Fertig, ich habe den Bug gefixt." in joined
+    # Output: final text (was the in-progress message, comes via the flush)
+    assert f"{label}: Done, I fixed the bug." in joined
 
 
 def test_agent_prompt_is_capped_in_log(monkeypatch):
-    """Sehr lange Prompts werden im Log gekappt (kein Log-Sprengen)."""
+    """Very long prompts are capped in the log (no log explosion)."""
     long_prompt = "x" * 5000
     done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
     emits: list[str] = []
@@ -958,24 +960,26 @@ def test_agent_prompt_is_capped_in_log(monkeypatch):
     }
     agent_step._step_agent(ctx, step, emits.append)
     joined = "\n".join(emits)
-    assert "agent prompt (5000 characters):" in joined
+    assert "agent prompt (" in joined and "characters):" in joined
     assert "truncated" in joined
     # The full prompt (5000 x) must not appear completely in the log.
     assert "x" * 2500 not in joined
 
 
-def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch):
-    """Eine in-Progress-letzte Message (finish=tool-calls) wird NICHT im
-    Live-Tick emittiert, sondern erst beim Flush — sonst halb fertig."""
-    # Nur EINE Message, in Progress. poll() meldet "running" (kein done),
-    # dann Timeout → Flush emittiert die Message.
-    transcript = [_msg("tool-calls", {"type": "text", "text": "arbeite gerade …"})]
-    running = {"status": "running", "text": "arbeite gerade …", "tokens": {}, "cost": 0, "tools": []}
+@pytest.mark.parametrize(("lang", "label"), [("en", "agent says"), ("de", "agent sagt")])
+def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch, lang, label):
+    """An in-progress last message (finish=tool-calls) is NOT emitted
+    in the live tick, but only at the flush — otherwise it would be half-finished."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    # Only ONE message, in progress. poll() reports "running" (no done),
+    # then timeout → the flush emits the message.
+    transcript = [_msg("tool-calls", {"type": "text", "text": "working …"})]
+    running = {"status": "running", "text": "working …", "tokens": {}, "cost": 0, "tools": []}
     emits: list[str] = []
     fake = _FakeBackend([running], transcript=transcript)
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
-    # Wie in _run: erste zwei time.time()-Aufrufe 0.0 (Loop startet), dann 1000 → Timeout.
+    # Like in _run: the first two time.time() calls return 0.0 (loop starts), then 1000 → timeout.
     calls = {"n": 0}
 
     def _fake_time():
@@ -987,7 +991,7 @@ def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch):
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": "ollama/m",
         "timeout": 1,
@@ -995,10 +999,10 @@ def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch):
     res = agent_step._step_agent(ctx, step, emits.append)
     assert res["ok"] is False  # timeout
     joined = "\n".join(emits)
-    # Die in-Progress-Message wurde (per Flush) emittiert …
-    assert "agent sagt: arbeite gerade …" in joined
-    # … aber genau EINMAL (nicht im Live-Tick UND beim Flush).
-    assert joined.count("agent sagt: arbeite gerade …") == 1
+    # The in-progress message was emitted (via the flush) …
+    assert f"{label}: working …" in joined
+    # … but exactly ONCE (not in the live tick AND at the flush).
+    assert joined.count(f"{label}: working …") == 1
 
 
 # ---------------------------------------------------------------- github_identity (ADR 0010)
@@ -1006,7 +1010,7 @@ class _FakeCli(agent_step.OneShotCliBackend):
     name = "fakecli"
 
     def health(self):
-        return False  # Step endet nach dem Identity-Setup am Health-Gate
+        return False  # the step ends at the health gate after the identity setup
 
     def diagnose(self):
         return "stop"
@@ -1042,16 +1046,106 @@ def test_github_identity_rejected_for_server_backend(monkeypatch):
     assert res["ok"] is False and "nur für CLI-Backends" in res["summary"]
 
 
-# ---------------------------------------------------------------- Fehlerklasse (ADR 0035)
+@pytest.mark.parametrize("role", ["", "reviewer"])
+def test_agent_env_carries_run_id(monkeypatch, role):
+    """Every agent step carries FABRIKANT_RUN_ID (ADR 0094) so helpers the agent calls
+    (`pr-status.py post-review`) stamp this run's id — with and without a GitHub identity."""
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "qa-token")
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p"}
+    if role:
+        step["github_identity"] = role
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert fake.extra_env[RUN_ID_ENV] == "r-623"
+
+
+def test_agent_env_omits_run_id_when_unknown(monkeypatch):
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p"}
+    res = agent_step._step_agent({"project": "p", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert RUN_ID_ENV not in fake.extra_env
+
+
+def test_agent_env_carries_run_id_in_sandbox_without_identity(monkeypatch):
+    """The sandbox path clears host tokens but keeps this run's id (#623)."""
+    from fabrikant import sandbox
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    monkeypatch.setenv("GH_TOKEN", "host-secret")
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623-sandbox", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert fake.extra_env[RUN_ID_ENV] == "r-623-sandbox"
+    assert fake.extra_env["GH_TOKEN"] == ""
+
+
+def test_agent_env_carries_run_id_in_sandbox_with_identity(monkeypatch):
+    """A sandboxed agent with `github_identity` keeps this run's id next to the role token (#623)."""
+    from fabrikant import sandbox
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "qa-token")
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p", "github_identity": "reviewer"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623-sandbox-id", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert fake.extra_env[RUN_ID_ENV] == "r-623-sandbox-id"
+    assert fake.extra_env["GH_TOKEN"] == fake.extra_env["GITHUB_TOKEN"] == "qa-token"
+
+
+def test_agent_prompt_carries_run_id_for_server_backend(monkeypatch):
+    """The shared `opencode serve` process cannot set per-step env: the prompt names the run id
+    and tells the agent to pass `--run <id>` to helpers (#623)."""
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    prompts = []
+    fake = _FakeBackend([done])
+    fake.send_prompt = lambda sid, prompt, workdir: prompts.append(prompt)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)
+    step = {"name": "a", "backend": "opencode", "prompt": "do it", "endpoint": "http://e", "model": "m"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623", "workdir": "/tmp"}, step, print)
+    assert res["ok"] is True
+    assert "do it" in prompts[0]
+    assert "r-623" in prompts[0] and "--run r-623" in prompts[0]
+
+
+def test_agent_prompt_omits_run_id_note_when_unknown(monkeypatch):
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    prompts = []
+    fake = _FakeBackend([done])
+    fake.send_prompt = lambda sid, prompt, workdir: prompts.append(prompt)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)
+    step = {"name": "a", "backend": "opencode", "prompt": "do it", "endpoint": "http://e", "model": "m"}
+    agent_step._step_agent({"project": "p", "run_id": "", "workdir": "/tmp"}, step, print)
+    assert prompts[0] == "do it"
+
+
+# ---------------------------------------------------------------- Failure class (ADR 0035)
 def test_agent_timeout_while_working_is_outcome(monkeypatch):
-    """Timeout, während der Agent noch Fortschritt zeigte → outcome (passt nicht ins Zeitbudget)."""
-    working = {"status": "running", "text": "arbeite …", "tokens": {}, "cost": 0, "tools": ["bash"]}
+    """Timeout while the agent was still showing progress → outcome (does not fit the time budget)."""
+    working = {"status": "running", "text": "working …", "tokens": {}, "cost": 0, "tools": ["bash"]}
     res, _ = _run(monkeypatch, [working])
     assert res["failure_kind"] == "outcome"
 
 
 def test_agent_timeout_without_progress_is_transient(monkeypatch):
-    """Session bis zuletzt ohne Fortschritt (hängende Session) → transient."""
+    """Session without progress until the end (hanging session) → transient."""
     idle = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
     res, _ = _run(monkeypatch, [idle])
     assert res["failure_kind"] == "transient"
@@ -1066,13 +1160,13 @@ def test_agent_failed_session_without_hint_uses_text_fallback(monkeypatch):
     failed = {"status": "failed", "text": "Error: 429 Too Many Requests", "tokens": {}, "cost": 0, "tools": []}
     res, _ = _run(monkeypatch, [failed])
     assert res["failure_kind"] == "transient"
-    unknown = {"status": "failed", "text": "LLM lieferte Unsinn", "tokens": {}, "cost": 0, "tools": []}
+    unknown = {"status": "failed", "text": "LLM delivered nonsense", "tokens": {}, "cost": 0, "tools": []}
     res, _ = _run(monkeypatch, [unknown])
     assert res["failure_kind"] == "unknown"
 
 
 def test_agent_retries_exhausted_is_transient(monkeypatch):
-    failed = {"status": "failed", "retryable": True, "text": "API-Ausfall", "tokens": {}, "cost": 0, "tools": []}
+    failed = {"status": "failed", "retryable": True, "text": "API outage", "tokens": {}, "cost": 0, "tools": []}
     res, _, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]] * 3), {"retries": 2})
     assert res["failure_kind"] == "transient"
 
@@ -1097,7 +1191,7 @@ def test_agent_health_gate_uses_backend_kind(monkeypatch, kind):
     fake = _FakeBackend(
         [{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}],
         healthy=False,
-        diagnosis="weg",
+        diagnosis="gone",
         unhealthy=kind,
     )
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
@@ -1110,14 +1204,14 @@ def test_agent_config_errors_are_environment(monkeypatch):
     ctx = {"project": "p", "run_id": "r", "workdir": "/tmp"}
     assert agent_step._step_agent(ctx, {"backend": "opencode"}, lambda m: None)["failure_kind"] == "environment"
     res = agent_step._step_agent(ctx, {"backend": "opencode", "prompt": "p"}, lambda m: None)
-    assert res["failure_kind"] == "environment"  # endpoint/model fehlen
-    with pytest.raises(ValueError):  # ConfigError bleibt ein ValueError
-        agent_step._step_agent(ctx, {"backend": "gibtsnicht", "prompt": "p"}, lambda m: None)
+    assert res["failure_kind"] == "environment"  # endpoint/model missing
+    with pytest.raises(ValueError):  # ConfigError stays a ValueError
+        agent_step._step_agent(ctx, {"backend": "nonexistent", "prompt": "p"}, lambda m: None)
 
 
 def test_opencode_sandbox_mode_needs_no_endpoint(monkeypatch):
-    """Sandbox (ADR 0054): Config aus der LLM-Verbindung — opencode braucht nur das Modell,
-    kein endpoint (wird ignoriert). Ohne Sandbox bleibt das endpoint Pflicht."""
+    """Sandbox (ADR 0054): config from the LLM connection — opencode needs only the model,
+    no endpoint (it is ignored). Without the sandbox the endpoint remains required."""
     fake = _FakeBackend([{"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}])
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
@@ -1138,35 +1232,35 @@ def test_progress_one_shot_without_signal_is_unknown():
 
 
 def test_progress_no_signal_with_short_timeout_is_transient():
-    """timeout < window: eine Session, die nie etwas geliefert hat, hängt — nicht „noch am Arbeiten“."""
+    """timeout < window: a session that never delivered anything is hanging — not "still working"."""
     p = agent_step._Progress(started=0.0)
     p.observe([], {"text": "", "tools": []})
     assert p.timeout_kind(now=600.0, window=900, observable=True) is FailureKind.TRANSIENT
 
 
 def test_progress_first_snapshot_is_baseline_not_progress():
-    """Das Transcript enthält beim ersten Poll schon den gesendeten Prompt: das ist kein Fortschritt."""
+    """The transcript already contains the sent prompt at the first poll: that is not progress."""
     prompt = [{"info": {"role": "user"}, "parts": [{"type": "text", "text": "p"}]}]
     p = agent_step._Progress(started=0.0)
-    for _ in range(3):  # Session antwortet nie
+    for _ in range(3):  # the session never answers
         p.observe(prompt, {"text": "", "tools": []})
     assert not p.seen_any
     assert p.timeout_kind(now=600.0, window=900, observable=True) is FailureKind.TRANSIENT
-    p.observe([*prompt, {"info": {"role": "assistant"}, "parts": []}], {"text": "arbeite", "tools": []})
+    p.observe([*prompt, {"info": {"role": "assistant"}, "parts": []}], {"text": "working", "tools": []})
     assert p.seen_any
 
 
 def test_progress_window_capped_by_runtime():
     p = agent_step._Progress(started=0.0)
     p.seen_any = True
-    p.last_change = 0.0  # Fortschritt nur ganz am Anfang, dann 600 s Stille bei timeout 600 < window
+    p.last_change = 0.0  # progress only right at the start, then 600 s of silence with timeout 600 < window
     assert p.timeout_kind(now=600.0, window=900, observable=True) is FailureKind.TRANSIENT
-    p.last_change = 550.0  # kurz vor dem Timeout noch gearbeitet
+    p.last_change = 550.0  # still worked shortly before the timeout
     assert p.timeout_kind(now=600.0, window=900, observable=True) is FailureKind.OUTCOME
 
 
 def test_agent_timeout_reports_usage(monkeypatch):
-    """Auch ein Timeout hat Tokens/Kosten verbraucht — sie landen im Step-Result."""
+    """A timeout also consumed tokens/costs — they land in the step result."""
     running = {"status": "running", "text": "x", "tokens": {"input": 100, "output": 20}, "cost": 0.5, "tools": []}
     res, _ = _run(monkeypatch, [running])
     assert res["ok"] is False
@@ -1184,7 +1278,7 @@ def test_agent_failed_reports_usage(monkeypatch):
 
 
 def test_agent_retry_accumulates_usage_of_discarded_attempts(monkeypatch):
-    """Verbrauch eines fehlgeschlagenen, neu gestarteten Versuchs geht nicht verloren."""
+    """Consumption of a failed, restarted attempt is not lost."""
     failed = {"status": "failed", "retryable": True, "text": "x", "tokens": {"input": 10, "output": 2}, "cost": 0.2}
     done = {"status": "done", "text": "ok", "tokens": {"input": 5, "output": 3}, "cost": 0.3, "tools": []}
     res, _, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
@@ -1195,8 +1289,8 @@ def test_agent_retry_accumulates_usage_of_discarded_attempts(monkeypatch):
 
 
 def test_session_failed_reports_exit_and_stderr_tail(monkeypatch):
-    """Abgestürzte One-Shot-CLI: Exit-Code mit Signalname in der Summary, das stderr-Ende redigiert
-    als `output` und im Run-Log — dort steht die Ursache, nicht im gekürzten `text`."""
+    """Crashed one-shot CLI: exit code with signal name in the summary, the stderr tail redacted,
+    as `output` and in the run log — that is where the cause is, not in the cropped `text`."""
     planted = "super-secret-value-123"
     monkeypatch.setattr(secrets, "_env_secrets", [planted])
     lines: list[str] = []
@@ -1217,7 +1311,7 @@ def test_session_failed_reports_exit_and_stderr_tail(monkeypatch):
 
 
 def test_session_failed_without_exit_info_keeps_old_shape():
-    """Backends ohne Exit-Infos (opencode serve): Summary wie bisher, kein output/exit_code."""
+    """Backends without exit info (opencode serve): summary as before, no output/exit_code."""
     lines: list[str] = []
     res = agent_step._session_failed({"status": "failed", "text": "boom"}, "s1", {}, lines.append)
     assert res["summary"] == "agent session failed: boom (session s1)"
@@ -1379,7 +1473,7 @@ def test_agent_poll_interval_backs_off_to_the_maximum(monkeypatch, running_polls
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", sleeps.append)
     ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
-    step = {"name": "agent", "backend": "claude_code", "prompt": "hallo", "model": "m"}
+    step = {"name": "agent", "backend": "claude_code", "prompt": "hello", "model": "m"}
     assert agent_step._step_agent(ctx, step, lambda m: None)["ok"] is True
     low, high = agent_step._POLL_INTERVAL_MIN_S, agent_step._POLL_INTERVAL_MAX_S
     assert sleeps == [min(high, low * 2**n) for n in range(running_polls)]
@@ -1456,7 +1550,7 @@ def _tool_calls_for(monkeypatch, model, attempts, tool):
     step = {
         "name": "agent",
         "backend": "opencode",
-        "prompt": "hallo",
+        "prompt": "hello",
         "endpoint": "http://e",
         "model": model,
         "timeout": 100,

@@ -322,7 +322,7 @@ def _load_key() -> bytes:
 
 
 def encrypt(plain: str) -> str:
-    """Klartext → Fernet-Token ('' bleibt '')."""
+    """Plaintext → Fernet token ('' stays '')."""
     return Fernet(_load_key()).encrypt(plain.encode()).decode() if plain else ""
 
 
@@ -338,7 +338,7 @@ def decrypt(token: str) -> str:
         ) from e
 
 
-# ---------------------------------------------------------------- Persistenz
+# ---------------------------------------------------------------- Persistence
 def _store():
     from .runstore_sql import store_for_url  # local: load SQLAlchemy only when used
 
@@ -505,6 +505,7 @@ def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models:
         else:
             db.execute(insert(t).values(name=conn.name, **values))
     _invalidate()
+    secrets.refresh_source_snapshot()  # process logs mask the new/rotated secret immediately
     saved = next(c for c in db_connections(conn.kind) if c.name == conn.name)
     return replace(saved)
 
@@ -514,6 +515,8 @@ def delete_connection(name: str) -> bool:
     with _store().write_tx() as db:
         deleted = db.execute(delete(connections_table).where(connections_table.c.name == name)).rowcount
     _invalidate()
+    if deleted:
+        secrets.refresh_source_snapshot()  # stop masking a deleted connection's secret
     return bool(deleted)
 
 

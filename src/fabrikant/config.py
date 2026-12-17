@@ -256,6 +256,11 @@ ALERT_LOG_REDACTION = True
 # line or `;`-separated; every match is replaced with `[REDACTED]` before an alert is posted
 # (e.g. the operator's own subdomain). Invalid patterns are skipped with a warning.
 REDACT_PATTERNS_ENV = "FABRIKANT_REDACT_PATTERNS"
+# Process logging (fabrikant.logsetup, ADR 0091 decision 6): root level and `json`/`text` format on stderr.
+LOG_LEVEL_ENV = "FABRIKANT_LOG_LEVEL"
+LOG_FORMAT_ENV = "FABRIKANT_LOG_FORMAT"
+# Orchestrator kill-switch (fabrikant.observability_live, ADR 0091 decision 5): `off`, `pause` or `stop`.
+KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
 STEP_TYPES = (
     "shell",
     "git",
@@ -476,6 +481,22 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_LANG", _G, "Language of CLI and server messages: `en` or `de`", "`en`"),
     EnvVar("FABRIKANT_PROFILE", _G, "Deployment profile: `homelab` or `cloud` (`--profile` wins)", "`homelab`"),
+    EnvVar(
+        "FABRIKANT_LOG_LEVEL", _G, "Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`)", "`INFO`"
+    ),
+    EnvVar(
+        "FABRIKANT_LOG_FORMAT",
+        _G,
+        "Format of the process log on stderr: `json` (one event per line) or `text`",
+        "`json`",
+    ),
+    EnvVar(
+        "FABRIKANT_KILL_SWITCH",
+        _G,
+        "Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back "
+        "until it re-arms) or `stop` (held back until restart)",
+        "`off`",
+    ),
     EnvVar("FABRIKANT_PORT", _S, "Port of `fabrikant serve` (`--port` wins)", "`8321`"),
     EnvVar(
         "FABRIKANT_HOST",
@@ -561,7 +582,26 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "the runs directory",
     ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
-    EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
+    EnvVar(
+        "FABRIKANT_RUN_ID",
+        _R,
+        "Id of the current run, set by fabrikant in every shell step's env and every one-shot CLI agent "
+        "step's env on the host and in the sandbox/step pod (a step's own `env:` wins; the shared `opencode "
+        "serve` backend gets it in the prompt instead); `pr-status.py review-check`/`post-review` match the "
+        "review marker's `run=` against it (#608, #623)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_MCP_READONLY",
+        _R,
+        "Truthy: the MCP server offers no writing tools (the hosted endpoint: to no caller, whatever their role)",
+    ),
+    EnvVar(
+        "FABRIKANT_MCP_HTTP",
+        _S,
+        "Truthy: `fabrikant serve` also serves the hosted MCP endpoint `/api/mcp` (per-user API tokens, ADR 0064); "
+        "refused with `FABRIKANT_AUTH=none`",
+    ),
     EnvVar(
         "FABRIKANT_MCP_ALLOW_APPROVALS",
         _R,

@@ -97,7 +97,7 @@ def test_http_substitution(monkeypatch):
 
 @pytest.mark.parametrize(("status", "kind"), [(503, "transient"), (401, "environment"), (404, "unknown")])
 def test_http_status_mismatch_kind(monkeypatch, status, kind):
-    """Fehlerklasse aus dem HTTP-Status (ADR 0035)."""
+    """Failure class from the HTTP status (ADR 0035)."""
     _install(monkeypatch, exc=http_error(status, "http://x", "e"))
     res = http._step_http(_ctx(), {"url": "http://x"}, lambda m: None)
     assert res["failure_kind"] == kind

@@ -1,7 +1,7 @@
-"""SQL-Run-Store (ADR 0034, #277): Schema/Migration, SQLite-Pragmas, DB-Constraints (je ein Test),
-strikte Record-Abbildung, Session-Log im Store, Backend-Auswahl.
+"""SQL run store (ADR 0034, #277): schema/migration, SQLite pragmas, DB constraints (one test each),
+strict record mapping, session log in the store, backend selection.
 
-Die backend-neutrale Store-Suite (Operationen, Vorbedingungen, Round-Trip) liegt in test_runstore.py."""
+The backend-neutral store suite (operations, preconditions, round-trip) is in test_runstore.py."""
 
 import json
 import logging
@@ -50,7 +50,7 @@ def _rec(**kw):
     return {"id": "r1", "loop": "l", "status": "running", "started": "2026-01-01T00:00:00+00:00", **kw}
 
 
-# ---------------------------------------------------------------- Backend-Auswahl, Engine, Migration
+# ---------------------------------------------------------------- Backend selection, engine, migration
 @sqlite_only
 def test_db_url_lives_in_state_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
@@ -63,7 +63,7 @@ def test_db_url_lives_in_state_dir(tmp_path, monkeypatch):
 def test_sql_backend_uses_default_sqlite_file_in_state_dir(sql):
     assert sql.engine.url.database == str(config.STATE_DIR / config.DB_FILENAME)
     assert (config.STATE_DIR / config.DB_FILENAME).is_file()
-    assert STORE.backend() is sql  # einmal je URL angelegt
+    assert STORE.backend() is sql  # created once per URL
 
 
 @sqlite_only
@@ -72,12 +72,12 @@ def test_sqlite_pragmas(sql):
         assert conn.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
         assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == config.SQLITE_BUSY_TIMEOUT_MS
-        # lower() ist Unicode-fähig (Python), nicht nur ASCII wie SQLite-builtin
+        # lower() is Unicode-capable (Python), not just ASCII like SQLite's builtin
         assert conn.exec_driver_sql("SELECT lower('ÄÖÜ')").scalar() == "äöü"
 
 
 def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
-    """Alembic `upgrade head` auf leerer DB erzeugt genau das Schema aus fabrikant.runschema."""
+    """Alembic `upgrade head` on an empty DB produces exactly the schema from fabrikant.runschema."""
     engine = make_engine(f"sqlite:///{tmp_path / 'm.db'}")
     migrate(engine)
     with engine.connect() as conn:
@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0020"
+    assert version == "0022"
 
 
 @sqlite_only
@@ -138,7 +138,7 @@ def test_unusable_db_url_raises_store_error(tmp_path):
         store_for_url(f"sqlite:///{blocker / 'sub' / 'db.sqlite'}")
 
 
-# ---------------------------------------------------------------- DB-Constraints (je Constraint ein Test)
+# ---------------------------------------------------------------- DB constraints (one test per constraint)
 def _seed_run(conn, run_id="r1", status="running"):
     conn.execute(insert(runs_table).values(id=run_id, project="p", loop="l", status=status))
 
@@ -242,7 +242,7 @@ CONSTRAINT_CASES = {
 def test_db_rejects_invalid_state(sql, case):
     with pytest.raises(IntegrityError), sql.engine.begin() as conn:
         CONSTRAINT_CASES[case](conn)
-    with sql.engine.connect() as conn:  # Transaktion zurückgerollt
+    with sql.engine.connect() as conn:  # transaction rolled back
         assert conn.execute(text("SELECT count(*) FROM runs")).scalar() == 0
 
 
@@ -254,7 +254,7 @@ def test_deleting_a_run_cascades_to_children(sql):
         assert conn.execute(text("SELECT count(*) FROM step_usage")).scalar() == 0
 
 
-# ---------------------------------------------------------------- Strikte Record-Abbildung
+# ---------------------------------------------------------------- Strict record mapping
 @pytest.mark.parametrize(
     ("record", "reason"),
     [
@@ -264,14 +264,14 @@ def test_deleting_a_run_cascades_to_children(sql):
         (_rec(attempt=True), "run.attempt: int erwartet"),
         (_rec(vars={"a": [1]}), "vars.a: skalarer Wert"),
         (_rec(id="other"), "record id"),
-        (_rec(steps=["kaputt"]), r"steps\[0\]: Objekt erwartet"),
+        (_rec(steps=["broken"]), r"steps\[0\]: Objekt erwartet"),
         (_rec(steps=[{"name": "a", "type": "t", "status": "pass", "extra": 1}]), "unknown fields extra"),
         (_rec(steps=[{"name": "a", "type": "t", "status": "pass", "usage": {"tokens": 1}}]), "usage: unknown fields"),
         (_rec(steps=[{"name": "a", "type": "t", "status": "pass", "review": {"verdict": "x", "pr": "abc"}}]), "pr"),
         (_rec(approval={"reason": "step", "permissions": [1]}), "permissions"),
         (_rec(status="weird"), "(?i)status|check"),
-        (_rec(steps=[{"name": "a", "status": "pass"}]), "(?i)not.null"),  # type fehlt
-        (_rec(status="pass", failure_kind="outcome"), "(?i)check"),  # failure_kind nur bei fail/error
+        (_rec(steps=[{"name": "a", "status": "pass"}]), "(?i)not.null"),  # type missing
+        (_rec(status="pass", failure_kind="outcome"), "(?i)check"),  # failure_kind only on fail/error
     ],
 )
 def test_invalid_records_are_rejected_and_nothing_is_written(sql, record, reason):
@@ -324,12 +324,12 @@ def test_queued_approval_state(sql):
     assert sql.get("r1").approval.status.value == "queued"  # type: ignore[union-attr]
 
 
-# ---------------------------------------------------------------- Lesewege außerhalb des Stores (runs, scheduler)
+# ---------------------------------------------------------------- Read paths outside the store (runs, scheduler)
 def test_runs_readers_work_on_sql_backend(sql):
     sql.create("p", "a", _rec(id="a", status="needs_approval", trigger="on_issue:#1", vars={"issue_number": "1"}))
     sql.create("p", "b", _rec(id="b", status="pass", started="2026-01-02T00:00:00+00:00"))
     assert runs.get_run("a", "p")["status"] == "needs_approval"
-    assert runs.get_run("a", "nope")["id"] == "a"  # Fallback über alle Projekte
+    assert runs.get_run("a", "nope")["id"] == "a"  # fallback across all projects
     assert [r["id"] for r in runs.list_runs("p")] == ["b", "a"]
     assert [r["id"] for r in runs.pending_approvals()] == ["a"]
     assert runs.loop_run_triggers("p", "l") == {"on_issue:#1", ""}
@@ -379,7 +379,7 @@ def test_session_log_lives_in_the_store(sql, tmp_path, monkeypatch):
         usage={"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5},
     )
     log.event("tool_call", step_name="a", tool={"name": "bash"})
-    log.event("message", step_name="a", text="hallo")
+    log.event("message", step_name="a", text="hello")
     log.artifact("a", "report", "/tmp/x")
     log.checkpoint(0, "a", "pass")
     log.checkpoint(0, "a", "pass")  # Duplicate: append-only, silently swallowed (best-effort)
@@ -393,8 +393,8 @@ def test_session_log_lives_in_the_store(sql, tmp_path, monkeypatch):
     assert sum(u.get("completion_tokens", 0) for u in step_usages) == 4
     assert sum(u.get("cost_usd", 0.0) for u in step_usages) == 0.5
     entries = sessionlog.transcript("r1")
-    assert [(e.role, e.text or e.tool) for e in entries] == [("tool", {"name": "bash"}), ("assistant", "hallo")]
-    assert sessionlog.transcript("r1", after=entries[0].id)[0].text == "hallo"
+    assert [(e.role, e.text or e.tool) for e in entries] == [("tool", {"name": "bash"}), ("assistant", "hello")]
+    assert sessionlog.transcript("r1", after=entries[0].id)[0].text == "hello"
     with sql.engine.connect() as conn:
         kinds = [k for (k,) in conn.execute(text("SELECT kind FROM run_events ORDER BY seq"))]
         assert conn.execute(text("SELECT count(*) FROM run_checkpoints")).scalar() == 1
@@ -413,10 +413,10 @@ def test_session_log_resume_continues_sequence(sql):
 
 
 def test_session_log_redacts_and_never_raises(sql, monkeypatch):
-    monkeypatch.setattr(observability, "_redact", lambda s: s.replace("geheim", "***"))  # the one emit redaction
+    monkeypatch.setattr(observability, "_redact", lambda s: s.replace("secret", "***"))  # the one emit redaction
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
-    log.event("message", text="geheim")
+    log.event("message", text="secret")
     sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK violated -> warn and discard
     with sql.engine.connect() as conn:
         assert json.loads(conn.execute(text("SELECT data FROM run_events")).scalar())["text"] == "***"
@@ -488,7 +488,7 @@ def test_session_log_store_lookup_failure_warns_and_drops(monkeypatch, caplog):
     assert "RunStoreError" in caplog.text
 
 
-# ---------------------------------------------------------------- Engine Ende-zu-Ende auf dem SQL-Store
+# ---------------------------------------------------------------- Engine end-to-end on the SQL store
 def _spec(projects_dir, name: str, steps_yaml: str) -> str:
     (projects_dir / f"{name}.fabrikant.yaml").write_text(
         f"name: {name}\nroot: /tmp\nloops:\n  t:\n    steps:\n{steps_yaml}"
@@ -497,7 +497,7 @@ def _spec(projects_dir, name: str, steps_yaml: str) -> str:
 
 
 def test_engine_pause_approve_resume_on_sql_store(sql, projects_dir):
-    """run_loop → needs_approval → Approve → Resume: alles über den SQL-Store, keine Run-JSON."""
+    """run_loop → needs_approval → Approve → Resume: all through the SQL store, no run JSON."""
     from fabrikant import engine
 
     name = _spec(
@@ -519,7 +519,7 @@ def test_engine_pause_approve_resume_on_sql_store(sql, projects_dir):
     assert final["status"] == "pass" and final["resumed"] is True and final["approved_by"] == "ann"
     assert [(s["name"], s["status"]) for s in final["steps"]] == [("ok", "pass"), ("gated", "pass")]
     assert sql.get(rec["id"]).approval.status.value == "approved"  # type: ignore[union-attr]
-    assert not list(config.RUNS_DIR.glob("*/*.json"))  # keine Run-JSON
+    assert not list(config.RUNS_DIR.glob("*/*.json"))  # no run JSON
     with sql.engine.connect() as conn:
         kinds = [k for (k,) in conn.execute(text("SELECT kind FROM run_events WHERE run_id = :r"), {"r": rec["id"]})]
     assert kinds.count("run_start") == 2 and kinds[-1] == "run_end"
@@ -536,7 +536,7 @@ def test_engine_failed_run_is_searchable_on_sql_store(sql, projects_dir):
     assert [h["id"] for h in hits] == [rec["id"]]
 
 
-# ---------------------------------------------------------------- Kein Run-JSON außerhalb des Stores (ADR 0034, #276/#277)
+# ---------------------------------------------------------------- No run JSON outside the store (ADR 0034, #276/#277)
 RUN_JSON_PATTERNS = (r'glob\("\*\.json"\)', r'glob\("\*/\*\.json"\)', r"\{run_id\}\.json")
 
 
@@ -563,7 +563,7 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     assert stored["steps"][0]["verdict"] == "fail"
     assert runs.find_run("v").verdict == "fail"  # type: ignore[union-attr]
 
-    # 0002 → 0003 auf einer DB mit Step + Kind-Zeile: ADD COLUMN darf nichts kaskadierend löschen.
+    # 0002 → 0003 on a DB with a step + child row: ADD COLUMN must not cascade-delete anything.
     engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
     migrate(engine, "0002")
     with engine.begin() as conn:
@@ -577,8 +577,8 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
 
 
 def test_escalation_approval_round_trips_and_migration_keeps_permissions(sql, tmp_path):
-    """ADR 0059: reason=escalation + kind im SQL-Store; 0003 → 0004 verliert keine Freigabe-Rechte."""
-    approval = {"reason": "escalation", "kind": "stalled", "why": "2 Runden ohne Änderung"}
+    """ADR 0059: reason=escalation + kind in the SQL store; 0003 → 0004 loses no approval permissions."""
+    approval = {"reason": "escalation", "kind": "stalled", "why": "2 rounds without change"}
     sql.create("p", "e", _rec(id="e", status="needs_approval", approval=approval))
     assert runs.get_run("e", "p")["approval"] == approval
 
@@ -607,7 +607,7 @@ def test_usage_cache_tokens_round_trip_and_migration_keeps_usage_rows(sql, tmp_p
     sql.create("p", "c", _rec(id="c", status="pass", steps=[step]))
     assert runs.get_run("c", "p")["steps"][0]["usage"] == usage
 
-    # 0004 → 0005: Alt-Zeilen bleiben, die neuen Spalten sind NULL (= nicht gemeldet).
+    # 0004 → 0005: old rows stay, the new columns are NULL (= not reported).
     engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
     migrate(engine, "0004")
     with engine.begin() as conn:
@@ -778,4 +778,105 @@ def test_migration_0015_adds_run_artifact_chunks_and_downgrades(tmp_path):
         assert "run_artifact_chunks" not in set(inspect(conn).get_table_names())
         assert "checkpoint_sha" not in {c["name"] for c in inspect(conn).get_columns("runs")}
         assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
+def _seed_cancel_migration_children(conn, blob: bytes) -> None:
+    """Populate every child table of ``runs``/``steps`` at revision 0021 (incl. a large artifact chunk)."""
+    conn.execute(text("INSERT INTO runs (id, project, loop, status) VALUES ('r1', 'p', 'l', 'pass')"))
+    conn.execute(text("INSERT INTO steps (run_id, idx, name, type, status) VALUES ('r1', 0, 'a', 'shell', 'pass')"))
+    conn.execute(text("INSERT INTO step_usage (run_id, step_idx, model) VALUES ('r1', 0, 'm')"))
+    conn.execute(text("INSERT INTO review_results (run_id, step_idx, verdict) VALUES ('r1', 0, 'approved')"))
+    conn.execute(text("INSERT INTO review_findings (run_id, step_idx, seq, text) VALUES ('r1', 0, 0, 'finding')"))
+    conn.execute(
+        text(
+            "INSERT INTO review_acceptance (run_id, step_idx, seq, criterion, status)"
+            " VALUES ('r1', 0, 0, 'criterion', 'met')"
+        )
+    )
+    conn.execute(text("INSERT INTO verify_checks (run_id, step_idx, seq, name, ok) VALUES ('r1', 0, 0, 'check', 1)"))
+    conn.execute(text("INSERT INTO approvals (run_id, status, reason) VALUES ('r1', 'pending', 'gate')"))
+    conn.execute(text("INSERT INTO approval_permissions (run_id, seq, permission) VALUES ('r1', 0, 'push')"))
+    conn.execute(text("INSERT INTO run_vars (run_id, scope, name, type, value) VALUES ('r1', 'vars', 'x', 'str', 'y')"))
+    conn.execute(
+        text("INSERT INTO run_events (run_id, seq, ts, kind) VALUES ('r1', 1, '2026-12-17T00:00:00Z', 'run_start')")
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_artifacts (run_id, kind, path, created_at)"
+            " VALUES ('r1', 'report', '/tmp/report', '2026-12-17T00:00:00Z')"
+        )
+    )
+    conn.execute(
+        text("INSERT INTO run_checkpoints (run_id, step_idx, step_name, status) VALUES ('r1', 0, 'a', 'pass')")
+    )
+    conn.execute(
+        text(
+            "INSERT INTO decision_requests (id, kind, project, source, run_id, subject, status, requested_by,"
+            " requested_at) VALUES ('dr1', 'step_run', 'p', 'run:r1', 'r1', '{}', 'pending', 'run:r1',"
+            " '2026-12-17T00:00:00Z')"
+        )
+    )
+    conn.execute(
+        text("INSERT INTO run_memory_refs (run_id, memory_id, version, content_hash) VALUES ('r1', 'm1', 1, 'h')")
+    )
+    conn.execute(text("INSERT INTO spec_snapshots (run_id, data) VALUES ('r1', '{\"spec\": 1}')"))
+    conn.execute(
+        text("INSERT INTO run_artifact_chunks (run_id, kind, seq, data) VALUES ('r1', 'checkpoint', 0, :data)"),
+        {"data": blob},
+    )
+
+
+def _assert_cancel_migration_children(conn, blob: bytes) -> None:
+    """All child rows (and the artifact BLOB) are still there after a migration."""
+    counts = {
+        "steps": 1,
+        "step_usage": 1,
+        "review_results": 1,
+        "review_findings": 1,
+        "review_acceptance": 1,
+        "verify_checks": 1,
+        "approvals": 1,
+        "approval_permissions": 1,
+        "run_vars": 1,
+        "run_events": 1,
+        "run_artifacts": 1,
+        "run_checkpoints": 1,
+        "decision_requests": 1,
+        "run_memory_refs": 1,
+        "spec_snapshots": 1,
+        "run_artifact_chunks": 1,
+    }
+    for table, expected in counts.items():
+        assert conn.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar() == expected, table
+    assert conn.exec_driver_sql("SELECT data FROM run_artifact_chunks WHERE run_id = 'r1'").scalar() == blob
+    assert conn.exec_driver_sql("SELECT data FROM spec_snapshots WHERE run_id = 'r1'").scalar() == '{"spec": 1}'
+
+
+def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
+    """ADR 0098: 0021 → 0022 keeps every child row (incl. a large artifact BLOB) via in-database copies; the
+    downgrade maps `canceled` back to `error` and keeps the rows."""
+    blob = b"\x00\x01checkpoint-bytes" * (1024 * 64)  # ~1 MiB like a real run_artifact_chunks row
+    engine = make_engine(f"sqlite:///{tmp_path / 'cancel.db'}")
+    migrate(engine, "0021")
+    with engine.begin() as conn:
+        _seed_cancel_migration_children(conn, blob)
+    migrate(engine)
+    with engine.connect() as conn:
+        assert {"cancel_requested_at", "cancel_requested_by", "cancel_requested_note"} <= {
+            c["name"] for c in inspect(conn).get_columns("runs")
+        }
+        _assert_cancel_migration_children(conn, blob)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE runs SET status = 'canceled' WHERE id = 'r1'"))
+        conn.execute(text("UPDATE steps SET status = 'canceled' WHERE run_id = 'r1'"))
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0021")
+    with engine.connect() as conn:
+        assert "cancel_requested_at" not in {c["name"] for c in inspect(conn).get_columns("runs")}
+        assert conn.exec_driver_sql("SELECT status FROM runs WHERE id = 'r1'").scalar() == "error"
+        assert conn.exec_driver_sql("SELECT status FROM steps WHERE run_id = 'r1'").scalar() == "error"
+        _assert_cancel_migration_children(conn, blob)
     engine.dispose()

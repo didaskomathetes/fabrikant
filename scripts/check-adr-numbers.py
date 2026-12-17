@@ -64,7 +64,7 @@ def _new_adr_number(path: str) -> int:
 
 
 def base_numbers(base: str) -> set[int]:
-    """Auf `base` vergebene ADR-Nummern."""
+    """ADR numbers assigned on `base`."""
     out = _git("ls-tree", "-r", "--name-only", base, "--", f"{ADR_DIR}/")
     return {n for line in out.splitlines() if (n := adr_number(line)) is not None}
 
@@ -109,7 +109,7 @@ def collisions(base: str, head: str | None = None) -> list[str]:
 
 
 def _gh_open_prs(repo: str) -> list[dict]:
-    """Offene PRs (`headRefName`, `files`) via gh."""
+    """Open PRs (`headRefName`, `files`) via gh."""
     cmd = [
         "gh",
         "pr",

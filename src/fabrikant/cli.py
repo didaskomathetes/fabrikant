@@ -13,13 +13,16 @@ import traceback
 from pathlib import Path
 
 from . import (
+    api_tokens,
     auth,
+    cancellation,
     config,
     pause,
     profiles,
     retry_chains,
     sandbox,
     scaffold,
+    secrets,
     spec_snapshot,
     spec_sources,
     specschema,
@@ -54,6 +57,7 @@ from .golden import (
     save_golden,
 )
 from .i18n import t
+from .logsetup import CLI_DEFAULT_LEVEL, configure_logging
 from .memory import api as memory_api
 from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
@@ -764,6 +768,23 @@ def cmd_reject(args):
     _decide_gate(args, False)
 
 
+def cmd_cancel(args):
+    """``fabrikant cancel <run_id> [--note]`` (ADR 0098): record a cancel request.
+
+    Only records the request and returns — it executes nothing in this process (#605); the
+    orchestrator of the running server acts on the request between steps / while it waits."""
+    run = get_run(args.run_id, args.project)
+    if not run:
+        print(t("cli.run_not_found_short", run_id=args.run_id))
+        sys.exit(1)
+    try:
+        cancellation.request_cancel(run["project"], run["id"], actor=_cli_actor(), note=getattr(args, "note", None))
+    except PreconditionError as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    print(t("cli.cancel_requested", run_id=run["id"], project=run["project"]))
+
+
 def cmd_state(args):
     """pause|resume|disable <project> [loop] [--until ISO]."""
     state = {"pause": pause.PAUSED, "resume": pause.ACTIVE, "disable": pause.DISABLED}[args.cmd]
@@ -804,6 +825,39 @@ def cmd_user(args):
         print(t("cli.error", error=e))
         sys.exit(1)
     print(f"✔ user {args.action}: {args.name}")
+
+
+def cmd_token(args):
+    """token create|list|revoke — per-user API tokens of the hosted MCP endpoint (ADR 0064). The local CLI is an
+    admin (shell access to the store): it manages every user's tokens."""
+    try:
+        if args.token_cmd == "create":
+            created = api_tokens.create(
+                args.user, name=args.name or "", expires_days=args.expires_days, created_by=_cli_actor()
+            )
+            print(t("cli.token_created", id=created.token.id, user=args.user))
+            # intentional: the new secret is printed once; only its hash is stored
+            print(created.secret)
+            print(t("cli.token_shown_once"), file=sys.stderr)
+        elif args.token_cmd == "list":
+            _print_tokens(api_tokens.list_tokens(args.user))
+        else:
+            token = api_tokens.revoke(args.id, revoked_by=_cli_actor())
+            print(t("cli.token_revoked", id=token.id, user=token.user))
+    except api_tokens.TokenError as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+
+
+def _print_tokens(tokens: list[api_tokens.ApiToken]) -> None:
+    if not tokens:
+        print(t("cli.no_tokens"))
+        return
+    now = config.utcnow()
+    for token in tokens:
+        expires = token.expires_at.date().isoformat() if token.expires_at else "-"
+        used = token.last_used_at.isoformat(timespec="seconds") if token.last_used_at else "-"
+        print(f"{token.id}  {token.user:<16} {token.status(now):<8} expires {expires:<10} used {used}  {token.name}")
 
 
 def cmd_chat(args):
@@ -1065,6 +1119,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait", action="store_true", help=t("cli.help.wait"))
     p.set_defaults(func=cmd_reject)
 
+    p = sub.add_parser("cancel", help=t("cli.help.cancel"))
+    p.add_argument("run_id")
+    p.add_argument("--project", default=None)
+    p.add_argument("--note", default=None, help=t("cli.help.cancel_note"))
+    p.set_defaults(func=cmd_cancel)
+
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))
     p.add_argument("--dry-run", action="store_true", help=t("cli.help.migrate_dry_run"))
     p.add_argument("--db-url", help=t("cli.help.migrate_db_url"))
@@ -1096,6 +1156,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("role", nargs="?", default=None, choices=auth.ROLES, help=t("cli.help.user_role"))
     p.add_argument("--password-stdin", action="store_true", help=t("cli.help.user_password_stdin"))
     p.set_defaults(func=cmd_user)
+
+    p = sub.add_parser("token", help=t("cli.help.token"))
+    tk = p.add_subparsers(dest="token_cmd", required=True)
+    tc = tk.add_parser("create", help=t("cli.help.token_create"))
+    tc.add_argument("user")
+    tc.add_argument("--name", default=None, help=t("cli.help.token_name"))
+    tc.add_argument("--expires-days", type=int, default=None, metavar="DAYS", help=t("cli.help.token_expires"))
+    tl = tk.add_parser("list", help=t("cli.help.token_list"))
+    tl.add_argument("user", nargs="?", default=None, help=t("cli.help.token_list_user"))
+    tr = tk.add_parser("revoke", help=t("cli.help.token_revoke"))
+    tr.add_argument("id")
+    p.set_defaults(func=cmd_token)
 
     p = sub.add_parser("chat", help=t("cli.help.chat"))
     p.add_argument("message", nargs="+")
@@ -1137,6 +1209,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    configure_logging(default_level=CLI_DEFAULT_LEVEL)  # quiet unless FABRIKANT_LOG_LEVEL says otherwise
+    if args.cmd != "init":  # init creates the home: no store I/O before the fabrikant home is known
+        secrets.refresh_source_snapshot()  # prime store-free process-log redaction before the first log line
     try:
         # Composition root: resolve profile and adapters once at startup (ADR 0056)
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))

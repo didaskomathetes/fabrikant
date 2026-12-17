@@ -92,7 +92,7 @@ def _sentry_service(payload: dict, event: dict, issue: dict) -> str:
 
 
 def parse_sentry(payload: dict) -> Alert:
-    """Sentry-Webhook (`data.event`/`data.issue`; Legacy: Top-Level-Felder)."""
+    """Sentry webhook (`data.event`/`data.issue`; legacy: top-level fields)."""
     data = _dict(payload.get("data"))
     event = _dict(data.get("event")) or _dict(payload.get("event"))
     issue = _dict(data.get("issue"))

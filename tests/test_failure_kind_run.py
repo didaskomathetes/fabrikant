@@ -1,4 +1,4 @@
-"""Fehlerklasse im Run (ADR 0035): Engine, Shell-Step, Spec-Validierung, Run-Store, Suche, Alerts."""
+"""Failure kind in the run (ADR 0035): engine, shell step, spec validation, run store, search, alerts."""
 
 from __future__ import annotations
 
@@ -29,12 +29,12 @@ def _shell(name: str, cmd: str, extra: str = "") -> str:
 
 # ---------------------------------------------------------------- Engine
 def test_run_takes_kind_of_aborting_step(runs_dir, projects_dir):
-    name = _spec(projects_dir, "fk_abort", _shell("s1", "exit 127") + _shell("s2", "echo nie"))
+    name = _spec(projects_dir, "fk_abort", _shell("s1", "exit 127") + _shell("s2", "echo never"))
     rec = fabrikant.run_loop(name, "t")
     assert rec["status"] == "fail"
     assert rec["steps"][0]["failure_kind"] == "environment"
     assert rec["failure_kind"] == "environment"
-    # persistiert und typisiert lesbar
+    # persisted and readable in typed form
     stored = stored_run(rec["id"], name)
     assert parse_run(stored).failure_kind is FailureKind.ENVIRONMENT
 
@@ -63,7 +63,7 @@ def test_passing_run_has_no_kind(runs_dir, projects_dir):
 
 
 def test_step_exception_is_classified_by_type(runs_dir, projects_dir):
-    """Exception im Step → error; Klasse aus dem Exception-Typ (hier fehlendes Repo → ConfigError)."""
+    """Exception in the step → error; kind from the exception type (here missing repo → ConfigError)."""
     steps = "      - type: pr\n        name: pr\n"
     rec = fabrikant.run_loop(_spec(projects_dir, "fk_exc", steps), "t")
     assert rec["status"] == "error"
@@ -78,7 +78,7 @@ def test_step_timeout_is_unknown(runs_dir, projects_dir):
 
 
 def test_new_run_record_carries_trigger_key(runs_dir, projects_dir):
-    """ADR 0036: neue Run-Records tragen den kanonischen Ketten-Schlüssel (``trigger_key``)."""
+    """ADR 0036: new run records carry the canonical chain key (``trigger_key``)."""
     spec = (
         "name: fk_tkey\nroot: /tmp\ngithub: owner/repo\nloops:\n  t:\n"
         "    triggers:\n      - {type: on_issue}\n    steps:\n" + _shell("s1", "true")
@@ -91,18 +91,18 @@ def test_new_run_record_carries_trigger_key(runs_dir, projects_dir):
 
 
 def test_new_run_without_chain_has_empty_trigger_key(runs_dir, projects_dir):
-    """Kein Issue-/PR-/Cron-Bezug → leerer Schlüssel (keine Kette)."""
+    """No issue/PR/cron reference → empty key (no chain)."""
     rec = fabrikant.run_loop(_spec(projects_dir, "fk_tkey_none", _shell("s1", "true")), "t")
     assert rec["trigger_key"] == ""
 
 
 def test_run_level_abort_is_classified(runs_dir, projects_dir, monkeypatch):
-    """Abbruch außerhalb der Steps (z. B. git fetch beim Worktree-Aufbau) → Klasse der Exception."""
+    """Abort outside the steps (e.g. git fetch while setting up the worktree) → kind of the exception."""
     from fabrikant import engine
     from fabrikant.failures import GitError
 
     def _boom(*a, **k):
-        raise GitError("git fetch fehlgeschlagen", "fatal: unable to access '…': Could not resolve host: github.com")
+        raise GitError("git fetch failed", "fatal: unable to access '…': Could not resolve host: github.com")
 
     monkeypatch.setattr(engine, "_build_ctx", _boom)
     rec = fabrikant.run_loop(_spec(projects_dir, "fk_runlevel", _shell("s1", "true")), "t")
@@ -116,7 +116,7 @@ def _ctx(tmp_path):
 
 
 def test_shell_exit_127_is_environment(tmp_path):
-    res = _step_shell(_ctx(tmp_path), {"cmd": "pysonar-gibt-es-nicht"}, lambda m: None)
+    res = _step_shell(_ctx(tmp_path), {"cmd": "pysonar-does-not-exist"}, lambda m: None)
     assert res["exit_code"] == 127
     assert res["failure_kind"] == "environment"
 
@@ -128,20 +128,20 @@ def test_shell_spec_kind_applies_to_other_exit_codes(tmp_path):
 
 @pytest.mark.parametrize(("code", "kind"), [(75, "transient"), (78, "environment")])
 def test_shell_script_reports_kind_via_sysexits(tmp_path, code, kind):
-    """Skript meldet die Klasse selbst (sysexits) — hat Vorrang vor `failure_kind` der Spec."""
+    """Script reports the kind itself (sysexits) — takes precedence over the spec's `failure_kind`."""
     res = _step_shell(_ctx(tmp_path), {"cmd": f"exit {code}", "failure_kind": "outcome"}, lambda m: None)
     assert res["failure_kind"] == kind
 
 
 @pytest.mark.parametrize("cmd", ["kill -9 $$", "kill -TERM $$", "exit 137"])
 def test_shell_signal_death_ignores_spec_kind(tmp_path, cmd):
-    """OOM-Kill/SIGTERM (Exit -n bzw. 128+n) ist kein rotes Testergebnis: Spec-`outcome` greift nicht."""
+    """OOM kill/SIGTERM (exit -n or 128+n) is not a red test result: spec `outcome` does not apply."""
     res = _step_shell(_ctx(tmp_path), {"cmd": cmd, "failure_kind": "outcome"}, lambda m: None)
     assert res["failure_kind"] == "unknown"
 
 
 def test_shell_spec_kind_does_not_override_127(tmp_path):
-    res = _step_shell(_ctx(tmp_path), {"cmd": "nicht-da-xyz", "failure_kind": "outcome"}, lambda m: None)
+    res = _step_shell(_ctx(tmp_path), {"cmd": "not-there-xyz", "failure_kind": "outcome"}, lambda m: None)
     assert res["failure_kind"] == "environment"
 
 
@@ -150,14 +150,14 @@ def test_shell_placeholder_clash_is_environment(tmp_path):
     assert _step_shell(_ctx(tmp_path), step, lambda m: None)["failure_kind"] == "environment"
 
 
-# ---------------------------------------------------------------- Spec-Validierung
+# ---------------------------------------------------------------- Spec validation
 @pytest.mark.parametrize("value", ["outcome", "transient", "environment"])
 def test_spec_accepts_failure_kind(projects_dir, value):
     _spec(projects_dir, "fk_ok", _shell("s", "true", f"        failure_kind: {value}\n"))
     assert "_error" not in specs.load_projects()["fk_ok"]
 
 
-@pytest.mark.parametrize("value", ["interrupted", "unknown", "kaputt"])
+@pytest.mark.parametrize("value", ["interrupted", "unknown", "broken"])
 def test_spec_rejects_failure_kind(projects_dir, value):
     _spec(projects_dir, "fk_bad", _shell("s", "true", f"        failure_kind: {value}\n"))
     assert "failure_kind" in specs.load_projects()["fk_bad"]["_error"]
@@ -170,13 +170,13 @@ def test_spec_rejects_non_string_failure_kind(projects_dir, value):
 
 
 def test_spec_rejects_failure_kind_on_non_shell_step(projects_dir):
-    """Nur shell-Steps lesen `failure_kind`; sonst wäre es still wirkungslos."""
+    """Only shell steps read `failure_kind`; otherwise it would silently have no effect."""
     step = "      - type: llm\n        name: s\n        prompt: p\n        failure_kind: outcome\n"
     _spec(projects_dir, "fk_llm", step)
     assert "nur für shell-Steps" in specs.load_projects()["fk_llm"]["_error"]
 
 
-# ---------------------------------------------------------------- Run-Store (Altbestand)
+# ---------------------------------------------------------------- Run store (legacy records)
 def _rec(status, **extra):
     return {"id": "r1", "project": "p", "loop": "l", "status": status, **extra}
 
@@ -199,7 +199,7 @@ def test_stored_kind_and_retry_after_are_read():
     assert run.retry_after == "2026-10-26T12:00:00+00:00"
 
 
-# ---------------------------------------------------------------- Suche
+# ---------------------------------------------------------------- Search
 def _write(runs_dir, run_id, status, kind=None):
     rec = _rec(status, id=run_id, started=f"2026-10-2{run_id[-1]}T00:00:00+00:00")
     if kind:
@@ -210,7 +210,7 @@ def _write(runs_dir, run_id, status, kind=None):
 def test_search_filters_by_failure_kind(runs_dir):
     _write(runs_dir, "r1", "fail", "transient")
     _write(runs_dir, "r2", "error", "environment")
-    _write(runs_dir, "r3", "error")  # Altbestand → unknown
+    _write(runs_dir, "r3", "error")  # legacy record → unknown
     _write(runs_dir, "r4", "pass")
     page = runsearch.search_runs("p", failure_kind="environment")
     assert [r["id"] for r in page["runs"]] == ["r2"]
@@ -262,16 +262,16 @@ def test_alert_passed_run_has_no_kind(monkeypatch, runs_dir):
 
 
 def test_fingerprint_ignores_kind():
-    """ADR 0035 Nr. 5: der Dedup-Fingerprint (ADR 0025) bleibt unverändert — sonst öffnete der Umstieg
-    für jeden offenen Alert ein neues Issue."""
+    """ADR 0035 no. 5: the dedup fingerprint (ADR 0025) stays unchanged — otherwise the switch
+    would open a new issue for every open alert."""
     assert notify._alert_fingerprint(_failed_record("transient")) == notify._alert_fingerprint(
         _failed_record("outcome")
     )
 
 
 def test_unknown_loop_is_environment(runs_dir, projects_dir):
-    """Projekt/Loop unbekannt → environment; bleibt ein RuntimeError für bestehende Aufrufer."""
+    """Unknown project/loop → environment; stays a RuntimeError for existing callers."""
     name = _spec(projects_dir, "fk_noloop", _shell("s1", "true"))
     with pytest.raises(RuntimeError) as exc:
-        fabrikant.run_loop(name, "gibtsnicht")
+        fabrikant.run_loop(name, "doesnotexist")
     assert classify_exception(exc.value).kind is FailureKind.ENVIRONMENT

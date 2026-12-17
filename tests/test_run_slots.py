@@ -1,4 +1,4 @@
-"""Run-Slots (ADR 0028): max_parallel, Dedup, parallele Loops ohne Projekt-Lock."""
+"""Run slots (ADR 0028): max_parallel, dedup, parallel loops without a project lock."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from fabrikant import config, engine, runs
 
 @pytest.fixture
 def limit(monkeypatch):
-    """max_parallel pro Test steuerbar (ohne Spec-Dateien); eigener Pool, unabhängig von FABRIKANT_WORKERS."""
+    """max_parallel controllable per test (without spec files); own pool, independent of FABRIKANT_WORKERS."""
     box = {"n": 2}
     pool = engine._WorkerPool(8)
     monkeypatch.setattr(engine, "_run_pool", pool)
@@ -28,7 +28,7 @@ def test_claim_respects_limit(limit):
     a = runs.claim_run("slotp1", "a")
     b = runs.claim_run("slotp1", "b")
     assert a and b
-    assert runs.claim_run("slotp1", "c") is None  # über dem Limit: verworfen
+    assert runs.claim_run("slotp1", "c") is None  # over the limit: dropped
     a.release()
     c = runs.claim_run("slotp1", "c")
     assert c is not None
@@ -42,7 +42,7 @@ def test_claim_release_idempotent(limit):
     a.release()
     a.release()
     b = runs.claim_run("slotp2", "b")
-    assert b is not None  # Doppel-Release hat den Zähler nicht verfälscht
+    assert b is not None  # the double release did not skew the counter
     assert runs.claim_run("slotp2", "c") is None
     b.release()
 
@@ -73,9 +73,9 @@ def test_dedup_same_loop_and_issue(limit):
 def test_dedup_pr_and_plain_loop(limit):
     limit["n"] = 5
     a = runs.claim_run("slotp5", "review-pr", {"pr_number": 3})
-    assert runs.claim_run("slotp5", "review-pr", {"pr_number": "3"}) is None  # int/str gleich
+    assert runs.claim_run("slotp5", "review-pr", {"pr_number": "3"}) is None  # int/str equal
     cron = runs.claim_run("slotp5", "cron-loop")
-    assert runs.claim_run("slotp5", "cron-loop") is None  # ohne Bezug: ein Run pro Loop
+    assert runs.claim_run("slotp5", "cron-loop") is None  # without a reference: one run per loop
     a.release()
     cron.release()
 
@@ -91,7 +91,7 @@ def test_blocking_claim_waits_for_slot(limit):
     t = threading.Thread(target=waiter)
     t.start()
     time.sleep(0.1)
-    assert not got  # wartet
+    assert not got  # waiting
     a.release()
     t.join(5)
     assert got and got[0] is not None
@@ -104,7 +104,7 @@ def test_blocking_claim_waits_for_dedup_key(limit):
     t = threading.Thread(target=lambda: got.append(runs.claim_run("slotp7", "a", {"issue_number": 1}, blocking=True)))
     t.start()
     time.sleep(0.1)
-    assert not got  # wartet auf den aktiven Run, statt verworfen zu werden
+    assert not got  # waiting for the active run instead of being dropped
     a.release()
     t.join(5)
     assert got and got[0] is not None
@@ -119,7 +119,7 @@ def _write_spec(projects_dir, tmp_path, name, extra):
 
 
 def test_max_parallel_for_default_and_spec(projects_dir, tmp_path):
-    assert runs.max_parallel_for("unbekannt") == config.DEFAULT_MAX_PARALLEL
+    assert runs.max_parallel_for("unknown") == config.DEFAULT_MAX_PARALLEL
     _write_spec(projects_dir, tmp_path, "mp", "repo: {branch: main}\nmax_parallel: 5\n")
     assert runs.max_parallel_for("mp") == 5
     _write_spec(projects_dir, tmp_path, "mp_default", "repo: {branch: main}\n")
@@ -127,12 +127,12 @@ def test_max_parallel_for_default_and_spec(projects_dir, tmp_path):
 
 
 def test_repoless_spec_is_forced_to_one_parallel_run(projects_dir, tmp_path):
-    """ADR 0028: ohne `repo:` keine Isolation → max_parallel fest 1, auch bei höherem Spec-Wert."""
+    """ADR 0028: without `repo:` no isolation → max_parallel fixed at 1, even with a higher spec value."""
     _write_spec(projects_dir, tmp_path, "norepo", "max_parallel: 5\n")
     assert runs.max_parallel_for("norepo") == 1
     first = runs.claim_run("norepo", "l", {"issue_number": 1})
     assert first is not None
-    assert runs.claim_run("norepo", "l", {"issue_number": 2}) is None  # sonst Dedup-fremd, aber Limit 1
+    assert runs.claim_run("norepo", "l", {"issue_number": 2}) is None  # otherwise unrelated to dedup, but limit 1
     first.release()
     again = runs.claim_run("norepo", "l", {"issue_number": 2})
     assert again is not None
@@ -150,7 +150,7 @@ def test_max_parallel_spec_validation(tmp_path):
 
 
 def test_long_develop_does_not_block_other_loops(monkeypatch, limit):
-    """AC: ein laufender develop-Run blockiert review-pr/pr-reply/refine nicht."""
+    """AC: a running develop run does not block review-pr/pr-reply/refine."""
     limit["n"] = 4
     release_develop = threading.Event()
     started: dict[str, threading.Event] = {n: threading.Event() for n in ("develop", "review-pr", "pr-reply", "refine")}
@@ -167,7 +167,7 @@ def test_long_develop_does_not_block_other_loops(monkeypatch, limit):
     engine._safe_run("parproj", "pr-reply", "cron")
     engine._safe_run("parproj", "refine", "on_issue:#2", {"issue_number": 2})
     for name in ("review-pr", "pr-reply", "refine"):
-        assert started[name].wait(5), f"{name} wurde vom develop-Run blockiert"
+        assert started[name].wait(5), f"{name} was blocked by the develop run"
     release_develop.set()
 
 
@@ -185,11 +185,11 @@ def test_safe_run_drops_over_limit_and_releases(monkeypatch, limit):
     deadline = time.monotonic() + 5
     while not ran and time.monotonic() < deadline:
         time.sleep(0.01)
-    engine._safe_run("dropproj", "b", "cron")  # über dem Limit → verworfen
+    engine._safe_run("dropproj", "b", "cron")  # over the limit → dropped
     time.sleep(0.2)
     assert ran == ["a"]
     gate.set()
-    # Slot wird frei (auch nach Exception)
+    # the slot becomes free (also after an exception)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         c = runs.claim_run("dropproj", "c")
@@ -197,7 +197,7 @@ def test_safe_run_drops_over_limit_and_releases(monkeypatch, limit):
             c.release()
             return
         time.sleep(0.01)
-    pytest.fail("Slot nach Run nicht freigegeben")
+    pytest.fail("slot not released after the run")
 
 
 def test_safe_run_releases_slot_on_exception(monkeypatch, limit):
@@ -206,7 +206,7 @@ def test_safe_run_releases_slot_on_exception(monkeypatch, limit):
 
     def boom(*a, **k):
         done.set()
-        raise RuntimeError("kaputt")
+        raise RuntimeError("broken")
 
     monkeypatch.setattr(engine, "run_loop", boom)
     engine._safe_run("boomproj", "a", "cron")
@@ -218,15 +218,15 @@ def test_safe_run_releases_slot_on_exception(monkeypatch, limit):
             c.release()
             return
         time.sleep(0.01)
-    pytest.fail("Slot nach fehlgeschlagenem Run nicht freigegeben")
+    pytest.fail("slot not released after the failed run")
 
 
 def test_safe_run_skips_if_record_exists(runs_dir, monkeypatch, limit):
-    """AC: Trigger mit Issue/PR-Bezug wird verworfen, wenn ein Run-Record für
-    denselben Trigger bereits auf Disk liegt. Die Work kann lange im
-    Pool-Queue gesessen haben, während ein früherer Run für denselben Trigger
-    bereits abgeschlossen und sein Record geschrieben wurde — die Poll-Zeit-
-    Dedup reicht dann nicht (Doppel-Runs, Issue #226, Okt 2026)."""
+    """AC: a trigger with an issue/PR reference is dropped when a run record for
+    the same trigger is already on disk. The work may have sat in the pool queue
+    for a long time while an earlier run for the same trigger already finished
+    and wrote its record — poll-time dedup is then not enough (duplicate runs,
+    issue #226, Oct 2026)."""
     limit["n"] = 4
     put_run(
         "dedupproj", {"id": "r1", "project": "dedupproj", "loop": "develop", "trigger": "on_issue:#1", "status": "pass"}
@@ -239,11 +239,11 @@ def test_safe_run_skips_if_record_exists(runs_dir, monkeypatch, limit):
     monkeypatch.setattr(engine, "run_loop", fake_run_loop)
     engine._safe_run("dedupproj", "develop", "on_issue:#1", {"issue_number": 1})
     time.sleep(0.3)
-    assert ran == [], "Run trotz bestehendem Record gestartet"
+    assert ran == [], "run started despite an existing record"
 
 
 def test_safe_run_runs_if_no_record(runs_dir, monkeypatch, limit):
-    """AC: Ohne bestehenden Record wird der Trigger-Run gestartet."""
+    """AC: without an existing record the trigger run is started."""
     limit["n"] = 4
     done = threading.Event()
     ran: list[str] = []
@@ -265,8 +265,8 @@ def _paused(project: str, loop: str, variables: dict, run_id: str = "r1", status
 def test_paused_run_blocks_second_claim(limit):
     _paused("pausep1", "approval", {"pr_number": 5})
     assert runs.claim_run("pausep1", "approval", {"pr_number": 5}) is None
-    other = runs.claim_run("pausep1", "approval", {"pr_number": 6})  # anderer PR
-    other_loop = runs.claim_run("pausep1", "review", {"pr_number": 5})  # anderer Loop
+    other = runs.claim_run("pausep1", "approval", {"pr_number": 6})  # other PR
+    other_loop = runs.claim_run("pausep1", "review", {"pr_number": 5})  # other loop
     assert other and other_loop
     other.release()
     other_loop.release()
@@ -312,8 +312,8 @@ def test_a_queued_claim_arriving_during_the_lookup_makes_a_trigger_claim_yield(l
 
 
 def test_paused_run_does_not_block_own_resume_claim(limit):
-    """Nicht-blockierender Claim mit `exclude_run_id` (CLI-/Chat-Resume): der
-    eigene pausierte Record blockiert nicht, ein fremder tut es schon."""
+    """Non-blocking claim with `exclude_run_id` (CLI/chat resume): the own paused
+    record does not block, a foreign one does."""
     _paused("pausep4", "approval", {"pr_number": 5}, run_id="r1")
     own = runs.claim_run("pausep4", "approval", {"pr_number": 5}, exclude_run_id="r1")
     assert own is not None
@@ -332,7 +332,7 @@ def test_finished_or_unreferenced_records_do_not_block(limit):
 
 
 def test_safe_run_dedupes_queued_trigger(monkeypatch, limit):
-    """Pool ausgelastet: zweiter Poll für denselben Trigger reiht nicht erneut ein."""
+    """Pool exhausted: a second poll for the same trigger does not queue again."""
     pool = engine._WorkerPool(1)
     monkeypatch.setattr(engine, "_run_pool", pool)
     gate = threading.Event()
@@ -352,8 +352,8 @@ def test_safe_run_dedupes_queued_trigger(monkeypatch, limit):
             time.sleep(0.01)
         time.sleep(0.2)
         assert ran.count("on_pr:#1") == 1
-        assert ("qp", "approval", "on_pr:#1") not in engine._queued_triggers  # nach Start wieder frei
-        engine._safe_run("qp", "approval", "on_pr:#1", {"pr_number": 1})  # erneut einreihbar
+        assert ("qp", "approval", "on_pr:#1") not in engine._queued_triggers  # free again after start
+        engine._safe_run("qp", "approval", "on_pr:#1", {"pr_number": 1})  # can be queued again
         time.sleep(0.3)
         assert ran.count("on_pr:#1") == 2
     finally:
@@ -362,9 +362,8 @@ def test_safe_run_dedupes_queued_trigger(monkeypatch, limit):
 
 
 def test_safe_run_skips_when_paused_while_queued(monkeypatch, limit):
-    """AC: Ein im Pool-Queue wartender Trigger-Run startet nicht mehr, wenn der
-    Loop inzwischen paused/disabled ist (ADR 0019) — der Scheduler prüft nur
-    beim Einreihen."""
+    """AC: a trigger run waiting in the pool queue no longer starts when the loop
+    is meanwhile paused/disabled (ADR 0019) — the scheduler checks only when queueing."""
     pool = engine._WorkerPool(1)
     monkeypatch.setattr(engine, "_run_pool", pool)
     gate = threading.Event()
@@ -375,19 +374,19 @@ def test_safe_run_skips_when_paused_while_queued(monkeypatch, limit):
         deadline = time.monotonic() + 5
         while not ran and time.monotonic() < deadline:
             time.sleep(0.01)
-        # Loop wird pausiert, während der develop-Run im Pool-Queue wartet
+        # the loop is paused while the develop run waits in the pool queue
         monkeypatch.setattr(engine.pause, "effective_state", lambda _p, _l: "paused")
         engine._safe_run("pausedproj", "develop", "cron")
         gate.set()
         time.sleep(0.3)
-        assert ran == ["blocker"], "Trigger-Run trotz Pause gestartet"
+        assert ran == ["blocker"], "trigger run started despite the pause"
     finally:
         gate.set()
         pool.shutdown()
 
 
 def test_safe_run_sets_done_after_run_and_when_dropped(monkeypatch, limit):
-    """`done` meldet dem Scheduler das Ende eines Trigger-Runs — auch wenn er verworfen wird."""
+    """`done` reports the end of a trigger run to the scheduler — also when it is dropped."""
     limit["n"] = 1
     started, gate = threading.Event(), threading.Event()
 
@@ -398,9 +397,9 @@ def test_safe_run_sets_done_after_run_and_when_dropped(monkeypatch, limit):
     monkeypatch.setattr(engine, "run_loop", fake_run_loop)
     ran = threading.Event()
     engine._safe_run("doneproj", "a", "cron", done=ran)
-    assert started.wait(5)  # "a" hält den einzigen Slot …
+    assert started.wait(5)  # "a" holds the only slot …
     dropped = threading.Event()
-    engine._safe_run("doneproj", "b", "cron", done=dropped)  # … also wird "b" verworfen
+    engine._safe_run("doneproj", "b", "cron", done=dropped)  # … so "b" is dropped
     assert dropped.wait(5)
     assert not ran.is_set()
     gate.set()
@@ -408,7 +407,7 @@ def test_safe_run_sets_done_after_run_and_when_dropped(monkeypatch, limit):
 
 
 def test_safe_run_sets_done_when_already_queued(monkeypatch):
-    """Ist derselbe Trigger schon eingereiht, gibt es nichts abzuwarten: `done` sofort gesetzt."""
+    """If the same trigger is already queued, there is nothing to wait for: `done` is set immediately."""
     monkeypatch.setitem(engine._queued_triggers, ("qproj", "l", "cron"), time.time())
     done = threading.Event()
     engine._safe_run("qproj", "l", "cron", done=done)
@@ -439,7 +438,7 @@ def test_safe_run_calls_on_claimed_before_run(monkeypatch, limit):
 def test_safe_run_calls_on_rejected_over_limit(monkeypatch, limit):
     limit["n"] = 0
     events, cbs = _callbacks()
-    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("kein Run über dem Limit"))
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("no run over the limit"))
     engine._safe_run("cbproj2", "a", "on_slack:C1:1.0", {}, **cbs)
     assert events["rejected"].wait(5) and not events["claimed"].is_set()
 
@@ -449,33 +448,33 @@ def test_safe_run_calls_on_rejected_when_paused(monkeypatch, limit):
 
     events, cbs = _callbacks()
     monkeypatch.setattr(pause, "effective_state", lambda *_a: "paused")
-    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("kein Run bei Pause"))
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("no run when paused"))
     engine._safe_run("cbproj3", "a", "on_slack:C1:1.0", {}, **cbs)
     assert events["rejected"].wait(5) and not events["claimed"].is_set()
 
 
 def test_safe_run_skips_slack_trigger_with_record(runs_dir, monkeypatch, limit):
-    """on_slack-Trigger identifiziert eine einzelne Nachricht: bestehender Record → verworfen."""
+    """An on_slack trigger identifies a single message: an existing record → dropped."""
     trigger = "on_slack:C1:200.0"
     put_run("slackproj", {"id": "r1", "project": "slackproj", "loop": "triage", "trigger": trigger, "status": "pass"})
     events, cbs = _callbacks()
-    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("Doppel-Run"))
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("duplicate run"))
     engine._safe_run("slackproj", "triage", trigger, {}, **cbs)
     assert events["rejected"].wait(5)
 
 
 @pytest.mark.parametrize("trigger", ["on_pr:#7@abc123", "on_pr:#7@u20261113T142820Z"])
 def test_safe_run_skips_pr_reconcile_trigger_with_record(runs_dir, monkeypatch, limit, trigger):
-    """on_pr-Reconcile-Key (head/updated) mit bestehendem Record: wartende Kopie → verworfen."""
+    """on_pr reconcile key (head/updated) with an existing record: a waiting copy → dropped."""
     put_run("prproj", {"id": "r1", "project": "prproj", "loop": "rev", "trigger": trigger, "status": "pass"})
     events, cbs = _callbacks()
-    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("Doppel-Run"))
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("duplicate run"))
     engine._safe_run("prproj", "rev", trigger, {}, **cbs)
     assert events["rejected"].wait(5)
 
 
 def test_safe_run_plain_pr_trigger_stays_repeatable(runs_dir, monkeypatch, limit):
-    """Event-Modus `on_pr:#N` feuert bei Updates erneut: bestehender Record verwirft nicht."""
+    """Event mode `on_pr:#N` fires again on updates: an existing record does not drop it."""
     put_run("prproj2", {"id": "r1", "project": "prproj2", "loop": "rev", "trigger": "on_pr:#7", "status": "pass"})
     ran = threading.Event()
     events, cbs = _callbacks()
@@ -489,9 +488,9 @@ def test_safe_run_plain_pr_trigger_stays_repeatable(runs_dir, monkeypatch, limit
     [("race1", "on_pr:#7@u20261113T142820Z", True), ("race2", "on_issue:#7", True), ("race3", "on_pr:#7", False)],
 )
 def test_claim_trigger_run_rechecks_record_after_claim(runs_dir, monkeypatch, limit, project, trigger, rejected):
-    """Lücke Prüfung → Claim: der frühere Run endet (Record geschrieben, Claim frei)
-    genau zwischen beiden. Die One-off-Prüfung läuft mit gehaltenem Claim → verworfen,
-    Claim freigegeben; `on_pr:#N` (Event-Modus) bleibt wiederholbar."""
+    """Gap between check and claim: the earlier run ends (record written, claim free)
+    exactly between the two. The one-off check runs with the claim held → dropped,
+    claim released; `on_pr:#N` (event mode) stays repeatable."""
     real_claim = engine.claim_run
 
     def claim_after_first_run_finished(*a, **k):
@@ -503,14 +502,14 @@ def test_claim_trigger_run_rechecks_record_after_claim(runs_dir, monkeypatch, li
     assert (claim is None) is rejected
     if claim is not None:
         claim.release()
-    again = real_claim(project, "rev", {"pr_number": 7})  # Claim nicht hängen geblieben
+    again = real_claim(project, "rev", {"pr_number": 7})  # the claim did not get stuck
     assert again is not None
     again.release()
 
 
 def test_claim_trigger_run_releases_claim_on_record_read_error(monkeypatch, limit):
     def boom(*a, **k):
-        raise PermissionError("simuliert")
+        raise PermissionError("simulated")
 
     monkeypatch.setattr(engine, "loop_run_triggers", boom)
     with pytest.raises(PermissionError):
@@ -535,17 +534,17 @@ def test_is_once_trigger(trigger, once):
     assert engine._is_once_trigger(trigger) is once
 
 
-def test_safe_run_callback_error_does_not_stop_run(monkeypatch, limit, capsys):
+def test_safe_run_callback_error_does_not_stop_run(monkeypatch, limit, logs):
     done = threading.Event()
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: done.set())
 
     def boom():
-        raise RuntimeError("geheim")
+        raise RuntimeError("secret-cause")
 
     engine._safe_run("cbproj4", "a", "cron", on_claimed=boom)
     assert done.wait(5)
-    out = capsys.readouterr().out
-    assert "RuntimeError" in out and "geheim" not in out
+    out = logs()
+    assert "RuntimeError" in out and "secret-cause" not in out
 
 
 def test_paused_run_blocks_exclusive_group_mates(limit, monkeypatch):

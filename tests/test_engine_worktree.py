@@ -1,4 +1,4 @@
-"""Engine: Worktree pro Run, Cleanup und gemeinsamer Agent-State (ADR 0028)."""
+"""Engine: one worktree per run, cleanup and shared agent state (ADR 0028)."""
 
 from __future__ import annotations
 
@@ -88,15 +88,15 @@ def test_pause_keeps_worktree_and_resume_reuses_then_cleans(runs_dir, projects_d
     assert (wt / "pre.txt").is_file()
     approve_gate(name, rec["id"])
     rec2 = run_loop(name, "s", resume_id=rec["id"])
-    assert rec2["status"] == "pass"  # pre.txt aus dem Worktree vor der Pause ist noch da
+    assert rec2["status"] == "pass"  # pre.txt from before the pause is still there in the worktree
     assert not wt.exists()
 
 
 def test_agent_state_merged_into_shared_state(runs_dir, projects_dir, tmp_path, monkeypatch):
-    # wie der Agent: den geseedeten Stand lesen und einen Key ergänzen
+    # like the agent: read the seeded state and add a key
     py = "import json; p='state/reviewed-prs.json'; d=json.load(open(p)); d['7']='sha7'; json.dump(d, open(p, 'w'))"
     cmd = f'python3 -c "{py}"'
-    step = json.dumps({"name": "w", "type": "shell", "cmd": cmd})  # JSON ist gültiges YAML
+    step = json.dumps({"name": "w", "type": "shell", "cmd": cmd})  # JSON is valid YAML
     name = _setup(projects_dir, tmp_path, monkeypatch, f"- {step}")
     shared = agent_state.shared_dir(name) / "reviewed-prs.json"
     shared.parent.mkdir(parents=True)
@@ -120,7 +120,7 @@ def test_worktree_cleanup_error_is_persisted_not_raised(runs_dir, projects_dir, 
 
     monkeypatch.setattr(engine, "cleanup_run_worktree", boom)
     rec = run_loop(name, "s")
-    assert rec["status"] == "pass"  # Cleanup-Fehler kippt den Run nicht
+    assert rec["status"] == "pass"  # a cleanup error does not fail the run
     assert "Worktree cleanup failed" in rec["worktree_cleanup_error"]
     assert "Worktree cleanup failed" in _stored(name, rec)["worktree_cleanup_error"]
     log = (runs_dir / name / f"{rec['id']}.log").read_text()
@@ -128,7 +128,7 @@ def test_worktree_cleanup_error_is_persisted_not_raised(runs_dir, projects_dir, 
 
 
 def test_worktree_cleanup_incomplete_is_reported(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Cleanup meldet „nicht entfernt“ (False) → Fehler im Record statt stillem Erfolg."""
+    """Cleanup reports 'not removed' (False) -> error in the record instead of silent success."""
     from fabrikant import engine
 
     name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'true'}")
@@ -139,7 +139,7 @@ def test_worktree_cleanup_incomplete_is_reported(runs_dir, projects_dir, tmp_pat
 
 
 def test_unexpected_cleanup_error_is_not_swallowed(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Kein breites except: ein Programmierfehler im Cleanup wird als Run-Fehler sichtbar."""
+    """No broad except: a programming error in cleanup surfaces as a run error."""
     from fabrikant import engine
 
     name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'true'}")
@@ -153,11 +153,11 @@ def test_unexpected_cleanup_error_is_not_swallowed(runs_dir, projects_dir, tmp_p
     except RuntimeError as e:
         assert "bug" in str(e)
     else:  # pragma: no cover
-        raise AssertionError("RuntimeError muss durchschlagen")
+        raise AssertionError("RuntimeError must propagate")
 
 
 def test_state_merge_error_is_persisted_and_keeps_worktree(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Merge scheitert → Fehler im Record, Worktree (ungemergter Stand) bleibt, Cleanup wird nicht versucht."""
+    """Merge fails -> error in the record, the worktree (unmerged state) stays, cleanup is not attempted."""
     from fabrikant import engine
 
     name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'true'}")
@@ -194,7 +194,7 @@ def test_cleanup_error_on_pause_is_persisted(runs_dir, projects_dir, tmp_path, m
     rec = run_loop(name, "s")
     assert rec["status"] == "needs_approval"
     assert "Agent state merge failed" in _stored(name, rec)["state_merge_error"]
-    assert (tmp_path / "wt" / name / rec["id"]).is_dir()  # Pause behält den Worktree
+    assert (tmp_path / "wt" / name / rec["id"]).is_dir()  # the pause keeps the worktree
 
 
 def test_cleanup_rejected_run_removes_worktree_and_reports_errors(runs_dir, projects_dir, tmp_path, monkeypatch):

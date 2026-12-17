@@ -1,4 +1,4 @@
-"""scripts/check-adr-numbers.py — Kollisionen, next, fix gegen ein echtes Temp-Git-Repo; offene PRs (gh gemockt)."""
+"""scripts/check-adr-numbers.py — collisions, next, fix against a real temp git repo; open PRs (gh mocked)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def mod():
 
 @pytest.fixture(autouse=True)
 def open_prs(mod, monkeypatch):
-    """Offene PRs als Liste `{headRefName, files}` — Default: keine (nie echtes gh/Netz)."""
+    """Open PRs as a list of `{headRefName, files}` — default: none (never real gh/network)."""
     prs: list[dict] = []
     monkeypatch.setattr(mod, "_gh_open_prs", lambda repo: prs)
     return prs
@@ -37,8 +37,8 @@ def _git(cwd: Path, *args: str) -> None:
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
-    """Repo mit Unterverzeichnis `pkg/` (wie fabrikant/), main hat ADRs 1, 2, 5 (Lücke); Branch `feat`.
-    `origin/main` ist eine lokale Ref auf main."""
+    """Repo with a `pkg/` subdirectory (like fabrikant/), main has ADRs 1, 2, 5 (gap); branch `feat`.
+    `origin/main` is a local ref to main."""
     pkg = tmp_path / "pkg"
     adr = pkg / "docs" / "adr"
     adr.mkdir(parents=True)
@@ -83,7 +83,7 @@ def test_staged_collision_detected(mod, repo, capsys):
 
 
 def test_gap_number_is_free(mod, repo):
-    _add(repo, "0003-fills-gap.md")  # 3 ist auf main nicht vergeben
+    _add(repo, "0003-fills-gap.md")  # 3 is not taken on main
     assert mod.collisions("origin/main") == []
 
 
@@ -96,31 +96,31 @@ def test_committed_branch_with_head(mod, repo):
 
 
 def test_fix_renumbers_consecutively_and_updates_references(mod, repo):
-    _add(repo, "0005-one.md", "# ADR 0005: one\nSiehe ADR 0005.\n")
+    _add(repo, "0005-one.md", "# ADR 0005: one\nSee ADR 0005.\n")
     _add(repo, "0001-two.md", "# ADR 0001: two\n")
-    (repo / "README.md").write_text("alt\n")
+    (repo / "README.md").write_text("old\n")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "readme")
-    (repo / "README.md").write_text("alt\nSiehe ADR 0005 und 0005-one.md\n")
+    (repo / "README.md").write_text("old\nSee ADR 0005 and 0005-one.md\n")
     (repo / "docs" / "adr" / "README.md").write_text("| [0005](0005-gamma.md) |\n| [0005](0005-one.md) |\n")
 
     moves = mod.fix("origin/main")
 
     assert sorted(new for _, new in moves) == ["docs/adr/0006-two.md", "docs/adr/0007-one.md"]
     one = (repo / "docs/adr/0007-one.md").read_text()
-    assert one == "# ADR 0007: one\nSiehe ADR 0007.\n"
+    assert one == "# ADR 0007: one\nSee ADR 0007.\n"
     assert (repo / "docs/adr/0006-two.md").read_text() == "# ADR 0006: two\n"
-    assert (repo / "README.md").read_text() == "alt\nSiehe ADR 0007 und 0007-one.md\n"
+    assert (repo / "README.md").read_text() == "old\nSee ADR 0007 and 0007-one.md\n"
     index = (repo / "docs/adr/README.md").read_text()
     assert "[0005](0005-gamma.md)" in index and "[0007](0007-one.md)" in index
     assert mod.collisions("origin/main") == []
 
 
 def test_fix_keeps_base_adrs_and_old_references_untouched(mod, repo):
-    (repo / "docs" / "adr" / "0002-beta.md").write_text("# ADR 0002: beta\nbearbeitet\n")  # Base-ADR geändert
+    (repo / "docs" / "adr" / "0002-beta.md").write_text("# ADR 0002: beta\nedited\n")  # base ADR modified
     _git(repo, "stash", "push", "-u", "-m", "adr-test-wip")
     _git(repo, "checkout", "main")
-    (repo / "NOTES.md").write_text("Alt ADR 0005 (main).\n")
+    (repo / "NOTES.md").write_text("Old ADR 0005 (main).\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "notes")
     _git(repo, "update-ref", "refs/remotes/origin/main", "main")
@@ -128,13 +128,13 @@ def test_fix_keeps_base_adrs_and_old_references_untouched(mod, repo):
     _git(repo, "rebase", "main")
     _git(repo, "stash", "pop")
     _add(repo, "0005-new.md")
-    (repo / "NOTES.md").write_text("Alt ADR 0005 (main).\nNeu ADR 0005.\n")
+    (repo / "NOTES.md").write_text("Old ADR 0005 (main).\nNew ADR 0005.\n")
 
     mod.fix("origin/main")
 
-    assert (repo / "NOTES.md").read_text() == "Alt ADR 0005 (main).\nNeu ADR 0006.\n"
+    assert (repo / "NOTES.md").read_text() == "Old ADR 0005 (main).\nNew ADR 0006.\n"
     assert (repo / "docs/adr/0005-gamma.md").read_text() == "# ADR 0005: gamma\n"
-    assert (repo / "docs/adr/0002-beta.md").read_text() == "# ADR 0002: beta\nbearbeitet\n"
+    assert (repo / "docs/adr/0002-beta.md").read_text() == "# ADR 0002: beta\nedited\n"
 
 
 def test_fix_without_collision_is_noop(mod, repo, capsys):
@@ -162,7 +162,7 @@ def test_fix_renumbers_staged_collision(mod, repo):
     assert moves == [("docs/adr/0005-staged.md", "docs/adr/0006-staged.md")]
     assert not (repo / "docs/adr/0005-staged.md").exists()
     assert (repo / "docs/adr/0006-staged.md").read_text() == "# ADR 0006: staged\n"
-    assert mod.main(["check"]) == 0  # fix → check: Index zeigt keine alte Nummer mehr
+    assert mod.main(["check"]) == 0  # fix → check: the index shows no old number anymore
 
 
 def test_fix_updates_ignored_reference_file(mod, repo):
@@ -170,21 +170,21 @@ def test_fix_updates_ignored_reference_file(mod, repo):
     generated = repo / "generated"
     generated.mkdir()
     reference = generated / "report.md"
-    reference.write_text("Siehe ADR 0005 und 0005-new.md\n")
+    reference.write_text("See ADR 0005 and 0005-new.md\n")
     _add(repo, "0005-new.md", "# ADR 0005: new\n")
     _git(repo, "add", ".gitignore")
     _git(repo, "commit", "-m", "ignore generated reports")
 
     mod.fix("origin/main")
 
-    assert reference.read_text() == "Siehe ADR 0006 und 0006-new.md\n"
+    assert reference.read_text() == "See ADR 0006 and 0006-new.md\n"
 
 
-# ---------------------------------------------------------------- offene PRs (Umnummerierung 2026-10-20)
+# ---------------------------------------------------------------- open PRs (renumbering 2026-10-20)
 def test_next_counts_open_prs_but_not_own_branch_or_other_dirs(mod, repo, open_prs, capsys):
     open_prs += [
         _pr("other", "pkg/docs/adr/0008-other.md", "pkg/src/x.py"),
-        _pr("feat", "pkg/docs/adr/0012-mine.md"),  # PR des aktuellen Branches
+        _pr("feat", "pkg/docs/adr/0012-mine.md"),  # PR of the current branch
         _pr("elsewhere", "otherproject/docs/adr/0040-x.md", "pkg/docs/adr/README.md"),
     ]
     mod.main(["next"])
@@ -211,20 +211,20 @@ def test_fix_skips_numbers_reserved_by_open_prs(mod, repo, open_prs):
 
 
 def test_fix_never_rewrites_runtime_dirs(mod, repo):
-    """Run-Transkripte (runs/, ignoriert) bleiben Historie, auch wenn sie die alte Nummer nennen."""
+    """Run transcripts (runs/, ignored) stay history, even if they name the old number."""
     (repo / ".gitignore").write_text("runs/\n")
     _git(repo, "add", ".gitignore")
     _git(repo, "commit", "-m", "ignore runs")
     record = repo / "runs" / "p" / "r.json"
     record.parent.mkdir(parents=True)
-    record.write_text(json.dumps({"log": "ADR 0005 und 0005-new.md"}))
+    record.write_text(json.dumps({"log": "ADR 0005 and 0005-new.md"}))
     _add(repo, "0005-new.md")
     mod.fix("origin/main")
-    assert "ADR 0005 und 0005-new.md" in record.read_text()
+    assert "ADR 0005 and 0005-new.md" in record.read_text()
 
 
 def test_gh_open_prs_parses_json(mod, monkeypatch):
-    monkeypatch.undo()  # echtes _gh_open_prs, nur subprocess gemockt
+    monkeypatch.undo()  # real _gh_open_prs, only subprocess mocked
     calls = []
 
     def fake_run(cmd, check, capture_output, text):

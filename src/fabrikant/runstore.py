@@ -349,6 +349,9 @@ def parse_run(rec: Mapping[str, Any], project: str | None = None) -> Run:
         golden=_text(rec.get("golden")),
         attempt=attempt_of(rec),
         worktree_cleanup_error=_text(rec.get("worktree_cleanup_error")),
+        cancel_requested_at=_text(rec.get("cancel_requested_at")),
+        cancel_requested_by=_opt_text(rec.get("cancel_requested_by")),
+        cancel_requested_note=_opt_text(rec.get("cancel_requested_note")),
         vars=run_vars,
     )
 
@@ -786,6 +789,52 @@ class BaseRunStore(ABC):
             raw["error"] = error
             raw.update(failure.fields())
             raw["finished"] = config.utcnow().isoformat()
+            return raw
+
+        return self._modify(project, run_id, mutate)
+
+    def request_cancel(self, project: str, run_id: str, *, actor: str | None = None, note: str | None = None) -> dict:
+        """Record a cancel request (ADR 0098): ``cancel_requested_at``/``cancel_requested_by``/``note``.
+
+        Read-modify-write, only for a run that has not finished yet (``queued``/``running``/
+        ``needs_approval``); a terminal run cannot be cancelled (otherwise
+        :class:`PreconditionError`). Idempotent: a repeated request updates the timestamp/actor."""
+
+        def mutate(raw: dict | None) -> dict:
+            raw = _existing(raw, run_id)
+            try:
+                status = RunStatus(raw.get("status"))
+            except ValueError as e:
+                raise RunStoreError(f"corrupt run record: unknown status {raw.get('status')!r}") from e
+            if status in TERMINAL_RUN_STATUSES:
+                raise PreconditionError(t("runstore.run_cannot_cancel_terminal", run_id=run_id, v2=status.value))
+            raw["cancel_requested_at"] = config.utcnow().isoformat()
+            if actor:
+                raw["cancel_requested_by"] = actor
+            if note:
+                raw["cancel_requested_note"] = note
+            return raw
+
+        return self._modify(project, run_id, mutate)
+
+    def book_canceled(self, project: str, run_id: str) -> dict:
+        """Book a run as ``canceled`` (terminal, ADR 0098): read-modify-write.
+
+        Only from ``queued``/``running``/``needs_approval``. The orchestrator calls this after it has
+        stopped the execution (partial output already flushed, ADR 0081). The cancel request fields
+        stay in the record as audit; a canceled run carries no ``failure_kind`` (it is no failure)."""
+
+        def mutate(raw: dict | None) -> dict:
+            raw = _existing(raw, run_id)
+            try:
+                status = RunStatus(raw.get("status"))
+            except ValueError as e:
+                raise RunStoreError(f"corrupt run record: unknown status {raw.get('status')!r}") from e
+            if status not in (RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.NEEDS_APPROVAL):
+                raise PreconditionError(t("runstore.run_cannot_cancel_terminal", run_id=run_id, v2=status.value))
+            raw["status"] = RunStatus.CANCELED.value
+            raw["finished"] = config.utcnow().isoformat()
+            raw.pop("approval_queued", None)
             return raw
 
         return self._modify(project, run_id, mutate)

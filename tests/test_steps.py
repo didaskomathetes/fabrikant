@@ -58,13 +58,13 @@ def test_validate_schema_number_accepts_int_and_float():
 def test_validate_schema_default_fills_missing_key():
     parsed = {"a": "x"}
     assert fabrikant._validate_schema(parsed, {"a": "string", "b": {"type": "string", "default": ""}}) == []
-    assert parsed == {"a": "x", "b": ""}  # Default landet im Ergebnis (→ ctx-Variable)
+    assert parsed == {"a": "x", "b": ""}  # default lands in the result (→ ctx variable)
 
 
 def test_validate_schema_default_does_not_override_value():
-    parsed = {"b": "gesetzt"}
+    parsed = {"b": "set"}
     assert fabrikant._validate_schema(parsed, {"b": {"type": "string", "default": ""}}) == []
-    assert parsed["b"] == "gesetzt"
+    assert parsed["b"] == "set"
 
 
 def test_validate_schema_default_is_type_checked():
@@ -90,13 +90,13 @@ def test_validate_schema_enum_rejects_wrong_type():
 
 
 def test_validate_schema_plain_string_ignores_enum_semantics():
-    # String-Form bleibt unverändert (rückwärtskompatibel)
-    assert fabrikant._validate_schema({"a": "irgendwas"}, {"a": "string"}) == []
+    # String form stays unchanged (backward compatible)
+    assert fabrikant._validate_schema({"a": "anything"}, {"a": "string"}) == []
 
 
-# ---------------------------------------------------------------- git-step: neue Branches
+# ---------------------------------------------------------------- git step: new branches
 def _mk_origin_and_detached_wt(tmp_path):
-    """Bare origin + Clone mit main + DETACHED Worktree (wie die Engine)."""
+    """Bare origin + clone with main + DETACHED worktree (like the engine)."""
     import subprocess
 
     def g(cwd, *a):
@@ -115,45 +115,45 @@ def _mk_origin_and_detached_wt(tmp_path):
     g(clone, "checkout", "-qB", "main")
     g(clone, "push", "-qu", "origin", "main")
     wt = tmp_path / "wt"
-    g(clone, "worktree", "add", "-q", "-d", str(wt), "HEAD")  # detached, wie Engine
+    g(clone, "worktree", "add", "-q", "-d", str(wt), "HEAD")  # detached, like the engine
     return clone, wt
 
 
 def test_git_step_new_branch_without_remote_ref(tmp_path):
-    """Regression (PR #32 Review): fehlender Remote-Ref = NEUER Branch —
-    früher RuntimeError (rev-parse check=True + checkout -B b b), jetzt
-    Branch aus der Base-HEAD."""
+    """Regression (PR #32 review): missing remote ref = NEW branch —
+    formerly RuntimeError (rev-parse check=True + checkout -B b b), now
+    branch from the base HEAD."""
     from fabrikant.steps.git import _step_git
 
     _, wt = _mk_origin_and_detached_wt(tmp_path)
-    r = _step_git({"workdir": str(wt)}, {"branch": "feat/neu"})
+    r = _step_git({"workdir": str(wt)}, {"branch": "feat/new"})
     assert r["ok"]
     import subprocess
 
     cur = subprocess.run(
         ["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
-    assert cur == "feat/neu"
+    assert cur == "feat/new"
 
 
 def test_git_step_tracks_existing_remote_branch(tmp_path):
-    """Bestehender Remote-Ref: Upstream tracken (Verhalten unverändert)."""
+    """Existing remote ref: track upstream (behavior unchanged)."""
     from fabrikant.steps.git import _step_git
 
     clone, wt = _mk_origin_and_detached_wt(tmp_path)
-    # Remote-Branch existieren lassen
+    # create the remote branch
     import subprocess
 
     subprocess.run(
-        ["git", "-C", str(clone), "push", "-q", "origin", "main:refs/heads/feat/existiert"],
+        ["git", "-C", str(clone), "push", "-q", "origin", "main:refs/heads/feat/exists"],
         check=True,
         capture_output=True,
     )
-    r = _step_git({"workdir": str(wt)}, {"branch": "feat/existiert"})
+    r = _step_git({"workdir": str(wt)}, {"branch": "feat/exists"})
     assert r["ok"]
     head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     origin_ref = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "origin/feat/existiert"],
+        ["git", "-C", str(wt), "rev-parse", "origin/feat/exists"],
         capture_output=True,
         text=True,
     ).stdout.strip()

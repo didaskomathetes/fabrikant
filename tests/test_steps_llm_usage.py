@@ -1,8 +1,8 @@
-"""Step: llm — Usage-Recording (Tokens/Model/Provider im Result).
+"""Step: llm — usage recording (tokens/model/provider in the result).
 
-Tracing-Baustein: der Run-Record trägt pro LLM-Call strukturierte Usage-Daten,
-damit ein späterer Exporter (OTel/Langfuse) Kosten ausrechnen kann, ohne
-fabrikant-Semantik zu forken.
+Tracing building block: the run record carries structured usage data per LLM
+call, so a later exporter (OTel/Langfuse) can compute costs without forking
+fabrikant semantics.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from fabrikant.steps import llm as llm_step
 
 @pytest.fixture
 def clean_llm(monkeypatch, tmp_path):
-    """Isoliert LLM-Env + Persistenz; konfiguriert einen Dummy-Provider."""
+    """Isolates LLM env + persistence; configures a dummy provider."""
     import os
 
     for k in list(os.environ):
@@ -75,11 +75,11 @@ def test_usage_recorded_in_result(clean_llm, monkeypatch, tmp_path):
         "cache_write_tokens": 0,
         "billing": "unknown",
     }
-    assert ctx["a"] == 1  # Schema-Injection weiterhin unverändert
+    assert ctx["a"] == 1  # schema injection still unchanged
 
 
 def test_usage_missing_defaults_to_zero(clean_llm, monkeypatch, tmp_path):
-    # Provider ohne usage-Block (z. B. trimmte lokale Kompat-Server) → keine Exception
+    # Provider without a usage block (e.g. trimmed local compatibility servers) → no exception
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
@@ -93,16 +93,16 @@ def test_usage_missing_defaults_to_zero(clean_llm, monkeypatch, tmp_path):
 
 
 def test_malformed_usage_does_not_fail_call(clean_llm, monkeypatch, tmp_path):
-    """Malformierter usage-Block (Drittanbieter-API) dreht einen erfolgreichen
-    Call NICHT in einen Failure — Zero-Fallback pro Feld (gültige Felder bleiben),
-    Schema-Injection bleibt stehen."""
+    """A malformed usage block (third-party API) does NOT turn a successful
+    call into a failure — zero fallback per field (valid fields stay),
+    schema injection stands."""
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
         _fake_urlopen(
             {
                 "choices": [{"message": {"content": '{"a": 3}'}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": "zwölf", "completion_tokens": 7, "total_tokens": 18},
+                "usage": {"prompt_tokens": "twelve", "completion_tokens": 7, "total_tokens": 18},
             }
         ),
     )
@@ -115,7 +115,7 @@ def test_malformed_usage_does_not_fail_call(clean_llm, monkeypatch, tmp_path):
 
 
 def test_usage_with_pinned_provider(clean_llm, monkeypatch, tmp_path):
-    """expliziter `provider:`-Key → usage.provider trägt den pinnten Namen."""
+    """explicit `provider:` key → usage.provider carries the pinned name."""
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
@@ -134,7 +134,7 @@ def test_usage_with_pinned_provider(clean_llm, monkeypatch, tmp_path):
 
 # ---------------------------------------------------------------- Engine-Level
 def test_usage_lands_in_run_record(clean_llm, monkeypatch, runs_dir, projects_dir, tmp_path):
-    """Der Run-Record (nicht nur das Step-Result) trägt die Usage-Daten."""
+    """The run record (not just the step result) carries the usage data."""
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
@@ -149,7 +149,7 @@ def test_usage_lands_in_run_record(clean_llm, monkeypatch, runs_dir, projects_di
     root.mkdir()
     (projects_dir / "tusage.fabrikant.yaml").write_text(
         f"name: tusage\nroot: {root}\nloops:\n  t:\n    steps:\n"
-        "      - type: llm\n        name: ask\n        prompt: hallo\n"
+        "      - type: llm\n        name: ask\n        prompt: hello\n"
         "        schema:\n          a: integer\n"
     )
     rec = run_loop("tusage", "t")
@@ -160,7 +160,7 @@ def test_usage_lands_in_run_record(clean_llm, monkeypatch, runs_dir, projects_di
 
 
 def test_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
-    """Pro-Check-Output landet im Run-Record (Key 'verify'), nicht nur im Result."""
+    """Per-check output lands in the run record (key 'verify'), not just in the result."""
     root = tmp_path / "proj"
     root.mkdir()
     (projects_dir / "tverify.fabrikant.yaml").write_text(
@@ -176,7 +176,7 @@ def test_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
 
 
 def _fake_urlopen_seq(payloads, budgets):
-    """Liefert ``payloads`` nacheinander; protokolliert max_tokens je Request."""
+    """Yields ``payloads`` one after another; logs max_tokens per request."""
     it = iter(payloads)
 
     def _open(req, timeout=None):
@@ -187,8 +187,8 @@ def _fake_urlopen_seq(payloads, budgets):
 
 
 def test_truncated_answer_retries_with_larger_budget(clean_llm, monkeypatch, tmp_path):
-    """Reasoning-Modell verbraucht max_tokens fürs Denken → leerer Content,
-    finish_reason=length → ein Retry mit vervielfachtem Budget; Usage summiert."""
+    """Reasoning model spends max_tokens on thinking → empty content,
+    finish_reason=length → one retry with a multiplied budget; usage sums up."""
     budgets: list[int] = []
     usage = {"prompt_tokens": 10, "completion_tokens": 300, "total_tokens": 310}
     monkeypatch.setattr(
@@ -221,7 +221,7 @@ def test_truncated_twice_reports_truncation(clean_llm, monkeypatch, tmp_path):
 
 
 def test_null_content_is_no_json_not_crash(clean_llm, monkeypatch, tmp_path):
-    """content: null (manche Server bei reinem Reasoning) → sauberer Fehler, kein AttributeError."""
+    """content: null (some servers on pure reasoning) → clean error, no AttributeError."""
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
@@ -236,13 +236,13 @@ def test_null_content_is_no_json_not_crash(clean_llm, monkeypatch, tmp_path):
     ("text", "expected"),
     [
         ('{"a": 1}', {"a": 1}),
-        ('Hier: {"a": 1} fertig.', {"a": 1}),
+        ('Here: {"a": 1} done.', {"a": 1}),
         ('{"a": {"b": "}"}}', {"a": {"b": "}"}}),
-        # Selbstkorrektur (refine/dependencies, issue#282): das letzte Object gewinnt.
-        ('{"a": "#1, #2, #3, #4"}\n\nMoment, höchstens 3. Korrigiert:\n\n{"a": "#1, #2, #3"}', {"a": "#1, #2, #3"}),
-        ('{kaputt} danach {"a": 2}', {"a": 2}),
+        # Self-correction (refine/dependencies, issue #282): the last object wins.
+        ('{"a": "#1, #2, #3, #4"}\n\nWait, at most 3. Corrected:\n\n{"a": "#1, #2, #3"}', {"a": "#1, #2, #3"}),
+        ('{broken} then {"a": 2}', {"a": 2}),
         ("[1, 2]", None),
-        ("kein json", None),
+        ("no json", None),
         ('{"a": ', None),
         ("", None),
     ],
@@ -252,7 +252,7 @@ def test_extract_json_object(text, expected):
 
 
 def test_self_correcting_answer_uses_last_object(clean_llm, monkeypatch, tmp_path):
-    content = '{"a": 1}\n\nMoment, falsch. Hier die korrigierte Antwort:\n\n{"a": 2}'
+    content = '{"a": 1}\n\nWait, wrong. Here is the corrected answer:\n\n{"a": 2}'
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",

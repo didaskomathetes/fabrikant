@@ -1,10 +1,10 @@
-"""i18n-Kataloge (ADR 0049, Issue #370): de/en bleiben vollständig und konsistent.
+"""i18n catalogs (ADR 0049, issue #370): de/en stay complete and consistent.
 
-Statische Prüfungen der Web-Dateien (kein Browser):
-- de.json und en.json haben exakt dieselben Keys
-- jeder in web/app.js verwendete t("…")-Key existiert in beiden Katalogen
-- jedes data-i18n*-Attribut in web/index.html existiert in beiden Katalogen
-- keine hartkodierten Locale-Strings (de-DE) in web/
+Static checks of the web files (no browser):
+- de.json and en.json have exactly the same keys
+- every t("…") key used in web/app.js exists in both catalogs
+- every data-i18n* attribute in web/index.html exists in both catalogs
+- no hard-coded locale strings (de-DE) in web/
 """
 
 import json
@@ -25,7 +25,7 @@ def _catalog(lang: str) -> dict[str, str]:
 
 
 def _app_js() -> str:
-    """Alle First-Party-Skripte in der Lade-Reihenfolge von index.html (ohne vendor/)."""
+    """All first-party scripts in the load order of index.html (without vendor/)."""
     html = _index_html()
     srcs = re.findall(r'<script src="/([^"]+)"></script>', html)
     return "\n".join((WEB_DIR / s).read_text(encoding="utf-8") for s in srcs if not s.startswith("vendor/"))
@@ -38,42 +38,42 @@ def _index_html() -> str:
 def test_catalogs_exist_and_are_valid_json():
     for lang in LANGS:
         path = I18N_DIR / f"{lang}.json"
-        assert path.is_file(), f"{path} fehlt"
+        assert path.is_file(), f"{path} is missing"
         data = _catalog(lang)
-        assert data, f"{path} ist leer"
-        assert all(isinstance(v, str) for v in data.values()), f"{path}: alle Werte müssen Strings sein"
+        assert data, f"{path} is empty"
+        assert all(isinstance(v, str) for v in data.values()), f"{path}: all values must be strings"
 
 
 def test_catalogs_have_identical_keys():
     de, en = _catalog("de"), _catalog("en")
     assert set(de) == set(en), (
-        f"Key-Abweichung: nur in de: {sorted(set(de) - set(en))}, nur in en: {sorted(set(en) - set(de))}"
+        f"key mismatch: only in de: {sorted(set(de) - set(en))}, only in en: {sorted(set(en) - set(de))}"
     )
 
 
 def test_no_hardcoded_locale_in_web_dir():
-    """Kein hartkodiertes de-DE (oder anderes BCP-47-Locale) in den Web-Dateien."""
+    """No hard-coded de-DE (or other BCP-47 locale) in the web files."""
     for path in WEB_DIR.rglob("*"):
         if path.suffix not in (".js", ".html", ".css"):
             continue
         text = path.read_text(encoding="utf-8")
-        assert not re.search(r"\bde-DE\b", text), f"{path}: hartkodiertes Locale 'de-DE'"
+        assert not re.search(r"\bde-DE\b", text), f"{path}: hard-coded locale 'de-DE'"
 
 
 def _t_keys_in_app_js() -> set[str]:
-    """Alle statischen t("key")-Aufrufe in app.js.
+    """All static t("key") calls in app.js.
 
-    Erfasst drei Formen des ersten Arguments:
-    - String-Literal: t("key", …) bzw. tOr("key", fallback)
-    - Template-Literal: t(`prefix${…}`) → statischer Präfix (Präfix-Matching)
-    - Ternär: t(cond ? "a" : "b", …) → beide Zweige
-    Dynamische Aufrufe (t(el.dataset.i18n)) liefern keinen statischen Key."""
+    Captures three forms of the first argument:
+    - String literal: t("key", …) or tOr("key", fallback)
+    - Template literal: t(`prefix${…}`) → static prefix (prefix matching)
+    - Ternary: t(cond ? "a" : "b", …) → both branches
+    Dynamic calls (t(el.dataset.i18n)) yield no static key."""
     src = _app_js()
     keys: set[str] = set()
     for m in re.finditer(r"(?<![\w.])t(?:Or)?\(\s*\"([^\"]+)\"", src):
         keys.add(m.group(1))
     for m in re.finditer(r"(?<![\w.])t(?:Or)?\(\s*`([^`$]+)\$\{", src):
-        keys.add(m.group(1) + "*")  # Präfix-Placeholder
+        keys.add(m.group(1) + "*")  # prefix placeholder
     for m in re.finditer(r"(?<![\w.])t(?:Or)?\([^()]*\?\s*\"([^\"]+)\"\s*:\s*\"([^\"]+)\"", src):
         keys.add(m.group(1))
         keys.add(m.group(2))
@@ -87,15 +87,15 @@ def test_all_t_keys_exist_in_both_catalogs():
         if key.endswith("*"):
             prefix = key[:-1]
             if not any(k.startswith(prefix) for k in de):
-                missing.append(f"{key} (Präfix, kein Key in de)")
+                missing.append(f"{key} (prefix, no key in de)")
             if not any(k.startswith(prefix) for k in en):
-                missing.append(f"{key} (Präfix, kein Key in en)")
+                missing.append(f"{key} (prefix, no key in en)")
         else:
             if key not in de:
-                missing.append(f"{key} (fehlend in de)")
+                missing.append(f"{key} (missing in de)")
             if key not in en:
-                missing.append(f"{key} (fehlend in en)")
-    assert not missing, "t()-Keys ohne Katalog-Eintrag: " + ", ".join(missing)
+                missing.append(f"{key} (missing in en)")
+    assert not missing, "t() keys without a catalog entry: " + ", ".join(missing)
 
 
 def _data_i18n_keys_in_index_html() -> set[str]:
@@ -109,11 +109,11 @@ def _data_i18n_keys_in_index_html() -> set[str]:
 def test_all_data_i18n_keys_exist_in_both_catalogs():
     de, en = _catalog("de"), _catalog("en")
     missing = [k for k in sorted(_data_i18n_keys_in_index_html()) if k not in de or k not in en]
-    assert not missing, "data-i18n-Keys ohne Katalog-Eintrag: " + ", ".join(missing)
+    assert not missing, "data-i18n keys without a catalog entry: " + ", ".join(missing)
 
 
 def test_no_unused_catalog_keys():
-    """Jeder Katalog-Key wird in app.js (t()) oder index.html (data-i18n*) verwendet."""
+    """Every catalog key is used in app.js (t()) or index.html (data-i18n*)."""
     de = _catalog("de")
     used = _t_keys_in_app_js() | _data_i18n_keys_in_index_html()
     unused = []
@@ -123,7 +123,7 @@ def test_no_unused_catalog_keys():
         if any(u.endswith("*") and key.startswith(u[:-1]) for u in used):
             continue
         unused.append(key)
-    assert not unused, "Unbenutzte Katalog-Keys: " + ", ".join(unused)
+    assert not unused, "unused catalog keys: " + ", ".join(unused)
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -138,11 +138,11 @@ def test_inbox_kind_labels_are_unique(lang):
 
 
 def test_langtoggle_button_exists_in_index_html():
-    assert 'id="langtoggle"' in _index_html(), "Sprach-Umschalter fehlt im Header"
+    assert 'id="langtoggle"' in _index_html(), "language toggle missing from the header"
 
 
 def test_i18n_catalogs_are_served_by_server(live_server):
-    """Der Server liefert die Kataloge unter /i18n/{lang}.json (WEB_DIR-Static)."""
+    """The server serves the catalogs at /i18n/{lang}.json (WEB_DIR static)."""
     import urllib.request
 
     url = live_server()
@@ -150,17 +150,17 @@ def test_i18n_catalogs_are_served_by_server(live_server):
         with urllib.request.urlopen(f"{url}/i18n/{lang}.json") as r:
             assert r.status == 200
             served = json.loads(r.read().decode("utf-8"))
-        assert served == _catalog(lang), f"/i18n/{lang}.json weicht von der Datei ab"
+        assert served == _catalog(lang), f"/i18n/{lang}.json differs from the file"
 
 
 @pytest.mark.parametrize("lang", LANGS)
 def test_catalog_placeholders_match(lang):
-    """{Platzhalter} in de- und en-Werten eines Keys müssen identisch sein."""
+    """{Placeholders} in the de and en values of a key must be identical."""
     de, en = _catalog("de"), _catalog("en")
     for key in de:
         de_ph = set(re.findall(r"\{(\w+)\}", de[key]))
         en_ph = set(re.findall(r"\{(\w+)\}", en[key]))
-        assert de_ph == en_ph, f"{key}: Platzhalter de={sorted(de_ph)} ≠ en={sorted(en_ph)}"
+        assert de_ph == en_ph, f"{key}: placeholders de={sorted(de_ph)} ≠ en={sorted(en_ph)}"
 
 
 def test_document_language_matches_the_static_fallback_text():

@@ -1,4 +1,4 @@
-"""fabrikant.httpsafe: urlopen nur für http(s) (Bandit B310)."""
+"""fabrikant.httpsafe: urlopen only for http(s) (Bandit B310)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,20 @@ def test_plain_string_url_is_accepted(monkeypatch):
 
 @pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://x/a", "/relative/path"])
 def test_other_schemes_are_config_errors(monkeypatch, url):
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("darf nicht öffnen"))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("must not open"))
     with pytest.raises(ConfigError, match="nicht erlaubt") as exc:
         httpsafe.urlopen(url, timeout=1)
     assert exc.value.failure.kind is FailureKind.ENVIRONMENT
+
+
+@pytest.mark.parametrize(
+    ("lang", "not_allowed", "empty"),
+    [("en", "not allowed", "(empty)"), ("de", "nicht erlaubt", "(leer)")],
+)
+def test_scheme_error_is_localized(monkeypatch, lang, not_allowed, empty):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("must not open"))
+    with pytest.raises(ConfigError) as exc:
+        httpsafe.urlopen("/relative/path", timeout=1)
+    assert not_allowed in str(exc.value)
+    assert empty in str(exc.value)

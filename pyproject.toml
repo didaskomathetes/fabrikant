@@ -95,7 +95,7 @@ dev = [
 ]
 
 [tool.sonar]
-# SonarQube-Projekt-Key (pysonar-Scanner, s. scripts/sonar-scan.sh + Loop `sonar-scan`).
+# SonarQube project key (pysonar scanner, see scripts/sonar-scan.sh + loop `sonar-scan`).
 # sources/test are COMMA-separated strings (SonarQube scanner format), not lists.
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
@@ -104,7 +104,7 @@ sources = "src"
 test = "tests"
 
 [tool.pyright]
-# Typecheck-Gate (scripts/lint.sh), Basic-Modus; strengere Modi schrittweise (wie zuvor mypy, Issue #18).
+# Typecheck gate (scripts/lint.sh), basic mode; stricter modes step by step (as before with mypy, issue #18).
 include = ["src", "scripts", "tests"]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"

@@ -1,9 +1,9 @@
-"""Run-Launcher (Ports & Adapters): Port, In-Prozess-Adapter, Registry, Config.
+"""Run launcher (ports & adapters): port, in-process adapter, registry, config.
 
-Testet die Substrat-Schicht: dass der In-Prozess-Adapter das Port-Protokoll
-erfüllt, Work korrekt ausführt (Pool vs. Vorrang-Thread), status/shutdown
-verhalten, und dass die Registry + Config das Substrat auswählen. Die
-Scheduling-Policy (Claim/Dedup/Vorrang) wird in den Engine-Tests abgedeckt.
+Tests the substrate layer: that the in-process adapter fulfils the port protocol,
+executes work correctly (pool vs. priority thread), how status/shutdown
+behave, and that the registry + config select the substrate. The
+scheduling policy (claim/dedup/priority) is covered in the engine tests.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ class TestPort:
         assert launcher.name == "inprocess"
 
     def test_protocol_is_runtime_checkable(self):
-        # Ein Objekt ohne die Port-Methoden erfüllt das Protokoll nicht.
+        # An object without the port methods does not fulfil the protocol.
         class _NotALauncher:
             name = "x"
 
@@ -44,7 +44,7 @@ class TestInProcess:
         try:
             done = threading.Event()
             launcher.submit(done.set)
-            assert _wait(done), "submit-Work wurde nicht ausgeführt"
+            assert _wait(done), "submit work was not executed"
         finally:
             pool.shutdown()
 
@@ -54,14 +54,14 @@ class TestInProcess:
         try:
             done = threading.Event()
             launcher.submit_priority(done.set)
-            assert _wait(done), "Vorrang-Work wurde nicht ausgeführt"
+            assert _wait(done), "priority work was not executed"
         finally:
             pool.shutdown()
 
     def test_status_without_pool_reports_configured_size(self, monkeypatch):
         monkeypatch.setenv("FABRIKANT_WORKERS", "7")
         launcher = InProcessLauncher(
-            pool_factory=lambda: (_ for _ in ()).throw(AssertionError("sollte nicht laufen")),
+            pool_factory=lambda: (_ for _ in ()).throw(AssertionError("must not run")),
             pool_or_none=lambda: None,
         )
         assert launcher.status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
@@ -79,14 +79,14 @@ class TestInProcess:
         launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
         launcher.shutdown()
         launcher.shutdown()  # idempotent
-        # Nach dem Shutdown läuft eingereihtes Work nicht mehr.
+        # After shutdown, queued work no longer runs.
         done = threading.Event()
         launcher.submit(done.set)
         assert not _wait(done, timeout=0.3)
 
     def test_shutdown_noop_without_pool(self):
         launcher = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
-        launcher.shutdown()  # darf nicht werfen
+        launcher.shutdown()  # must not raise
 
 
 class TestRegistry:
@@ -139,7 +139,7 @@ class TestEngineLauncher:
             engine._get_launcher()
 
     def test_submit_routes_through_pool(self, monkeypatch):
-        """Engine-Submit nutzt den (ggf. injizierten) Pool — späte Bindung."""
+        """Engine submit uses the (possibly injected) pool — late binding."""
         submitted: list = []
 
         class _FakePool:
@@ -151,7 +151,7 @@ class TestEngineLauncher:
         assert len(submitted) == 1
 
     def test_pool_status_delegates_to_launcher_without_pool(self, monkeypatch):
-        """pool_status() und launcher.status() stimmen überein (eine Quelle)."""
+        """pool_status() and launcher.status() agree (one source)."""
         monkeypatch.setattr(engine, "_run_pool", None)
         monkeypatch.setenv("FABRIKANT_WORKERS", "7")
         assert engine.pool_status() == engine._get_launcher().status()
@@ -167,14 +167,14 @@ class TestEngineLauncher:
             pool.shutdown()
 
     def test_submit_failure_does_not_leak_queued_trigger(self, monkeypatch):
-        """Submit-Fehler (ungültige FABRIKANT_WORKERS) unterdrückt den Trigger nicht dauerhaft."""
+        """A submit error (invalid FABRIKANT_WORKERS) does not suppress the trigger permanently."""
         monkeypatch.setattr(engine, "_run_pool", None)
         monkeypatch.setattr(engine, "_queued_triggers", {})
         monkeypatch.setenv("FABRIKANT_WORKERS", "not-a-number")
         with pytest.raises(ValueError):
             engine._safe_run("p", "l", "cron")
         assert engine._queued_triggers == {}
-        # Nach dem Fehler kann derselbe Trigger erneut eingereiht werden.
+        # After the error, the same trigger can be queued again.
         monkeypatch.setenv("FABRIKANT_WORKERS", "2")
         submitted: list = []
 
@@ -187,7 +187,7 @@ class TestEngineLauncher:
         assert len(submitted) == 1
 
     def test_unknown_substrate_does_not_leak_queued_trigger(self, monkeypatch):
-        """Unbekanntes FABRIKANT_LAUNCHER unterdrückt den Trigger nicht dauerhaft."""
+        """An unknown FABRIKANT_LAUNCHER does not suppress the trigger permanently."""
         monkeypatch.setattr(engine, "_launcher", None)
         monkeypatch.setattr(engine, "_queued_triggers", {})
         monkeypatch.setenv(config.LAUNCHER_ENV, "does-not-exist")

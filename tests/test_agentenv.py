@@ -1,4 +1,4 @@
-"""Agent-Env-Allowlist (ADR 0050): Agent-Prozesse erben kein `os.environ`."""
+"""Agent env allowlist (ADR 0050): agent processes do not inherit `os.environ`."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def test_allowlist_keeps_only_safe_names(secret_env):
 
 
 def test_extra_env_overlays_allowlist(secret_env):
-    """Pro-Step-Variablen (z. B. gh-Identität) bleiben erlaubt (Issue #350)."""
+    """Per-step variables (e.g. gh identity) remain allowed (Issue #350)."""
     env = build_agent_env({"GH_TOKEN": "step-identity"})
     assert env["GH_TOKEN"] == "step-identity"
     assert "GITHUB_TOKEN" not in env
@@ -40,13 +40,13 @@ def test_extra_allowlist_env_var(secret_env, monkeypatch):
 
 
 def test_allowlist_contains_no_secret_names():
-    """Die Default-Allowlist darf keine Secret-Names tragen (Defence-in-Depth-Check)."""
+    """The default allowlist must not carry secret names (defence-in-depth check)."""
     for name in AGENT_ENV_ALLOWLIST:
         assert not any(s in name for s in ("TOKEN", "KEY", "SECRET", "PASS", "CREDENTIAL")), name
 
 
 def test_allowlist_has_no_command_or_stale_vars():
-    """PAGER/EDITOR sind Befehls-Knöpfe, PWD/SHLVL im Kind bedeutungslos."""
+    """PAGER/EDITOR are command buttons, PWD/SHLVL are meaningless in the child."""
     for name in ("PWD", "SHLVL", "EDITOR", "PAGER", "GIT_PAGER"):
         assert name not in AGENT_ENV_ALLOWLIST
 
@@ -61,7 +61,7 @@ def test_passthrough_returns_only_set_nonempty_names(monkeypatch):
 
 
 def test_backends_pass_only_their_own_auth(monkeypatch):
-    """Jede CLI bekommt ihre eigene Auth — nie fabrikants GITHUB_TOKEN/GH_TOKEN."""
+    """Each CLI gets its own auth — never fabrikant's GITHUB_TOKEN/GH_TOKEN."""
     from fabrikant.backends.claude_code import ClaudeCodeBackend
     from fabrikant.backends.codex import CodexBackend
     from fabrikant.backends.copilot import CopilotBackend

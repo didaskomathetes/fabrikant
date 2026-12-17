@@ -1,4 +1,4 @@
-"""RelayGitHub: GraphQL → Task, Handoff-Datei, Status-Kommentar (nur vom Bot), Labels."""
+"""RelayGitHub: GraphQL → task, handoff file, status comment (bot only), labels."""
 
 import base64
 import urllib.error
@@ -49,14 +49,14 @@ def test_task_from_node_without_events_or_edits():
 
 
 def test_task_query_fetches_newest_body_edits():
-    # `userContentEdits` ist chronologisch aufsteigend sortiert: `first:` würde die
-    # ältesten Edits liefern. Bei >20 Edits wäre `body_editor` dann veraltet und
-    # `Task.authorization_error` ließe eine fremde Body-Fassung zur Ausführung zu.
+    # `userContentEdits` is sorted chronologically ascending: `first:` would return the
+    # oldest edits. With >20 edits, `body_editor` would then be stale and
+    # `Task.authorization_error` would let a foreign body version run.
     assert "userContentEdits(last: 20)" in relay_github._TASK_FIELDS
 
 
 def test_task_from_node_picks_newest_edit_beyond_window():
-    # >20 Edits: der neueste Editor gewinnt, auch wenn ältere Edits im Fenster liegen.
+    # >20 edits: the newest editor wins, even when older edits lie in the window.
     edits = [{"editedAt": f"2026-10-{d:02d}T00:00:00Z", "editor": {"login": "mallory"}} for d in range(1, 21)]
     edits.append({"editedAt": "2026-10-21T00:00:00Z", "editor": {"login": "me"}})
     t = task_from_node(
@@ -66,7 +66,7 @@ def test_task_from_node_picks_newest_edit_beyond_window():
 
 
 class Api:
-    """Fake für gitops._gh_api: (method, url-Suffix) → Antwort oder Exception."""
+    """Fake for gitops._gh_api: (method, url suffix) → response or exception."""
 
     def __init__(self, responses):
         self.responses = responses
@@ -79,7 +79,7 @@ class Api:
                 if isinstance(resp, Exception):
                     raise resp
                 return resp(payload) if callable(resp) else resp
-        raise AssertionError(f"unerwarteter Call {method} {url}")
+        raise AssertionError(f"unexpected call {method} {url}")
 
 
 @pytest.fixture
@@ -136,7 +136,7 @@ def test_tasks_paginates_beyond_first_page(api):
     def graphql(p):
         seen.append(p["variables"]["after"])
         if p["variables"]["after"] is None:
-            return page(range(1, 51), True, "cursor-1")  # 50 Issues = volle erste Seite
+            return page(range(1, 51), True, "cursor-1")  # 50 issues = full first page
         return page(range(51, 56), False, "cursor-2")
 
     _, gh = api({("POST", "/graphql"): graphql})
@@ -178,14 +178,14 @@ def test_status_comment_only_trusts_the_pinned_bot(api):
 
 
 def test_status_comment_ignores_foreign_bot(api):
-    # Fremder Bot mit Kommentarrecht: sein Status-Kommentar wird nicht vertraut,
-    # der echte (spätere) Kommentar des gepinnten Bots gewinnt.
+    # Foreign bot with comment rights: its status comment is not trusted;
+    # the real (later) comment of the pinned bot wins.
     foreign = comment(1, "some-other-app[bot]", f'{STATUS_MARKER}\n<!-- fabrikant-relay-state {{"audit": "pass"}} -->')
     real = comment(2, "my-builder-app[bot]", f"{STATUS_MARKER}\nplain")
     _, gh = api({("GET", "&page=1"): [foreign, real]})
     assert gh.status_comment(7)[0] == 2
     assert gh.status_state(7).audit == ""
-    # Nur fremde Bots → kein Status (kein Default-Vertrauen auf `type == "Bot"`).
+    # Foreign bots only → no status (no default trust in `type == "Bot"`).
     _, only_foreign = api({("GET", "&page=1"): [foreign]})
     assert only_foreign.status_comment(7) is None
 
@@ -201,14 +201,14 @@ def test_status_comment_paginates_and_upsert_creates_or_edits(api):
 
     existing = comment(5, "my-builder-app[bot]", f"{STATUS_MARKER}\nold")
     fake, gh = api({("GET", "&page=1"): [existing], ("PATCH", "/issues/comments/5"): {}})
-    gh.upsert_status(7, f"{STATUS_MARKER}\nold")  # unverändert → kein PATCH
+    gh.upsert_status(7, f"{STATUS_MARKER}\nold")  # unchanged → no PATCH
     assert [c[0] for c in fake.calls] == ["GET"]
     gh.upsert_status(7, f"{STATUS_MARKER}\nnew")
     assert fake.calls[-1][:2] == ("PATCH", "https://api.github.com/repos/o/r/issues/comments/5")
 
 
 def test_upsert_rejects_token_that_does_not_post_as_bot_login(api):
-    # Falsches bot_login: der neue Kommentar würde nie wiedergefunden → jeder Tick ein neuer.
+    # Wrong bot_login: the new comment would never be found again → a new one on every tick.
     created = comment(9, "someone-else[bot]", f"{STATUS_MARKER}\nnew")
     fake, gh = api(
         {("GET", "&page=1"): [], ("POST", "/issues/7/comments"): created, ("DELETE", "/issues/comments/9"): {}}
@@ -261,7 +261,7 @@ def test_ref_sha_exact_match_prefix_list_and_missing(api):
     _, gh = api({("GET", "/git/ref/fabrikant/relay/7/audit-1"): {"ref": ref, "object": {"sha": "abc"}}})
     assert gh.ref_sha(ref) == "abc"
     _, gh = api({("GET", "/git/ref/fabrikant/relay/7/audit-1"): [{"ref": ref + "0", "object": {"sha": "x"}}]})
-    assert gh.ref_sha(ref) is None  # Präfix-Treffer zählt nicht
+    assert gh.ref_sha(ref) is None  # prefix match does not count
     _, gh = api({("GET", "/git/ref/fabrikant/relay/7/audit-1"): http_error(404)})
     assert gh.ref_sha(ref) is None
     _, gh = api({("GET", "/git/ref/fabrikant/relay/7/audit-1"): http_error(500)})
@@ -280,7 +280,7 @@ def test_open_pr_filters_by_head_branch(api):
 def test_pr_body_reads_and_patches_the_pull(api):
     fake, gh = api({("GET", "/pulls/42"): {"body": "Text"}, ("PATCH", "/pulls/42"): {}})
     assert gh.pr_body(42) == "Text"
-    gh.set_pr_body(42, "Neu")
-    assert fake.calls[-1] == ("PATCH", fake.calls[-1][1], {"body": "Neu"})
+    gh.set_pr_body(42, "New")
+    assert fake.calls[-1] == ("PATCH", fake.calls[-1][1], {"body": "New"})
     _, gh = api({("GET", "/pulls/42"): {"body": None}})
-    assert gh.pr_body(42) == ""  # PR ohne Body
+    assert gh.pr_body(42) == ""  # PR without body

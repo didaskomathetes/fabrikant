@@ -1,4 +1,4 @@
-"""`relay:`-Block: Validierung, generierte Loops, Einbindung ins Spec-Laden."""
+"""`relay:` block: validation, generated loops, integration into spec loading."""
 
 import sys
 
@@ -102,8 +102,8 @@ def test_build_loops_shapes():
     assert session["branch"]["branch"] == "fabrikant/relay/{issue_number}"
     agent = session["session"]
     assert (agent["gate"], agent["github_identity"], agent["model"]) == (False, "dev", "b")
-    assert "backend" not in agent  # nicht gesetzt → FABRIKANT_AGENT_BACKEND
-    # Issue-Nummer nur über env: (ADR 0008), Interpreter = der des Servers.
+    assert "backend" not in agent  # not set → FABRIKANT_AGENT_BACKEND
+    # Issue number only via env: (ADR 0008), interpreter = the server's.
     assert "{issue_number}" not in session["checkout"]["cmd"]
     assert session["checkout"]["env"] == {"RELAY_ISSUE": "{issue_number}"}
     assert session["checkout"]["cmd"].startswith(sys.executable)

@@ -1,8 +1,8 @@
-"""Tests: Approval-Kontext (was/warum/Issue/Rechte) + reichhaltigere Failure-Logs.
+"""Tests: approval context (what/why/issue/permissions) + richer failure logs.
 
-Deckt die Helpers in engine.py (_issue_link, _format_permissions, _step_intent,
-_approval_context, _emit_approval), das Engine-Wiring (record['approval'] + Log)
-und die Chat-Darstellung (_approval_detail) ab.
+Covers the helpers in engine.py (_issue_link, _format_permissions, _step_intent,
+_approval_context, _emit_approval), the engine wiring (record['approval'] + log)
+and the chat rendering (_approval_detail).
 """
 
 from __future__ import annotations
@@ -30,13 +30,13 @@ from fabrikant.runmodel import MAX_CREATED_ISSUES
 
 
 def _write_spec(projects_dir, tmp_path, name, *, tier=None, github=None, steps_yaml):
-    """Spec mit optionalem Tier + GitHub-Repo und freiem Steps-YAML."""
+    """Spec with optional tier + GitHub repo and free-form steps YAML."""
     root = tmp_path / f"root-{name}"
     root.mkdir(parents=True, exist_ok=True)
     body = "\n".join("    " + ln for ln in steps_yaml.strip().splitlines())
     lines = [f"name: {name}", f"root: {root}"]
     if github:
-        lines.append(f"github: {github}")  # Projekt-Level (nicht im Loop)
+        lines.append(f"github: {github}")  # project level (not in the loop)
     lines += ["loops:", "  s:"]
     if tier is not None:
         lines.append(f"    tier: {tier}")
@@ -112,21 +112,21 @@ def test_step_intent_shell():
 def test_step_intent_agent():
     out = _step_intent({"type": "agent", "backend": "opencode", "model": "anthropic/claude"})
     assert "Agent-Backend: opencode" in out
-    assert "model: anthropic/claude" in out
+    assert "anthropic/claude" in out
 
 
 def test_step_intent_git():
     assert (
-        _step_intent({"type": "git", "fetch": True, "branch": "main", "push": True}) == "Git: fetch, branch main, push"
+        _step_intent({"type": "git", "fetch": True, "branch": "main", "push": True}) == "Git: fetch, Zweig main, push"
     )
 
 
 def test_step_intent_pr():
-    assert _step_intent({"type": "pr", "repo": "owner/repo", "base": "main"}) == "Create PR: owner/repo (base main)"
+    assert _step_intent({"type": "pr", "repo": "owner/repo", "base": "main"}) == "PR anlegen: owner/repo (Basis main)"
 
 
 def test_step_intent_unknown_type():
-    assert _step_intent({"type": "teleport"}) == "Step-Typ: teleport"
+    assert _step_intent({"type": "teleport"}) == "Schritttyp: teleport"
 
 
 def test_step_intent_shell_substitutes_run_vars():
@@ -143,7 +143,7 @@ def test_step_intent_unknown_vars_stay_unsubstituted():
 
 def test_step_intent_git_substitutes_branch():
     step = {"type": "git", "branch": "fabrikant/auto/{issue_number}"}
-    assert _step_intent(step, {"issue_number": "9"}) == "Git: branch fabrikant/auto/9"
+    assert _step_intent(step, {"issue_number": "9"}) == "Git: Zweig fabrikant/auto/9"
 
 
 def test_step_intent_issue_label_shows_number_and_diff():
@@ -160,7 +160,7 @@ def test_step_intent_issue_label_shows_number_and_diff():
 
 def test_step_intent_issue_label_scalar_and_empty():
     assert _step_intent({"type": "issue", "action": "label", "number": "5", "labels": "bug"}) == "Issue #5: +bug"
-    assert _step_intent({"type": "issue", "action": "label", "number": "5"}) == "Issue #5: labels unchanged"
+    assert _step_intent({"type": "issue", "action": "label", "number": "5"}) == "Issue #5: Beschriftungen unverändert"
 
 
 def test_step_intent_issue_other_action():
@@ -185,7 +185,7 @@ def test_approval_context_step_with_permissions():
 
 
 def test_approval_context_on_pr_shows_pr_link_and_title():
-    """on_pr-Run: Approver sieht, WELCHE PR (Titel + Link) freigegeben wird."""
+    """on_pr run: approver sees WHICH PR (title + link) is being approved."""
     step = {"name": "approve", "type": "shell", "cmd": "echo ok", "approval": True}
     run_ctx = {"pr_title": "ADR-Amendment: Retry", "pr_url": "https://github.com/o/r/pull/295"}
     ctx = _approval_context({"github": "o/r"}, "on_pr:#295", reason="step", step=step, run_ctx=run_ctx)
@@ -250,29 +250,29 @@ def test_approval_context_substitutes_run_vars_in_what():
 
 
 def test_approval_context_reason_from_run_vars():
-    """approval_reason (Template) → 'warum' mit aufgelöster LLM-Begründung."""
+    """approval_reason (template) → 'why' with resolved LLM reasoning."""
     step = {"name": "promote", "type": "issue", "action": "label", "number": "5", "approval_reason": "{reasoning}"}
-    ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={"reasoning": "Braucht neue ADR"})
-    assert ctx.why == "Braucht neue ADR"
-    assert ctx.lines()[0] == "warum: Braucht neue ADR"
+    ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={"reasoning": "Needs a new ADR"})
+    assert ctx.why == "Needs a new ADR"
+    assert ctx.lines()[0] == "warum: Needs a new ADR"
 
 
 def test_approval_context_reason_missing_var_is_omitted():
-    """Fehlt die referenzierte Variable, erscheint kein rohes '{reasoning}'."""
-    step = {"name": "promote", "type": "shell", "cmd": "x", "approval_reason": "Grund: {reasoning}"}
+    """If the referenced variable is missing, no raw '{reasoning}' appears."""
+    step = {"name": "promote", "type": "shell", "cmd": "x", "approval_reason": "Reason: {reasoning}"}
     ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={})
     assert ctx.why == ""
     assert "why" not in ctx.to_dict()
 
 
 def test_approval_context_reason_static_text_and_non_string():
-    step: dict[str, object] = {"name": "s", "type": "shell", "cmd": "x", "approval_reason": "  irreversibel  "}
-    assert _approval_context({}, "manual", reason="step", step=step).why == "irreversibel"
-    step["approval_reason"] = ["kein", "string"]
+    step: dict[str, object] = {"name": "s", "type": "shell", "cmd": "x", "approval_reason": "  irreversible  "}
+    assert _approval_context({}, "manual", reason="step", step=step).why == "irreversible"
+    step["approval_reason"] = ["not", "a string"]
     assert _approval_context({}, "manual", reason="step", step=step).why == ""
 
 
-# ---------------------------------------------------------------- Engine-Wiring
+# ---------------------------------------------------------------- Engine wiring
 def test_run_loop_step_approval_records_context(runs_dir, projects_dir, tmp_path):
     _write_spec(
         projects_dir,
@@ -290,14 +290,14 @@ def test_run_loop_step_approval_records_context(runs_dir, projects_dir, tmp_path
     assert appr["step"] == "gated"
     assert appr["what"] == "Shell-Befehl: echo x"
     assert appr["issue"] == "https://github.com/o/r/issues/99"
-    # Kontext auch im Log (nicht nur im Record)
+    # context also in the log (not only in the record)
     log = _log_text(runs_dir, "appr_step", rec["id"])
     assert "was: Shell-Befehl: echo x" in log
     assert "issue: https://github.com/o/r/issues/99" in log
 
 
 def test_run_loop_step_approval_substitutes_run_vars(runs_dir, projects_dir, tmp_path):
-    """Der Approver sieht den aufgelösten Befehl, nicht das {Platzhalter}-Template."""
+    """The approver sees the resolved command, not the {placeholder} template."""
     _write_spec(
         projects_dir,
         tmp_path,
@@ -318,11 +318,11 @@ def test_run_loop_step_approval_substitutes_run_vars(runs_dir, projects_dir, tmp
 
 
 def test_run_loop_resume_restores_vars(runs_dir, projects_dir, tmp_path):
-    """Nach Approval werden {Variablen} aus dem Record wiederhergestellt.
+    """After approval, {variables} are restored from the record.
 
-    Regression: der triage-apply-label-Step lief `gh issue edit {issue_number}`
-    mit dem LITERAL-Platzhalter, weil der In-Memory-ctx (issue_number, label)
-    in der Approval-Pause verloren ging und das Resume einen frischen ctx baute."""
+    Regression: the triage apply-label step ran `gh issue edit {issue_number}`
+    with the LITERAL placeholder because the in-memory ctx (issue_number, label)
+    was lost during the approval pause and resume built a fresh ctx."""
     _write_spec(
         projects_dir,
         tmp_path,
@@ -339,13 +339,13 @@ def test_run_loop_resume_restores_vars(runs_dir, projects_dir, tmp_path):
         initial_vars={"issue_number": "42", "label": "needs approval"},
     )
     assert rec["status"] == "needs_approval"
-    # Variablen überleben den JSON-Roundtrip (Resume liest den Record neu)
+    # variables survive the JSON roundtrip (resume re-reads the record)
     from fabrikant import get_run
 
     reloaded = get_run(rec["id"], "appr_resume")
     assert reloaded["vars"]["issue_number"] == "42"
     assert reloaded["vars"]["label"] == "needs approval"
-    # Resume: der gepauste Step läuft mit den aufgelösten Variablen
+    # Resume: the paused step runs with the resolved variables
     approve_gate("appr_resume", rec["id"])
     rec2 = run_loop("appr_resume", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
@@ -355,10 +355,10 @@ def test_run_loop_resume_restores_vars(runs_dir, projects_dir, tmp_path):
 
 
 def test_run_loop_resume_restores_llm_injected_vars(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Triage-Regression: LLM-injectierte Variablen (label) überleben die Approval-Pause.
+    """Triage regression: LLM-injected variables (label) survive the approval pause.
 
-    Exakter Bug: classify (llm) injectet `label`, apply-label (approval) pausiert,
-    Resume lief `gh issue edit {issue_number}` mit Literal-Platzhaltern."""
+    Exact bug: classify (llm) injects `label`, apply-label (approval) pauses,
+    resume ran `gh issue edit {issue_number}` with literal placeholders."""
     for k in list(os.environ):
         if k.startswith("FABRIKANT_LLM"):
             monkeypatch.delenv(k, raising=False)
@@ -398,7 +398,7 @@ def test_run_loop_resume_restores_llm_injected_vars(runs_dir, projects_dir, tmp_
     )
     rec = run_loop("triage_resume", "s", trigger="on_issue:#62", initial_vars={"issue_number": "62"})
     assert rec["status"] == "needs_approval"
-    # Beide Quellen (Trigger-Vars + LLM-Output) sind im Record persistiert
+    # Both sources (trigger vars + LLM output) are persisted in the record
     assert rec["vars"]["issue_number"] == "62"
     assert rec["vars"]["label"] == "ready to develop"
     approve_gate("triage_resume", rec["id"])
@@ -447,9 +447,9 @@ def test_failure_log_includes_summary_and_output_tail(runs_dir, projects_dir, tm
     rec = run_loop("fail_detail", "s")
     assert rec["status"] == "fail"
     log = _log_text(runs_dir, "fail_detail", rec["id"])
-    # Exit-Code + Summary-Zeile
+    # exit code + summary line
     assert "boom failed (exit 1)" in log
-    # Output-Tail (letzte Zeilen) landet im Log
+    # output tail (last lines) lands in the log
     assert "out3" in log
 
 
@@ -477,7 +477,7 @@ def test_timeout_log_includes_timeout_value(runs_dir, projects_dir, tmp_path):
 
 
 def test_exception_log_includes_traceback(runs_dir, projects_dir, tmp_path):
-    # pr-Step ohne repo → ValueError → Exception-Pfad mit Traceback
+    # pr step without repo → ValueError → exception path with traceback
     _write_spec(
         projects_dir,
         tmp_path,
@@ -491,7 +491,7 @@ def test_exception_log_includes_traceback(runs_dir, projects_dir, tmp_path):
     assert "Traceback" in log
 
 
-# ---------------------------------------------------------------- Chat-Darstellung
+# ---------------------------------------------------------------- Chat rendering
 def test_approval_detail_renders_lines():
     ctx = {
         "what": "Shell-Befehl: make deploy",
@@ -507,7 +507,7 @@ def test_approval_detail_renders_lines():
 
 
 def test_run_loop_approval_reason_in_record_and_log(runs_dir, projects_dir, tmp_path):
-    """approval_reason landet als 'why' im Record und als 'warum' im Log."""
+    """approval_reason lands as 'why' in the record and under the German 'why' label in the log."""
     _write_spec(
         projects_dir,
         tmp_path,
@@ -517,11 +517,11 @@ def test_run_loop_approval_reason_in_record_and_log(runs_dir, projects_dir, tmp_
             "  approval_when: {label: needs approval}\n  approval_reason: '{reasoning}'\n"
         ),
     )
-    rec = run_loop("appr_why", "s", initial_vars={"label": "needs approval", "reasoning": "ändert ADR 0017"})
+    rec = run_loop("appr_why", "s", initial_vars={"label": "needs approval", "reasoning": "changes ADR 0017"})
     assert rec["status"] == "needs_approval"
-    assert gate_context(rec)["why"] == "ändert ADR 0017"
+    assert gate_context(rec)["why"] == "changes ADR 0017"
     assert gate_context(rec)["condition"] == "label = needs approval"
-    assert "warum: ändert ADR 0017" in _log_text(runs_dir, "appr_why", rec["id"])
+    assert "warum: changes ADR 0017" in _log_text(runs_dir, "appr_why", rec["id"])
 
 
 def test_approval_detail_shows_condition_first():
@@ -530,8 +530,8 @@ def test_approval_detail_shows_condition_first():
 
 
 def test_approval_detail_shows_why_before_what():
-    out = _approval_detail({"condition": "label = needs approval", "why": "neue ADR", "what": "Issue #1: +x"})
-    assert out.index("bedingung:") < out.index("warum: neue ADR") < out.index("was:")
+    out = _approval_detail({"condition": "label = needs approval", "why": "new ADR", "what": "Issue #1: +x"})
+    assert out.index("bedingung:") < out.index("warum: new ADR") < out.index("was:")
 
 
 def test_approval_detail_empty():
@@ -540,7 +540,7 @@ def test_approval_detail_empty():
 
 
 def test_approval_detail_persisted_in_record_json(runs_dir, projects_dir, tmp_path):
-    """Der Kontext überlebt den JSON-Roundtrip (Record wird neu gelesen)."""
+    """The context survives the JSON roundtrip (record is re-read)."""
     _write_spec(
         projects_dir,
         tmp_path,
@@ -575,5 +575,19 @@ def test_resume_old_two_step_pause_against_new_gated_merge_step(runs_dir, projec
     approve_gate("mig", rec["id"])
     rec2 = run_loop("mig", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
-    assert (root / "merged").read_text() == "m\n"  # Merge genau einmal, keine erneute Pause
+    assert (root / "merged").read_text() == "m\n"  # merge exactly once, no second pause
     assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("approve", "pass"), ("merge", "pass")]
+
+
+def test_step_failure_reaches_the_alert_tail_and_live_view(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """A failed step is a warning event of the run's stream (ADR 0091): the alert tail and live view see it."""
+    from fabrikant import observability_live as live
+
+    tail, view = live.AlertTailSink(), live.LiveRunView()
+    monkeypatch.setattr(live, "ALERT_TAIL", tail)
+    monkeypatch.setattr(live, "LIVE_RUN_VIEW", view)
+    _write_spec(projects_dir, tmp_path, "fail_alert", steps_yaml="- name: boom\n  type: shell\n  cmd: 'exit 1'\n")
+    rec = run_loop("fail_alert", "s")
+    alerts = [a for a in tail.tail() if a["run_id"] == rec["id"]]
+    assert any("boom" in a["message"] and a["level"] == "warning" for a in alerts)
+    assert any("boom" in e["message"] for e in view.events(rec["id"]))

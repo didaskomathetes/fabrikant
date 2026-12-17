@@ -9,6 +9,7 @@ results), which makes it unit-testable without HTTP machinery.
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -47,6 +48,7 @@ from .specs import load_projects
 #: Parameters that switch GET /api/runs into the paginated search mode.
 RUN_SEARCH_PARAMS = ("q", "from", "to", "status", "loop", "cursor", "failure_kind")
 LEGACY_RUNS_LIMIT = 50  # default `limit` of the simple /api/runs list
+_logger = logging.getLogger(__name__)
 
 
 def runs_response(params: dict[str, str]) -> tuple[Any, int]:
@@ -89,7 +91,7 @@ def chains_or_empty() -> list[retry_chains.RetryChain]:
     try:
         return retry_chains.ChainStore().all()
     except (OSError, ValueError) as e:
-        print(t("server.chains_unreadable", error=e))
+        _logger.warning("%s", t("server.chains_unreadable", error=e))
         return []
 
 
@@ -166,7 +168,7 @@ def run_retry_info(r: dict[str, Any]) -> dict[str, Any] | None:
     try:
         chain = retry_chains.ChainStore().get(project, loop, key)
     except (OSError, ValueError) as e:  # corrupt store: run view without chain info
-        print(t("server.chains_unreadable", error=e))
+        _logger.warning("%s", t("server.chains_unreadable", error=e))
         return None
     if chain is None or not chain.is_active:
         return None
@@ -274,7 +276,7 @@ def queue_payload(records: list[dict[str, Any]], specs: dict[str, dict[str, Any]
     now_ts = time.time()
 
     def _local_ts(value: Any) -> str:
-        """Record-`started` (naive UTC-ISO) → lokale ISO-String; defekt → ''."""
+        """Record `started` (naive UTC ISO) → local ISO string; broken → ''."""
         try:
             return datetime.fromisoformat(str(value)).replace(tzinfo=UTC).astimezone().isoformat(timespec="seconds")
         except (TypeError, ValueError):

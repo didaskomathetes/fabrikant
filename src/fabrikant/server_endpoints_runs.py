@@ -14,7 +14,21 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, NamedTuple
 
-from . import auth, config, costs, dashboard, egress, kpis, metrics, pause, retry_chains, schedule, server_payloads
+from . import (
+    auth,
+    cancellation,
+    config,
+    costs,
+    dashboard,
+    egress,
+    kpis,
+    metrics,
+    observability_live,
+    pause,
+    retry_chains,
+    schedule,
+    server_payloads,
+)
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _finish_chat, _register_chat, decide_run_gate
 from .decisions import api as decision_api
@@ -27,6 +41,7 @@ from .i18n import t as _t
 from .observability import mask_run_state
 from .runmeta import run_meta
 from .runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
+from .runstore import PreconditionError
 from .server_handler_base import HandlerBase
 from .specs import load_projects
 
@@ -168,6 +183,25 @@ class RunEndpointsMixin(HandlerBase):
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(body)
+
+    def _get_alerts(self) -> None:
+        """GET /api/observability/alerts[?limit=] (a non-numeric ``limit`` is ignored, as ``lines`` of the log)"""
+        limit = self._query_param("limit") or ""
+        count: int | None = None
+        if limit.lstrip("-").isdigit():
+            try:
+                count = int(limit)
+            except ValueError:  # e.g. beyond Python's int string-digit limit or a non-ASCII digit
+                count = None
+        self._json({"alerts": observability_live.ALERT_TAIL.tail(count)})
+
+    def _get_kill_switch(self) -> None:
+        """GET /api/observability/kill-switch"""
+        self._json(observability_live.kill_switch_status())
+
+    def _run_live(self, rid: str) -> None:
+        """GET /api/run/<id>/live"""
+        self._json({"run_id": rid, "events": observability_live.LIVE_RUN_VIEW.events(rid)})
 
     def _get_llm(self) -> None:
         """GET /api/llm"""
@@ -326,6 +360,37 @@ class RunEndpointsMixin(HandlerBase):
     def _post_reject(self) -> None:
         """POST /api/reject"""
         self._decide_approval(False)
+
+    def _post_cancel(self, rid: str) -> None:
+        """POST /api/run/<id>/cancel (ADR 0098): record a cancel request.
+
+        Only records the request and returns — the orchestrator acts on it between steps / while it
+        waits for an execution. Operator role (write route); the actor is audited
+        (``cancel_requested_by``)."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        project = str(payload.get("project") or self._query_param("project") or "")
+        run = get_run(rid, project or None)
+        if not run:
+            self._json({"error": t("api.run_not_found", run_id=rid)}, 404)
+            return
+        try:
+            note = str(payload.get("note") or "") or None
+            record = cancellation.request_cancel(run["project"], rid, actor=self._actor or self._audit_actor, note=note)
+        except PreconditionError as e:
+            self._json({"error": str(e)}, 409)
+            return
+        status = record.get("status")
+        self._json(
+            {
+                "ok": True,
+                "cancel_requested": True,
+                "cancelled": status == "canceled",
+                "run_id": rid,
+                "status": status,
+            }
+        )
 
     def _post_llm(self) -> None:
         """POST /api/llm: set the active provider (and optionally its model). One persisted active

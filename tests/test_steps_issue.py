@@ -1,4 +1,4 @@
-"""Step: issue — native GitHub-Issue-Operationen (ADR 0001 §5)."""
+"""Step: issue — native GitHub issue operations (ADR 0001 §5)."""
 
 from __future__ import annotations
 
@@ -16,13 +16,13 @@ from fabrikant.steps import issue
 
 PROJECTS = Path(__file__).resolve().parent.parent / "projects"
 
-# Default-Antwort für unkonfigurierte Calls: gültiges Issue-Objekt, damit der
-# Hosting-Provider (der jede Antwort in ein Dataclass parst) nicht an {} scheitert.
+# Default response for unconfigured calls: a valid issue object, so that the
+# hosting provider (which parses every response into a dataclass) does not choke on {}.
 _DEFAULT_ISSUE = {"number": 1, "title": "t", "body": "b", "state": "open", "html_url": "https://gh/o/r/issues/1"}
 
 
 class _Api:
-    """Fake für gitops._gh_api: protokolliert Calls, liefert Antworten pro (method, Suffix)."""
+    """Fake for gitops._gh_api: logs calls, returns responses per (method, suffix)."""
 
     def __init__(self, responses=None, errors=None):
         self.calls: list[tuple[str, str, dict | None]] = []
@@ -79,7 +79,7 @@ def test_create_labels_as_comma_string_and_no_labels(api):
     ],
 )
 def test_labels_normalizes_scalars_and_dedupes(raw, expected):
-    """YAML-Skalare (`labels: 42`) crashen nicht; Duplikate werden wie im pr-Step entfernt."""
+    """YAML scalars (`labels: 42`) do not crash; duplicates are removed as in the pr step."""
     assert issue._labels(raw, {"t": "Smell"}) == expected
 
 
@@ -105,20 +105,20 @@ def test_edit_number_falls_back_to_ctx(api):
 
 
 def test_edit_append_keeps_existing_body(api):
-    api.responses["GET"] = {"body": "alt"}
-    issue._step_issue({"issue_number": "3"}, {"action": "edit", "repo": "o/r", "body": "neu", "append": True})
-    assert api.calls[-1] == ("PATCH", "https://api.github.com/repos/o/r/issues/3", {"body": "alt\n\nneu"})
+    api.responses["GET"] = {"body": "old"}
+    issue._step_issue({"issue_number": "3"}, {"action": "edit", "repo": "o/r", "body": "new", "append": True})
+    assert api.calls[-1] == ("PATCH", "https://api.github.com/repos/o/r/issues/3", {"body": "old\n\nnew"})
 
 
 def test_edit_append_to_empty_body(api):
     api.responses["GET"] = {"body": None}
-    issue._step_issue({"issue_number": "3"}, {"action": "edit", "repo": "o/r", "body": "neu", "append": True})
-    assert api.calls[-1][2] == {"body": "neu"}
+    issue._step_issue({"issue_number": "3"}, {"action": "edit", "repo": "o/r", "body": "new", "append": True})
+    assert api.calls[-1][2] == {"body": "new"}
 
 
 def test_edit_append_marker_is_idempotent(api):
     api.responses["GET"] = {"body": "x <!-- M --> y"}
-    step = {"action": "edit", "repo": "o/r", "body": "neu", "append": True, "unless_contains": "<!-- M -->"}
+    step = {"action": "edit", "repo": "o/r", "body": "new", "append": True, "unless_contains": "<!-- M -->"}
     res = issue._step_issue({"issue_number": "3"}, step)
     assert res["ok"] is True and "unverändert" in res["summary"]
     assert [c[0] for c in api.calls] == ["GET"]
@@ -163,11 +163,11 @@ def test_label_requires_labels(api):
 
 def test_close_with_comment(api):
     res = issue._step_issue(
-        {"issue_number": "4", "why": "Duplikat"}, {"action": "close", "repo": "o/r", "comment": "{why}"}
+        {"issue_number": "4", "why": "Duplicate"}, {"action": "close", "repo": "o/r", "comment": "{why}"}
     )
     assert res["ok"] is True
     assert api.calls == [
-        ("POST", "https://api.github.com/repos/o/r/issues/4/comments", {"body": "Duplikat"}),
+        ("POST", "https://api.github.com/repos/o/r/issues/4/comments", {"body": "Duplicate"}),
         ("PATCH", "https://api.github.com/repos/o/r/issues/4", {"state": "closed"}),
     ]
 
@@ -202,7 +202,7 @@ def test_rejected_credentials_flow_through_adapter_and_step(monkeypatch, code):
 
 def test_invalid_inputs(api):
     assert issue._step_issue({}, {"action": "delete", "repo": "o/r"})["ok"] is False
-    assert issue._step_issue({}, {"action": "close", "repo": "o/r"})["ok"] is False  # number fehlt
+    assert issue._step_issue({}, {"action": "close", "repo": "o/r"})["ok"] is False  # number missing
     with pytest.raises(ValueError):
         issue._step_issue({}, {"action": "create", "title": "t"})
 
@@ -240,7 +240,7 @@ def test_dispatch_and_token_never_in_result(monkeypatch):
 
 
 def test_token_redacted_in_run_record(monkeypatch):
-    """Selbst wenn ein Fehlertext das Token enthielte, maskiert der Run-Record es."""
+    """Even if an error text contained the token, the run record redacts it."""
     secret = "ghs_supersecret_token_123"
     monkeypatch.setattr(secrets, "_env_secrets", [secret])
     record = {"steps": [{"summary": f"issue: boom {secret}", "output": secret}], "vars": {"issue_url": secret}}
@@ -270,7 +270,7 @@ def test_sweep_prompt_has_no_gh_calls():
 
 # ---------------------------------------------------------------- list / block (ADR 0031)
 class _RoutedApi:
-    """Fake für gitops._gh_api mit Antworten pro (method, URL-Teilstring); erster Treffer gewinnt."""
+    """Fake for gitops._gh_api with responses per (method, URL substring); first match wins."""
 
     def __init__(self, routes: list[tuple[str, str, object]]):
         self.routes = routes
@@ -289,7 +289,7 @@ class _RoutedApi:
 @pytest.fixture
 def routed(monkeypatch):
     def _install(routes, blocked_by=(), deps=None):
-        """`blocked_by`: Blocker von jedem Issue; `deps`: {(nummer, kind): [nummern]} (Vorrang)."""
+        """`blocked_by`: blockers of every issue; `deps`: {(number, kind): [numbers]} (priority)."""
         fake = _RoutedApi(routes)
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok-dev")
         monkeypatch.setattr(gitops, "_gh_api", fake)
@@ -310,16 +310,16 @@ def _gh_issue(num, **extra):
 
 def test_list_emits_lines_without_prs_and_self(routed):
     items = [
-        _gh_issue(1, labels=[{"name": "p1"}, {"name": "fabrikant"}], body="Zeile 1\n\n  Zeile 2"),
+        _gh_issue(1, labels=[{"name": "p1"}, {"name": "fabrikant"}], body="Line 1\n\n  Line 2"),
         _gh_issue(2, pull_request={}),
-        _gh_issue(7),  # eigenes Issue
+        _gh_issue(7),  # own issue
         _gh_issue(3, body=None),
     ]
     api = routed([("GET", "/issues?", items)])
     ctx = {"issue_number": "7"}
     res = issue._step_issue(ctx, {"action": "list", "repo": "o/r", "labels": ["fabrikant"], "emit": "open_issues"})
     assert res["ok"] is True and "2 Issues (open) → open_issues" in res["summary"]
-    assert ctx["open_issues"] == "#1 [p1, fabrikant] T1 — Zeile 1 Zeile 2\n#3 T3"
+    assert ctx["open_issues"] == "#1 [p1, fabrikant] T1 — Line 1 Line 2\n#3 T3"
     url = api.calls[0][1]
     assert "state=open" in url and "labels=fabrikant" in url and "sort=updated" in url and "page=1" in url
 
@@ -329,7 +329,7 @@ def test_list_truncates_body_and_respects_limit(routed):
     routed([("GET", "/issues?", items)])
     ctx: dict = {}
     issue._step_issue(ctx, {"action": "list", "repo": "o/r", "state": "closed", "limit": 2})
-    lines = ctx["issues"].splitlines()  # Default-Variable
+    lines = ctx["issues"].splitlines()  # default variable
     assert len(lines) == 2
     assert lines[0] == "#1 T1 — " + "x" * issue.LIST_BODY_CHARS
 
@@ -408,13 +408,13 @@ def test_block_caps_number_of_blockers(routed):
 
 def test_block_without_refs_is_noop(routed):
     api = routed([])
-    res = issue._step_issue({"issue_number": "7"}, {"action": "block", "repo": "o/r", "blocked_by": "keine"})
+    res = issue._step_issue({"issue_number": "7"}, {"action": "block", "repo": "o/r", "blocked_by": "none"})
     assert res["ok"] is True and "keine Blocker" in res["summary"]
     assert api.calls == []
 
 
 def test_block_api_error_fails_closed(routed):
-    """z. B. 422 (Zyklus) → Step schlägt fehl, der Refine-Run labelt nicht."""
+    """e.g. 422 (cycle) → step fails, the refine run does not label."""
     routed([("GET", "/issues/12", _gh_issue(12)), ("POST", "/dependencies/blocked_by", 422)])
     res = issue._step_issue({"issue_number": "7"}, {"action": "block", "repo": "o/r", "blocked_by": "#12"})
     assert res["ok"] is False and "HTTP 422" in res["summary"]
@@ -456,27 +456,27 @@ def test_close_invalid_state_reason(routed):
 
 
 def test_close_duplicate_moves_dependents_to_original(routed):
-    """#4 ist Duplikat von #12: #20 (blockiert von #4) wird von #12 blockiert, #21 hatte #12 schon."""
+    """#4 is a duplicate of #12: #20 (blocked by #4) becomes blocked by #12, #21 already had #12."""
     api = routed(
         [("GET", "/issues/12", _gh_issue(12)), ("GET", "/issues/4", _gh_issue(4))],
         deps={(4, "blocking"): [20, 21], (21, "blocked_by"): [12, 4]},
     )
     ctx = {"issue_number": "4", "dup": "#12", "k": "duplicate"}
-    step = {"action": "close", "repo": "o/r", "comment": "Duplikat", "state_reason": "{k}", "duplicate_of": "{dup}"}
+    step = {"action": "close", "repo": "o/r", "comment": "Duplicate", "state_reason": "{k}", "duplicate_of": "{dup}"}
     res = issue._step_issue(ctx, step)
     assert res["ok"] is True and "umgehängt auf #12: #20, #21" in res["summary"]
     writes = [(m, u.removeprefix("https://api.github.com/repos/o/r/issues/"), p) for m, u, p in api.calls if m != "GET"]
     assert writes == [
         ("POST", "20/dependencies/blocked_by", {"issue_id": 1012}),
         ("DELETE", "20/dependencies/blocked_by/1004", None),
-        ("DELETE", "21/dependencies/blocked_by/1004", None),  # #12 bestand schon → nur lösen
-        ("POST", "4/comments", {"body": "Duplikat"}),
+        ("DELETE", "21/dependencies/blocked_by/1004", None),  # #12 already existed → only unlink
+        ("POST", "4/comments", {"body": "Duplicate"}),
         ("PATCH", "4", {"state": "closed", "state_reason": "duplicate", "duplicate_issue_id": 1012}),
     ]
 
 
 def test_close_duplicate_unlinks_original_blocked_by_duplicate(routed):
-    """Hing das Original selbst am Duplikat, wird nur die Relation gelöst (keine Selbst-Blockade)."""
+    """If the original hung on the duplicate itself, only the relation is dissolved (no self-block)."""
     api = routed(
         [("GET", "/issues/12", _gh_issue(12)), ("GET", "/issues/4", _gh_issue(4))], deps={(4, "blocking"): [12]}
     )
@@ -495,7 +495,7 @@ def test_close_duplicate_of_pr_fails_before_closing(routed):
 
 
 def test_close_duplicate_transfer_error_keeps_issue_open(routed):
-    """Umhängen schlägt fehl → kein Close (sonst hingen Abhängige am Duplikat fest)."""
+    """Re-linking fails → no close (otherwise dependents would hang on the duplicate)."""
     api = routed(
         [("GET", "/issues/12", _gh_issue(12)), ("GET", "/issues/4", _gh_issue(4)), ("POST", "/dependencies/", 422)],
         deps={(4, "blocking"): [20]},
@@ -514,7 +514,7 @@ def test_create_emit_keeps_issue_number(routed):
 
 
 def test_create_inherit_labels_is_a_whitelist(routed):
-    """Nur gelistete Labels wandern mit — Status-Labels wie 'ready for development' nie."""
+    """Only listed labels carry over — status labels like 'ready for development' never."""
     src = _gh_issue(7, labels=[{"name": "p1"}, {"name": "ready for development"}, {"name": "fabrikant"}])
     api = routed([("GET", "/issues/7", src), ("POST", "/issues", {"number": 50})])
     step = {"action": "create", "repo": "o/r", "title": "t", "labels": ["fabrikant"], "inherit_labels": ["p0", "p1"]}
@@ -529,7 +529,7 @@ def test_create_inherit_labels_without_source_issue(routed):
 
 
 def test_failure_kind_static_vs_substituted(api):
-    """Nur die statische Spec-Angabe `action` ist ein Konfigurationsfehler; Werte aus dem Kontext → unknown."""
+    """Only the static spec `action` is a configuration error; values from context → unknown."""
     assert issue._step_issue({}, {"action": "frobnicate", "repo": "o/r"})["failure_kind"] == "environment"
     assert issue._step_issue({}, {"action": "edit", "repo": "o/r", "number": "{n}"})["failure_kind"] == "unknown"
     assert (

@@ -1,6 +1,6 @@
-"""Tests: Run-Historie (`runsearch`) — Filter, Freitext, Datumsgrenzen, Cursor-Paginierung, API, Performance.
+"""Tests: run history (`runsearch`) — filters, free text, date bounds, cursor pagination, API, performance.
 
-Die Vertragstests laufen gegen den SQL-Store (Fixture `idx`; das JSON-Backend ist weg, #62)."""
+The contract tests run against the SQL store (fixture `idx`; the JSON backend is gone, #62)."""
 
 import base64
 import json
@@ -20,7 +20,7 @@ from fabrikant.runstore import STORE
 
 @pytest.fixture
 def idx(store_backend, runs_dir):
-    """Run-Verzeichnis (SQL-Store, #62)."""
+    """Run directory (SQL store, #62)."""
     return runs_dir
 
 
@@ -37,7 +37,7 @@ def _rec(i, project="p", loop="lint", status="pass", day=1, **kw):
 
 
 def _save(runs_dir, rec):
-    """Record über den Store ablegen (ohne Übergangsprüfung — Testdaten setzen Status direkt)."""
+    """Store the record via the store (no transition check — test data sets the status directly)."""
     put_run(rec["project"], rec)
 
 
@@ -51,7 +51,7 @@ def _ids(res):
 
 
 def test_written_run_record_is_found(idx):
-    rec = _rec(1, note="Hallo Welt")
+    rec = _rec(1, note="Hello world")
     _save(idx, rec)
     assert _ids(runsearch.search_runs("p")) == [rec["id"]]
 
@@ -90,46 +90,53 @@ def test_filters_status_loop_project(idx):
 
 
 def test_text_search_covers_note_trigger_step_summaries(idx):
-    _save(idx, _rec(1, note="Hotfix für Login"))
+    _save(idx, _rec(1, note="Hotfix for Login"))
     _save(idx, _rec(2, trigger="cron"))
     rec3 = _rec(
         3,
-        steps=[{"name": "check", "type": "shell", "status": "fail", "summary": "boom: ConnectionRefusedError im Step"}],
+        steps=[
+            {
+                "name": "check",
+                "type": "shell",
+                "status": "fail",
+                "summary": "boom: ConnectionRefusedError in the step",
+            }
+        ],
     )
     _save(idx, rec3)
     assert _ids(runsearch.search_runs("p", q="login")) == [_rec(1)["id"]]
     assert _ids(runsearch.search_runs("p", q="cron")) == [_rec(2)["id"]]
-    assert _ids(runsearch.search_runs("p", q="ConnectionRefused")) == [rec3["id"]]  # Teilstring
+    assert _ids(runsearch.search_runs("p", q="ConnectionRefused")) == [rec3["id"]]  # substring
     assert _ids(runsearch.search_runs("p", q="boom Step")) == [rec3["id"]]  # AND
-    assert _ids(runsearch.search_runs("p", q="refused")) == [rec3["id"]]  # case-insensitiv
-    assert runsearch.search_runs("p", q="nichtvorhanden")["runs"] == []
+    assert _ids(runsearch.search_runs("p", q="refused")) == [rec3["id"]]  # case-insensitive
+    assert runsearch.search_runs("p", q="notpresent")["runs"] == []
 
 
 def test_log_text_is_not_searched(idx):
     rec = _rec(1)
     _save(idx, rec)
     (idx / "p").mkdir(exist_ok=True)
-    (idx / "p" / f"{rec['id']}.log").write_text("nur-im-log\n")
-    assert runsearch.search_runs("p", q="nur-im-log")["runs"] == []
+    (idx / "p" / f"{rec['id']}.log").write_text("only-in-log\n")
+    assert runsearch.search_runs("p", q="only-in-log")["runs"] == []
 
 
 def test_search_query_syntax_is_neutralised(idx):
     _save(idx, _rec(1))
     assert runsearch.search_runs("p", q='" OR * NEAR(')["runs"] == []
-    assert len(runsearch.search_runs("p", q="   ")["runs"]) == 1  # nur Whitespace = kein Filter
+    assert len(runsearch.search_runs("p", q="   ")["runs"]) == 1  # whitespace only = no filter
 
 
 def test_date_range(idx):
     for day in (1, 2, 3):
         _save(idx, _rec(day, day=day))
     assert len(runsearch.search_runs("p", date_from="2026-01-02")["runs"]) == 2
-    assert len(runsearch.search_runs("p", date_to="2026-01-02")["runs"]) == 2  # inklusive
+    assert len(runsearch.search_runs("p", date_to="2026-01-02")["runs"]) == 2  # inclusive
     assert len(runsearch.search_runs("p", date_from="2026-01-02", date_to="2026-01-02")["runs"]) == 1
     assert len(runsearch.search_runs("p", date_to="2026-01-02T00:00:00")["runs"]) == 1
 
 
 def test_date_filter_respects_offsets(idx):
-    # 23:30+02:00 = 21:30 UTC, also vor 22:00 UTC (lexikografisch käme es danach)
+    # 23:30+02:00 = 21:30 UTC, i.e. before 22:00 UTC (lexicographically it would come after)
     _save(idx, _rec(1, started="2026-01-01T23:30:00+02:00"))
     assert len(runsearch.search_runs("p", date_to="2026-01-01T22:00:00+00:00")["runs"]) == 1
     assert runsearch.search_runs("p", date_from="2026-01-01T22:00:00+00:00")["runs"] == []
@@ -138,7 +145,7 @@ def test_date_filter_respects_offsets(idx):
 
 
 def test_pure_date_bounds_use_utc_consistently(idx):
-    # 2026-01-01T23:30-05:00 = 2026-01-02T04:30 UTC → liegt am 2. Januar, nicht am 1.
+    # 2026-01-01T23:30-05:00 = 2026-01-02T04:30 UTC → falls on Jan 2, not Jan 1.
     _save(idx, _rec(1, started="2026-01-01T23:30:00-05:00"))
     assert runsearch.search_runs("p", date_from="2026-01-02", date_to="2026-01-01")["runs"] == []
     assert len(runsearch.search_runs("p", date_from="2026-01-02", date_to="2026-01-02")["runs"]) == 1
@@ -152,7 +159,7 @@ def _b64(obj):
 @pytest.mark.parametrize(
     "kw",
     [
-        {"date_from": "gestern"},
+        {"date_from": "yesterday"},
         {"date_to": "2026-13"},
         {"cursor": "%%%"},
         {"date_from": "2026-01-01T99:99"},
@@ -245,19 +252,19 @@ def test_api_bad_params_400(api, qs):
 
 
 # ---------------------------------------------------------------- Performance
-# Datei-basierte Suche liest alle Records (O(n)): geprüft wird die heutige Größenordnung
-# (~2 300 Runs). Das 10k-Ziel gilt für die Suche auf den Run-Tabellen (ADR 0034, #277).
+# File-based search reads all records (O(n)): what is checked is today's order of magnitude
+# (~2,300 runs). The 10k target applies to search on the run tables (ADR 0034, #277).
 PERF_RUNS_SQL = 10_000
 PERF_BUDGET_S = 0.2
 PERF_STEPS_PER_RUN = 3
-# Median über mehrere Läufe: ein einzelner Scheduler-/IO-Ausreißer des Runners ist kein Regressionssignal.
+# Median over several runs: a single scheduler/IO outlier of the runner is no regression signal.
 PERF_REPEATS = 5
 _PERF_QUERIES = (
     {},
     {"q": "deploy"},
     {"q": "routine", "status": "pass", "loop": "lint", "date_from": "2026-01-02", "date_to": "2026-01-05"},
     {"status": "needs_approval"},
-    {"q": "summary-7"},  # trifft nur Step-Summaries
+    {"q": "summary-7"},  # matches only step summaries
     {"status": "fail", "failure_kind": "transient"},
 )
 
@@ -268,7 +275,7 @@ def _perf_records(n):
         {
             **_rec(i % 3600, loop=loops[i % 4], status=("needs_approval" if i % 500 == 0 else "pass"), day=1 + i % 9),
             "id": f"run-{i:05d}",
-            "note": f"Notiz {i} {'deploy' if i % 97 == 0 else 'routine'}",
+            "note": f"Note {i} {'deploy' if i % 97 == 0 else 'routine'}",
             "steps": [
                 {"name": f"s{j}", "type": "shell", "status": "pass", "summary": f"summary-{(i * 3 + j) % 1000}"}
                 for j in range(PERF_STEPS_PER_RUN)
@@ -288,8 +295,8 @@ def _timed_search(kw) -> float:
 
 
 def _assert_queries_within_budget():
-    """Budget gilt für den laufenden Server (warm): der erste Scan nach dem Start parst alle
-    JSON-Records (O(n), einmalig) und wird daher vorab ungemessen ausgeführt."""
+    """Budget applies to the running server (warm): the first scan after startup parses all
+    JSON records (O(n), once) and is therefore run unmeasured beforehand."""
     runsearch.search_runs("p")
     for kw in _PERF_QUERIES:
         dt = statistics.median(_timed_search(kw) for _ in range(PERF_REPEATS))
@@ -298,11 +305,11 @@ def _assert_queries_within_budget():
 
 @pytest.mark.perf
 def test_sql_search_under_200ms_with_10k_runs(runs_dir, monkeypatch):
-    """Indiziertes SELECT auf den Run-Tabellen: < 200 ms bei 10 000 Runs (ADR 0034, #277)."""
+    """Indexed SELECT on the run tables: < 200 ms with 10,000 runs (ADR 0034, #277)."""
     from fabrikant.runstore_sql import encode_record
 
     store = STORE.backend()
-    with store.write_tx() as conn:  # Bulk-Seed in einer Transaktion
+    with store.write_tx() as conn:  # bulk seed in one transaction
         for rec in _perf_records(PERF_RUNS_SQL):
             store._save(conn, encode_record(rec, "p", rec["id"]), exists=False)
     assert len(store.load_records("p")) == PERF_RUNS_SQL

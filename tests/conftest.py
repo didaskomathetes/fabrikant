@@ -1,6 +1,7 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import functools
+import logging
 import os
 import shutil
 import sys
@@ -21,11 +22,11 @@ from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
 
-# Env-Präfixe echter externer Backends (LLM-Provider, Agent-Server), die config
-# lokal aus fabrikant.env lädt — in CI gibt es sie nicht.
+# Env prefixes of real external backends (LLM providers, agent servers) that config
+# loads locally from fabrikant.env — in CI there are none.
 EXTERNAL_BACKEND_ENV_PREFIXES = ("FABRIKANT_LLM_", "FABRIKANT_AGENT_")
 
-# Auth- und Sandbox-Variablen, die auch aus der Shell des Entwicklers kommen können.
+# Auth and sandbox variables that can also come from the developer's shell.
 AMBIENT_ENV_VARS = (
     *agentenv.CLAUDE_AUTH_VARS,
     *agentenv.CODEX_AUTH_VARS,
@@ -36,8 +37,8 @@ AMBIENT_ENV_VARS = (
     "FABRIKANT_REVIEWER_LOGIN",
 )
 
-# serve_forever() prüft das Shutdown-Flag nur alle poll_interval Sekunden; der
-# Default (0.5 s) kostete jeden HTTP-Test eine halbe Sekunde im Teardown.
+# serve_forever() checks the shutdown flag only every poll_interval seconds; the
+# default (0.5 s) cost every HTTP test half a second in teardown.
 SERVER_POLL_INTERVAL_S = 0.01
 # Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
 STUB_DIR = Path(__file__).parent / "sandbox_stub"
@@ -66,6 +67,20 @@ K8S_GATE_IMAGE_ENV = "FABRIKANT_TEST_K8S_GATE_IMAGE"
 # Set in the CI jobs that install a pinned helm: a missing binary fails the chart rendering tests instead of
 # skipping them.
 HELM_REQUIRED_ENV = "FABRIKANT_TEST_HELM_REQUIRED"
+
+
+@pytest.fixture
+def logs(caplog):
+    """Reader of the process log (all levels): each call returns the messages logged since the last call, one
+    per line (the operational messages of server, scheduler and runs go to module loggers, ADR 0091 decision 6)."""
+    caplog.set_level(logging.DEBUG)
+
+    def read() -> str:
+        text = "".join(record.getMessage() + "\n" for record in caplog.records)
+        caplog.clear()
+        return text
+
+    return read
 
 
 @pytest.fixture
@@ -120,16 +135,16 @@ def _sqlite_template(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
-    """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/)
-    für jeden Test in ein tmp-Verzeichnis um. Ohne das schreiben Engine-Tests,
-    die nur PROJECTS_DIR isolieren, Run-Records ins echte fabrikant/runs/ (sichtbar
-    in `fabrikant runs` / UI). Tests, die eigene Pfade brauchen, überschreiben sie
-    danach per monkeypatch (z. B. Fixture `runs_dir`)."""
+    """Redirect all writing FABRIKANT_HOME paths (runs/, state/)
+    for every test into a tmp directory. Without this, engine tests that
+    only isolate PROJECTS_DIR would write run records into the real fabrikant/runs/ (visible
+    in `fabrikant runs` / UI). Tests that need their own paths override them
+    afterwards per monkeypatch (e.g. fixture `runs_dir`)."""
     home = tmp_path / "_fabrikant_home"
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(config, "STATE_DIR", home / "state")
     monkeypatch.setattr(config, "SCRATCH_DIR", home / "state" / "scratch")
-    # Worktrees nie in die echten Wurzeln (XDG-State bzw. Legacy im Repo) schreiben/aufräumen.
+    # Never write/clean up worktrees in the real roots (XDG state or legacy in the repo).
     monkeypatch.setattr(config, "WORKTREES_DIR", home / "worktrees")
     monkeypatch.setattr(config, "LEGACY_WORKTREES_DIR", home / "legacy-worktrees")
     for removed in config.REMOVED_RUN_STORE_ENVS:  # a leftover in the shell would fail every CLI/MCP test
@@ -145,7 +160,7 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
-    connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
+    connections._invalidate()  # secret cache belongs to the previous test's DB
 
 
 #: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
@@ -173,8 +188,8 @@ def _test_dummy_hash() -> str:
 
 @pytest.fixture(autouse=True)
 def _isolated_proc_registry(monkeypatch):
-    """Frische procs-Registry pro Test: Backend-Tests registrieren Fake-Popens (erfundene PIDs),
-    die ein späteres `kill_all()` sonst an echte Prozessgruppen schicken würde."""
+    """Fresh procs registry per test: backend tests register fake popens (invented PIDs)
+    that a later `kill_all()` would otherwise send to real process groups."""
     monkeypatch.setattr(procs, "_live", set())
 
 
@@ -186,10 +201,10 @@ def _isolated_cron_fires(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_real_backends(monkeypatch):
-    """Keine echten LLM-/Agent-Backends in Tests: FABRIKANT_LLM_*/FABRIKANT_AGENT_* (lokal aus
-    fabrikant.env geladen) entfernen, damit lokale Läufe wie CI ohne Backends laufen. Sonst
-    passieren Tests lokal nur, weil ein echtes Modell/ein echter Server antwortet — und
-    schlagen in CI fehl. Tests, die ein Backend brauchen, setzen es per monkeypatch.setenv."""
+    """No real LLM/agent backends in tests: remove FABRIKANT_LLM_*/FABRIKANT_AGENT_* (loaded locally from
+    fabrikant.env) so local runs behave like CI without backends. Otherwise
+    tests pass locally only because a real model/a real server answers — and
+    fail in CI. Tests that need a backend set it per monkeypatch.setenv."""
     ambient = [k for k in os.environ if k.startswith(EXTERNAL_BACKEND_ENV_PREFIXES) or k in AMBIENT_ENV_VARS]
     for key in ambient:
         monkeypatch.delenv(key)
@@ -200,7 +215,7 @@ def _no_real_backends(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _isolated_spec_sources(tmp_path, monkeypatch):
-    """Spec-Suchpfad (ADR 0047) pro Test leeren: keine echten Beispiel-Specs/Templates/Registrierungen."""
+    """Clear the spec search path (ADR 0047) per test: no real example specs/templates/registrations."""
     monkeypatch.delenv(config.PROJECTS_PATH_ENV, raising=False)
     monkeypatch.setattr(config, "PROJECTS_DIR", tmp_path / "_projects")
     monkeypatch.setattr(config, "BUNDLED_PROJECTS_DIR", tmp_path / "_bundled-projects")
@@ -210,7 +225,7 @@ def _isolated_spec_sources(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _dispose_sql_stores():
-    """SQL-Run-Stores (je Test eigene DB-URL im tmp-State-Dir) nach dem Test schließen."""
+    """Close SQL run stores (own DB URL in the tmp state dir per test) after the test."""
     yield
     sql = sys.modules.get("fabrikant.runstore_sql")
     if sql is not None:
@@ -225,7 +240,7 @@ def store_backend(runs_dir):
 
 @pytest.fixture
 def store(store_backend):
-    """Konkretes Backend hinter ``STORE`` für die parametrisierte Store-Suite."""
+    """Concrete backend behind ``STORE`` for the parametrized store suite."""
     return STORE.backend()
 
 
@@ -253,9 +268,9 @@ def clean_token(monkeypatch):
 
 @pytest.fixture
 def live_server():
-    """Factory: startet fabrikant-HTTP-Server auf freien Ports (ohne Scheduler) → Basis-URL.
+    """Factory: start fabrikant HTTP servers on free ports (without scheduler) → base URL.
 
-    Alle gestarteten Server werden im Teardown gestoppt."""
+    All started servers are stopped in teardown."""
     servers: list[ThreadingHTTPServer] = []
 
     def start() -> str:

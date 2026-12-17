@@ -15,15 +15,17 @@ as callables when building the launcher (``engine._get_launcher``).
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
-import traceback
 from collections.abc import Callable
 from typing import Any
 
 from .. import config
 from .port import LauncherStatus
+
+log = logging.getLogger(__name__)
 
 
 class SystemLane:
@@ -66,7 +68,7 @@ class SystemLane:
             try:
                 work()
             except Exception:
-                traceback.print_exc()
+                log.exception("system lane work item failed")
             finally:
                 with self._lock:
                     self._busy -= 1
@@ -106,7 +108,7 @@ class SystemLane:
         if first:
             dropped = self._drop_queued()
             if dropped:
-                print(f"[fabrikant] system lane closed: {dropped} queued run(s) dropped, not started")
+                log.warning("system lane closed: %s queued run(s) dropped, not started", dropped)
             for _ in threads:
                 self._queue.put(None)  # the workers finish their running item, then stop
         deadline = time.monotonic() + max(0.0, timeout)
@@ -131,6 +133,8 @@ class InProcessLauncher:
         self._system: SystemLane | None = None  # created with the first system-lane submission
         self._system_guard = threading.Lock()
         self._system_closed = False
+        self._runs: dict[str, Callable[[], None]] = {}
+        self._runs_guard = threading.Lock()
 
     def submit(self, work: Callable[[], None]) -> None:
         self._pool_factory().submit(work)
@@ -162,6 +166,22 @@ class InProcessLauncher:
             with self._beside_lock:
                 self._beside -= 1
             raise
+
+    def register_run(self, run_id: str, stop: Callable[[], None]) -> None:
+        with self._runs_guard:
+            self._runs[run_id] = stop
+
+    def unregister_run(self, run_id: str) -> None:
+        with self._runs_guard:
+            self._runs.pop(run_id, None)
+
+    def stop(self, run_id: str) -> bool:
+        with self._runs_guard:
+            stop = self._runs.get(run_id)
+        if stop is None:
+            return False
+        stop()
+        return True
 
     def status(self) -> LauncherStatus:
         # Pool/lane not yet created: report the configured size (not 0).

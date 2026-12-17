@@ -1,4 +1,4 @@
-"""Retry-Policy (`retry: {max, backoff, on, max_wait}`): Parsing, Semantik von max/backoff/on/max_wait."""
+"""Retry policy (`retry: {max, backoff, on, max_wait}`): parsing, semantics of max/backoff/on/max_wait."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -64,10 +64,10 @@ END = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
 @pytest.mark.parametrize(
     ("retry_after", "expected"),
     [
-        (None, END + timedelta(minutes=5)),  # nur Backoff
-        (END + timedelta(minutes=1), END + timedelta(minutes=5)),  # Backoff ist später
-        (END + timedelta(hours=1), END + timedelta(hours=1)),  # Limit-Reset ist später
-        (END + timedelta(days=3), END + timedelta(hours=2)),  # auf max_wait gekappt
+        (None, END + timedelta(minutes=5)),  # backoff only
+        (END + timedelta(minutes=1), END + timedelta(minutes=5)),  # backoff is later
+        (END + timedelta(hours=1), END + timedelta(hours=1)),  # limit reset is later
+        (END + timedelta(days=3), END + timedelta(hours=2)),  # capped at max_wait
     ],
 )
 def test_next_attempt_at_honors_retry_after_capped_by_max_wait(retry_after, expected):

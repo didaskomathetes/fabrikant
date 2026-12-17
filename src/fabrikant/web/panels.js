@@ -683,7 +683,16 @@ $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
 $("#runactions").addEventListener("click", (e) => {
   const el = e.target.closest("[data-act=run-resume]");
-  if (el) void resumeDecidedRun(el.dataset.project, el.dataset.run);
+  if (el) { void resumeDecidedRun(el.dataset.project, el.dataset.run); return; }
+  const cancel = e.target.closest("[data-act=run-cancel]");
+  if (cancel) {
+    const rec = runPanelRec;
+    if (!rec || !confirm(t("run.cancelConfirm", { runId: rec.id }))) return;
+    void postJson(`/api/run/${encodeURIComponent(rec.id)}/cancel`, { project: rec.project })
+      .then(() => api(`/api/run/${encodeURIComponent(rec.id)}?project=${encodeURIComponent(rec.project || "")}`))
+      .then((fresh) => { runPanelRec = fresh; setRunStatus(fresh.status); renderRunActions(fresh.status); })
+      .catch(() => {});
+  }
 });
 $("#inbox").addEventListener("change", onInboxChange);
 $("#memory").addEventListener("click", onMemoryClick);
