@@ -1,6 +1,6 @@
 # ADR 0094: The review marker carries the posting run's id
 
-**Status:** Proposed (2026-12-17; would amend ADR 0024, ADR 0071 §2; fixes #608)
+**Status:** Proposed (2026-12-17; would amend ADR 0024, ADR 0071 §2; fixes #608; amended 2026-12-17: agent steps pass the run id too — one-shot CLI backends via `FABRIKANT_RUN_ID`, shared `opencode serve` via the prompt's `--run` (#623))
 **Amends:** ADR 0024 (verdict marker), ADR 0071 §2 (`pr_review` posting)
 
 ## Context
@@ -20,8 +20,10 @@ The verdict marker gains an optional run stamp:
 ```
 
 - Both writers stamp it: the `pr_review` step (run id from the run context) and
-  `pr-status.py post-review` (`--run`, default `$FABRIKANT_RUN_ID`; shell steps carry that
-  env var automatically).
+  `pr-status.py post-review` (`--run`, default `$FABRIKANT_RUN_ID`; shell steps and one-shot CLI
+  agent steps carry that env var automatically on the host and in the sandbox/step pod; the shared
+  `opencode serve` backend cannot set per-step env and gets the run id in the prompt to pass via
+  `--run <id>`).
 - Both readers that ask "did *this* run post?" scope by it when a run id is known:
   `review-check` (the `posted` step) and the posting idempotency in `pr_review` /
   `post-review`. Another run's review on the same SHA neither satisfies this run's check nor
@@ -37,3 +39,7 @@ The verdict marker gains an optional run stamp:
 - A retry is a new run and posts again on the same SHA — bounded by the loop's own retry
   policy, and preferable to a lost verdict.
 - No change for single-loop setups beyond the extra marker attribute.
+- Agent steps pass the run id too: one-shot CLI agent steps carry `FABRIKANT_RUN_ID` (same as
+  shell steps, host and sandbox/step pod), the shared `opencode serve` backend gets it in the
+  prompt (`--run <id>`), so helpers an agent calls (`pr-status.py post-review`) stamp their markers
+  with the posting run (#623); status unchanged.

@@ -109,11 +109,18 @@ def _mask_tokens(identity_env: dict[str, str] | None) -> None:
         register_secret((identity_env or {}).get(name, ""))
 
 
+def run_id_env(ctx: dict) -> dict[str, str]:
+    """`{RUN_ID_ENV: run_id}` for this run, or empty when no run id is known (ADR 0094).
+
+    Shell steps and agent steps both carry it, so helpers they call (`pr-status.py post-review`)
+    stamp their markers with this run's id — `review-check` matches by it."""
+    run_id = str(ctx.get("run_id") or "").strip()
+    return {RUN_ID_ENV: run_id} if run_id else {}
+
+
 def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, sandboxed: bool) -> dict[str, str]:
     """Build the host or sandbox environment with the selected GitHub identity."""
-    step_vals = {str(k): _substitute(str(v), ctx) for k, v in env_step.items()}
-    if run_id := str(ctx.get("run_id") or ""):
-        step_vals.setdefault(RUN_ID_ENV, run_id)  # this run's id; a step's own env: wins
+    step_vals = {**run_id_env(ctx), **{str(k): _substitute(str(v), ctx) for k, v in env_step.items()}}
     if sandboxed:
         return container_env(identity_env, step_vals)
     policy = pushpolicy.subprocess_env()  # `python -m fabrikant.push` enforces it (ADR proposal 0078)
