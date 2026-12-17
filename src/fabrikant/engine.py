@@ -515,6 +515,8 @@ def _init_record(
                 record["cancel_requested_at"] = previous["cancel_requested_at"]
                 if previous.get("cancel_requested_by"):
                     record["cancel_requested_by"] = previous["cancel_requested_by"]
+                if previous.get("cancel_requested_note"):
+                    record["cancel_requested_note"] = previous["cancel_requested_note"]
         if initial_vars:
             # The start variables are part of the record from the start (not only at the first
             # persist): a run that dies before it ends — a pod death — still carries its issue
@@ -961,6 +963,8 @@ def _copy_cancel_request_fields(project: str, run_id: str, record: dict) -> None
     record["cancel_requested_at"] = stored["cancel_requested_at"]
     if stored.get("cancel_requested_by"):
         record["cancel_requested_by"] = stored["cancel_requested_by"]
+    if stored.get("cancel_requested_note"):
+        record["cancel_requested_note"] = stored["cancel_requested_note"]
 
 
 def _cancel_requested(rn: _Run) -> bool:

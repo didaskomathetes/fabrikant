@@ -374,6 +374,7 @@
   "dash.status.failed": "failed",
   "dash.status.error": "error",
   "dash.status.rejected": "rejected",
+  "dash.status.canceled": "cancelled",
   "dash.status.open": "open",
   "dash.approval.approved": "approved",
   "dash.approval.rejected": "rejected",

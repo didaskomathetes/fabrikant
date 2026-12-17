@@ -421,9 +421,10 @@ def test_reap_missing_run(store):
 
 def test_request_cancel_records_request(store):
     store.create("p", "r1", _rec(id="r1", status="running"))
-    rec = store.request_cancel("p", "r1", actor="ann")
+    rec = store.request_cancel("p", "r1", actor="ann", note="wrong deploy")
     on_disk = _stored(store)
     assert on_disk["cancel_requested_at"] and on_disk["cancel_requested_by"] == "ann"
+    assert on_disk["cancel_requested_note"] == "wrong deploy"
     assert on_disk["status"] == "running"  # nur die Anfrage, kein Statuswechsel
     assert rec["cancel_requested_by"] == "ann"
 
@@ -482,11 +483,12 @@ def test_book_canceled_refuses_terminal_run(store):
 
 def test_parse_run_cancel_fields(store):
     store.create("p", "r1", _rec(id="r1", status="running"))
-    store.request_cancel("p", "r1", actor="ann")
+    store.request_cancel("p", "r1", actor="ann", note="wrong deploy")
     store.book_canceled("p", "r1")
     run = store.get("r1", "p")
     assert run.status is RunStatus.CANCELED
     assert run.cancel_requested_by == "ann" and run.cancel_requested_at
+    assert run.cancel_requested_note == "wrong deploy"
     assert run.failure_kind is None
 
 

@@ -351,6 +351,7 @@ def parse_run(rec: Mapping[str, Any], project: str | None = None) -> Run:
         worktree_cleanup_error=_text(rec.get("worktree_cleanup_error")),
         cancel_requested_at=_text(rec.get("cancel_requested_at")),
         cancel_requested_by=_opt_text(rec.get("cancel_requested_by")),
+        cancel_requested_note=_opt_text(rec.get("cancel_requested_note")),
         vars=run_vars,
     )
 
@@ -792,8 +793,8 @@ class BaseRunStore(ABC):
 
         return self._modify(project, run_id, mutate)
 
-    def request_cancel(self, project: str, run_id: str, *, actor: str | None = None) -> dict:
-        """Record a cancel request (ADR 0098): ``cancel_requested_at``/``cancel_requested_by``.
+    def request_cancel(self, project: str, run_id: str, *, actor: str | None = None, note: str | None = None) -> dict:
+        """Record a cancel request (ADR 0098): ``cancel_requested_at``/``cancel_requested_by``/``note``.
 
         Read-modify-write, only for a run that has not finished yet (``queued``/``running``/
         ``needs_approval``); a terminal run cannot be cancelled (otherwise
@@ -810,6 +811,8 @@ class BaseRunStore(ABC):
             raw["cancel_requested_at"] = config.utcnow().isoformat()
             if actor:
                 raw["cancel_requested_by"] = actor
+            if note:
+                raw["cancel_requested_note"] = note
             return raw
 
         return self._modify(project, run_id, mutate)

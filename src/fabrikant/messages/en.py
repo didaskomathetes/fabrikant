@@ -1285,7 +1285,7 @@ MESSAGES: dict[str, str] = {
     "cli.reject_note_required": "reject needs a note that says why: --note TEXT",
     "cli.help.approve_note": "Optional note to the approval (reaches the resumed run)",
     "cli.help.reject_note": "Why the run is rejected (required; reaches the next attempt)",
-    "cli.help.cancel_note": "Optional note for the audit (not persisted)",
+    "cli.help.cancel_note": "Optional note for the audit (persisted with the cancel request)",
     "cli.cancel_requested": "✔ Cancel request recorded for run {run_id} ({project}); the running server will stop it",
     "mcp.allow_approvals_removed": "[fabrikant] --allow-approvals / FABRIKANT_MCP_ALLOW_APPROVALS has no effect any more: agents never decide run gates (ADR 0078); a human decides in the approvals inbox or with `fabrikant approve|reject`",
     "server.mcp_hosted": "[fabrikant] hosted MCP endpoint (API tokens, `fabrikant token create <user>`): {url}",

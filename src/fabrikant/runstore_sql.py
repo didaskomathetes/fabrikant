@@ -176,6 +176,7 @@ _RUN_FIELDS: Mapping[str, str] = {
     "state_merge_error": _TEXT,
     "cancel_requested_at": _TEXT,
     "cancel_requested_by": _OPT_TEXT,
+    "cancel_requested_note": _OPT_TEXT,
 }
 _RUN_NESTED = ("steps", "approval", *VarScope)
 _RUN_IGNORED = frozenset({"id", "project", "steps_output"})

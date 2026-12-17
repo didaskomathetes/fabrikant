@@ -112,7 +112,7 @@ def active(
                 _tokens.pop((project, run_id), None)
 
 
-def request_cancel(project: str, run_id: str, *, actor: str | None = None) -> dict:
+def request_cancel(project: str, run_id: str, *, actor: str | None = None, note: str | None = None) -> dict:
     """Record a cancel request and act on the states that no orchestrator loop handles (ADR 0098).
 
     A queued run is booked ``canceled`` directly (it never starts); a paused run
@@ -123,7 +123,7 @@ def request_cancel(project: str, run_id: str, *, actor: str | None = None) -> di
     from .i18n import t
     from .runmodel import RunStatus
 
-    record = STORE.request_cancel(project, run_id, actor=actor)
+    record = STORE.request_cancel(project, run_id, actor=actor, note=note)
     status = record.get("status")
     if status not in (RunStatus.QUEUED.value, RunStatus.NEEDS_APPROVAL.value):
         return record

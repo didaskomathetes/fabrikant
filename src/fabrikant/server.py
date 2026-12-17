@@ -443,7 +443,8 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>/cancel",
         _H._post_cancel,
         "Record a cancel request for a run (ADR 0098); the orchestrator stops the execution and books the run "
-        "as `canceled` (operator role). Only records the request — the response contains `status`",
+        "as `canceled` (operator role). Only records the request — the response contains `status`, "
+        "`cancel_requested` (always true) and `cancelled` (true once the run is booked `canceled`)",
         body='{"project"?,"note"?}',
     ),
     Route(

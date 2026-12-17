@@ -684,24 +684,33 @@ def test_post_chat_cancel_missing(fabrikant_url):
 def test_post_run_cancel_queued_books_canceled(fabrikant_url):
     rid = "20260103T000000Z-t-cancel"
     put_run("uitest", {"id": rid, "project": "uitest", "loop": "t", "status": "queued"})
-    status, body, _ = _req(f"{fabrikant_url}/api/run/{rid}/cancel", "POST", {"project": "uitest"})
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/run/{rid}/cancel", "POST", {"project": "uitest", "note": "operator abort"}
+    )
     assert status == 200
     data = json.loads(body)
-    assert data["cancelled"] is True and data["run_id"] == rid and data["status"] == "canceled"
+    assert data["cancel_requested"] is True and data["cancelled"] is True
+    assert data["run_id"] == rid and data["status"] == "canceled"
     stored = stored_run(rid, "uitest")
     assert stored["status"] == "canceled"
     assert stored["cancel_requested_at"] and stored["cancel_requested_by"] == "api:127.0.0.1"
+    assert stored["cancel_requested_note"] == "operator abort"
 
 
 def test_post_run_cancel_running_records_only_request(fabrikant_url):
     rid = "20260104T000000Z-t-cancel-running"
     put_run("uitest", {"id": rid, "project": "uitest", "loop": "t", "status": "running"})
-    status, body, _ = _req(f"{fabrikant_url}/api/run/{rid}/cancel", "POST", {"project": "uitest"})
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/run/{rid}/cancel", "POST", {"project": "uitest", "note": "operator abort"}
+    )
     assert status == 200
-    assert json.loads(body)["status"] == "running"
+    data = json.loads(body)
+    assert data["status"] == "running"
+    assert data["cancel_requested"] is True and data["cancelled"] is False
     stored = stored_run(rid, "uitest")
     assert stored["status"] == "running"
     assert stored["cancel_requested_at"] and stored["cancel_requested_by"] == "api:127.0.0.1"
+    assert stored["cancel_requested_note"] == "operator abort"
 
 
 def test_post_run_cancel_terminal_refused(fabrikant_url):

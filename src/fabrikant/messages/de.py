@@ -1285,7 +1285,7 @@ MESSAGES: dict[str, str] = {
     "cli.reject_note_required": "reject braucht eine Notiz mit dem Grund: --note TEXT",
     "cli.help.approve_note": "Optionale Notiz zur Freigabe (erreicht den fortgesetzten Run)",
     "cli.help.reject_note": "Warum der Run abgelehnt wird (Pflicht; erreicht den nächsten Versuch)",
-    "cli.help.cancel_note": "Optionale Notiz für das Audit (wird nicht gespeichert)",
+    "cli.help.cancel_note": "Optionale Notiz für das Audit (wird mit der Abbruchanfrage gespeichert)",
     "cli.cancel_requested": "✔ Abbruchanfrage für Run {run_id} ({project}) aufgezeichnet; der laufende Server stoppt ihn",
     "mcp.allow_approvals_removed": "[fabrikant] --allow-approvals / FABRIKANT_MCP_ALLOW_APPROVALS wirkt nicht mehr: Agenten entscheiden nie über Run-Gates (ADR 0078); ein Mensch entscheidet in der Freigabe-Inbox oder mit `fabrikant approve|reject`",
     "server.mcp_hosted": "[fabrikant] Gehosteter MCP-Endpunkt (API-Tokens, `fabrikant token create <user>`): {url}",

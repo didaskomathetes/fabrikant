@@ -744,7 +744,7 @@ def cmd_cancel(args):
         print(t("cli.run_not_found_short", run_id=args.run_id))
         sys.exit(1)
     try:
-        cancellation.request_cancel(run["project"], run["id"], actor=_cli_actor())
+        cancellation.request_cancel(run["project"], run["id"], actor=_cli_actor(), note=getattr(args, "note", None))
     except PreconditionError as e:
         print(t("cli.error", error=e))
         sys.exit(1)

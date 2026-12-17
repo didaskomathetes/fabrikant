@@ -374,6 +374,7 @@
   "dash.status.failed": "fehlgeschlagen",
   "dash.status.error": "technischer Fehler",
   "dash.status.rejected": "abgelehnt",
+  "dash.status.canceled": "abgebrochen",
   "dash.status.open": "offen",
   "dash.approval.approved": "freigegeben",
   "dash.approval.rejected": "abgelehnt",

@@ -129,7 +129,7 @@ def test_engine_between_steps_books_canceled_with_audit_fields(runs_dir, project
     def dispatch(ctx, step, emit):
         res = orig(ctx, step, emit)
         if step.get("name") == "first":
-            cancellation.request_cancel(ctx["project"], ctx["run_id"], actor="ann")
+            cancellation.request_cancel(ctx["project"], ctx["run_id"], actor="ann", note="wrong deploy")
         return res
 
     monkeypatch.setattr(engine, "_dispatch_step", dispatch)
@@ -137,6 +137,7 @@ def test_engine_between_steps_books_canceled_with_audit_fields(runs_dir, project
     stored = stored_run(rec["id"], "cancel_between")
     assert stored["status"] == "canceled"
     assert stored["cancel_requested_by"] == "ann"
+    assert stored["cancel_requested_note"] == "wrong deploy"
     assert stored["cancel_requested_at"]
     assert stored["finished"]
     assert "failure_kind" not in stored
@@ -277,10 +278,11 @@ def test_agent_step_cancel_cancels_backend_and_flushes_transcript(monkeypatch, t
 def test_cli_cancel_records_request_without_running_loop(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
     put_run("p", {"id": "r1", "project": "p", "loop": "s", "status": "queued"})
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("CLI must not execute the loop"))
-    cli.cmd_cancel(SimpleNamespace(run_id="r1", project=None))
+    cli.cmd_cancel(SimpleNamespace(run_id="r1", project=None, note="operator abort"))
     rec = stored_run("r1", "p")
     assert rec["status"] == "canceled"
     assert rec["cancel_requested_at"]
+    assert rec["cancel_requested_note"] == "operator abort"
     assert "r1" in capsys.readouterr().out
 
 
@@ -323,6 +325,7 @@ def test_canceled_run_is_not_counted_as_failure_in_stats():
     data = dashboard.dashboard_data([run], [])
     assert data["failure_kinds"] == {}
     assert data["statuses"]["failed"] == 0 and data["statuses"]["error"] == 0
+    assert data["statuses"]["canceled"] == 1 and data["statuses"]["open"] == 0
 
 
 # ---------------------------------------------------------------- focused coverage of cancel paths

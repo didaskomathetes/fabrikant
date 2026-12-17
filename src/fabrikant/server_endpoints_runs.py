@@ -376,11 +376,21 @@ class RunEndpointsMixin(HandlerBase):
             self._json({"error": t("api.run_not_found", run_id=rid)}, 404)
             return
         try:
-            record = cancellation.request_cancel(run["project"], rid, actor=self._actor or self._audit_actor)
+            note = str(payload.get("note") or "") or None
+            record = cancellation.request_cancel(run["project"], rid, actor=self._actor or self._audit_actor, note=note)
         except PreconditionError as e:
             self._json({"error": str(e)}, 409)
             return
-        self._json({"ok": True, "cancelled": True, "run_id": rid, "status": record.get("status")})
+        status = record.get("status")
+        self._json(
+            {
+                "ok": True,
+                "cancel_requested": True,
+                "cancelled": status == "canceled",
+                "run_id": rid,
+                "status": status,
+            }
+        )
 
     def _post_llm(self) -> None:
         """POST /api/llm: set the active provider (and optionally its model). One persisted active

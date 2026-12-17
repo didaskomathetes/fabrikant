@@ -83,7 +83,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `memory` | `--status <STATUS>` | list: active (default), expired or all |
 | `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
 | `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |
-| `cancel` | `--note <NOTE>` | Optional note for the audit (not persisted) |
+| `cancel` | `--note <NOTE>` | Optional note for the audit (persisted with the cancel request) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
 | `migrate-runs` | `--sessionlog <PATH>` | Legacy session log file to import (default: $FABRIKANT_HOME/sessionlog.db) |

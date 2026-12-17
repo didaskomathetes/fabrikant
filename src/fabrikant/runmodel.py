@@ -447,6 +447,7 @@ class Run:
     # acted on by the orchestrator between steps / while it waits for an execution.
     cancel_requested_at: str = ""
     cancel_requested_by: str | None = None
+    cancel_requested_note: str | None = None
     # Read-only (MappingProxyType): the run is frozen, ``vars`` too —
     # ``run.vars["x"] = 1`` raises TypeError. :func:`fabrikant.runstore.parse_run` wraps
     # the parsed values; the default is an empty, read-only mapping.

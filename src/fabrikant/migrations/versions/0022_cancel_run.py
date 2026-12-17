@@ -1,13 +1,14 @@
-"""Cancel a run: columns ``runs.cancel_requested_at`` / ``runs.cancel_requested_by`` and the
-``canceled`` status in the run state machine (ADR 0098).
+"""Cancel a run: columns ``runs.cancel_requested_at`` / ``runs.cancel_requested_by`` /
+``runs.cancel_requested_note`` and the ``canceled`` status in the run state machine (ADR 0098).
 
-A cancel request is a run-store transition: a human records it (``cancel_requested_at``/``by``) and the
-orchestrator acts on it between steps / while it waits for an execution, then books the run as ``canceled``.
+A cancel request is a run-store transition: a human records it (``cancel_requested_at``/``by``/``note``) and
+the orchestrator acts on it between steps / while it waits for an execution, then books the run as ``canceled``.
 
 The status CHECK constraints change, so SQLite rebuilds ``runs`` and ``steps`` (batch mode). Dropping the
 old tables triggers the CASCADE delete of every table referencing ``runs``/``steps`` (foreign keys are
-active; the PRAGMA has no effect inside the migration transaction) — so on SQLite those rows are saved
-beforehand and re-inserted afterwards (like migration 0004).
+active; the PRAGMA has no effect inside the migration transaction) — so on SQLite those rows are copied to
+temporary tables in the database beforehand and restored afterwards. In-database copies keep large child
+rows (e.g. ``run_artifact_chunks`` BLOBs) out of Python memory.
 
 Revision ID: 0022
 Revises: 0021
@@ -31,7 +32,7 @@ def _status_check(with_canceled: bool, *, old: str = _OLD_STATUSES) -> str:
     return f"status IN ('{statuses}')"
 
 
-def _ordered_child_tables(bind) -> list[tuple[str, list[str]]]:
+def _ordered_child_tables(bind) -> list[str]:
     """Every table that references ``runs`` directly or transitively, parent before child."""
     insp = sa.inspect(bind)
     names = set(insp.get_table_names())
@@ -55,40 +56,38 @@ def _ordered_child_tables(bind) -> list[tuple[str, list[str]]]:
             ready = sorted(remaining)
         ordered.extend(ready)
         remaining.difference_update(ready)
-    return [(name, [c["name"] for c in insp.get_columns(name)]) for name in ordered]
+    return ordered
+
+
+_BACKUP_PREFIX = "_alembic_0022_"
 
 
 def _preserving_children(alter) -> None:
-    """Run ``alter`` on SQLite without losing rows cascaded by the table rebuilds."""
+    """Run ``alter`` on SQLite without losing rows cascaded by the table rebuilds.
+
+    Copies child rows to TEMP tables in the database (no Python buffering) and restores them afterwards."""
     bind = op.get_bind()
     if bind.dialect.name != "sqlite":
         alter()
         return
     quote = bind.dialect.identifier_preparer.quote
     tables = _ordered_child_tables(bind)
-    saved = {
-        name: [
-            dict(r._mapping)
-            for r in bind.execute(
-                sa.text(f"SELECT {', '.join(map(quote, cols))} FROM {quote(name)}")  # nosec B608 # reflected identifiers, quoted
-            )
-        ]
-        for name, cols in tables
-    }
-    alter()
-    for name, _cols in reversed(tables):
-        bind.execute(sa.text(f"DELETE FROM {quote(name)}"))  # nosec B608 # reflected table, quoted
-    for name, cols in tables:
-        rows = saved[name]
-        if not rows:
-            continue
-        placeholders = ", ".join(f":{c}" for c in cols)
+    backups = {name: f"{_BACKUP_PREFIX}{name}" for name in tables}
+    for name in tables:
+        backup = quote(backups[name])
+        bind.execute(sa.text(f"DROP TABLE IF EXISTS temp.{backup}"))  # nosec B608 # reflected identifier, quoted
         bind.execute(
-            sa.text(
-                f"INSERT INTO {quote(name)} ({', '.join(map(quote, cols))}) VALUES ({placeholders})"  # nosec B608 # reflected identifiers, quoted
-            ),
-            rows,
+            sa.text(f"CREATE TEMP TABLE {backup} AS SELECT * FROM {quote(name)}")  # nosec B608 # reflected identifiers, quoted
         )
+    alter()
+    for name in reversed(tables):
+        bind.execute(sa.text(f"DELETE FROM {quote(name)}"))  # nosec B608 # reflected table, quoted
+    for name in tables:
+        backup = quote(backups[name])
+        bind.execute(
+            sa.text(f"INSERT INTO {quote(name)} SELECT * FROM temp.{backup}")  # nosec B608 # reflected identifiers, quoted
+        )
+        bind.execute(sa.text(f"DROP TABLE temp.{backup}"))  # nosec B608 # reflected identifier, quoted
 
 
 def _alter_checks(with_canceled: bool, *, upgrade: bool) -> None:
@@ -97,9 +96,11 @@ def _alter_checks(with_canceled: bool, *, upgrade: bool) -> None:
             if upgrade:
                 batch_op.add_column(sa.Column("cancel_requested_at", sa.Text(), nullable=True))
                 batch_op.add_column(sa.Column("cancel_requested_by", sa.Text(), nullable=True))
+                batch_op.add_column(sa.Column("cancel_requested_note", sa.Text(), nullable=True))
             batch_op.drop_constraint("status", type_="check")
             batch_op.create_check_constraint("status", _status_check(with_canceled))
             if not upgrade:
+                batch_op.drop_column("cancel_requested_note")
                 batch_op.drop_column("cancel_requested_by")
                 batch_op.drop_column("cancel_requested_at")
         with op.batch_alter_table("steps") as batch_op:
@@ -114,4 +115,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # The old CHECK constraints predate 'canceled': map it back to the old terminal failure state
+    # (like migration 0004 maps reason='escalation' back to 'gate') before rebuilding the tables.
+    op.execute("UPDATE runs SET status = 'error' WHERE status = 'canceled'")
+    op.execute("UPDATE steps SET status = 'error' WHERE status = 'canceled'")
     _alter_checks(False, upgrade=False)

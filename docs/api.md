@@ -40,7 +40,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/schedule/onetime` | DELETE | `{"project","loop"}` | operator | Remove a scheduled one-time run |
 | `/api/approve` | POST | `{"project","run_id","note"?}` | operator | Pass a run gate: approves the `step_run` decision request the run waits on (ADR 0078); human principals only (`403` for `FABRIKANT_TOKEN`), `409` if the run waits on a request of another kind; the response contains `resumed` (bool) |
 | `/api/reject` | POST | `{"project","run_id","note"}` | operator | Reject a run gate: rejects the run's `step_run` decision request, which ends the run; `note` (why) is required (`400` without), human principals only (`403`); the response contains `resumed` (bool) |
-| `/api/run/<id>/cancel` | POST | `{"project"?,"note"?}` | operator | Record a cancel request for a run (ADR 0098); the orchestrator stops the execution and books the run as `canceled` (operator role). Only records the request — the response contains `status` |
+| `/api/run/<id>/cancel` | POST | `{"project"?,"note"?}` | operator | Record a cancel request for a run (ADR 0098); the orchestrator stops the execution and books the run as `canceled` (operator role). Only records the request — the response contains `status`, `cancel_requested` (always true) and `cancelled` (true once the run is booked `canceled`) |
 | `/api/retry-chains?project=&state=` | GET | — | viewer | Retry chains (ADR 0036), e.g. the shelved ones |
 | `/api/retry-chains/dismiss` | POST | `{"project","loop","trigger_key"}` | operator | Dismiss a retry chain |
 | `/api/retry-chains/retry-now` | POST | `{"project","loop","trigger_key"}` | operator | Start an exhausted retry chain again with a full budget |
