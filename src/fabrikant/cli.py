@@ -8,6 +8,7 @@ import getpass
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -30,7 +31,6 @@ from .chat import (
     _approval_detail,
     _chat,
     _chat_alert_test,
-    _revoke_approval,
     decide_run_gate,
     pending_request,
     runs_waiting_on_decided,
@@ -71,6 +71,8 @@ EXIT_CODES_HELP = (
 )
 # Non-terminal eval outcomes: the run has not finished, so it proves nothing either way.
 INCONCLUSIVE_RUN_STATUSES = frozenset({RunStatus.NEEDS_APPROVAL, RunStatus.QUEUED, RunStatus.RUNNING})
+#: ``approve|reject --wait`` poll cadence (seconds): how often the CLI re-reads the run it follows.
+WAIT_POLL_S = 1.0
 
 
 def cmd_init(args):
@@ -519,9 +521,13 @@ def cmd_mcp(args):
     mcp_server.serve_stdio(options)
 
 
-def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> str:
-    """Synchronous decision of a run gate without a request of its own (a pre-stage-2 run) for the CLI (daemon threads
-    would die with the process). A run that waits on a request is decided there (:func:`_decide_gate`)."""
+def _record_decision(project: str, run_id: str, approve: bool, note: str = "") -> str:
+    """Record the decision of a pre-stage-2 run gate (no request of its own) — never execute the run here.
+
+    The CLI process may end at any moment; a long step resumed in it would be orphaned (#605). An approval is
+    therefore stored as ``approval_queued`` (the marker the server's resume worker / periodic
+    :func:`fabrikant.chat.requeue_approved_runs` picks up, as for a UI/API approval) and a rejection ends the run
+    (bookkeeping only, no step runs). A run that waits on a request is decided there (:func:`_decide_gate`)."""
     run = get_run(run_id, project)
     if not run:
         return t("chat.run_not_found", run_id=run_id)
@@ -532,9 +538,15 @@ def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> st
             decided = decision_service.get(request_id)
         except DecisionError as e:
             return t("cli.error", error=e)
-        if approve and not decided.is_open and decided.status is not DecisionStatus.APPROVED:
-            _wake_sync(decided)  # decided, but its wake was lost: wake it into the decision
-            if step_run.ends_run(decided):  # rejected, stale, withdrawn or failed: the run ended, it did not resume
+        if not decided.is_open and decided.status is not DecisionStatus.APPROVED:
+            # Already decided, only its wake was lost. Ending a run whose request was not approved is
+            # bookkeeping only (no step runs), so do it here and say so; an approved request is left for
+            # the server's sweep to resume — the CLI records nothing new and executes nothing.
+            if step_run.ends_run(
+                decided
+            ):  # rejected, stale, withdrawn or failed: the run ends there, it does not resume
+                with contextlib.suppress(PreconditionError):  # ended meanwhile by another waker
+                    end_rejected_gate(project, run, decided, lambda msg: _append_run_log(project, run["id"], msg))
                 return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status)
             return t("chat.request_decided_resuming", run_id=run["id"], id=request_id)
         return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id))
@@ -547,24 +559,33 @@ def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> st
         except PreconditionError as e:
             return t("chat.cannot_reject", run_id=run["id"], error=e)
         return t("chat.rejected", run_id=run["id"], detail=detail)
-    claim = claim_run(project, run["loop"], run.get("vars"), exclude_run_id=run_id)
-    if claim is None:
-        return t("cli.run_limit_resume", project=project, loop=run["loop"])
     try:
-        try:
-            STORE.approve(project, run_id, run, _cli_actor())
-        except PreconditionError as e:
-            return t("chat.cannot_approve", run_id=run["id"], error=e)
-        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=claim.scope)
-        _print_steps(rec)
-        return f"■ {rec['status'].upper()} — {run['loop']}"
-    except Exception as e:
-        # Resume did not start (e.g. spec broken) → revoke the approval so the run can
-        # be approved or rejected again.
-        _revoke_approval(project, run_id)
-        return t("cli.resume_failed", error=e)
-    finally:
-        claim.release()
+        STORE.mark_approval_queued(project, run_id, run, _cli_actor())
+    except PreconditionError as e:
+        return t("chat.cannot_approve", run_id=run["id"], error=e)
+    return t("cli.approve_recorded", run_id=run["id"])
+
+
+def _defer_wake(req: DecisionRequest) -> None:
+    """No-op waker for ``fabrikant approve|reject`` (ADR 0095): the decision is recorded durably, the server's
+    periodic requeue (:func:`fabrikant.chat.requeue_approved_runs`) wakes the run — a wake in this process would
+    resume the run here and orphan a long step when the CLI exits (#605)."""
+    return None
+
+
+def _wait_for_run(project: str, run_id: str) -> dict | None:
+    """``approve|reject --wait``: follow the run (executed by the server) until it reaches a terminal status,
+    then print its steps. Returns the final record (``None`` if the run vanished)."""
+    rec = get_run(run_id, project)
+    while rec is not None and rec["status"] in INCONCLUSIVE_RUN_STATUSES:
+        time.sleep(WAIT_POLL_S)
+        rec = get_run(run_id, project)
+    if rec is None:
+        print(t("chat.run_not_found", run_id=run_id))
+        return None
+    _print_steps(rec)
+    print(f"■ {rec['status'].upper()} — {rec['loop']}")
+    return rec
 
 
 def _wake_sync(req: DecisionRequest) -> None:
@@ -700,8 +721,9 @@ def cmd_requests(args):
 
 
 def _decide_gate(args, approve: bool) -> None:
-    """``fabrikant approve|reject <run>`` (ADR 0078, "Stage 2: ``step_run``", 7): the run's ``step_run`` request is
-    decided as the local operator, and the run is woken here; ``reject`` needs ``--note``."""
+    """``fabrikant approve|reject <run>`` (ADR 0078, "Stage 2: ``step_run``", 7; ADR 0095): record the decision
+    as the local operator and return — the run is resumed (or ended) by the server's worker, never executed in
+    this process; ``reject`` needs ``--note``. ``--wait`` only follows the run until it finishes."""
     run = get_run(args.run_id, args.project)
     if not run:
         print(t("cli.run_not_found_short", run_id=args.run_id))
@@ -711,15 +733,21 @@ def _decide_gate(args, approve: bool) -> None:
         print(t("cli.reject_note_required"))
         sys.exit(2)
     if pending_request(run) is None:
-        print(_resume_sync(run["project"], args.run_id, approve, note))
-        return
-    actor = Actor.human(_cli_actor(), auth.OPERATOR)
-    try:
-        reply, _ = decide_run_gate(run["project"], run["id"], approve, note or None, actor=actor, wake=_wake_sync)
-    except DecisionError as e:
-        print(t("cli.error", error=e))
-        sys.exit(1)
-    print(reply)
+        print(_record_decision(run["project"], args.run_id, approve, note))
+    else:
+        actor = Actor.human(_cli_actor(), auth.OPERATOR)
+        try:
+            reply, _ = decide_run_gate(run["project"], run["id"], approve, note or None, actor=actor, wake=_defer_wake)
+        except DecisionError as e:
+            print(t("cli.error", error=e))
+            sys.exit(1)
+        print(reply)
+        if approve:
+            print(t("cli.approve_recorded", run_id=run["id"]))
+        else:
+            print(t("cli.reject_recorded", run_id=run["id"]))
+    if getattr(args, "wait", False):
+        _wait_for_run(run["project"], run["id"])
 
 
 def cmd_approve(args):
@@ -1021,12 +1049,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_id")
     p.add_argument("--project", default=None)
     p.add_argument("--note", default=None, help=t("cli.help.approve_note"))
+    p.add_argument("--wait", action="store_true", help=t("cli.help.wait"))
     p.set_defaults(func=cmd_approve)
 
     p = sub.add_parser("reject", help=t("cli.help.reject"))
     p.add_argument("run_id")
     p.add_argument("--project", default=None)
     p.add_argument("--note", default=None, help=t("cli.help.reject_note"))
+    p.add_argument("--wait", action="store_true", help=t("cli.help.wait"))
     p.set_defaults(func=cmd_reject)
 
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))

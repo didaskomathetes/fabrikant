@@ -869,14 +869,47 @@ def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects
 
 
 def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):
+    """A young running run whose owner still holds its liveness lease is left alone (ADR 0095)."""
     from datetime import datetime
 
     started = datetime.now(UTC).isoformat()
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    monkeypatch.setattr(scheduler.run_lease, "is_held", lambda *a, **k: True)
     s = _FakeSched()
     s._check_stale_runs()
     rec = stored_run("r1", "p")
     assert rec["status"] == "running"  # unverändert
+
+
+def test_stale_runs_reaps_young_run_whose_lease_expired(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """#605/ADR 0095: a young 'running' run with no live lease (owner process gone) is ``interrupted`` at once,
+    not after the stale-hours limit — so retry/reconcile can pick the work up."""
+    from datetime import datetime
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f'name: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
+    )
+    started = datetime.now(UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+    _FakeSched()._check_stale_runs()
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "error"
+    assert "orphaned" in rec["error"] and "lease" in rec["error"]
+    assert rec["failure_kind"] == "interrupted"
+
+
+def test_requeue_approved_swallows_errors(monkeypatch, capsys):
+    """The periodic requeue (ADR 0095) is best effort: a broken sweep never stops the tick."""
+
+    def _boom():
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr("fabrikant.chat.requeue_approved_runs", _boom)
+    scheduler.Scheduler._requeue_approved()  # does not raise
+    assert "approved runs" in capsys.readouterr().out
 
 
 def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):

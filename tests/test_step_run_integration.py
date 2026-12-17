@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 import pytest
 from test_server_api import _req
@@ -238,6 +239,8 @@ def test_c_reject_without_a_note_is_refused_by_respond_by_the_wrapper_and_by_the
     assert "rejected" in capsys.readouterr().out
     req = service.get(request_id)
     assert req.status is S.REJECTED and req.note == REASON and req.decided_by.startswith("cli:")
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # ADR 0095: the CLI records, the server ends it
+    chat.requeue_approved_runs()
     assert get_run(rec["id"], PROJECT)["status"] == "rejected"
 
 
@@ -259,10 +262,13 @@ def test_c_the_http_endpoints_refuse_a_rejection_without_a_note(project, live_se
 
 
 def test_c_the_cli_approves_a_run_gate_through_its_request(project, capsys):
+    """ADR 0095 (#605): the CLI records the approval; the server's requeue resumes the run to pass."""
     rec, request_id = _waiting()
     cli.main(["approve", rec["id"], "--project", PROJECT, "--note", "go"])
     assert service.get(request_id).status is S.APPLIED and service.get(request_id).note == "go"
-    assert get_run(rec["id"], PROJECT)["status"] == "pass"
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # not executed by the CLI process
+    chat.requeue_approved_runs()
+    assert _wait_terminal(rec["id"])["status"] == "pass"
 
 
 # ── d. only a human operator decides ───────────────────────────────────────
@@ -516,3 +522,54 @@ class _AnyRequest:
 
 
 ANY_REQUEST = _AnyRequest()
+
+
+# ── ADR 0095 (#605): the CLI records the decision; the server worker resumes ──
+
+
+def _wait_terminal(run_id: str, timeout: float = 20.0) -> dict:
+    deadline = time.time() + timeout
+    rec = get_run(run_id, PROJECT)
+    while rec is not None and rec["status"] in ("needs_approval", "running", "queued") and time.time() < deadline:
+        time.sleep(0.1)
+        rec = get_run(run_id, PROJECT)
+    assert rec is not None and rec["status"] not in ("needs_approval", "running", "queued"), rec
+    return rec
+
+
+def test_cli_approve_records_only_the_server_worker_resumes(project, monkeypatch):
+    """#605: ``fabrikant approve`` must not execute the resumed step in the CLI process — the decision is
+    recorded (request applied) and the server's requeue sweep resumes the run to completion."""
+    rec, request_id = _waiting()
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI process must not execute the resumed run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    monkeypatch.setattr(
+        chat, "wake_waiting_run", lambda req: (_ for _ in ()).throw(AssertionError("no in-process wake"))
+    )
+    cli.cmd_approve(type("A", (), {"run_id": rec["id"], "project": PROJECT, "note": None, "wait": False})())
+    assert service.get(request_id).status is S.APPLIED  # decision recorded durably
+    still = get_run(rec["id"], PROJECT)
+    assert still["status"] == "needs_approval"  # resumed by nobody yet: the CLI did not run it
+    # The server side: its periodic/startup requeue hands the run to the resume worker.
+    assert rec["id"] in chat.requeue_approved_runs()
+    final = _wait_terminal(rec["id"])
+    assert final["status"] == "pass", final
+
+
+def test_cli_reject_records_only_the_server_ends_the_run(project, monkeypatch):
+    """#605: ``fabrikant reject`` behaves like approve — decision recorded in the CLI, the run ends
+    (``rejected``) through the server's sweep, no step executed in the CLI process."""
+    rec, request_id = _waiting()
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI process must not execute the run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    cli.cmd_reject(type("A", (), {"run_id": rec["id"], "project": PROJECT, "note": REASON, "wait": False})())
+    assert service.get(request_id).status is S.REJECTED
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # gate not ended by the CLI
+    chat.requeue_approved_runs()
+    assert get_run(rec["id"], PROJECT)["status"] == "rejected"

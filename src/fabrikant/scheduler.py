@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
+from . import config, cron, metrics, pause, retry_chains, run_lease, schedule, slack, trigger_health
 from .decisions import spec_change, staleness
 from .engine import _safe_run, inflight_trigger_event, restart_cron_gate, start_priority_run
 from .gitops import project_github
@@ -471,6 +471,18 @@ class Scheduler(threading.Thread):
                     print(_t("scheduler.loop_trigger_scan_failed", e=e))
 
     @staticmethod
+    def _requeue_approved() -> None:
+        """Wake runs whose decision was recorded elsewhere (e.g. ``fabrikant approve`` in a CLI process that then
+        exited, ADR 0095): approved runs waiting for a worker and runs waiting on a decided request, as at server
+        start (:func:`fabrikant.chat.requeue_approved_runs`). Best effort."""
+        from .chat import requeue_approved_runs
+
+        try:
+            requeue_approved_runs()
+        except Exception as e:  # noqa: BLE001 — the scheduler goes on; the next sweep or a restart wakes them
+            print(_t("scheduler.wake_decided_failed", key="approved runs", e=e))
+
+    @staticmethod
     def _wake_decided(key: str) -> None:
         """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
         from .chat import wake_decided_runs
@@ -491,6 +503,7 @@ class Scheduler(threading.Thread):
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
+            self._requeue_approved()
         for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
             self._wake_decided(key)
         local = datetime.now()
@@ -1037,7 +1050,9 @@ class Scheduler(threading.Thread):
             _safe_run(name, lname, trigger, initial_vars=pr_vars(pr))
 
     def _check_stale_runs(self):
-        """Dead-man's switch: runs in 'running' older than X h → error + alert."""
+        """Dead-man's switch: runs in 'running' older than X h → error + alert; likewise a run whose liveness
+        lease expired (its owner process is gone — e.g. a CLI resume that died with the CLI, #605): it is
+        ``interrupted`` at once instead of after X h, so retry/reconcile can pick the work up."""
         limit_h = float(os.environ.get("FABRIKANT_STALE_HOURS", "6"))
         now_ts = time.time()
         projects: dict[str, dict] | None = None  # load once, only when a run is cleaned up
@@ -1046,15 +1061,22 @@ class Scheduler(threading.Thread):
                 age_h = (now_ts - datetime.fromisoformat(r["started"]).timestamp()) / 3600
             except Exception:
                 continue
-            if age_h < limit_h:
+            orphaned = age_h < limit_h and not run_lease.is_held(r["project"], r["id"], now_ts)
+            if age_h < limit_h and not orphaned:
                 continue
+            error = (
+                "orphaned: run lease expired (owner process gone) — Dead-Man's-Switch"
+                if orphaned
+                else f"stale: >{limit_h:.0f}h in 'running' — Dead-Man's-Switch"
+            )
             # Via the store: precondition `running` — a run the engine has meanwhile
             # ended is not overwritten (PreconditionError → skip).
             try:
-                r = STORE.reap(r["project"], r["id"], error=f"stale: >{limit_h:.0f}h in 'running' — Dead-Man's-Switch")
+                r = STORE.reap(r["project"], r["id"], error=error)
             except (RunStoreError, OSError):
                 continue
-            metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="stale")
+            run_lease.forget(r["project"], r["id"])
+            metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="orphaned" if orphaned else "stale")
             print(f"[fabrikant] STALE RUN {r['id']} ({age_h:.1f}h) → error")
             if projects is None:
                 projects = load_projects()

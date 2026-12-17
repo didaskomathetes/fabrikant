@@ -36,6 +36,37 @@ def _dead_pid() -> int:
 
 
 # ---------------------------------------------------------------- lease primitives
+def test_is_held_without_any_lease_is_false(runs_dir):
+    """No file lease and no store row: the owner is gone (ADR 0095 stale sweep relies on this)."""
+    assert run_lease.is_held(PROJECT, "never-claimed") is False
+
+
+def test_is_held_counts_a_fresh_foreign_store_lease(runs_dir):
+    assert STORE.run_lease_claim(PROJECT, "held-foreign", "other-host:1:x", time.time()) is True
+    assert run_lease.is_held(PROJECT, "held-foreign") is True
+
+
+def test_is_held_expired_store_lease_is_false(runs_dir):
+    assert STORE.run_lease_claim(PROJECT, "held-expired", "other-host:1:x", time.time() - 10 * 3600) is True
+    assert run_lease.is_held(PROJECT, "held-expired") is False
+
+
+def test_is_held_counts_own_fresh_file_lease(runs_dir):
+    _foreign_lease("held-file", pid=os.getpid(), heartbeat=time.time())
+    assert run_lease.is_held(PROJECT, "held-file") is True
+
+
+def test_is_held_store_error_fails_closed(runs_dir, monkeypatch):
+    def _boom(*a, **k):
+        raise RunStoreError("down")
+
+    class _BoomStore:
+        run_lease = staticmethod(_boom)
+
+    monkeypatch.setattr(run_lease, "_store", lambda: _BoomStore())
+    assert run_lease.is_held(PROJECT, "whatever") is True
+
+
 def test_anchor_lives_under_state_dir():
     assert run_lease.run_lease_anchor(PROJECT, "r1") == config.STATE_DIR / config.RUN_LEASES_DIRNAME / PROJECT / "r1"
 

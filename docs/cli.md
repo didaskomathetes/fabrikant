@@ -29,8 +29,8 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
 | `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
 | `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
-| `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
-| `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
+| `approve <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait]` | Approve the gate of a needs_approval run (records the decision; the server resumes it) |
+| `reject <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait]` | Reject the gate of a needs_approval run with --note (ends it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>] [--sessionlog <PATH>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
 | `retry-backfill` | Create retry chains for triggers whose runs all failed (one-off, idempotent, ADR 0036) |
 | `pause <project> [<loop>] [--until <ISO>]` | Pause triggers (manual runs stay allowed) |
@@ -78,7 +78,9 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
 | `memory` | `--status <STATUS>` | list: active (default), expired or all |
 | `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
+| `approve` | `--wait` | Follow the run until it finishes (the server executes it) |
 | `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |
+| `reject` | `--wait` | Follow the run until it finishes (the server executes it) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
 | `migrate-runs` | `--sessionlog <PATH>` | Legacy session log file to import (default: $FABRIKANT_HOME/sessionlog.db) |

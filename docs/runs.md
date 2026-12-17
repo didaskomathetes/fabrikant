@@ -193,7 +193,9 @@ API and MCP cannot create one.
   chat never do (`403`; with `FABRIKANT_AUTH=none` every caller without a token is an operator, see
   [auth](auth.md)). A rejection without a note is refused everywhere (`400`); a note that looks like a secret is
   refused (it reaches agents). An operator cannot withdraw a `step_run` request: rejecting it says why. People see
-  `applied` as "approved".
+  `applied` as "approved". The `fabrikant approve|reject` CLI only records the decision and returns (ADR 0095) —
+  the server's resume worker executes the run, so exiting the CLI cannot orphan a long gated step; `--wait`
+  follows the run until it finishes.
 - **Decided while the run pauses:** a response that arrives after the engine made the request but before the pause
   is written is kept; once the pause is on disk the engine re-reads the request and wakes the run (also for
   `git_push` and `human_input`). If a wake is dropped (the loop was disabled, the resume worker did not start), the
