@@ -356,7 +356,12 @@ def release_stale_claims() -> int:
         status = run.get("status") if run is not None else None
         if status in (RunStatus.RUNNING, RunStatus.NEEDS_APPROVAL):
             continue  # attempt still running
-        if run is not None and status in (*FAILED_RUN_STATUSES, RunStatus.PASS, RunStatus.REJECTED):
+        if run is not None and status in (
+            *FAILED_RUN_STATUSES,
+            RunStatus.PASS,
+            RunStatus.REJECTED,
+            RunStatus.CANCELED,
+        ):
             _rc().record_run_end(chain.project, run)
         if chain.next_attempt_at == "":
             # Forced claim (retry now): the attempt never wrote a

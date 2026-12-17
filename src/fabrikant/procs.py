@@ -22,7 +22,10 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
+
+from .cancellation import RunCanceled
 
 _live: set[subprocess.Popen] = set()
 _lock = threading.Lock()
@@ -59,10 +62,23 @@ def kill_all() -> int:
     return len(procs)
 
 
-def run_group(argv: Sequence[str], *, timeout: float, **kwargs) -> subprocess.CompletedProcess[str]:
+_CANCEL_POLL_S = 0.2
+
+
+def run_group(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cancel: Callable[[], bool] | None = None,
+    **kwargs,
+) -> subprocess.CompletedProcess[str]:
     """Like `subprocess.run(argv, capture_output=True, text=True, timeout=timeout)`, but in
     its own process group: on timeout (or abort) the whole group dies, afterwards
-    `subprocess.TimeoutExpired` (with the output read so far) is re-raised."""
+    `subprocess.TimeoutExpired` (with the output read so far) is re-raised.
+
+    ``cancel`` (ADR 0098): checked while waiting; when it returns True the process group is
+    killed and :class:`~fabrikant.cancellation.RunCanceled` is raised."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     with subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
@@ -73,10 +89,31 @@ def run_group(argv: Sequence[str], *, timeout: float, **kwargs) -> subprocess.Co
     ) as proc:
         track(proc)
         try:
-            out, err = proc.communicate(timeout=timeout)
-        except BaseException:  # Timeout, KeyboardInterrupt, …: leave no orphans behind
+            while True:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                step = _CANCEL_POLL_S if remaining is None else min(_CANCEL_POLL_S, remaining)
+                try:
+                    out, err = proc.communicate(timeout=step)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    if cancel is not None and cancel():
+                        raise RunCanceled() from exc
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise
+        except BaseException as exc:
+            # Timeout, cancel, KeyboardInterrupt: leave no orphans behind. A cancel carries the
+            # partial output read so far (ADR 0081) — kill the group, then collect what the pipes held.
             kill_group(proc)
-            proc.wait()
+            if isinstance(exc, RunCanceled):
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+                exc.output = out or ""
+                exc.stderr = err or ""
+            else:
+                proc.wait()
             raise
         finally:
             untrack(proc)

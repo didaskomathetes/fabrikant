@@ -160,6 +160,10 @@ stateDiagram-v2
    A run aborted by a human (open question `canceled` in ADR 0035) sets the chain to
    `dismissed` as soon as that status exists.
 
+   *Amendment proposed by ADR 0098 (pending the maintainer's decision):* a run ending `canceled`
+   is never retried — it consumes no attempt and never schedules a retry, and the chain treats it
+   like a human decision (`dismissed`), not like a failure.
+
 5. **The scheduler starts due attempts**, also after a restart (like
    `requeue_queued_runs`); overdue attempts start immediately, exactly one per chain (the claim from
    decision 3 succeeds for exactly one starter). An attempt

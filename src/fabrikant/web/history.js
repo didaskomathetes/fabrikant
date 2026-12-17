@@ -1,6 +1,6 @@
 // Run history list. Split from app.js along the section seams; loaded after memory.js, shares its globals.
 // ---- History: searchable, paginated run list (issue #163) ----
-const HISTORY_STATUSES = ["running", "queued", "needs_approval", "approval_queued", "pass", "fail", "error", "rejected"];
+const HISTORY_STATUSES = ["running", "queued", "needs_approval", "approval_queued", "pass", "fail", "error", "rejected", "canceled"];
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_PAGE_SIZE = 200; // = runsearch.MAX_PAGE_SIZE (server truncates above this)
 const HISTORY_EMPTY_FILTER = { q: "", from: "", to: "", status: "", failure_kind: "", loop: "" };

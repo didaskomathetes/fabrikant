@@ -133,6 +133,8 @@ class InProcessLauncher:
         self._system: SystemLane | None = None  # created with the first system-lane submission
         self._system_guard = threading.Lock()
         self._system_closed = False
+        self._runs: dict[str, Callable[[], None]] = {}
+        self._runs_guard = threading.Lock()
 
     def submit(self, work: Callable[[], None]) -> None:
         self._pool_factory().submit(work)
@@ -164,6 +166,22 @@ class InProcessLauncher:
             with self._beside_lock:
                 self._beside -= 1
             raise
+
+    def register_run(self, run_id: str, stop: Callable[[], None]) -> None:
+        with self._runs_guard:
+            self._runs[run_id] = stop
+
+    def unregister_run(self, run_id: str) -> None:
+        with self._runs_guard:
+            self._runs.pop(run_id, None)
+
+    def stop(self, run_id: str) -> bool:
+        with self._runs_guard:
+            stop = self._runs.get(run_id)
+        if stop is None:
+            return False
+        stop()
+        return True
 
     def status(self) -> LauncherStatus:
         # Pool/lane not yet created: report the configured size (not 0).

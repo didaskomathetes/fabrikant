@@ -262,8 +262,10 @@ def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
     page.click("#inbox [data-act=inbox-run]")
     page.wait_for_selector("#runpanel:not(.hidden)")
     page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
-    # The run modal decides nothing itself: it links to where the gate is decided (ADR 0078 stage 2).
-    assert page.locator("#runactions button").count() == 0
+    # The run modal decides nothing itself: it links to where the gate is decided (ADR 0078 stage 2),
+    # and offers only cancelling the waiting run (ADR 0098).
+    assert page.locator("#runactions button:not([data-act=run-cancel])").count() == 0
+    assert page.locator("#runactions button[data-act=run-cancel]").count() == 1
     assert page.locator("#runactions a[data-act=run-to-inbox]").count() == 1
 
 
@@ -501,7 +503,7 @@ def test_run_modal_links_the_gate_instead_of_deciding_it(page):
     _select_project(page)
     _open_run(page, RUN_ID_APPROVAL)
     page.wait_for_selector("#runpanel:not(.hidden) #runactions a")
-    assert page.locator("#runactions button").count() == 0
+    assert page.locator("#runactions button:not([data-act=run-cancel])").count() == 0
     link = page.locator("#runactions a[data-act=run-to-inbox]")
     assert link.get_attribute("href") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
     link.click()
@@ -964,7 +966,8 @@ RUN_RECORD_QUEUED_RESUME = {
 
 def test_card_and_run_list_show_an_approved_queued_run_as_waiting_for_a_slot(page):
     """Not counted as awaiting approval on the card (still 2), but a separate badge with its place in line; the run
-    list labels it, offers no decision, and the run modal says who approved it and what it waits for."""
+    list labels it, offers no decision, and the run modal says who approved it and what it waits for, offering only
+    cancelling the waiting run (ADR 0098)."""
     put_run("uitest", RUN_RECORD_QUEUED_RESUME)
     page.reload()
     page.wait_for_selector("#projects .project .queuedbadge")
@@ -988,4 +991,5 @@ def test_card_and_run_list_show_an_approved_queued_run_as_waiting_for_a_slot(pag
     box = page.inner_text("#runlog .queuedresume")
     assert "anna" in box and "Platz 1 von 1" in box
     assert page.inner_text("#runstatus") == "freigegeben, wartet auf Slot"
-    assert page.locator("#runactions a, #runactions button").count() == 0
+    assert page.locator("#runactions [data-act=run-cancel]").count() == 1
+    assert page.locator("#runactions button:not([data-act=run-cancel]), #runactions a").count() == 0

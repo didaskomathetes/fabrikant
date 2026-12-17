@@ -14,11 +14,12 @@ const DASH_COLORS = {
   failed: "#dc3c3d",
   error: "#f18a59",
   rejected: "#9887ef",
+  canceled: "#d4a72c",
   open: "#6b7280",
   series1: "#338ced",
   series2: "#00a888",
 };
-const DASH_STATUSES = ["passed", "open", "rejected", "failed", "error"]; // keeps green and red apart in stacks
+const DASH_STATUSES = ["passed", "open", "rejected", "canceled", "failed", "error"]; // keeps green and red apart in stacks
 const DASH_COLUMNS = [
   { key: "project", text: (r) => r.project },
   { key: "loop", text: (r) => r.loop },

@@ -8,7 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 
-from .. import config, metrics, pushpolicy, sandbox
+from .. import cancellation, config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -631,7 +631,26 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             err_streak = 0  # consecutive poll errors (for backoff)
             progress = _Progress(started=t0)
             poll_interval = _POLL_INTERVAL_MIN_S
+            c_project, c_run = ctx.get("project"), ctx.get("run_id")
+            cancel_requested = (
+                (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
+                if c_project and c_run
+                else None
+            )
             while time.time() < t0 + timeout:
+                if cancel_requested is not None and cancel_requested():
+                    with contextlib.suppress(Exception):
+                        be.cancel(sid, workdir)
+                    with contextlib.suppress(Exception):
+                        messages = be.transcript(sid, workdir)
+                        _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+                        if lg is not None:
+                            _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+                    with contextlib.suppress(Exception):
+                        partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
+                        if isinstance(partial, dict) and partial:
+                            _emit_failure_evidence(emit, {**last, **partial})
+                    raise cancellation.RunCanceled()
                 try:
                     last = be.poll(sid, workdir)
                     # Stream the conversation to the run log (newly completed messages).
