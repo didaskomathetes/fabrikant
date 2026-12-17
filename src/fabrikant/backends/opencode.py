@@ -358,7 +358,7 @@ class OpenCodeBackend:
     def _require_api(self) -> _ServeApi:
         api = self._detect()
         if api is None:
-            hint = "" if self.password else " (2.x: FABRIKANT_AGENT_PASSWORD setzen?)"
+            hint = "" if self.password else _t("backends.opencode.opencode_serve_not_reachable_password_hint")
             raise RuntimeError(_t("backends.opencode.opencode_serve_not_reachable_2", v1=self.endpoint, hint=hint))
         return api
 

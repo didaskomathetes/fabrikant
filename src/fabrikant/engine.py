@@ -1081,7 +1081,7 @@ def run_loop(
         if not spec:
             raise SetupError(_t("engine.unknown_project", project_name=project_name))
         if spec.get("_error"):
-            raise SetupError(f"Broken spec: {spec['_error']}")
+            raise SetupError(_t("engine.broken_spec", error=spec["_error"]))
         if not resume_id:
             try:
                 # Only this loop's references must be snapshotable here: load already refused a missing
@@ -1303,7 +1303,7 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
     plugin = step_registry.get_step(t)
     if plugin is not None:
         return plugin.handler(ctx, step, emit)
-    raise ValueError(f"unknown step type: {t}")
+    raise ValueError(_t("engine.unknown_step_type", step_type=t))
 
 
 # ---------------------------------------------------------------- Worker-Pool

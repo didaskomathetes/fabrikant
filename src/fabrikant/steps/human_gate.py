@@ -84,14 +84,14 @@ def _llm_reason(files: list[FileChange], diff: str, ctx: dict, step: dict, emit)
     if not res.get("ok"):
         return None, res
     if ctx.get("gate_critical") is True:
-        return str(ctx.get("gate_reason") or "LLM: kritisch"), res
+        return str(ctx.get("gate_reason") or t("human_gate.llm_critical")), res
     return None, res
 
 
 def _step_human_gate(ctx: dict, step: dict, emit) -> dict:
     # Resume after human approval: flag from record["vars"] — skip the check.
     if str(ctx.get("human_gate_passed", "")) == "true":
-        return {"ok": True, "summary": "human_gate: freigegeben (Resume)"}
+        return {"ok": True, "summary": t("steps.human_gate.human_gate_granted_resume")}
     repo = str(step.get("repo") or "").strip()
     if not repo:
         raise ConfigError(t("steps.human_gate.human_gate_repo_owner_name"))
@@ -108,7 +108,7 @@ def _step_human_gate(ctx: dict, step: dict, emit) -> dict:
         if not res.get("ok"):
             # Fail-closed: without an LLM opinion no auto-merge.
             return failed(
-                f"human_gate: LLM check failed (fail-closed): {res.get('summary', '')}",
+                t("steps.human_gate.human_gate_llm_check_failed", detail=res.get("summary", "")),
                 from_result(res),
                 output=res.get("output", ""),
                 usage=usage,
@@ -126,11 +126,11 @@ def _step_human_gate(ctx: dict, step: dict, emit) -> dict:
     # so the resume run does not repeat the check).
     ctx["human_gate_passed"] = "true"
     what = t("human_gate.critical", reasons=" · ".join(reasons))
-    emit(f"  ⚠ kritisch: {what}")
+    emit(t("steps.human_gate.human_gate_critical_emit", what=what))
     return {
         "ok": True,
         "needs_approval": True,
         "approval": {"reason": "criticality", "what": what},
-        "summary": f"human_gate: PR #{pr_number} kritisch — Pause",
+        "summary": t("steps.human_gate.human_gate_pr_critical_pause", pr_number=pr_number),
         "usage": usage,
     }

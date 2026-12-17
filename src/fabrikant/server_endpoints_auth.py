@@ -54,12 +54,12 @@ class AuthEndpointsMixin(HandlerBase):
         writes = method not in ("GET", "HEAD")
         if auth.mode() == auth.MODE_NONE:
             if writes and not (self._origin_ok() and self._auth_ok()):
-                self._json({"error": "access denied (origin/token)"}, 403)
+                self._json({"error": t("api.access_denied_origin_token")}, 403)
                 return False
             return True
         # Token callers (CLI/automation) are not a browser: no origin/CSRF requirement.
         if writes and self._who is None and not self._origin_ok():
-            self._json({"error": "access denied (origin)"}, 403)
+            self._json({"error": t("api.access_denied_origin")}, 403)
             return False
         self._who = self._who or self._session()
         required = auth.required_role(method, path)

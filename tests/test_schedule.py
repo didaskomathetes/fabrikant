@@ -107,6 +107,20 @@ def test_parse_when_rejects_garbage():
             schedule.parse_when(raw, NOW)
 
 
+@pytest.mark.parametrize(
+    ("lang", "message"),
+    [
+        ("en", "empty time — e.g. 15:05, in 10 min, 2026-11-06T09:00"),
+        ("de", "leere Zeitangabe — z. B. 15:05, in 10 min, 2026-11-06T09:00"),
+    ],
+)
+def test_parse_when_empty_error_is_localized(monkeypatch, lang, message):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    with pytest.raises(ValueError) as e:
+        schedule.parse_when("", NOW)
+    assert str(e.value) == message
+
+
 # ---------------------------------------------------------------- One-time-Store
 
 

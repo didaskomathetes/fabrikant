@@ -312,10 +312,19 @@ def test_detect_caches_result(monkeypatch):
     assert be._detect() is first
 
 
-def test_require_api_raises_with_password_hint(monkeypatch):
+@pytest.mark.parametrize(
+    ("lang", "message"),
+    [
+        ("en", " (2.x: set FABRIKANT_AGENT_PASSWORD?)"),
+        ("de", " (2.x: FABRIKANT_AGENT_PASSWORD setzen?)"),
+    ],
+)
+def test_require_api_raises_with_password_hint(monkeypatch, lang, message):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     be = _be(monkeypatch, [("GET", "/api/info", (401, {})), ("GET", "/api/health", (404, {}))])
-    with pytest.raises(RuntimeError, match="FABRIKANT_AGENT_PASSWORD"):
+    with pytest.raises(RuntimeError) as e:
         be.create_task("/tmp/wd", "t")
+    assert message in str(e.value)
 
 
 def test_v2_without_password_is_unhealthy(monkeypatch):

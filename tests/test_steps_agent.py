@@ -890,11 +890,13 @@ def _msg(finish, *parts):
     return {"info": {"role": "assistant", "finish": finish}, "parts": list(parts)}
 
 
-def test_agent_conversation_written_to_log(monkeypatch):
+@pytest.mark.parametrize(("lang", "label"), [("en", "agent says"), ("de", "agent sagt")])
+def test_agent_conversation_written_to_log(monkeypatch, lang, label):
     """Prompt (input) + assistant text + tool calls (conversation) land in the run log.
 
     The last message, which is still in progress (finish=tool-calls), is only
     emitted at the flush (session end) — not emitted half-finished too early."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     transcript = [
         _msg("stop", {"type": "text", "text": "I am looking at the code."}),
         _msg(
@@ -932,10 +934,10 @@ def test_agent_conversation_written_to_log(monkeypatch):
     assert "agent prompt" in joined
     assert "Fix the bug in foo.py" in joined
     # Conversation: assistant text + tool call
-    assert "agent says: I am looking at the code." in joined
+    assert f"{label}: I am looking at the code." in joined
     assert "agent tool: bash [completed]" in joined
     # Output: final text (was the in-progress message, comes via the flush)
-    assert "agent says: Done, I fixed the bug." in joined
+    assert f"{label}: Done, I fixed the bug." in joined
 
 
 def test_agent_prompt_is_capped_in_log(monkeypatch):
@@ -964,9 +966,11 @@ def test_agent_prompt_is_capped_in_log(monkeypatch):
     assert "x" * 2500 not in joined
 
 
-def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch):
+@pytest.mark.parametrize(("lang", "label"), [("en", "agent says"), ("de", "agent sagt")])
+def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch, lang, label):
     """An in-progress last message (finish=tool-calls) is NOT emitted
     in the live tick, but only at the flush — otherwise it would be half-finished."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     # Only ONE message, in progress. poll() reports "running" (no done),
     # then timeout → the flush emits the message.
     transcript = [_msg("tool-calls", {"type": "text", "text": "working …"})]
@@ -996,9 +1000,9 @@ def test_agent_in_progress_last_message_held_back_until_flush(monkeypatch):
     assert res["ok"] is False  # timeout
     joined = "\n".join(emits)
     # The in-progress message was emitted (via the flush) …
-    assert "agent says: working …" in joined
+    assert f"{label}: working …" in joined
     # … but exactly ONCE (not in the live tick AND at the flush).
-    assert joined.count("agent says: working …") == 1
+    assert joined.count(f"{label}: working …") == 1
 
 
 # ---------------------------------------------------------------- github_identity (ADR 0010)

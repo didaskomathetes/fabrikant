@@ -79,6 +79,20 @@ def test_permission_rules_are_restrictive():
         permission_rules([{"pattern": "*"}])
 
 
+@pytest.mark.parametrize(
+    ("lang", "prefix"),
+    [
+        ("en", "opencode: permission rule needs"),
+        ("de", "opencode: Permission-Regel braucht"),
+    ],
+)
+def test_permission_rule_error_is_localized(monkeypatch, lang, prefix):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    with pytest.raises(ValueError) as exc:
+        permission_rules([{"pattern": "*"}])
+    assert prefix in str(exc.value)
+
+
 def test_permission_rules_deny_unmentioned_builtins():
     """opencode 2.x base policy allows everything: if the step names only `edit`, `bash`
     (and co.) must still be `deny` — otherwise the agent bypasses the restriction via the shell."""

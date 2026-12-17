@@ -117,7 +117,7 @@ def _emit_agent_message(emit, m: dict) -> None:
             txt = (part.get("text") or "").strip()
             if txt:
                 cap = config.AGENT_LOG_TEXT_CAP
-                emit(f"  agent says: {txt[:cap]}{'…' if len(txt) > cap else ''}")
+                emit(_t("steps.agent.agent_says", text=f"{txt[:cap]}{'…' if len(txt) > cap else ''}"))
         elif t == "tool":
             name = "tool"
             with contextlib.suppress(Exception):

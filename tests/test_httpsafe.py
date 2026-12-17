@@ -31,3 +31,16 @@ def test_other_schemes_are_config_errors(monkeypatch, url):
     with pytest.raises(ConfigError, match="nicht erlaubt") as exc:
         httpsafe.urlopen(url, timeout=1)
     assert exc.value.failure.kind is FailureKind.ENVIRONMENT
+
+
+@pytest.mark.parametrize(
+    ("lang", "not_allowed", "empty"),
+    [("en", "not allowed", "(empty)"), ("de", "nicht erlaubt", "(leer)")],
+)
+def test_scheme_error_is_localized(monkeypatch, lang, not_allowed, empty):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("must not open"))
+    with pytest.raises(ConfigError) as exc:
+        httpsafe.urlopen("/relative/path", timeout=1)
+    assert not_allowed in str(exc.value)
+    assert empty in str(exc.value)

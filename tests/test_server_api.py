@@ -771,11 +771,34 @@ def test_post_unknown_route(fabrikant_url):
 
 
 # ---------------------------------------------------------------- Auth
-def test_post_origin_rejected(fabrikant_url):
-    status, _, _ = _req(
+@pytest.mark.parametrize(
+    ("lang", "error"),
+    [
+        ("en", "access denied (origin/token)"),
+        ("de", "zugriff verweigert (Origin/Token)"),
+    ],
+)
+def test_post_origin_rejected(fabrikant_url, monkeypatch, lang, error):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    status, body, _ = _req(
         f"{fabrikant_url}/api/chat", "POST", {"message": "x"}, headers={"Origin": "http://evil.example"}
     )
     assert status == 403
+    assert json.loads(body)["error"] == error
+
+
+@pytest.mark.parametrize(
+    ("lang", "error"),
+    [("en", "access denied (origin)"), ("de", "zugriff verweigert (Origin)")],
+)
+def test_post_origin_rejected_with_auth_enabled(fabrikant_url, monkeypatch, lang, error):
+    monkeypatch.setenv("FABRIKANT_AUTH", "local")
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/chat", "POST", {"message": "x"}, headers={"Origin": "http://evil.example"}
+    )
+    assert status == 403
+    assert json.loads(body)["error"] == error
 
 
 def test_post_token_required(fabrikant_url, monkeypatch):

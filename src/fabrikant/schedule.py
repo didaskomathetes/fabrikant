@@ -123,7 +123,7 @@ def parse_when(raw: object, now: datetime | None = None) -> datetime:
     now = now or datetime.now()
     text = str(raw or "").strip()
     if not text:
-        raise ValueError("empty time — e.g. 15:05, in 10 min, 2026-11-06T09:00")
+        raise ValueError(t("schedule.empty_time"))
 
     m = _WHEN_TIME_RE.match(text)
     if m:

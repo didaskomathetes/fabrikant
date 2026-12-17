@@ -56,8 +56,13 @@ def test_dispatch_runs_plugin_and_builtins_still_win(monkeypatch):
     assert engine._dispatch_step({}, {"type": "report", "text": "t"}, lines.append)["summary"] == "t"
 
 
-def test_dispatch_unknown_type_raises():
-    with pytest.raises(ValueError, match="nope"):
+@pytest.mark.parametrize(
+    ("lang", "message"),
+    [("en", "unknown step type: nope"), ("de", "Unbekannter Step-Typ: nope")],
+)
+def test_dispatch_unknown_type_raises(monkeypatch, lang, message):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    with pytest.raises(ValueError, match=message):
         engine._dispatch_step({}, {"type": "nope"}, lambda _m: None)
 
 

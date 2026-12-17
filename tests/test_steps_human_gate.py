@@ -84,6 +84,31 @@ def test_llm_critical_triggers_pause(monkeypatch):
     assert calls["llm"] == 1
 
 
+@pytest.mark.parametrize(("lang", "reason"), [("en", "LLM: critical"), ("de", "LLM: kritisch")])
+def test_llm_critical_default_reason_is_localized(monkeypatch, lang, reason):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": True, "gate_reason": ""})
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, lambda m: None)
+    assert res["needs_approval"] is True
+    assert reason in res["approval"]["what"]
+
+
+@pytest.mark.parametrize(
+    ("lang", "prefix", "summary"),
+    [
+        ("en", "  ⚠ critical: ", "human_gate: PR #7 critical — pause"),
+        ("de", "  ⚠ kritisch: ", "human_gate: PR #7 kritisch — Pause"),
+    ],
+)
+def test_critical_pause_messages_are_localized(monkeypatch, lang, prefix, summary):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    _patch(monkeypatch, FILES_ADR, llm={"gate_critical": False})
+    emits: list[str] = []
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, emits.append)
+    assert res["summary"] == summary
+    assert len(emits) == 1 and emits[0].startswith(prefix)
+
+
 def test_not_critical_passes(monkeypatch):
     calls = _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": False, "gate_reason": "ok"})
     res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, lambda m: None)
@@ -93,11 +118,19 @@ def test_not_critical_passes(monkeypatch):
     assert calls["llm"] == 1
 
 
-def test_llm_failure_fails_closed(monkeypatch):
+@pytest.mark.parametrize(
+    ("lang", "summary"),
+    [
+        ("en", "human_gate: LLM check failed (fail-closed): provider down"),
+        ("de", "human_gate: LLM-Prüfung fehlgeschlagen (fail-closed): provider down"),
+    ],
+)
+def test_llm_failure_fails_closed(monkeypatch, lang, summary):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     _patch(monkeypatch, FILES_SMALL, llm=None, llm_ok=False)
     res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, lambda m: None)
     assert res["ok"] is False
-    assert "fail-closed" in res["summary"]
+    assert res["summary"] == summary
     assert res["output"] == "garbage"  # raw response for debugging in the run record
 
 
@@ -128,6 +161,18 @@ def test_resume_after_approval_skips_check(monkeypatch):
     assert res["ok"] is True
     assert "Resume" in res["summary"]
     assert calls["api"] == []  # no API call on resume
+
+
+@pytest.mark.parametrize(
+    ("lang", "summary"),
+    [("en", "human_gate: granted (resume)"), ("de", "human_gate: freigegeben (Resume)")],
+)
+def test_resume_summary_is_localized(monkeypatch, lang, summary):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    ctx = _ctx()
+    ctx["human_gate_passed"] = "true"
+    res = human_gate._step_human_gate(ctx, {}, lambda m: None)
+    assert res == {"ok": True, "summary": summary}
 
 
 def test_custom_thresholds(monkeypatch):

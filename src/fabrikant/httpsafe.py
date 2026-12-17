@@ -25,6 +25,12 @@ def urlopen(req: urllib.request.Request | str, timeout: float) -> HTTPResponse:
     url = req.full_url if isinstance(req, urllib.request.Request) else req
     scheme = urllib.parse.urlsplit(url).scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
-        raise ConfigError(t("httpsafe.url_scheme_not_allowed_http", v1=scheme or "(leer)", url=url))
+        raise ConfigError(
+            t(
+                "httpsafe.url_scheme_not_allowed_http",
+                v1=scheme or t("httpsafe.url_scheme_empty"),
+                url=url,
+            )
+        )
     # Attribute lookup at runtime (not `from urllib.request import urlopen`): tests patch urllib.request.urlopen.
     return urllib.request.urlopen(req, timeout=timeout)  # nosec B310 # scheme checked above

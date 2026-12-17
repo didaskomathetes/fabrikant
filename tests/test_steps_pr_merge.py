@@ -33,11 +33,19 @@ def _patch(monkeypatch, response=None, exc=None, pr=None):
     return seen
 
 
-def test_merge_ok_squash(monkeypatch):
+@pytest.mark.parametrize(
+    ("lang", "summary"),
+    [
+        ("en", "PR #7 merged (squash) https://gh/commit/x"),
+        ("de", "PR #7 gemerged (squash) https://gh/commit/x"),
+    ],
+)
+def test_merge_ok_squash(monkeypatch, lang, summary):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     seen = _patch(monkeypatch, {"merged": True, "html_url": "https://gh/commit/x"})
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
     assert res["ok"] is True
-    assert "merged" in res["summary"]
+    assert res["summary"] == summary
     assert seen["method"] == "PUT"
     assert seen["url"] == "https://api.github.com/repos/o/r/pulls/7/merge"
     assert seen["token"] == "tok-dev"  # developer identity (app)

@@ -438,13 +438,15 @@ def test_e2e_valid_spec_runs_through_engine(projects_dir, tmp_path):
     assert [s["name"] for s in rec["steps"]] == ["greet", "mark"]
 
 
-def test_e2e_invalid_spec_rejected_at_load(projects_dir, tmp_path):
+@pytest.mark.parametrize(("lang", "message"), [("en", "Broken spec"), ("de", "Spec defekt")])
+def test_e2e_invalid_spec_rejected_at_load(projects_dir, tmp_path, monkeypatch, lang, message):
     """An invalid spec is marked at load time with schema errors (pointer paths)
     and the engine refuses the run before any step starts."""
     from fabrikant.engine import run_loop
     from fabrikant.failures import SetupError
     from fabrikant.specs import load_projects
 
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     root = tmp_path / "proj"
     root.mkdir()
     (projects_dir / "bad.fabrikant.yaml").write_text(
@@ -457,7 +459,7 @@ def test_e2e_invalid_spec_rejected_at_load(projects_dir, tmp_path):
     err = load_projects()["bad"]["_error"]
     assert "loops/broken/steps/0" in err
     assert "nonexistent" in err
-    with pytest.raises(SetupError, match="Broken spec"):
+    with pytest.raises(SetupError, match=message):
         run_loop("bad", "broken", trigger="test")
 
 

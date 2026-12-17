@@ -95,7 +95,7 @@ dev = [
 ]
 
 [tool.sonar]
-# SonarQube-Projekt-Key (pysonar-Scanner, s. scripts/sonar-scan.sh + Loop `sonar-scan`).
+# SonarQube project key (pysonar scanner, see scripts/sonar-scan.sh + loop `sonar-scan`).
 # sources/test are COMMA-separated strings (SonarQube scanner format), not lists.
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
