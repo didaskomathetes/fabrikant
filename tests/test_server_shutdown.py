@@ -35,6 +35,17 @@ class _IdleScheduler:
         pass
 
 
+def test_serve_primes_the_secret_snapshot(monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(server, "ThreadingHTTPServer", _InterruptedServer)
+    monkeypatch.setattr(server, "Scheduler", _IdleScheduler)
+    monkeypatch.setattr(server, "_exit_on_signals", lambda: None)
+    monkeypatch.setattr(procs, "kill_all", lambda: 0)
+    monkeypatch.setattr(server.secrets, "refresh_source_snapshot", lambda: calls.append(1) or [])
+    server.serve(port=0, host="127.0.0.1")
+    assert calls == [1]
+
+
 def test_serve_kills_process_groups_on_exit(monkeypatch):
     killed = []
     monkeypatch.setattr(server, "ThreadingHTTPServer", _InterruptedServer)

@@ -19,6 +19,7 @@ from . import (
     retry_chains,
     sandbox,
     scaffold,
+    secrets,
     spec_snapshot,
     spec_sources,
     specschema,
@@ -1103,6 +1104,7 @@ def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
     configure_logging()  # process logging once at the composition root (ADR 0091 decision 6, #18)
+    secrets.refresh_source_snapshot()  # prime store-free process-log redaction before the first log line
     try:
         # Composition root: resolve profile and adapters once at startup (ADR 0056)
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))

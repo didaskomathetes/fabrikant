@@ -22,6 +22,7 @@ from . import (
     retry_chains,
     runartifacts,
     sandbox,
+    secrets,
     server_payloads,
     server_streaming,
     spec_proposals,
@@ -681,6 +682,7 @@ def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
     ``runartifacts.ArtifactStoreError``."""
+    secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()

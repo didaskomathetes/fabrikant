@@ -75,6 +75,31 @@ def test_record_event_levels_and_exception():
         assert logsetup._event_level(levelno).value == expected
 
 
+def test_primed_source_snapshot_redacts_process_logs_without_full_redact(monkeypatch, root_restore):
+    """The snapshot is primed at the composition root before any formatting; a registered-source secret is
+    redacted in a process log line before any full :func:`_redact` call, and formatting never queries it."""
+    from fabrikant import secrets
+
+    calls: list[int] = []
+
+    def source():
+        calls.append(1)
+        return ["source-secret-abc"]
+
+    monkeypatch.setattr(secrets, "_sources", [source])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    monkeypatch.setattr(secrets, "_redact", lambda _s: pytest.fail("full _redact called"))
+    secrets.refresh_source_snapshot()
+    assert calls == [1]
+    for fmt in ("json", "text"):
+        buf = io.StringIO()
+        logsetup.configure_logging({logsetup.LOG_FORMAT_ENV: fmt}, stream=buf)
+        logging.getLogger("fabrikant.x").warning("leak source-secret-abc")
+        out = buf.getvalue()
+        assert "source-secret-abc" not in out and "[REDACTED]" in out
+    assert calls == [1]
+
+
 def test_formatting_never_queries_the_secret_sources(monkeypatch, root_restore):
     """A store logs while it opens or migrates: formatting must not consult the store-backed sources."""
     from fabrikant import secrets

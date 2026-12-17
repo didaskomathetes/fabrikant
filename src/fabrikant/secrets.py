@@ -111,19 +111,30 @@ def _with_url_passwords(registered: list[str]) -> list[str]:
     return registered + [password for value in registered for password in _secret_values("", value)]
 
 
-#: The values of the registered sources as last queried (by :func:`_secrets`): the store-free
-#: :func:`redact_cached` masks them too, so process logs miss at most a value added since then.
+#: The values of the registered sources as last queried: the store-free :func:`redact_cached`
+#: masks them too. The composition root primes the snapshot once at startup
+#: (:func:`refresh_source_snapshot`), and connection changes refresh it; a value added by another
+#: process between two refreshes is only masked after the next refresh or full :func:`_redact`.
+#: Log formatting itself never queries the sources.
 _source_snapshot: list[str] = []
+
+
+def refresh_source_snapshot() -> list[str]:
+    """Query the registered sources and replace the snapshot used by :func:`redact_cached`.
+
+    Call at the composition root (server/scheduler start) and on connection changes — never on the
+    log-formatting path, since a store may log while it opens or migrates."""
+    global _source_snapshot
+    registered = _with_url_passwords([value for source in _sources for value in source()])
+    with _env_lock:
+        _source_snapshot = registered
+    return registered
 
 
 def _secrets() -> list[str]:
     """Secret values for log/record masking: :func:`_cached_secrets` plus the registered sources
     (whose values are kept as the snapshot for :func:`redact_cached`)."""
-    global _source_snapshot
-    registered = _with_url_passwords([value for source in _sources for value in source()])
-    with _env_lock:
-        _source_snapshot = registered
-    return _cached_secrets() + registered
+    return _cached_secrets() + refresh_source_snapshot()
 
 
 REDACTED = "[REDACTED]"
