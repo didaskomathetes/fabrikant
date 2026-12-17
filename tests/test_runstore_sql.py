@@ -931,12 +931,18 @@ def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
     with engine.begin() as conn:
         cfg.attributes["connection"] = conn
         command.downgrade(cfg, "0021")
+    with engine.connect() as conn:
+        assert "cancel_requested_at" not in {c["name"] for c in inspect(conn).get_columns("runs")}
+        assert conn.exec_driver_sql("SELECT status FROM runs WHERE id = 'r1'").scalar() == "error"
+        assert conn.exec_driver_sql("SELECT status FROM steps WHERE run_id = 'r1'").scalar() == "error"
+        _assert_cancel_migration_children(conn, blob)
     engine.dispose()
 
 
 def test_artifact_writer_lock_uses_advisory_lock_on_postgres_only():
     """Concurrent chunk writers of one artifact are serialised by an advisory xact lock on PostgreSQL;
     SQLite's ``BEGIN IMMEDIATE`` already serialises writers, so no extra statement is issued."""
+    import contextlib
     from types import SimpleNamespace
     from typing import Any, cast
 
@@ -948,13 +954,40 @@ def test_artifact_writer_lock_uses_advisory_lock_on_postgres_only():
         def execute(self, statement, params=None):
             self.calls.append((str(statement), params))
 
-    pg = FakeConn("postgresql")
-    SqlRunStore._lock_artifact_writer(cast(Any, pg), "r1", "workspace-bundle")
-    assert len(pg.calls) == 1
-    sql, params = pg.calls[0]
-    assert isinstance(sql, str) and sql.startswith("SELECT pg_advisory_xact_lock(")
-    assert params == {"run_id": "r1", "kind": "workspace-bundle"}
+    def make_store(conn: FakeConn) -> SqlRunStore:
+        store = object.__new__(SqlRunStore)
 
-    lite = FakeConn("sqlite")
-    SqlRunStore._lock_artifact_writer(cast(Any, lite), "r1", "workspace-bundle")
-    assert lite.calls == []
+        @contextlib.contextmanager
+        def write_tx():
+            yield conn
+
+        cast(Any, store).write_tx = write_tx
+        return store
+
+    for dialect_name, lock_expected in (("postgresql", True), ("sqlite", False)):
+        conn = FakeConn(dialect_name)
+        store = make_store(conn)
+        store.artifact_put("r1", "workspace-bundle", [b"a", b"b"])
+        statements = [sql for sql, _ in conn.calls]
+        if lock_expected:
+            assert statements[0].startswith("SELECT pg_advisory_xact_lock(")
+            assert conn.calls[0][1] == {"run_id": "r1", "kind": "workspace-bundle"}
+            assert statements[1].startswith("DELETE FROM run_artifact_chunks")
+            assert statements[2].startswith("INSERT INTO run_artifact_chunks")
+            assert len(statements) == 3
+        else:
+            assert statements[0].startswith("DELETE FROM run_artifact_chunks")
+            assert statements[1].startswith("INSERT INTO run_artifact_chunks")
+            assert len(statements) == 2
+
+        conn.calls.clear()
+        store.artifact_delete("r1", "workspace-bundle")
+        statements = [sql for sql, _ in conn.calls]
+        if lock_expected:
+            assert statements[0].startswith("SELECT pg_advisory_xact_lock(")
+            assert conn.calls[0][1] == {"run_id": "r1", "kind": "workspace-bundle"}
+            assert statements[1].startswith("DELETE FROM run_artifact_chunks")
+            assert len(statements) == 2
+        else:
+            assert statements[0].startswith("DELETE FROM run_artifact_chunks")
+            assert len(statements) == 1
