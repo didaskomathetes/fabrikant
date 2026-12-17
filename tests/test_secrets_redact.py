@@ -250,11 +250,11 @@ def test_token_counts_map_is_not_a_secret_key(value, kept):
     assert (out == value) is kept
 
 
-def test_replace_secrets_preserves_order_and_non_overlapping_matches():
+def test_redact_values_preserves_order_and_non_overlapping_matches():
     """The sanitizer matches left to right per value, in list order, like repeated str.replace."""
-    assert secrets._replace_secrets("x-ab-b-y", ["ab", "b"]) == f"x-{secrets.REDACTED}-{secrets.REDACTED}-y"
-    assert secrets._replace_secrets("ab-ab-ab", ["ab"]) == f"{secrets.REDACTED}-{secrets.REDACTED}-{secrets.REDACTED}"
-    assert secrets._replace_secrets("plain", ["missing", ""]) == "plain"
+    assert secrets._redact_values("x-ab-b-y", ["ab", "b"]) == f"x-{secrets.REDACTED}-{secrets.REDACTED}-y"
+    assert secrets._redact_values("ab-ab-ab", ["ab"]) == f"{secrets.REDACTED}-{secrets.REDACTED}-{secrets.REDACTED}"
+    assert secrets._redact_values("plain", ["missing", ""]) == "plain"
 
 
 def test_redact_cached_masks_env_and_runtime_secrets_without_sources(secret_env, monkeypatch):

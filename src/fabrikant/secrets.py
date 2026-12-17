@@ -149,26 +149,26 @@ def _replace_one(s: str, value: str) -> str:
     return "".join(parts)
 
 
-def _replace_secrets(s: str, secrets: list[str]) -> str:
-    """``s`` with every occurrence of each of ``secrets`` replaced by :data:`REDACTED`.
+def _redact_values(s: str, values: list[str]) -> str:
+    """``s`` with every occurrence of each of ``values`` replaced by :data:`REDACTED`.
 
     This is the sanitizer boundary: the result is rebuilt from slices of ``s`` and the mask
-    constant, so the secret values only drive the matching and never flow into the output."""
-    for secret in secrets:
-        s = _replace_one(s, secret)
+    constant, so the matched values only drive the matching and never flow into the output."""
+    for value in values:
+        s = _replace_one(s, value)
     return s
 
 
 def _redact(s: str) -> str:
     """``s`` with every known secret value (all sources) redacted."""
-    return _replace_secrets(s, _secrets())
+    return _redact_values(s, _secrets())
 
 
 def redact_cached(s: str) -> str:
     """``s`` with every known secret value redacted — :func:`_cached_secrets` plus the last snapshot
     of the registered sources — without querying them. No store I/O, so it is safe inside a logging
     handler (a store may log mid-migration; ADR 0091 decision 6)."""
-    return _replace_secrets(s, _cached_secrets() + _source_snapshot)
+    return _redact_values(s, _cached_secrets() + _source_snapshot)
 
 
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
