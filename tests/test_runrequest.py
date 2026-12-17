@@ -1,0 +1,93 @@
+"""Serializable run request (ADR 0075 stage 3, #165): round trip and validation."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, cast
+
+import pytest
+
+from fabrikant.runrequest import SCHEMA_VERSION, RunRequest
+
+
+@pytest.fixture(autouse=True)
+def _english(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+
+def _request(**overrides) -> RunRequest:
+    data = {
+        "project": "p",
+        "loop": "l",
+        "trigger": "manual",
+        "run_id": "r1",
+        "initial_vars": {"issue_number": "7"},
+        "attempt": 1,
+        "retry_of": "r0",
+        "replay_of": "orig",
+        "spec_snapshot": "abc123",
+        "note": "n",
+        "actor": "ann",
+        "resume_id": "r0",
+        "chain_key": "k",
+    }
+    data.update(overrides)
+    return RunRequest(**data)
+
+
+def test_round_trip_preserves_all_fields():
+    request = _request()
+    parsed = RunRequest.from_json(request.to_json())
+    assert parsed == request
+    assert json.loads(request.to_json())["version"] == SCHEMA_VERSION
+
+
+def test_defaults_and_optional_fields_omitted_in_input():
+    raw = json.dumps(
+        {
+            "version": SCHEMA_VERSION,
+            "project": "p",
+            "loop": "l",
+            "trigger": "cron",
+            "run_id": "r1",
+            "initial_vars": {},
+            "attempt": 0,
+        }
+    )
+    request = RunRequest.from_json(raw)
+    assert request.retry_of == ""
+    assert request.replay_of == ""
+    assert request.spec_snapshot == ""
+    assert request.actor is None
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (lambda d: d.update(version=999), "unsupported run request version"),
+        (lambda d: d.pop("project"), "missing field 'project'"),
+        (lambda d: d.update(extra=1), "unknown field 'extra'"),
+        (lambda d: d.update(attempt=-1), "invalid field 'attempt'"),
+        (lambda d: d.update(attempt=True), "invalid field 'attempt'"),
+        (lambda d: d.update(trigger=""), "invalid field 'trigger'"),
+        (lambda d: d.update(initial_vars=[]), "invalid field 'initial_vars'"),
+        (lambda d: d.update(retry_of=1), "invalid field 'retry_of'"),
+        (lambda d: d.update(actor=1), "invalid field 'actor'"),
+    ],
+)
+def test_rejects_invalid_serialized_requests(mutate, match):
+    data = _request().to_dict()
+    mutate(data)
+    with pytest.raises(ValueError, match=match):
+        RunRequest.from_json(json.dumps(data))
+
+
+def test_rejects_bad_json_and_non_object():
+    for raw in ("not json", "[]", "null"):
+        with pytest.raises(ValueError, match="invalid run request"):
+            RunRequest.from_json(raw)
+
+
+def test_rejects_non_dict_initial_vars_at_construction():
+    with pytest.raises(ValueError, match="invalid field 'initial_vars'"):
+        RunRequest(project="p", loop="l", trigger="manual", run_id="r", initial_vars=cast(Any, []))
