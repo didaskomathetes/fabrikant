@@ -80,6 +80,39 @@ def test_pr_intent_names_repo_and_base():
     assert _step_intent({"type": "pr", "repo": "o/r", "base": "develop"}) == "Create PR: o/r (base develop)"
 
 
+def test_pr_intent_ignores_run_ctx_base():
+    """_step_pr reads only step['base'] (default main); run_ctx['base'] never applies."""
+    assert _step_intent({"type": "pr", "repo": "o/r"}, {"base": "develop"}) == "Create PR: o/r (base main)"
+    # ... unless the step itself names the variable as its base.
+    assert (
+        _step_intent({"type": "pr", "repo": "o/r", "base": "{base}"}, {"base": "develop"})
+        == "Create PR: o/r (base develop)"
+    )
+
+
+def test_pr_merge_intent_keeps_run_ctx_base_fallback():
+    """pr_merge has no base field of its own, so the run_ctx fallback stays."""
+    assert (
+        _step_intent({"type": "pr_merge", "repo": "o/r"}, {"base": "develop"})
+        == "Merge pull request into develop (squash) — o/r"
+    )
+
+
+def test_pr_number_resolution_mirrors_step_pr_merge():
+    """A non-empty non-digit `pr` (incl. '#582') must not fall back to pr_number:
+    _step_pr_merge/_step_pr_review fail on it, so the intent omits the number."""
+    assert (
+        _step_intent({"type": "pr_merge", "repo": "o/r", "pr": "abc"}, {"pr_number": "582"})
+        == "Merge pull request into main (squash) — o/r"
+    )
+    assert (
+        _step_intent({"type": "pr_merge", "repo": "o/r", "pr": "#582"}, {"pr_number": "582"})
+        == "Merge pull request into main (squash) — o/r"
+    )
+    assert _step_intent({"type": "pr_review", "repo": "o/r", "pr": "abc"}, {"pr_number": "7"}) == "PR review: o/r"
+    assert _step_intent({"type": "pr_review", "repo": "o/r", "pr": "#7"}) == "PR review: o/r"
+
+
 # ---------------------------------------------------------------- other builders
 
 

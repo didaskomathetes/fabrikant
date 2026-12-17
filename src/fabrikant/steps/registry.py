@@ -46,7 +46,7 @@ _log = logging.getLogger(__name__)
 
 
 class StepRegistryError(ValueError):
-    """Invalid registration (bad name, shadowing a built-in, duplicate, non-callable handler)."""
+    """Invalid registration (bad name, shadowing a built-in, duplicate, non-callable handler/intent)."""
 
 
 @dataclass(frozen=True)
@@ -83,14 +83,16 @@ def register_step(
 ) -> None:
     """Register ``handler`` as step type ``name`` (lowercase ``[a-z][a-z0-9_]*``).
 
-    Raises :class:`StepRegistryError` for an invalid or built-in name, a non-callable handler, or an
-    already registered name (unless ``replace``)."""
+    Raises :class:`StepRegistryError` for an invalid or built-in name, a non-callable handler or
+    ``intent``, or an already registered name (unless ``replace``)."""
     if not isinstance(name, str) or not _NAME_RE.match(name):
         raise StepRegistryError(f"invalid step type name {name!r} (expected [a-z][a-z0-9_]*)")
     if name in config.STEP_TYPES:
         raise StepRegistryError(f"step type {name!r} is built in and cannot be overridden")
     if not callable(handler):
         raise StepRegistryError(f"handler for step type {name!r} is not callable")
+    if intent is not None and not callable(intent):
+        raise StepRegistryError(f"intent for step type {name!r} is not callable")
     with _lock:
         if name in _PLUGINS and not replace:
             raise StepRegistryError(f"step type {name!r} is already registered")
@@ -173,18 +175,20 @@ def _intent_list(value: object) -> list[object]:
 
 
 def _resolved_pr_number(step: dict, run_ctx: dict[str, object] | None) -> str:
-    """PR number the step will act on: its ``pr`` field ({vars} resolved), else run_ctx ``pr_number``.
+    """PR number the step will act on, mirroring ``_step_pr_merge`` resolution:
+    its ``pr`` field ({vars} resolved) if non-empty, else run_ctx ``pr_number``.
 
-    ``""`` when neither resolves to digits — the intent then omits the number
-    instead of showing an unresolved placeholder or a wrong guess."""
+    ``""`` unless the result is all digits (no ``#`` accepted) — the intent then
+    omits the number instead of showing an unresolved placeholder or a wrong guess."""
     raw = _substitute(str(step.get("pr") or ""), run_ctx or {}).strip()
-    if not raw.lstrip("#").isdigit():
-        raw = str((run_ctx or {}).get("pr_number") or "").strip()
-    return raw.lstrip("#") if raw.lstrip("#").isdigit() else ""
+    raw = raw or str((run_ctx or {}).get("pr_number") or "").strip()
+    return raw if raw.isdigit() else ""
 
 
 def _resolved_base(step: dict, run_ctx: dict[str, object] | None) -> str:
-    """Base branch: step ``base`` ({vars} resolved), else run_ctx ``base``, else ``main`` (pr default)."""
+    """Base branch for steps without a ``base`` field of their own (e.g. ``pr_merge``,
+    whose runtime merges into the PR's base): step ``base`` ({vars} resolved), else
+    run_ctx ``base``, else ``main``. Not for ``pr`` — ``_step_pr`` ignores run_ctx ``base``."""
     base = _substitute(str(step.get("base") or ""), run_ctx or {}).strip()
     if not base or base.startswith("{"):
         base = str((run_ctx or {}).get("base") or "").strip()
@@ -226,8 +230,12 @@ def _git_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
 
 
 def _pr_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
-    """PR step: repository and base branch it will open against."""
-    return t("intent.pr", repo=step.get("repo", ""), base=_resolved_base(step, run_ctx))
+    """PR step: repository and base branch it will open against.
+
+    Mirrors ``_step_pr``: the base is ``step['base']`` ({vars} resolved) or ``main`` —
+    run_ctx ``base`` is *not* consulted, the step never reads it."""
+    base = _substitute(str(step.get("base") or "main"), run_ctx or {})
+    return t("intent.pr", repo=step.get("repo", ""), base=base)
 
 
 def _http_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
