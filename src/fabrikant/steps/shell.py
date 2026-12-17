@@ -261,6 +261,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
             _exit_kind(p.returncode, step),
             exit_code=p.returncode,
             output=cap_output(out),
+            command=_redact(cmd),  # the executed command, for a gate-fix prompt (ADR 0097)
         )
     res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
     return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})
