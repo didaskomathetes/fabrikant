@@ -8,17 +8,14 @@ condition / reason. No run state is read or written here; the engine resolves th
 
 from __future__ import annotations
 
-import contextlib
-import os
 import re
 from dataclasses import replace
 
-from . import connections
 from .approval import ApprovalRequest
-from .backends import agent_backend_name
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute
 from .i18n import t as _t
 from .runmodel import CREATED_ISSUES_VAR, MAX_CREATED_ISSUES
+from .steps import registry as _step_registry
 
 
 def _trigger_link(spec: dict, trigger: str, kind: str, path: str) -> str:
@@ -66,79 +63,17 @@ def _as_list(v: str | list[str] | tuple[str, ...] | None) -> list[str]:
 
 
 def _issue_intent(step: dict) -> str:
-    """Issue step concretely: number + label diff, so the approver sees what changes
-    (e.g. ``Issue #42: +ready for development −needs approval``)."""
-    head = f"Issue #{step['number']}" if step.get("number") else f"Issue {step.get('repo', '')}"
-    action = step.get("action", "")
-    if action != "label":
-        return f"{head}: {action}"
-    diff = [f"+{lbl}" for lbl in _as_list(step.get("labels"))]
-    diff += [f"−{lbl}" for lbl in _as_list(step.get("remove_labels"))]
-    return f"{head}: {' '.join(diff) or 'labels unchanged'}"
+    """Issue step concretely: number + label diff (builder lives in the step registry)."""
+    return _step_registry._issue_intent(step)
 
 
 def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
     """Short description of what the step will do (approval context: 'what').
 
-    Derived deterministically from the spec — no LLM, no untrusted content.
-    With run_ctx, {variables} (e.g. {issue_number}, {label}) are resolved to the
-    runtime values so the approver sees the actual command.
-    Unknown placeholders stay unchanged (safe: no crash, no wrong value)."""
-    t = step.get("type")
-    if t == "shell":
-        cmd = " ".join(str(step.get("cmd", "")).split())
-        intent = f"Shell-Befehl: {cmd}"
-    elif t == "agent":
-        with contextlib.suppress(connections.InvalidConnection):
-            step = connections.apply_to_step(step, with_secret=False)  # display only: no decrypting
-        backend = agent_backend_name(step)
-        model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
-        bits = [f"Agent-Backend: {backend or '(unset)'}"]
-        if model:
-            bits.append(f"model: {model}")
-        intent = " · ".join(bits)
-    elif t == "git":
-        parts = []
-        if step.get("fetch"):
-            parts.append("fetch")
-        if step.get("branch"):
-            parts.append(f"branch {step['branch']}")
-        if step.get("commit"):
-            parts.append("commit")
-        if step.get("push"):
-            parts.append("push")
-        intent = f"Git: {', '.join(parts) or 'no-op'}"
-    elif t == "pr":
-        intent = f"PR anlegen: {step.get('repo', '')} (base {step.get('base', 'main')})"
-    elif t == "http":
-        intent = f"HTTP {step.get('method', 'GET')} {step.get('url', '')}"
-    elif t == "llm":
-        intent = "LLM-Call"
-    elif t == "review":
-        intent = "Cross-Model-Review"
-    elif t == "pr_review":
-        intent = f"PR-Review (Reviewer-Identity): {step.get('repo', '')}"
-    elif t == "pr_merge":
-        intent = f"PR mergen ({step.get('method', 'squash')}): {step.get('repo', '')}"
-    elif t == "issue":
-        intent = _issue_intent(step)
-    elif t == "human_gate":
-        intent = _t("engine.criticality_check_human_approval_if")
-    elif t == "escalation":
-        intent = "Escalation to a human (ADR 0059): wait, then resume"
-    elif t == "report":
-        intent = f"Report: {step.get('write', '(log only)')}"
-    elif t == "notify":
-        intent = "Benachrichtigung"
-    elif t == "state":
-        intent = f"State {step.get('action', '')} {step.get('key', '')}"
-    elif t == "verify":
-        intent = "Verify-Checks"
-    else:
-        intent = f"Step-Typ: {t}"
-    if run_ctx:
-        intent = _substitute(intent, run_ctx)
-    return intent
+    Delegates to the step-type builder in :mod:`fabrikant.steps.registry`
+    (catalog texts, default for unknown types). Derived deterministically
+    from the spec — no LLM, no untrusted content."""
+    return _step_registry.intent_for(step, run_ctx)
 
 
 def _approval_context(

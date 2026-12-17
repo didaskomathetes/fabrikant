@@ -204,7 +204,7 @@ def _valid_project_loop(project: str, loop: str) -> None:
     if not spec or spec.get("_error"):
         raise NotFoundError(t("schedule.unknown_project", project=project))
     if loop not in (spec.get("loops") or {}):
-        raise NotFoundError(f"unbekannter Loop: {project}/{loop}")
+        raise NotFoundError(f"unknown loop: {project}/{loop}")
 
 
 def add_onetime(project: str, loop: str, at: datetime, note: str = "") -> dict:

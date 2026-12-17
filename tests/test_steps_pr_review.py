@@ -732,10 +732,11 @@ def test_review_body_carries_marker_and_commit_id(monkeypatch, tmp_path):
     assert payload["event"] == "APPROVE"
     assert payload["commit_id"] == PUSHED_SHA  # head binding
     assert f"verdict=approved sha={PUSHED_SHA}" in payload["body"]  # marker (ADR 0024)
+    assert "run=r1 -->" in payload["body"]  # stamped with this run's id (ctx run_id)
 
 
 def test_idempotency_no_second_review_for_same_sha(monkeypatch, tmp_path):
-    """A review by the reviewer with a marker for this SHA already exists → nothing is posted."""
+    """This run's stamped review for this SHA already exists → nothing is posted."""
     full_sha = "a" * 40  # the marker regex requires a full 40-hex SHA
     calls = _patch(monkeypatch, [APPROVED], heads=[full_sha])
     _patch_diff(monkeypatch, DIFF_WITH_HUNK)
@@ -745,7 +746,9 @@ def test_idempotency_no_second_review_for_same_sha(monkeypatch, tmp_path):
             if method == "POST":
                 calls["reviews"].append((token, payload))
                 return {}
-            return [{"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} -->"}]
+            return [
+                {"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} run=r1 -->"}
+            ]
         if url.endswith("/user"):
             return {"login": "rev"}
         if method == "GET" and url.endswith("/pulls/7"):
@@ -770,7 +773,9 @@ def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
             if method == "POST":
                 calls["reviews"].append((token, payload))
                 return {}
-            return [{"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} -->"}]
+            return [
+                {"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} run=r1 -->"}
+            ]
         if url.endswith("/user"):
             return {"login": "rev"}
         if method == "GET" and url.endswith("/pulls/7"):
@@ -784,6 +789,45 @@ def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
     assert res["review"]["verdict"] == "approved"  # not this run's changes_requested
     assert "approved" in res["summary"]
     assert calls["reviews"] == [] and calls["fixes"] == 0
+
+
+def test_other_runs_review_on_same_sha_does_not_satisfy_this_run(monkeypatch, tmp_path):
+    """Regression (#608): two review loops on the same PR/SHA — the other loop's stamped review
+    must not suppress this run's own review; this run posts its own, stamped with its run id."""
+    full_sha = "a" * 40
+    calls = _patch(monkeypatch, [APPROVED], heads=[full_sha])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+                return {}
+            return [
+                {
+                    "user": {"login": "rev"},
+                    "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} run=other -->",
+                }
+            ]
+        if url.endswith("/user"):
+            return {"login": "rev"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": full_sha}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert len(calls["reviews"]) == 1  # this run posts its own review despite the other run's
+    assert f"sha={full_sha} run=r1 -->" in calls["reviews"][0][1]["body"]
+
+
+def test_review_marker_run_stamp(monkeypatch):
+    """The marker carries the run id when known and stays in the legacy form without one."""
+    assert pr_review._review_marker("approved", "a" * 40).endswith("sha=" + "a" * 40 + " -->")
+    stamped = pr_review._review_marker("approved", "a" * 40, "r1")
+    assert stamped.endswith(f"sha={'a' * 40} run=r1 -->")
 
 
 def test_own_pr_gets_comment_event(monkeypatch, tmp_path):

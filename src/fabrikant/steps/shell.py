@@ -46,6 +46,9 @@ class for them via `failure_kind` (e.g. `outcome` for a test step), otherwise `u
 Identity (ADR 0010): `github_identity: dev|reviewer` makes `gh` (and `git` with `gh` as credential helper)
 run as that role, like the agent step. Without it the step keeps the project env.
 
+Every shell step's env carries `FABRIKANT_RUN_ID` (this run's id, unless the step's own `env:`
+sets it) — e.g. `pr-status.py review-check` matches the review marker of this run against it.
+
 Sandbox (ADR 0054): `sandboxed: true` runs the command in the agent container when `FABRIKANT_SANDBOX`
 is on — for steps that execute repo code (lint, tests). The container gets the scrubbed agent env
 (ADR 0050) plus the step's `env:` and, with `github_identity`, only that role's token; file changes
@@ -65,7 +68,7 @@ from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
 from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
-from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
+from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
 from ..runmodel import (
     FailureKind,
@@ -79,6 +82,7 @@ from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
+RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
 
 
@@ -93,6 +97,8 @@ def container_env(identity_env: dict[str, str] | None, step_env: dict[str, str])
     GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
     a step without `github_identity` gets no token unless its own `env:` sets one."""
     tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
+    if (identity := (identity_env or {}).get(GH_IDENTITY_VAR)) is not None:
+        tokens[GH_IDENTITY_VAR] = identity  # not masked, not a secret: tells an isolated runtime which token to refresh
     inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens()}
     return {**inherited, **tokens, **step_env}
 
@@ -106,6 +112,8 @@ def _mask_tokens(identity_env: dict[str, str] | None) -> None:
 def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, sandboxed: bool) -> dict[str, str]:
     """Build the host or sandbox environment with the selected GitHub identity."""
     step_vals = {str(k): _substitute(str(v), ctx) for k, v in env_step.items()}
+    if run_id := str(ctx.get("run_id") or ""):
+        step_vals.setdefault(RUN_ID_ENV, run_id)  # this run's id; a step's own env: wins
     if sandboxed:
         return container_env(identity_env, step_vals)
     policy = pushpolicy.subprocess_env()  # `python -m fabrikant.push` enforces it (ADR proposal 0078)
@@ -223,7 +231,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     tail_src = stdout.strip() or stderr.strip() or "\n".join(f"WARNING: {w}" for w in warnings)
     tail = _redact("\n".join(tail_src.splitlines()[-8:]))
     if p.returncode != 0:
-        # Last failure marker (e.g. `rot: <package>`, `1 failed`) instead of blindly the last stdout line:
+        # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
         # that can be a green partial result ("851 passed") and is misleading.
         reason = failure_reason(out) or (tail.splitlines()[-1] if tail else "no output")
         return failed(

@@ -156,6 +156,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_RUN_ID` | Id of the current run, set by fabrikant in every shell step's env (a step's own `env:` wins); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608) |
 | `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
@@ -164,6 +165,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
+| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 

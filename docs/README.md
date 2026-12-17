@@ -22,6 +22,7 @@ Current documentation for the fabrikant framework. Architecture decisions are in
 | [golden-evals.md](golden-evals.md) | Golden runs — pinned baseline + eval harness (`fabrikant golden` / `fabrikant eval`, ADR 0065/0068). |
 | [chat.md](chat.md) | Chat commands, LLM providers, named connections. |
 | [api.md](api.md) | HTTP API routes. |
+| [flow-map.md](flow-map.md) | Flow map (ADR 0092): how issues and PRs travel between a project's loops, the flow view, memories on the map. |
 | [memory.md](memory.md) | Project memory (ADR 0079): approved facts and decisions, `memory_change` requests, the memory view. |
 | [mcp.md](mcp.md) | MCP server on stdio (ADR 0064): client config, opt-in tools, spec changes as decision requests. |
 | [auth.md](auth.md) | Local users, roles, OIDC login. |

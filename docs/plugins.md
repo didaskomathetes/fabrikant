@@ -38,8 +38,40 @@ greet = "my_steps:greet"
 
 After `pip install` of the package (same environment as fabrikant), `type: greet` is valid in every spec.
 `fabrikant.sdk` is the only stable API: `register_step`, `StepPlugin` (entry-point target for steps with a JSON
-schema or `needs_worktree`), `ok`, `failed`, `FailureKind`, `substitute`. Plugins cannot override built-in
+schema or `needs_worktree`), `IntentFn`, `ok`, `failed`, `FailureKind`, `substitute`. Plugins cannot override built-in
 step types, and a plugin that fails to import is logged and skipped.
+
+Pass `intent=` to `register_step` (or set it on the `StepPlugin` entry-point target) to supply the step's
+approval-card "what" line: a callable `IntentFn` — `(step, run_ctx) -> str`, with `run_ctx` the run context
+(`None` when unknown) whose `{variables}` are resolved in the returned text. Without it, a plugin step
+shows a generic default (`Step type: <type>`) on the approval card:
+
+```python
+from fabrikant.sdk import register_step
+
+register_step(
+    "greet",
+    greet,
+    intent=lambda step, run_ctx=None: f"Greet {step.get('who', 'world')}",
+)
+```
+
+A non-callable `intent` is rejected at registration with `StepRegistryError`, like a non-callable handler.
+
+A step that creates, labels, closes or merges issues or pull requests can tell the [flow map](flow-map.md) so
+(ADR 0092): pass `flow_effects=` to `register_step`, a function `(step) -> [Effect]`. Without it the step adds no
+edges to the map. `Effect`, `EffectOp` and `ItemKind` live in `fabrikant.flowmap`; they are not part of
+`fabrikant.sdk` yet, so they carry no semantic versioning promise.
+
+```python
+from fabrikant.flowmap import Effect, EffectOp, ItemKind
+
+register_step(
+    "jira_sync",
+    jira_sync,
+    flow_effects=lambda step: [Effect(EffectOp.CREATE, ItemKind.ISSUE, "issue_number", ("synced",))],
+)
+```
 
 ## Custom hosting providers
 

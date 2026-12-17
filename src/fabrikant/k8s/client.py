@@ -12,6 +12,10 @@ The execution environment comes from this process's environment under its own pr
 never mixed with what this process reads itself. It travels over the exec stream into a memory-backed
 volume and is never written to a disk, neither here nor in the pod.
 
+With ``github_identity`` (``PodRequest.gh_token_file``) the client also uploads a ``gh`` wrapper and the
+identity's token into that volume and re-uploads the token whenever the server's token file rotates, for as
+long as the command runs (:class:`TokenRefresher`): the 1h installation token would otherwise expire mid-run.
+
 Stdin is read to its end before the pod is created (the callers write it and close it, as
 ``docker run -i`` sees it); it reaches the command as a file.
 """
@@ -32,7 +36,7 @@ import websocket
 from kubernetes.stream.ws_client import STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from .. import sandbox
+from .. import sandbox, token_refresh
 from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE
 from ..i18n import t
 from . import cluster, manifests
@@ -54,6 +58,46 @@ _UNAVAILABLE_ERRORS = (
     websocket.WebSocketException,
 )
 _STORE_ENV = f"(umask 077 && cat > {manifests.ENV_FILE})"
+# Atomic replace: the wrapper never reads a half-written token.
+_STORE_TOKEN = f"(umask 077 && cat > {manifests.GH_TOKEN_FILE}.new && mv -f {manifests.GH_TOKEN_FILE}.new {manifests.GH_TOKEN_FILE})"
+_STORE_WRAPPER = f"(umask 077 && mkdir -p {manifests.GH_BIN_DIR} && cat > {manifests.GH_WRAPPER} && chmod 700 {manifests.GH_WRAPPER})"
+TOKEN_REFRESH_S = token_refresh.TOKEN_REFRESH_S
+
+
+class TokenRefresher(token_refresh.TokenRefresher):
+    """Keeps the identity token in the pod fresh while the command runs (``github_identity``, #573).
+
+    :meth:`start` uploads the ``gh`` wrapper and the current token, then a daemon thread re-reads the server's
+    token file every ``interval`` seconds and uploads the token when it changed. A failed refresh is reported on
+    stderr and retried at the next check; it never ends the execution."""
+
+    def __init__(self, pod: cluster.Pod, req: PodRequest, interval: float = TOKEN_REFRESH_S) -> None:
+        self._pod = pod
+        self._wrapper = False
+        super().__init__(
+            Path(req.gh_token_file),
+            req.gh_token_key,
+            publish=self._publish,
+            warn=self._warn,
+            interval=interval,
+            extra_errors=(cluster.ClusterError, *_UNAVAILABLE_ERRORS),
+            thread_name="gh-token-refresh",
+            prepare=self._upload_wrapper,
+        )
+
+    def _upload_wrapper(self) -> None:
+        if self._wrapper:
+            return
+        wrapper = manifests.GH_WRAPPER_SCRIPT.encode()
+        self._pod.upload(io.BytesIO(wrapper), len(wrapper), _STORE_WRAPPER)
+        self._wrapper = True
+
+    def _publish(self, token: str) -> None:
+        data = token.encode()
+        self._pod.upload(io.BytesIO(data), len(data), _STORE_TOKEN)
+
+    def _warn(self, e: BaseException) -> None:
+        print(t("k8s.client.token_refresh_failed", error=token_refresh.describe_error(e)), file=sys.stderr)
 
 
 def env_file(keys: tuple[str, ...], source: Mapping[str, str], fixed: Mapping[str, str]) -> bytes:
@@ -137,7 +181,14 @@ def execute(
                 pod.upload(f, archive.stat().st_size, _EXTRACT)
             archive.unlink()
             pod.upload(io.BytesIO(env), len(env), _STORE_ENV)
-            code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+            refresher = TokenRefresher(pod, req) if req.gh_token_file and req.gh_token_key else None
+            if refresher:
+                refresher.start()
+            try:
+                code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+            finally:
+                if refresher:
+                    refresher.stop()
             bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
             dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
             pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)

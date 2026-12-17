@@ -103,7 +103,7 @@ def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
     else:
         # An agent session works in the worktree root: `prepare_exchange` refuses any other directory.
         top = request.workdir
-    ex = sandbox.prepare_exchange(request.session_id, top, request.extra_refs)
+    ex = sandbox.prepare_exchange(request.session_id, top, request.extra_refs, request.result_refs)
     try:
         options = sandbox.ShellOptions(helper_files=tuple(dict.fromkeys(request.helper_files)))
         argv = transport.command(cfg, request.session_id, cmd, ex, request.env, options if request.shell_step else None)

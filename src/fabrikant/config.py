@@ -562,6 +562,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar(
+        "FABRIKANT_RUN_ID",
+        _R,
+        "Id of the current run, set by fabrikant in every shell step's env (a step's own `env:` wins); "
+        "`pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608)",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_MCP_READONLY",
         _R,
         "Truthy: the MCP server offers no writing tools (the hosted endpoint: to no caller, whatever their role)",
@@ -792,6 +799,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_PROJECT_ENV_FILE",
         _H,
         "Marks the env file as project-specific for subprocesses of a run",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GH_IDENTITY",
+        _H,
+        "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
+        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
         internal=True,
     ),
     EnvVar(

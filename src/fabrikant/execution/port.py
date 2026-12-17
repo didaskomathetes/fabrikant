@@ -73,6 +73,8 @@ class ExecutionRequest:
     helper_files: tuple[str, ...] = ()  # host files the command reads by path (spec helpers)
     shell_step: bool = False  # a shell step (isolated runtimes: executable /tmp), not an agent session
     extra_refs: tuple[str, ...] = ()  # `refs/remotes/...` the command needs (isolated runtimes carry them)
+    # Host refs an isolated agent result may descend from instead of the base (#581, `sandbox.prepare_exchange`).
+    result_refs: tuple[str, ...] = ()
     # Egress profile of an isolated execution (`sandbox.EGRESS_AGENT`/`EGRESS_CHAT`): which network and proxy.
     egress: str = "agent"
 

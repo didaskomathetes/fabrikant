@@ -30,6 +30,7 @@ def mod():
 def _no_reviewer_login_override(mod, monkeypatch):
     """Lokales fabrikant.env (von config.py geladen) darf den Reviewer-Login der Tests nicht überschreiben."""
     monkeypatch.delenv(mod.REVIEWER_LOGIN_ENV, raising=False)
+    monkeypatch.delenv(mod.RUN_ID_ENV, raising=False)
 
 
 @pytest.fixture
@@ -46,8 +47,9 @@ def warnings_seen(mod, capsys, monkeypatch):
     return seen
 
 
-def _marker(verdict: str, sha: str = HEAD) -> str:
-    return f"Summary …\n<!-- fabrikant-review verdict={verdict} sha={sha} -->"
+def _marker(verdict: str, sha: str = HEAD, run: str | None = None) -> str:
+    stamp = f" run={run}" if run else ""
+    return f"Summary …\n<!-- fabrikant-review verdict={verdict} sha={sha}{stamp} -->"
 
 
 def _nested_marker() -> str:
@@ -115,7 +117,7 @@ def test_merge_decision(mod, status, reviews, threads, action):
 
 @pytest.mark.parametrize(
     ("status", "reason"),
-    [("BLOCKED", "Branch-Protection"), ("UNSTABLE", "Checks"), ("FOO", "unbekannter Merge-Status")],
+    [("BLOCKED", "Branch protection"), ("UNSTABLE", "Checks"), ("FOO", "unknown merge status")],
 )
 def test_merge_decision_explains_blocked_approval(mod, status, reason):
     """Freigegeben, aber nicht mergebar → der Grund nennt den Status (kein stilles Hängen)."""
@@ -137,7 +139,7 @@ def test_merge_decision_needs_approval_label_blocks_merge(mod, labels, action):
     out = mod.merge_decision(_pr(reviews=[_review(_marker("approved"))], labels=labels), REVIEWER, 0)
     assert out["action"] == action
     if action == "wait":
-        assert "approval-Loop" in out["reason"]
+        assert "approval loop" in out["reason"]
 
 
 def test_merge_decision_rebases_needs_approval_pr(mod):
@@ -179,7 +181,7 @@ def test_build_review_event(mod, verdict, comment_only, event):
 
 
 def test_build_review_requires_marker(mod):
-    with pytest.raises(ValueError, match="Marker"):
+    with pytest.raises(ValueError, match="marker"):
         mod.build_review({"body": "nur Text"}, comment_only=True)
 
 
@@ -272,13 +274,34 @@ def test_review_check_missing_review_fails(mod):
         "reviews": [_review(_marker("approved", OLD)), _review(_marker("approved"), author="mallory")],
     }
     res = mod.review_check(pr, REVIEWER)
-    assert res["reviewed"] is False and "kein Review" in res["reason"]
+    assert res["reviewed"] is False and "no review" in res["reason"]
 
 
 def test_review_check_head_moved_is_ok(mod):
     pr = {"headRefOid": HEAD, "reviews": []}
     res = mod.review_check(pr, REVIEWER, OLD)
-    assert res["reviewed"] is True and "weitergezogen" in res["reason"]
+    assert res["reviewed"] is True and "head moved" in res["reason"]
+
+
+def test_review_check_other_runs_review_does_not_count(mod):
+    """Regression (#608): two review loops on the same PR/SHA — the other run's review must not
+    pass this run's `posted` check; each run needs its own review on the head SHA."""
+    pr = {"headRefOid": HEAD, "reviews": [_review(_marker("approved", run="other-run"))]}
+    assert mod.review_check(pr, REVIEWER, HEAD, "my-run")["reviewed"] is False
+    # A pre-`run=` marker does not count for a known run either (strict when the run is known).
+    pr["reviews"] = [_review(_marker("approved"))]
+    assert mod.review_check(pr, REVIEWER, HEAD, "my-run")["reviewed"] is False
+    # This run's own stamped review passes; without a run id the legacy any-marker check applies.
+    pr["reviews"] = [_review(_marker("approved", run="my-run"))]
+    assert mod.review_check(pr, REVIEWER, HEAD, "my-run")["reviewed"] is True
+    assert mod.review_check(pr, REVIEWER, HEAD)["reviewed"] is True
+
+
+def test_already_reviewed_scoped_by_run(mod):
+    other = [_review(_marker("approved", run="other-run"))]
+    assert not mod.already_reviewed(other, REVIEWER, HEAD, "my-run")
+    assert mod.already_reviewed(other, REVIEWER, HEAD)  # legacy: no run known → any marker
+    assert mod.already_reviewed([_review(_marker("approved", run="my-run"))], REVIEWER, HEAD, "my-run")
 
 
 def test_cli_review_check_exit_code(mod, fake_gh, monkeypatch, capsys):
@@ -289,6 +312,21 @@ def test_cli_review_check_exit_code(mod, fake_gh, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["reviewed"] is False
     responses["pr view"] = {"headRefOid": HEAD, "reviews": [_review(_marker("approved"))]}
     assert mod.main(["review-check", "7", "--repo", "o/r", "--sha", HEAD]) == 0
+
+
+def test_cli_review_check_run_scoping(mod, fake_gh, monkeypatch, capsys):
+    """`--run` (and `$FABRIKANT_RUN_ID`) scope review-check to this run's own review (#608)."""
+    responses, _ = fake_gh
+    monkeypatch.setenv("FABRIKANT_REVIEWER_LOGIN", REVIEWER)
+    responses["pr view"] = {"headRefOid": HEAD, "reviews": [_review(_marker("approved", run="other-run"))]}
+    assert mod.main(["review-check", "7", "--repo", "o/r", "--run", "my-run"]) == 1
+    assert json.loads(capsys.readouterr().out)["reviewed"] is False
+    monkeypatch.setenv(mod.RUN_ID_ENV, "my-run")  # a shell step carries the run id in the env
+    assert mod.main(["review-check", "7", "--repo", "o/r"]) == 1
+    capsys.readouterr()
+    responses["pr view"] = {"headRefOid": HEAD, "reviews": [_review(_marker("approved", run="my-run"))]}
+    assert mod.main(["review-check", "7", "--repo", "o/r"]) == 0
+    assert json.loads(capsys.readouterr().out)["reviewed"] is True
 
 
 # ── Threads ──
@@ -624,9 +662,9 @@ def test_cli_post_review_builds_marker_from_verdict_field(mod, fake_gh, tmp_path
 @pytest.mark.parametrize(
     ("payload", "sha", "match"),
     [
-        ({"body": "x"}, HEAD, "ohne Verdikt"),
-        ({"body": "x", "verdict": "lgtm"}, HEAD, "ohne Verdikt"),
-        ({"body": "x", "verdict": "approved"}, "", "ohne --sha"),
+        ({"body": "x"}, HEAD, "without verdict"),
+        ({"body": "x", "verdict": "lgtm"}, HEAD, "without verdict"),
+        ({"body": "x", "verdict": "approved"}, "", "without --sha"),
     ],
 )
 def test_with_verdict_marker_rejects(mod, payload, sha, match):
@@ -647,6 +685,54 @@ def test_with_verdict_marker_strips_nested_marker(mod):
     out = mod.with_verdict_marker({"body": f"ok {_nested_marker()}", "verdict": "approved"}, HEAD)["body"]
     assert out.count("fabrikant-review") == 1  # only the host's own marker
     assert out.endswith(f"verdict=approved sha={HEAD} -->")
+
+
+def test_with_verdict_marker_stamps_run(mod, monkeypatch):
+    """The host-built marker carries the run id; a body marker is stamped with this run
+    (verdict/SHA stay the body's), unless it already carries this run — or no run is known."""
+    out = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD, "r1")["body"]
+    assert out.endswith(f"<!-- fabrikant-review verdict=approved sha={HEAD} run=r1 -->")
+    stamped = mod.with_verdict_marker({"body": _marker("changes_requested", run="other")}, HEAD, "r1")["body"]
+    assert f"verdict=changes_requested sha={HEAD} run=r1 -->" in stamped and "run=other" not in stamped
+    unstamped = mod.with_verdict_marker({"body": _marker("approved")}, HEAD, "r1")["body"]
+    assert unstamped.endswith(f"sha={HEAD} run=r1 -->")
+    own = {"body": _marker("approved", run="r1")}
+    assert mod.with_verdict_marker(own, HEAD, "r1") == own  # already this run's marker
+    monkeypatch.setenv(mod.RUN_ID_ENV, "r-env")  # no argument → env (shell steps carry it)
+    out = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD)["body"]
+    assert out.endswith("run=r-env -->")
+
+
+def test_post_review_other_runs_review_does_not_block(mod, fake_gh):
+    """Regression (#608): another run's review on the same head SHA must not make post-review
+    skip this run's own review; this run's stamped review posts with its run id."""
+    responses, calls = fake_gh
+    _setup_post(responses, author="fabrikant-agent[bot]", reviews=[_review(_marker("approved", run="other"))])
+    responses["--method POST"] = {"html_url": "https://x/r9"}
+    out = mod.post_review(REPO, 124, {"body": _marker("approved")}, run_id="mine")
+    assert out["posted"] is True
+    sent = json.loads(calls[-1][1])
+    assert sent["body"].endswith(f"<!-- fabrikant-review verdict=approved sha={HEAD} run=mine -->")
+
+
+def test_post_review_same_run_review_is_idempotent(mod, fake_gh):
+    responses, calls = fake_gh
+    _setup_post(responses, reviews=[_review(_marker("approved", run="mine"))])
+    out = mod.post_review(REPO, 124, {"body": _marker("approved", run="mine")}, run_id="mine")
+    assert out["posted"] is False
+    assert not any("POST" in args for args, _ in calls)
+
+
+def test_cli_post_review_run_flag_stamps_marker(mod, fake_gh, tmp_path):
+    responses, calls = fake_gh
+    _setup_post(responses, author="fabrikant-builder[bot]")
+    responses["--method POST"] = {"html_url": "https://x/r6"}
+    payload = tmp_path / "review.json"
+    payload.write_text(json.dumps({"body": "Looks good.", "verdict": "approved"}))
+    args = ["post-review", "124", "--repo", REPO, "--payload", str(payload), "--sha", HEAD, "--run", "r9"]
+    assert mod.main(args) == 0
+    sent = json.loads(calls[-1][1])
+    assert sent["body"].endswith(f"<!-- fabrikant-review verdict=approved sha={HEAD} run=r9 -->")
 
 
 def test_cli_post_review_comment_only(mod, fake_gh, tmp_path):
@@ -679,7 +765,7 @@ def test_cli_resolve_thread_unknown_comment(mod, fake_gh, capsys):
     responses, _ = fake_gh
     responses["reviewThreads"] = _threads_response([])
     assert mod.main(["resolve-thread", "124", "--repo", REPO, "--comment-id", "2"]) == 1
-    assert "kein Review-Thread" in capsys.readouterr().err
+    assert "no review thread" in capsys.readouterr().err
 
 
 def test_gh_json_parses_stdout_and_passes_stdin(mod, monkeypatch):
@@ -727,7 +813,8 @@ def test_adr_collision_ignores_modified_existing_adr(mod, fake_gh):
 
 
 def test_adr_collision_flags_new_adr_with_taken_number(mod, fake_gh):
-    assert "0005" in _collision(mod, fake_gh, _adr_added("0005-other.md"))
+    problem = _collision(mod, fake_gh, _adr_added("0005-other.md"))
+    assert problem.code == "adr_collision" and "0005" in problem.reason
 
 
 def test_adr_collision_accepts_new_free_number(mod, fake_gh):
@@ -741,7 +828,7 @@ def test_adr_collision_ignores_other_adr_dirs(mod, fake_gh):
 
 def test_adr_collision_flags_duplicate_new_numbers(mod, fake_gh):
     diff = _adr_added("0006-a.md") + _adr_added("0006-b.md")
-    assert "0006" in _collision(mod, fake_gh, diff)
+    assert "0006" in _collision(mod, fake_gh, diff).reason
 
 
 def test_adr_collision_rename_same_number_ok(mod, fake_gh):
@@ -749,7 +836,7 @@ def test_adr_collision_rename_same_number_ok(mod, fake_gh):
 
 
 def test_adr_collision_rename_to_taken_number(mod, fake_gh):
-    assert "0005" in _collision(mod, fake_gh, _adr_renamed("0004-old.md", "0005-x.md"))
+    assert "0005" in _collision(mod, fake_gh, _adr_renamed("0004-old.md", "0005-x.md")).reason
 
 
 def test_adr_collision_without_base_skips_lookup(mod, fake_gh):
@@ -766,7 +853,7 @@ def test_cli_merge_check_waits_on_adr_collision(mod, fake_gh, capsys):
     responses["pr view"] = {**_pr(reviews=[_review(_marker("approved"))]), "baseRefName": "main"}
     assert mod.main(["merge-check", "124", "--repo", REPO]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["action"] == "wait" and "0005" in out["reason"]
+    assert out["action"] == "wait" and out["code"] == "adr_collision" and "0005" in out["reason"]
 
 
 def test_adr_collision_api_error_waits_instead_of_crashing(mod, fake_gh):
@@ -777,7 +864,8 @@ def test_adr_collision_api_error_waits_instead_of_crashing(mod, fake_gh):
         raise subprocess.CalledProcessError(1, ["gh"])
 
     responses["contents/docs/adr"] = boom
-    assert "fehlgeschlagen" in mod.adr_collision(REPO, 7, {"baseRefName": "main"})
+    problem = mod.adr_collision(REPO, 7, {"baseRefName": "main"})
+    assert problem.code == "adr_check_failed" and "check failed" in problem.reason
 
 
 def test_adr_collision_reads_all_file_pages(mod, fake_gh, monkeypatch):
@@ -788,7 +876,7 @@ def test_adr_collision_reads_all_file_pages(mod, fake_gh, monkeypatch):
     responses["files?per_page=1&page=1"] = _adr_modified("0001-a.md")
     responses["files?per_page=1&page=2"] = _adr_added("0005-late.md")
     responses["files?per_page=1&page=3"] = []
-    assert "0005" in mod.adr_collision(REPO, 7, {"baseRefName": "main"})
+    assert "0005" in mod.adr_collision(REPO, 7, {"baseRefName": "main"}).reason
 
 
 @pytest.mark.parametrize("login", ["my-reviewer-app", "app/my-reviewer-app", "my-reviewer-app[bot]"])
@@ -857,7 +945,7 @@ def test_sync_base_updates_behind_branch_and_drops_stale_label(mod, fake_gh):
     responses["compare/main..."] = {"behind_by": 2}
     responses["repos/o/r/pulls/7"] = _rest_pr(state="behind", labels=(mod.CONFLICT_LABEL,))
     out = mod.sync_base(REPO, 7)
-    assert out == {"action": "updated", "reason": "2 Commit(s) hinter der Base", "head": HEAD}
+    assert out == {"action": "updated", "reason": "2 commit(s) behind the base", "head": HEAD}
     (put,) = _calls_with(calls, "update-branch")
     assert f"expected_head_sha={HEAD}" in put
     assert _calls_with(calls, f"labels/{mod.CONFLICT_LABEL}")
@@ -1024,7 +1112,11 @@ def test_reply_context_skips_foreign_branch_and_empty(mod):
         mod.reply_context({**_PR, "headRefName": "fabrikant/relay/x"}, [_comment("7-1")], [], **opts)[0]["action"]
         == "skip"
     )
-    assert mod.reply_context(_PR, [], [], **opts)[0] == {"action": "skip", "reason": "keine neuen Kommentare"}
+    assert mod.reply_context(_PR, [], [], **opts)[0] == {
+        "action": "skip",
+        "code": "no_new_comments",
+        "reason": "no new comments",
+    }
 
 
 def test_reply_context_caps_comments_and_rounds(mod):
@@ -1068,12 +1160,12 @@ def test_plan_replies_renders_marker_commit_and_refs(mod):
 @pytest.mark.parametrize(
     ("drafts", "match"),
     [
-        ({"keys": ["7-1"], "body": "x"}, "Liste"),
-        ([{"keys": ["7-99"], "body": "x"}], "unbekannte keys"),
-        ([{"keys": ["7-1"], "body": " "}], "ohne Text"),
-        ([{"keys": ["7-1"], "body": "x" * 7000}], "zu lang"),
-        ([{"keys": ["7-1"], "body": "in {commit}"}], "nichts committet"),
-        ([{"keys": ["7-1"], "body": "a"}, {"keys": ["7-1"], "body": "b"}], "mehrfach"),
+        ({"keys": ["7-1"], "body": "x"}, "must be a list"),
+        ([{"keys": ["7-99"], "body": "x"}], "unknown keys"),
+        ([{"keys": ["7-1"], "body": " "}], "without text"),
+        ([{"keys": ["7-1"], "body": "x" * 7000}], "too long"),
+        ([{"keys": ["7-1"], "body": "in {commit}"}], "committed nothing"),
+        ([{"keys": ["7-1"], "body": "a"}, {"keys": ["7-1"], "body": "b"}], "more than once"),
     ],
 )
 def test_plan_replies_rejects_invalid_drafts(mod, drafts, match):
@@ -1220,7 +1312,7 @@ def test_plan_replies_escalation_marker_and_validation(mod):
         answered=set(),
     )
     assert todo[0][1].endswith("<!-- fabrikant-reply re=7-1 -->\n<!-- fabrikant-escalate kind=blocked re=7-1 -->")
-    with pytest.raises(ValueError, match="escalate 'stalled' nicht erlaubt"):
+    with pytest.raises(ValueError, match="escalate .stalled. not allowed"):
         mod.plan_replies([{"keys": ["7-1"], "body": "x", "escalate": "stalled"}], comments, commit="", answered=set())
     # agent text cannot smuggle in an escalation marker (only the host writes it)
     todo, _, _ = mod.plan_replies(
@@ -1282,7 +1374,7 @@ def test_escalation_decision_stall_rounds_and_exhausted(mod):
     reviews = [_cr(C1), _cr(C2), _cr(C3)]
     assert mod.escalation_decision(reviews, commits, reviewer=REVIEWER, head=C3)["action"] == "continue"
     exhausted = mod.escalation_decision(reviews, commits, reviewer=REVIEWER, head=C3, max_rounds=2)
-    assert exhausted["kind"] == "exhausted" and "2 Fix-Runden" in exhausted["reason"]
+    assert exhausted["kind"] == "exhausted" and "2 fix rounds" in exhausted["reason"]
     # Verdikt für alten SHA: neuer Head ist noch nicht reviewt → nicht exhausted
     assert (
         mod.escalation_decision(reviews[:2], commits, reviewer=REVIEWER, head=C3, max_rounds=2)["action"] == "continue"
@@ -1329,7 +1421,7 @@ def test_escalation_decision_counts_only_since_continue(mod):
     assert mod.escalation_decision(old_reviews, old, head=C2, since=ESCALATED_AT, **kw)["action"] == "continue"
     reviews = [*old_reviews, {**_cr(C3), "submitted_at": "2026-11-17T14:40:00Z"}]
     decision = mod.escalation_decision(reviews, [*old, new], head=C3, since=ESCALATED_AT, **kw)
-    assert decision["action"] == "continue" and "1 Fix-Runde" in decision["reason"]
+    assert decision["action"] == "continue" and "1 fix round" in decision["reason"]
 
 
 def test_write_reply_context_resets_fix_budget_after_escalation(mod, fake_gh, tmp_path):
@@ -1368,8 +1460,8 @@ def test_cli_escalation_check_escalates_once(mod, fake_gh, capsys, monkeypatch):
     body = next(json.loads(stdin)["body"] for a, stdin in calls if stdin)
     assert (
         body.endswith("<!-- fabrikant-escalate kind=stalled -->")
-        and "Runden changes_requested" in body
-        and "an einen Menschen eskaliert" in body
+        and "rounds of changes_requested" in body
+        and "escalated to a human" in body
     )
 
     calls.clear()
@@ -1382,7 +1474,7 @@ def test_escalate_is_idempotent_and_validates_kind(mod, fake_gh):
     responses, calls = fake_gh
     responses["repos/o/r/issues/7"] = {"labels": [{"name": "needs human"}]}
     assert mod.escalate(REPO, 7, "blocked", "x")["escalated"] is False and len(calls) == 1
-    with pytest.raises(ValueError, match="unbekannte Eskalationsart"):
+    with pytest.raises(ValueError, match="unknown escalation kind"):
         mod.escalate(REPO, 7, "panic", "x")
 
 
@@ -1391,7 +1483,7 @@ def test_escalate_builder_rejects_non_builder_kind(mod, fake_gh):
     responses, _ = fake_gh
     responses["repos/o/r/issues/7"] = {"labels": []}
     for kind in ("stalled", "exhausted", "access"):
-        with pytest.raises(ValueError, match="unbekannte Eskalationsart"):
+        with pytest.raises(ValueError, match="unknown escalation kind"):
             mod.escalate(REPO, 7, kind, "x", builder=True)
 
 
@@ -1437,11 +1529,11 @@ def _ctx(mod, *issues: dict, closing=(), followups=None):
 @pytest.mark.parametrize(
     ("raw", "match"),
     [
-        ("x", "keine Liste"),
-        ([42], "Issue-Nummer"),  # seen in a model payload: bare number instead of an object
-        ([{"issue": "1", "relation": "covered_by"}], "Issue-Nummer"),
-        ([{"issue": True, "relation": "covered_by"}], "Issue-Nummer"),
-        ([{"issue": 1, "relation": "related"}], "nicht erlaubt"),
+        ("x", "not a list"),
+        ([42], "valid issue number"),  # seen in a model payload: bare number instead of an object
+        ([{"issue": "1", "relation": "covered_by"}], "valid issue number"),
+        ([{"issue": True, "relation": "covered_by"}], "valid issue number"),
+        ([{"issue": 1, "relation": "related"}], "not allowed"),
         ([{"issue": 1, "relation": "blocked_by", "why": "x" * 201}], "why"),
     ],
 )
@@ -1469,11 +1561,11 @@ def test_issue_ref_parse_strips_markers(mod):
 @pytest.mark.parametrize(
     ("ref", "issues", "closing", "match"),
     [
-        ((9, "covered_by"), [], (), "existiert nicht"),
-        ((9, "covered_by"), [_issue(9, pull_request={})], (), "ist ein PR"),
-        ((9, "blocked_by"), [_issue(9)], (9,), "eigene Issue"),
-        ((9, "covered_by"), [_issue(9, state="closed", reason="not_planned")], (), "taugt nicht"),
-        ((9, "blocked_by"), [_issue(9, state="closed", reason="completed")], (), "kein Blocker"),
+        ((9, "covered_by"), [], (), "does not exist"),
+        ((9, "covered_by"), [_issue(9, pull_request={})], (), "is a PR"),
+        ((9, "blocked_by"), [_issue(9)], (9,), "own issue"),
+        ((9, "covered_by"), [_issue(9, state="closed", reason="not_planned")], (), "not usable"),
+        ((9, "blocked_by"), [_issue(9, state="closed", reason="completed")], (), "not a blocker"),
     ],
 )
 def test_ref_context_valid_drops_with_warning(mod, warnings_seen, ref, issues, closing, match):
@@ -1481,7 +1573,7 @@ def test_ref_context_valid_drops_with_warning(mod, warnings_seen, ref, issues, c
     assert match in ctx.problem(mod.IssueRef(*ref))
     assert ctx.valid((mod.IssueRef(*ref),), "E") == ()
     (warning,) = warnings_seen()
-    assert match in warning and "verworfen" in warning
+    assert match in warning and "discarded" in warning
 
 
 def test_ref_context_valid_accepts_and_renders(mod, warnings_seen):
@@ -1536,7 +1628,7 @@ def test_plan_replies_refs_and_follow_up(mod):
     assert not d1.resolve and not d2.resolve  # deferred ≠ done
     assert "not `#99`." in t1 and "→ covered by #9 “Other”" in t1
     assert "→ follow-up #41" in t2  # already exists → does not count against the limit
-    with pytest.raises(ValueError, match="erlaubt noch 0"):
+    with pytest.raises(ValueError, match="0 still allowed"):
         mod.plan_replies(drafts, comments, commit="", answered=set(), refs=_ctx(mod, _issue(9)), followups_left=0)
 
 
@@ -1550,7 +1642,7 @@ def test_plan_replies_drops_invalid_ref_and_keeps_thread_open(mod, warnings_seen
     assert d1.refs == () and "→" not in t1 and "Done." in t1  # #9 does not exist → dropped, the reply stays
     assert not d1.resolve  # covered_by stays a deferral
     assert d2.refs == () and not d2.resolve  # a dropped reference might have been a deferral
-    assert sorted(w.split(":")[0] for w in warnings_seen()) == ["Entwurf für ['7-1']", "Entwurf für ['7-2']"]
+    assert sorted(w.split(":")[0] for w in warnings_seen()) == ["Draft for ['7-1']", "Draft for ['7-2']"]
 
 
 def test_reply_draft_resolves_without_refs(mod):
@@ -1620,7 +1712,7 @@ def test_post_review_drops_invalid_refs_and_still_posts(mod, fake_gh, warnings_s
     sent = json.loads(calls[-1][1])
     assert "Referenced issues" not in sent["body"] and "See #42." in sent["body"]  # own issue stays linked
     warnings = warnings_seen()
-    assert len(warnings) == 2 and "Issue-Nummer" in warnings[0] and "eigene Issue" in warnings[1]
+    assert len(warnings) == 2 and "valid issue number" in warnings[0] and "own issue" in warnings[1]
 
 
 def test_issue_candidates_filters_and_shapes(mod):
@@ -1830,3 +1922,29 @@ def test_adr_dir_matches_repo_layout_and_check_script(mod):
     assert (repo_root / mod.ADR_DIR).is_dir()
     script = (repo_root / "scripts" / "check-adr-numbers.py").read_text()
     assert f'ADR_DIR = "{mod.ADR_DIR}"' in script
+
+
+# ── Marker literals that live in more than one module must not drift apart ──
+
+
+def test_review_marker_is_defined_identically_in_script_and_step(mod):
+    """`pr-status.py` (standalone) and the `pr_review` step both read and write the verdict marker."""
+    from fabrikant.steps import pr_review
+
+    assert mod.REVIEW_MARKER_RE.pattern == pr_review.REVIEW_MARKER_RE.pattern
+    written = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD)["body"]
+    assert pr_review.REVIEW_MARKER_RE.search(written)
+    assert mod.REVIEW_MARKER_RE.search(pr_review._review_marker("approved", HEAD))
+    # The run-stamped form (#608) parses in both directions, legacy unstamped markers still parse.
+    stamped = pr_review._review_marker("approved", HEAD, "r1")
+    assert mod.REVIEW_MARKER_RE.search(stamped).group(3) == "r1"
+    assert pr_review.REVIEW_MARKER_RE.search(written).group(3) is None
+
+
+def test_quality_marker_is_defined_identically_in_script_and_sonar_report(mod):
+    """The quality comment marker is read by `pr-status.py` and written by `scripts/quality_comment.py`."""
+    quality_comment = load_script("quality_comment.py", "quality_comment_for_marker_sync")
+
+    assert quality_comment.MARKER_RE.pattern.replace("(", "").replace(")", "") == mod.QUALITY_MARKER_RE.pattern.replace(
+        "(", ""
+    ).replace(")", "")

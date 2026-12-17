@@ -587,7 +587,7 @@ def test_validate_retry_cron_no_policy_no_errors():
 def test_validate_retry_cron_backoff_ge_interval_is_error():
     policy = RetryPolicy(max=3, backoff=(timedelta(minutes=10),), on=frozenset({FailureKind.TRANSIENT}))
     errs, _ = validate_retry_cron(_spec(), "l", _cron_ldef("*/5 * * * *"), policy)
-    assert any("backoff-Wert" in e for e in errs)
+    assert any("backoff value" in e for e in errs)
 
 
 def test_validate_retry_cron_backoff_below_interval_no_error():

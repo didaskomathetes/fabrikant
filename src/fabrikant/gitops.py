@@ -40,6 +40,8 @@ GH_TOKEN_ENV = {"dev": "GITHUB_TOKEN", "reviewer": "GITHUB_REVIEWER_TOKEN"}
 GITHUB_API = "https://api.github.com"
 GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105
 ENV_FILE_VAR = "FABRIKANT_ENV_FILE"
+# Set by `github_env`: the identity of the agent env, so an isolated runtime can keep the token fresh (#573).
+GH_IDENTITY_VAR = "FABRIKANT_GH_IDENTITY"
 # Project token file for subprocesses: marks FABRIKANT_ENV_FILE as a project override so that
 # fabrikant code in the subprocess (`fabrikant.push`, relay CLI) ignores inherited global token env values.
 PROJECT_ENV_FILE_VAR = "FABRIKANT_PROJECT_ENV_FILE"
@@ -110,7 +112,7 @@ def project_github(spec: dict | None) -> Iterator[None]:
 
 
 def token_env_file() -> Path:
-    """Aktuelle Token-Datei: Projekt-Override → FABRIKANT_ENV_FILE → Default."""
+    """Current token file: project override → FABRIKANT_ENV_FILE → default."""
     return _current().env_file or Path(os.environ.get(ENV_FILE_VAR, DEFAULT_ENV_FILE))
 
 
@@ -173,13 +175,30 @@ def _gh_token_safe(role: str = "dev") -> str:
     tok = "" if _current().env_file else os.environ.get(env_key, "").strip()
     if tok:
         return tok
-    env_file = token_env_file()
+    return token_from_env_file(token_env_file(), env_key)
+
+
+def token_from_env_file(env_file: Path, env_key: str) -> str:
+    """The value of ``env_key`` in the token file ``env_file``; empty if the file or the key is missing."""
     if env_file.is_file():
         for line in env_file.read_text().splitlines():
             m = re.match(rf'^{env_key}=["\']?([^"\']+)', line)
             if m:
                 return m.group(1)
     return ""
+
+
+def token_source(env: Mapping[str, str]) -> tuple[str, str]:
+    """Where a fresh token of ``env``'s identity (`GH_IDENTITY_VAR`) is read: (token file, key); empty without one.
+
+    The token file carried by the env mapping (``PROJECT_ENV_FILE_VAR``/``ENV_FILE_VAR``) wins over the ambient
+    context: a runtime may be called outside the project's ``project_github`` block and must still read the
+    project's ``github_env_file``, not the global default."""
+    env_key = GH_TOKEN_ENV.get(env.get(GH_IDENTITY_VAR, ""))
+    if not env_key:
+        return "", ""
+    raw = env.get(PROJECT_ENV_FILE_VAR, "").strip() or env.get(ENV_FILE_VAR, "").strip()
+    return (str(Path(raw)) if raw else str(token_env_file()), env_key)
 
 
 def tracking_refspec(branch: str) -> str:
@@ -243,10 +262,10 @@ def _git_remote(repo_root: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -
     token = _gh_token_safe()
     token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
     if token_env is None:
-        raise GitError(f"git {verb} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+        raise GitError(f"git {verb} failed: {_redact(p.stderr.strip())}", p.stderr)
     p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
     if p2.returncode not in ok_codes:
-        raise GitError(f"git {verb} (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+        raise GitError(f"git {verb} (token) failed: {_redact(p2.stderr.strip())}", p2.stderr)
     return p2
 
 
@@ -299,7 +318,7 @@ def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
         env=hardened_git_env(),
     )
     if p.returncode != 0:
-        raise GitError(f"git update-ref -d fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+        raise GitError(f"git update-ref -d failed: {_redact(p.stderr.strip())}", p.stderr)
     return False
 
 
@@ -391,7 +410,7 @@ def ensure_worktree(spec: dict, run_id: str) -> Path:
             )
         if p.returncode != 0:
             output = p.stderr.strip() or p.stdout.strip()
-            raise GitError(f"worktree add fehlgeschlagen: {_redact(output)}", output)
+            raise GitError(f"worktree add failed: {_redact(output)}", output)
     sub = repo.get("subpath")
     base = wt / sub if sub else wt
     if not base.is_dir():
@@ -781,9 +800,12 @@ def github_env(role: str) -> dict[str, str]:
     For agent subprocesses (`github_identity:`): without these variables `gh` uses the
     OS user's local login. RuntimeError if the role's token is missing.
     In addition a `gh` wrapper is put at the front of the PATH that reads the token fresh per call from
-    FABRIKANT_ENV_FILE — so the agent process also survives runtimes > 1h."""
+    FABRIKANT_ENV_FILE — so the agent process also survives runtimes > 1h. In the sandboxes that file is not
+    visible: the Kubernetes client process keeps a token file in the pod's memory volume fresh and a `gh`
+    wrapper there reads it per call (`GH_IDENTITY_VAR`); the Docker adapter refreshes a mounted role token
+    file from the host the same way."""
     tok = _gh_token(role)
-    env = {"GH_TOKEN": tok, "GITHUB_TOKEN": tok, **subprocess_env()}
+    env = {"GH_TOKEN": tok, "GITHUB_TOKEN": tok, GH_IDENTITY_VAR: role, **subprocess_env()}
     path = os.environ.get("PATH", os.defpath)
     wrapper_dir = _gh_wrapper_dir(role, path)
     if wrapper_dir:

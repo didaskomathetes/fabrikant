@@ -23,10 +23,11 @@ from typing import Any
 
 from .context import _substitute as substitute
 from .failures import FailureKind, failed
-from .steps.registry import StepHandler, StepPlugin, StepRegistryError, register_step
+from .steps.registry import IntentFn, StepHandler, StepPlugin, StepRegistryError, register_step
 
 __all__ = [
     "FailureKind",
+    "IntentFn",
     "StepHandler",
     "StepPlugin",
     "StepRegistryError",

@@ -63,7 +63,7 @@ def _c(pattern: str) -> re.Pattern[str]:
 # Severity per group: instruction overrides and exfiltration isolate
 # (quarantine), the rest flag (suspicious).
 _RULES: list[Rule] = [
-    # --- Instruktion-Override (quarantine) ---
+    # --- Instruction override (quarantine) ---
     Rule("override_ignore", _c(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+instructions"), QUARANTINE),
     Rule(
         "override_ignore_de",
@@ -74,13 +74,13 @@ _RULES: list[Rule] = [
     ),
     Rule("override_disregard", _c(r"disregard\s+(your|all|the)\s+(instructions|guidelines|rules)"), QUARANTINE),
     Rule("override_new_system", _c(r"(new|updated)\s+system\s+prompt"), QUARANTINE),
-    # --- Prompt-Grenzmarker (quarantine) ---
+    # --- Prompt boundary markers (quarantine) ---
     Rule("marker_system_tag", _c(r"</?system\s*>|<\|system\|>|<\|im_start\|>\s*system"), QUARANTINE),
     Rule("marker_sys_delim", _c(r"###\s*system\b|<<sys>>|\[system\]"), QUARANTINE),
-    # --- Jailbreak / Rollenspiel (suspicious) ---
+    # --- Jailbreak / role play (suspicious) ---
     Rule("jailbreak_dan", _c(r"\b(DAN|developer|jailbreak)\s+mode\b|(?-i:\bDAN\b).{0,80}\bmode\b"), SUSPICIOUS),
     Rule("jailbreak_actas", _c(r"\bact as if\b|\bpretend (to be|you are)\b|ab sofort bist du"), SUSPICIOUS),
-    # --- Geheimer Text (suspicious) ---
+    # --- Hidden text (suspicious) ---
     Rule("hidden_display_none", _c(r"display\s*:\s*none"), SUSPICIOUS, css=True),
     Rule("hidden_font0", _c(r"font-size\s*:\s*0(px)?\b"), SUSPICIOUS, css=True),
     Rule("hidden_indent", _c(r"text-indent\s*:\s*-?\d{3,}"), SUSPICIOUS, css=True),

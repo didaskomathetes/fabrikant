@@ -18,6 +18,7 @@ Amendment 2026-12-09: per-project `sandbox:` overrides — the image is chosen b
 resource caps per project within deployment bounds.
 Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent steps (agent images are
 backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
+Amendment 2026-12-16: the result check accepts descent from caller-named anchors as well as from the base commit (#581); see the amendment below.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -90,7 +91,8 @@ With `FABRIKANT_SANDBOX=1`, `OneShotCliBackend.send_prompt` wraps the agent comm
      agent (prompt via stdin, answer via stdout as without the sandbox).
   3. *Back:* fabrikant accepts the result only after a check: `result.bundle` must be a
      regular file (no symlink), `git fetch` with `fsckObjects`, the result must
-     descend from the base commit, no path may have a `.git` component, no symlinks
+     descend from the base commit or from an anchor the caller named (a host ref pinned at exchange
+     start, #581), no path may have a `.git` component, no symlinks
      (mode 120000) and no gitlinks/submodules, bundle ≤ 512 MiB, patch ≤ 128 MiB. Before
      reading it, the container is stopped (`docker rm -f`). Then
      fabrikant applies the diff **computed on the host** via `git apply` (without external
@@ -294,3 +296,26 @@ operator-configured names (`FABRIKANT_SANDBOX_IMAGE_<NAME>`) as `sandbox.image`.
   (its legacy `cmd` runs on the host). With the sandbox on, an unconfigured name or `image:` on a shell
   step that runs on the host is a validation error; with the sandbox off, or for an agent step that may
   run its legacy `cmd`, it is a warning (the run log notes an ignored image).
+
+## Amendment 2026-12-16: anchors for the result check (#581)
+
+**Problem.** Since the shallow exchange (#148) the base commit is parentless (or grafted onto the
+merge-base with the step's refs). A step whose prompt checks out *another* branch in the container —
+the PR branch of a reply loop, a fresh `origin/main` — produces a result whose history contains that
+branch's commits, not the base. The result check rejected such legal results as "does not descend from
+the base commit" and the step retried from scratch (#581).
+
+**Rule.** The result must descend from the base commit **or** from an anchor the caller named. Anchors
+are host refs the caller passes to `prepare_exchange(result_refs=...)`; the host resolves them to
+commits at exchange start (before the container runs) and pins them in the exchange. Refs the host does
+not know are skipped. Without an anchor the base alone applies, as before. Agent steps name anchors with
+`result_branches:` (templated branch names → `refs/remotes/origin/<name>`).
+
+**Security invariant.** Unchanged: the host computes the diff from the base to the result tree and
+applies only that; entry requires a history containing a host-pinned commit. Amended, rebased or forged
+histories and results on other branches are rejected (retryable). The `.git`-path, symlink, gitlink and
+size checks are unchanged.
+
+**Why this is not a trust relaxation.** Anchors are resolved on the host from refs it already has,
+before the container runs; the agent cannot name its own anchor. The result's content is still only the
+host-computed diff, so an anchor widens *which ancestry* is accepted, never *what* is applied.

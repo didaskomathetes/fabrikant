@@ -74,9 +74,9 @@ produce such PRs.
 
 ### Stage 1 — AC with a verification hint (instead of a separate QA block)
 `refine`/`classify` writes **every** AC as
-`- [ ] <Kriterium> — Prüfung: <Test | Befehl | Beobachtung>`
-(criterion — check: test | command | observation; the German keywords are the
-literal format used by the prompt).
+`- [ ] <criterion> — Check: <test | command | observation>`
+(criterion — check: test | command | observation; `Check:` is the literal
+format token used by the prompt).
 
 - A single source of truth (the AC). A separate QA block would duplicate the AC
   and drift away from them.
