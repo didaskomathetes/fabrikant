@@ -71,7 +71,16 @@ def test_record_event_levels_and_exception():
     event = logsetup.record_event(rec)
     assert event.level.value == "error"
     assert "RuntimeError: boom" in event.attributes["exc"]
-    for levelno, expected in ((5, "debug"), (logging.DEBUG, "debug"), (logging.INFO, "info"), (25, "info")):
+    for levelno, expected in (
+        (5, "debug"),
+        (logging.DEBUG, "debug"),
+        (logging.INFO, "info"),
+        (25, "info"),
+        (logging.WARNING, "warning"),
+        (31, "warning"),
+        (39, "warning"),
+        (logging.ERROR, "error"),
+    ):
         assert logsetup._event_level(levelno).value == expected
 
 
@@ -133,6 +142,18 @@ def test_warnings_and_errors_reach_the_alert_tail(monkeypatch, root_restore):
     assert [(a["message"], a["kind"]) for a in tail.tail()] == [("broken *", logsetup.PROCESS_LOG_KIND)]
 
 
+def test_bridge_ignores_non_fabrikant_loggers(monkeypatch, root_restore):
+    from fabrikant import observability_live as live
+    from fabrikant.observability import EventPipeline
+
+    tail = live.AlertTailSink()
+    monkeypatch.setattr(logsetup, "PROCESS_PIPELINE", EventPipeline([tail], redact=lambda s: s))
+    logsetup.configure_logging({}, stream=io.StringIO())
+    logging.getLogger("thirdparty.lib").error("unrelated library failure")
+    logging.getLogger("fabrikant.a").error("our failure")
+    assert [a["message"] for a in tail.tail()] == ["our failure"]
+
+
 def test_bridge_drops_reentry_and_never_raises():
     from fabrikant.observability import EventPipeline
 
@@ -159,5 +180,5 @@ def test_bridge_drops_reentry_and_never_raises():
 
     broken = logsetup.PipelineBridgeHandler(Broken())  # type: ignore[arg-type]
     broken.handleError = lambda record: seen.append("handled")  # type: ignore[method-assign]
-    broken.emit(logging.LogRecord("n", logging.ERROR, "p", 1, "m", None, None))
+    broken.emit(logging.LogRecord("fabrikant.n", logging.ERROR, "p", 1, "m", None, None))
     assert seen[-1] == "handled"

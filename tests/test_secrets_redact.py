@@ -254,6 +254,8 @@ def test_redact_values_preserves_order_and_non_overlapping_matches():
     """The sanitizer matches left to right per value, in list order, like repeated str.replace."""
     assert secrets._redact_values("x-ab-b-y", ["ab", "b"]) == f"x-{secrets.REDACTED}-{secrets.REDACTED}-y"
     assert secrets._redact_values("ab-ab-ab", ["ab"]) == f"{secrets.REDACTED}-{secrets.REDACTED}-{secrets.REDACTED}"
+    assert secrets._redact_values("abab", ["ab"]) == f"{secrets.REDACTED}{secrets.REDACTED}"
+    assert secrets._redact_values("aaa", ["aa"]) == f"{secrets.REDACTED}a"
     assert secrets._redact_values("plain", ["missing", ""]) == "plain"
 
 

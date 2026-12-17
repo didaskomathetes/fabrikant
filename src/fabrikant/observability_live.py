@@ -147,8 +147,8 @@ class KillSwitchPolicy:
     ``reset_after`` consecutive healthy samples."""
 
     trusted_sources: frozenset[str]
-    trip_after: int = 3
-    reset_after: int = 3
+    trip_after: int = KILL_SWITCH_TRIP_TICKS
+    reset_after: int = KILL_SWITCH_REARM_TICKS
     consequence: Consequence = Consequence.PAUSE
 
     def __post_init__(self) -> None:
@@ -334,5 +334,8 @@ def configure_kill_switch(env: Mapping[str, str]) -> OrchestratorKillSwitch | No
 
 
 def kill_switch_status() -> dict[str, Any]:
-    """The control-plane view of the kill-switch (``enabled: false`` when off)."""
-    return _kill_switch.status() if _kill_switch is not None else {"enabled": False}
+    """The control-plane view of the kill-switch: always the documented keys ``enabled``,
+    ``consequence``, ``tripped``, ``blocked`` and ``decisions`` (empty/off values when disabled)."""
+    if _kill_switch is not None:
+        return _kill_switch.status()
+    return {"enabled": False, "consequence": None, "tripped": False, "blocked": False, "decisions": []}

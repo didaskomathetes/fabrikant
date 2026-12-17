@@ -37,18 +37,17 @@ PROCESS_LOG_KIND = "process.log"
 #: Marker attribute on the handler installed here (idempotent re-configuration).
 _HANDLER_MARK = "_fabrikant_handler"
 
-_LEVELS = {
-    logging.DEBUG: Level.DEBUG,
-    logging.INFO: Level.INFO,
-    logging.WARNING: Level.WARNING,
-}
-
 
 def _event_level(levelno: int) -> Level:
-    """The event level of a stdlib level number (ERROR and above → ``error``)."""
+    """The event level of a stdlib level number (ranges: ERROR and above → ``error``, WARNING–ERROR-1
+    → ``warning``, INFO–WARNING-1 → ``info``, below → ``debug``)."""
     if levelno >= logging.ERROR:
         return Level.ERROR
-    return _LEVELS.get(levelno, Level.DEBUG if levelno < logging.INFO else Level.INFO)
+    if levelno >= logging.WARNING:
+        return Level.WARNING
+    if levelno >= logging.INFO:
+        return Level.INFO
+    return Level.DEBUG
 
 
 def _raw_event(record: logging.LogRecord) -> Event:
@@ -72,7 +71,9 @@ def record_event(record: logging.LogRecord) -> Event:
 
 
 class PipelineBridgeHandler(logging.Handler):
-    """Emits warning/error records into an event pipeline (the alert tail of the running process).
+    """Emits warning/error records of ``fabrikant`` loggers into an event pipeline (the alert tail of the
+    running process). Other libraries' records are ignored, so their errors cannot drive the alert tail or
+    the kill-switch.
 
     Re-entry is dropped: a sink failure is itself logged as a warning, which must not loop back."""
 
@@ -83,6 +84,8 @@ class PipelineBridgeHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         """Forward the record as a ``process.log`` event (the pipeline redacts it, store-free)."""
+        if record.name != "fabrikant" and not record.name.startswith("fabrikant."):
+            return
         if getattr(self._local, "active", False):
             return
         self._local.active = True

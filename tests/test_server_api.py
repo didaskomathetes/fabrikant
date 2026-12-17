@@ -1256,11 +1256,20 @@ def test_observability_endpoints_read_the_live_sinks(fabrikant_url, monkeypatch)
     assert status == 200 and [a["message"] for a in json.loads(body)["alerts"]] == ["line error"]
     status, body, _ = _get(f"{fabrikant_url}/api/observability/alerts?limit=x")  # ignored
     assert status == 200 and len(json.loads(body)["alerts"]) == 1
+    for bad_limit in ("9" * 5000, "%C2%B2"):  # huge digit string / non-ASCII digit: ignored, not 500
+        status, body, _ = _get(f"{fabrikant_url}/api/observability/alerts?limit={bad_limit}")
+        assert status == 200 and len(json.loads(body)["alerts"]) == 1
     status, body, _ = _get(f"{fabrikant_url}/api/run/r1/live")
     assert status == 200 and [e["message"] for e in json.loads(body)["events"]] == ["line info", "line error"]
     monkeypatch.setattr(live, "_kill_switch", None)
     status, body, _ = _get(f"{fabrikant_url}/api/observability/kill-switch")
-    assert status == 200 and json.loads(body) == {"enabled": False}
+    assert status == 200 and json.loads(body) == {
+        "enabled": False,
+        "consequence": None,
+        "tripped": False,
+        "blocked": False,
+        "decisions": [],
+    }
     live.configure_kill_switch({live.KILL_SWITCH_ENV: "pause"})
     status, body, _ = _get(f"{fabrikant_url}/api/observability/kill-switch")
     assert json.loads(body)["consequence"] == "pause" and json.loads(body)["blocked"] is False

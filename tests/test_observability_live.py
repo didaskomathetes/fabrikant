@@ -150,6 +150,26 @@ def test_orchestrator_kill_switch_stop_holds_and_failing_producer_is_a_breach(mo
     assert ks.blocked
 
 
+def test_kill_switch_policy_defaults_match_the_orchestrator_constants():
+    policy = live.KillSwitchPolicy(trusted_sources=frozenset())
+    assert policy.trip_after == live.KILL_SWITCH_TRIP_TICKS
+    assert policy.reset_after == live.KILL_SWITCH_REARM_TICKS
+
+
+def test_kill_switch_status_has_stable_keys_when_off(monkeypatch):
+    monkeypatch.setattr(live, "_kill_switch", None)
+    assert live.kill_switch_status() == {
+        "enabled": False,
+        "consequence": None,
+        "tripped": False,
+        "blocked": False,
+        "decisions": [],
+    }
+    ks = live.OrchestratorKillSwitch(live.Consequence.PAUSE, tail=live.AlertTailSink())
+    monkeypatch.setattr(live, "_kill_switch", ks)
+    assert set(live.kill_switch_status()) == {"enabled", "consequence", "tripped", "blocked", "decisions"}
+
+
 @pytest.mark.parametrize(
     ("value", "expected"), [("", None), ("off", None), ("bogus", None), ("pause", "pause"), (" STOP ", "stop")]
 )

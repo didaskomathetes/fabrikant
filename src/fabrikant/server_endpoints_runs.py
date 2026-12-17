@@ -185,7 +185,12 @@ class RunEndpointsMixin(HandlerBase):
     def _get_alerts(self) -> None:
         """GET /api/observability/alerts[?limit=] (a non-numeric ``limit`` is ignored, as ``lines`` of the log)"""
         limit = self._query_param("limit") or ""
-        count = int(limit) if limit.lstrip("-").isdigit() else None
+        count: int | None = None
+        if limit.lstrip("-").isdigit():
+            try:
+                count = int(limit)
+            except ValueError:  # e.g. beyond Python's int string-digit limit or a non-ASCII digit
+                count = None
         self._json({"alerts": observability_live.ALERT_TAIL.tail(count)})
 
     def _get_kill_switch(self) -> None:
