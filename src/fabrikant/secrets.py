@@ -85,8 +85,8 @@ def refresh_env_secrets() -> None:
 
 
 def _cached_secrets() -> list[str]:
-    """Secret values known without store I/O: env snapshot, env files (read once), spec env (with
-    their URL passwords). Never consults the registered sources (which may query a store).
+    """Whole secret values known without store I/O: env snapshot, env files (read once), spec env.
+    Never consults the registered sources (which may query a store).
 
     Deliberately does NOT iterate os.environ (segfault hazard with parallel setenv, issue #13).
     """
@@ -103,12 +103,13 @@ def _cached_secrets() -> list[str]:
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
-    return vals + _with_url_passwords(list(_runtime_secrets))
+    vals.extend(_runtime_secrets)
+    return vals
 
 
-def _with_url_passwords(registered: list[str]) -> list[str]:
-    """Registered values are masked whole; a URL among them also hides its password on its own."""
-    return registered + [password for value in registered for password in _secret_values("", value)]
+def _url_passwords(values: list[str]) -> list[str]:
+    """Passwords inside URL values, masked on their own besides the whole value."""
+    return [password for value in values for password in _secret_values("", value)]
 
 
 #: The values of the registered sources as last queried: the store-free :func:`redact_cached`
@@ -125,16 +126,24 @@ def refresh_source_snapshot() -> list[str]:
     Call at the composition root (server/scheduler start) and on connection changes — never on the
     log-formatting path, since a store may log while it opens or migrates."""
     global _source_snapshot
-    registered = _with_url_passwords([value for source in _sources for value in source()])
+    registered = [value for source in _sources for value in source()]
     with _env_lock:
         _source_snapshot = registered
     return registered
 
 
+def _ordered_secrets(cached: list[str], source_values: list[str]) -> list[str]:
+    """All whole values first (cached env/extra/runtime, then sources), then derived URL passwords.
+
+    Whole values win over a password that is a substring of a longer secret (e.g. a runtime URL
+    password inside a longer source connection secret)."""
+    return cached + source_values + _url_passwords(list(_runtime_secrets) + source_values)
+
+
 def _secrets() -> list[str]:
     """Secret values for log/record masking: :func:`_cached_secrets` plus the registered sources
     (whose values are kept as the snapshot for :func:`redact_cached`)."""
-    return _cached_secrets() + refresh_source_snapshot()
+    return _ordered_secrets(_cached_secrets(), refresh_source_snapshot())
 
 
 REDACTED = "[REDACTED]"
@@ -179,7 +188,7 @@ def redact_cached(s: str) -> str:
     """``s`` with every known secret value redacted — :func:`_cached_secrets` plus the last snapshot
     of the registered sources — without querying them. No store I/O, so it is safe inside a logging
     handler (a store may log mid-migration; ADR 0091 decision 6)."""
-    return _redact_values(s, _cached_secrets() + _source_snapshot)
+    return _redact_values(s, _ordered_secrets(_cached_secrets(), list(_source_snapshot)))
 
 
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the

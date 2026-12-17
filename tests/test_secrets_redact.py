@@ -298,3 +298,18 @@ def test_redact_cached_masks_the_last_source_snapshot_without_querying(monkeypat
     assert calls == [1]
     assert secrets.redact_cached("x store-secret-789") == f"x {secrets.REDACTED}"
     assert calls == [1]
+
+
+def test_runtime_url_password_does_not_split_a_longer_source_secret(monkeypatch):
+    """Regression: whole values (runtime, source) are masked before any derived URL password."""
+    password = "sourcepass123"
+    source_secret = f"prefix-{password}-suffix"
+    monkeypatch.setattr(secrets, "_runtime_secrets", [f"postgres://u:{password}@h/db"])
+    monkeypatch.setattr(secrets, "_sources", [lambda: [source_secret]])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    line = f"log {source_secret}"
+    assert secrets._redact(line) == f"log {secrets.REDACTED}"
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    secrets.refresh_source_snapshot()
+    assert secrets.redact_cached(line) == f"log {secrets.REDACTED}"
+    assert secrets.redact_cached(f"password {password}") == f"password {secrets.REDACTED}"
