@@ -1,4 +1,4 @@
-"""Backend claude_code: One-Shot-`claude -p`-Subprozess (Fake-Popen, kein Netzwerk)."""
+"""Backend claude_code: one-shot `claude -p` subprocess (fake Popen, no network)."""
 
 import json
 import shutil
@@ -26,24 +26,24 @@ class _FakeStdin:
         self.closed = True
 
     def flush(self):
-        # Modelliert subprocess.Popen.communicate(): flush nach close → ValueError
+        # Models subprocess.Popen.communicate(): flush after close → ValueError
         if self.closed:
             raise ValueError("flush of closed file")
 
 
 class FakePopen:
-    """Popen-Doppel: poll/communicate/kill steuerbar, Stdin wird aufgezeichnet."""
+    """Popen double: poll/communicate/kill controllable, stdin is recorded."""
 
     def __init__(self, args, cwd=None, **kw):
         self.args = args
         self.cwd = cwd
         self.stdin = _FakeStdin()
-        self.stdin_buf = self.stdin  # stabiler Zugriff, auch nach send_prompt (stdin→None)
+        self.stdin_buf = self.stdin  # stable access, even after send_prompt (stdin→None)
         self._rc: int | None = None
         self._out = b""
         self._err = b""
         self.killed = False
-        self.pid = 4242  # für os.getpgid/killpg im cancel-Test
+        self.pid = 4242  # for os.getpgid/killpg in the cancel test
 
     def poll(self):
         return self._rc
@@ -52,8 +52,8 @@ class FakePopen:
         if self.stdin is not None:
             self.stdin.flush()
             self.stdin.close()
-        # Wie echtes Popen: blockiert bis Prozessende (EOF) — der Drain-Thread
-        # der Base ruft communicate() schon beim Spawn.
+        # Like real Popen: blocks until the process ends (EOF) — the base's drain
+        # thread already calls communicate() at spawn.
         deadline = time.monotonic() + _FAKE_EXIT_TIMEOUT_S
         while self._rc is None and time.monotonic() < deadline:
             time.sleep(0.005)
@@ -126,7 +126,7 @@ def test_send_prompt_spawns_process_with_flags_and_stdin(monkeypatch):
     assert cap["proc"].cwd == "/tmp/wd"
     assert cap["proc"].stdin_buf.data == b"hello prompt"
     assert cap["proc"].stdin_buf.closed
-    assert cap["proc"].stdin is None  # send_prompt schließt stdin und setzt es auf None
+    assert cap["proc"].stdin is None  # send_prompt closes stdin and sets it to None
     assert be._sessions[sid]["proc"] is cap["proc"]
 
 
@@ -155,7 +155,7 @@ def test_poll_running_when_proc_not_started():
 def test_poll_running_while_process_alive():
     be = ClaudeCodeBackend("", "sonnet")
     sid = be.create_task("/tmp/wd", "t")
-    be._sessions[sid]["proc"] = FakePopen([])  # rc=None → läuft
+    be._sessions[sid]["proc"] = FakePopen([])  # rc=None → running
     assert be.poll(sid, "/tmp/wd")["status"] == "running"
 
 
@@ -212,8 +212,8 @@ def test_poll_failed_on_error_subtype():
 
 # ---------------------------------------------------------------- cancel
 def test_cancel_kills_process_group(monkeypatch):
-    """cancel() killt die ganze Prozessgruppe (SIGKILL via killpg), nicht nur
-    den direkten Child — sonst bleiben Enkelprozesse orphaned."""
+    """cancel() kills the whole process group (SIGKILL via killpg), not just
+    the direct child — otherwise grandchild processes remain orphaned."""
     import os
     import signal
 
@@ -231,7 +231,7 @@ def test_cancel_kills_process_group(monkeypatch):
 
 def test_cancel_unknown_session_is_noop():
     be = ClaudeCodeBackend("", "sonnet")
-    be.cancel("unbekannt", "/tmp/wd")  # keine Exception
+    be.cancel("unknown", "/tmp/wd")  # no exception
 
 
 # ---------------------------------------------------------------- agent.py-Dispatch
@@ -256,7 +256,7 @@ def test_agent_backend_opencode_requires_endpoint(monkeypatch):
 
 
 def test_poll_failed_json_with_nonzero_rc_reports_result():
-    """Exit ≠ 0 mit JSON-Ergebnis (z. B. Nutzungslimit): `result` statt roher JSON-Anfang (ADR 0035)."""
+    """Exit ≠ 0 with a JSON result (e.g. usage limit): `result` instead of the raw JSON start (ADR 0035)."""
     be = ClaudeCodeBackend("", "sonnet")
     sid = be.create_task("/tmp/wd", "t")
     p = FakePopen([])
@@ -271,7 +271,7 @@ def test_poll_failed_json_with_nonzero_rc_reports_result():
 
 
 def test_unhealthy_kind_is_environment():
-    assert ClaudeCodeBackend("", "sonnet").unhealthy_kind().value == "environment"  # CLI fehlt
+    assert ClaudeCodeBackend("", "sonnet").unhealthy_kind().value == "environment"  # CLI missing
 
 
 def test_build_cmd_default_allows_edits_and_bash():

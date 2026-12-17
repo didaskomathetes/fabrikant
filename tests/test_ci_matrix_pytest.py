@@ -1,4 +1,4 @@
-"""scripts/ci-matrix-pytest.py: Matrix aus dem Workflow lesen, betroffene Pakete wählen."""
+"""scripts/ci-matrix-pytest.py: read the matrix from the workflow, select affected packages."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def matrix(mod):
 
 def test_from_workflow_reads_entries_and_local_env(matrix):
     assert [e.test_home for e in matrix.entries][:2] == ["src/load_pipeline/user_docs", "src/load_pipeline/common"]
-    assert matrix.env == {"PYTHONPATH": ".:.."}  # GitHub-Expressions sind lokal nicht auflösbar
+    assert matrix.env == {"PYTHONPATH": ".:.."}  # GitHub expressions cannot be resolved locally
 
 
 def test_from_workflow_takes_env_of_the_step_that_runs_pytest(mod):
@@ -77,9 +77,9 @@ def test_from_workflow_rejects_missing_job_or_matrix(mod, workflow, message):
         ([], []),
         (["README.md", "infrastructure/main.tf"], []),
         (["src/mcp/server.py"], ["src/mcp/wrapper"]),
-        # Komponente = zwei Segmente: Load-Pipeline-Änderung trifft alle Load-Pipeline-Einträge
+        # Component = two segments: a load-pipeline change hits all load-pipeline entries
         (["src/load_pipeline/common/x.py"], ["src/load_pipeline/user_docs", "src/load_pipeline/common"]),
-        (["src/mcpx/a.py"], []),  # Präfix ohne Pfadgrenze ist keine Komponente
+        (["src/mcpx/a.py"], []),  # a prefix without a path boundary is not a component
     ],
 )
 def test_affected_by_component(matrix, changed, expected):
@@ -170,7 +170,7 @@ def test_run_entry_runs_pytest_in_test_home_with_env(mod, monkeypatch, tmp_path)
     assert mod.run_entry(mod.MatrixEntry("p", "src/p"), {"X": "1"}, tmp_path) is mod.Outcome.PASS
     cmd, kw = calls[1]
     assert cmd[1:3] == ["-m", "pytest"] and kw["cwd"] == tmp_path / "src/p" and kw["env"]["X"] == "1"
-    assert "--no-editable" in calls[0][0]  # ohne Coverage wie CI
+    assert "--no-editable" in calls[0][0]  # without coverage, like CI
     assert not any(a.startswith("--cov") for a in cmd)
 
 
@@ -185,14 +185,14 @@ def test_run_entry_with_coverage_syncs_editable_and_writes_xml(mod, monkeypatch,
     xml = tmp_path / "cov" / "coverage-0.xml"
     assert mod.run_entry(mod.MatrixEntry("p", "src/p/tests"), {}, tmp_path, xml) is mod.Outcome.PASS
     sync, install, pytest_cmd = calls
-    assert sync[:2] == ["uv", "sync"] and "--no-editable" not in sync  # Pfade auf die Quellen, nicht site-packages
+    assert sync[:2] == ["uv", "sync"] and "--no-editable" not in sync  # paths point at the sources, not site-packages
     assert install[:3] == ["uv", "pip", "install"] and install[-1] == mod.COV_PACKAGE
-    assert f"--cov={tmp_path / 'src/p'}" in pytest_cmd  # ganze Komponente, nicht nur test_home
+    assert f"--cov={tmp_path / 'src/p'}" in pytest_cmd  # whole component, not just test_home
     assert f"--cov-report=xml:{xml}" in pytest_cmd
 
 
 def test_main_all_with_cov_dir_runs_whole_matrix(mod, repo, monkeypatch, tmp_path):
-    (repo / "README.md").write_text("doc")  # nichts betroffen — --all läuft trotzdem alles
+    (repo / "README.md").write_text("doc")  # nothing affected — --all still runs everything
     seen = []
 
     def fake_run(entry, env, root, cov_xml=None):
@@ -207,7 +207,7 @@ def test_main_all_with_cov_dir_runs_whole_matrix(mod, repo, monkeypatch, tmp_pat
 
 
 def test_main_relative_cov_dir_is_made_absolute(mod, repo, monkeypatch, tmp_path):
-    """Regression: pytest läuft im test_home — ein relativer --cov-dir schrieb die XMLs dorthin."""
+    """Regression: pytest runs in the test_home — a relative --cov-dir wrote the XMLs there."""
     monkeypatch.chdir(tmp_path)
     seen = []
     monkeypatch.setattr(

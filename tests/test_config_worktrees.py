@@ -1,4 +1,4 @@
-"""config: Worktree-Wurzel außerhalb des Quell-Checkouts (ADR 0047, Nachtrag 2026-11-03)."""
+"""config: worktree root outside the source checkout (ADR 0047, addendum 2026-11-03)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def test_falls_back_to_local_state(tmp_path):
 
 
 def test_default_is_outside_the_checkout(tmp_path):
-    """Kern der Entscheidung: nicht unter FABRIKANT_HOME und nicht im Repo darüber (IDE-Index)."""
+    """Core of the decision: not under FABRIKANT_HOME and not in the repo above it (IDE index)."""
     repo = tmp_path / "repo"
     home = repo / "fabrikant"
     home.mkdir(parents=True)
@@ -46,8 +46,8 @@ def test_install_id_stable_and_distinct(tmp_path):
     b.mkdir(parents=True)
     first = config.install_id(a)
     again = config.install_id(a)
-    assert first == again  # stabil: zweiter Aufruf liefert dasselbe
-    assert first != config.install_id(b)  # gleicher Ordnername, andere Installation
+    assert first == again  # stable: a second call returns the same
+    assert first != config.install_id(b)  # same folder name, different installation
     assert first.startswith("fabrikant-")
 
 

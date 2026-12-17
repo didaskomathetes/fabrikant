@@ -18,7 +18,7 @@ from fabrikant.messages import en as messages_en
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
-    """Minimale gültige Spec schreiben."""
+    """Write a minimal valid spec."""
     root = root or projects_dir.parent / "proj"
     root.mkdir(parents=True, exist_ok=True)
     loops = loops or {"l": {"steps": [{"type": "shell", "cmd": "true"}]}}
@@ -55,7 +55,7 @@ def test_cmd_list_with_error(projects_dir, capsys):
 
 # ---------------------------------------------------------------- validate
 def _validate_args(specs=None, offline=False):
-    """argparse-Namespace wie `fabrikant validate` (main() setzt beide Attribute)."""
+    """argparse namespace like `fabrikant validate` (main() sets both attributes)."""
     return argparse.Namespace(specs=specs or [], offline=offline)
 
 
@@ -76,7 +76,7 @@ def test_cmd_validate_error(projects_dir, capsys):
 
 
 def test_cmd_validate_files_offline(tmp_path, capsys):
-    """CI-Modus: nur die übergebenen Specs, root muss nicht existieren."""
+    """CI mode: only the specs passed in, root need not exist."""
     spec = tmp_path / "ci.fabrikant.yaml"
     spec.write_text("name: ci\nroot: /nonexistent-xyz\nloops:\n  l:\n    steps:\n      - {type: shell, cmd: 'true'}\n")
     with pytest.raises(SystemExit) as e:
@@ -104,7 +104,7 @@ def _agent_spec(tmp_path, connection: str):
 
 
 def test_cmd_validate_warns_on_unknown_connection(tmp_path, capsys):
-    """Unbekannte `connection:` ist Host-Zustand → Warnung, kein Fehler-Exit (ADR 0052)."""
+    """An unknown `connection:` is host state → warning, no error exit (ADR 0052)."""
     with pytest.raises(SystemExit) as e:
         cli.main(["validate", str(_agent_spec(tmp_path, "ocx"))])
     assert e.value.code == 0
@@ -124,7 +124,7 @@ def test_cmd_validate_warns_on_unknown_keys(tmp_path, capsys):
 def test_cmd_validate_offline_skips_connection_check(tmp_path, capsys, monkeypatch):
     from fabrikant import connections
 
-    monkeypatch.setattr(connections, "unknown_references", lambda spec: pytest.fail("offline: keine Host-Prüfung"))
+    monkeypatch.setattr(connections, "unknown_references", lambda spec: pytest.fail("offline: no host check"))
     with pytest.raises(SystemExit) as e:
         cli.main(["validate", "--offline", str(_agent_spec(tmp_path, "ocx"))])
     assert e.value.code == 0
@@ -169,13 +169,13 @@ def test_cmd_run_pass(projects_dir, tmp_path, monkeypatch, capsys):
     assert "PASS" in capsys.readouterr().out
     assert calls[0][1]["held_scope"] == "p"
     free = cli.claim_run("p", "other")
-    assert free is not None, "Claim muss nach dem Run freigegeben sein"
+    assert free is not None, "claim must be released after the run"
     free.release()
 
 
 def test_cmd_run_rejects_busy_lock(projects_dir, tmp_path, monkeypatch, capsys):
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
-    lock = cli.claim_run("p", "other")  # repo-lose Spec → max_parallel 1 (ADR 0028)
+    lock = cli.claim_run("p", "other")  # spec without a repo → max_parallel 1 (ADR 0028)
     assert lock is not None
     try:
         with pytest.raises(SystemExit) as e:
@@ -199,7 +199,7 @@ def test_cmd_run_needs_approval(projects_dir, tmp_path, monkeypatch, capsys):
             "loop": "l",
             "id": "r1",
             "steps": [],
-            "approval": {"what": "was"},
+            "approval": {"what": "task"},
         },
     )
     with pytest.raises(SystemExit) as e:
@@ -220,13 +220,13 @@ def test_cmd_run_exception(projects_dir, tmp_path, monkeypatch, capsys):
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
 
     def _boom(*a, **k):
-        raise RuntimeError("kaputt")
+        raise RuntimeError("broken")
 
     monkeypatch.setattr(cli, "run_loop", _boom)
     with pytest.raises(SystemExit) as e:
         cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
     assert e.value.code == 1
-    assert "kaputt" in capsys.readouterr().out
+    assert "broken" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- runs
@@ -237,7 +237,7 @@ def test_cmd_runs(runs_dir, capsys):
     out = capsys.readouterr().out
     assert "r1" in out
     assert "r2" in out
-    # Fehlerklasse nur an gescheiterten Runs; Altbestand ohne Feld = unknown (ADR 0035)
+    # Error class only on failed runs; existing records without the field = unknown (ADR 0035)
     lines = {line.split()[0]: line for line in out.splitlines()}
     assert lines["r2"].endswith("[unknown]")
     assert "[" not in lines["r1"]
@@ -285,7 +285,7 @@ def test_resume_sync_approve(runs_dir, projects_dir, tmp_path, monkeypatch, caps
 
 
 def test_resume_sync_approve_with_pr_vars(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    """Der fortgesetzte Run blockiert seinen eigenen Claim nicht (ADR 0043)."""
+    """The resumed run does not block its own claim (ADR 0043)."""
     _write_spec(
         projects_dir, "p", root=tmp_path / "proj", loops={"approval": {"steps": [{"type": "shell", "cmd": "true"}]}}
     )
@@ -322,8 +322,8 @@ def test_cmd_approve_found(runs_dir, projects_dir, tmp_path, monkeypatch, capsys
 # ---------------------------------------------------------------- chat / alert / import
 def test_cmd_chat(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_chat", lambda msg, who=None: f"echo: {msg}")
-    cli.cmd_chat(type("A", (), {"message": ["hallo", "welt"]})())
-    assert "echo: hallo welt" in capsys.readouterr().out
+    cli.cmd_chat(type("A", (), {"message": ["hello", "world"]})())
+    assert "echo: hello world" in capsys.readouterr().out
 
 
 def test_cmd_alert(monkeypatch, capsys):
@@ -333,7 +333,7 @@ def test_cmd_alert(monkeypatch, capsys):
 
 
 def test_cmd_agent_env_scrubs_secrets(monkeypatch, capsys):
-    """ADR 0050: `fabrikant agent-env` druckt nur die Allowlist — keine Secrets."""
+    """ADR 0050: `fabrikant agent-env` prints only the allowlist — no secrets."""
     monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret")
     monkeypatch.setenv("PATH", "/usr/bin")
     monkeypatch.delenv("FABRIKANT_AGENT_ENV_EXTRA", raising=False)
@@ -416,7 +416,7 @@ def test_cmd_state_records_fallback_actor_without_a_username(no_username, monkey
 
 
 def test_main_chat_passes_cli_actor(monkeypatch, capsys):
-    """Chat-Befehle aus der CLI tragen den Aufrufer (cli:<os-user>) ins Audit (ADR 0030)."""
+    """Chat commands from the CLI carry the caller (cli:<os-user>) into the audit (ADR 0030)."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
     monkeypatch.setattr(cli, "_chat", lambda msg, who=None: seen.update(who=who) or "ok")
@@ -426,11 +426,11 @@ def test_main_chat_passes_cli_actor(monkeypatch, capsys):
 
 
 def test_main_chat_run_records_cli_actor(monkeypatch, capsys):
-    """Integration: `chat lauf` reicht den CLI-Actor bis zum Run-Start durch."""
+    """Integration: `chat lauf` passes the CLI actor through to the run start."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
     monkeypatch.setattr(
-        "fabrikant.chat._chat_start_run", lambda *a, actor=None, **k: seen.update(actor=actor) or "gestartet"
+        "fabrikant.chat._chat_start_run", lambda *a, actor=None, **k: seen.update(actor=actor) or "started"
     )
     monkeypatch.setattr("fabrikant.chat.load_projects", lambda: {"p": {"loops": {"l": {}}}})
     cli.main(["chat", "lauf", "p", "l"])
@@ -453,8 +453,8 @@ def test_print_steps_marks(capsys):
 
 
 def test_resume_sync_failed_resume_stays_decidable(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    """Resume scheitert vor dem Start (z. B. Spec defekt): Freigabe zurückgenommen, der Run
-    lässt sich erneut freigeben oder ablehnen."""
+    """Resume fails before the start (e.g. spec broken): approval revoked, the run
+    can be approved or rejected again."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
 
@@ -469,7 +469,7 @@ def test_resume_sync_failed_resume_stays_decidable(runs_dir, projects_dir, tmp_p
 
 
 def test_cmd_agent_env_skips_values_with_newlines(monkeypatch, capsys):
-    """Ein Zeilenumbruch im Wert würde EnvironmentFile/--env-file-Zeilen einschleusen."""
+    """A newline in the value would smuggle in EnvironmentFile/--env-file lines."""
     monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", "BAD,GOOD")
     monkeypatch.setenv("BAD", "x\nINJECTED=1")
     monkeypatch.setenv("GOOD", "ok")

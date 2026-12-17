@@ -1,4 +1,4 @@
-"""Backends: opencode serve (HTTP-API, 1.x und 2.x — Dual-Support)."""
+"""Backends: opencode serve (HTTP API, 1.x and 2.x — dual support)."""
 
 import base64
 import json
@@ -10,9 +10,9 @@ from helpers import http_error
 
 from fabrikant.backends.opencode import OpenCodeBackend, _default_permissions, _ServeApi
 
-# Test-only Dummy-Credentials (kein echtes Secret) — zentral gepflegt.
+# Test-only dummy credentials (no real secret) — maintained centrally.
 TEST_AUTH_USER = "fabrikant"
-TEST_AUTH_PASS = "geheim"
+TEST_AUTH_PASS = "secret"
 
 
 # ---------------------------------------------------------------- fakes
@@ -47,7 +47,7 @@ class _FakeUrlopen:
                 if isinstance(resp, Exception):
                     raise resp
                 return _FakeResp(*resp)
-        raise AssertionError(f"unroutet: {req.get_method()} {url}")
+        raise AssertionError(f"unrouted: {req.get_method()} {url}")
 
 
 def _install(monkeypatch, routes):
@@ -57,12 +57,12 @@ def _install(monkeypatch, routes):
 
 
 def _v1(routes):
-    """1.x-Server: /api/health → healthy, /api/info → 404."""
+    """1.x server: /api/health → healthy, /api/info → 404."""
     return [("GET", "/api/info", (404, {})), ("GET", "/api/health", (200, {"healthy": True})), *routes]
 
 
 def _v2(routes):
-    """2.x-Server: /api/info → version, /api/health → 404."""
+    """2.x server: /api/info → version, /api/health → 404."""
     return [("GET", "/api/health", (404, {})), ("GET", "/api/info", (200, {"version": "2.0.32"})), *routes]
 
 
@@ -110,10 +110,10 @@ def test_v1_create_session_raises_without_id(monkeypatch):
 def test_v1_send_prompt_uses_prompt_async_parts(monkeypatch):
     api = _ServeApi("http://srv:1", "1", None, "opencode")
     fake = _install(monkeypatch, [("POST", "/session/s1/prompt_async", (204, {}))])
-    api.send_prompt("s1", "hallo", "/tmp/wd")
+    api.send_prompt("s1", "hello", "/tmp/wd")
     c = fake.calls[0]
     assert c["url"] == "http://srv:1/session/s1/prompt_async?directory=/tmp/wd"
-    assert c["data"] == {"parts": [{"type": "text", "text": "hallo"}]}
+    assert c["data"] == {"parts": [{"type": "text", "text": "hello"}]}
 
 
 def test_v1_send_prompt_raises_on_error_status(monkeypatch):
@@ -150,7 +150,7 @@ def test_v2_create_session_maps_rules_location_and_unwraps_data(monkeypatch):
     sid = api.create_session("/tmp/wd", "t", {"providerID": "ollama", "id": "m"}, _default_permissions())
     assert sid == "ses_2"
     c = fake.calls[0]
-    assert c["url"] == "http://srv:1/api/session"  # kein ?directory=
+    assert c["url"] == "http://srv:1/api/session"  # no ?directory=
     assert c["data"]["location"] == {"directory": "/tmp/wd"}
     assert c["data"]["permissions"] == [
         {"action": "edit", "resource": "*", "effect": "allow"},
@@ -169,10 +169,10 @@ def test_v2_create_session_raises_without_id(monkeypatch):
 def test_v2_send_prompt_uses_text_body(monkeypatch):
     api = _ServeApi("http://srv:1", "2", None, "opencode")
     fake = _install(monkeypatch, [("POST", "/api/session/s2/prompt", (200, {"data": {}}))])
-    api.send_prompt("s2", "hallo", "/tmp/wd")
+    api.send_prompt("s2", "hello", "/tmp/wd")
     c = fake.calls[0]
     assert c["url"] == "http://srv:1/api/session/s2/prompt"
-    assert c["data"] == {"text": "hallo"}
+    assert c["data"] == {"text": "hello"}
 
 
 def test_v2_send_prompt_raises_on_error_status(monkeypatch):
@@ -184,11 +184,11 @@ def test_v2_send_prompt_raises_on_error_status(monkeypatch):
 
 def test_v2_fetch_messages_follows_cursor_and_normalizes(monkeypatch):
     api = _ServeApi("http://srv:1", "2", None, "opencode")
-    # 2.x-Seiten sind NEUESTE-ZUERST: page1 (ohne Cursor) = neueste Batch,
-    # page2 (via cursor) = ältere Batch. created-Werte entsprechend.
+    # 2.x pages are NEWEST FIRST: page1 (without cursor) = newest batch,
+    # page2 (via cursor) = older batch. created values accordingly.
     page1 = {
         "data": [
-            {"type": "user", "payload": {"text": "hi"}},  # wird gefiltert
+            {"type": "user", "payload": {"text": "hi"}},  # is filtered out
             {
                 "type": "assistant",
                 "time": {"created": 200},
@@ -210,7 +210,7 @@ def test_v2_fetch_messages_follows_cursor_and_normalizes(monkeypatch):
                 "finish": "stop",
                 "tokens": {"input": 7, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 "cost": 0.01,
-                "content": [{"type": "text", "text": "fertig"}],
+                "content": [{"type": "text", "text": "done"}],
             }
         ],
         "cursor": {"previous": "c2", "next": None},
@@ -223,16 +223,16 @@ def test_v2_fetch_messages_follows_cursor_and_normalizes(monkeypatch):
         ],
     )
     msgs = api.fetch_messages("s2", "/tmp/wd")
-    assert len(msgs) == 2  # user-Message gefiltert
-    # Umgekehrt → älteste-zuerst: page2 (created=100) zuerst, page1 (200) zuletzt.
+    assert len(msgs) == 2  # user message filtered out
+    # Reversed → oldest first: page2 (created=100) first, page1 (200) last.
     assert msgs[0]["info"]["finish"] == "stop"
-    assert msgs[0]["parts"][0] == {"type": "text", "text": "fertig"}
+    assert msgs[0]["parts"][0] == {"type": "text", "text": "done"}
     assert msgs[1]["info"]["finish"] == "tool-calls"
     tool = msgs[1]["parts"][0]
     assert tool["type"] == "tool"
     assert json.loads(tool["text"])["name"] == "bash"
     assert tool["state"]["status"] == "completed"
-    assert len(fake.calls) == 2  # Cursor gefolgt
+    assert len(fake.calls) == 2  # cursor followed
 
 
 def test_v2_abort_posts_interrupt(monkeypatch):
@@ -265,8 +265,8 @@ def test_normalize_v2_maps_flat_message_to_envelope():
         "cost": 0.5,
         "error": {"type": "x", "message": "boom"},
         "content": [
-            {"type": "text", "text": "hallo"},
-            {"type": "reasoning", "text": "denken"},  # wird ignoriert
+            {"type": "text", "text": "hello"},
+            {"type": "reasoning", "text": "thinking"},  # is ignored
             {"type": "tool", "name": "write", "state": {"status": "error", "input": {}}},
         ],
     }
@@ -284,7 +284,7 @@ def test_normalize_v2_maps_flat_message_to_envelope():
     assert json.loads(n["parts"][1]["text"])["name"] == "write"
 
 
-# ---------------------------------------------------------------- Versions-Erkennung
+# ---------------------------------------------------------------- version detection
 def test_detect_v2_server(monkeypatch):
     be = _be(monkeypatch, _v2([]))
     assert be._detect().version == "2"
@@ -319,7 +319,7 @@ def test_require_api_raises_with_password_hint(monkeypatch):
 
 
 def test_v2_without_password_is_unhealthy(monkeypatch):
-    # 2.x-Server mit (auto-generiertem) Passwort, fabrikant kennt es nicht → 401
+    # 2.x server with an (auto-generated) password, fabrikant does not know it → 401
     be = _be(monkeypatch, [("GET", "/api/info", (401, {})), ("GET", "/api/health", (404, {}))])
     assert be.health() is False
 
@@ -331,8 +331,8 @@ def test_diagnose_healthy_is_none(monkeypatch):
 
 
 def test_diagnose_unreachable_mentions_default_port(monkeypatch):
-    # Regression (Port-Mismatch 2026-10-18): Server lief auf 4096, Config
-    # zeigte auf 8945 — die Diagnose muss den Default-Port nennen.
+    # Regression (port mismatch 2026-10-18): server ran on 4096, config
+    # pointed at 8945 — the diagnosis must name the default port.
     be = _be(
         monkeypatch,
         [("GET", "/api/info", ConnectionRefusedError("down")), ("GET", "/api/health", ConnectionRefusedError("down"))],
@@ -344,7 +344,7 @@ def test_diagnose_unreachable_mentions_default_port(monkeypatch):
 
 
 def test_diagnose_401_mentions_password(monkeypatch):
-    # Echter urlopen wirft bei 401 HTTPError (der Fake tut das hier gleich).
+    # Real urlopen raises HTTPError on 401 (the fake does the same here).
     be = _be(
         monkeypatch,
         [
@@ -395,7 +395,7 @@ def test_no_variant_keeps_model_ref_unchanged(step):
     [
         ("ollama/llama3.2:3b", {"providerID": "ollama", "id": "llama3.2:3b"}),
         ("anthropic/claude-x", {"providerID": "anthropic", "id": "claude-x"}),
-        ("llama3.2:3b", {"providerID": "ollama", "id": "llama3.2:3b"}),  # Default-Provider
+        ("llama3.2:3b", {"providerID": "ollama", "id": "llama3.2:3b"}),  # default provider
     ],
 )
 def test_model_parsing(model, expected):
@@ -414,7 +414,7 @@ def test_create_task_v2_custom_permissions(monkeypatch):
     assert be.create_task("/tmp/wd", "t", perms) == "ses_2"
 
 
-# ---------------------------------------------------------------- poll (gemeinsame Logik)
+# ---------------------------------------------------------------- poll (shared logic)
 def _v1_msg(role="assistant", finish=None, parts=None, tokens=None, cost: float = 0, error=None, created=None):
     info = {"role": role, "tokens": tokens or {}, "cost": cost, "finish": finish, "error": error}
     if created is not None:
@@ -436,23 +436,23 @@ def test_poll_no_messages_is_running(monkeypatch):
 
 
 def test_poll_running_while_finish_none(monkeypatch):
-    r = _poll_v1(monkeypatch, [_v1_msg(finish=None, parts=[{"type": "text", "text": "denke…"}], created=1e12)])
+    r = _poll_v1(monkeypatch, [_v1_msg(finish=None, parts=[{"type": "text", "text": "thinking…"}], created=1e12)])
     assert r["status"] == "running"
-    assert r["text"] == "denke…"
+    assert r["text"] == "thinking…"
 
 
 def test_poll_stale_when_no_parts_and_old(monkeypatch):
-    old = 1_000_000_000  # weit in der Vergangenheit
+    old = 1_000_000_000  # far in the past
     r = _poll_v1(monkeypatch, [_v1_msg(finish=None, parts=[], created=old)], stale_after=1)
     assert r["status"] == "failed"
     assert "inaktiv" in r["text"]
-    # Hängendes Modell = transient → Agent-Step darf die Session neu starten (ADR 0035).
+    # Hanging model = transient → the agent step may restart the session (ADR 0035).
     assert r["retryable"] is True
 
 
 def test_poll_not_stale_when_stale_after_zero(monkeypatch):
     """ADR 0081: `stale_after: 0` is the explicit opt-out — an old message must not fail as stale."""
-    old = 1_000_000_000  # weit in der Vergangenheit
+    old = 1_000_000_000  # far in the past
     r = _poll_v1(monkeypatch, [_v1_msg(finish=None, parts=[], created=old)], stale_after=0)
     assert r["status"] == "running"
     assert r.get("retryable") is not True
@@ -464,9 +464,9 @@ def test_poll_running_on_tool_calls_finish(monkeypatch):
 
 
 def test_poll_done_with_final_text(monkeypatch):
-    r = _poll_v1(monkeypatch, [_v1_msg(finish="stop", parts=[{"type": "text", "text": "alles klar"}])])
+    r = _poll_v1(monkeypatch, [_v1_msg(finish="stop", parts=[{"type": "text", "text": "all clear"}])])
     assert r["status"] == "done"
-    assert r["text"] == "alles klar"
+    assert r["text"] == "all clear"
 
 
 def test_poll_done_with_completed_tool(monkeypatch):
@@ -477,8 +477,8 @@ def test_poll_done_with_completed_tool(monkeypatch):
 
 
 def test_poll_carries_tool_calls_step_finishes_and_model_calls(monkeypatch):
-    """Trace per Run erklärbar: Tool-Calls mit Argumenten/Startzeit/Ergebnisgröße, je Modellaufruf
-    die Kontext-Tokens (`step_finish`) und die Anzahl der Aufrufe (Cache-Anteil lesbar)."""
+    """Trace explainable per run: tool calls with arguments/start time/result size, per model call
+    the context tokens (`step_finish`) and the number of calls (cache share readable)."""
     tool_part = {
         "type": "tool",
         "text": json.dumps({"name": "bash"}),
@@ -486,25 +486,23 @@ def test_poll_carries_tool_calls_step_finishes_and_model_calls(monkeypatch):
     }
     msgs = [
         _v1_msg(finish="tool-calls", parts=[tool_part], tokens={"input": 100}, cost=0.1),
-        _v1_msg(
-            finish="stop", parts=[tool_part, {"type": "text", "text": "fertig"}], tokens={"input": 200, "output": 9}
-        ),
+        _v1_msg(finish="stop", parts=[tool_part, {"type": "text", "text": "done"}], tokens={"input": 200, "output": 9}),
     ]
     r = _poll_v1(monkeypatch, msgs)
-    assert r["status"] == "done" and r["text"] == "fertig"
+    assert r["status"] == "done" and r["text"] == "done"
     call = r["tool_calls"][0]
     assert call["tool"] == "bash" and call["input"] == {"command": "ls -la"}
     assert call["output_chars"] == 50 and call["ts"] == "1970-01-01T00:00:00+00:00"
     assert r["model_calls"] == 2
     assert [s["tokens"]["input"] for s in r["step_finishes"]] == [100, 200]
-    # Ohne Nachrichten: leere Trace-Felder (Running-Pfad).
+    # Without messages: empty trace fields (running path).
     r0 = _poll_v1(monkeypatch, [])
     assert r0["tool_calls"] == [] and r0["step_finishes"] == [] and r0["model_calls"] == 0
 
 
 def test_poll_failed_on_tool_error_with_text(monkeypatch):
     parts = [{"type": "tool", "text": json.dumps({"name": "bash"}), "state": {"status": "error"}}]
-    r = _poll_v1(monkeypatch, [_v1_msg(finish="stop", parts=parts + [{"type": "text", "text": "hat geklappt"}])])
+    r = _poll_v1(monkeypatch, [_v1_msg(finish="stop", parts=parts + [{"type": "text", "text": "worked"}])])
     assert r["status"] == "failed"
     assert "unreliable" in r["text"]
 
@@ -545,7 +543,7 @@ def test_poll_aggregates_tokens_cost_tools_across_messages(monkeypatch):
 
 
 def test_poll_v2_normalized_messages_done(monkeypatch):
-    # 2.x-Flach-Message (via Cursor-Page) → done über normalisierte Envelope
+    # 2.x flat message (via cursor page) → done via normalized envelope
     be = _be(
         monkeypatch,
         _v2(
@@ -568,7 +566,7 @@ def test_poll_v2_normalized_messages_done(monkeypatch):
                                         "cache": {"read": 0, "write": 0},
                                     },
                                     "cost": 0,
-                                    "content": [{"type": "text", "text": "v2 fertig"}],
+                                    "content": [{"type": "text", "text": "v2 done"}],
                                 }
                             ],
                             "cursor": {"previous": None, "next": None},
@@ -580,15 +578,15 @@ def test_poll_v2_normalized_messages_done(monkeypatch):
     )
     r = be.poll("s2", "/tmp/wd")
     assert r["status"] == "done"
-    assert r["text"] == "v2 fertig"
+    assert r["text"] == "v2 done"
     assert r["tokens"] == {"input": 3, "output": 1, "cache_read": 0, "cache_write": 0}
 
 
 def test_poll_v2_newest_first_api_order_is_done_not_running(monkeypatch):
-    # Regression (Issue #50): 2.x liefert die Messages neueste-zuerst. Ohne
-    # Umkehr in fetch_messages() würde poll() die ÄLTESTE Assistant-Message
-    # (finish=tool-calls) als "letzte" lesen → ewig "running" → Step-Timeout,
-    # obwohl die Session längst mit finish=stop + Final-Text fertig war.
+    # Regression (Issue #50): 2.x delivers messages newest first. Without
+    # reversing in fetch_messages(), poll() would read the OLDEST assistant message
+    # (finish=tool-calls) as the "last" one → forever "running" → step timeout,
+    # although the session was long finished with finish=stop + final text.
     be = _be(
         monkeypatch,
         _v2(
@@ -599,7 +597,7 @@ def test_poll_v2_newest_first_api_order_is_done_not_running(monkeypatch):
                     (
                         200,
                         {
-                            # Seite ist neueste-zuerst sortiert:
+                            # page is sorted newest first:
                             "data": [
                                 {
                                     "type": "assistant",
@@ -612,7 +610,7 @@ def test_poll_v2_newest_first_api_order_is_done_not_running(monkeypatch):
                                         "cache": {"read": 0, "write": 0},
                                     },
                                     "cost": 0,
-                                    "content": [{"type": "text", "text": "nichts zu tun — keine neuen Kommentare"}],
+                                    "content": [{"type": "text", "text": "nothing to do — no new comments"}],
                                 },
                                 {
                                     "type": "assistant",
@@ -639,22 +637,22 @@ def test_poll_v2_newest_first_api_order_is_done_not_running(monkeypatch):
     )
     r = be.poll("s2", "/tmp/wd")
     assert r["status"] == "done"
-    assert r["text"] == "nichts zu tun — keine neuen Kommentare"
+    assert r["text"] == "nothing to do — no new comments"
     assert r["tools"] == ["shell"]
 
 
 # ---------------------------------------------------------------- cancel
 def test_cancel_v2_posts_interrupt(monkeypatch):
     be = _be(monkeypatch, _v2([("POST", "/api/session/s2/interrupt", (200, {}))]))
-    be.cancel("s2", "/tmp/wd")  # keine Exception
+    be.cancel("s2", "/tmp/wd")  # no exception
 
 
 def test_cancel_suppresses_errors(monkeypatch):
     be = _be(monkeypatch, _v2([("POST", "/api/session/s2/interrupt", ConnectionRefusedError("down"))]))
-    be.cancel("s2", "/tmp/wd")  # keine Exception
+    be.cancel("s2", "/tmp/wd")  # no exception
 
 
-# ---------------------------------------------------------------- Fehlerklasse (ADR 0035)
+# ---------------------------------------------------------------- failure kind (ADR 0035)
 def test_unhealthy_kind_unreachable_is_transient(monkeypatch):
     err = urllib.error.URLError("refused")
     be = _be(monkeypatch, [("GET", "/api/info", err), ("GET", "/api/health", err)])

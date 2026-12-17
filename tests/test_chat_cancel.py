@@ -1,4 +1,4 @@
-"""Chat-Abbruch: In-Flight-Registry + cancellable LLM-Read."""
+"""Chat cancellation: in-flight registry + cancellable LLM read."""
 
 import threading
 
@@ -10,7 +10,7 @@ from fabrikant import chat, llm
 
 @pytest.fixture
 def clean_llm(monkeypatch, tmp_path):
-    """Isoliert LLM-Env + Persistenz; konfiguriert einen Dummy-Provider."""
+    """Isolates the LLM env + persistence; configures a dummy provider."""
     import os
 
     for k in list(os.environ):
@@ -29,7 +29,7 @@ def clean_llm(monkeypatch, tmp_path):
 def test_register_is_idempotent():
     ev1 = chat._register_chat("r1")
     ev2 = chat._register_chat("r1")
-    assert ev1 is ev2  # gleiches Event, nicht neu angelegt
+    assert ev1 is ev2  # same event, not created anew
     chat._finish_chat("r1")
 
 
@@ -48,20 +48,20 @@ def test_cancel_unknown_returns_false():
 def test_finish_removes_entry():
     chat._register_chat("r3")
     chat._finish_chat("r3")
-    assert chat._cancel_chat("r3") is False  # weg
+    assert chat._cancel_chat("r3") is False  # gone
 
 
 def test_llm_chat_presets_cancel_returns_aborted(clean_llm):
     ev = threading.Event()
-    ev.set()  # vor dem Call abgebrochen → kein Netzwerk-Call
+    ev.set()  # cancelled before the call → no network call
     assert chat._llm_chat("hi", ev, "r4") == "⊘ abgebrochen"
 
 
 def test_llm_chat_no_cancel_no_event(clean_llm, monkeypatch):
-    # Ohne Cancel-Event: urlopen wird aufgerufen (hier auf unerreichen Port → Fehler-String)
+    # Without a cancel event: urlopen is called (here on an unreachable port → error string)
     res = chat._llm_chat("hi", None, "r5")
     assert res is not None
-    assert res.startswith("✖")  # Verbindung fehlgeschlagen, aber kein 'abgebrochen'
+    assert res.startswith("✖")  # connection failed, but not 'cancelled'
 
 
 def _fake_urlopen(payload):
@@ -120,7 +120,7 @@ def test_llm_chat_separates_reasoning(clean_llm, monkeypatch, tmp_path, projects
                 "choices": [
                     {
                         "message": {
-                            "content": f"<think>private chain</think>Hier:\n```yaml\n{spec_yaml}```",
+                            "content": f"<think>private chain</think>Here:\n```yaml\n{spec_yaml}```",
                             "reasoning_content": "hidden reasoning",
                         },
                         "finish_reason": "stop",
@@ -129,7 +129,7 @@ def test_llm_chat_separates_reasoning(clean_llm, monkeypatch, tmp_path, projects
             }
         ),
     )
-    res = not_none(chat._llm_chat("ändere die spec", None, "r11"))
+    res = not_none(chat._llm_chat("change the spec", None, "r11"))
     assert "private chain" not in res
     assert "hidden reasoning" not in res
-    assert res.startswith("Hier:")
+    assert res.startswith("Here:")

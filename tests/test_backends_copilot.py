@@ -18,11 +18,11 @@ _FAKE_EXIT_TIMEOUT_S = 2.0
 
 
 class FakeStdin:
-    """Bytes-Buffer; close() markiert closed, flush() nach close → ValueError.
+    """Bytes buffer; close() marks closed, flush() after close → ValueError.
 
-    Modelliert `subprocess.Popen`: `communicate()` flusht den (ggf. schon
-    geschlossenen) stdin-Stream — genau das, was in Produktion
-    `ValueError: flush of closed file` ausgelöst hat."""
+    Models `subprocess.Popen`: `communicate()` flushes the (possibly already
+    closed) stdin stream — exactly what triggered
+    `ValueError: flush of closed file` in production."""
 
     def __init__(self):
         self.buf = io.BytesIO()
@@ -55,7 +55,7 @@ class FakePopen:
         self._err = b""
         self.killed = False
         self.stdin = FakeStdin()
-        self.stdin_buf = self.stdin  # stabiler Zugriff, auch nach send_prompt (stdin→None)
+        self.stdin_buf = self.stdin  # stable access, even after send_prompt (stdin→None)
 
     def poll(self):
         return self.returncode
@@ -64,8 +64,8 @@ class FakePopen:
         if self.stdin is not None:
             self.stdin.flush()
             self.stdin.close()
-        # Wie echtes Popen: blockiert bis Prozessende (EOF) — der Drain-Thread
-        # der Base ruft communicate() schon beim Spawn.
+        # Like real Popen: blocks until the process ends (EOF) — the base's drain
+        # thread already calls communicate() at spawn.
         deadline = time.monotonic() + _FAKE_EXIT_TIMEOUT_S
         while self.returncode is None and time.monotonic() < deadline:
             time.sleep(0.005)
@@ -76,7 +76,7 @@ class FakePopen:
 
 
 def _mk(tmp_path, monkeypatch):
-    """copilot-CLI-Stub auf PATH + FakePopen; → (popen-calls)."""
+    """copilot CLI stub on PATH + FakePopen; → (popen calls)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     exe = bin_dir / "copilot"
@@ -141,7 +141,7 @@ def test_send_prompt_spawns_with_default_flags_and_stdin(monkeypatch):
     assert "--model" not in cmd
     assert cap["proc"].cwd == "/tmp/wd"
     assert cap["proc"].stdin_buf.getvalue() == b"hello prompt"
-    assert cap["proc"].stdin is None  # send_prompt schließt stdin und setzt es auf None
+    assert cap["proc"].stdin is None  # send_prompt closes stdin and sets it to None
     assert be._sessions[sid]["proc"] is cap["proc"]
 
 
@@ -230,8 +230,8 @@ def test_extract_result_prefers_result_over_text():
 
 
 def test_extract_result_from_copilot_assistant_message_data():
-    """Echtes Copilot-CLI-Schema (1.0.98): Antwort in `assistant.message` →
-    `data.content`; die `result`-Zeile hat nur exitCode/usage (KEIN Text)."""
+    """Real Copilot CLI schema (1.0.98): answer in `assistant.message` →
+    `data.content`; the `result` line has only exitCode/usage (NO text)."""
     out = (
         '{"type":"assistant.message_delta","data":{"deltaContent":"all "}}\n'
         '{"type":"assistant.message","data":{"content":"all good","model":"claude-sonnet-5.5"}}\n'
@@ -241,7 +241,7 @@ def test_extract_result_from_copilot_assistant_message_data():
 
 
 def test_extract_result_from_deltas_when_no_final_message():
-    """Nur Streaming-Deltas (keine finale assistant.message) → akkumulierte Deltas."""
+    """Only streaming deltas (no final assistant.message) → accumulated deltas."""
     out = (
         '{"type":"assistant.message_delta","data":{"deltaContent":"hel"}}\n'
         '{"type":"assistant.message_delta","data":{"deltaContent":"lo"}}\n'
@@ -250,25 +250,25 @@ def test_extract_result_from_deltas_when_no_final_message():
 
 
 def test_extract_result_skips_non_dict_json_lines():
-    """Gültiges JSON, das KEIN Objekt ist (Array/Number/String) wird übersprungen,
-    nicht gecrasht — die eigentliche Antwort wird trotzdem extrahiert."""
+    """Valid JSON that is NOT an object (array/number/string) is skipped,
+    not crashed on — the actual answer is still extracted."""
     out = '[1, 2, 3]\n42\n"just a string"\n{"type":"assistant.message","data":{"content":"real answer"}}\n'
     assert CopilotBackend._extract_result(out) == ("real answer", True)
 
 
 def test_extract_result_mixed_stream_uses_json_not_raw_fallback():
-    """Gemischter Stream (teils parsierbare, teils kaputte Zeilen):
-    `parsed_json` wird gesetzt, sobald EINE Zeile als JSON geparst wird →
-    der rohe-stdout-Fallback wird NICHT gewählt. Ohne finale Antwort ist
-    das Ergebnis `("", False)` — nicht der rohe Stream-Text."""
-    out = 'kein json, nur Text\n{"type":"assistant.turn_start","data":{"turnId":"0"}}\n{"kaputt": \n'
+    """Mixed stream (some parseable, some broken lines):
+    `parsed_json` is set as soon as ONE line parses as JSON →
+    the raw-stdout fallback is NOT chosen. Without a final answer the
+    result is `("", False)` — not the raw stream text."""
+    out = 'no json, just text\n{"type":"assistant.turn_start","data":{"turnId":"0"}}\n{"broken": \n'
     assert CopilotBackend._extract_result(out) == ("", False)
 
 
 def test_extract_result_no_final_answer_in_jsonl_is_not_found():
-    """Regression (review-pr 2026-10-18): JSONL-Stream OHNE finale Antwort
-    (nur turn_start/model.call_start/leere Deltas) → found=False, damit
-    `_parse` den Run als failed markiert statt als 'pass' mit leerem Output."""
+    """Regression (review-pr 2026-10-18): JSONL stream WITHOUT a final answer
+    (only turn_start/model.call_start/empty deltas) → found=False, so
+    `_parse` marks the run as failed instead of 'pass' with empty output."""
     out = (
         '{"type":"user.message","data":{"content":"prompt"}}\n'
         '{"type":"assistant.turn_start","data":{"turnId":"0"}}\n'
@@ -279,42 +279,42 @@ def test_extract_result_no_final_answer_in_jsonl_is_not_found():
 
 
 def test_extract_result_empty_deltas_only_is_not_found():
-    """Nur LEERE Deltas (Model-Call lief an, Antwort kam nie) → found=False."""
+    """Only EMPTY deltas (model call started, answer never arrived) → found=False."""
     out = '{"type":"assistant.message_delta","data":{"deltaContent":""}}\n'
     assert CopilotBackend._extract_result(out) == ("", False)
 
 
 def test_extract_result_truncated_stream_without_result_event_is_not_found():
-    """Regression (review-pr 2026-10-18, Fall 2): JSONL-Stream wird beim
-    Shutdown ABGESCHNITTEN (CLI stdout-Dispose-Timeout) — Session-Events und
-    ein Zwischen-Turn (Plan-Text) sind da, aber das terminierende `result`-
-    Event fehlt → found=False, damit `_parse` den Run als failed (retryable)
-    markiert statt als 'pass' mit dem Plan-Text als 'Antwort'."""
+    """Regression (review-pr 2026-10-18, case 2): JSONL stream is TRUNCATED on
+    shutdown (CLI stdout-dispose timeout) — session events and an intermediate
+    turn (plan text) are there, but the terminating `result` event is missing
+    → found=False, so `_parse` marks the run as failed (retryable) instead of
+    'pass' with the plan text as the 'answer'."""
     out = (
         '{"type":"session.start","data":{"sessionId":"x"}}\n'
         '{"type":"assistant.turn_start","data":{"turnId":"0"}}\n'
-        '{"type":"assistant.message","data":{"content":"Plan: State-Datei lesen und PRs auflisten"}}\n'
+        '{"type":"assistant.message","data":{"content":"Plan: read state file and list PRs"}}\n'
         '{"type":"tool.execution_start","data":{"toolName":"bash"}}\n'
     )
     assert CopilotBackend._extract_result(out) == ("", False)
 
 
 def test_extract_result_complete_stream_with_result_event():
-    """Vollständiger Stream (result-Event vorhanden) → finale assistant.message
-    wird extrahiert, auch wenn davor Zwischen-Turns mit Text waren."""
+    """Complete stream (result event present) → the final assistant.message
+    is extracted, even if intermediate turns with text preceded it."""
     out = (
         '{"type":"session.start","data":{"sessionId":"x"}}\n'
         '{"type":"assistant.turn_start","data":{"turnId":"0"}}\n'
-        '{"type":"assistant.message","data":{"content":"Zwischenstand"}}\n'
-        '{"type":"assistant.message","data":{"content":"nichts zu tun — keine offene fabrikant-PR"}}\n'
+        '{"type":"assistant.message","data":{"content":"intermediate status"}}\n'
+        '{"type":"assistant.message","data":{"content":"nothing to do — no open fabrikant PR"}}\n'
         '{"type":"result","exitCode":0,"usage":{}}\n'
     )
-    assert CopilotBackend._extract_result(out) == ("nichts zu tun — keine offene fabrikant-PR", True)
+    assert CopilotBackend._extract_result(out) == ("nothing to do — no open fabrikant PR", True)
 
 
 def test_poll_failed_when_stream_truncated_without_result_event():
-    """exit 0 + abgeschnittener JSONL-Stream (Zwischen-Turn-Text, kein
-    result-Event) → 'failed' + retryable (statt 'done' mit Plan-Text)."""
+    """exit 0 + truncated JSONL stream (intermediate-turn text, no
+    result event) → 'failed' + retryable (instead of 'done' with plan text)."""
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")
     p = FakePopen([])
@@ -322,7 +322,7 @@ def test_poll_failed_when_stream_truncated_without_result_event():
     p._out = (
         b'{"type":"session.start","data":{"sessionId":"x"}}\n'
         b'{"type":"assistant.turn_start","data":{"turnId":"0"}}\n'
-        b'{"type":"assistant.message","data":{"content":"Plan: PRs auflisten"}}\n'
+        b'{"type":"assistant.message","data":{"content":"Plan: list PRs"}}\n'
     )
     be._sessions[sid]["proc"] = p
     r = be.poll(sid, "/tmp/wd")
@@ -348,7 +348,7 @@ def test_poll_running_when_proc_not_started():
 def test_poll_running_while_process_alive():
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")
-    be._sessions[sid]["proc"] = FakePopen([])  # rc=None → läuft
+    be._sessions[sid]["proc"] = FakePopen([])  # rc=None → running
     assert be.poll(sid, "/tmp/wd")["status"] == "running"
 
 
@@ -357,7 +357,7 @@ def test_poll_stale_when_running_too_long(monkeypatch):
     sid = be.create_task("/tmp/wd", "t")
     p = FakePopen([])
     be._sessions[sid]["proc"] = p
-    be._sessions[sid]["started"] = 0  # weit in der Vergangenheit
+    be._sessions[sid]["started"] = 0  # far in the past
     r = be.poll(sid, "/tmp/wd")
     assert r["status"] == "failed"
     assert "inaktiv" in r["text"]
@@ -391,8 +391,8 @@ def test_poll_done_with_plain_text_fallback():
 
 
 def test_poll_failed_when_rc_zero_but_no_final_answer():
-    """Regression (review-pr 2026-10-18): exit 0 + JSONL ohne finale Antwort
-    → 'failed' (nicht 'done'), damit der Run fehlschlägt und alertet."""
+    """Regression (review-pr 2026-10-18): exit 0 + JSONL without a final answer
+    → 'failed' (not 'done'), so the run fails and alerts."""
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")
     p = FakePopen([])
@@ -406,7 +406,7 @@ def test_poll_failed_when_rc_zero_but_no_final_answer():
     r = be.poll(sid, "/tmp/wd")
     assert r["status"] == "failed"
     assert "ohne finale Antwort" in r["text"]
-    # Transient (API-Ausfall) → der Agent-Step darf die Session neu starten.
+    # Transient (API outage) → the agent step may restart the session.
     assert r["retryable"] is True
 
 
@@ -436,7 +436,7 @@ def test_poll_failed_on_nonzero_rc_uses_stdout_when_no_stderr():
 
 # ---------------------------------------------------------------- _session_error_reason
 def test_session_error_reason_from_quota_event():
-    """Quota-Fehler (HTTP 402): `type` + `message` aus dem `session.error`-Event."""
+    """Quota error (HTTP 402): `type` + `message` from the `session.error` event."""
     out = (
         '{"type":"session.start","data":{"sessionId":"x"}}\n'
         '{"type":"session.error","data":{"type":"quota","message":"monthly quota exceeded (HTTP 402)"}}\n'
@@ -445,40 +445,40 @@ def test_session_error_reason_from_quota_event():
 
 
 def test_session_error_reason_from_code_and_error_field():
-    """Fehlerart in `code`, Beschreibung in `error` (andere Schema-Variante)."""
+    """Error kind in `code`, description in `error` (other schema variant)."""
     out = '{"type":"session.error","data":{"code":"402","error":"payment required"}}\n'
     assert CopilotBackend._session_error_reason(out) == "session.error: 402 — payment required"
 
 
 def test_session_error_reason_type_only():
-    """Nur Fehlerart, keine Beschreibung → nur die Art."""
+    """Only the error kind, no description → only the kind."""
     out = '{"type":"session.error","data":{"type":"quota"}}\n'
     assert CopilotBackend._session_error_reason(out) == "session.error: quota"
 
 
 def test_session_error_reason_empty_without_event():
-    """Kein `session.error`-Event → leer (der Aufrufer fällt auf stderr/stdout zurück)."""
+    """No `session.error` event → empty (the caller falls back to stderr/stdout)."""
     out = '{"type":"session.start","data":{"sessionId":"x"}}\n{"type":"result","exitCode":1}\n'
     assert CopilotBackend._session_error_reason(out) == ""
     assert CopilotBackend._session_error_reason("") == ""
 
 
 def test_session_error_reason_ignores_broken_and_non_dict_lines():
-    """Kaputte/nicht-Objekt-JSON-Zeilen werden übersprungen, das Event dahinter gefunden."""
-    out = 'kein json\n[1, 2]\n42\n{"type":"session.error","data":{"type":"quota","message":"limit"}}\n'
+    """Broken/non-object JSON lines are skipped, the event behind them is found."""
+    out = 'no json\n[1, 2]\n42\n{"type":"session.error","data":{"type":"quota","message":"limit"}}\n'
     assert CopilotBackend._session_error_reason(out) == "session.error: quota — limit"
 
 
 def test_session_error_reason_ignores_non_dict_data():
-    """`data` ohne nützliche Felder (z. B. String) → kein Crash, nur der Event-Typ."""
+    """`data` without useful fields (e.g. a string) → no crash, only the event type."""
     out = '{"type":"session.error","data":"quota"}\n'
     assert CopilotBackend._session_error_reason(out) == "session.error"
 
 
-# ---------------------------------------------------------------- _parse: session.error im Fehler
+# ---------------------------------------------------------------- _parse: session.error in the error
 def test_poll_failed_includes_session_error_reason():
-    """Exit ≠ 0 + `session.error` (Quota) → der Grund landet in der Fehlermeldung,
-    voran dem stderr/stdout-Kontext."""
+    """Exit ≠ 0 + `session.error` (quota) → the reason lands in the error message,
+    ahead of the stderr/stdout context."""
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")
     p = FakePopen([])
@@ -493,13 +493,13 @@ def test_poll_failed_includes_session_error_reason():
     assert r["status"] == "failed"
     assert "session.error: quota" in r["text"]
     assert "monthly quota exceeded (HTTP 402)" in r["text"]
-    # Der Grund steht vor dem Kontext.
+    # The reason comes before the context.
     assert r["text"].index("session.error: quota") < r["text"].index("copilot exited with code 1")
 
 
 def test_poll_failed_without_session_error_uses_stderr():
-    """Exit ≠ 0 OHNE `session.error`-Event → wie bisher: stderr (oder stdout) als Text,
-    kein `session.error`-Präfix."""
+    """Exit ≠ 0 WITHOUT a `session.error` event → as before: stderr (or stdout) as text,
+    no `session.error` prefix."""
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")
     p = FakePopen([])
@@ -516,14 +516,14 @@ def test_poll_failed_without_session_error_uses_stderr():
 def test_poll_after_send_prompt_no_flush_of_closed_stdin(monkeypatch):
     """Regression (issue: review-pr 'flush of closed file').
 
-    `send_prompt` schreibt den Prompt, schließt stdin und setzt es auf None.
-    `poll()` ruft danach `communicate()` — der muss den (None-)Stream NICHT
-    flushen, sonst `ValueError: flush of closed file`."""
+    `send_prompt` writes the prompt, closes stdin and sets it to None.
+    `poll()` then calls `communicate()` — that must NOT flush the (None) stream,
+    otherwise `ValueError: flush of closed file`."""
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")
     cap = _spawn(monkeypatch, be, sid, prompt="review the PR")
     p = cap["proc"]
-    p._out = json.dumps({"type": "result", "result": "review done"}).encode()  # Output vor Exit (wie real)
+    p._out = json.dumps({"type": "result", "result": "review done"}).encode()  # output before exit (like real)
     p.returncode = 0
     r = be.poll(sid, "/tmp/wd")
     assert r["status"] == "done"
@@ -546,7 +546,7 @@ def test_cancel_kills_process_group(monkeypatch):
 
 def test_cancel_unknown_session_is_noop():
     be = CopilotBackend()
-    be.cancel("unbekannt", "/tmp/wd")  # keine Exception
+    be.cancel("unknown", "/tmp/wd")  # no exception
 
 
 def test_cancel_finished_proc_is_noop(monkeypatch):
@@ -555,13 +555,13 @@ def test_cancel_finished_proc_is_noop(monkeypatch):
     p = FakePopen([])
     p.returncode = 0
     be._sessions[sid]["proc"] = p
-    be.cancel(sid, "/tmp/wd")  # keine Exception, kein kill
+    be.cancel(sid, "/tmp/wd")  # no exception, no kill
     assert p.killed is False
 
 
 # ---------------------------------------------------------------- agent.py-Dispatch
 def test_agent_backend_copilot_is_known(monkeypatch):
-    # copilot ist registriert → kein ValueError, model ist optional.
+    # copilot is registered → no ValueError, model is optional.
     import shutil
 
     monkeypatch.delenv("FABRIKANT_AGENT_MODEL", raising=False)

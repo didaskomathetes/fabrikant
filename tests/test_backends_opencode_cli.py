@@ -1,5 +1,5 @@
-"""opencode als One-Shot-CLI in der Sandbox (ADR 0054): Config aus der LLM-Verbindung (ADR 0052),
-restriktive Permissions, JSONL-Auswertung, Umschaltung in `OpenCodeBackend.create`."""
+"""opencode as a one-shot CLI in the sandbox (ADR 0054): config from the LLM connection (ADR 0052),
+restrictive permissions, JSONL evaluation, switch-over in `OpenCodeBackend.create`."""
 
 from __future__ import annotations
 
@@ -38,8 +38,8 @@ def _conn(**kw) -> connections.Connection:
 
 @pytest.fixture
 def conn(monkeypatch):
-    """`get_connection` liefert die Verbindung aus `holder['conn']` (None = unbekannt).
-    Der Test-Endpoint-Host steht auf der Egress-Allowlist (sonst fail-closed)."""
+    """`get_connection` returns the connection from `holder['conn']` (None = unknown).
+    The test endpoint host is on the egress allowlist (otherwise fail-closed)."""
     holder = {"conn": _conn()}
     monkeypatch.setattr(
         connections, "get_connection", lambda name, kind, **_: holder["conn"] if name == "lan" else None
@@ -67,7 +67,7 @@ def test_permission_rules_are_restrictive():
         "read": {"*": "deny"},
         "webfetch": {"*": "deny"},
     }
-    # ein explizites `*` des Steps gewinnt
+    # an explicit `*` of the step wins
     assert permission_rules([{"permission": "edit", "pattern": "*", "action": "allow"}]) == {
         "edit": {"*": "allow"},
         "bash": {"*": "deny"},
@@ -80,8 +80,8 @@ def test_permission_rules_are_restrictive():
 
 
 def test_permission_rules_deny_unmentioned_builtins():
-    """opencode 2.x Basis-Policy erlaubt alles: nennt der Step nur `edit`, muss `bash`
-    (und Co.) trotzdem `deny` sein — sonst umgeht der Agent die Einschränkung über die Shell."""
+    """opencode 2.x base policy allows everything: if the step names only `edit`, `bash`
+    (and co.) must still be `deny` — otherwise the agent bypasses the restriction via the shell."""
     rules = [{"permission": "edit", "pattern": "review.json", "action": "allow"}]
     out = permission_rules(rules)
     for perm in opencode_cli.BUILTIN_PERMISSIONS:
@@ -94,7 +94,7 @@ def test_config_from_connection(conn):
     data = json.loads(cfg.content())
     provider = data["provider"]["lan"]
     assert provider["npm"] == "@ai-sdk/openai-compatible"
-    assert provider["options"] == {"baseURL": "https://llm.example/v1"}  # kein apiKey ohne Secret
+    assert provider["options"] == {"baseURL": "https://llm.example/v1"}  # no apiKey without a secret
     assert list(provider["models"]) == ["qwen-big"] and data["model"] == "lan/qwen-big"
     assert (
         data["permission"]
@@ -106,7 +106,7 @@ def test_config_from_connection(conn):
         }
         and data["share"] == "disabled"
     )
-    assert OpenCodeConfig.from_connection("lan").model == "qwen"  # Modell der Verbindung als Default
+    assert OpenCodeConfig.from_connection("lan").model == "qwen"  # connection's model as default
 
 
 def test_config_carries_secret_only_in_content(conn):
@@ -243,10 +243,10 @@ def test_config_from_builtin_opencode_connection(conn):
     assert cfg.builtin and cfg.provider == "opencode"
     assert cfg.model_ref == "opencode/deepseek-v4.1-flash-free"
     data = json.loads(cfg.content())
-    assert "provider" not in data  # kein custom Provider-Block
+    assert "provider" not in data  # no custom provider block
     assert data["model"] == "opencode/deepseek-v4.1-flash-free"
     assert data["share"] == "disabled" and data["autoupdate"] is False
-    # Modell der Verbindung als Default
+    # connection's model as default
     assert OpenCodeConfig.from_connection("lan").model == "deepseek-v4.1-flash-free"
 
 
@@ -272,8 +272,8 @@ def test_builtin_connection_model_reads_as_in_the_chat(conn, conn_model, ref, mo
 
 
 def test_builtin_opencode_connection_ignores_egress_allowlist(conn, monkeypatch):
-    """Der eingebaute Provider hat kein Endpoint → kein Egress-Host-Check (opencode.ai ist
-    ohnehin auf der Allowlist; der Check würde hier leer laufen)."""
+    """The built-in provider has no endpoint → no egress host check (opencode.ai is
+    on the allowlist anyway; the check would run empty here)."""
     monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
     conn["conn"] = _conn(driver="opencode", endpoint="", model="kimi-k3.1-pro-free")
     cfg = OpenCodeConfig.from_connection("lan/kimi-k3.1-pro-free")
@@ -337,11 +337,11 @@ def test_complete_env_provider_resolves_without_a_state_db(monkeypatch):
 
 
 def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
-    """Endpoint-Host ohne Egress-Allowlist-Eintrag → fail-closed mit Hinweis (ADR 0051)."""
-    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # nur Basis-Allowlist (github.com, …)
+    """Endpoint host without an egress-allowlist entry → fail-closed with a hint (ADR 0051)."""
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # base allowlist only (github.com, …)
     with pytest.raises(connections.InvalidConnection, match="egress allowlist"):
         OpenCodeConfig.from_connection("lan/qwen")
-    # Subdomäne eines erlaubten Hosts zählt mit
+    # a subdomain of an allowed host counts
     conn["conn"] = _conn(endpoint="https://api.github.com/v1/chat/completions")
     assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://api.github.com/v1"
 
@@ -407,13 +407,13 @@ def test_parse_events_sums_usage_and_collects_text():
                 cost=0.25,
                 tokens={"input": 100, "output": 5, "reasoning": 3, "cache": {"read": 10, "write": 2}},
             ),
-            "kein json",
-            _event("text", type="text", text="Fertig."),
+            "no json",
+            _event("text", type="text", text="Done."),
             _event("step_finish", type="step-finish", tokens={"input": 50, "output": 7}),
         ]
     )
     text, tokens, cost, tools, error, step_finishes = parse_events(out)
-    assert text == "Fertig." and tools == ["read"] and error == ""
+    assert text == "Done." and tools == ["read"] and error == ""
     assert tokens == {"input": 162, "output": 15, "cache_read": 10, "cache_write": 2} and cost == 0.25
     # Per model call its own context size (per-call view; the sum double-counts the cache).
     assert step_finishes == [
@@ -428,8 +428,8 @@ def test_parse_events_error_message():
 
 
 def test_parse_events_error_message_v2_2_5_shape():
-    """opencode 2.2.5: `message` liegt direkt im Error-Objekt (kein `data`, kein `name`) —
-    die saubere Meldung, nicht der Dict-Repr, muss extrahiert werden."""
+    """opencode 2.2.5: `message` lies directly in the error object (no `data`, no `name`) —
+    the clean message, not the dict repr, must be extracted."""
     out = json.dumps({"type": "error", "error": {"type": "provider.error", "message": "model not found"}})
     assert parse_events(out)[4] == "model not found"
 
@@ -507,18 +507,18 @@ def test_parse_unknown_connection_leaves_the_cost_unknown(conn, monkeypatch):
 
 
 def test_parse_exit_1_with_prose_marks_prose_failure(conn):
-    """Exit ≠ 0, aber das Modell hat Prose geliefert und die CLI meldet kein Error-Event: kein
-    Backend-Fehler — `prose_failure` markiert den Fall für den Session-Retry (Agent-Step, pr_review)."""
-    prose_out = "\n".join([_event("text", type="text", text="Ich habe den Diff geprüft, alles okay.")])
+    """Exit ≠ 0, but the model delivered prose and the CLI reports no error event: no
+    backend error — `prose_failure` marks the case for the session retry (agent step, pr_review)."""
+    prose_out = "\n".join([_event("text", type="text", text="I reviewed the diff, all okay.")])
     failed = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 1)
     assert failed["status"] == "failed"
     assert failed["prose_failure"] is True
-    assert "Ich habe den Diff geprüft" in failed["model_output"]
-    # Mit Error-Event (oder stderr) bleibt es ein echter Backend-Fehler:
+    assert "I reviewed the diff" in failed["model_output"]
+    # With an error event (or stderr) it stays a real backend error:
     assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "warn\n", 1)
     err_out = json.dumps({"type": "error", "error": "model not found"})
     assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(err_out, "", 1)
-    # Exit 0 mit Prose: done, keine Marker.
+    # Exit 0 with prose: done, no markers.
     done = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 0)
     assert done["status"] == "done" and "prose_failure" not in done
 
@@ -531,7 +531,7 @@ def test_env_requires_create_task():
 def test_create_switches_to_cli_in_sandbox(monkeypatch):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
     assert isinstance(create_backend("opencode", {}, "http://x", "lan/qwen", 900), OpenCodeCliBackend)
-    assert type(create_backend("codex", {}, "", "m", 900)).__name__ == "CodexBackend"  # ohne Variante: unverändert
+    assert type(create_backend("codex", {}, "", "m", 900)).__name__ == "CodexBackend"  # without a variant: unchanged
     monkeypatch.setenv(sandbox.ENABLE_VAR, "0")
     assert isinstance(create_backend("opencode", {}, "http://x", "lan/qwen", 900), OpenCodeBackend)
 
