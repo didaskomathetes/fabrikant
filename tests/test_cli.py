@@ -269,7 +269,7 @@ def test_record_decision_reject_updates_retry_chain(runs_dir, monkeypatch, capsy
 
 
 def test_record_decision_approve(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    """ADR 0095 (#605): an approval is only recorded (``approval_queued``) — the CLI never executes the run."""
+    """ADR 0099 (#605): an approval is only recorded (``approval_queued``) — the CLI never executes the run."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
 
@@ -327,7 +327,7 @@ def test_cmd_approve_found(runs_dir, projects_dir, tmp_path, monkeypatch, capsys
 
 
 def test_cmd_reject_never_executes(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    """``fabrikant reject`` (ADR 0095): records the rejection only — the step executor is never called."""
+    """``fabrikant reject`` (ADR 0099): records the rejection only — the step executor is never called."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     _write_run(runs_dir, "p", "r1", "needs_approval")
 
@@ -336,7 +336,8 @@ def test_cmd_reject_never_executes(runs_dir, projects_dir, tmp_path, monkeypatch
 
     monkeypatch.setattr(cli, "run_loop", _boom)
     cli.cmd_reject(type("A", (), {"run_id": "r1", "project": "p", "note": "no", "wait": False})())
-    assert "abgelehnt" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "abgelehnt" in out and "gespeichert" not in out
     assert stored_run("r1", "p")["status"] == "rejected"
 
 
@@ -379,6 +380,43 @@ def test_wait_for_run_vanished(runs_dir, monkeypatch, capsys):
     monkeypatch.setattr(cli, "get_run", lambda run_id, project=None: next(seen))
     assert cli._wait_for_run("p", "r1") is None
     assert "nicht gefunden" in capsys.readouterr().out
+
+
+def test_cmd_approve_wait_reports_still_waiting_and_times_out(runs_dir, monkeypatch, capsys):
+    """ADR 0099 finding 4: without a server ``approve --wait`` says it is still waiting and gives up at
+    ``--timeout``; the record stays queued for the server to pick up later."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
+
+    class _Clock:
+        now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    monkeypatch.setattr(cli, "time", _Clock())
+    monkeypatch.setattr(cli, "WAIT_NOTICE_S", 2.0)
+    cli.main(["approve", "r1", "--project", "p", "--wait", "--timeout", "5"])
+
+    out = capsys.readouterr().out
+    assert "approval recorded" in out
+    assert "after 2s" in out and "after 4s" in out  # periodic "still waiting" notices
+    assert "after 5s" in out and "Giving up (timeout)" in out
+    assert "PASS" not in out
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "needs_approval" and rec.get("approval_queued")
+
+
+def test_cmd_approve_wait_skips_when_nothing_was_recorded(runs_dir, monkeypatch, capsys):
+    """ADR 0099 finding 4: no wait starts when the call recorded no decision (e.g. the run is not at a gate)."""
+    _write_run(runs_dir, "p", "r1", "pass", loop="l")
+    monkeypatch.setattr(cli, "_wait_for_run", lambda *a, **k: pytest.fail("must not wait: nothing recorded"))
+    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p", "note": None, "wait": True})())
+    out = capsys.readouterr().out
+    assert "needs_approval" in out and "gespeichert" not in out
 
 
 # ---------------------------------------------------------------- chat / alert / import

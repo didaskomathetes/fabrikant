@@ -86,7 +86,6 @@ MESSAGES: dict[str, str] = {
     "cli.approve_recorded": "✔ approval recorded for {run_id} — a running server resumes the run (use --wait to follow it)",
     "cli.wait_still_waiting": "⏳ Run {run_id} is still '{status}' after {seconds}s — still waiting — is a server running?",
     "cli.wait_timeout": "⏳ Run {run_id} is still '{status}' after {timeout}s — still waiting — is a server running? Giving up (timeout).",
-    "cli.reject_recorded": "✔ rejection recorded for {run_id} — a running server ends the run (use --wait to follow it)",
     "cli.help.wait": "Follow the run until it finishes (the server executes it)",
     "cli.help.timeout": "Maximum seconds to wait with --wait (default: no limit)",
     "cli.state_until": " until {until}",

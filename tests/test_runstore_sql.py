@@ -357,7 +357,7 @@ def test_stale_check_on_sql_backend(sql, monkeypatch):
     monkeypatch.setattr(scheduler, "load_projects", lambda: {})
     sql.create("p", "old", _rec(id="old", started="2020-01-01T00:00:00+00:00"))
     sql.create("p", "new", _rec(id="new", started=config.utcnow().isoformat()))
-    # ADR 0095: a young run is reaped only when its liveness lease expired — "new" is held by a live owner.
+    # ADR 0099: a young run is reaped only when its liveness lease expired — "new" is held by a live owner.
     sql.run_lease_claim("p", "new", "other-host:1:x", config.utcnow().timestamp())
     scheduler.Scheduler.__new__(scheduler.Scheduler)._check_stale_runs()
     assert sql.get_record("old")["status"] == "error" and sql.get_record("new")["status"] == "running"

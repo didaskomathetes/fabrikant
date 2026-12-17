@@ -143,6 +143,27 @@ _resume_guard = threading.Lock()
 #: Runs whose decided request arrived while their own resume worker still held them (the worker's run paused at its
 #: next gate, and that gate was decided before the pause was written): woken once the worker lets go.
 _rewake: dict[str, DecisionRequest] = {}
+#: Resume attempts that failed, by run id → the key of the attempt (request id, or approval marker). The periodic
+#: requeue skips the same attempt instead of spawning a worker every sweep; an explicit retry (approve/wake) clears
+#: it, and a fresh approval has a different key.
+_resume_failed: dict[str, tuple] = {}
+
+
+def _resume_key(run: dict) -> tuple:
+    """Identity of a run's pending resume for :data:`_resume_failed`."""
+    if request_id := waiting_on(run):
+        return ("request", request_id)
+    return ("approval", str(run.get("approval_queued") or ""), str(run.get("approved_by") or ""))
+
+
+def _clear_resume_failed(run_id: str) -> None:
+    with _resume_guard:
+        _resume_failed.pop(run_id, None)
+
+
+def _resume_failed_for(run: dict) -> bool:
+    with _resume_guard:
+        return _resume_failed.get(run["id"]) == _resume_key(run)
 
 
 def _append_run_log(project: str, run_id: str, message: str) -> None:
@@ -203,7 +224,13 @@ def _start_resume_worker(project: str, run: dict) -> bool:
             if current and current["status"] == "needs_approval":
                 run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope)
         except Exception as e:
-            _logger.warning("Resume %s failed: %s", run_id, e)
+            message = t("chat.resume_failed", error=e)
+            with _resume_guard:
+                _resume_failed[run_id] = _resume_key(run)
+            _logger.warning("%s", message)
+            with contextlib.suppress(Exception):  # best effort: the cause is in the record/log above too
+                _append_run_log(project, run_id, message)
+            _revoke_approval(project, run_id)
         finally:
             discard()
 
@@ -275,6 +302,7 @@ def _chat_resume(
         already = run_id in _resume_workers
     if already:
         return t("chat.already_approved", run_id=run["id"], project=project), True
+    _clear_resume_failed(run_id)
     if actor:
         # Also with a waiting approval: it is accepted (approval_queued) — do not lose the audit.
         try:
@@ -361,6 +389,7 @@ def _resume_decided(project: str, run: dict, req: DecisionRequest) -> tuple[str,
     with _resume_guard:
         if run["id"] in _resume_workers:
             return t("chat.already_approved", run_id=run["id"], project=project), True
+    _clear_resume_failed(run["id"])
     if not _start_resume_worker(project, run):
         return t("chat.thread_start_failed", run_id=run["id"]), False
     return t("chat.request_decided_resuming", run_id=run["id"], id=req.id), True
@@ -415,6 +444,7 @@ def wake_waiting_run(req: DecisionRequest) -> None:
         if req.run_id in _resume_workers:  # its worker is still returning from the pause: it wakes the run then
             _rewake[req.run_id] = req
             return
+    _clear_resume_failed(req.run_id)
     if not _start_resume_worker(req.project, run):
         _logger.warning(t("chat.wake_not_started", run_id=req.run_id, id=req.id))
 
@@ -487,7 +517,7 @@ def requeue_approved_runs() -> list[str]:
     settles it first (resuming into it would report a failure while the push may have happened). A run whose loop
     is manual-blocked (disabled) gets no resume worker here: with a decided request it is left for
     :func:`wake_decided_runs` when the block lifts (spawning one would only discard it — and, the decided request
-    staying attached, spawn it again on every periodic sweep, ADR 0095); a pre-stage-2 ``approval_queued`` approval
+    staying attached, spawn it again on every periodic sweep, ADR 0099); a pre-stage-2 ``approval_queued`` approval
     is revoked here instead, once, as that worker's discard did (ADR 0019: approvable again after the loop resumes).
     Returns the run ids."""
     started = []
@@ -504,9 +534,11 @@ def requeue_approved_runs() -> list[str]:
             continue
         if blocked := pause.manual_block_reason(run["project"], run["loop"]):
             if decided is None:
-                print(f"[fabrikant] Resume {run['id']} discarded: {blocked}")
+                _logger.warning("Resume %s discarded: %s", run["id"], blocked)
                 _revoke_approval(run["project"], run["id"])
             continue
+        if _resume_failed_for(run):
+            continue  # failed resume: do not re-spawn every sweep; approve again (or fix and wake) to retry
         if _start_resume_worker(run["project"], run):
             started.append(run["id"])
     return started

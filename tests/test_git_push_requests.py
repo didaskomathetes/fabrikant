@@ -674,7 +674,7 @@ def test_cli_shows_the_diff_and_its_rejection_resumes_the_run(host, projects_dir
 
     cli.main(["requests", "reject", request_id, "--note", "use the shared workflow"])
 
-    # ADR 0095: the CLI records the rejection only; the server's requeue resumes the run into the rejection.
+    # ADR 0099: the CLI records the rejection only; the server's requeue resumes the run into the rejection.
     assert get_run(rec["id"], "dp")["status"] == "needs_approval"
     assert rec["id"] in chat.requeue_approved_runs()
     deadline = time.time() + 20

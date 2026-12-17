@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 from test_server_api import _req
 
-from fabrikant import chat, cli, config, engine, mcp_server, scheduler
+from fabrikant import chat, cli, config, engine, mcp_server, runlog, scheduler
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import service, step_run, store
@@ -240,12 +240,11 @@ def test_c_reject_without_a_note_is_refused_by_respond_by_the_wrapper_and_by_the
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
 
     cli.main(["reject", rec["id"], "--project", PROJECT, "--note", REASON])
-    assert "rejected" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "rejected" in out and "recorded" not in out
     req = service.get(request_id)
     assert req.status is S.REJECTED and req.note == REASON and req.decided_by.startswith("cli:")
-    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # ADR 0095: the CLI records, the server ends it
-    chat.requeue_approved_runs()
-    assert get_run(rec["id"], PROJECT)["status"] == "rejected"
+    assert get_run(rec["id"], PROJECT)["status"] == "rejected"  # ADR 0099: ending a gate runs no step
 
 
 def test_c_the_http_endpoints_refuse_a_rejection_without_a_note(project, live_server, clean_token):
@@ -266,7 +265,7 @@ def test_c_the_http_endpoints_refuse_a_rejection_without_a_note(project, live_se
 
 
 def test_c_the_cli_approves_a_run_gate_through_its_request(project, capsys):
-    """ADR 0095 (#605): the CLI records the approval; the server's requeue resumes the run to pass."""
+    """ADR 0099 (#605): the CLI records the approval; the server's requeue resumes the run to pass."""
     rec, request_id = _waiting()
     cli.main(["approve", rec["id"], "--project", PROJECT, "--note", "go"])
     assert service.get(request_id).status is S.APPLIED and service.get(request_id).note == "go"
@@ -528,7 +527,7 @@ class _AnyRequest:
 ANY_REQUEST = _AnyRequest()
 
 
-# ── ADR 0095 (#605): the CLI records the decision; the server worker resumes ──
+# ── ADR 0099 (#605): the CLI records the decision; the server worker resumes ──
 
 
 def _wait_terminal(run_id: str, timeout: float = 20.0) -> dict:
@@ -563,9 +562,9 @@ def test_cli_approve_records_only_the_server_worker_resumes(project, monkeypatch
     assert final["status"] == "pass", final
 
 
-def test_cli_reject_records_only_the_server_ends_the_run(project, monkeypatch):
-    """#605: ``fabrikant reject`` behaves like approve — decision recorded in the CLI, the run ends
-    (``rejected``) through the server's sweep, no step executed in the CLI process."""
+def test_cli_reject_ends_the_gate_in_place_without_executing_the_run(project, monkeypatch):
+    """ADR 0099 (#605): ``fabrikant reject`` records the rejection and ends a ``step_run`` gate at once in the
+    CLI (bookkeeping only) — no server is needed, and no step runs in the CLI process."""
     rec, request_id = _waiting()
 
     def _boom(*a, **k):
@@ -574,13 +573,12 @@ def test_cli_reject_records_only_the_server_ends_the_run(project, monkeypatch):
     monkeypatch.setattr(cli, "run_loop", _boom)
     cli.cmd_reject(type("A", (), {"run_id": rec["id"], "project": PROJECT, "note": REASON, "wait": False})())
     assert service.get(request_id).status is S.REJECTED
-    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # gate not ended by the CLI
-    chat.requeue_approved_runs()
-    assert get_run(rec["id"], PROJECT)["status"] == "rejected"
+    assert get_run(rec["id"], PROJECT)["status"] == "rejected"  # ended by the CLI, no server sweep
+    assert chat.requeue_approved_runs() == []
 
 
 def test_cli_requests_approve_records_only_the_server_resumes(project, monkeypatch):
-    """ADR 0095: ``fabrikant requests approve`` records the decision (and the request's effect) but must not
+    """ADR 0099: ``fabrikant requests approve`` records the decision (and the request's effect) but must not
     resume the waiting run in the CLI process — the server's requeue does."""
     rec, request_id = _waiting()
 
@@ -596,7 +594,7 @@ def test_cli_requests_approve_records_only_the_server_resumes(project, monkeypat
 
 
 def test_cli_approve_subprocess_killed_after_recording_the_server_resumes_the_run(project):
-    """ADR 0095 (#605), acceptance: ``fabrikant approve`` in its own process, killed right after the decision
+    """ADR 0099 (#605), acceptance: ``fabrikant approve`` in its own process, killed right after the decision
     is recorded — the server (here: the scheduler's requeue) resumes the run to a terminal status."""
     rec, request_id = _waiting()
     env = dict(os.environ)
@@ -640,3 +638,65 @@ def test_cli_approve_subprocess_killed_after_recording_the_server_resumes_the_ru
     scheduler.Scheduler._requeue_approved()
     final = _wait_terminal(rec["id"])
     assert final["status"] == "pass", final
+
+
+def test_cli_approve_wait_without_a_server_reports_waiting_and_times_out(project, monkeypatch, capsys):
+    """ADR 0099 finding 4: ``approve --wait`` without a running server says it is still waiting and gives up
+    at ``--timeout`` instead of hanging forever."""
+    rec, request_id = _waiting()
+
+    class _Clock:
+        now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    clock = _Clock()
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli, "WAIT_NOTICE_S", 2.0)
+    cli.main(["approve", rec["id"], "--project", PROJECT, "--wait", "--timeout", "5"])
+    out = capsys.readouterr().out
+    assert "approval recorded" in out
+    assert "after 2s" in out and "after 4s" in out  # periodic "still waiting" notices
+    assert "Giving up (timeout)" in out and "PASS" not in out
+    assert service.get(request_id).status is S.APPLIED
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # only a server resumes it
+
+
+def test_a_repeated_resume_failure_revokes_logs_and_stops_the_sweep(project, monkeypatch, logs):
+    """ADR 0099 finding 3: a resume worker that raises revokes the approval, writes the failure to the run log
+    and the process log, and the periodic sweep does not respawn it until an explicit approval."""
+    rec, request_id = _waiting()
+    service.respond(request_id, "approve", None, actor=OPERATOR)  # decided; the wake was dropped
+    attempts: list[int] = []
+
+    def broken(*a, **k):
+        attempts.append(1)
+        raise RuntimeError("broken spec")
+
+    monkeypatch.setattr(chat, "run_loop", broken)
+    try:
+        assert chat.requeue_approved_runs() == [rec["id"]]
+        deadline = time.time() + 5
+        while rec["id"] in chat._resume_workers and time.time() < deadline:
+            time.sleep(0.02)
+        assert attempts == [1]
+        stored = get_run(rec["id"], PROJECT)
+        assert stored is not None
+        assert stored["status"] == "needs_approval"
+        assert stored.get("approved_by") is None and "approval_queued" not in stored
+        assert "broken spec" in (runlog.configured_store().read_text(PROJECT, rec["id"]) or "")
+        assert "broken spec" in logs()
+        assert chat.requeue_approved_runs() == []
+        assert attempts == [1]
+        # An explicit retry clears the failed-attempt marker and tries again.
+        monkeypatch.setattr(chat, "_start_resume_worker", lambda *a, **k: False)
+        reply, resumed = chat._chat_resume(PROJECT, rec["id"], True, actor="ann")
+        assert not resumed and "failed" in reply
+        current = get_run(rec["id"], PROJECT)
+        assert current is not None and not chat._resume_failed_for(current)
+    finally:
+        chat._clear_resume_failed(rec["id"])

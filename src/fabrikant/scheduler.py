@@ -1098,11 +1098,7 @@ class Scheduler(threading.Thread):
                 run_lease.forget(r["project"], r["id"])
                 _logger.info("run %s had a cancel request — booked canceled", r["id"])
                 continue
-            error = (
-                _t("runs.orphaned_error")
-                if orphaned
-                else _t("runs.stale_error", hours=f"{limit_h:.0f}")
-            )
+            error = _t("runs.orphaned_error") if orphaned else _t("runs.stale_error", hours=f"{limit_h:.0f}")
             # Via the store: precondition `running` — a run the engine has meanwhile
             # ended is not overwritten (PreconditionError → skip).
             try:

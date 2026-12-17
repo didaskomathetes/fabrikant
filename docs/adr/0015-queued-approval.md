@@ -1,6 +1,6 @@
 # ADR 0015: Queue approvals while the project lock is held
 
-**Status:** Accepted (2026-10-19; proposed 2026-10-19; changed by ADR 0028); references fixed 2026-11-26 and 2026-12-02; amended 2026-12-17 by ADR 0095: the CLI path no longer stays synchronous — `fabrikant approve|reject` records the decision and the server resumes the run
+**Status:** Accepted (2026-10-19; proposed 2026-10-19; changed by ADR 0028); references fixed 2026-11-26 and 2026-12-02; amended 2026-12-17 by ADR 0099: the CLI path no longer stays synchronous — `fabrikant approve|reject` records the decision and the server resumes the run
 **Context:** Runs of a project share a worktree and are serialized by a project
 lock (`runs.project_lock`). A `needs_approval` run does not hold the lock during
 the pause. If it was approved while another run of the same project was running,
@@ -45,9 +45,10 @@ stateDiagram-v2
 - A waiting worker blocks a thread until the running run ends. If that run hangs,
   the approval waits with it (the step timeout limits this).
 - The CLI path (`fabrikant approve`, separate process) stays synchronous. Its lock
-  is process-local and not affected by this problem. *(Amended 2026-12-17 by ADR 0095
+  is process-local and not affected by this problem. *(Amended 2026-12-17 by ADR 0099
   (#605): the CLI path no longer stays synchronous. `fabrikant approve|reject` — and
-  `fabrikant requests ...` decisions on a blocking request — only record the decision
-  durably and return; the server's resume worker (reached from the periodic
-  `requeue_approved_runs`, at server start and in the scheduler) executes the run, so
-  the CLI process ending can no longer orphan a long gated step.)*
+  `fabrikant requests ...` decisions on a blocking request — record the decision
+  durably and return; a rejected `step_run` gate still ends the run at once (no step
+  runs), while the server's resume worker (reached from the periodic
+  `requeue_approved_runs`, at server start and in the scheduler) executes every
+  resumed run, so the CLI process ending can no longer orphan a long gated step.)*

@@ -193,10 +193,11 @@ API and MCP cannot create one.
   chat never do (`403`; with `FABRIKANT_AUTH=none` every caller without a token is an operator, see
   [auth](auth.md)). A rejection without a note is refused everywhere (`400`); a note that looks like a secret is
   refused (it reaches agents). An operator cannot withdraw a `step_run` request: rejecting it says why. People see
-  `applied` as "approved". The `fabrikant approve|reject` CLI only records the decision and returns (ADR 0095) —
+  `applied` as "approved". The `fabrikant approve|reject` CLI only records an approval and returns (ADR 0099) —
   the server's resume worker executes the run, so exiting the CLI cannot orphan a long gated step; `--wait`
-  follows the run until it finishes. `fabrikant requests approve|reject|answer` likewise records the decision
-  (running only the request's own effect) and defers the wake to the server.
+  `[--timeout SECONDS]` follows the run until it finishes. A rejection ends a `step_run` gate at once (also in
+  the CLI: ending it runs no step). `fabrikant requests approve|reject|answer` likewise runs only the request's
+  own effect and ends a rejected `step_run` gate in place, deferring resumes to the server.
 - **Decided while the run pauses:** a response that arrives after the engine made the request but before the pause
   is written is kept; once the pause is on disk the engine re-reads the request and wakes the run (also for
   `git_push` and `human_input`). If a wake is dropped (the loop was disabled, the resume worker did not start), the
@@ -206,11 +207,10 @@ API and MCP cannot create one.
 - **Approved:** the run resumes at the gate and runs the step; `approved_by` is the decider, `decision_*` carry the
   response and the note, and an approval's note reaches the resumed run's agent and LLM prompts as a
   `<human_decision>` block.
-- **Rejected:** a rejection decided in the server (inbox, API) ends the run `rejected` at once (no run slot
-  needed); a `step_run` rejection recorded through the CLI (`fabrikant reject`, `fabrikant requests reject`,
-  ADR 0095) ends it at the server's next periodic requeue (~2 min), because the CLI only records the decision.
-  Either way `rejected_by` is the decider, the decision is stored with the run (`decision_note` says why), its
-  workdir is removed and its retry chain dismissed.
+- **Rejected:** a rejection ends the run `rejected` at once (no run slot needed) — in the server (inbox, API)
+  and in the CLI (`fabrikant reject`, `fabrikant requests reject`): ending a rejected gate is bookkeeping only,
+  it runs no step. `rejected_by` is the decider, the decision is stored with the run (`decision_note` says why),
+  its workdir is removed and its retry chain dismissed.
 - **The reason steers the next attempt:** a later run of the same project and loop on the same trigger key (ADR 0036:
   `issue:<repo>#<n>`, `pr:<repo>#<n>`, `cron:<schedule>`) gets the newest gate decision of that loop and key from
   before it started, if it was a rejection: the `decision_*` variables (unless the item's `human_input` answer is
