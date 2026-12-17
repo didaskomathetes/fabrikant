@@ -1,6 +1,7 @@
 """Process logging, configured once at the composition root (ADR 0091 decision 6, #18).
 
-``FABRIKANT_LOG_LEVEL`` sets the root level (default ``INFO``), ``FABRIKANT_LOG_FORMAT`` the format:
+``FABRIKANT_LOG_LEVEL`` sets the root level (server/MCP default ``INFO``, one-shot CLI commands
+default ``WARNING``), ``FABRIKANT_LOG_FORMAT`` the format:
 ``json`` (default; one :meth:`fabrikant.observability.Event.to_dict` object per line on stderr, for
 cluster log collectors) or ``text`` (human-readable). Records pass the pipeline's redaction
 (:func:`fabrikant.observability.redact_event`) with the store-free secret set
@@ -31,6 +32,8 @@ from .secrets import redact_cached
 FORMAT_JSON = "json"
 FORMAT_TEXT = "text"
 DEFAULT_LEVEL = "INFO"
+#: One-shot CLI commands stay quiet like before unless ``FABRIKANT_LOG_LEVEL`` says otherwise.
+CLI_DEFAULT_LEVEL = "WARNING"
 TEXT_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 #: Event kind of a stdlib log record rendered through the pipeline's event model.
 PROCESS_LOG_KIND = "process.log"
@@ -129,14 +132,20 @@ class _StderrHandler(logging.StreamHandler):
         """Ignored: the handler always follows ``sys.stderr``."""
 
 
-def configure_logging(env: Mapping[str, str] | None = None, stream: TextIO | None = None) -> logging.Handler:
+def configure_logging(
+    env: Mapping[str, str] | None = None,
+    stream: TextIO | None = None,
+    *,
+    default_level: str = DEFAULT_LEVEL,
+) -> logging.Handler:
     """Install the process log handler and the alert-tail bridge on the root logger (once; a repeated
     call replaces them). Returns the log handler.
 
-    An unknown level or format falls back to the default instead of failing startup.
+    ``default_level`` applies only when ``FABRIKANT_LOG_LEVEL`` is unset or empty. An unknown level or
+    format falls back to the default instead of failing startup.
     """
     env = os.environ if env is None else env
-    level_name = env.get(LOG_LEVEL_ENV, DEFAULT_LEVEL).strip().upper() or DEFAULT_LEVEL
+    level_name = env.get(LOG_LEVEL_ENV, default_level).strip().upper() or default_level
     level = logging.getLevelNamesMapping().get(level_name, logging.INFO)
     fmt = env.get(LOG_FORMAT_ENV, FORMAT_JSON).strip().lower()
     handler = logging.StreamHandler(stream) if stream is not None else _StderrHandler()

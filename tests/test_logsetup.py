@@ -182,3 +182,36 @@ def test_bridge_drops_reentry_and_never_raises():
     broken.handleError = lambda record: seen.append("handled")  # type: ignore[method-assign]
     broken.emit(logging.LogRecord("fabrikant.n", logging.ERROR, "p", 1, "m", None, None))
     assert seen[-1] == "handled"
+
+
+def test_configure_logging_honors_explicit_default_level(root_restore):
+    buf = io.StringIO()
+    logsetup.configure_logging({}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
+    assert root_restore.level == logging.WARNING
+    logging.getLogger("fabrikant.quiet").info("hidden")
+    logging.getLogger("fabrikant.quiet").warning("shown")
+    assert "hidden" not in buf.getvalue() and "shown" in buf.getvalue()
+    logsetup.configure_logging({logsetup.LOG_LEVEL_ENV: "DEBUG"}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
+    assert root_restore.level == logging.DEBUG
+
+
+def test_cli_defaults_to_warning_and_primes_the_snapshot(monkeypatch, root_restore):
+    from fabrikant import cli, secrets
+
+    calls: list[int] = []
+    monkeypatch.delenv(logsetup.LOG_LEVEL_ENV, raising=False)
+    monkeypatch.setattr(secrets, "refresh_source_snapshot", lambda: calls.append(1) or [])
+    monkeypatch.setattr(cli, "cmd_list", lambda _args: None)
+    cli.main(["list"])
+    assert root_restore.level == logging.WARNING
+    assert calls == [1]
+
+
+def test_cli_init_does_not_touch_the_run_store(monkeypatch, root_restore, tmp_path):
+    from fabrikant import cli, secrets
+
+    def store_io():
+        raise AssertionError("store I/O before the fabrikant home exists")
+
+    monkeypatch.setattr(secrets, "refresh_source_snapshot", store_io)
+    cli.main(["init", str(tmp_path / "factory")])

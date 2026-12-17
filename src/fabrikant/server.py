@@ -44,6 +44,7 @@ from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
+from .logsetup import configure_logging
 from .routes import Route, find_route
 from .runs import (
     reap_orphaned_runs,
@@ -682,6 +683,7 @@ def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
     ``runartifacts.ArtifactStoreError``."""
+    configure_logging()  # the server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
     secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
