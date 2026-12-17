@@ -1,9 +1,9 @@
-"""Engine: dynamisches Gate (ADR 0010) — Step-Result needs_approval → Pause → Resume.
+"""Engine: dynamic gate (ADR 0010) — step result needs_approval → pause → resume.
 
-human_gate entscheidet ZUR LAUFEIT, ob menschliche Freigabe nötig ist.
-Der Engine-Pfad ist analog zum statischen `approval: true`, aber Step-getrieben:
-Pause mit Approval-Kontext, ctx-Flag persistiert, Resume führt den Step erneut
-aus (der Step merkt sich den Zustand per ctx-Variable).
+human_gate decides at runtime whether human approval is needed.
+The engine path is analogous to static `approval: true`, but step-driven:
+pause with approval context, ctx flag persisted, resume runs the step again
+(the step remembers its state in a ctx variable).
 """
 
 from __future__ import annotations
@@ -29,15 +29,15 @@ def test_dynamic_gate_pauses_and_resumes(runs_dir, projects_dir, tmp_path, monke
     def _fake_gate(ctx, step, emit):
         calls["n"] += 1
         if calls["n"] == 1:
-            ctx["human_gate_passed"] = "true"  # wie der echte Step
+            ctx["human_gate_passed"] = "true"  # like the real step
             return {
                 "ok": True,
                 "needs_approval": True,
-                "approval": {"reason": "criticality", "what": "Kritische Änderung: ADR geändert"},
-                "summary": "kritisch — Pause",
+                "approval": {"reason": "criticality", "what": "Critical change: ADR changed"},
+                "summary": "critical — pause",
             }
-        assert ctx.get("human_gate_passed") == "true"  # Flag überlebt die Pause
-        return {"ok": True, "summary": "freigegeben (Resume)"}
+        assert ctx.get("human_gate_passed") == "true"  # flag survives the pause
+        return {"ok": True, "summary": "approved (resume)"}
 
     monkeypatch.setattr(engine, "_step_human_gate", _fake_gate)
     _write_spec(
@@ -52,10 +52,10 @@ def test_dynamic_gate_pauses_and_resumes(runs_dir, projects_dir, tmp_path, monke
     assert rec["status"] == "needs_approval"
     assert rec["waiting_step"] == "gate"
     assert gate_context(rec)["reason"] == "criticality"
-    assert "ADR geändert" in gate_context(rec)["what"]
-    # ctx-Flag persistiert (Resume-Quelle)
+    assert "ADR changed" in gate_context(rec)["what"]
+    # ctx flag persisted (resume source)
     assert rec["vars"]["human_gate_passed"] == "true"
-    # Steps danach nicht ausgeführt
+    # steps after that not run
     assert [s["name"] for s in rec["steps"]] == ["work", "gate"]
 
     approve_gate("dyn_gate", rec["id"])
@@ -71,7 +71,7 @@ def test_dynamic_gate_pauses_and_resumes(runs_dir, projects_dir, tmp_path, monke
 def test_dynamic_gate_not_critical_runs_through(runs_dir, projects_dir, tmp_path, monkeypatch):
     from fabrikant import engine
 
-    monkeypatch.setattr(engine, "_step_human_gate", lambda ctx, step, emit: {"ok": True, "summary": "nicht kritisch"})
+    monkeypatch.setattr(engine, "_step_human_gate", lambda ctx, step, emit: {"ok": True, "summary": "not critical"})
     _write_spec(
         projects_dir,
         tmp_path,
@@ -92,11 +92,11 @@ def test_dynamic_gate_log_shows_context(runs_dir, projects_dir, tmp_path, monkey
         lambda ctx, step, emit: {
             "ok": True,
             "needs_approval": True,
-            "approval": {"reason": "criticality", "what": "Kritisch: Datenverlust möglich"},
+            "approval": {"reason": "criticality", "what": "Critical: data loss possible"},
         },
     )
     _write_spec(projects_dir, tmp_path, "dyn_gate_log", "- name: gate\n  type: human_gate\n  repo: o/r\n")
     rec = run_loop("dyn_gate_log", "s")
     log = (runs_dir / "dyn_gate_log" / f"{rec['id']}.log").read_text()
     assert "wartet auf Approval" in log
-    assert "Kritisch: Datenverlust möglich" in log
+    assert "Critical: data loss possible" in log

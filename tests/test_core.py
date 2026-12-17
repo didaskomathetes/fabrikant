@@ -22,7 +22,7 @@ def test_now_id_unique():
 def test_now_id_has_uuid_suffix():
     nid = fabrikant.now_id()
     assert "-" in nid
-    # volles uuid4 (128 Bit) — 6 Hex-Zellen hätten kollidieren können
+    # full uuid4 (128 bits) — 6 hex cells could have collided
     assert len(nid.split("-")[-1]) == 32
 
 
@@ -55,24 +55,24 @@ def test_get_run_log_reads_file(runs_dir):
     (runs_dir / "A").mkdir()
     (runs_dir / "A" / "r1.log").write_text("[10:00:00] start\n[10:00:01] done\n", encoding="utf-8")
     assert fabrikant.get_run_log("r1") == "[10:00:00] start\n[10:00:01] done\n"
-    # Projekt-Filter trifft dieselbe Datei.
+    # The project filter hits the same file.
     assert fabrikant.get_run_log("r1", "A") == "[10:00:00] start\n[10:00:01] done\n"
 
 
 def test_get_run_log_missing_is_none(runs_dir):
     (runs_dir / "A").mkdir()
-    assert fabrikant.get_run_log("keiner") is None
-    # JSON ohne zugehörige .log → None (ältere Runs).
+    assert fabrikant.get_run_log("nonexistent") is None
+    # JSON without a corresponding .log → None (older runs).
     put_run("A", {"id": "only", "status": "pass"})
     assert fabrikant.get_run_log("only") is None
 
 
 def test_get_run_log_rejects_path_traversal(runs_dir):
     (runs_dir / "A").mkdir()
-    (runs_dir / "A" / "ok.log").write_text("geheim\n", encoding="utf-8")
+    (runs_dir / "A" / "ok.log").write_text("secret\n", encoding="utf-8")
     for bad in ("../A/ok", "..", "A/ok", "a\\b", ""):
         assert fabrikant.get_run_log(bad) is None
-    # get_run wird gleich gesichert (gleiche Id landet im Dateipfad).
+    # get_run is secured the same way (the same id ends up in the file path).
     assert fabrikant.get_run("../A/ok") is None
 
 
@@ -131,7 +131,7 @@ def test_all_pass(runs_dir, projects_dir):
 
 
 def test_ctx_exposes_fabrikant_home(runs_dir, projects_dir):
-    """{fabrikant_home}: Prompts fremder Projekte finden fabrikants Helfer-Scripts."""
+    """{fabrikant_home}: prompts from other projects find fabrikant's helper scripts."""
     e = _write_spec(projects_dir, "tctx_home", [{"name": "s1", "cmd": "echo {fabrikant_home}"}])
     rec = fabrikant.run_loop(e, "t")
     assert rec["steps"][0]["summary"] == str(fabrikant.config.FABRIKANT_HOME)
@@ -145,8 +145,8 @@ def test_ctx_exposes_fabrikant_scripts(runs_dir, projects_dir):
 
 
 def test_run_loop_respects_given_run_id(runs_dir, projects_dir):
-    """Vorgegebene run_id (Server: im POST-Response an die UI, bevor der
-    Worker den Record schreibt) → Record + Log tragen exakt diese Id."""
+    """Given run_id (server: in the POST response to the UI, before the
+    worker writes the record) → record + log carry exactly this id."""
     d = _write_spec(
         projects_dir,
         "tgate_d",
@@ -182,7 +182,7 @@ def test_spec_root_tilde_is_expanded(projects_dir):
 
 
 def test_spec_root_env_var_is_expanded(projects_dir, tmp_path, monkeypatch):
-    """root: ${VAR} — dynamische Auflösung pro Deployment ohne YAML-Edit."""
+    """root: ${VAR} — dynamic resolution per deployment without a YAML edit."""
     root = tmp_path / "envproj"
     root.mkdir()
     monkeypatch.setenv("FABRIKANT_TEST_ROOT", str(root))
@@ -195,7 +195,7 @@ def test_spec_root_env_var_is_expanded(projects_dir, tmp_path, monkeypatch):
 
 
 def test_spec_root_env_var_with_tilde_value(projects_dir, monkeypatch):
-    """`~` im VariablENWERT wird aufgelöst (expandvars → expanduser)."""
+    """`~` in the variable value is expanded (expandvars → expanduser)."""
     monkeypatch.setenv("FABRIKANT_TEST_ROOT2", "~/definitely-not-here-env")
     (projects_dir / "tenv2.fabrikant.yaml").write_text(
         "name: tenv2\nroot: ${FABRIKANT_TEST_ROOT2}\nloops:\n  t:\n    steps:\n"
@@ -248,7 +248,7 @@ def test_spec_verify_valid_check_accepted(projects_dir, tmp_path):
 
 # ---------------------------------------------------------------- HTTP auth
 def _handler(headers):
-    h: Any = object.__new__(fabrikant.FabrikantHandler)  # Test-Doppel: Attribute werden ersetzt
+    h: Any = object.__new__(fabrikant.FabrikantHandler)  # test double: attributes are replaced
     h.headers = headers
     h.path = "/api/runs"
     return h
@@ -284,7 +284,7 @@ def test_auth_wrong_token_blocked(clean_token):
 
 # ---------------------------------------------------------------- static files
 class _CapturingWfile:
-    """Sammelt das per wfile.write() gesendete Body-Byte-Material."""
+    """Collects the body bytes sent via wfile.write()."""
 
     def __init__(self):
         self.data = b""
@@ -294,8 +294,8 @@ class _CapturingWfile:
 
 
 def _static_handler(rel):
-    """Handler-Doppel, der send_*-Aufrufe aufzeichnet (für _static-Tests)."""
-    h: Any = object.__new__(fabrikant.FabrikantHandler)  # Test-Doppel: Attribute werden ersetzt
+    """Handler double that records send_* calls (for _static tests)."""
+    h: Any = object.__new__(fabrikant.FabrikantHandler)  # test double: attributes are replaced
     h.headers = {}
     h.path = "/" + rel
     sent = {"code": None, "headers": []}
@@ -307,10 +307,10 @@ def _static_handler(rel):
 
 
 def test_static_sends_no_cache_header():
-    """UI-Dateien werden mit Cache-Control: no-cache ausgeliefert (kein Stale-Cache)."""
+    """UI files are served with Cache-Control: no-cache (no stale cache)."""
     from fabrikant import config
 
-    assert (config.WEB_DIR / "app.js").is_file(), "Test setzt web/app.js voraus"
+    assert (config.WEB_DIR / "app.js").is_file(), "test requires web/app.js"
     h, sent = _static_handler("app.js")
     h._static("app.js")
     headers = dict(sent["headers"])

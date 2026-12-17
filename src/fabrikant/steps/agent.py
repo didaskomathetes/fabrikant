@@ -1,4 +1,4 @@
-"""Step: agent (pluggables Backend, z. B. opencode; Legacy-CLI via cmd)."""
+"""Step: agent (pluggable backend, e.g. opencode; legacy CLI via cmd)."""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     backend_name = agent_backend_name(step)
     if backend_name:
         return _step_agent_backend(ctx, step, emit, backend_name, prompt)
-    # Legacy: Agent-CLI via cmd (z.B. claude -p {prompt_file})
+    # Legacy: agent CLI via cmd (e.g. claude -p {prompt_file})
     cmd = (step.get("cmd") or "").strip()
     if not cmd:
         emit(_t("steps.agent.agent_step_without_cmd_backend"))
@@ -117,7 +117,7 @@ def _emit_agent_message(emit, m: dict) -> None:
             txt = (part.get("text") or "").strip()
             if txt:
                 cap = config.AGENT_LOG_TEXT_CAP
-                emit(f"  agent sagt: {txt[:cap]}{'…' if len(txt) > cap else ''}")
+                emit(_t("steps.agent.agent_says", text=f"{txt[:cap]}{'…' if len(txt) > cap else ''}"))
         elif t == "tool":
             name = "tool"
             with contextlib.suppress(Exception):

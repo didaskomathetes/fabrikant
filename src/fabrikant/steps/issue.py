@@ -291,7 +291,7 @@ def _move_dependents(provider: Provider, repo: str, number: str, original) -> li
 
 
 def _issue_line(it) -> str:
-    """Kompakte Prompt-Zeile: `#N [labels] Titel — Body-Auszug` (einzeilig)."""
+    """Compact prompt line: `#N [labels] title — body excerpt` (single line)."""
     labels = ", ".join(it.labels)
     body = " ".join(it.body.split())[:LIST_BODY_CHARS]
     line = f"#{it.number}" + (f" [{labels}]" if labels else "") + f" {it.title}"

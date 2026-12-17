@@ -1,4 +1,4 @@
-"""on_webhook: HMAC, Payload→Variablen, CORS, Tunnel-Host-Sperre (ADR 0027)."""
+"""on_webhook: HMAC, payload→variables, CORS, tunnel-host block (ADR 0027)."""
 
 from __future__ import annotations
 
@@ -214,7 +214,7 @@ def test_tunnel_matches_rejects_other_hosts(hook, host):  # noqa: F811
     assert not webhook.tunnel_matches(host)
 
 
-# --- Replay-Schutz (opt-in `replay_protection: true`) ---------------------------
+# --- Replay protection (opt-in `replay_protection: true`) -------------------------
 
 REPLAY_TRIG = {"type": "on_webhook", "secret_env": "HOOK_SECRET", "replay_protection": True}
 NOW = 1_000_000.0
@@ -233,7 +233,7 @@ def _auth(ts, nonce, *, body=b"{}", sig=None, now=NOW, trig=REPLAY_TRIG):
 
 def test_replay_valid_request_accepted(secret):
     assert _auth(str(NOW), "n1") is REPLAY_TRIG
-    assert _auth(str(NOW - webhook.REPLAY_WINDOW_S), "n2") is REPLAY_TRIG  # Fensterrand
+    assert _auth(str(NOW - webhook.REPLAY_WINDOW_S), "n2") is REPLAY_TRIG  # window edge
 
 
 def test_replay_reused_nonce_rejected(secret):
@@ -256,7 +256,7 @@ def test_replay_non_numeric_timestamp_rejected(secret):
 
 @pytest.mark.parametrize("ts", ["nan", "inf", "-inf"])
 def test_replay_non_finite_timestamp_rejected(secret, ts):
-    # nan/inf parsen als float, würden aber das Fenster umgehen (nan vergleicht nie >).
+    # nan/inf parse as float, but would bypass the window (nan never compares >).
     with pytest.raises(webhook.WebhookError, match="Timestamp ungültig"):
         _auth(ts, "n1")
 
@@ -317,10 +317,10 @@ def test_replay_over_http(fabrikant_url, hook, fabrikant_home, monkeypatch):  # 
     url = f"{fabrikant_url}/api/webhook/uitest/t"
     assert _post(url, BODY, headers)[0] == 200
     assert _post(url, BODY, headers)[0] == 401  # Replay
-    assert _post(url, BODY, _signed(BODY))[0] == 401  # Legacy-Signatur reicht nicht
+    assert _post(url, BODY, _signed(BODY))[0] == 401  # a legacy signature is not enough
 
 
-# --- FABRIKANT_WEBHOOK_ORIGIN / Host-Formen ----------------------------------------
+# --- FABRIKANT_WEBHOOK_ORIGIN / host forms ----------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -336,16 +336,16 @@ def test_invalid_origin_config_never_matches(monkeypatch, origin):
 @pytest.mark.parametrize(
     "origin,host,expected",
     [
-        ("https://hooks.example.com/", "hooks.example.com", True),  # Trailing Slash
-        ("https://HOOKS.Example.com", "hooks.EXAMPLE.com:443", True),  # Groß-/Kleinschreibung
-        ("http://hooks.example.com", "hooks.example.com:80", True),  # http-Default
+        ("https://hooks.example.com/", "hooks.example.com", True),  # trailing slash
+        ("https://HOOKS.Example.com", "hooks.EXAMPLE.com:443", True),  # upper/lower case
+        ("http://hooks.example.com", "hooks.example.com:80", True),  # http default
         ("http://hooks.example.com", "hooks.example.com:443", False),
         ("https://hooks.example.com:8443", "hooks.example.com", False),
         ("https://hooks.example.com:8443", "hooks.example.com:8443", True),
         ("https://[::1]:8443", "[::1]:8443", True),  # IPv6
         ("https://[::1]", "[::1]", True),
         ("https://[::1]", "[::2]", False),
-        ("https://hooks.example.com", "hooks.example.com:abc", False),  # ungültiger Port
+        ("https://hooks.example.com", "hooks.example.com:abc", False),  # invalid port
         ("https://hooks.example.com", "hooks.example.com:99999", False),
         ("https://hooks.example.com", "hooks.example.com/path", False),
         ("https://hooks.example.com", "u@hooks.example.com", False),

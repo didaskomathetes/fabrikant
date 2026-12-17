@@ -1,4 +1,4 @@
-"""Relay-Domänenmodell: Brief, Settings, Handoff, Autorisierung, evaluate, Status-Kommentar."""
+"""Relay domain model: brief, settings, handoff, authorization, evaluate, status comment."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -93,7 +93,7 @@ def test_verify_hash_ignores_trailing_whitespace_and_crlf_but_not_content():
     a = Brief("t", BODY).verify_sha256
     assert Brief("t", BODY.replace("\n", "  \r\n")).verify_sha256 == a
     assert Brief("t", BODY.replace("== filtered", "<= filtered")).verify_sha256 != a
-    # Settings gehören nicht zum Pin: max_sessions erhöhen entblockt ohne Re-Pin.
+    # Settings are not part of the pin: raising max_sessions unblocks without a re-pin.
     assert Brief("t", BODY.replace("max_sessions: 12", "max_sessions: 40")).verify_sha256 == a
 
 
@@ -129,7 +129,7 @@ def test_handoff_parse_accepts_yaml_timestamps_and_z_suffix():
     [
         "no front matter",
         "---\n[1, 2]\n---\n",
-        "---\nstatus: active\n---\n",  # issue fehlt
+        "---\nstatus: active\n---\n",  # issue missing
         "---\nissue: 7\nstatus: weird\n---\n",
         "---\nissue: 7\nnot_before: tomorrow\n---\n",
         "---\nissue: 7\n  bad: [yaml\n---\n",
@@ -166,7 +166,7 @@ def test_normalize_login_and_parse_time():
     assert parse_time(datetime(2026, 1, 1)) == datetime(2026, 1, 1, tzinfo=UTC)
 
 
-# ── Autorisierung ────────────────────────────────────────────────────────────
+# ── Authorization ────────────────────────────────────────────────────────────
 
 
 def test_authorized_when_label_and_body_from_allowed_login():
@@ -174,7 +174,7 @@ def test_authorized_when_label_and_body_from_allowed_login():
 
 
 def test_removed_label_revokes_even_with_allowed_label_history():
-    # Label von einem allowed-Login gesetzt, danach entfernt: ein von Hand gestarteter Run darf nicht laufen.
+    # Label set by an allowed login, then removed: a run started by hand must not run.
     err = make_task(labels=()).authorization_error(ALLOWED, LABELS.task)
     assert err and "fehlt" in err
 
@@ -250,7 +250,7 @@ def test_changed_verify_blocks_once_then_repins_after_unblock():
     assert (second.action, second.repin) == (Action.SESSION, True)
 
 
-# ── Status-Kommentar ─────────────────────────────────────────────────────────
+# ── Status comment ─────────────────────────────────────────────────────────
 
 
 def test_status_comment_roundtrips_state_and_shows_block_reason():
@@ -272,7 +272,7 @@ def test_status_comment_without_handoff_and_broken_state():
     assert StatusState.from_dict("nope") == StatusState()
 
 
-# ── Fehlerbremse (Retry-Policy ADR 0036, Fehlerklassen ADR 0035) ────────────
+# ── Failure brake (retry policy ADR 0036, failure kinds ADR 0035) ────────────
 
 POLICY = RetryPolicy(max=2, backoff=(timedelta(minutes=5), timedelta(minutes=30)))
 
@@ -313,12 +313,12 @@ def test_retry_waits_for_backoff_then_runs():
 
 def test_max_counts_additional_attempts():
     old = NOW - timedelta(hours=1)
-    two = [outcome(2, finished=old), outcome(1, finished=old)]  # erster Run + 1 Retry gescheitert
+    two = [outcome(2, finished=old), outcome(1, finished=old)]  # first run + 1 retry failed
     assert decide(make_task(), handoff(), recent=two, retry=POLICY).action is Action.SESSION  # Retry 2/2
     three = [outcome(3, finished=old), *two]
     d = decide(make_task(), handoff(), recent=three, retry=POLICY)
     assert d.action is Action.BLOCK and "erschöpft (2 Retries" in d.reason
-    # Nach dem Entblocken (failures_seen quittiert) wird neu gezählt.
+    # After unblocking (failures_seen acknowledged), counting starts over.
     again = decide(make_task(), handoff(), StatusState(failures_seen=d.failures_seen), recent=three, retry=POLICY)
     assert again.action is Action.SESSION
 
@@ -329,7 +329,7 @@ def test_policy_on_restricts_retried_kinds():
 
 
 def test_retry_waits_for_reported_retry_after():
-    failed_at = NOW - timedelta(minutes=10)  # Backoff (5m) wäre vorbei, das Rate-Limit noch nicht
+    failed_at = NOW - timedelta(minutes=10)  # backoff (5m) would be over, the rate limit not yet
     reset = NOW + timedelta(minutes=20)
     d = decide(make_task(), handoff(), recent=[outcome(1, finished=failed_at, retry_after=reset)], retry=POLICY)
     assert d.action is Action.SKIP and "12:20:00Z" in d.reason
@@ -345,7 +345,7 @@ def test_failure_guard_also_holds_back_audits():
     assert d.action is Action.BLOCK
 
 
-# ── Abschnitte / Status-Kommentar mit Ergebnis ─────────────────────────────
+# ── Sections / status comment with result ─────────────────────────────
 
 
 def test_set_section_replaces_inserts_before_log_and_removes():
@@ -358,7 +358,7 @@ def test_set_section_replaces_inserts_before_log_and_removes():
     assert h.body.startswith("## State\ny\n\n## Result")
     h.set_section("Result", "")
     assert "Result" not in h.body and h.section("log") == "- s1"
-    h.set_section("Missing", "")  # entfernen, was fehlt: No-Op
+    h.set_section("Missing", "")  # removing what is missing: no-op
     no_log = Handoff(issue=7, body="## State\nx\n")
     no_log.set_section("Result", "r")
     assert no_log.body.endswith("## Result\nr\n")

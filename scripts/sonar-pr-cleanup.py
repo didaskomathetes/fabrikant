@@ -131,7 +131,7 @@ def cleanup(host_url: str, token: str, repo: str, base_key: str, dry_run: bool =
     for key in keys:
         number = pr_number(key, pattern)
         if number is None:
-            continue  # main-Projekt / fremde Keys bleiben unangetastet
+            continue  # main project / foreign keys stay untouched
         stats["found"] += 1
         open_ = pr_is_open(repo, number)
         if open_ is None:
@@ -170,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--repo", default=os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO, help="GitHub-Repo (owner/name)"
     )
-    p.add_argument("--base-key", default=os.environ.get("SONAR_PROJECT_KEY", DEFAULT_BASE_KEY), help="main-Projekt-Key")
+    p.add_argument("--base-key", default=os.environ.get("SONAR_PROJECT_KEY", DEFAULT_BASE_KEY), help="main project key")
     p.add_argument("--host-url", default=os.environ.get("SONAR_HOST_URL", DEFAULT_HOST_URL), help="SonarQube-URL")
     p.add_argument("--token", default=None, help="Scanner token (default: SONAR_TOKEN, otherwise token file)")
     p.add_argument("--dry-run", action="store_true", help="only list what would be deleted")

@@ -65,7 +65,7 @@ class RetryChain:
     state: ChainState
     next_attempt_at: str = ""
     last_run_id: str = ""
-    claimed_run_id: str = ""  # "" = frei
+    claimed_run_id: str = ""  # "" = not claimed
     created: str = ""
     updated: str = ""
 

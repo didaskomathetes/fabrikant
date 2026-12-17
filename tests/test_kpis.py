@@ -35,7 +35,7 @@ def test_cycle_time_only_for_passed_runs_with_valid_times():
     assert kpis.cycle_time_s(ok) == 90
     assert kpis.cycle_time_s(_run("b", RunStatus.FAIL, "2026-01-01T10:00:00", "2026-01-01T10:01:00")) is None
     assert kpis.cycle_time_s(_run("c", started="2026-01-01T10:00:00")) is None
-    assert kpis.cycle_time_s(_run("d", started="kaputt", finished="2026-01-01T10:00:00")) is None
+    assert kpis.cycle_time_s(_run("d", started="broken", finished="2026-01-01T10:00:00")) is None
     assert kpis.cycle_time_s(_run("e", started="2026-01-01T11:00:00", finished="2026-01-01T10:00:00")) is None
 
 
@@ -67,12 +67,12 @@ def test_judge_veto_rate():
 def test_defect_caught_vs_escaped():
     red = _step(verify=[VerifyCheck(name="t", ok=False)])
     runs = [
-        _run("1", RunStatus.FAIL, "2026-01-01T10:00:00", steps=[red]),  # gefangen (verify rot)
-        _run("2", started="2026-01-02T10:00:00"),  # akzeptiert
-        _fail("3", "2026-01-03T10:00:00"),  # Outcome-Fehler nach Accept → entkommen
-        _fail("4", "2026-01-04T10:00:00", FailureKind.TRANSIENT),  # kein Defekt
+        _run("1", RunStatus.FAIL, "2026-01-01T10:00:00", steps=[red]),  # caught (verify red)
+        _run("2", started="2026-01-02T10:00:00"),  # accepted
+        _fail("3", "2026-01-03T10:00:00"),  # outcome failure after accept → escaped
+        _fail("4", "2026-01-04T10:00:00", FailureKind.TRANSIENT),  # not a defect
     ]
-    t = kpis.loop_kpis(reversed(runs))  # Eingabereihenfolge egal
+    t = kpis.loop_kpis(reversed(runs))  # input order irrelevant
     assert (t.defects_caught, t.defects_escaped, t.defect_escape_rate) == (1, 1, 0.5)
 
 
@@ -95,8 +95,8 @@ def test_render_prometheus_skips_undefined_values():
     assert "# TYPE fabrikant_kpi_cycle_time_avg_seconds gauge" in text
     assert 'fabrikant_kpi_cycle_time_avg_seconds{project="p",loop="a\\"b"} 5.0' in text
     assert 'fabrikant_kpi_defects_caught{project="p",loop="a\\"b"} 0' in text
-    assert "fabrikant_kpi_judge_veto_rate{" not in text  # kein Review → kein Sample
-    # KPI-Gauges + Profiling-Familien (Step-Histogramm, Agent-Sessions/-Attempts/-Tokens).
+    assert "fabrikant_kpi_judge_veto_rate{" not in text  # no review → no sample
+    # KPI gauges + profiling families (step histogram, agent sessions/attempts/tokens).
     assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES) + 4
 
 
@@ -132,7 +132,7 @@ def test_kpis_report_from_store(seeded):
 
 def test_kpis_report_rejects_bad_date(seeded):
     with pytest.raises(ValueError):
-        kpis.kpis_report(date_from="gestern")
+        kpis.kpis_report(date_from="yesterday")
 
 
 def test_prometheus_text_from_store(seeded):
@@ -160,7 +160,7 @@ def test_runtime_covers_any_status_but_needs_both_timestamps():
     fail = _run("a", RunStatus.FAIL, "2026-01-01T10:00:00", "2026-01-01T10:00:30")
     assert kpis.runtime_s(fail) == 30
     assert kpis.runtime_s(_run("b", started="2026-01-01T10:00:00")) is None
-    assert kpis.runtime_s(_run("c", started="kaputt", finished="2026-01-01T10:00:00")) is None
+    assert kpis.runtime_s(_run("c", started="broken", finished="2026-01-01T10:00:00")) is None
     assert kpis.runtime_s(_run("d", started="2026-01-01T11:00:00", finished="2026-01-01T10:00:00")) is None
 
 
@@ -178,7 +178,7 @@ def test_runtime_cost_and_tokens_aggregate_and_merge():
     assert p["runtime_s"] == {"count": 2, "total": 240, "avg": 120, "max": 180}
     assert p["cost"]["total_tokens"] == 150 and p["cost"]["cost_usd"] == 0.5 and p["cost"]["unpriced_steps"] == 1
     assert out["total"]["cost"]["total_tokens"] == 150 and out["total"]["failed"] == 1
-    assert out["projects"]["q"]["runtime_s"]["avg"] is None  # nie beendet
+    assert out["projects"]["q"]["runtime_s"]["avg"] is None  # never finished
     assert kpis.loop_kpis([]).as_dict()["cost"]["total_tokens"] == 0
 
 
@@ -196,15 +196,15 @@ def test_prometheus_step_duration_and_agent_backend_families():
 
     agent = Usage(model="m1", provider="opencode", prompt_tokens=10, completion_tokens=4, total_tokens=14)
     failed_agent = Usage(model="m2", provider="codex", prompt_tokens=3, completion_tokens=0, total_tokens=3)
-    legacy = Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3)  # kein Provider/Modell → unknown/""
+    legacy = Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3)  # no provider/model → unknown/""
     steps = [
         Step(name="build", type="agent", status=StepStatus.PASS, duration_s=12.0, usage=agent),
         Step(name="fix", type="agent", status=StepStatus.FAIL, duration_s=2.0, usage=failed_agent),
         Step(name="test", type="shell", status=StepStatus.FAIL, duration_s=3.0),
         Step(name="legacy", type="agent", status=StepStatus.TIMEOUT, usage=legacy),
-        Step(name="skip", type="git", status=StepStatus.SKIPPED),  # keine Dauer → kein Sample
-        Step(name="neg", type="shell", status=StepStatus.PASS, duration_s=-1.0),  # ungültig → übersprungen
-        Step(name="inf", type="shell", status=StepStatus.PASS, duration_s=float("inf")),  # ungültig → übersprungen
+        Step(name="skip", type="git", status=StepStatus.SKIPPED),  # no duration → no sample
+        Step(name="neg", type="shell", status=StepStatus.PASS, duration_s=-1.0),  # invalid → skipped
+        Step(name="inf", type="shell", status=StepStatus.PASS, duration_s=float("inf")),  # invalid → skipped
     ]
     text = kpis.render_prometheus([_run("1", steps=steps)])
     # Per-step duration histogram (labels project, loop, step, step_type).
@@ -234,7 +234,7 @@ def test_prometheus_step_duration_and_agent_backend_families():
     assert 'fabrikant_agent_tokens_total{project="p",loop="l",backend="opencode",model="m1",direction="in"} 10' in text
     assert 'fabrikant_agent_tokens_total{project="p",loop="l",backend="opencode",model="m1",direction="out"} 4' in text
     assert 'fabrikant_agent_tokens_total{project="p",loop="l",backend="unknown",model="",direction="out"} 2' in text
-    # Shell-Schritt ohne Usage taucht in keiner Backend-Familie auf.
+    # Shell step without usage appears in no backend family.
     assert 'backend="shell"' not in text
 
 

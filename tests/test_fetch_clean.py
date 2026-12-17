@@ -1,4 +1,4 @@
-"""Tests für Stufe A: deterministische Bereinigung (ADR 0060 §2a)."""
+"""Tests for stage A: deterministic cleaning (ADR 0060 §2a)."""
 
 from __future__ import annotations
 

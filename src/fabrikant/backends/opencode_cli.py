@@ -165,7 +165,7 @@ def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
     out: dict[str, dict[str, str]] = {perm: {WILDCARD: DENY} for perm in BUILTIN_PERMISSIONS}
     for rule in rules:
         if not isinstance(rule, dict) or not rule.get("permission") or not rule.get("action"):
-            raise ValueError(f"opencode: Permission-Regel braucht permission + action: {rule!r}")
+            raise ValueError(_t("backends.opencode_cli.permission_rule_needs_permission_action", rule=rule))
         out.setdefault(str(rule["permission"]), {})[str(rule.get("pattern") or "*")] = str(rule["action"])
     return out
 

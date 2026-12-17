@@ -11,7 +11,7 @@ from fabrikant import gitops, retry_chains, trigger_health
 
 # ---------------------------------------------------------------- debounce
 class _FakeScheduler(fabrikant.Scheduler):
-    """Echter Scheduler, Thread nie gestartet: Tests rufen _check_file direkt auf."""
+    """Real scheduler, thread never started: tests call _check_file directly."""
 
     def __init__(self):
         super().__init__()
@@ -25,8 +25,8 @@ def test_debounce_full_cycle(tmp_path, monkeypatch):
 
     f = tmp_path / "a.txt"
     f.write_text("v1")
-    # mtime explizit setzen: Filesystem-Granularität (oft 1 s) darf das
-    # "Datei geändert"-Erkennen nicht vom Timing abhängen machen.
+    # Set mtime explicitly: filesystem granularity (often 1 s) must not make
+    # "file changed" detection depend on timing.
     t0 = 1_700_000_000.0
     os.utime(f, (t0, t0))
     spec = {"root": str(tmp_path)}
@@ -62,7 +62,7 @@ def test_no_match_keeps_no_state(tmp_path):
 
 
 def test_epoch_mtime_counts_as_match(tmp_path):
-    """mtime 0.0 ist ein gültiger Treffer, kein „nichts gefunden“ (Issue #210)."""
+    """mtime 0.0 is a valid hit, not a "nothing found" (issue #210)."""
     sched = _FakeScheduler()
     f = tmp_path / "a.txt"
     f.write_text("v1")
@@ -110,7 +110,7 @@ def test_cron_invalid_expression():
 
 # ---------------------------------------------------------------- on_pr
 class _FakePrScheduler(fabrikant.Scheduler):
-    """Echter Scheduler, Thread nie gestartet: Tests rufen _check_pr direkt auf."""
+    """Real scheduler, thread never started: tests call _check_pr directly."""
 
 
 _REPO = {"full_name": "o/r"}
@@ -132,14 +132,14 @@ def _mk_pr_test(monkeypatch, prs):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: list(prs))
-    trig = {"repo": "o/r", "poll": 0}  # poll=0 → kein Interval-Wait
+    trig = {"repo": "o/r", "poll": 0}  # poll=0 → no interval wait
     return sched, fired, trig
 
 
 def test_on_pr_first_poll_initializes_no_fire(monkeypatch):
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    assert fired == []  # initialisieren, nicht feuern
+    assert fired == []  # initialize, do not fire
     assert sched._pr_state[("p", "l")]["seen"] == {1: ("open", "t1")}
 
 
@@ -150,40 +150,40 @@ def test_on_pr_new_pr_fires(monkeypatch):
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t1"), pr2])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert len(fired) == 1
-    assert fired[0][0] == "on_pr:#2"  # Event-Modus: kein @sha, auch wenn head.sha da ist
+    assert fired[0][0] == "on_pr:#2"  # event mode: no @sha, even if head.sha is present
     assert fired[0][1]["initial_vars"]["pr_number"] == 2
     assert fired[0][1]["initial_vars"]["pr_head_ref"] == "feature/x"
 
 
 def test_on_pr_vars_include_title_and_body(monkeypatch):
-    """Payload → Variablen: pr_number, pr_title, pr_url, pr_head_ref, pr_head_sha, pr_body im ctx."""
+    """Payload → variables: pr_number, pr_title, pr_url, pr_head_ref, pr_head_sha, pr_body in the ctx."""
     pr = {
         "number": 7,
         "updated_at": "t1",
-        "title": "Mein PR",
-        "body": "PR-Body-Text",
+        "title": "My PR",
+        "body": "PR body text",
         "html_url": "https://github.com/o/r/pull/7",
         "head": _head("feature/y", sha="abc123"),
         "base": _BASE,
     }
     sched, fired, trig = _mk_pr_test(monkeypatch, [pr])
-    trig["reconcile"] = True  # Erst-Poll feuert
+    trig["reconcile"] = True  # first poll fires
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert len(fired) == 1
     vars_ = fired[0][1]["initial_vars"]
     assert vars_ == {
         "pr_number": 7,
-        "pr_title": "Mein PR",
+        "pr_title": "My PR",
         "pr_url": "https://github.com/o/r/pull/7",
         "pr_head_ref": "feature/y",
         "pr_head_sha": "abc123",
         "pr_updated_at": "t1",
-        "pr_body": "PR-Body-Text",
+        "pr_body": "PR body text",
     }
 
 
 def test_on_pr_body_defaults_to_empty(monkeypatch):
-    """PR ohne Body → pr_body = leerer String (kein None im ctx)."""
+    """PR without body → pr_body = empty string (no None in the ctx)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     trig["reconcile"] = True
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
@@ -193,17 +193,17 @@ def test_on_pr_body_defaults_to_empty(monkeypatch):
 def test_on_pr_updated_pr_fires(monkeypatch):
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t2")])  # updated_at geändert
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t2")])  # updated_at changed
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert len(fired) == 1
     assert fired[0][0] == "on_pr:#1"
 
 
 def test_on_pr_window_dropout_and_return_unchanged_no_fire(monkeypatch):
-    """PR fällt aus dem begrenzten Fenster und kehrt unverändert zurück → kein Fire."""
+    """PR drops out of the bounded window and returns unchanged → no fire."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1"), _pr(2, "t2")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(2, "t2")])  # PR 1 aus Fenster
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(2, "t2")])  # PR 1 out of window
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t1"), _pr(2, "t2")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
@@ -213,7 +213,7 @@ def test_on_pr_window_dropout_and_return_unchanged_no_fire(monkeypatch):
 def test_on_pr_unchanged_no_fire(monkeypatch):
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # unverändert
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # unchanged
     assert fired == []
 
 
@@ -224,11 +224,11 @@ def test_on_pr_respects_poll_interval(monkeypatch):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t1")])
-    trig = {"repo": "o/r", "poll": 9999}  # großes Intervall
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init (setzt ts)
+    trig = {"repo": "o/r", "poll": 9999}  # large interval
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init (sets ts)
     api_calls = []
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: (api_calls.append(1), [_pr(2, "t2")])[1])
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # innerhalb Intervall → kein API-Call
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # within interval → no API call
     assert api_calls == []
     assert fired == []
 
@@ -237,13 +237,13 @@ def test_on_pr_no_repo_no_fire(monkeypatch):
     sched = _FakePrScheduler()
     fired = []
     monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
-    sched._check_pr("p", "l", {}, {"type": "on_pr"})  # kein repo, kein github
+    sched._check_pr("p", "l", {}, {"type": "on_pr"})  # no repo, no github
     assert fired == []
 
 
 def test_on_pr_no_token_degrades(monkeypatch, logs):
-    """Kein GitHub-Token → kein API-Call, kein Fire — aber laut: degraded-State statt
-    stiller Skip (#241, ADR 0077)."""
+    """No GitHub token → no API call, no fire — but loud: degraded state instead of
+    a silent skip (#241, ADR 0077)."""
     sched = _FakePrScheduler()
     fired = []
     api_calls = []
@@ -273,7 +273,7 @@ def test_on_issue_no_token_degrades(monkeypatch, logs):
 
 
 def test_on_pr_api_error_no_fire(monkeypatch):
-    """GitHub-API-Fehler → Exception wird geschluckt (kein Fire, kein Crash)."""
+    """GitHub API error → exception is swallowed (no fire, no crash)."""
     sched = _FakePrScheduler()
     fired = []
     monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
@@ -290,7 +290,7 @@ def test_on_pr_api_error_no_fire(monkeypatch):
 
 # ---------------------------------------------------------------- on_pr states
 def _state_of(url: str) -> str:
-    """PR-State aus der Poll-URL extrahieren (?state=open|closed)."""
+    """Extract PR state from the poll URL (?state=open|closed)."""
     for part in url.split("?")[1].split("&"):
         if part.startswith("state="):
             return part.split("=", 1)[1]
@@ -298,7 +298,7 @@ def _state_of(url: str) -> str:
 
 
 def _mk_pr_test_states(monkeypatch, prs_by_state: dict):
-    """Wie _mk_pr_test, aber API-Antwort pro State (z. B. {"open": [...], "closed": [...]})."""
+    """Like _mk_pr_test, but API response per state (e.g. {"open": [...], "closed": [...]})."""
     sched = _FakePrScheduler()
     fired = []
     monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append((t, kw)))
@@ -310,7 +310,7 @@ def _mk_pr_test_states(monkeypatch, prs_by_state: dict):
 
 
 def test_on_pr_states_default_open_only(monkeypatch):
-    """Ohne `states` wird nur state=open gepollt (Default, backward-kompatibel)."""
+    """Without `states` only state=open is polled (default, backward compatible)."""
     sched, fired, trig = _mk_pr_test_states(monkeypatch, {"open": [_pr(1, "t1")]})
     urls = []
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: (urls.append(u), [])[1])
@@ -320,7 +320,7 @@ def test_on_pr_states_default_open_only(monkeypatch):
 
 
 def test_on_pr_states_polls_each_state(monkeypatch):
-    """states: [open, closed] → ein API-Call pro State pro Poll."""
+    """states: [open, closed] → one API call per state per poll."""
     sched, fired, trig = _mk_pr_test_states(monkeypatch, {})
     urls = []
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: (urls.append(u), [])[1])
@@ -332,8 +332,8 @@ def test_on_pr_states_polls_each_state(monkeypatch):
 
 
 def test_on_pr_states_deduped_no_duplicate_runs(monkeypatch):
-    """states: [open, open] → Dedup: ein API-Call pro eindeutigen State, neue PR
-    feuert genau einmal (Regression: doppelte States → doppelte API-Calls + Runs)."""
+    """states: [open, open] → dedup: one API call per distinct state, new PR
+    fires exactly once (regression: duplicate states → duplicate API calls + runs)."""
     sched, fired, trig = _mk_pr_test_states(monkeypatch, {})
     calls = {"n": 0}
 
@@ -343,52 +343,52 @@ def test_on_pr_states_deduped_no_duplicate_runs(monkeypatch):
 
     monkeypatch.setattr(gitops, "_gh_api", _api)
     trig["states"] = ["open", "open"]
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init: leer
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # PR #1 neu
-    assert calls["n"] == 2  # 2 Polls × 1 eindeutiger State (Dedup)
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init: empty
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # PR #1 new
+    assert calls["n"] == 2  # 2 polls × 1 distinct state (dedup)
     assert len(fired) == 1
     assert fired[0][0] == "on_pr:#1"
 
 
 def test_on_pr_state_change_open_to_closed_fires(monkeypatch):
-    """State-Wechsel open→closed feuert bei states: [open, closed] (AC d)."""
+    """State change open→closed fires with states: [open, closed] (AC d)."""
     pr_open = {**_pr(1, "t1"), "state": "open"}
     pr_closed = {**_pr(1, "t2"), "state": "closed"}
     sched, fired, trig = _mk_pr_test_states(monkeypatch, {"open": [pr_open]})
     trig["states"] = ["open", "closed"]
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init: PR offen
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init: PR open
     assert fired == []
     monkeypatch.setattr(
         gitops, "_gh_api", lambda m, u, t, payload=None: [pr_closed] if _state_of(u) == "closed" else []
     )
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # PR jetzt geschlossen
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # PR now closed
     assert len(fired) == 1
     assert fired[0][0] == "on_pr:#1"
 
 
 def test_on_pr_closed_pr_ignored_with_default_states(monkeypatch):
-    """Default states=[open]: eine PR, die verschwindet (geschlossen), feuert nicht."""
+    """Default states=[open]: a PR that disappears (closed) does not fire."""
     sched, fired, trig = _mk_pr_test_states(monkeypatch, {"open": [_pr(1, "t1")]})
     sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init
-    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [])  # PR geschlossen
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [])  # PR closed
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert fired == []
 
 
 def test_on_pr_states_unchanged_no_fire(monkeypatch):
-    """states: [open, closed] → unveränderte PRs (gleicher State + updated_at) feuern nicht."""
+    """states: [open, closed] → unchanged PRs (same state + updated_at) do not fire."""
     pr_open = {**_pr(1, "t1"), "state": "open"}
     pr_closed = {**_pr(2, "t9"), "state": "closed"}
     sched, fired, trig = _mk_pr_test_states(monkeypatch, {"open": [pr_open], "closed": [pr_closed]})
     trig["states"] = ["open", "closed"]
     sched._check_pr("p", "l", {"github": "o/r"}, trig)  # init
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # unverändert
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # unchanged
     assert fired == []
 
 
 # ---------------------------------------------------------------- on_pr reconcile (ADR 0011)
 def test_on_pr_reconcile_first_poll_fires_on_existing(monkeypatch):
-    """reconcile: true → Erst-Poll feuert auf bestehende PRs (kein Swallow)."""
+    """reconcile: true → first poll fires on existing PRs (no swallow)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     trig["reconcile"] = True
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
@@ -398,7 +398,7 @@ def test_on_pr_reconcile_first_poll_fires_on_existing(monkeypatch):
 
 
 def test_on_pr_reconcile_skips_prs_with_any_prior_run(monkeypatch):
-    """reconcile: true → PR mit bisherigem Run (egal welcher Status) wird übersprungen."""
+    """reconcile: true → PR with a previous run (any status) is skipped."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1"), _pr(2, "t2")])
     trig["reconcile"] = True
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: {"on_pr:#1"})
@@ -407,18 +407,18 @@ def test_on_pr_reconcile_skips_prs_with_any_prior_run(monkeypatch):
 
 
 def test_on_pr_reconcile_lifecycle_no_refire_after_finish(monkeypatch):
-    """reconcile: Lebenszyklus running → pass → nächster Poll startet dieselbe PR nicht neu."""
+    """reconcile: lifecycle running → pass → next poll does not restart the same PR."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     trig["reconcile"] = True
     runs: set[str] = set()
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set(runs))
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # 1. Poll: feuert
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # 1st poll: fires
     assert len(fired) == 1
-    runs.add("on_pr:#1")  # Run existiert jetzt (running, später pass/error)
-    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t2")])  # PR aktualisiert
+    runs.add("on_pr:#1")  # run exists now (running, later pass/error)
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t2")])  # PR updated
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    assert len(fired) == 1  # kein Doppel-Run
+    assert len(fired) == 1  # no double run
 
 
 def _pr_sha(number, updated_at, sha):
@@ -426,37 +426,35 @@ def _pr_sha(number, updated_at, sha):
 
 
 def test_on_pr_reconcile_head_fires_per_head_sha(monkeypatch):
-    """reconcile: head (ADR 0023) → Schlüssel inkl. Head-SHA; neuer Push feuert erneut, gleicher nicht."""
+    """reconcile: head (ADR 0023) → key incl. head SHA; new push fires again, same one does not."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr_sha(1, "t1", "aaa")])
     trig["reconcile"] = "head"
     runs: set[str] = set()
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set(runs))
-    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # Erst-Poll feuert
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)  # first poll fires
     assert [f[0] for f in fired] == ["on_pr:#1@aaa"]
     assert fired[0][1]["initial_vars"]["pr_head_sha"] == "aaa"
     runs.add("on_pr:#1@aaa")
-    monkeypatch.setattr(
-        gitops, "_gh_api", lambda m, u, t, payload=None: [_pr_sha(1, "t2", "aaa")]
-    )  # Kommentar, kein Push
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr_sha(1, "t2", "aaa")])  # comment, no push
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert len(fired) == 1
-    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr_sha(1, "t3", "bbb")])  # neuer Push
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr_sha(1, "t3", "bbb")])  # new push
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert [f[0] for f in fired] == ["on_pr:#1@aaa", "on_pr:#1@bbb"]
 
 
 def test_on_pr_reconcile_head_retries_dropped_trigger(monkeypatch):
-    """reconcile: head → ein verworfener Trigger (Lock belegt, kein Run-Record) feuert beim nächsten Poll erneut."""
+    """reconcile: head → a dropped trigger (lock busy, no run record) fires again on the next poll."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr_sha(1, "t1", "aaa")])
     trig["reconcile"] = "head"
-    monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())  # nie ein Record
+    monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())  # never a record
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert [f[0] for f in fired] == ["on_pr:#1@aaa", "on_pr:#1@aaa"]
 
 
 def test_on_pr_reconcile_head_without_sha_falls_back_to_pr_key(monkeypatch):
-    """Fehlt head.sha in der API-Antwort → PR-Schlüssel `on_pr:#N` (wie reconcile: true)."""
+    """head.sha missing in the API response → PR key `on_pr:#N` (like reconcile: true)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     trig["reconcile"] = "head"
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: {"on_pr:#1"})
@@ -465,7 +463,7 @@ def test_on_pr_reconcile_head_without_sha_falls_back_to_pr_key(monkeypatch):
 
 
 def test_on_pr_reconcile_head_without_sha_matches_sha_records(monkeypatch):
-    """Fehlt head.sha, aber es gibt einen `on_pr:#N@<sha>`-Record → kein Doppel-Run."""
+    """head.sha missing, but there is an `on_pr:#N@<sha>` record → no double run."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     trig["reconcile"] = "head"
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: {"on_pr:#1@aaa", "on_pr:#12"})
@@ -474,7 +472,7 @@ def test_on_pr_reconcile_head_without_sha_matches_sha_records(monkeypatch):
 
 
 def test_on_pr_reconcile_true_ignores_head_sha(monkeypatch):
-    """reconcile: true bleibt PR-genau (ADR 0011): neuer Head feuert nicht erneut."""
+    """reconcile: true stays PR-specific (ADR 0011): a new head does not fire again."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr_sha(1, "t1", "bbb")])
     trig["reconcile"] = True
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: {"on_pr:#1"})
@@ -483,7 +481,7 @@ def test_on_pr_reconcile_true_ignores_head_sha(monkeypatch):
 
 
 def test_on_pr_paginates(monkeypatch):
-    """Mehr als GH_PER_PAGE PRs → weitere Seiten werden gelesen (Event-Modus)."""
+    """More than GH_PER_PAGE PRs → further pages are read (event mode)."""
     per = fabrikant.scheduler.GH_PER_PAGE
     page1 = [_pr(n, "t") for n in range(1, per + 1)]
     page2 = [_pr(per + 1, "t")]
@@ -501,7 +499,7 @@ def test_on_pr_paginates(monkeypatch):
 
 
 def test_on_pr_pagination_capped(monkeypatch):
-    """Pagination endet spätestens bei RECONCILE_MAX_PAGES."""
+    """Pagination ends at RECONCILE_MAX_PAGES at the latest."""
     full = [_pr(n, "t") for n in range(fabrikant.scheduler.GH_PER_PAGE)]
     sched, fired, trig = _mk_pr_test(monkeypatch, [])
     urls = []
@@ -511,7 +509,7 @@ def test_on_pr_pagination_capped(monkeypatch):
 
 
 def test_on_pr_labels_filter_in_url(monkeypatch):
-    """on_pr mit labels → API-URL enthält den Label-Filter (quote für Leerzeichen)."""
+    """on_pr with labels → API URL contains the label filter (quoted for spaces)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [])
     urls = []
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: (urls.append(u), [])[1])
@@ -521,18 +519,18 @@ def test_on_pr_labels_filter_in_url(monkeypatch):
 
 
 def test_on_pr_labels_and_semantics(monkeypatch):
-    """labels: [a, b] → AND-Semantik: PR braucht ALLE Labels (GitHub-API ist nur OR)."""
+    """labels: [a, b] → AND semantics: PR needs ALL labels (GitHub API is OR only)."""
     prs = [
-        {**_pr(1, "t1"), "labels": [{"name": "fabrikant"}, {"name": "needs approval"}]},  # beide → match
-        {**_pr(2, "t2"), "labels": [{"name": "needs approval"}]},  # nur eines → kein Match
-        {**_pr(3, "t3"), "labels": [{"name": "fabrikant"}]},  # nur eines → kein Match
-        {**_pr(4, "t4"), "labels": []},  # keine → kein Match
+        {**_pr(1, "t1"), "labels": [{"name": "fabrikant"}, {"name": "needs approval"}]},  # both → match
+        {**_pr(2, "t2"), "labels": [{"name": "needs approval"}]},  # only one → no match
+        {**_pr(3, "t3"), "labels": [{"name": "fabrikant"}]},  # only one → no match
+        {**_pr(4, "t4"), "labels": []},  # none → no match
     ]
     sched, fired, trig = _mk_pr_test(monkeypatch, prs)
     trig["labels"] = ["fabrikant", "needs approval"]
-    trig["reconcile"] = True  # Erst-Poll feuert auf bestehende PRs
+    trig["reconcile"] = True  # first poll fires on existing PRs
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    assert [f[0] for f in fired] == ["on_pr:#1"]  # nur PR mit ALLEN Labels
+    assert [f[0] for f in fired] == ["on_pr:#1"]  # only the PR with ALL labels
 
 
 def test_bounded_seen_below_limit_unchanged():
@@ -543,7 +541,7 @@ def test_bounded_seen_below_limit_unchanged():
 def test_bounded_seen_retention_keeps_current_and_newest_history():
     seen = {n: ("open", str(n)) for n in range(1, 11)}
     out = fabrikant.scheduler._bounded_seen(seen, keep={1, 2}, limit=5)
-    assert set(out) == {1, 2, 8, 9, 10}  # aktuell + neueste Historie
+    assert set(out) == {1, 2, 8, 9, 10}  # current + newest history
 
 
 def test_bounded_seen_keeps_all_current_even_over_limit():
@@ -555,11 +553,11 @@ _real_bounded = fabrikant.scheduler._bounded_seen
 
 
 def test_on_pr_evicted_pr_returning_does_not_refire(monkeypatch):
-    """Alte PR aus `seen` verdrängt, aus dem Poll verschwunden, unverändert zurück → kein Fire."""
+    """Old PR evicted from `seen`, disappeared from the poll, returns unchanged → no fire."""
     monkeypatch.setattr(fabrikant.scheduler, "_bounded_seen", lambda s, keep: _real_bounded(s, keep, limit=3))
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    for n in range(2, 7):  # PR 1 verschwindet, Historie läuft über das Limit
+    for n in range(2, 7):  # PR 1 disappears, history runs over the limit
         monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None, n=n: [_pr(n, f"t{n}")])
         sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert 1 not in sched._pr_state[("p", "l")]["seen"]
@@ -567,7 +565,7 @@ def test_on_pr_evicted_pr_returning_does_not_refire(monkeypatch):
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t1"), _pr(6, "t6")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert fired == []
-    assert sched._pr_state[("p", "l")]["seen"][1] == ("open", "t1")  # still neu gelernt
+    assert sched._pr_state[("p", "l")]["seen"][1] == ("open", "t1")  # still re-learned
 
 
 def test_on_pr_new_pr_above_floor_still_fires(monkeypatch):
@@ -579,10 +577,10 @@ def test_on_pr_new_pr_above_floor_still_fires(monkeypatch):
     assert [f[0] for f in fired] == ["on_pr:#4"]
 
 
-# ---------------------------------------------------------------- on_pr Fire-Entscheidung (reiner Helfer)
+# ---------------------------------------------------------------- on_pr fire decision (pure helper)
 def _fk(**overrides):
-    """_pr_fire_kind mit Default-Kontext aufrufen (Event-Modus, PR #1 als
-    unverändert gesehene PR mit neuem updated_at "t2"); Abweichung via kwargs."""
+    """Call _pr_fire_kind with default context (event mode, PR #1 as an
+    unchanged seen PR with new updated_at "t2"); override via kwargs."""
     base = {
         "prev": {1: ("open", "t1")},
         "state": "open",
@@ -599,94 +597,94 @@ def _fk(**overrides):
 
 
 def test_fire_kind_event_first_poll_none():
-    """Event: Erst-Poll (prev=None) → initialisieren, nicht feuern."""
+    """Event: first poll (prev=None) → initialize, do not fire."""
     assert _fk(prev=None) is None
 
 
 def test_fire_kind_event_unchanged_none():
-    """Event: State + updated_at unverändert → kein Fire (Dedup)."""
+    """Event: state + updated_at unchanged → no fire (dedup)."""
     assert _fk(updated_at="t1") is None
 
 
 def test_fire_kind_event_updated():
-    """Event: gleicher State, neues updated_at → 'aktualisiert'."""
+    """Event: same state, new updated_at → 'updated'."""
     assert _fk() == "updated"
 
 
 def test_fire_kind_event_state_change():
-    """Event: State-Wechsel open→closed → 'state-wechsel' (auch bei neuem updated_at)."""
+    """Event: state change open→closed → 'state-change open→closed' (also with new updated_at)."""
     assert _fk(state="closed") == "state-change open→closed"
 
 
 def test_fire_kind_event_new_pr():
-    """Event: unbekannte PR-Nummer über dem Wasserstand → 'neu'."""
+    """Event: unknown PR number above the watermark → 'new'."""
     assert _fk(num=2) == "new"
 
 
 def test_fire_kind_event_new_pr_below_floor_none():
-    """Event: unbekannte PR unter dem Wasserstand → verdrängt, schon gesehene PR."""
+    """Event: unknown PR below the watermark → evicted, already-seen PR."""
     assert _fk(num=2, floor=5) is None
 
 
 def test_fire_kind_event_new_pr_at_floor_none():
-    """Event: unbekannte PR genau am Wasserstand (≤) → ebenfalls kein Fire."""
+    """Event: unknown PR exactly at the watermark (≤) → likewise no fire."""
     assert _fk(num=3, floor=3) is None
 
 
 def test_fire_kind_reconcile_first_poll_fires_neu():
-    """Reconcile: Erst-Poll feuert AUCH (prev=None) — bestehende PR wird aufgenommen."""
+    """Reconcile: first poll fires TOO (prev=None) — existing PR is picked up."""
     assert _fk(reconcile=True, prev=None) == "new"
 
 
 def test_fire_kind_reconcile_known_pr():
-    """Reconcile: bekannte PR ohne bisherigen Run → 'reconcile' (nachholen)."""
+    """Reconcile: known PR without a previous run → 'reconcile' (catch up)."""
     assert _fk(reconcile=True) == "reconcile"
 
 
 def test_fire_kind_reconcile_new_above_floor():
-    """Reconcile: unbekannte PR über dem Wasserstand → 'neu'."""
+    """Reconcile: unknown PR above the watermark → 'new'."""
     assert _fk(reconcile=True, num=2) == "new"
 
 
 def test_fire_kind_reconcile_unknown_at_floor():
-    """Reconcile: unbekannte PR am Wasserstand → nicht 'neu', sondern 'reconcile'
-    (Nummer ≤ floor gilt als gesehene, verdrängte PR — Verhalten des Originals)."""
+    """Reconcile: unknown PR at the watermark → not 'new' but 'reconcile'
+    (number ≤ floor counts as a seen, evicted PR — original behaviour)."""
     assert _fk(reconcile=True, num=2, floor=2) == "reconcile"
 
 
 def test_fire_kind_reconcile_done_none():
-    """Reconcile: Trigger steht in `done` (jeder Status) → kein Fire."""
+    """Reconcile: trigger is in `done` (any status) → no fire."""
     assert _fk(reconcile=True, done={"on_pr:#1"}) is None
 
 
 def test_fire_kind_head_fires_per_head_sha():
-    """reconcile: head → bekannte PR, Head-SHA ohne Record → 'head <sha[:7]>'."""
+    """reconcile: head → known PR, head SHA without record → 'head <sha[:7]>'."""
     assert _fk(reconcile=True, per_head=True, head_sha="abc123def456") == "head abc123d"
 
 
 def test_fire_kind_head_first_poll_fires_neu():
-    """reconcile: head → Erst-Poll feuert als 'neu' (auch mit Head-SHA)."""
+    """reconcile: head → first poll fires as 'new' (even with head SHA)."""
     assert _fk(reconcile=True, per_head=True, prev=None, head_sha="abc123def") == "new"
 
 
 def test_fire_kind_head_sha_record_done_none():
-    """reconcile: head → `on_pr:#N@<sha>`-Record existiert → kein Fire."""
+    """reconcile: head → `on_pr:#N@<sha>` record exists → no fire."""
     assert _fk(reconcile=True, per_head=True, head_sha="abc123def456", done={"on_pr:#1@abc123def456"}) is None
 
 
 def test_fire_kind_head_without_sha_pr_record_done_none():
-    """reconcile: head ohne head.sha → PR-Schlüssel `on_pr:#N` in `done` → kein Fire."""
+    """reconcile: head without head.sha → PR key `on_pr:#N` in `done` → no fire."""
     assert _fk(reconcile=True, per_head=True, done={"on_pr:#1"}) is None
 
 
 def test_fire_kind_head_without_sha_sha_record_done_none():
-    """reconcile: head ohne head.sha → irgendein `on_pr:#N@…`-Record zählt als
-    erledigt (ADR 0023); fremde PRs (`on_pr:#12`, `on_pr:#2`) stören nicht."""
+    """reconcile: head without head.sha → any `on_pr:#N@…` record counts as
+    done (ADR 0023); unrelated PRs (`on_pr:#12`, `on_pr:#2`) do not interfere."""
     assert _fk(reconcile=True, per_head=True, done={"on_pr:#1@aaa", "on_pr:#12", "on_pr:#2"}) is None
 
 
 def test_fire_kind_head_without_sha_unrelated_records_fires():
-    """reconcile: head ohne head.sha, aber nur fremde Records → PR feuert trotzdem."""
+    """reconcile: head without head.sha, but only unrelated records → PR fires anyway."""
     assert _fk(reconcile=True, per_head=True, done={"on_pr:#2@bbb", "on_pr:#12"}) == "reconcile"
 
 

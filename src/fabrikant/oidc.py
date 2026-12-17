@@ -124,7 +124,7 @@ def check_ready() -> OidcConfig:
     return OidcConfig.from_env()
 
 
-# ---------------------------------------------------------------- IdP-Kommunikation
+# ---------------------------------------------------------------- IdP communication
 def _http_json(url: str, form: dict[str, str] | None = None) -> dict[str, Any]:
     data = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(url, data=data, headers={"Accept": "application/json"})
@@ -178,7 +178,7 @@ def reset_caches() -> None:
         _pending.clear()
 
 
-# ---------------------------------------------------------------- Login-Ablauf
+# ---------------------------------------------------------------- Login flow
 @dataclass
 class _Pending:
     verifier: str  # PKCE code_verifier

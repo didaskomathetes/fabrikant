@@ -1,4 +1,4 @@
-"""Gemeinsame Test-Helfer (kein Fixture-Modul: direkt importieren, `from helpers import …`)."""
+"""Shared test helpers (not a fixture module: import directly, `from helpers import …`)."""
 
 from __future__ import annotations
 
@@ -39,10 +39,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
 
 def load_script(filename: str, name: str, directory: Path = SCRIPTS_DIR) -> ModuleType:
-    """Skript aus ``directory`` (Default: ``scripts/``) als Modul ``name`` laden.
+    """Load the script from ``directory`` (default: ``scripts/``) as module ``name``.
 
-    Nötig, weil Dateinamen mit Bindestrich nicht importierbar sind.
-    Registriert das Modul vor dem Ausführen in ``sys.modules`` — dataclasses lösen Annotationen darüber auf.
+    Needed because filenames with hyphens cannot be imported.
+    Registers the module in ``sys.modules`` before executing it — dataclasses resolve annotations via it.
     """
     spec = importlib.util.spec_from_file_location(name, directory / filename)
     assert spec is not None and spec.loader is not None, filename
@@ -53,7 +53,7 @@ def load_script(filename: str, name: str, directory: Path = SCRIPTS_DIR) -> Modu
 
 
 def not_none(value: T | None) -> T:
-    """Optionales Ergebnis, das der Test als vorhanden erwartet (assert + Typ-Narrowing in einem)."""
+    """Optional result that the test expects to be present (assert + type narrowing in one)."""
     assert value is not None
     return value
 
@@ -65,7 +65,7 @@ def http_error(
     body: bytes = b"",
     headers: dict[str, str] | None = None,
 ) -> urllib.error.HTTPError:
-    """``HTTPError`` wie von ``urlopen``: Header als ``Message``, ``body`` lesbar über ``.read()``."""
+    """``HTTPError`` as from ``urlopen``: headers as ``Message``, ``body`` readable via ``.read()``."""
     msg = Message()
     for key, value in (headers or {}).items():
         msg[key] = value

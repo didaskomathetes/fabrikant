@@ -1,4 +1,4 @@
-"""serve(): Ende per Ctrl+C/SIGTERM/SIGHUP beendet die Step-Prozessgruppen (procs)."""
+"""serve(): ending via Ctrl+C/SIGTERM/SIGHUP terminates the step process groups (procs)."""
 
 from __future__ import annotations
 

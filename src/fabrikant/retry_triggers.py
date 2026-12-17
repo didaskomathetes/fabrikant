@@ -115,7 +115,7 @@ def pr_accepts_forks(spec: dict, loop_name: str) -> bool:
     return bool(trigs) and trigs[0].get("forks") is True
 
 
-# ---------------------------------------------------------------- Cron-Intervall
+# ---------------------------------------------------------------- Cron interval
 
 
 _cron_interval_cache: dict[str, timedelta | None] = {}
@@ -206,7 +206,7 @@ def _trigger_for_key(trigger_key: str, initial_vars: dict | None = None, *, per_
     if m:
         kind, _repo, num = m.groups()
         if kind == "pr":
-            # lokal: scheduler importiert engine (Zyklus)
+            # local: scheduler imports engine (cycle)
             from .scheduler import _pr_run_trigger
 
             v = initial_vars or {}

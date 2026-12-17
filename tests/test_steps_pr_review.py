@@ -1,4 +1,4 @@
-"""Step: pr_review (ADR 0010) — LLM-Review des PR-Diffs + GitHub-Review via Reviewer-Token."""
+"""Step: pr_review (ADR 0010) — LLM review of the PR diff + GitHub review via reviewer token."""
 
 from __future__ import annotations
 
@@ -26,10 +26,10 @@ PUSHED_SHA = "abc1234def"
 
 
 def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
-    """GitHub-API + Agent-Backend + git faken. Reviewer- und Fix-Calls getrennt zählen.
+    """Fake the GitHub API + agent backend + git. Count reviewer and fix calls separately.
 
-    ``heads``: Sequenz der PR-Head-SHAs, die GitHub nacheinander meldet
-    (letzter Wert bleibt stehen); Default: sofort der gepushte Commit."""
+    ``heads``: sequence of PR-head SHAs GitHub reports one after another
+    (the last value stays put); default: immediately the pushed commit."""
     calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "get_pr_calls": 0, "diffs": 0, "prompts": []}
     heads = list(heads or [PUSHED_SHA])
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
@@ -56,10 +56,10 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
 
     def _agent(ctx, step, emit, backend, prompt):
         calls["prompts"].append(prompt)
-        if "You are the developer" in prompt:  # Fix-Runde
+        if "You are the developer" in prompt:  # fix round
             calls["fixes"] += 1
             return {"ok": True, "output": "fixed", "usage": {"total_tokens": 1}}
-        calls["llm_reviews"] += 1  # Review-Runde
+        calls["llm_reviews"] += 1  # review round
         v = verdicts[min(calls["llm_reviews"] - 1, len(verdicts) - 1)]
         return {"ok": True, "output": v, "usage": {"total_tokens": 1}}
 
@@ -76,16 +76,16 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
         return ""
 
     monkeypatch.setattr(pr_review, "_git", _git)
-    # Push läuft über apicommit.push_branch (git oder API je Projekt) — hier als git-Call protokolliert.
+    # Push runs via apicommit.push_branch (git or API per project) — logged here as a git call.
     monkeypatch.setattr(
         pr_review, "push_branch", lambda base, branch: calls["git"].append(("push", "origin", branch)) or ""
     )
     return calls
 
 
-# ---------------------------------------------------------------- Head-Sync nach Fix-Push
+# ---------------------------------------------------------------- head sync after fix push
 def test_rereview_waits_for_pushed_head(monkeypatch, tmp_path):
-    """GitHub meldet erst den alten Head → Re-Review erst, wenn der Fix-Commit Head ist."""
+    """GitHub first reports the old head → re-review only once the fix commit is head."""
     calls = _patch(monkeypatch, [CHANGES, APPROVED], heads=["old", "old", PUSHED_SHA])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
@@ -108,11 +108,11 @@ def test_head_sync_timeout_fails_without_stale_review(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert "veraltetem Diff" in res["summary"] and PUSHED_SHA[:7] in res["summary"]
-    assert calls["diffs"] == 1  # kein zweiter Review auf dem alten Diff
+    assert calls["diffs"] == 1  # no second review on the old diff
     assert calls["llm_reviews"] == 1
 
 
-# ---------------------------------------------------------------- Verdict-Pfade
+# ---------------------------------------------------------------- verdict paths
 def test_approves_first_round(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [APPROVED])
     ctx = _ctx(tmp_path)
@@ -122,7 +122,7 @@ def test_approves_first_round(monkeypatch, tmp_path):
     assert "approved" in res["summary"]
     assert len(calls["reviews"]) == 1
     token, payload = calls["reviews"][0]
-    assert token == "tok-reviewer"  # Reviewer-Identity (App), nicht die Builder-App
+    assert token == "tok-reviewer"  # reviewer identity (app), not the builder app
     assert payload["event"] == "APPROVE"
     assert res["review"]["pr"] == 7
 
@@ -138,8 +138,8 @@ def test_fix_round_then_approve(monkeypatch, tmp_path):
     assert len(calls["reviews"]) == 2
     assert calls["reviews"][0][1]["event"] == "REQUEST_CHANGES"
     assert calls["reviews"][1][1]["event"] == "APPROVE"
-    # Fix-Runde hat commited + gepusht
-    assert ("add", ":/") in calls["git"]  # repo-weit, nicht nur der Subpfad
+    # fix round committed + pushed
+    assert ("add", ":/") in calls["git"]  # repo-wide, not only the subpath
     assert ("push", "origin", "dev") in calls["git"]
 
 
@@ -165,8 +165,8 @@ def test_verified_head_var_is_reserved():
 
 
 def test_review_prompt_includes_issue_requirements(monkeypatch, tmp_path):
-    # Regression (PR #201): ohne Issue/ACs approvte der Reviewer einen Diff,
-    # der den Workflow nur im README behauptete.
+    # Regression (PR #201): without issue/ACs the reviewer approved a diff
+    # that only claimed the workflow in the README.
     prompts = []
     _patch(monkeypatch, [CHANGES, APPROVED])
     agent = pr_review._step_agent_backend
@@ -176,12 +176,12 @@ def test_review_prompt_includes_issue_requirements(monkeypatch, tmp_path):
         return agent(ctx, step, emit, backend, prompt)
 
     monkeypatch.setattr(pr_review, "_step_agent_backend", _spy)
-    ctx = {**_ctx(tmp_path), "issue_number": "83", "issue_title": "CI fehlt", "issue_body": "- AC: fabrikant-ci.yml"}
+    ctx = {**_ctx(tmp_path), "issue_number": "83", "issue_title": "CI missing", "issue_body": "- AC: fabrikant-ci.yml"}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert len(prompts) == 3  # Review, Fix, Re-Review
     for prompt in prompts:
-        assert "#83 CI fehlt" in prompt
+        assert "#83 CI missing" in prompt
         assert "AC: fabrikant-ci.yml" in prompt
 
 
@@ -190,8 +190,8 @@ def test_requirements_empty_without_issue(tmp_path):
 
 
 def test_requirements_title_with_body_placeholder_not_substituted(tmp_path):
-    # Ein {body} im Titel darf nicht durch den Issue-Body ersetzt werden
-    # (format_map substituiert in einem Durchgang, kein verkettetes .replace).
+    # A {body} in the title must not be replaced by the issue body
+    # (format_map substitutes in one pass, no chained .replace).
     ctx = {
         **_ctx(tmp_path),
         "issue_number": "9",
@@ -201,7 +201,7 @@ def test_requirements_title_with_body_placeholder_not_substituted(tmp_path):
     out = pr_review._requirements(ctx)
     assert "fix {body} handling" in out
     assert "the real body" in out
-    # Der Titel-Platzhalter bleibt wörtlich, nur der echte Body-Block ist gefüllt.
+    # The title placeholder stays literal; only the real body block is filled.
     assert out.count("the real body") == 1
 
 
@@ -211,15 +211,15 @@ def test_rounds_exhausted_fails(monkeypatch, tmp_path):
     assert res["ok"] is False
     assert "changes_requested" in res["summary"]
     assert calls["fixes"] == 1
-    assert len(calls["reviews"]) == 2  # beide REQUEST_CHANGES
+    assert len(calls["reviews"]) == 2  # both REQUEST_CHANGES
 
 
 def test_granted_rounds_extend_budget(monkeypatch, tmp_path):
-    """ADR 0059: Eskalations-Freigabe gewährt frische Runden — pr_review addiert sie zum Budget."""
+    """ADR 0059: an escalation grant gives fresh rounds — pr_review adds them to the budget."""
     calls = _patch(monkeypatch, [CHANGES])
     ctx = {**_ctx(tmp_path), pr_review.GRANT_ROUNDS_CTX: 2}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2", "max_rounds": 1}, lambda m: None)
-    # max_rounds=1 + 2 gewährt = 3 → 4 Review-Runden bis zur Erschöpfung
+    # max_rounds=1 + 2 granted = 3 → 4 review rounds until exhausted
     assert res["ok"] is False
     assert len(calls["reviews"]) == 4
     assert calls["fixes"] == 3
@@ -243,33 +243,33 @@ def test_fix_round_without_changes_fails(monkeypatch, tmp_path):
 
 
 def test_unparseable_verdict_fails(monkeypatch, tmp_path):
-    _patch(monkeypatch, ["kein json hier"])
+    _patch(monkeypatch, ["no json here"])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert "kein Verdict" in res["summary"]
 
 
 def test_unparseable_verdict_retried_then_succeeds(monkeypatch, tmp_path):
-    """Lokale Modelle liefern gelegentlich kein gültiges JSON-Verdict (#80): der
-    erste Versuch ist unparsierbar, der Retry liefert ein gültiges Verdict →
-    die Runde schlägt nicht fehl."""
-    calls = _patch(monkeypatch, ["kein json hier", APPROVED])
+    """Local models occasionally return no valid JSON verdict (#80): the
+    first attempt is unparseable, the retry returns a valid verdict →
+    the round does not fail."""
+    calls = _patch(monkeypatch, ["no json here", APPROVED])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert "approved" in res["summary"]
-    assert calls["llm_reviews"] == 2  # 1. Versuch + 1 Retry
+    assert calls["llm_reviews"] == 2  # 1st attempt + 1 retry
 
 
 def test_unparseable_verdict_exhausts_retries(monkeypatch, tmp_path):
-    """Alle Versuche unparsierbar → nach erschöpftem Retry failt die Runde."""
-    calls = _patch(monkeypatch, ["kein json hier"])
+    """Every attempt unparseable → the round fails after the retries are exhausted."""
+    calls = _patch(monkeypatch, ["no json here"])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert "kein Verdict" in res["summary"]
     assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
 
 
-# ---------------------------------------------------------------- Findings ohne Text (Issue #297)
+# ---------------------------------------------------------------- findings without text (issue #297)
 ALT_KEY_CHANGES = json.dumps(
     {
         "verdict": "changes_requested",
@@ -365,8 +365,8 @@ def _prose_failure():
 
 
 def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
-    """Exit 1 + prose (kein Error-Event) ist kein Backend-Fehler: der Verdict-Retry läuft und
-    der zweite Versuch liefert ein gültiges Verdict (lokales Modell, vgl. #80)."""
+    """Exit 1 + prose (no error event) is not a backend error: the verdict retry runs and
+    the second attempt returns a valid verdict (local model, cf. #80)."""
     _patch(monkeypatch, [])
     seen = []
     results = [_prose_failure(), {"ok": True, "output": APPROVED, "usage": {"total_tokens": 1}}]
@@ -379,12 +379,12 @@ def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert "approved" in res["summary"]
-    assert len(seen) == 2  # 1. Versuch (Prose, Exit 1) + 1 Retry
+    assert len(seen) == 2  # 1st attempt (prose, exit 1) + 1 retry
 
 
 def test_prose_session_failure_exhausts_retries_and_reports_output_end(monkeypatch, tmp_path):
-    """Beide Versuche enden mit Prose und Exit 1 → 'kein Verdict' mit dem Ende des Outputs,
-    Klasse `outcome` (nicht `unknown`); der echte Backend-Fehler bleibt außen vor (ADR 0012)."""
+    """Both attempts end with prose and exit 1 → 'no verdict' with the end of the output,
+    class `outcome` (not `unknown`); the real backend error stays out (ADR 0012)."""
     _patch(monkeypatch, [])
     seen = []
     monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *a, **k: seen.append(1) or _prose_failure())
@@ -396,76 +396,76 @@ def test_prose_session_failure_exhausts_retries_and_reports_output_end(monkeypat
     assert len(seen) == 1 + pr_review.VERDICT_RETRIES
 
 
-# ---------------------------------------------------------------- AC-Verifikation (ADR 0013 Stufe 2)
+# ---------------------------------------------------------------- AC verification (ADR 0013 stage 2)
 APPROVED_WITH_AC = json.dumps(
     {
         "verdict": "approved",
         "findings": [],
         "summary": "ok",
         "acceptance": [
-            {"criterion": "Tests grün", "status": "met", "evidence": "pytest"},
-            {"criterion": "Runtime-Verhalten", "status": "unverifiable", "evidence": "nur im Betrieb prüfbar"},
+            {"criterion": "Tests green", "status": "met", "evidence": "pytest"},
+            {"criterion": "Runtime behavior", "status": "unverifiable", "evidence": "only verifiable in operation"},
         ],
     }
 )
 
 
 def test_acceptance_lands_in_run_record(monkeypatch, tmp_path):
-    """AC-Verifikation pro Kriterium im Run-Record (`step.review`); unverifiable blockiert nicht."""
+    """AC verification per criterion in the run record (`step.review`); unverifiable does not block."""
     calls = _patch(monkeypatch, [APPROVED_WITH_AC])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert res["review"]["acceptance"] == [
-        {"criterion": "Tests grün", "status": "met", "evidence": "pytest"},
-        {"criterion": "Runtime-Verhalten", "status": "unverifiable", "evidence": "nur im Betrieb prüfbar"},
+        {"criterion": "Tests green", "status": "met", "evidence": "pytest"},
+        {"criterion": "Runtime behavior", "status": "unverifiable", "evidence": "only verifiable in operation"},
     ]
     assert calls["reviews"][0][1]["event"] == "APPROVE"
-    # unverifiable ist im Review-Text nachvollziehbar
+    # unverifiable is traceable in the review text
     body = calls["reviews"][0][1]["body"]
-    assert "met: Tests grün" in body and "unverifiable: Runtime-Verhalten" in body
+    assert "met: Tests green" in body and "unverifiable: Runtime behavior" in body
 
 
 def test_unmet_acceptance_forces_changes_requested(monkeypatch, tmp_path):
-    """Reviewer sagt approved, aber ein AC ist unmet → deterministisch changes_requested
-    (bounded Fix-Runden greifen); unmet-Kriterium als high-Finding an den Fixer."""
+    """Reviewer says approved, but an AC is unmet → deterministically changes_requested
+    (bounded fix rounds apply); the unmet criterion goes to the fixer as a high finding."""
     verdict = json.dumps(
         {
             "verdict": "approved",
             "findings": [],
             "summary": "ok",
-            "acceptance": [{"criterion": "CI-Datei fehlt", "status": "unmet", "evidence": "nicht im Diff"}],
+            "acceptance": [{"criterion": "CI file missing", "status": "unmet", "evidence": "not in the diff"}],
         }
     )
     calls = _patch(monkeypatch, [verdict, APPROVED])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
-    assert calls["fixes"] == 1  # Fix-Runde ausgelöst
+    assert calls["fixes"] == 1  # fix round triggered
     assert calls["reviews"][0][1]["event"] == "REQUEST_CHANGES"
     body = calls["reviews"][0][1]["body"]
-    assert "unmet acceptance criterion: CI-Datei fehlt" in body
-    assert "unmet: CI-Datei fehlt" in body
-    # Fix-Prompt trägt das unmet-Kriterium als Finding
-    assert res["review"]["verdict"] == "approved"  # Endzustand nach Fix + Re-Review
+    assert "unmet acceptance criterion: CI file missing" in body
+    assert "unmet: CI file missing" in body
+    # fix prompt carries the unmet criterion as a finding
+    assert res["review"]["verdict"] == "approved"  # final state after fix + re-review
 
 
 def test_unmet_acceptance_survives_finding_cap(monkeypatch, tmp_path):
-    """Unmet-ACs sind high und überleben das max_findings-Cap (sonst fixt die Runde nichts)."""
+    """Unmet ACs are high and survive the max_findings cap (otherwise the round fixes nothing)."""
     verdict = json.dumps(
         {
             "verdict": "approved",
             "findings": [{"severity": "low", "text": f"nit {i}"} for i in range(10)],
             "summary": "ok",
-            "acceptance": [{"criterion": "AC fehlt", "status": "unmet", "evidence": ""}],
+            "acceptance": [{"criterion": "AC missing", "status": "unmet", "evidence": ""}],
         }
     )
     calls = _patch(monkeypatch, [verdict, APPROVED])
     pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_findings": 2}, lambda m: None)
     body = calls["reviews"][0][1]["body"]
-    assert "unmet acceptance criterion: AC fehlt" in body
+    assert "unmet acceptance criterion: AC missing" in body
 
 
 def test_invalid_acceptance_verdict_rejected(monkeypatch, tmp_path):
-    """Ungültiges acceptance-JSON (unbekannter Status) → kein Verdict → Step failt."""
+    """Invalid acceptance JSON (unknown status) → no verdict → the step fails."""
     bad = json.dumps(
         {
             "verdict": "approved",
@@ -478,10 +478,10 @@ def test_invalid_acceptance_verdict_rejected(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert "kein Verdict" in res["summary"]
-    assert calls["reviews"] == []  # nichts gepostet
+    assert calls["reviews"] == []  # nothing posted
 
 
-# ---------------------------------------------------------------- Cold-Critic + Config
+# ---------------------------------------------------------------- cold critic + config
 def test_missing_model_fails(monkeypatch, tmp_path):
     _patch(monkeypatch, [APPROVED])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r"}, lambda m: None)
@@ -503,18 +503,18 @@ def test_missing_repo_raises():
         pr_review._step_pr_review(_ctx("/tmp"), {}, lambda m: None)
 
 
-# ---------------------------------------------------------------- PR-Auflösung
+# ---------------------------------------------------------------- PR resolution
 def test_pr_number_from_step_def(monkeypatch, tmp_path):
     _patch(monkeypatch, [APPROVED])
     ctx = _ctx(tmp_path)
-    ctx["pr_number"] = "1"  # Step-Def muss gewinnen
+    ctx["pr_number"] = "1"  # step def must win
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2", "pr": "9"}, lambda m: None)
     assert res["ok"] is True
     assert res["review"]["pr"] == 9
 
 
 def test_pr_number_from_api_lookup(monkeypatch, tmp_path):
-    """Kein ctx-pr_number, kein Step-pr → Lookup per Head-Branch."""
+    """No ctx pr_number, no step pr → lookup by head branch."""
     _patch(monkeypatch, [APPROVED])
 
     def _api(method, url, token, payload=None, accept=None):
@@ -542,9 +542,9 @@ def test_pr_number_unresolvable(monkeypatch, tmp_path):
         pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
 
 
-# ---------------------------------------------------------------- Konvergenz + Builder-Fixes (ADR 0039)
+# ---------------------------------------------------------------- convergence + builder fixes (ADR 0039)
 def _spy_agent(monkeypatch, verdicts):
-    """Wie _patch, zeichnet aber jeden Agent-Call (backend, model, prompt) auf."""
+    """Like _patch, but records every agent call (backend, model, prompt)."""
     calls = _patch(monkeypatch, verdicts)
     seen = []
     inner = pr_review._step_agent_backend
@@ -586,7 +586,7 @@ def test_fix_step_without_builder_falls_back_to_env(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
     fix = pr_review._fix_step({}, {"backend": "copilot", "model": "critic"})
     assert fix["backend"] == "opencode"
-    assert fix["model"] == ""  # → FABRIKANT_AGENT_MODEL im Agent-Backend, nicht das Reviewer-Modell
+    assert fix["model"] == ""  # → FABRIKANT_AGENT_MODEL in the agent backend, not the reviewer model
 
 
 def test_rereview_prompt_carries_previous_findings(monkeypatch, tmp_path):
@@ -616,7 +616,7 @@ def test_review_body_includes_suggestion(monkeypatch, tmp_path):
     assert "- [medium] off by one\n  suggestion: use >=" in calls["reviews"][0][1]["body"]
 
 
-# ---------------------------------------------------------------- Variante + Timeout der Fix-Runde
+# ---------------------------------------------------------------- variant + timeout of the fix round
 def test_fix_step_inherits_builder_variant_and_default_timeout():
     fix = pr_review._fix_step({"last_agent_variant": "medium"}, {"backend": "copilot", "model": "critic"})
     assert fix["variant"] == "medium"
@@ -643,12 +643,12 @@ def test_fix_round_passes_variant_to_agent(monkeypatch, tmp_path):
     pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "critic", "fix_timeout": 60}, lambda m: None)
     assert calls["fixes"] == 1
     assert (steps[1]["variant"], steps[1]["timeout"]) == ("medium", 60)
-    assert "variant" not in steps[0]  # Review-Runde bleibt unberührt
+    assert "variant" not in steps[0]  # review round stays untouched
 
 
-# ---------------------------------------------------------------- fix_checks (vor Commit/Push)
+# ---------------------------------------------------------------- fix_checks (before commit/push)
 def _fake_shell(monkeypatch, results):
-    """_step_shell faken: ``results`` = {cmd: result}; protokolliert (cmd, timeout)."""
+    """Fake _step_shell: ``results`` = {cmd: result}; records (cmd, timeout)."""
     ran = []
 
     def _shell(ctx, step, emit):
@@ -684,7 +684,7 @@ def test_fix_check_failure_blocks_commit_and_push(monkeypatch, tmp_path):
     assert res["ok"] is False
     assert "fix check 'test' red" in res["summary"] and "FAILED test_x" in res["summary"]
     assert res["failure_kind"] == "outcome"
-    assert [c for c, _ in ran] == ["lint", "test"]  # stoppt beim ersten roten Check
+    assert [c for c, _ in ran] == ["lint", "test"]  # stops at the first red check
     assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
     assert ran[0][1] == pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S
 
@@ -1435,7 +1435,7 @@ def test_reviewer_step_does_not_leak_shared_state():
 
 def test_unparseable_verdict_retries_stay_read_only(monkeypatch, tmp_path):
     """Every attempt of the verdict retry loop runs with the read-only step def."""
-    _patch(monkeypatch, ["kein json hier"])
+    _patch(monkeypatch, ["no json here"])
     seen = _spy_steps(monkeypatch)
     pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert len(seen) == 1 + pr_review.VERDICT_RETRIES
@@ -1573,7 +1573,7 @@ def test_changes_requested_emit_uses_the_message_catalog(monkeypatch, tmp_path):
 
 def test_no_verdict_fallback_summary_is_localized(monkeypatch, tmp_path):
     """Without a backend summary, the failure names the output via the catalog (not hard-coded German)."""
-    _patch(monkeypatch, ["kein json hier"])
+    _patch(monkeypatch, ["no json here"])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert pr_review.t("steps.pr_review.unreadable_output") in res["summary"]

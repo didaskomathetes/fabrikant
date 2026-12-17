@@ -276,7 +276,7 @@ def queue_payload(records: list[dict[str, Any]], specs: dict[str, dict[str, Any]
     now_ts = time.time()
 
     def _local_ts(value: Any) -> str:
-        """Record-`started` (naive UTC-ISO) → lokale ISO-String; defekt → ''."""
+        """Record `started` (naive UTC ISO) → local ISO string; broken → ''."""
         try:
             return datetime.fromisoformat(str(value)).replace(tzinfo=UTC).astimezone().isoformat(timespec="seconds")
         except (TypeError, ValueError):

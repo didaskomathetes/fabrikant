@@ -1,19 +1,18 @@
-"""Browser-Tests (Playwright/Chromium) für die fabrikant-UI.
+"""Browser tests (Playwright/Chromium) for the fabrikant UI.
 
-Startet einen isolierten fabrikant-HTTP-Server (eigene FABRIKANT_HOME mit Test-Spec +
-Fake-Run) und prüft die interaktiven UI-Verhalten, die in den letzten Iterationen
-repariert wurden:
+Starts an isolated fabrikant HTTP server (its own FABRIKANT_HOME with a test spec +
+fake run) and checks the interactive UI behaviors repaired in recent iterations:
 
-- Projekt-Detail-View ist scrollbar (kein "blockiert" durch das Chat-Panel)
-- Chat-Panel deckt Detail-Content nicht ab (Content scrollt darüber hinaus)
-- Run-Panel ist ein Modal, das über dem Chat liegt (z-index)
-- Run-Log ist scrollbar
-- Loops sind klickbar → Spec klappt auf
-- Akkordeon: nur eine Loop-Spec gleichzeitig offen
-- Spec-Views (raw YAML + Loop-Spec) haben funktionierende Scrollbars
+- project detail view is scrollable (not "blocked" by the chat panel)
+- chat panel does not cover detail content (content scrolls beyond it)
+- run panel is a modal above the chat (z-index)
+- run log is scrollable
+- loops are clickable → spec expands
+- accordion: only one loop spec open at a time
+- spec views (raw YAML + loop spec) have working scrollbars
 
-Laufzeit: ~10-20 s (Browser-Start + Interaktion). Mit `-m "not browser"`
-ausblendbar, falls kein Chromium installiert ist.
+Runtime: ~10-20 s (browser start + interaction). Can be deselected with `-m "not browser"`
+if no Chromium is installed.
 """
 
 from __future__ import annotations
@@ -27,29 +26,29 @@ from fabrikant import config
 
 pytestmark = pytest.mark.browser
 
-# Test-Projekt: 4 Loops (genug Content, damit die Detail-View bei kleiner
-# Viewport-Höhe überläuft) + ein Loop mit vielen Steps (für Loop-Spec-Scroll).
+# Test project: 4 loops (enough content for the detail view to overflow at a small
+# viewport height) + one loop with many steps (for the loop-spec scroll test).
 SPEC_YAML = """\
 name: uitest
-description: "UI-Browser-Testprojekt"
+description: "UI browser test project"
 root: __ROOT__
 repo:
   branch: main
 loops:
   lint:
-    description: "Lint-Loop"
+    description: "Lint loop"
     triggers:
       - {type: manual}
     steps:
       - {type: shell, name: "check", cmd: "echo lint"}
   test:
-    description: "Test-Loop"
+    description: "Test loop"
     triggers:
       - {type: manual}
     steps:
       - {type: shell, name: "run-tests", cmd: "echo test", timeout: 60}
   develop:
-    description: "Develop-Loop"
+    description: "Develop loop"
     triggers:
       - {type: manual}
     steps:
@@ -58,7 +57,7 @@ loops:
       - {type: shell, name: "checks", cmd: "echo checks", timeout: 1800}
       - {type: pr, name: "pr", base: "main", title: "t", approval: true}
   big:
-    description: "Loop mit vielen Steps (für Scroll-Test)"
+    description: "Loop with many steps (for scroll test)"
     triggers:
       - {type: manual}
     steps:
@@ -85,7 +84,7 @@ loops:
 """
 
 RUN_ID = "20260101T000000Z-uitest"
-# Zweiter Run im Status needs_approval → testet die Approval-Buttons im Modal.
+# Second run in status needs_approval → tests the approval buttons in the modal.
 RUN_ID_APPROVAL = "20260102T000000Z-uitest-appr"
 RUN_RECORD_APPROVAL = {
     "id": RUN_ID_APPROVAL,
@@ -95,13 +94,13 @@ RUN_RECORD_APPROVAL = {
     "trigger": "manual",
     "started": "2026-01-02T00:00:00Z",
     "waiting_step": "pr",
-    "approval": {"what": "PR öffnen", "tier": 2},
+    "approval": {"what": "Open PR", "tier": 2},
     "steps": [
         {"name": "prepare", "type": "git", "status": "pass", "summary": "ok", "duration_s": 1.0},
     ],
 }
-# Älterer needs_approval-Run → testet die Sortierung (neueste zuerst) der
-# Freigabe-Liste im Projekt-View.
+# Older needs_approval run → tests the sorting (newest first) of the
+# approval list in the project view.
 RUN_ID_APPROVAL_OLD = "20260101T120000Z-uitest-appr-old"
 RUN_RECORD_APPROVAL_OLD = {
     "id": RUN_ID_APPROVAL_OLD,
@@ -111,10 +110,10 @@ RUN_RECORD_APPROVAL_OLD = {
     "trigger": "manual",
     "started": "2026-01-01T12:00:00Z",
     "waiting_step": "check",
-    "approval": {"what": "Shell-Befehl: echo alt", "tier": 1},
+    "approval": {"what": "Shell command: echo old", "tier": 1},
     "steps": [],
 }
-# 12 Steps mit je langem Output → Run-Log überläuft die Modal-Höhe (Scroll-Test).
+# 12 steps with long output each → run log overflows the modal height (scroll test).
 RUN_RECORD = {
     "id": RUN_ID,
     "project": "uitest",
@@ -135,7 +134,7 @@ RUN_RECORD = {
         for i in range(12)
     ],
 }
-# Letzter Run einer erschöpften Retry-Kette („Abgelegt“-Liste, ADR 0036).
+# Last run of an exhausted retry chain ("shelved" list, ADR 0036).
 RUN_ID_SHELVED = "20260103T000000Z-uitest-slv"
 RUN_RECORD_SHELVED = {
     "id": RUN_ID_SHELVED,
@@ -151,30 +150,30 @@ RUN_RECORD_SHELVED = {
     "finished": "2026-01-03T00:00:05Z",
 }
 
-# XSS-Regression (Issue #268): Namen mit Anführungszeichen und < > müssen
-# gerendert, klickbar und code-frei sein. XSS_PROJECT deckt alle drei
-# Sonderzeichen ab; XSS_BREAKOUT wäre in einem Inline-Handler
-# (onclick="selectProject('…')") ein Code-Injection-Vektor.
+# XSS regression (issue #268): names with quotes and < > must be
+# rendered, clickable and code-free. XSS_PROJECT covers all three
+# special characters; XSS_BREAKOUT would be a code-injection vector in an inline handler
+# (onclick="selectProject('…')").
 XSS_PROJECT = "a'b\"c<d"
 XSS_BREAKOUT = "x');window.__pwned=1;('"
 
 
 @pytest.fixture
 def fabrikant_home(tmp_path, monkeypatch):
-    """Isolierte FABRIKANT_HOME mit Test-Spec + Fake-Run (toucht echte Daten nicht)."""
+    """Isolated FABRIKANT_HOME with test spec + fake run (does not touch real data)."""
     home = tmp_path / "fabrikant_home"
     (home / "projects").mkdir(parents=True)
     (home / "runs" / "uitest").mkdir(parents=True)
     (home / "projects" / "uitest.fabrikant.yaml").write_text(SPEC_YAML.replace("__ROOT__", str(home)))
     # The develop loop's prompt_file must exist next to the spec: load refuses a missing one (ADR 0075 stage 2).
     (home / "projects" / "p.md").write_text("UI test prompt\n")
-    # Rohes Log des Fake-Runs → Test für den Log-Toggle im Run-Panel.
+    # Raw log of the fake run → test for the log toggle in the run panel.
     (home / "runs" / "uitest" / f"{RUN_ID}.log").write_text(
         "[00:00:00] run start\n[00:00:01] step check: ok\n[00:00:05] run done\n", encoding="utf-8"
     )
     monkeypatch.setattr(config, "PROJECTS_DIR", home / "projects")
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
-    monkeypatch.setattr(config, "STATE_DIR", home / "state")  # pause/resume-Tests
+    monkeypatch.setattr(config, "STATE_DIR", home / "state")  # pause/resume tests
     for record in (RUN_RECORD, RUN_RECORD_APPROVAL, RUN_RECORD_APPROVAL_OLD):
         put_run("uitest", record)
     return home
@@ -182,15 +181,15 @@ def fabrikant_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def fabrikant_url(fabrikant_home, live_server):
-    """fabrikant-HTTP-Server auf einem freien Port (ohne Scheduler)."""
+    """fabrikant HTTP server on a free port (without scheduler)."""
     return live_server()
 
 
 @pytest.fixture
 def page(fabrikant_url):
-    """Chromium-Seite auf der UI (kleiner Viewport, damit Content überläuft;
-    Browser-Sprache auf de-DE gepinnt, da die Assertions deutsche UI-Strings
-    erwarten; i18n-Verhalten testet test_i18n_browser.py)."""
+    """Chromium page on the UI (small viewport, so content overflows;
+    browser language pinned to de-DE because the assertions expect German UI
+    strings; test_i18n_browser.py covers i18n behavior)."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -209,7 +208,7 @@ def _select_project(page, name="uitest"):
 
 
 def _open_run(page, run_id):
-    """Run-Modal über die Runs-Liste (Historie) am Ende des Detail-Views öffnen."""
+    """Open the run modal via the runs list (history) at the end of the detail view."""
     page.click(f"#h-list .histrow[data-run='{run_id}'] .histmain")
 
 
@@ -223,41 +222,41 @@ def _zindex(page, sel):
 
 
 def test_project_view_shows_approval_count_badge(page):
-    """Der Projekt-View zeigt die Anzahl offener Freigabe-Anfragen als Badge."""
+    """The project view shows the number of open approval requests as a badge."""
     badge = page.locator("#projects .project .apprbadge")
     assert badge.count() == 1
     assert "2" in badge.inner_text()
 
 
 def test_approval_badge_opens_inbox_filtered_by_project(page):
-    """Badge-Klick öffnet den Freigaben-Eingang, gefiltert aufs Projekt — ohne das
-    Projekt auszuwählen (innerstes data-act gewinnt)."""
+    """A click on the badge opens the approvals inbox, filtered to the project — without
+    selecting the project (the innermost data-act wins)."""
     assert page.evaluate("state.selected") is None
     page.click("#projects .apprbadge")
     page.wait_for_selector("#inbox:not(.hidden) .inboxrow")
-    assert page.evaluate("state.selected") is None, "Badge-Klick darf das Projekt nicht auswählen"
+    assert page.evaluate("state.selected") is None, "badge click must not select the project"
     assert page.evaluate("location.hash") == "#/requests?project=uitest"
     assert page.is_hidden("#projects") and page.is_hidden("#detail")
     assert page.eval_on_selector("#inbox-project", "el => el.value") == "uitest"
     rows = page.locator("#inbox .inboxrow")
     assert rows.count() == 2
-    # Älteste zuerst (Standard-Sortierung): der 2026-01-01-Run vor dem 2026-01-02-Run.
+    # Oldest first (default sorting): the 2026-01-01 run before the 2026-01-02 run.
     assert rows.nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL_OLD}"
     assert rows.nth(1).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
-    # Zurück zur Projektansicht über die Kopfleiste.
+    # Back to the project view via the header bar.
     page.click("#navprojects")
     page.wait_for_selector("#projects:not(.hidden) .project")
     assert page.is_hidden("#inbox")
 
 
 def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
-    """Klick auf einen Eintrag öffnet die Detailseite mit dem Approval-Kontext (was/warum)
-    und den Freigabe-Buttons; „Run-Log öffnen“ öffnet das Run-Modal wie bisher."""
+    """Clicking an entry opens the detail page with the approval context (what/why)
+    and the approval buttons; "open run log" opens the run modal as before."""
     page.click("#inboxlink")
     page.click(f"#inbox .inboxrow[data-id='run:{RUN_ID_APPROVAL}']")
     page.wait_for_selector("#inbox .inboxdetail .runapproval")
     assert page.evaluate("location.hash") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
-    assert "PR öffnen" in page.inner_text("#inbox .runapproval")
+    assert "Open PR" in page.inner_text("#inbox .runapproval")
     assert page.locator("#inbox [data-act=inbox-approve]").count() == 1
     assert page.locator("#inbox [data-act=inbox-reject]").count() == 1
     page.click("#inbox [data-act=inbox-run]")
@@ -269,7 +268,7 @@ def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
 
 
 def test_inbox_list_survives_refresh(page):
-    """Die Inbox-Liste überlebt Auto-Refreshes; die Filterleiste bleibt dabei stehen."""
+    """The inbox list survives auto-refreshes; the filter bar stays put."""
     page.click("#inboxlink")
     page.wait_for_selector("#inbox .inboxrow")
     page.select_option("#inbox-sort", "newest")
@@ -282,7 +281,7 @@ def test_inbox_list_survives_refresh(page):
 
 
 def test_inbox_row_tolerates_non_string_requested_at(page):
-    """Ein Eintrag mit nicht-string `requested_at` bricht die Inbox-Liste nicht ab."""
+    """An entry with a non-string `requested_at` does not break the inbox list."""
     html = page.evaluate(
         """() => inboxRowHtml({kind: "run_gate", id: "run:r1", project: "p", loop: "develop", requested_at: 42,
                                step: "", reason: "", summary: "x", requested_by: ""})"""
@@ -291,9 +290,9 @@ def test_inbox_row_tolerates_non_string_requested_at(page):
 
 
 def test_shelved_list_shows_exhausted_chain_with_actions(page, fabrikant_home):
-    """ADR 0036: Erschöpfte Kette als „Abgelegt“-Badge in der Projekt-Liste; Badge-Klick
-    zeigt Klasse, letzten Fehler, Versuchszahl und die Aktionen *jetzt erneut* /
-    *verwerfen* (analog Freigaben)."""
+    """ADR 0036: exhausted chain as a "shelved" badge in the project list; badge click
+    shows class, last error, attempt count and the *retry now* /
+    *discard* actions (like approvals)."""
     (fabrikant_home / "state").mkdir(exist_ok=True)
     put_run("uitest", RUN_RECORD_SHELVED)
     (fabrikant_home / "state" / "retry-chains.json").write_text(
@@ -318,7 +317,7 @@ def test_shelved_list_shows_exhausted_chain_with_actions(page, fabrikant_home):
     badge = page.locator("#projects .shelvedbadge")
     assert badge.count() == 1
     assert "1" in badge.inner_text()
-    page.click("#projects .shelvedbadge")  # Projekt wählen o. ä. muss nicht sein (stopPropagation)
+    page.click("#projects .shelvedbadge")  # selecting the project need not happen (stopPropagation)
     page.wait_for_selector("#projects .shelvedline")
     line = page.locator("#projects .shelvedline")
     assert line.count() == 1
@@ -333,57 +332,57 @@ def test_shelved_list_shows_exhausted_chain_with_actions(page, fabrikant_home):
 
 
 def test_detail_view_is_scrollable(page):
-    """Die Projekt-Detail-View muss scrollen, wenn der Content überläuft."""
+    """The project detail view must scroll when content overflows."""
     _select_project(page)
     box = page.eval_on_selector(
         "#detail", "el => ({sh: el.scrollHeight, ch: el.clientHeight, oy: getComputedStyle(el).overflowY})"
     )
     assert box["oy"] == "auto"
-    assert box["sh"] > box["ch"], f"Detail-View sollte überlaufen (sh={box['sh']}, ch={box['ch']})"
-    # Scrollen funktioniert: scrollTop lässt sich setzen und bleibt.
+    assert box["sh"] > box["ch"], f"detail view should overflow (sh={box['sh']}, ch={box['ch']})"
+    # Scrolling works: scrollTop can be set and sticks.
     page.eval_on_selector("#detail", "el => { el.scrollTop = 120; }")
     assert page.eval_on_selector("#detail", "el => el.scrollTop") >= 100
 
 
 def test_chat_does_not_block_detail_content(page):
-    """Mit offenem Chat kann der Detail-Content darüber hinaus gescrollt werden."""
+    """With the chat open, detail content can be scrolled beyond it."""
     _select_project(page)
     _open_chat(page)
     assert "chat-open" in page.get_attribute("body", "class")
-    # Padding-bottom kompensiert die Chat-Höhe → Content scrollt über das Panel.
+    # Padding-bottom compensates the chat height → content scrolls over the panel.
     pad = page.eval_on_selector("#detail", "el => parseInt(getComputedStyle(el).paddingBottom)")
-    assert pad >= 340, f"padding-bottom sollte Chat-Höhe kompensieren (ist {pad})"
-    # Letzten Loop nach oben scrollen → er liegt dann über dem Chat-Panel.
+    assert pad >= 340, f"padding-bottom should compensate the chat height (is {pad})"
+    # Scroll the last loop to the top → it lies above the chat panel.
     page.eval_on_selector("#detail", "el => { el.scrollTop = el.scrollHeight; }")
     big = page.locator("#loop-big")
     assert big.is_visible()
     r = big.bounding_box()
     chat_top = page.eval_on_selector("#chatpanel", "el => el.getBoundingClientRect().top")
-    assert r["y"] + r["height"] <= chat_top + 1, "Letzter Loop muss über dem Chat-Panel liegen"
+    assert r["y"] + r["height"] <= chat_top + 1, "last loop must lie above the chat panel"
 
 
 def test_run_panel_is_modal_above_chat(page):
-    """Run-Panel ist ein Modal mit höherem z-index als das Chat-Panel."""
+    """Run panel is a modal with a higher z-index than the chat panel."""
     _select_project(page)
     _open_chat(page)
     _open_run(page, RUN_ID)
     page.wait_for_selector("#runpanel:not(.hidden)")
     assert _zindex(page, "#runpanel") > _zindex(page, "#chatpanel")
-    # Backdrop ist sichtbar und liegt über dem Chat.
+    # Backdrop is visible and lies above the chat.
     assert page.locator("#runbackdrop").is_visible()
     assert _zindex(page, "#runbackdrop") > _zindex(page, "#chatpanel")
-    # Element in der Mitte des Run-Panels gehört zum Run-Panel (nicht zum Chat).
+    # Element at the center of the run panel belongs to the run panel (not the chat).
     mid = page.eval_on_selector(
         "#runpanel",
         "el => { const r = el.getBoundingClientRect(); "
         "const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); "
         "return t ? (t.closest('#runpanel') !== null) : false; }",
     )
-    assert mid, "Mitte des Run-Panels muss vom Run-Panel belegt sein (nicht vom Chat)"
+    assert mid, "center of the run panel must be occupied by the run panel (not the chat)"
 
 
 def test_run_log_is_scrollable(page):
-    """Das Run-Log scrollt, wenn der Output lang ist."""
+    """The run log scrolls when output is long."""
     _select_project(page)
     _open_run(page, RUN_ID)
     page.wait_for_selector("#runpanel:not(.hidden)")
@@ -391,13 +390,13 @@ def test_run_log_is_scrollable(page):
         "#runlog", "el => ({sh: el.scrollHeight, ch: el.clientHeight, oy: getComputedStyle(el).overflowY})"
     )
     assert box["oy"] == "auto"
-    assert box["sh"] > box["ch"], "Run-Log sollte überlaufen"
+    assert box["sh"] > box["ch"], "run log should overflow"
     page.eval_on_selector("#runlog", "el => { el.scrollTop = 200; }")
     assert page.eval_on_selector("#runlog", "el => el.scrollTop") >= 150
 
 
 def test_run_modal_tabs_log_and_transcript(page):
-    """Tabs Übersicht/Log/Transkript: Log kommt per SSE, Übersicht ist der Default."""
+    """Tabs overview/log/transcript: log comes via SSE, overview is the default."""
     _select_project(page)
     _open_run(page, RUN_ID)
     page.wait_for_selector("#runpanel:not(.hidden)")
@@ -414,8 +413,8 @@ def test_run_modal_tabs_log_and_transcript(page):
 
 
 def test_run_modal_trace_tab(page, fabrikant_home):
-    """#128: Trace-Tab zeigt die chronologische Step-Timeline aus dem Session-Log:
-    Step-Header (Status, Dauer, Usage), Agent-Events als Drill-down, Artefakt-Liste."""
+    """#128: trace tab shows the chronological step timeline from the session log:
+    step header (status, duration, usage), agent events as drill-down, artifact list."""
     from fabrikant import sessionlog
 
     lg = sessionlog.SessionLog(RUN_ID, "uitest", "lint")
@@ -455,19 +454,19 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     head = page.eval_on_selector("#runlog .trace-step .trace-stephead", "el => el.textContent")
     assert "5s" in head and "1.2k" in head  # duration + compact token count
     assert page.locator("#runlog .trace-step .badge.verdict").count() == 1  # verdict from the run record
-    # Agent-Events als (collapsed) Drill-down
+    # Agent events as (collapsed) drill-down
     assert page.locator("#runlog .trace-event").count() == 3
     assert page.locator("#runlog .trace-event-tool_call").count() == 1
-    # Tool-Calls mit der Zeit des Aufrufs (nicht der Event-Schreibzeit, cf. Issue #252)
+    # Tool calls with the time of the call (not the event write time, cf. issue #252)
     tool_head = page.eval_on_selector("#runlog .trace-event-tool_call summary", "el => el.textContent")
     assert "2001-01-01T00:00:00+00:00" in tool_head
-    # Artefakt-Liste
+    # Artifact list
     assert page.locator("#runlog .trace-artifact").count() == 1
     assert "/tmp/report.md" in page.eval_on_selector("#runlog .trace-artifact", "el => el.textContent")
 
 
 def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
-    """Neue Log-Zeilen eines laufenden Runs erscheinen ohne Reload; „folgen“ steuert Auto-Scroll."""
+    """New log lines of a running run appear without a reload; "follow" controls auto-scroll."""
     rid = "20260103T000000Z-uitest-live"
     d = fabrikant_home / "runs" / "uitest"
     log = d / f"{rid}.log"
@@ -478,14 +477,14 @@ def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
     page.wait_for_selector("#runpanel:not(.hidden)")
     page.click('#runtabs [data-tab="log"]')
     page.wait_for_function("document.querySelector('#runlog .runrawlog')?.textContent.includes('early 199')")
-    # folgen aktiv → ans Ende gescrollt
+    # follow active → scrolled to the end
     assert page.eval_on_selector("#runlog", "el => el.scrollHeight - el.scrollTop - el.clientHeight") < 5
     with log.open("a") as f:
         f.write("LIVE-LINE\n")
     page.wait_for_function(
         "document.querySelector('#runlog .runrawlog').textContent.includes('LIVE-LINE')", timeout=2000
     )
-    # folgen aus → Scrollposition bleibt bei neuen Zeilen
+    # follow off → scroll position stays put with new lines
     page.uncheck("#runfollow")
     page.eval_on_selector("#runlog", "el => { el.scrollTop = 0; }")
     with log.open("a") as f:
@@ -512,15 +511,15 @@ def test_run_modal_links_the_gate_instead_of_deciding_it(page):
 
 
 def _opacity(page, sel):
-    """Sichtbare Opazität: Produkt über die Ahnen-Kette (opacity vererbt sich
-    nicht als Computed Value, ein abgeblendeter Parent blendet aber mit ab)."""
+    """Visible opacity: product over the ancestor chain (opacity is not inherited
+    as a computed value, but a dimmed parent dims its children too)."""
     js = "e => { let o = 1; for (; e; e = e.parentElement) o *= +getComputedStyle(e).opacity; return o; }"
     return float(page.eval_on_selector(sel, js))
 
 
 def test_disabled_loop_keeps_state_buttons_visible(fabrikant_home, page):
-    """Deaktivierter Loop: Inhalt abgeblendet, resume/pause bleiben voll sichtbar
-    und klickbar; ▶ run ist gesperrt. resume aktiviert den Loop wieder."""
+    """Disabled loop: content dimmed, resume/pause stay fully visible
+    and clickable; ▶ run is locked. resume re-enables the loop."""
     from fabrikant import pause
 
     pause.set_state("uitest", "lint", "disabled", actor="test")
@@ -533,7 +532,7 @@ def test_disabled_loop_keeps_state_buttons_visible(fabrikant_home, page):
     assert _opacity(page, "#loop-lint .ldesc") < 1
     assert page.is_disabled("#loop-lint button.run")
     assert page.get_attribute("#loop-lint .runlock", "title") == "Loop deaktiviert — erst ▶ fortsetzen"
-    page.click("#loop-lint")  # Spec aufklappen: auch sie wird abgeblendet
+    page.click("#loop-lint")  # expand spec: it is dimmed too
     page.wait_for_selector("#loopspec-lint:not(.hidden)")
     assert _opacity(page, "#loopspec-lint") < 1
     page.click(resume)
@@ -542,8 +541,8 @@ def test_disabled_loop_keeps_state_buttons_visible(fabrikant_home, page):
 
 
 def test_project_disabled_run_hint_points_to_project_resume(fabrikant_home, page):
-    """Projekt deaktiviert, Loop selbst aktiv: der Hinweis am gesperrten ▶ run
-    verweist auf den Projekt-Kopf (die Loop-Karte hat dann keinen resume-Button)."""
+    """Project disabled, loop itself active: the hint on the locked ▶ run
+    points to the project header (the loop card then has no resume button)."""
     from fabrikant import pause
 
     pause.set_state("uitest", None, "disabled", actor="test")
@@ -556,27 +555,27 @@ def test_project_disabled_run_hint_points_to_project_resume(fabrikant_home, page
 
 
 def test_loop_click_opens_spec(page):
-    """Klick auf einen Loop klappt seine Spec auf."""
+    """Clicking a loop expands its spec."""
     _select_project(page)
     spec = page.locator("#loopspec-lint")
     assert spec.get_attribute("class").count("hidden") == 1
     page.click("#loop-lint")
     page.wait_for_selector("#loopspec-lint:not(.hidden)")
     assert "open" in page.get_attribute("#loop-lint", "class")
-    # Warten, bis die Spec-Steps gerendert sind (async Fetch / Pre-Fetch).
+    # Wait until the spec steps are rendered (async fetch / prefetch).
     page.wait_for_selector("#loopspec-lint .loopspec-step", timeout=5000)
     assert page.locator("#loopspec-lint .loopspec-step").count() >= 1
     assert page.locator("#loopspec-lint").inner_text().count("check") >= 1
 
 
 def test_loop_spec_is_accordion(page):
-    """Nur eine Loop-Spec gleichzeitig offen (Akkordeon)."""
+    """Only one loop spec open at a time (accordion)."""
     _select_project(page)
     page.click("#loop-lint")
     page.wait_for_selector("#loopspec-lint:not(.hidden)")
     page.click("#loop-test")
     page.wait_for_selector("#loopspec-test:not(.hidden)")
-    # lint ist wieder geschlossen, test offen.
+    # lint is closed again, test open.
     assert "hidden" in page.get_attribute("#loopspec-lint", "class")
     assert "open" not in page.get_attribute("#loop-lint", "class")
     assert "hidden" not in page.get_attribute("#loopspec-test", "class")
@@ -584,19 +583,19 @@ def test_loop_spec_is_accordion(page):
 
 
 def test_open_spec_survives_rerender(page):
-    """Eine offene Loop-Spec überlebt (auch mehrere) Re-Renders (Auto-Refresh)."""
+    """An open loop spec survives (multiple) re-renders (auto-refresh)."""
     _select_project(page)
     page.click("#loop-lint")
     page.wait_for_selector("#loopspec-lint .loopspec-step", timeout=5000)
-    # Mehrere parallele/sequenzielle Re-Renders simulieren (5s-Interval +
-    # pollRun-Refresh), wie sie im echten Betrieb auftreten.
+    # Simulate multiple parallel/sequential re-renders (5s interval +
+    # pollRun refresh), as they occur in real operation.
     for _ in range(4):
         page.evaluate("renderDetail(state.selected)")
         page.wait_for_timeout(60)
-    # Spec ist weiterhin offen (nicht automatisch kollabiert).
+    # Spec is still open (not automatically collapsed).
     assert "hidden" not in page.get_attribute("#loopspec-lint", "class")
     assert "open" in page.get_attribute("#loop-lint", "class")
-    # Und ein anderer Loop lässt sich weiterhin öffnen (Akkordeon bleibt funktionsfähig).
+    # And another loop can still be opened (accordion keeps working).
     page.click("#loop-test")
     page.wait_for_selector("#loopspec-test:not(.hidden)")
     page.evaluate("renderDetail(state.selected)")
@@ -606,11 +605,11 @@ def test_open_spec_survives_rerender(page):
 
 
 def test_history_refreshes_while_loop_spec_open(page, fabrikant_home):
-    """Run-History aktualisiert sich auch bei offener Loop-Spec (ohne sie zu schließen).
+    """Run history updates even with an open loop spec (without closing it).
 
-    Regression: Der Auto-Refresh übersprang bei offener Spec den ganzen
-    Detail-View — ein Run stand in der Run-Liste weiter auf "running", obwohl
-    er längst needs_approval war (erst das Run-Modal zeigte den echten Status).
+    Regression: with an open spec, auto-refresh skipped the whole
+    detail view — a run stayed "running" in the run list although
+    it had long been needs_approval (only the run modal showed the real status).
     """
     _select_project(page)
     page.click("#loop-lint")
@@ -622,31 +621,31 @@ def test_history_refreshes_while_loop_spec_open(page, fabrikant_home):
 
 
 def test_specview_has_working_scrollbar(page):
-    """Die raw-YAML-Spec-View scrollt (max-height + overflow)."""
+    """The raw-YAML spec view scrolls (max-height + overflow)."""
     _select_project(page)
     page.click("#detail button:has-text('spec')")
     page.wait_for_selector("#specview:not(.hidden)")
-    page.wait_for_timeout(200)  # YAML-Load
+    page.wait_for_timeout(200)  # YAML load
     box = page.eval_on_selector(
         "#specview", "el => ({sh: el.scrollHeight, ch: el.clientHeight, oy: getComputedStyle(el).overflowY})"
     )
     assert box["oy"] == "auto"
-    assert box["sh"] > box["ch"], "Spec-View sollte überlaufen"
+    assert box["sh"] > box["ch"], "spec view should overflow"
     page.eval_on_selector("#specview", "el => { el.scrollTop = 100; }")
     assert page.eval_on_selector("#specview", "el => el.scrollTop") >= 80
 
 
 def test_loop_spec_has_working_scrollbar(page):
-    """Eine Loop-Spec mit vielen Steps scrollt innerhalb ihrer Karte."""
+    """A loop spec with many steps scrolls within its card."""
     _select_project(page)
     page.click("#loop-big")
     page.wait_for_selector("#loopspec-big:not(.hidden)")
-    page.wait_for_selector("#loopspec-big .loopspec-step", timeout=5000)  # Spec-Load
+    page.wait_for_selector("#loopspec-big .loopspec-step", timeout=5000)  # spec load
     box = page.eval_on_selector(
         "#loopspec-big", "el => ({sh: el.scrollHeight, ch: el.clientHeight, oy: getComputedStyle(el).overflowY})"
     )
     assert box["oy"] == "auto"
-    assert box["sh"] > box["ch"], "Loop-Spec (20 Steps) sollte überlaufen"
+    assert box["sh"] > box["ch"], "loop spec (20 steps) should overflow"
     page.eval_on_selector("#loopspec-big", "el => { el.scrollTop = 100; }")
     assert page.eval_on_selector("#loopspec-big", "el => el.scrollTop") >= 80
 
@@ -657,7 +656,7 @@ def _open_history(page):
 
 
 def _write_filler_runs(n=60):
-    """n zusätzliche lint-Runs (Dezember 2025); Run 3 trägt die Notiz 'needle-run'."""
+    """n additional lint runs (December 2025); run 3 carries the note 'needle-run'."""
     for i in range(n):
         rid = f"20251201T{i:06d}Z-lint"
         rec = {**RUN_RECORD, "id": rid, "started": f"2025-12-01T00:{i // 60:02d}:{i % 60:02d}Z"}
@@ -670,7 +669,7 @@ def _rows(page):
 
 
 def test_history_replaces_recent_runs_section(page):
-    """Die Runs-Liste steht immer am Ende des Detail-Views (kein Toggle, kein "letzte Runs")."""
+    """The runs list always stands at the end of the detail view (no toggle, no "recent runs")."""
     _open_history(page)
     assert page.locator("#histtoggle").count() == 0
     assert page.locator("#hist").count() == 0
@@ -679,19 +678,19 @@ def test_history_replaces_recent_runs_section(page):
 
 
 def test_history_search_filter_and_load_more(page, fabrikant_home):
-    """Historie: Suche, Status-Filter und "mehr laden" erreichen auch Runs jenseits der ersten Seite."""
+    """History: search, status filter and "load more" also reach runs beyond the first page."""
     _write_filler_runs()
     _open_history(page)
     assert _rows(page) == 20
-    for n in (40, 60, 63):  # 60 + 3 Fixture-Runs
+    for n in (40, 60, 63):  # 60 + 3 fixture runs
         page.click("#h-more")
         page.wait_for_function(f"document.querySelectorAll('#h-list .histrow').length === {n}")
     assert page.locator("#h-more.hidden").count() == 1
-    # Volltext
+    # full text
     page.fill("#h-q", "needle-run")
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 1")
     assert "000003Z" in page.inner_text("#h-list")
-    # Status + Datum
+    # status + date
     page.fill("#h-q", "")
     page.select_option("#h-status", "needs_approval")
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 2")
@@ -701,10 +700,10 @@ def test_history_search_filter_and_load_more(page, fabrikant_home):
 
 
 def test_history_refresh_keeps_loaded_pages_and_scroll(page, fabrikant_home):
-    """Auto-Refresh lädt die geladenen Seiten in-place nach statt auf Seite 1 zurückzusetzen.
+    """Auto-refresh reloads the loaded pages in place instead of resetting to page 1.
 
-    Regression: Nach "mehr laden" setzte der 5-s-Refresh die Liste auf die erste
-    Seite zurück — die Liste schrumpfte und die Scroll-Position sprang in die Specs.
+    Regression: after "load more", the 5 s refresh reset the list to the first
+    page — the list shrank and the scroll position jumped into the specs.
     """
     _write_filler_runs()
     _open_history(page)
@@ -712,20 +711,20 @@ def test_history_refresh_keeps_loaded_pages_and_scroll(page, fabrikant_home):
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 40")
     page.eval_on_selector("#detail", "el => { el.scrollTop = el.scrollHeight; }")
     top = page.eval_on_selector("#detail", "el => el.scrollTop")
-    # Statusänderung eines bereits geladenen Runs → muss nach dem Refresh sichtbar sein.
+    # Status change of an already loaded run → must be visible after the refresh.
     rid = "20251201T000050Z-lint"
     put_run("uitest", {**stored_run(rid, "uitest"), "status": "fail"})
     page.evaluate("refresh()")
     page.wait_for_selector(f"#h-list .histrow[data-run='{rid}'] .badge.fail", timeout=5000)
     assert _rows(page) == 40
     assert page.eval_on_selector("#detail", "el => el.scrollTop") == top
-    # "mehr laden" setzt nach dem Refresh korrekt fort (Cursor erhalten).
+    # "load more" correctly continues after the refresh (cursor preserved).
     page.click("#h-more")
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 60")
 
 
 def test_history_filter_survives_rerender(page):
-    """Ein Detail-Re-Render (Auto-Refresh) lässt Filter-Eingabe und Liste der Historie unberührt."""
+    """A detail re-render (auto-refresh) leaves the history's filter input and list untouched."""
     _open_history(page)
     page.fill("#h-q", "uitest-appr")
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 2")
@@ -736,15 +735,15 @@ def test_history_filter_survives_rerender(page):
 
 
 def test_resume_updates_detail_while_loop_spec_open(page):
-    """pause → resume aktualisiert Badge und Buttons sofort, auch bei offener Loop-Spec.
+    """pause → resume updates badge and buttons immediately, even with an open loop spec.
 
-    Regression: Bei offener Loop-Spec übersprang refresh() den Detail-Render —
-    nach "resume" blieb der Loop bis zum Browser-Reload als paused stehen.
+    Regression: with an open loop spec, refresh() skipped the detail render —
+    after "resume" the loop stayed paused until a browser reload.
     """
     _select_project(page)
     page.click("#loop-lint")
     page.wait_for_selector("#loopspec-lint .loopspec-step", timeout=5000)
-    page.once("dialog", lambda dlg: dlg.accept(""))  # until-Prompt: leer = unbegrenzt
+    page.once("dialog", lambda dlg: dlg.accept(""))  # until prompt: empty = unlimited
     page.click("#loop-lint button:has-text('pausieren')")
     page.wait_for_selector("#loop-lint .statebadge.paused")
     page.click("#loop-lint button:has-text('fortsetzen')")
@@ -767,7 +766,7 @@ def test_history_list_links_a_waiting_run_to_its_gate_without_a_one_click_decisi
 
 
 def test_history_row_attributes_survive_quotes(page, fabrikant_home):
-    """Run-Ids mit Anführungszeichen bleiben im data-*-Attribut (esc maskiert Quotes)."""
+    """Run ids with quotes stay in the data-* attribute (esc masks quotes)."""
     rid = 'x" data-pwned="1'
     rec = {**RUN_RECORD, "id": rid, "started": "2026-01-03T00:00:00Z"}
     put_run("uitest", rec)
@@ -777,8 +776,8 @@ def test_history_row_attributes_survive_quotes(page, fabrikant_home):
 
 
 def test_left_column_is_accordion_with_many_loops(page):
-    """Nur das gewählte Projekt zeigt Loops; inaktive bleiben sichtbar, der
-    Zustand überlebt Re-Renders, und es gibt keinen verschachtelten Scroll."""
+    """Only the selected project shows loops; inactive ones stay visible, the
+    state survives re-renders, and there is no nested scroll."""
     page.evaluate(
         """() => {
             const mk = (n, k) => ({name: n, description: "d", branch: "-", state: {state: "active"},
@@ -793,13 +792,13 @@ def test_left_column_is_accordion_with_many_loops(page):
     assert page.locator("#projects .ploop").count() == 12
     assert "2 Loops" in page.locator("#projects .project").nth(0).inner_text()
     assert "3 Loops" in page.locator("#projects .project").nth(2).inner_text()
-    # Inaktive Projekte per Scrollen der linken Spalte erreichbar und klickbar.
+    # Inactive projects reachable by scrolling the left column and clickable.
     page.locator("#projects .project").nth(2).scroll_into_view_if_needed()
     assert page.locator("#projects .project").nth(2).is_visible()
     for _ in range(3):
         page.evaluate("renderProjects()")
     assert page.locator("#projects .ploop").count() == 12
-    # Kein verschachtelter Scrollbereich.
+    # No nested scroll area.
     assert page.eval_on_selector("#projects .ploops", "el => getComputedStyle(el).overflowY") == "visible"
     page.locator("#projects .project").nth(0).click()
     assert page.locator("#projects .ploop").count() == 2
@@ -814,7 +813,7 @@ def _write_failed_run(home, run_id, kind, started, steps=()):
 
 
 def test_history_shows_and_filters_failure_kind(page, fabrikant_home):
-    """Fehlerklasse (ADR 0035): Badge in Historie und Run-Modal, Filter nach Klasse; Altbestand = unknown."""
+    """Failure class (ADR 0035): badge in history and run modal, filter by class; legacy data = unknown."""
     step = {"name": "scan", "type": "shell", "status": "fail", "summary": "exit 127", "failure_kind": "environment"}
     _write_failed_run(fabrikant_home, "20260102T000000Z-uitest-env", "environment", "2026-01-02T00:00:00Z", [step])
     _write_failed_run(fabrikant_home, "20260103T000000Z-uitest-flaky", "transient", "2026-01-03T00:00:00Z")
@@ -822,7 +821,7 @@ def test_history_shows_and_filters_failure_kind(page, fabrikant_home):
     _open_history(page)
     page.wait_for_selector("#h-list .histrow[data-run='20260102T000000Z-uitest-env'] .badge.kind.environment")
     assert page.inner_text("#h-list .histrow[data-run='20260104T000000Z-uitest-legacy'] .badge.kind") == "unbekannt"
-    assert page.locator(f"#h-list .histrow[data-run='{RUN_ID}'] .badge.kind").count() == 0  # pass: kein Badge
+    assert page.locator(f"#h-list .histrow[data-run='{RUN_ID}'] .badge.kind").count() == 0  # pass: no badge
     page.select_option("#h-kind", "transient")
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 1")
     assert "uitest-flaky" in page.inner_text("#h-list")
@@ -833,18 +832,18 @@ def test_history_shows_and_filters_failure_kind(page, fabrikant_home):
     assert page.locator("#runlog .runstep .badge.kind.environment").count() == 1
 
 
-# ---- XSS-Regression (Issue #268): keine Inline-Handler, Namen in data-* ----
+# ---- XSS regression (issue #268): no inline handlers, names in data-* ----
 
-# Kein `name:`-Feld → Projektname = Dateiname-Stamm (spec_sources.default_name),
-# damit die Sonderzeichen im Namen aus dem Dateinamen kommen.
+# No `name:` field → project name = filename stem (spec_sources.default_name),
+# so the special characters in the name come from the filename.
 _XSS_SPEC = """\
-description: "XSS-Regression-Test"
+description: "XSS regression test"
 root: __ROOT__
 repo:
   branch: main
 loops:
   lint:
-    description: "Lint-Loop"
+    description: "Lint loop"
     triggers:
       - {type: manual}
     steps:
@@ -854,8 +853,8 @@ loops:
 
 @pytest.fixture
 def xss_home(tmp_path, monkeypatch):
-    """Isolierte FABRIKANT_HOME mit zwei Projekten, deren Namen Anführungszeichen
-    und < > enthalten (Projektname = Dateiname-Stamm, ADR 0047)."""
+    """Isolated FABRIKANT_HOME with two projects whose names contain quotes
+    and < > (project name = filename stem, ADR 0047)."""
     home = tmp_path / "xss_home"
     (home / "projects").mkdir(parents=True)
     (home / "runs").mkdir(parents=True)
@@ -870,7 +869,7 @@ def xss_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def xss_page(xss_home, live_server):
-    """Chromium-Seite auf der UI mit den XSS-Testprojekten."""
+    """Chromium page on the UI with the XSS test projects."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -883,8 +882,8 @@ def xss_page(xss_home, live_server):
 
 
 def _find_project(page, name):
-    """Projekt-Element per dataset.name finden (CSS-Selektor würde an den
-    Anführungszeichen im Namen scheitern)."""
+    """Find the project element via dataset.name (a CSS selector would fail on
+    the quotes in the name)."""
     return page.evaluate(
         """(n) => {
             const el = [...document.querySelectorAll('#projects .project')]
@@ -896,23 +895,23 @@ def _find_project(page, name):
 
 
 def test_xss_quoted_names_render_clickable_no_exec(xss_page):
-    """Namen mit ' " < werden gerendert, sind klickbar und führen keinen Code aus.
+    """Names with ' " < are rendered, are clickable and execute no code.
 
-    Regressions-Schutz für Issue #268: wären die Werte in Inline-Handler
-    (onclick="selectProject('…')") eingebettet, wäre XSS_BREAKOUT ein
-    Injection-Vektor. Über data-* + Delegation bleiben sie harmlos."""
+    Regression protection for issue #268: if the values were embedded in inline handlers
+    (onclick="selectProject('…')"), XSS_BREAKOUT would be a code-injection
+    vector. Via data-* + delegation they stay harmless."""
     page = xss_page
-    # Beide Projekte sind in der Liste.
+    # Both projects are in the list.
     assert page.locator("#projects .project").count() == 2
-    # dataset.name liefert den Rohwert — die Werte sind Daten, kein Code.
+    # dataset.name returns the raw value — the values are data, not code.
     proj = _find_project(page, XSS_PROJECT)
     assert proj is not None
     assert proj["name"] == XSS_PROJECT
-    # Der Name wird als Text gerendert (das < erzeugt kein Element).
+    # The name is rendered as text (the < creates no element).
     assert proj["text"].startswith(XSS_PROJECT)
-    # Der Breakout-Name ist ebenfalls nur Daten (kein Code).
+    # The breakout name is likewise only data (not code).
     assert _find_project(page, XSS_BREAKOUT)["name"] == XSS_BREAKOUT
-    # Klick wählt das Projekt aus → Detail-View zeigt die Loop.
+    # Click selects the project → detail view shows the loop.
     page.evaluate(
         """(n) => {
             const el = [...document.querySelectorAll('#projects .project')]
@@ -923,7 +922,7 @@ def test_xss_quoted_names_render_clickable_no_exec(xss_page):
     )
     page.wait_for_selector("#detail .loop")
     assert page.evaluate("state.selected") == XSS_PROJECT
-    # Kein Code wurde ausgeführt (wäre bei Inline-Handler + Breakout-Name der Fall).
+    # No code was executed (it would have been with an inline handler + breakout name).
     assert page.evaluate("window.__pwned") is None
 
 

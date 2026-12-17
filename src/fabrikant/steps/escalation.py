@@ -30,7 +30,7 @@ Step-Def:
     type: escalation
     repo: owner/name
     item: "{pr_number}"   # optional; default: ctx pr_number, else issue_number
-    label: needs human    # optional; Default config.HUMAN_LABEL
+    label: needs human    # optional; default config.HUMAN_LABEL
     grant_rounds: 2       # optional; fresh round budget per answer (ADR 0059)
 """
 

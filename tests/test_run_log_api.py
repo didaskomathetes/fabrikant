@@ -1,4 +1,4 @@
-"""API: GET /api/run/<id>/log — rohes Run-Log als Plain-Text (Tail via ?lines=N)."""
+"""API: GET /api/run/<id>/log — raw run log as plain text (tail via ?lines=N)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ LOG_LINES = ["[10:00:00] start", "[10:00:01] step a", "[10:00:02] step b", "[10:
 
 @pytest.fixture
 def fabrikant_home(tmp_path, monkeypatch):
-    """Isolierte FABRIKANT_HOME mit einem Run + zugehöriger Log-Datei."""
+    """Isolated FABRIKANT_HOME with a run + its log file."""
     home = tmp_path / "fabrikant_home"
     (home / "projects").mkdir(parents=True)
     (home / "runs" / "uitest").mkdir(parents=True)
@@ -61,11 +61,11 @@ def test_run_log_tail_lines(fabrikant_url):
 
 
 def test_run_log_missing_is_404(fabrikant_url):
-    status, _, _ = _get_text(f"{fabrikant_url}/api/run/keiner-da/log")
+    status, _, _ = _get_text(f"{fabrikant_url}/api/run/missing/log")
     assert status == 404
 
 
 def test_run_log_traversal_is_404(fabrikant_url):
-    # Encodetes Traversal erreicht den Handler; get_run_log lehnt die Id ab → 404.
+    # Encoded traversal reaches the handler; get_run_log rejects the id → 404.
     status, _, _ = _get_text(f"{fabrikant_url}/api/run/..%2F..%2Fetc%2Fpasswd/log")
     assert status == 404

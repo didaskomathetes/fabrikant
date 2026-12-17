@@ -124,7 +124,7 @@ SMALL_TMPFS_SIZE = "256m"  # /home/agent (HOME); /tmp is sized by `SandboxConfig
 # gitlink/submodule.
 _FORBIDDEN_MODES = frozenset({"120000", "160000"})
 
-# Pfade im Container (Austausch-Mounts, Arbeitsklon).
+# Paths in the container (exchange mounts, working clone).
 IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
@@ -295,7 +295,7 @@ class SandboxConfig:
     image: str = DEFAULT_IMAGE
     memory: str = DEFAULT_MEMORY
     cpus: str = DEFAULT_CPUS
-    user: str = ""  # leer → host uid:gid; als root: UNPRIVILEGED_USER (s. `effective_user`)
+    user: str = ""  # empty → host uid:gid; as root: UNPRIVILEGED_USER (see `effective_user`)
     pids_limit: int = DEFAULT_PIDS_LIMIT
     network: str = DEFAULT_NETWORK
     work_size: str = DEFAULT_WORK_SIZE
@@ -782,7 +782,7 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
 
 
 def _parse_raw_diff(raw: str) -> list[tuple[str, str]]:
-    """`git diff --raw -z` → [(new mode, path)]. Format per entry: `:<old> <new> <sha> <sha> <status>\0<pfad>\0`."""
+    """`git diff --raw -z` → [(new mode, path)]. Format per entry: `:<old> <new> <sha> <sha> <status>\0<path>\0`."""
     tokens = raw.split("\0")
     entries: list[tuple[str, str]] = []
     for meta, path in zip(tokens[0::2], tokens[1::2], strict=False):
@@ -994,7 +994,7 @@ def render_docker_cmd(
 
 
 _DOCKER_CLI_ENV_PREFIXES = ("DOCKER_",)
-_DOCKER_CLI_ENV_NAMES = ("XDG_RUNTIME_DIR",)  # rootless-Docker-Socket
+_DOCKER_CLI_ENV_NAMES = ("XDG_RUNTIME_DIR",)  # rootless Docker socket
 
 
 def docker_cli_env(base: Mapping[str, str], host: Mapping[str, str] | None = None) -> dict[str, str]:

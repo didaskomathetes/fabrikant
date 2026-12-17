@@ -412,7 +412,7 @@ def complete(
     mcp: McpAccess | None = None,
     chat: bool = False,
 ) -> tuple[str, dict]:
-    """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``. ``mcp``: see :class:`McpAccess`; ``chat``:
+    """→ ``(text, {"input": n, "output": n})``. Raises ``LlmCliError``. ``mcp``: see :class:`McpAccess`; ``chat``:
     a chat call without tools — also only in the sandbox, behind the chat egress proxy."""
     if cli not in CLIS:
         raise LlmCliError(f"unknown CLI '{cli}' (allowed: {', '.join(CLIS)})", FailureKind.ENVIRONMENT)

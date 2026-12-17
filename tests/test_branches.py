@@ -1,4 +1,4 @@
-"""Branch-Overrides (ADR 0004): State-Datei, Spec-Anwendung, git-Listing, API."""
+"""Branch overrides (ADR 0004): state file, spec application, git listing, API."""
 
 import json
 import subprocess
@@ -11,7 +11,7 @@ import pytest
 from fabrikant import branches, config, specs
 from fabrikant.runstore import BaseRunStore, RunStoreError
 
-# ---------------------------------------------------------------- State-Datei
+# ---------------------------------------------------------------- State file
 
 
 @pytest.fixture
@@ -27,7 +27,7 @@ def test_load_overrides_missing_file(state_dir):
 
 
 def test_load_overrides_corrupt_file(state_dir):
-    (state_dir / "branch-overrides.json").write_text("{ nicht json")
+    (state_dir / "branch-overrides.json").write_text("{ not json")
     assert branches.load_overrides() == {}
 
 
@@ -54,7 +54,7 @@ def test_clear_override(state_dir):
     branches.save_override("other", "main")
     branches.clear_override("fabrikant")
     assert branches.load_overrides() == {"other": "main"}
-    # Nicht existierendes Projekt löschen ist ein No-op.
+    # Deleting a nonexistent project is a no-op.
     branches.clear_override("ghost")
     assert branches.load_overrides() == {"other": "main"}
 
@@ -165,7 +165,7 @@ def test_base_store_keeps_no_branch_overrides(monkeypatch):
         base.branch_override_delete("p")
 
 
-# ---------------------------------------------------------------- Spec-Anwendung
+# ---------------------------------------------------------------- Spec application
 
 
 def _write_spec(
@@ -216,7 +216,7 @@ def test_load_projects_skips_error_specs(state_dir, tmp_path, monkeypatch):
     projects.mkdir()
     monkeypatch.setattr(config, "PROJECTS_DIR", projects)
     (projects / "broken.fabrikant.yaml").write_text(
-        "name: broken\nroot: /nonexistent/pfad\nloops:\n  l:\n    steps:\n      - name: s\n        type: shell\n        cmd: echo\n"
+        "name: broken\nroot: /nonexistent/path\nloops:\n  l:\n    steps:\n      - name: s\n        type: shell\n        cmd: echo\n"
     )
     branches.save_override("broken", "feature/x")
     loaded = specs.load_projects()
@@ -224,7 +224,7 @@ def test_load_projects_skips_error_specs(state_dir, tmp_path, monkeypatch):
     assert "repo" not in loaded["broken"]
 
 
-# ---------------------------------------------------------------- git-Listing
+# ---------------------------------------------------------------- git listing
 
 
 def _git(args: list[str], cwd: Path):
@@ -233,7 +233,7 @@ def _git(args: list[str], cwd: Path):
 
 @pytest.fixture
 def git_repo(tmp_path):
-    """Repo mit 2 lokalen Branches + bare Remote (origin/*-Refs vorhanden)."""
+    """Repo with 2 local branches + bare remote (origin/* refs present)."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(["init", "-b", "main"], repo)
@@ -267,7 +267,7 @@ def test_list_branches_non_repo(tmp_path):
 
 @pytest.fixture
 def fabrikant_home(tmp_path, monkeypatch):
-    """Isolierte FABRIKANT_HOME mit Test-Spec (toucht echte Daten nicht)."""
+    """Isolated FABRIKANT_HOME with a test spec (does not touch real data)."""
     home = tmp_path / "fabrikant_home"
     (home / "projects").mkdir(parents=True)
     (home / "runs").mkdir(parents=True)
@@ -281,7 +281,7 @@ def fabrikant_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def fabrikant_url(fabrikant_home, clean_token, live_server):
-    """fabrikant-HTTP-Server auf einem freien Port (ohne Scheduler)."""
+    """fabrikant HTTP server on a free port (without scheduler)."""
     return live_server()
 
 
@@ -314,10 +314,10 @@ def test_get_branches_unknown_project_404(fabrikant_url):
 def test_post_branch_persists_override(fabrikant_url, fabrikant_home):
     status, data = _post(f"{fabrikant_url}/api/projects/uitest/branch", {"branch": "dev"})
     assert status == 200 and data["ok"] is True
-    # Override ist persistiert und in load_projects sichtbar.
+    # The override is persisted and visible in load_projects.
     assert branches.load_overrides() == {"uitest": "dev"}
     assert specs.load_projects()["uitest"]["repo"]["branch"] == "dev"
-    # GET zeigt den neuen aktuellen Branch.
+    # GET shows the new current branch.
     assert _get(f"{fabrikant_url}/api/projects/uitest/branches")["current"] == "dev"
     # No state file: the override lives in the store (branch-overrides.json is legacy-import only).
     assert not (fabrikant_home / "state" / "branch-overrides.json").exists()
@@ -336,7 +336,7 @@ def test_post_branch_empty_400(fabrikant_url):
 
 
 def test_post_branch_rejects_nonexistent_branch(fabrikant_url, fabrikant_home):
-    # Repo mit genau einem Branch als Spec-Root → "dev" existiert nicht.
+    # Repo with exactly one branch as the spec root → "dev" does not exist.
     repo = fabrikant_home / "repo"
     repo.mkdir()
     _git(["init", "-b", "main"], repo)
@@ -354,7 +354,7 @@ def test_post_branch_rejects_nonexistent_branch(fabrikant_url, fabrikant_home):
 
 def test_post_branch_invalid_json_400(fabrikant_url):
     req = urllib.request.Request(
-        f"{fabrikant_url}/api/projects/uitest/branch", data=b"{ kaputt", headers={"Content-Type": "application/json"}
+        f"{fabrikant_url}/api/projects/uitest/branch", data=b"{ broken", headers={"Content-Type": "application/json"}
     )
     with pytest.raises(urllib.error.HTTPError) as ei:
         urllib.request.urlopen(req)

@@ -630,7 +630,7 @@ class SqlRunStore(BaseRunStore):
             if table_rows:
                 conn.execute(insert(table), table_rows)
 
-    # ------------------------------------------------------------ Lesen
+    # ------------------------------------------------------------ Read
     def get_record(self, run_id: str, project: str | None = None) -> dict | None:
         if not valid_run_id(run_id) or (project and not valid_project(project)):
             return None

@@ -1,7 +1,7 @@
-"""ADR-Invarianten des Arbeitsstands: Nummern eindeutig, Header passt zum Dateinamen,
-Index vollständig + sortiert, Verweise zeigen auf vorhandene ADRs.
+"""ADR invariants of the working tree: numbers unique, header matches filename,
+index complete + sorted, references point to existing ADRs.
 
-Nummernvergabe/-reparatur: scripts/check-adr-numbers.py (tests/test_check_adr_numbers.py)."""
+Number assignment/repair: scripts/check-adr-numbers.py (tests/test_check_adr_numbers.py)."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ def _adr_files() -> list[Path]:
 
 def test_adr_filenames_follow_convention():
     bad = [p.name for p in _adr_files() if not _FILE_RE.match(p.name)]
-    assert not bad, f"Dateiname nicht `NNNN-kurz-titel.md`: {bad}"
+    assert not bad, f"filename not `NNNN-short-title.md`: {bad}"
 
 
 def test_adr_numbers_are_unique():
-    """Parallele Branches dürfen keine Nummer doppelt vergeben (Umnummerierung 2026-10-20)."""
+    """Parallel branches must not assign the same number twice (renumbering 2026-10-20)."""
     seen: dict[str, str] = {}
     dupes = []
     for p in _adr_files():
@@ -32,7 +32,7 @@ def test_adr_numbers_are_unique():
         if num in seen:
             dupes.append(f"{num}: {seen[num]} + {p.name}")
         seen[num] = p.name
-    assert not dupes, "ADR-Nummer doppelt — `python scripts/check-adr-numbers.py fix` nutzen: " + "; ".join(dupes)
+    assert not dupes, "ADR number duplicated — use `python scripts/check-adr-numbers.py fix`: " + "; ".join(dupes)
 
 
 def test_adr_header_matches_filename():
@@ -41,18 +41,18 @@ def test_adr_header_matches_filename():
         first = p.read_text().splitlines()[0]
         if not first.startswith(f"# ADR {p.name[:4]}:"):
             bad.append(f"{p.name}: {first!r}")
-    assert not bad, f"Header-Nummer ≠ Dateiname: {bad}"
+    assert not bad, f"header number ≠ filename: {bad}"
 
 
 def test_adr_index_lists_every_adr_once_in_order():
     rows = _ROW_RE.findall((ADR_DIR / "README.md").read_text())
     links = [link for _, link in rows]
-    assert links == [p.name for p in _adr_files()], "docs/adr/README.md: Index unvollständig/unsortiert"
-    assert all(link.startswith(num) for num, link in rows), "Index-Nummer ≠ verlinkte Datei"
+    assert links == [p.name for p in _adr_files()], "docs/adr/README.md: index incomplete/unsorted"
+    assert all(link.startswith(num) for num, link in rows), "index number ≠ linked file"
 
 
 _REF_RE = re.compile(r"\bADR[ -]?(\d{4})((?:/\d{4})*)")
-# Wo ADR-Verweise stehen; runs/ und state/ sind Laufzeitdaten.
+# Where ADR references live; runs/ and state/ are runtime data.
 _REF_SOURCES = (
     "README.md",
     "fabrikant.env.example",
@@ -65,14 +65,14 @@ _REF_SOURCES = (
     "tests",
     "web",
 )
-# Fixture-ADRs eines Temp-Repos, keine echten Verweise.
+# Fixture ADRs of a temp repo, not real references.
 _REF_EXEMPT = frozenset({"tests/test_check_adr_numbers.py"})
 
 
 def test_adr_references_point_to_existing_adrs():
-    """`ADR NNNN` (auch `ADR NNNN/MMMM`) muss auf eine vorhandene ADR zeigen — fängt Verweise
-    auf vergebene-und-wieder-verschobene Nummern (z. B. 0007). Ob der Verweis die *richtige*
-    ADR meint, prüft das nicht."""
+    """`ADR NNNN` (also `ADR NNNN/MMMM`) must point to an existing ADR — catches references
+    to numbers that were used and moved away again (e.g. 0007). It does not check whether
+    the reference means the *right* ADR."""
     existing = {p.name[:4] for p in _adr_files()}
     bad = []
     for src in _REF_SOURCES:
@@ -84,9 +84,9 @@ def test_adr_references_point_to_existing_adrs():
             try:
                 text = f.read_text()
             except UnicodeDecodeError:
-                continue  # Binärdateien
+                continue  # binary files
             for i, line in enumerate(text.splitlines(), 1):
                 for m in _REF_RE.finditer(line):
                     nums = [m.group(1), *filter(None, m.group(2).split("/"))]
                     bad += [f"{f.relative_to(ROOT)}:{i}: ADR {n}" for n in nums if n not in existing]
-    assert not bad, "Verweis auf nicht existierende ADR:\n" + "\n".join(bad)
+    assert not bad, "reference to non-existing ADR:\n" + "\n".join(bad)

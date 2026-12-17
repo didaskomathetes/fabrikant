@@ -1,4 +1,4 @@
-"""Tests für die gebündelte `access`-Freigabe (ADR 0060 §3, ADR 0059 §5a)."""
+"""Tests for the bundled `access` approval (ADR 0060 §3, ADR 0059 §5a)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def test_pending_url_roundtrip():
 
 def test_pending_url_rejects_bad():
     assert PendingURL.from_dict(None) is None
-    assert PendingURL.from_dict({"domain": "x"}) is None  # kein url
+    assert PendingURL.from_dict({"domain": "x"}) is None  # no url
     assert PendingURL.from_dict("not-a-dict") is None
 
 
@@ -53,7 +53,7 @@ def test_expiry():
     assert r.status == "open"
     r.check_expiry(NOW + timedelta(hours=ACCESS_TIMEOUT_HOURS + 1))
     assert r.status == "expired"
-    # innerhalb des Zeitfensters: bleibt open
+    # within the time window: stays open
     r2 = _req(["https://a.example/1"])
     r2.check_expiry(NOW + timedelta(hours=1))
     assert r2.status == "open"
@@ -73,24 +73,24 @@ def test_grant_reject_per_url():
 def test_grant_all():
     r = _req(["https://a.example/1", "https://b.example/2"])
     assert sorted(r.grant("all")) == ["https://a.example/1", "https://b.example/2"]
-    assert r.status == "resolved"  # alles entschieden
+    assert r.status == "resolved"  # everything decided
 
 
 def test_no_double_decision():
     r = _req(["https://a.example/1"])
     r.grant("https://a.example/1")
-    # bereits freigegeben → Reject ändert nichts
+    # already granted → a reject changes nothing
     assert r.reject("https://a.example/1") == []
     assert r.decided["https://a.example/1"] == "granted"
 
 
 def test_unknown_url_ignored():
     r = _req(["https://a.example/1"])
-    assert r.grant("https://zzz.example/nope") == []  # nicht Teil des Requests
+    assert r.grant("https://zzz.example/nope") == []  # not part of the request
     assert r.granted_urls() == []
 
 
-# --- Domain-Statistik / Suggest domain -----------------------------------------
+# --- Domain statistics / suggest domain ----------------------------------------
 def test_domain_stats_counts_decisions():
     r = _req(["https://a.example/1", "https://a.example/2", "https://b.example/3"])
     r.grant(["https://a.example/1", "https://a.example/2"])
@@ -99,17 +99,17 @@ def test_domain_stats_counts_decisions():
 
 
 def test_suggest_domain_threshold():
-    # 1 Grant pro Domain → unter Schwelle → None
+    # 1 grant per domain → below threshold → None
     r1 = _req(["https://a.example/1"])
     r1.grant("https://a.example/1")
     assert r1.suggest_domain() is None
-    # 2 Grants auf derselben Domain → Vorschlag
+    # 2 grants on the same domain → suggestion
     r2 = _req(["https://a.example/1", "https://a.example/2"])
     r2.grant("all")
     assert r2.suggest_domain() == "a.example"
 
 
-# --- Anhängen ------------------------------------------------------------------
+# --- Appending ------------------------------------------------------------------
 def test_append_dedups():
     r = _req(["https://a.example/1"])
     added = r.append([_url("https://a.example/1"), _url("https://b.example/2")])
@@ -117,7 +117,7 @@ def test_append_dedups():
     assert len(r.urls) == 2
 
 
-# --- ADR-0059-Kopplung ---------------------------------------------------------
+# --- ADR 0059 coupling ---------------------------------------------------------
 def test_to_approval_request():
     r = _req(["https://a.example/1", "https://a.example/2", "https://b.example/3"])
     r.grant("https://a.example/1")
@@ -125,11 +125,11 @@ def test_to_approval_request():
     assert ar.reason == "escalation"
     assert ar.kind == "access"
     assert ar.step == "fetch"
-    assert "2 URL" in ar.why  # 2 noch offen
+    assert "2 URL" in ar.why  # 2 still open
     assert "a.example" in ar.what and "b.example" in ar.what
 
 
-# --- Persistenz ----------------------------------------------------------------
+# --- Persistence ----------------------------------------------------------------
 def test_request_roundtrip():
     r = _req(["https://a.example/1", "https://b.example/2"])
     r.grant("https://a.example/1")
@@ -145,7 +145,7 @@ def test_request_roundtrip():
 
 def test_request_from_dict_rejects_bad():
     assert AccessRequest.from_dict(None) is None
-    assert AccessRequest.from_dict({}) is None  # kein item
+    assert AccessRequest.from_dict({}) is None  # no item
     assert AccessRequest.from_dict({"item": "x", "decided": "not-a-dict"}) is not None
 
 
@@ -174,7 +174,7 @@ def test_results_to_pending_only_not_fetched():
     assert len(pending) == 2
     assert pending[0].domain == "bad.example"
     assert pending[0].found_in == "search"
-    # ein clean-Result würde gefiltert — hier simuliert:
+    # a clean result would be filtered — simulated here:
     from fabrikant.fetch.fetcher import FetchResult
 
     mixed = res + [FetchResult(url="https://ok.example", status="clean", domain="ok.example")]

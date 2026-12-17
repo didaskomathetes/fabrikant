@@ -1,4 +1,4 @@
-"""Server-API: do_GET / do_POST Endpunkte + Origin/Token-Auth (Live-Server)."""
+"""Server API: do_GET / do_POST endpoints + origin/token auth (live server)."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def fabrikant_home(tmp_path, monkeypatch):
             "loop": "t",
             "status": "needs_approval",
             "started": "2024-01-02T00:00:00Z",
-            "approval": {"reason": "step", "what": "Shell-Befehl: true", "tier": 2},
+            "approval": {"reason": "step", "what": "Shell command: true", "tier": 2},
         },
     )
     return home
@@ -100,7 +100,7 @@ def test_get_projects_reports_degraded_trigger(fabrikant_url):
 
 
 def test_get_projects_includes_pending_approvals(fabrikant_url):
-    """Der Projekt-Payload enthält offene Freigaben (kompakt, neueste zuerst)."""
+    """The project payload contains open approvals (compact, newest first)."""
     status, body, _ = _get(f"{fabrikant_url}/api/projects")
     assert status == 200
     data = json.loads(body)
@@ -108,15 +108,15 @@ def test_get_projects_includes_pending_approvals(fabrikant_url):
     assert len(appr) == 1
     assert appr[0]["id"] == APPROVAL_RUN_ID
     assert appr[0]["loop"] == "t"
-    assert appr[0]["approval"]["what"] == "Shell-Befehl: true"
-    # Kompakte Projektion: kein volles Record (Steps etc. kommen per /api/run/<id>).
+    assert appr[0]["approval"]["what"] == "Shell command: true"
+    # Compact projection: no full record (steps etc. come via /api/run/<id>).
     assert "steps" not in appr[0] and "trigger" not in appr[0]
 
 
 def test_get_projects_shelved_list(fabrikant_url, fabrikant_home):
-    """ADR 0036: Der Projekt-Payload enthält erschöpfte Ketten („Abgelegt“) mit Klasse,
-    letztem Fehler und Versuchszahl des letzten Runs; ``pending``-Ketten stehen nicht
-    in der Liste (die sind am Run sichtbar)."""
+    """ADR 0036: The project payload contains exhausted chains ("shelved") with class,
+    last error and attempt count of the last run; ``pending`` chains are not
+    in the list (they are visible on the run)."""
     (fabrikant_home / "projects" / "uitest.fabrikant.yaml").write_text(
         "name: uitest\n"
         f"root: {fabrikant_home}\n"
@@ -175,7 +175,7 @@ def test_get_projects_shelved_list(fabrikant_url, fabrikant_home):
     status, body, _ = _get(f"{fabrikant_url}/api/projects")
     assert status == 200
     shelved = json.loads(body)[0]["shelved"]
-    assert len(shelved) == 1  # nur exhausted, pending fehlt
+    assert len(shelved) == 1  # only exhausted, pending is missing
     assert shelved[0]["trigger_key"] == "issue:owner/repo#42"
     assert shelved[0]["state"] == "exhausted"
     assert shelved[0]["last_run_id"] == rid
@@ -225,14 +225,14 @@ def test_get_run_masks_secret_keys_of_run_variables(fabrikant_url):
 
 
 def test_get_run_missing(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/run/keiner")
+    status, _, _ = _get(f"{fabrikant_url}/api/run/nonexistent")
     assert status == 404
 
 
 def test_get_run_retry_info_only_for_active_chain_current_attempt(fabrikant_url, fabrikant_home):
-    """ADR 0036: Ketten-Info nur für den aktuellen Versuch (last/claimed) einer
-    aktiven Kette — nicht für ältere Versuche desselben Schlüssels oder
-    beendete Ketten."""
+    """ADR 0036: chain info only for the current attempt (last/claimed) of an
+    active chain — not for older attempts of the same key or
+    finished chains."""
     (fabrikant_home / "projects" / "uitest.fabrikant.yaml").write_text(
         "name: uitest\n"
         f"root: {fabrikant_home}\n"
@@ -286,7 +286,7 @@ def test_get_run_retry_info_only_for_active_chain_current_attempt(fabrikant_url,
         "max": 3,
     }
 
-    # Älterer Versuch desselben Schlüssels: keine Ketten-Info.
+    # Older attempt of the same key: no chain info.
     old_id = "20260102T000000Z-t"
     put_run(
         "uitest",
@@ -304,7 +304,7 @@ def test_get_run_retry_info_only_for_active_chain_current_attempt(fabrikant_url,
     assert status == 200
     assert "retry" not in json.loads(body)
 
-    # Beendete Kette: keine Ketten-Info.
+    # Finished chain: no chain info.
     chains = json.loads(chain_file.read_text())
     chains["uitest::t::issue:owner/repo#42"]["state"] = "resolved"
     chain_file.write_text(json.dumps(chains))
@@ -323,8 +323,8 @@ def test_get_metrics(fabrikant_url):
     status, body, headers = _get(f"{fabrikant_url}/api/metrics")
     assert status == 200
     assert "text/plain" in headers.get("Content-Type", "")
-    # Prometheus-Textformat; die Reaper-KPI ist module-basiert registriert,
-    # daher steht immer mindestens ihr HELP/TYPE-Block im Export.
+    # Prometheus text format; the reaper KPI is registered module-based,
+    # so its HELP/TYPE block is always present in the export.
     assert "# TYPE fabrikant_reaped_runs_total counter" in body
     # Sections are newline-separated: a HELP/TYPE line never shares a line
     # with a preceding sample (glued `... 1# HELP ...` would corrupt the export).
@@ -334,7 +334,7 @@ def test_get_metrics(fabrikant_url):
 
 
 def test_get_metrics_nonempty_export(fabrikant_url):
-    """Integration: ein inkrementierter Counter erscheint als Sample im Export."""
+    """Integration: an incremented counter appears as a sample in the export."""
     from fabrikant import metrics
 
     before = metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale")
@@ -431,7 +431,7 @@ def test_get_spec_yaml(fabrikant_url):
 
 
 def test_get_spec_yaml_missing(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/projects/keiner/spec.yaml")
+    status, _, _ = _get(f"{fabrikant_url}/api/projects/nonexistent/spec.yaml")
     assert status == 404
 
 
@@ -442,12 +442,12 @@ def test_get_spec(fabrikant_url):
 
 
 def test_get_spec_missing(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/projects/keiner/spec")
+    status, _, _ = _get(f"{fabrikant_url}/api/projects/nonexistent/spec")
     assert status == 404
 
 
 def test_get_spec_raw(fabrikant_url):
-    """?raw=1 → rohe (nicht expandierte) Spec + _hash (Draft-Quelle für den Graph-Editor)."""
+    """?raw=1 → raw (unexpanded) spec + _hash (draft source for the graph editor)."""
     status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest/spec?raw=1")
     assert status == 200
     data = json.loads(body)
@@ -456,12 +456,12 @@ def test_get_spec_raw(fabrikant_url):
 
 
 def test_get_spec_raw_missing(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/projects/keiner/spec?raw=1")
+    status, _, _ = _get(f"{fabrikant_url}/api/projects/nonexistent/spec?raw=1")
     assert status == 404
 
 
 def test_get_template_params(fabrikant_url, fabrikant_home, monkeypatch):
-    """Template-params-Block für den UI-Graph-Editor (with:-Editor)."""
+    """Template-params block for the UI graph editor (with: editor)."""
     tdir = fabrikant_home / "user_templates"
     tdir.mkdir()
     (tdir / "dev.loop.yaml").write_text(
@@ -476,7 +476,7 @@ def test_get_template_params(fabrikant_url, fabrikant_home, monkeypatch):
 
 
 def test_get_template_params_project_local(fabrikant_url, fabrikant_home):
-    """?project=<name> → projektlokale <spec-ordner>/templates wie bei der Expansion."""
+    """?project=<name> → project-local <spec folder>/templates as with expansion."""
     tdir = fabrikant_home / "projects" / "templates"
     tdir.mkdir()
     (tdir / "local.loop.yaml").write_text(
@@ -485,29 +485,29 @@ def test_get_template_params_project_local(fabrikant_url, fabrikant_home):
     status, body, _ = _get(f"{fabrikant_url}/api/templates/local/params?project=uitest")
     assert status == 200
     assert json.loads(body)["params"] == {"a": 1}
-    # Ohne Projekt-Kontext ist das projektlokale Template nicht sichtbar.
+    # Without a project context the project-local template is not visible.
     status, _, _ = _get(f"{fabrikant_url}/api/templates/local/params")
     assert status == 404
 
 
 def test_get_template_params_unknown(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/templates/keiner/params")
+    status, _, _ = _get(f"{fabrikant_url}/api/templates/nonexistent/params")
     assert status == 404
 
 
 def test_get_template_params_unknown_project(fabrikant_url):
-    """Unbekanntes/Traversal-Projekt → 404 (kein Lesen außerhalb der Spec-Quellen)."""
+    """Unknown/traversal project → 404 (no reading outside the spec sources)."""
     for proj in ("nope", "../../../tmp/x"):
         status, _, _ = _get(f"{fabrikant_url}/api/templates/dev/params?project={proj}")
         assert status == 404
 
 
 def test_get_template_params_malformed_yaml(fabrikant_url, fabrikant_home):
-    """Kaputtes Template-YAML → JSON-404 statt abgebrochener Verbindung."""
+    """Broken template YAML → JSON 404 instead of a dropped connection."""
     tdir = fabrikant_home / "projects" / "templates"
     tdir.mkdir(exist_ok=True)
-    (tdir / "kaputt.loop.yaml").write_text("params: [unclosed\n")
-    status, body, _ = _get(f"{fabrikant_url}/api/templates/kaputt/params?project=uitest")
+    (tdir / "broken.loop.yaml").write_text("params: [unclosed\n")
+    status, body, _ = _get(f"{fabrikant_url}/api/templates/broken/params?project=uitest")
     assert status == 404
     assert "error" in json.loads(body)
 
@@ -519,7 +519,7 @@ def test_get_branches(fabrikant_url):
 
 
 def test_get_branches_unknown(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/projects/keiner/branches")
+    status, _, _ = _get(f"{fabrikant_url}/api/projects/nonexistent/branches")
     assert status == 404
 
 
@@ -559,9 +559,9 @@ def test_post_runs_starts(fabrikant_url, monkeypatch):
         done.set()
         return {}
 
-    # done.wait(): Worker-Thread muss vor dem Test-Ende fertig sein — sonst
-    # rückt monkeypatch den echten run_loop zurück, und der Worker würde ihn
-    # (mit project-Lock) aufrufen → Race/Hang im Folge-Test.
+    # done.wait(): the worker thread must finish before the test ends — otherwise
+    # monkeypatch restores the real run_loop and the worker would call it
+    # (with the project lock) → race/hang in the following test.
     monkeypatch.setattr(engine, "run_loop", fake_run_loop)
     status, body, _ = _req(f"{fabrikant_url}/api/runs", "POST", {"project": "uitest", "loop": "t"})
     assert status == 200
@@ -571,9 +571,9 @@ def test_post_runs_starts(fabrikant_url, monkeypatch):
 
 
 def test_post_runs_returns_run_id(fabrikant_url, monkeypatch):
-    """Der Response enthält die Run-Id, und der Worker bekommt sie — die UI
-    kann den neuen Run sofort per /api/run/<id> verfolgen (Start-Race: der
-    Record existiert beim Response noch nicht auf Disk)."""
+    """The response contains the run id, and the worker gets it — the UI
+    can follow the new run immediately via /api/run/<id> (start race: the
+    record does not exist on disk yet at response time)."""
 
     calls = []
     done = threading.Event()
@@ -593,7 +593,7 @@ def test_post_runs_returns_run_id(fabrikant_url, monkeypatch):
 
 
 def test_post_runs_with_vars(fabrikant_url, monkeypatch):
-    """vars (K=V) landen als initial_vars im run_loop-Call."""
+    """vars (K=V) land as initial_vars in the run_loop call."""
 
     calls = []
     done = threading.Event()
@@ -636,7 +636,7 @@ def test_post_runs_missing_fields(fabrikant_url):
 
 
 def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
-    """Projekt am Limit → 202 + queued-Record statt 409; Start nach Slot-Freigabe (ADR 0015/0028)."""
+    """Project at limit → 202 + queued record instead of 409; start after a slot frees up (ADR 0015/0028)."""
     from fabrikant import runs
 
     done = threading.Event()
@@ -659,10 +659,10 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 def test_post_chat(fabrikant_url, monkeypatch):
     import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
-    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "antwort")
-    status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hallo"})
+    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "answer")
+    status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hello"})
     assert status == 200
-    assert json.loads(body)["reply"] == "antwort"
+    assert json.loads(body)["reply"] == "answer"
 
 
 def test_post_chat_missing_message(fabrikant_url):
@@ -693,11 +693,11 @@ def test_post_approve(fabrikant_url, monkeypatch):
 
 
 def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
-    """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
+    """Lock busy → resumed=False, the UI should not poll but show the reason."""
     import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(
-        srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
+        srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest is already running.", False)
     )
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
@@ -716,16 +716,16 @@ def test_post_reject(fabrikant_url, monkeypatch):
 
     def decide(proj, rid, approve, note, actor):
         seen.update(approve=approve, note=note, actor=actor.name)
-        return "⊘ abgelehnt", False
+        return "⊘ rejected", False
 
     monkeypatch.setattr(srv, "decide_run_gate", decide)
-    body = {"project": "uitest", "run_id": RUN_ID, "note": "nicht jetzt"}
+    body = {"project": "uitest", "run_id": RUN_ID, "note": "not now"}
     status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", body)
     assert status == 200
     data = json.loads(body)
-    assert data["reply"] == "⊘ abgelehnt"
+    assert data["reply"] == "⊘ rejected"
     assert data["resumed"] is False
-    assert seen == {"approve": False, "note": "nicht jetzt", "actor": "api:127.0.0.1"}
+    assert seen == {"approve": False, "note": "not now", "actor": "api:127.0.0.1"}
 
 
 def test_post_llm_missing_provider(fabrikant_url):
@@ -745,16 +745,16 @@ def test_post_branch(fabrikant_url, monkeypatch):
 
 
 def test_post_branch_unknown_project(fabrikant_url):
-    status, _, _ = _req(f"{fabrikant_url}/api/projects/keiner/branch", "POST", {"branch": "dev"})
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/nonexistent/branch", "POST", {"branch": "dev"})
     assert status == 404
 
 
 def test_post_branch_no_repo(fabrikant_url, monkeypatch):
     import fabrikant.branches as br
 
-    # Projekt ohne repo → 400
+    # Project without repo → 400
     monkeypatch.setattr(br, "list_branches", lambda root: [])
-    # spec ohne repo: neues Projekt schreiben
+    # spec without repo: write a new project
     from fabrikant import config as cfg
 
     pdir = cfg.PROJECTS_DIR
@@ -766,16 +766,39 @@ def test_post_branch_no_repo(fabrikant_url, monkeypatch):
 
 
 def test_post_unknown_route(fabrikant_url):
-    status, _, _ = _req(f"{fabrikant_url}/api/keiner-da", "POST", {})
+    status, _, _ = _req(f"{fabrikant_url}/api/no-such-route", "POST", {})
     assert status == 404
 
 
 # ---------------------------------------------------------------- Auth
-def test_post_origin_rejected(fabrikant_url):
-    status, _, _ = _req(
+@pytest.mark.parametrize(
+    ("lang", "error"),
+    [
+        ("en", "access denied (origin/token)"),
+        ("de", "zugriff verweigert (Origin/Token)"),
+    ],
+)
+def test_post_origin_rejected(fabrikant_url, monkeypatch, lang, error):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    status, body, _ = _req(
         f"{fabrikant_url}/api/chat", "POST", {"message": "x"}, headers={"Origin": "http://evil.example"}
     )
     assert status == 403
+    assert json.loads(body)["error"] == error
+
+
+@pytest.mark.parametrize(
+    ("lang", "error"),
+    [("en", "access denied (origin)"), ("de", "zugriff verweigert (Origin)")],
+)
+def test_post_origin_rejected_with_auth_enabled(fabrikant_url, monkeypatch, lang, error):
+    monkeypatch.setenv("FABRIKANT_AUTH", "local")
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/chat", "POST", {"message": "x"}, headers={"Origin": "http://evil.example"}
+    )
+    assert status == 403
+    assert json.loads(body)["error"] == error
 
 
 def test_post_token_required(fabrikant_url, monkeypatch):
@@ -853,7 +876,7 @@ def test_post_runs_blocked_when_disabled(fabrikant_url):
     assert status == 409 and "deaktiviert" in body
 
 
-# ---------------------------------------------------------------- Helfer
+# ---------------------------------------------------------------- helpers
 def _post(url, raw: bytes):
     req = urllib.request.Request(url, data=raw, method="POST")
     try:
@@ -864,7 +887,7 @@ def _post(url, raw: bytes):
 
 
 def test_read_json_invalid_returns_400(fabrikant_url):
-    status, body = _post(f"{fabrikant_url}/api/chat/cancel", b"{kaputt")
+    status, body = _post(f"{fabrikant_url}/api/chat/cancel", b"{broken")
     assert status == 400
     assert json.loads(body)["error"] == "ungültiges JSON"
 
@@ -885,7 +908,7 @@ def test_read_json_invalid_utf8_returns_400(fabrikant_url):
 def test_read_json_empty_body_is_empty_object(fabrikant_url):
     status, body = _post(f"{fabrikant_url}/api/chat/cancel", b"")
     assert status == 400
-    assert json.loads(body)["error"] == "req_id nötig"  # {} geparst, nicht JSON-Fehler
+    assert json.loads(body)["error"] == "req_id nötig"  # {} parsed, not a JSON error
 
 
 @pytest.mark.parametrize("length", ["abc", "-1"])
@@ -919,7 +942,7 @@ def test_query_params_without_query():
 
 
 def test_retry_now_passes_bare_actor(fabrikant_url, monkeypatch):
-    """started_by trägt den Namen wie bei POST /api/runs — kein ``user:``/``api:``-Präfix (ADR 0030)."""
+    """started_by carries the name as with POST /api/runs — no ``user:``/``api:`` prefix (ADR 0030)."""
     from fabrikant import retry_chains
 
     seen = {}
@@ -935,22 +958,22 @@ def test_retry_now_passes_bare_actor(fabrikant_url, monkeypatch):
         {"project": "uitest", "loop": "t", "trigger_key": "cron:* * * * *"},
     )
     assert status == 200 and json.loads(body)["run_id"] == "rid"
-    assert seen["actor"] is None  # ohne Auth: kein Name, nicht "api:<ip>"
+    assert seen["actor"] is None  # without auth: no name, not "api:<ip>"
 
 
 def test_corrupt_chain_store_keeps_dashboard_up(fabrikant_url, fabrikant_home):
-    (fabrikant_home / "state" / "retry-chains.json").write_text("{abgeschnitten")
+    (fabrikant_home / "state" / "retry-chains.json").write_text("{truncated")
     status, _, _ = _get(f"{fabrikant_url}/api/projects")
     assert status == 200
 
 
 # ---------------------------------------------------------------- PUT /api/projects/<name>/spec
 def test_put_spec_happy_path(fabrikant_url, fabrikant_home):
-    """PUT speichert Loops + Top-Level-Felder; Kommentare überleben; GET sieht die Änderung."""
+    """PUT stores loops + top-level fields; comments survive; GET sees the change."""
     spec_file = fabrikant_home / "projects" / "uitest.fabrikant.yaml"
-    spec_file.write_text("# Header-Kommentar\n" + spec_file.read_text())
+    spec_file.write_text("# Header comment\n" + spec_file.read_text())
     body = {
-        "description": "neu",
+        "description": "new",
         "max_parallel": 2,
         "loops": {
             "t": {
@@ -964,10 +987,10 @@ def test_put_spec_happy_path(fabrikant_url, fabrikant_home):
     assert status == 200
     data = json.loads(resp)
     assert data["ok"] is True
-    assert data["spec"]["description"] == "neu"
+    assert data["spec"]["description"] == "new"
     assert data["spec"]["max_parallel"] == 2
     text = spec_file.read_text()
-    assert "# Header-Kommentar" in text  # Kommentar-Erhaltung (ruamel Round-Trip)
+    assert "# Header comment" in text  # comment preservation (ruamel round-trip)
     assert "name: a2" in text
     status, resp, _ = _get(f"{fabrikant_url}/api/projects/uitest/spec")
     assert status == 200
@@ -975,7 +998,7 @@ def test_put_spec_happy_path(fabrikant_url, fabrikant_home):
 
 
 def test_put_spec_base_hash_conflict_409(fabrikant_url, fabrikant_home):
-    """Stale base_hash (externale Änderung) → 409, Datei bleibt unangetastet."""
+    """Stale base_hash (external change) → 409, file stays untouched."""
     from fabrikant.specs import spec_hash
 
     spec_file = fabrikant_home / "projects" / "uitest.fabrikant.yaml"
@@ -986,7 +1009,7 @@ def test_put_spec_base_hash_conflict_409(fabrikant_url, fabrikant_home):
     assert status == 409
     assert "extern" in json.loads(resp)["error"]
     assert spec_file.read_text() == before
-    # Korrekter aktueller Hash → Save geht durch.
+    # Correct current hash → save goes through.
     status, resp, _ = _req(
         f"{fabrikant_url}/api/projects/uitest/spec", "PUT", {"description": "x", "base_hash": spec_hash(spec_file)}
     )
@@ -995,7 +1018,7 @@ def test_put_spec_base_hash_conflict_409(fabrikant_url, fabrikant_home):
 
 
 def test_put_spec_invalid_returns_400_and_keeps_file(fabrikant_url, fabrikant_home):
-    """Validierungsfehler → 400 mit Meldung, Datei bleibt unangetastet."""
+    """Validation error → 400 with message, file stays untouched."""
     spec_file = fabrikant_home / "projects" / "uitest.fabrikant.yaml"
     before = spec_file.read_text()
     status, resp, _ = _req(
@@ -1007,7 +1030,7 @@ def test_put_spec_invalid_returns_400_and_keeps_file(fabrikant_url, fabrikant_ho
 
 
 def test_put_spec_unknown_project_returns_404(fabrikant_url):
-    status, _, _ = _req(f"{fabrikant_url}/api/projects/keiner/spec", "PUT", {"description": "x"})
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/nonexistent/spec", "PUT", {"description": "x"})
     assert status == 404
 
 
@@ -1040,7 +1063,7 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     oc = next(c for c in data["connections"] if c["name"] == "oc")
     assert oc["secret_set"] is True and oc["source"] == "db"
     assert "opencode" in data["drivers"]["agent"] and "http" in data["drivers"]["llm"]
-    assert data["min_masked_secret_len"] == secrets.MIN_SECRET_LEN  # UI-Hinweis für kurze Secrets
+    assert data["min_masked_secret_len"] == secrets.MIN_SECRET_LEN  # UI hint for short secrets
     status, _, _ = _req(f"{fabrikant_url}/api/connections/oc", "DELETE")
     assert status == 200
     status, _, _ = _req(f"{fabrikant_url}/api/connections/oc", "DELETE")
@@ -1207,7 +1230,7 @@ def test_get_run_events(fabrikant_url):
 
 
 def test_get_run_events_missing(fabrikant_url):
-    status, _, _ = _get(f"{fabrikant_url}/api/run/keiner/events")
+    status, _, _ = _get(f"{fabrikant_url}/api/run/nonexistent/events")
     assert status == 404
 
 

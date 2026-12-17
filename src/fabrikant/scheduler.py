@@ -46,8 +46,8 @@ HUMAN_INPUT_RECONCILE_TICKS = 60
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
 ACTIVE_RUN_STATUSES = ("running", "needs_approval")
-RECONCILE_MAX_PAGES = 10  # Obergrenze Pagination im Reconcile-Modus (≤ 500 Issues/Poll)
-PR_SEEN_MAX = 2 * RECONCILE_MAX_PAGES * GH_PER_PAGE  # Retention on_pr-Dedup-Historie (2 Poll-Fenster)
+RECONCILE_MAX_PAGES = 10  # Upper bound for pagination in reconcile mode (≤ 500 issues/poll)
+PR_SEEN_MAX = 2 * RECONCILE_MAX_PAGES * GH_PER_PAGE  # Retention of the on_pr dedup history (2 poll windows)
 # The project's other triggers wait at most this long for its `on_start` fires
 # (e.g. if the run hangs in the queue behind busy workers).
 START_GATE_MAX_S = 120
@@ -158,7 +158,7 @@ def pr_vars(pr: PullRequest) -> dict:
     }
 
 
-# Cron-Semantik zentral in `cron` (Scheduler, Retry-Validierung, Schedule-View).
+# Cron semantics central in `cron` (scheduler, retry validation, schedule view).
 cron_matches = cron.matches
 
 
@@ -433,7 +433,7 @@ class Scheduler(threading.Thread):
         self._seen_files: dict[str, dict] = {}  # "proj:loop:glob" -> {mtime, stable_since, fired}
         self._issue_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": set}
         self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: (state, change key)}}
-        self._slack_ts: dict[tuple, float] = {}  # (proj, loop) -> letzter Poll
+        self._slack_ts: dict[tuple, float] = {}  # (proj, loop) -> last poll
         self._slack_pending: set[tuple[str, str, str]] = set()
         self._first_tick = True
         self._tick_n = 0

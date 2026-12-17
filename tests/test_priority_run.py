@@ -1,4 +1,4 @@
-"""engine.start_priority_run / requeue_queued_runs: manuelle Runs einreihen statt verwerfen (ADR 0015)."""
+"""engine.start_priority_run / requeue_queued_runs: queue manual runs instead of discarding them (ADR 0015)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ class _FailingThread:
 
 @pytest.fixture
 def held(runs_dir, monkeypatch):
-    """Belegter einziger Run-Slot (simuliert einen laufenden Trigger-Run)."""
+    """Occupied single run slot (simulates a running trigger run)."""
     monkeypatch.setattr(runs, "max_parallel_for", lambda _p: 1)
     claim = runs.claim_run("prio", "hold")
     assert claim is not None
@@ -32,7 +32,7 @@ def held(runs_dir, monkeypatch):
 
 
 def _wait_free(name: str) -> None:
-    """Warten, bis der Worker seinen Claim zurückgegeben hat (finally nach run_loop)."""
+    """Wait until the worker has released its claim (finally after run_loop)."""
     deadline = time.monotonic() + 5
     while (claim := runs.claim_run(name, "probe")) is None and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -62,12 +62,12 @@ def test_start_priority_run_free_lock_runs_immediately(runs_dir, monkeypatch):
         "held_scope": "prio",
         "actor": None,
     }
-    assert runs.get_run("r1", "prio") is None, "kein queued-Platzhalter bei Sofortstart"
+    assert runs.get_run("r1", "prio") is None, "no queued placeholder on immediate start"
     _wait_free("prio")
 
 
 def test_start_priority_run_busy_queues_with_priority(held, runs_dir, monkeypatch):
-    """Belegt → queued-Record + Vorrang: nach Lock-Freigabe weicht ein Trigger-Run aus."""
+    """Busy → queued record + priority: after the lock is released, a trigger run gives way."""
     started = threading.Event()
     finish = threading.Event()
 
@@ -82,8 +82,8 @@ def test_start_priority_run_busy_queues_with_priority(held, runs_dir, monkeypatc
     assert rec["queued_vars"] == {"x": "y"}
     assert runs.has_priority_waiter("prio")
 
-    held.release()  # laufender Run endet
-    assert runs.claim_run("prio", "trigger") is None, "Trigger-Run muss dem eingereihten Run weichen"
+    held.release()  # running run ends
+    assert runs.claim_run("prio", "trigger") is None, "trigger run must give way to the queued run"
     assert started.wait(5)
     assert not runs.has_priority_waiter("prio")
     finish.set()
@@ -91,17 +91,17 @@ def test_start_priority_run_busy_queues_with_priority(held, runs_dir, monkeypatc
 
 
 def test_start_priority_run_failure_marks_queued_record_error(held, runs_dir, monkeypatch):
-    """run_loop scheitert vor dem Schreiben (z. B. Loop unbekannt) → queued-Record wird error."""
+    """run_loop fails before writing (e.g. unknown loop) → queued record becomes error."""
 
     def boom(*a, **k):
-        raise RuntimeError("Loop unbekannt: l")
+        raise RuntimeError("unknown loop: l")
 
     monkeypatch.setattr(engine, "run_loop", boom)
     engine.start_priority_run("prio", "l", "manual", run_id="r1")
     held.release()
     rec = _wait_status("r1", "error")
     assert rec["status"] == "error"
-    assert "Loop unbekannt" in rec["error"]
+    assert "unknown loop" in rec["error"]
 
 
 def test_start_priority_run_thread_start_fails_cleans_up(held, runs_dir, monkeypatch):
@@ -113,7 +113,7 @@ def test_start_priority_run_thread_start_fails_cleans_up(held, runs_dir, monkeyp
 
 
 def test_requeue_queued_runs(held, runs_dir, monkeypatch):
-    """Server-Restart: queued-Records werden mit ihren Variablen wieder eingereiht."""
+    """Server restart: queued records are queued again with their variables."""
     rec = {"id": "r1", "project": "prio", "loop": "l", "trigger": "chat", "note": "n", "status": "queued"}
     put_run("prio", {**rec, "queued_vars": {"k": "v"}, "started": "2026"})
     put_run("prio", {**rec, "id": "r2", "status": "pass", "started": "2026"})
@@ -145,7 +145,7 @@ def test_chat_start_run_reports_queued(monkeypatch):
 
 def test_chat_start_run_thread_start_fails(monkeypatch):
     def boom(*a, **k):
-        raise RuntimeError("kein Thread")
+        raise RuntimeError("no thread")
 
     monkeypatch.setattr(chat, "start_priority_run", boom)
     assert "Worker-Start fehlgeschlagen" in chat._chat_start_run("prio", "l", "")
@@ -179,11 +179,11 @@ def test_spawn_priority_worker_waits_with_priority(held, runs_dir):
     done = threading.Event()
     engine.spawn_priority_worker("prio", "l", None, claim=None, work=lambda _h: done.set())
     time.sleep(0.1)
-    assert not done.is_set()  # Slot belegt: Worker wartet
+    assert not done.is_set()  # slot busy: worker waits
     held.release()
     _wait_event(done)
     _wait_free("prio")
-    assert scope  # Wartezähler wird vom blockierenden Claim (registered) abgebaut
+    assert scope  # blocking claim (registered) tears down the waiter counter
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
@@ -208,7 +208,7 @@ def test_spawn_priority_worker_releases_claim_when_work_raises(runs_dir, monkeyp
     engine.spawn_priority_worker("prio", "l", None, claim=claim, work=work)
     _wait_event(done)
     for t in threads:
-        t.join(5)  # Thread muss vor Testende tot sein: der excepthook (Warning) feuert in diesem Test
+        t.join(5)  # thread must be dead before the test ends: the excepthook (warning) fires in this test
     _wait_free("prio")
 
 
@@ -222,7 +222,7 @@ def test_spawn_priority_worker_start_error_rolls_back(runs_dir, monkeypatch):
             "prio", "l", None, claim=claim, work=lambda _h: None, on_start_error=lambda: calls.append(1)
         )
     assert calls == [1]
-    _wait_free("prio")  # Claim wurde freigegeben
+    _wait_free("prio")  # claim was released
 
 
 def test_spawn_priority_worker_start_error_without_claim_resets_waiter(held, monkeypatch):
@@ -257,20 +257,20 @@ def test_spawn_priority_worker_queued_callback_error_rolls_back(held, monkeypatc
 
 
 def test_start_priority_run_disabled_while_queued_is_dropped(held, runs_dir, monkeypatch):
-    """Während des Wartens deaktiviert (ADR 0019) → kein Start, queued-Record wird error."""
+    """Disabled while waiting (ADR 0019) → no start, queued record becomes error."""
     calls = []
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: calls.append(a))
     engine.start_priority_run("prio", "l", "manual", run_id="r1")
-    monkeypatch.setattr(engine.pause, "manual_block_reason", lambda _p, _l: "prio/l ist deaktiviert")
+    monkeypatch.setattr(engine.pause, "manual_block_reason", lambda _p, _l: "prio/l is disabled")
     held.release()
     rec = _wait_status("r1", "error")
-    assert rec["error"] == "prio/l ist deaktiviert"
+    assert rec["error"] == "prio/l is disabled"
     assert calls == []
     _wait_free("prio")
 
 
 def test_start_priority_run_paused_while_queued_still_starts(held, runs_dir, monkeypatch):
-    """Nur `paused` (nicht `disabled`) → manuelle Runs bleiben erlaubt (ADR 0019)."""
+    """Only `paused` (not `disabled`) → manual runs remain allowed (ADR 0019)."""
     calls = []
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: calls.append(a))
     engine.start_priority_run("prio", "l", "manual", run_id="r1")
@@ -279,5 +279,5 @@ def test_start_priority_run_paused_while_queued_still_starts(held, runs_dir, mon
     deadline = time.monotonic() + 5
     while not calls and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert calls, "Manueller Run trotz nur `paused` verworfen"
+    assert calls, "manual run discarded despite only being `paused`"
     _wait_free("prio")

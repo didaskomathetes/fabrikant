@@ -1,4 +1,4 @@
-"""Scheduler: tick() (Trigger-Dispatch), _check_issue, _check_stale_runs."""
+"""Scheduler: tick() (trigger dispatch), _check_issue, _check_stale_runs."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from fabrikant.steps.notify import ChannelResult, alert_summary
 
 
 class _FakeSched(Scheduler):
-    """Echter Scheduler, Thread nie gestartet: Tests rufen tick()/_check_* direkt auf."""
+    """Real scheduler, thread never started: tests call tick()/_check_* directly."""
 
 
 class _FakePool:
@@ -49,7 +49,7 @@ def test_tick_dispatches_cron(projects_dir, tmp_path, monkeypatch):
 
 
 def test_tick_onetime_store_error_does_not_block_cron(projects_dir, tmp_path, monkeypatch):
-    """Ein defekter One-time-Store darf Cron-Trigger nicht für jeden Tick stoppen."""
+    """A broken one-time store must not stop cron triggers on every tick."""
     root = tmp_path / "proj"
     root.mkdir()
     (projects_dir / "p.fabrikant.yaml").write_text(
@@ -78,7 +78,7 @@ def test_tick_cron_no_double_fire_same_minute(projects_dir, tmp_path, monkeypatc
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     s = _FakeSched()
     s.tick()
-    s.tick()  # gleiche Minute → kein zweites Fire
+    s.tick()  # same minute → no second fire
     assert len(fired) == 1
 
 
@@ -92,7 +92,7 @@ def _cron_spec(projects_dir, tmp_path, trigger: str) -> None:
 
 
 def _tick_at(monkeypatch, s, minute: int) -> None:
-    """Ein Tick zur (lokalen und UTC-)Uhrzeit 10:<minute>."""
+    """A tick at (local and UTC) time 10:<minute>."""
     t = datetime(2026, 11, 3, 10, minute)
 
     class _Fixed(datetime):
@@ -106,15 +106,15 @@ def _tick_at(monkeypatch, s, minute: int) -> None:
 
 
 def test_tick_cron_on_start_fires_once_outside_schedule(projects_dir, tmp_path, monkeypatch):
-    """Regression (2026-11-03): Server startet 14:26 mit abgelaufenem Token; token-refresh
-    feuert erst 14:30 — gleichzeitig mit relay-dispatch, der noch das alte Token las (401)."""
+    """Regression (2026-11-03): the server starts at 14:26 with an expired token; token-refresh
+    fires only at 14:30 — at the same time as relay-dispatch, which still read the old token (401)."""
     _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *", on_start: true}')
     fired = []
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append((n, ln, t)))
     s = _FakeSched()
-    _tick_at(monkeypatch, s, 26)  # Start außerhalb des Schedules → feuert sofort
-    _tick_at(monkeypatch, s, 27)  # nur einmal pro Prozess
-    _tick_at(monkeypatch, s, 30)  # danach normaler Schedule
+    _tick_at(monkeypatch, s, 26)  # start outside the schedule → fires immediately
+    _tick_at(monkeypatch, s, 27)  # only once per process
+    _tick_at(monkeypatch, s, 30)  # then the normal schedule
     assert fired == [("p", "l", "cron"), ("p", "l", "cron")]
 
 
@@ -137,7 +137,7 @@ def test_tick_cron_without_on_start_waits_for_schedule(projects_dir, tmp_path, m
 
 
 def test_tick_cron_on_start_fires_on_first_tick_after_resume(projects_dir, tmp_path, monkeypatch):
-    """Beim Start pausiert → on_start holt das Fire beim ersten aktiven Tick nach."""
+    """Paused at start → on_start catches up the fire at the first active tick."""
     _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *", on_start: true}')
     fired = []
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
@@ -316,7 +316,7 @@ def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, t
 
 
 def _start_gate_spec(projects_dir, tmp_path) -> None:
-    """token-refresh (on_start) + relay-dispatch (Cron jede Minute) + PR-Poll in einem Projekt."""
+    """token-refresh (on_start) + relay-dispatch (cron every minute) + PR poll in one project."""
     root = tmp_path / "proj"
     root.mkdir(exist_ok=True)
     step = '    steps:\n      - {type: shell, cmd: "true"}\n'
@@ -332,7 +332,7 @@ def _start_gate_spec(projects_dir, tmp_path) -> None:
 
 
 def _gated_sched(monkeypatch):
-    """Scheduler, dessen Runs nur aufgezeichnet werden; liefert (s, fired, polled, start_done)."""
+    """Scheduler whose runs are only recorded; returns (s, fired, polled, start_done)."""
     fired: list[str] = []
     start_done: list[threading.Event] = []
 
@@ -349,21 +349,21 @@ def _gated_sched(monkeypatch):
 
 
 def test_tick_on_start_runs_before_other_triggers_and_gates_them(projects_dir, tmp_path, monkeypatch):
-    """Regression (2026-11-09): Start-Tick pollte PRs parallel zum token-refresh mit dem
-    abgelaufenen Token (HTTP 401). Jetzt: erst on_start, übrige Trigger warten, bis er fertig ist."""
+    """Regression (2026-11-09): the start tick polled PRs in parallel with token-refresh using
+    the expired token (HTTP 401). Now: on_start first, the remaining triggers wait until it finishes."""
     _start_gate_spec(projects_dir, tmp_path)
     s, fired, polled, start_done = _gated_sched(monkeypatch)
     _tick_at(monkeypatch, s, 26)
-    assert (fired, polled) == (["refresh"], [])  # Refresh läuft (Spec-Reihenfolge egal) → Rest wartet
+    assert (fired, polled) == (["refresh"], [])  # refresh running (spec order irrelevant) → rest waits
     _tick_at(monkeypatch, s, 26)
     assert (fired, polled) == (["refresh"], [])
     start_done[0].set()
-    _tick_at(monkeypatch, s, 26)  # dieselbe Minute: aufgeschobener Cron feuert nach
+    _tick_at(monkeypatch, s, 26)  # same minute: the deferred cron fires now
     assert (fired, polled) == (["refresh", "dispatch"], ["review"])
 
 
 def test_tick_start_gate_releases_after_max_wait(projects_dir, tmp_path, monkeypatch):
-    """Hängt der Start-Run (z. B. hinter belegten Workern), blockiert er die übrigen Trigger nicht ewig."""
+    """If the start run hangs (e.g. behind busy workers), it does not block the remaining triggers forever."""
     _start_gate_spec(projects_dir, tmp_path)
     s, fired, polled, _ = _gated_sched(monkeypatch)
     clock = {"t": 1000.0}
@@ -376,7 +376,7 @@ def test_tick_start_gate_releases_after_max_wait(projects_dir, tmp_path, monkeyp
 
 
 def test_tick_start_gate_is_per_project(projects_dir, tmp_path, monkeypatch):
-    """Ein laufender on_start-Run eines Projekts hält die Trigger anderer Projekte nicht auf."""
+    """A running on_start run of one project does not hold up triggers of other projects."""
     _start_gate_spec(projects_dir, tmp_path)
     other = tmp_path / "other"
     other.mkdir()
@@ -390,25 +390,25 @@ def test_tick_start_gate_is_per_project(projects_dir, tmp_path, monkeypatch):
 
 
 def test_tick_on_start_covered_by_requeued_cron_run_gates_until_it_finishes(projects_dir, tmp_path, monkeypatch):
-    """Restart: ein requeued on_start-Cron läuft noch → kein zweites Fire, und das
-    Start-Gate hält die übrigen Trigger bis zu seiner Fertigstellung (kein
-    vorzeitiges Öffnen über die In-Memory-Dedup)."""
+    """Restart: a requeued on_start cron is still running → no second fire, and the
+    start gate holds the remaining triggers until it finishes (no premature opening
+    via the in-memory dedup)."""
     _start_gate_spec(projects_dir, tmp_path)
     s, fired, polled, _ = _gated_sched(monkeypatch)
     gate = threading.Event()
     monkeypatch.setattr(scheduler, "restart_cron_gate", lambda n, ln: gate if (n, ln) == ("p", "refresh") else None)
     _tick_at(monkeypatch, s, 26)
-    assert (fired, polled) == ([], [])  # kein zweiter on_start-Run, Rest wartet
+    assert (fired, polled) == ([], [])  # no second on_start run, rest waits
     _tick_at(monkeypatch, s, 26)
     assert (fired, polled) == ([], [])
     gate.set()
     _tick_at(monkeypatch, s, 26)
-    assert (fired, polled) == (["dispatch"], ["review"])  # refresh nie gefeuert
+    assert (fired, polled) == (["dispatch"], ["review"])  # refresh never fired
 
 
 def test_tick_on_start_covered_by_finished_requeued_cron_run(projects_dir, tmp_path, monkeypatch):
-    """Restart: der requeued on_start-Cron war vor dem ersten Tick schon fertig →
-    kein zweites Fire, und das Gate ist sofort offen."""
+    """Restart: the requeued on_start cron was already finished before the first tick →
+    no second fire, and the gate is open immediately."""
     _start_gate_spec(projects_dir, tmp_path)
     s, fired, polled, _ = _gated_sched(monkeypatch)
     gate = threading.Event()
@@ -419,9 +419,9 @@ def test_tick_on_start_covered_by_finished_requeued_cron_run(projects_dir, tmp_p
 
 
 def test_tick_on_start_covered_by_queued_cron_record(projects_dir, tmp_path, monkeypatch):
-    """Restart-Fallback ohne Gate: ein persistierter queued Cron-Record des Loops
-    deckt das on_start-Fire ab (kein Duplikat); das Gate hält, bis es ein
-    Completion-Event gibt (hier: Gate-Timeout-Pfad, Rest wartet im Tick)."""
+    """Restart fallback without a gate: a persisted queued cron record of the loop
+    covers the on_start fire (no duplicate); the gate holds until there is a
+    completion event (here: gate-timeout path, the rest waits in the tick)."""
     _start_gate_spec(projects_dir, tmp_path)
     s, fired, polled, _ = _gated_sched(monkeypatch)
     monkeypatch.setattr(scheduler, "restart_cron_gate", lambda *_a: None)
@@ -444,13 +444,13 @@ def test_tick_on_start_covered_by_queued_cron_record(projects_dir, tmp_path, mon
 
 
 def test_tick_cron_skipped_when_retry_chain_pending_starts_exactly_one_run(projects_dir, tmp_path, monkeypatch):
-    """Regression (#290, ADR 0036 Entscheidung 2): fällige pending-Kette → der Cron-Tick
-    wird übersprungen und die Kette startet den Versuch — genau ein Run, nie zwei."""
+    """Regression (#290, ADR 0036 decision 2): a due pending chain → the cron tick
+    is skipped and the chain starts the attempt — exactly one run, never two."""
     root = tmp_path / "proj"
     root.mkdir()
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nloops:\n  l:\n    triggers:\n      - {{type: cron, cron: "* * * * *"}}\n'
-        "    retry: {max: 3, backoff: [30s, 40s]}\n"  # Backoff < Intervall (sonst Spec-Fehler)
+        "    retry: {max: 3, backoff: [30s, 40s]}\n"  # backoff < interval (otherwise a spec error)
         '    steps:\n      - {type: shell, cmd: "true"}\n'
     )
     now = datetime.now(UTC)
@@ -463,8 +463,8 @@ def test_tick_cron_skipped_when_retry_chain_pending_starts_exactly_one_run(proje
     monkeypatch.setattr("fabrikant.engine._get_run_pool", lambda: _FakePool(submitted))
     s = _FakeSched()
     s.tick()
-    assert fired == []  # Cron-Tick übersprungen (Kette pending)
-    assert len(submitted) == 1  # genau der Kette-Versuch
+    assert fired == []  # cron tick skipped (chain pending)
+    assert len(submitted) == 1  # exactly the chain's attempt
     assert store.get("p", "l", "cron:* * * * *").is_claimed
 
 
@@ -473,7 +473,7 @@ def test_tick_skips_error_spec(projects_dir, monkeypatch):
     fired = []
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     s = _FakeSched()
-    s.tick()  # darf nicht crashen
+    s.tick()  # must not crash
     assert fired == []
 
 
@@ -490,7 +490,7 @@ def test_tick_on_file(projects_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     s = _FakeSched()
     s.tick()  # init
-    s.tick()  # debounce=0 → feuert
+    s.tick()  # debounce=0 → fires
     assert len(fired) >= 1
 
 
@@ -519,12 +519,12 @@ def test_check_issue_first_poll_no_fire(monkeypatch):
 def test_check_issue_new_fires(monkeypatch):
     s, fired, trig = _mk_issue_test(monkeypatch, [_issue(1)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
-    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_issue(1), _issue(2, "neu", "body")])
+    monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_issue(1), _issue(2, "new", "body")])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert len(fired) == 1
     assert fired[0][0] == "on_issue:#2"
     assert fired[0][1]["initial_vars"]["issue_number"] == 2
-    assert fired[0][1]["initial_vars"]["issue_title"] == "neu"
+    assert fired[0][1]["initial_vars"]["issue_title"] == "new"
 
 
 def test_check_issue_filters_prs(monkeypatch):
@@ -534,7 +534,7 @@ def test_check_issue_filters_prs(monkeypatch):
         gitops, "_gh_api", lambda m, u, t, payload=None: [{"number": 5, "title": "pr", "pull_request": {}}]
     )
     s._check_issue("p", "l", {"github": "o/r"}, trig)
-    assert fired == []  # PRs werden gefiltert
+    assert fired == []  # PRs are filtered
 
 
 def test_check_issue_no_repo(monkeypatch):
@@ -606,7 +606,7 @@ def test_loop_run_triggers_propagates_store_errors(monkeypatch):
 
 
 def _mk_reconcile_test(monkeypatch, issues, **trig_extra):
-    """Fake-API mit Pagination: liefert `issues` (älteste zuerst) seitenweise."""
+    """Fake API with pagination: returns `issues` (oldest first) page by page."""
     s = _FakeSched()
     fired, urls = [], []
     per = scheduler.GH_PER_PAGE
@@ -624,7 +624,7 @@ def _mk_reconcile_test(monkeypatch, issues, **trig_extra):
 
 
 def test_check_issue_reconcile_first_poll_fires_on_backlog(monkeypatch, tmp_path):
-    """Erst-Poll feuert auf Bestand (älteste zuerst), gedrosselt auf den Default."""
+    """The first poll fires on the existing backlog (oldest first), throttled to the default."""
     s, fired, urls, trig = _mk_reconcile_test(monkeypatch, [_issue(n) for n in (3, 5, 7)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#3", "on_issue:#5"]
@@ -633,43 +633,43 @@ def test_check_issue_reconcile_first_poll_fires_on_backlog(monkeypatch, tmp_path
 
 
 def test_check_issue_reconcile_restart_skips_issues_with_any_run(monkeypatch, tmp_path):
-    """Neue Scheduler-Instanz (Restart): Issues mit Run (auch fehlgeschlagen) feuern nicht erneut."""
+    """New scheduler instance (restart): issues with a run (also a failed one) do not fire again."""
     _write_run(3, status="pass")
-    _write_run(5, status="error")  # fehlgeschlagen → kein Auto-Retry
-    _write_run(7, status="pass", loop="other")  # anderer Loop zählt nicht
+    _write_run(5, status="error")  # failed → no auto-retry
+    _write_run(7, status="pass", loop="other")  # a different loop does not count
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(n) for n in (3, 5, 7, 9)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#7", "on_issue:#9"]
 
 
 def test_check_issue_reconcile_no_second_run_for_pending_retry_chain(monkeypatch, tmp_path):
-    """Regression (#290, baut auf #258 auf): #42 hat Run 0 (fail) und eine pending-Retry-Kette
-    mit claimed, noch nicht geschriebenem Versuch. Der Poll darf für #42 keinen zweiten Run
-    starten — der Kette-Versuch ist der einzige Run. Neu aufgetauchtes #43 feuert unverändert."""
+    """Regression (#290, builds on #258): #42 has run 0 (fail) and a pending retry chain
+    with a claimed, not-yet-written attempt. The poll must not start a second run for
+    #42 — the chain's attempt is the only run. Newly appeared #43 fires unchanged."""
     _write_run(42, status="fail")  # Run 0
     now = datetime.now(UTC)
     store = retry_chains.ChainStore(path=tmp_path / "chains.json")
     store.create("p", "l", "issue:o/r#42", next_attempt_at=now - timedelta(minutes=1), last_run_id="r1", now=now)
-    assert store.claim("p", "l", "issue:o/r#42", "r2", now)  # Versuch läuft (kein Record)
+    assert store.claim("p", "l", "issue:o/r#42", "r2", now)  # attempt running (no record)
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(42), _issue(43)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#43"]
     chain = store.get("p", "l", "issue:o/r#42")
-    assert (chain.state, chain.claimed_run_id) == (retry_chains.ChainState.PENDING, "r2")  # unangetastet
+    assert (chain.state, chain.claimed_run_id) == (retry_chains.ChainState.PENDING, "r2")  # untouched
 
 
 def test_check_issue_reconcile_throttle_and_progress(monkeypatch, tmp_path):
-    """max_per_poll begrenzt pro Poll; Folge-Polls arbeiten den Rest ab."""
+    """max_per_poll limits per poll; follow-up polls work off the rest."""
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(n) for n in (1, 2, 3)], max_per_poll=1)
     for _ in range(4):
         s._check_issue("p", "l", {"github": "o/r"}, trig)
         if fired:
-            _write_run(int(fired[-1].split("#")[1]))  # Run-Record wie engine.run_loop
+            _write_run(int(fired[-1].split("#")[1]))  # run record like engine.run_loop
     assert fired == ["on_issue:#1", "on_issue:#2", "on_issue:#3"]
 
 
 def test_check_issue_reconcile_paginates_past_processed_page(monkeypatch, tmp_path):
-    """Erste Seite komplett verarbeitet → nächste Seite wird gelesen; danach Stopp."""
+    """First page fully processed → the next page is read; then stop."""
     per = scheduler.GH_PER_PAGE
     for n in range(1, per + 1):
         _write_run(n)
@@ -681,7 +681,7 @@ def test_check_issue_reconcile_paginates_past_processed_page(monkeypatch, tmp_pa
 
 
 def test_check_issue_reconcile_label_filter_and_prs(monkeypatch, tmp_path):
-    """Labels gehen (gequotet) an die API; PRs aus der Issues-API feuern nicht."""
+    """Labels go (quoted) to the API; PRs from the issues API do not fire."""
     items = [{"number": 1, "title": "pr", "pull_request": {}}, _issue(2)]
     s, fired, urls, trig = _mk_reconcile_test(monkeypatch, items, labels=["ready for development"])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -701,7 +701,7 @@ def _dep_issue(num, total_blocked_by=0):
 
 
 def _mk_blocked_test(monkeypatch, tmp_path, issues, blockers: dict[int, list[tuple]]):
-    """Reconcile-Test mit Fake-Blocker-API: `blockers` = {issue: [(nummer, state[, state_reason]), …]}."""
+    """Reconcile test with a fake blocker API: `blockers` = {issue: [(number, state[, state_reason]), …]}."""
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, issues, skip_blocked=True)
     dep_calls: list[int] = []
 
@@ -717,7 +717,7 @@ def _mk_blocked_test(monkeypatch, tmp_path, issues, blockers: dict[int, list[tup
 
 
 def test_skip_blocked_skips_open_blockers_without_using_quota(monkeypatch, tmp_path):
-    """Blockiertes Issue startet nicht und belegt kein max_per_poll-Kontingent."""
+    """A blocked issue does not start and uses no max_per_poll quota."""
     issues = [_dep_issue(1, 1), _dep_issue(2), _dep_issue(3)]
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, issues, {1: [(9, "open")]})
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -725,7 +725,7 @@ def test_skip_blocked_skips_open_blockers_without_using_quota(monkeypatch, tmp_p
 
 
 def test_skip_blocked_completed_blockers_do_not_block(monkeypatch, tmp_path):
-    """Als completed geschlossener Blocker (PR gemergt) = erledigt; Alt-Issues ohne Grund ebenso."""
+    """A blocker closed as completed (PR merged) = done; old issues without a reason likewise."""
     blockers = {1: [(8, "closed", "completed"), (9, "closed")]}
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 2)], blockers)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -734,7 +734,7 @@ def test_skip_blocked_completed_blockers_do_not_block(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("reason", ["duplicate", "not_planned"])
 def test_skip_blocked_duplicate_or_not_planned_still_blocks(monkeypatch, tmp_path, logs, reason):
-    """Die Vorarbeit fehlt weiter → Issue wartet; der Grund steht im Log."""
+    """The preparatory work is still missing → the issue waits; the reason is in the log."""
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 1)], {1: [(9, "closed", reason)]})
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == []
@@ -742,7 +742,7 @@ def test_skip_blocked_duplicate_or_not_planned_still_blocks(monkeypatch, tmp_pat
 
 
 def test_skip_blocked_fires_after_blocker_closes(monkeypatch, tmp_path):
-    """Kein Run-Record für das blockierte Issue → späterer Poll startet es."""
+    """No run record for the blocked issue → a later poll starts it."""
     blockers: dict[int, list[tuple]] = {1: [(9, "open")]}
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 1)], blockers)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -753,7 +753,7 @@ def test_skip_blocked_fires_after_blocker_closes(monkeypatch, tmp_path):
 
 
 def test_skip_blocked_uses_summary_to_avoid_calls(monkeypatch, tmp_path):
-    """Ohne Blocker (oder ohne Summary, z. B. alte API) kein Dependency-Call."""
+    """Without blockers (or without a summary, e.g. an old API) no dependency call."""
     issues = [_dep_issue(1), _issue(2), _dep_issue(3, 1)]
     s, fired, trig, dep_calls = _mk_blocked_test(monkeypatch, tmp_path, issues, {})
     trig["max_per_poll"] = 5
@@ -763,7 +763,7 @@ def test_skip_blocked_uses_summary_to_avoid_calls(monkeypatch, tmp_path):
 
 
 def test_skip_blocked_api_error_fails_closed(monkeypatch, tmp_path):
-    """Dependency-API-Fehler → Poll bricht ab, nichts startet."""
+    """Dependency API error → poll aborts, nothing starts."""
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 1), _dep_issue(2)], {})
 
     def _boom(repo, number, tok, kind="blocked_by"):
@@ -775,9 +775,9 @@ def test_skip_blocked_api_error_fails_closed(monkeypatch, tmp_path):
 
 
 def test_skip_blocked_off_ignores_dependencies(monkeypatch, tmp_path):
-    """Ohne skip_blocked bleibt das Verhalten unverändert (kein Dependency-Call)."""
+    """Without skip_blocked the behavior is unchanged (no dependency call)."""
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_dep_issue(1, 1)])
-    monkeypatch.setattr(gitops, "_gh_dependencies", lambda *a: pytest.fail("kein Call erwartet"))
+    monkeypatch.setattr(gitops, "_gh_dependencies", lambda *a: pytest.fail("no call expected"))
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#1"]
 
@@ -794,8 +794,8 @@ def test_skip_blocked_logs_only_on_change(monkeypatch, tmp_path, logs):
 
 
 def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch, tmp_path, logs):
-    """Unerwarteter Fehler beim Lesen der Run-Records bricht den Reconcile-Poll
-    ab (kein Feuer) — kein Doppel-Run, wenn ein Run-Record existiert."""
+    """An unexpected error reading the run records aborts the reconcile poll
+    (no fire) — no duplicate run when a run record exists."""
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(1), _issue(2)])
 
     def _boom(project, loop, statuses=None):
@@ -803,7 +803,7 @@ def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch
 
     monkeypatch.setattr(scheduler, "loop_run_triggers", _boom)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
-    assert fired == []  # Poll abgebrochen, nichts gefeuert
+    assert fired == []  # poll aborted, nothing fired
     out = logs()
     assert "on_issue poll o/r failed" in out
 
@@ -815,7 +815,7 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    # Run vor 10h in 'running' → stale (Default-Limit 6h)
+    # run from 10h ago in 'running' → stale (default limit 6h)
     old = time.time() - 10 * 3600
     from datetime import datetime
 
@@ -832,7 +832,7 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
 
 
 def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Dead-Man's-Switch inkrementiert die Reaper-KPI (Produktionsanbindung)."""
+    """The dead man's switch increments the reaper KPI (production wiring)."""
     from datetime import datetime
 
     from fabrikant import metrics
@@ -849,7 +849,7 @@ def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, m
     before = metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale")
     s = _FakeSched()
     s._check_stale_runs()
-    # Stale Run → error + genau eine Zählerhöhung.
+    # stale run → error + exactly one counter increment.
     rec = stored_run("r1", "p")
     assert rec["status"] == "error"
     assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
@@ -874,7 +874,7 @@ def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):
     s = _FakeSched()
     s._check_stale_runs()
     rec = stored_run("r1", "p")
-    assert rec["status"] == "running"  # unverändert
+    assert rec["status"] == "running"  # unchanged
 
 
 def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):
@@ -922,15 +922,15 @@ def test_priority_rank():
         return scheduler._priority_rank(_issue_from(_prio_issue(1, *labels)), PRIO)
 
     assert rank("fabrikant", "p2") == 2
-    assert rank("p3", "p1") == 1  # höchste Stufe gewinnt
+    assert rank("p3", "p1") == 1  # the highest tier wins
     assert rank("fabrikant") == len(PRIO)
-    for labels in (None, ["p0"]):  # fehlende bzw. keine Label-Objekte im GitHub-Payload
+    for labels in (None, ["p0"]):  # missing or no label objects in the GitHub payload
         issue = _issue_from({"number": 1, "labels": labels})
         assert scheduler._priority_rank(issue, PRIO) == len(PRIO)
 
 
 def test_check_issue_reconcile_priority_before_age(monkeypatch, tmp_path):
-    """Höhere Priorität vor Alter; gleiche Stufe älteste zuerst; unlabelt zuletzt."""
+    """Higher priority before age; same tier oldest first; unlabeled last."""
     issues = [_prio_issue(1), _prio_issue(2, "p3"), _prio_issue(3, "p1"), _prio_issue(4, "p0"), _prio_issue(5, "p1")]
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, issues, max_per_poll=3, priority_labels=PRIO)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -938,7 +938,7 @@ def test_check_issue_reconcile_priority_before_age(monkeypatch, tmp_path):
 
 
 def test_check_issue_reconcile_priority_reads_all_pages(monkeypatch, tmp_path):
-    """Mit Prioritäten kein Lazy-Abbruch: ein p0 auf Seite 2 schlägt ältere unlabelte Issues."""
+    """With priorities no lazy abort: a p0 on page 2 beats older unlabeled issues."""
     per = scheduler.GH_PER_PAGE
     issues = [_prio_issue(n) for n in range(1, per + 1)] + [_prio_issue(per + 1, "p0")]
     s, fired, urls, trig = _mk_reconcile_test(monkeypatch, issues, max_per_poll=1, priority_labels=PRIO)
@@ -956,7 +956,7 @@ def test_check_issue_reconcile_priority_skips_processed(monkeypatch, tmp_path):
 
 
 def test_check_issue_event_mode_priority_order(monkeypatch):
-    """Event-Modus: mehrere neue Issues in einem Poll feuern nach Priorität."""
+    """Event mode: several new issues in one poll fire by priority."""
     s, fired, trig = _mk_issue_test(monkeypatch, [_prio_issue(1)])
     trig["priority_labels"] = PRIO
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -967,7 +967,7 @@ def test_check_issue_event_mode_priority_order(monkeypatch):
 
 
 def test_check_issue_event_mode_priority_same_tier_oldest_first(monkeypatch):
-    """Event-Modus liest neueste zuerst — innerhalb einer Stufe trotzdem älteste zuerst."""
+    """Event mode reads newest first — within a tier still oldest first."""
     s, fired, trig = _mk_issue_test(monkeypatch, [_prio_issue(1)])
     trig["priority_labels"] = PRIO
     s._check_issue("p", "l", {"github": "o/r"}, trig)
@@ -979,8 +979,8 @@ def test_check_issue_event_mode_priority_same_tier_oldest_first(monkeypatch):
 
 # ---------------------------------------------------------------- reap_orphaned_runs
 def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
-    """running → error (Grund+finished), needs_approval unverändert, kein Alert,
-    und r1 zählt danach nicht mehr als aktiv (loop_run_triggers)."""
+    """running → error (reason+finished), needs_approval unchanged, no alert,
+    and r1 afterwards no longer counts as active (loop_run_triggers)."""
     rec = {"id": "r1", "project": "p", "loop": "l", "trigger": "on_pr:#1", "status": "running"}
     appr = {"id": "r2", "project": "p", "loop": "l", "trigger": "on_pr:#2", "status": "needs_approval"}
     put_run("p", rec)
@@ -993,7 +993,7 @@ def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
     assert got["status"] == "error"
     assert got["error"] == "abgebrochen: fabrikant serve neu gestartet"
     assert got["finished"]
-    assert got["failure_kind"] == "interrupted"  # ADR 0035: Reaper → interrupted
+    assert got["failure_kind"] == "interrupted"  # ADR 0035: reaper → interrupted
     assert stored_run("r2", "p") == appr
     assert sent == []
     active = scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES)
@@ -1034,7 +1034,7 @@ def test_cron_chain_pending_tolerates_corrupt_store(monkeypatch, tmp_path):
     from fabrikant.scheduler import _cron_chain_pending
 
     path = tmp_path / "retry-chains.json"
-    path.write_text("{kaputt")
+    path.write_text("{broken")
     store = retry_chains.ChainStore(path)
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     spec = {"loops": {"l": {"triggers": [{"type": "cron", "cron": "* * * * *"}]}}}
