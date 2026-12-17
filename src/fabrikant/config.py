@@ -398,9 +398,6 @@ def configured_system_workers() -> int:
 
 LAUNCHER_ENV = "FABRIKANT_LAUNCHER"
 DEFAULT_LAUNCHER = "inprocess"  # Execution substrate for runs (launcher.registry)
-ARTIFACTS_ENV = "FABRIKANT_ARTIFACTS"
-ARTIFACTS_DIR_ENV = "FABRIKANT_ARTIFACTS_DIR"
-DEFAULT_ARTIFACTS_STORE = "directory"  # Store of run artifacts across pauses (artifacts.registry)
 
 
 def configured_launcher() -> str:
@@ -409,15 +406,6 @@ def configured_launcher() -> str:
     An empty value counts as unset. The valid names are provided by
     :func:`fabrikant.launcher.registry.known_launchers`."""
     return os.environ.get(LAUNCHER_ENV, "").strip() or DEFAULT_LAUNCHER
-
-
-def configured_artifacts_store(env: Mapping[str, str] | None = None) -> str:
-    """Configured run-artifacts store adapter (FABRIKANT_ARTIFACTS, default :data:`DEFAULT_ARTIFACTS_STORE`).
-
-    An empty value counts as unset. The valid names are provided by
-    :func:`fabrikant.artifacts.registry.known_adapters`."""
-    env = os.environ if env is None else env
-    return env.get(ARTIFACTS_ENV, "").strip().lower() or DEFAULT_ARTIFACTS_STORE
 
 
 # Variables that bind a run to an issue/PR (dedup: one active run per loop + reference).
@@ -568,29 +556,17 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
     EnvVar(
-        "FABRIKANT_ARTIFACTS",
-        _R,
-        "Store of run artifacts kept across a pause (workspace bundle and agent state, ADR 0075 / #141): "
-        "`directory` (files under the runs directory); an installation setting, never a spec's",
-        "`directory`",
-    ),
-    EnvVar(
-        "FABRIKANT_ARTIFACTS_DIR",
-        _R,
-        "Root of the `directory` run-artifacts store",
-        "`<runs>/artifacts`",
-    ),
-    EnvVar(
         "FABRIKANT_CHECKPOINT_STORE",
         _R,
-        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
-        "(chunks in the run store); an installation setting, never a spec's",
+        "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
+        "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
+        "setting, never a spec's",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(
         "FABRIKANT_CHECKPOINT_DIR",
         _R,
-        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
     EnvVar(

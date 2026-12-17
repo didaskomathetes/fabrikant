@@ -150,7 +150,12 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     for removed in config.REMOVED_RUN_STORE_ENVS:  # a leftover in the shell would fail every CLI/MCP test
         monkeypatch.delenv(removed, raising=False)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
-    for checkpoint_env in ("FABRIKANT_CHECKPOINT_STORE", "FABRIKANT_CHECKPOINT_DIR"):  # ADR 0082: the host default
+    for checkpoint_env in (
+        "FABRIKANT_CHECKPOINT_STORE",
+        "FABRIKANT_CHECKPOINT_DIR",
+        "FABRIKANT_ARTIFACTS",
+        "FABRIKANT_ARTIFACTS_DIR",
+    ):  # ADR 0082: the host default (and the retired parallel artifacts variables)
         monkeypatch.delenv(checkpoint_env, raising=False)
     for runlog_env in ("FABRIKANT_RUN_LOG_STORE", "FABRIKANT_RUN_LOG_DIR"):  # ADR 0083: the host (file) default
         monkeypatch.delenv(runlog_env, raising=False)
