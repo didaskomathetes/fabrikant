@@ -14,6 +14,14 @@ All of them only ever see redacted events (they are pipeline sinks), so they nee
 their own. :func:`live_sinks` returns the process-wide instances to register on a run's pipeline;
 :data:`PROCESS_PIPELINE` feeds warning/error process-log records into the same sinks
 (:mod:`fabrikant.logsetup`). The control plane reads them at ``/api/observability/*``.
+
+The orchestrator kill-switch sample bus is deliberately **private**:
+:class:`OrchestratorKillSwitch` emits its ``killswitch.sample`` events into its own
+``EventPipeline([self.switch])`` rather than the shared run/process stream. Its samples are a
+control-plane input produced and consumed by the scheduler; routing them through the shared stream
+would let the sample events (and the kill-switch's own warning/error log lines) feed the alert tail
+and error counter that the switch samples, a feedback loop. Other trusted signal sources can later
+be added as producers on that pipeline; a shared path that keeps this loop out is tracked in #609.
 """
 
 from __future__ import annotations
@@ -295,6 +303,7 @@ class OrchestratorKillSwitch:
             consequence=consequence,
         )
         self.switch = KillSwitch(policy, on_trip=self._on_trip)
+        # Private sample bus: keeps killswitch.sample events off the shared alert/error-rate stream (#609).
         self._pipeline = EventPipeline([self.switch], redact=redact_cached)
         self._tail = tail
         self._max_errors = max_errors
