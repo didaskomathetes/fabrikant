@@ -273,21 +273,21 @@ def _gate_fix_round(ctx: dict, step: dict, emit, failing: dict) -> dict:
         return failing
     agent_step = resolve_fix_agent(ctx.get("_loop_steps"), fr.agent)
     if agent_step is None:
-        emit(f"  ⚠ gate fix round skipped: agent step {fr.agent!r} not found in the loop")
+        emit(f"  ⚠ {t('steps.shell.gate_fix_round_skipped_agent_missing', agent=fr.agent)}")
         return failing
     gate_cmd = str(step.get("cmd") or "")
     output = failing.get("output") or ""
     usages: list[dict | None] = []
     for round_i in range(fr.max):
-        emit(f"  gate fix round {round_i + 1}/{fr.max} (agent {fr.agent!r})")
+        emit(f"  {t('steps.shell.gate_fix_round_progress', round=round_i + 1, max=fr.max, agent=fr.agent)}")
         fix_res = run_fix_session(ctx, agent_step, fr, gate_cmd, output, emit)
         if fix_res is None:
-            emit(f"  ⚠ gate fix round skipped: agent step {fr.agent!r} has no usable backend")
+            emit(f"  ⚠ {t('steps.shell.gate_fix_round_skipped_no_backend', agent=fr.agent)}")
             return failing
         usages.append(fix_res.get("usage"))
         if not fix_res.get("ok"):
             return failed(
-                f"gate fix round {round_i + 1} failed: {fix_res.get('summary', '')}",
+                t("steps.shell.gate_fix_round_failed", round=round_i + 1, summary=fix_res.get("summary", "")),
                 from_result(fix_res),
                 output=fix_res.get("output", ""),
                 usage=merge_usage(usages),

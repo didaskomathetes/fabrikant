@@ -196,7 +196,8 @@ def test_missing_agent_step_skips_and_fails(tmp_path, monkeypatch):
     emitted = []
     res = shell._step_shell(_ctx_with_agent(tmp_path), step, emitted.append)
     assert res["ok"] is False
-    assert any("not found" in m for m in emitted)
+    # The warning is i18n'd (en/de); the agent name (repr) is the language-independent marker.
+    assert any("'nope'" in m for m in emitted)
 
 
 def test_gate_fix_no_backend_skips_and_fails_as_today(tmp_path, monkeypatch):
@@ -207,7 +208,7 @@ def test_gate_fix_no_backend_skips_and_fails_as_today(tmp_path, monkeypatch):
     res = shell._step_shell(_ctx_with_agent(tmp_path), step, emitted.append)
     assert res["ok"] is False
     assert res["failure_kind"] == "outcome"  # the gate's own class, not environment
-    assert any("no usable backend" in m for m in emitted)
+    assert any("'builder'" in m for m in emitted)
 
 
 def test_gate_fix_attributes_usage_on_success(tmp_path, monkeypatch):
