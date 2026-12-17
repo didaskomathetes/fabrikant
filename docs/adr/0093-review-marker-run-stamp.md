@@ -1,0 +1,40 @@
+# ADR 0093: The review marker carries the posting run's id
+
+**Status:** Proposed (2026-12-17)
+**Deciders:** Human (approval pending)
+**Amends:** ADR 0024 (verdict marker), ADR 0071 §2 (`pr_review` posting)
+
+## Context
+
+ADR 0024 binds a review to the head SHA: one marker review per SHA. With two review loops on
+the same PR (e.g. `review-pr` with one model and `review-pr-b` with another), the second run
+passes the `posted` check (`pr-status.py review-check`) on the first run's review even if its
+own agent never posted one — the verdict is silently lost (observed on #587). The same
+per-SHA idempotency in the `pr_review` step suppresses the second loop's own review.
+
+## Decision
+
+The verdict marker gains an optional run stamp:
+
+```
+<!-- fabrikant-review verdict=approved|changes_requested sha=<40 hex>[ run=<run_id>] -->
+```
+
+- Both writers stamp it: the `pr_review` step (run id from the run context) and
+  `pr-status.py post-review` (`--run`, default `$FABRIKANT_RUN_ID`; shell steps carry that
+  env var automatically).
+- Both readers that ask "did *this* run post?" scope by it when a run id is known:
+  `review-check` (the `posted` step) and the posting idempotency in `pr_review` /
+  `post-review`. Another run's review on the same SHA neither satisfies this run's check nor
+  blocks this run's post — each loop posts its own review.
+- Markers without `run=` (posted before this change) stay parseable and keep counting
+  wherever no run id is known (merge decision, escalation budget, legacy CLI use without a
+  run id). When a run id *is* known, only an exactly matching stamp counts.
+
+## Consequences
+
+- Two review loops on one PR/SHA produce two reviews, one per run; the merge decision still
+  takes the latest marker for the head, so the last loop's verdict governs merging as before.
+- A retry is a new run and posts again on the same SHA — bounded by the loop's own retry
+  policy, and preferable to a lost verdict.
+- No change for single-loop setups beyond the extra marker attribute.

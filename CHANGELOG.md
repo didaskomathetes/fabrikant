@@ -31,6 +31,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The review verdict marker now carries the posting run's id (`run=`, ADR 0093 amending ADR 0024):
+  `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
+  `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
+  each loop needs — and posts — its own review instead of passing on the other loop's (#608). Shell
+  steps carry `FABRIKANT_RUN_ID`; unstamped markers stay parseable.
 - `pr_merge` waits for the required checks of the head it merges — also when a required check has not
   started yet (right after `update_branch` the new head may have no check runs at all while GitHub reports
   a non-blocking state; `RequiredChecks.missing`, filled from the base branch's protection/rulesets) and
