@@ -558,14 +558,15 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_CHECKPOINT_STORE",
         _R,
-        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
-        "(chunks in the run store); an installation setting, never a spec's",
+        "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
+        "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
+        "setting, never a spec's",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(
         "FABRIKANT_CHECKPOINT_DIR",
         _R,
-        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
     EnvVar(
