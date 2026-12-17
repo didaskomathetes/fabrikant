@@ -1,6 +1,6 @@
 # ADR 0098: Cancel a run
 
-**Status:** Proposed (2026-12-17, #166)
+**Status:** Accepted (2026-12-17: implemented in #627; proposed 2026-12-17, #166)
 **Amends:** ADR 0034 (run status), ADR 0035 (failure classification), ADR 0036 (run retry)
 **Supersedes:** PR #136 (cancelled recorded as `unknown`)
 

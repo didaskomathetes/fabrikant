@@ -122,18 +122,18 @@ its mechanics one by one, mostly on the homelab profile.
 | Threat model (beyond draft) | shipped (draft) | [threat-model.md](threat-model.md) |
 | Usage: cached-token split + billing mode (beyond draft) | shipped | [backends.md](backends.md) |
 | CI quality gates: coverage gate, Biome JS lint, `pip-audit` (beyond draft) | shipped; plus the `breaking-change` job on the public contract | [ci.md](ci.md), [CONTRIBUTING](../CONTRIBUTING.md#commit-messages-and-versioning) |
-| Cancel a run (beyond draft) | shipped | ADR 0098 (proposed), #627 |
+| Cancel a run (beyond draft) | shipped | ADR 0098, #627 |
 | Durable run checkpoints: a failed or killed run's worktree state survives for the next run (beyond draft) | shipped: `directory` and `database` stores; `codehost` and `s3` stores open; reply-pr runs not covered yet | ADR 0082, #448; #495, #492, #590 |
 | Run log port: run log in the database (default on Kubernetes) (beyond draft) | shipped | ADR 0083 |
 | Sandbox-run observability: partial output on timeout, byte-level liveness, pod status (beyond draft) | shipped | ADR 0081, #466 |
 | Trigger health: a polling trigger with a rejected credential shows as degraded (beyond draft) | shipped | ADR 0077, #305 |
-| One observability pipeline: structured events, one emit API, sinks as adapters (beyond draft) | partial: stages 1–3 shipped (event model, emit API, run-log, session-log, run-record, Prometheus and alert-tail sinks); OpenTelemetry open | ADR 0091 (proposed), #560 |
-| Profiling metrics at `/api/metrics` (per-step durations, agent sessions, tokens, tool calls, egress per host) (beyond draft) | shipped; egress bytes and resource metrics open | ADR 0088 (proposed), [metrics.md](metrics.md), issue #284 |
+| One observability pipeline: structured events, one emit API, sinks as adapters (beyond draft) | partial: stages 1–3 shipped (event model, emit API, run-log, session-log, run-record, Prometheus and alert-tail sinks); OpenTelemetry open | ADR 0091, #560, #587 |
+| Profiling metrics at `/api/metrics` (per-step durations, agent sessions, tokens, tool calls, egress per host) (beyond draft) | shipped; egress bytes and resource metrics open | ADR 0088, [metrics.md](metrics.md), issue #284 |
 | Several instances on one database (store claims with heartbeat leases instead of a leader) (beyond draft) | open (design proposed) | ADR 0084, issue #86, #487 |
 | Specs as immutable versions in the database, with lockfile and active-version pointer (beyond draft) | open (accepted) | ADR 0085, #261 |
 | Decision requests declare role, quorum, sources and response type per kind and operation (beyond draft) | open (accepted) | ADR 0086 |
 | Typed step results with declared outputs (beyond draft) | open (accepted) | ADR 0080 |
-| Step-scoped code-host tokens, no write token for agents (beyond draft) | in-flight | ADR 0093, PR #599 |
+| Step-scoped code-host tokens, no write token for agents (beyond draft) | in-flight (design) | proposed ADR in PR #599 |
 | Review marker carries the posting run's id (beyond draft) | partial: agent steps get `FABRIKANT_RUN_ID` (#623); the ADR is proposed | ADR 0094 |
 
 ## Phase 3 — Cloud deployment + governance
@@ -163,7 +163,7 @@ Features the draft did not plan, shipped or decided since. Engine mechanics are 
 | Agent results are data; the engine performs side effects (`pr_review`, `schema` for `agent` steps) | shipped | ADR 0071 |
 | Generated reference docs (CLI, API, MCP, steps, triggers, templates, Helm values, spec reference) | shipped | ADR 0072 |
 | Project memory: approved entries, scopes with expiry, recall, `memory_change` requests | shipped (stage 1) | ADR 0079, #382, [memory.md](memory.md) |
-| Agents read project memory during a run and propose changes | in-flight | ADR 0095, PR #629 |
+| Agents read project memory during a run and propose changes | in-flight | proposed ADR and server side in PR #629 |
 | Memory sealing (pseudonymisation, four-eyes unseal) | open (accepted) | ADR 0089 |
 | Flow map: how issues and PRs travel between a project's loops | shipped | ADR 0092, #562, [flow-map.md](flow-map.md) |
 | Agent-ready project setup (`detect`, `init` plan/apply, `project_change`, `bootstrap` loop) | open (accepted); `fabrikant project add` exists | ADR 0090 |

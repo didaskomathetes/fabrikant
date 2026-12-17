@@ -1,7 +1,7 @@
 # ADR 0091: One observability pipeline — structured events, one redaction point, sinks as adapters
 
-Status: Proposed (2026-12-15; stages 1-3 implemented: event model, emit API,
-run-log sink; stage 2 in #560; stage 3 in this PR)
+Status: Accepted (2026-12-17: stages 1-3 implemented — event model, emit API, run-log sink; stage 2 in #560;
+stage 3 in #587; proposed 2026-12-15)
 
 ## Context
 
