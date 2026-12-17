@@ -19,7 +19,8 @@ double posts, wrong merges). This script encapsulates that via `gh`:
   review-check <num> --repo R [--sha SHA] [--run RUN_ID]
       Check AFTER the review agent: has the reviewer account posted a marker review for SHA (default:
       current head)? An agent can report "done" without having posted. With `--run` (default:
-      `$FABRIKANT_RUN_ID`, which shell steps carry automatically) only a review stamped with this
+      `$FABRIKANT_RUN_ID`, which shell and one-shot CLI agent steps carry automatically and the shared
+      `opencode serve` backend receives in its prompt to pass via `--run`) only a review stamped with this
       run's id counts — another loop's review on the same head SHA must not pass this run.
       → {"reviewed": bool, "reason": "...", "head": "<sha>"}; exit 1 if not reviewed.
       If the head has moved on since SHA, that counts as ok (the agent then deliberately posts nothing;
@@ -148,7 +149,7 @@ from typing import NamedTuple
 REVIEW_MARKER_RE = re.compile(
     r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40})(?: run=([\w.-]+))? -->"
 )
-RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env a shell step (or the operator) carries the current run id in
+RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env a shell/one-shot agent step (or the operator) carries the current run id in
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
 REPLY_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-reply(?: re=([\w,-]+))? -->")
 _ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup|human-input)\b[^>]*-->")
@@ -609,7 +610,7 @@ _SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def _resolve_run_id(run_id: str = "") -> str:
-    """Run id to stamp / match: the explicit argument, else `$FABRIKANT_RUN_ID` (shell steps carry it)."""
+    """Run id to stamp / match: the explicit argument, else `$FABRIKANT_RUN_ID` (shell and one-shot agent steps carry it)."""
     return (run_id or os.environ.get(RUN_ID_ENV, "")).strip()
 
 
@@ -762,6 +763,11 @@ def post_review(
     `sha` = reviewed commit (host); with it, the field `verdict` in the payload suffices (with_verdict_marker).
     `run_id` stamps the marker (default: `$FABRIKANT_RUN_ID`)."""
     run_id = _resolve_run_id(run_id)
+    if not run_id:
+        warn(
+            "post-review: no run id known (--run / $FABRIKANT_RUN_ID) — marker is not stamped; "
+            "a review-check with a run id will not match it"
+        )
     payload = with_verdict_marker(payload, sha, run_id)
     reviewer = reviewer_login()
     pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", "author,reviews,headRefOid")
