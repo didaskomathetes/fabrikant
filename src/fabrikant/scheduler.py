@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
+from . import config, cron, metrics, pause, retry_chains, run_lease, schedule, slack, trigger_health
 from .decisions import spec_change, staleness
 from .engine import _safe_run, inflight_trigger_event, restart_cron_gate, start_priority_run
 from .gitops import project_github
@@ -479,6 +479,18 @@ class Scheduler(threading.Thread):
                     _logger.warning(_t("scheduler.loop_trigger_scan_failed", e=e))
 
     @staticmethod
+    def _requeue_approved() -> None:
+        """Wake runs whose decision was recorded elsewhere (e.g. ``fabrikant approve`` in a CLI process that then
+        exited, ADR 0099): approved runs waiting for a worker and runs waiting on a decided request, as at server
+        start (:func:`fabrikant.chat.requeue_approved_runs`). Best effort."""
+        from .chat import requeue_approved_runs
+
+        try:
+            requeue_approved_runs()
+        except Exception as e:  # noqa: BLE001 — the scheduler goes on; the next sweep or a restart wakes them
+            _logger.warning(_t("scheduler.wake_decided_failed", key="approved runs", e=e))
+
+    @staticmethod
     def _wake_decided(key: str) -> None:
         """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
         from .chat import wake_decided_runs
@@ -503,6 +515,8 @@ class Scheduler(threading.Thread):
             self._kill_switch.tick()
             if self._kill_switch.blocked:
                 return  # the consequence: no run starts (crons, polls, one-time, retries, wakes) this tick
+        if self._tick_n % 60 == 0:  # ~every 2 min; only after the kill-switch check: no resume while tripped
+            self._requeue_approved()
         for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
             self._wake_decided(key)
         local = datetime.now()
@@ -1055,7 +1069,12 @@ class Scheduler(threading.Thread):
             _safe_run(name, lname, trigger, initial_vars=pr_vars(pr))
 
     def _check_stale_runs(self):
-        """Dead-man's switch: runs in 'running' older than X h → error + alert."""
+        """Dead-man's switch: runs in 'running' older than X h → error + alert; likewise a young run whose shared
+        store lease row exists and has expired (its owner process is gone — e.g. a CLI resume that died with the
+        CLI, #605): it is ``interrupted`` at once instead of after X h, so retry/reconcile can pick the work up.
+        A run with no store lease row is never assumed orphaned (file-lease-only mode / a foreign process on
+        another host may still run it); it waits for the stale-age limit. A run a human asked to cancel
+        (``cancel_requested_at``) is booked ``canceled``, never retried (#627)."""
         limit_h = float(os.environ.get("FABRIKANT_STALE_HOURS", "6"))
         now_ts = time.time()
         projects: dict[str, dict] | None = None  # load once, only when a run is cleaned up
@@ -1064,16 +1083,34 @@ class Scheduler(threading.Thread):
                 age_h = (now_ts - datetime.fromisoformat(r["started"]).timestamp()) / 3600
             except Exception:
                 continue
-            if age_h < limit_h:
+            orphaned = (
+                age_h < limit_h
+                and run_lease.store_lease_expired(r["project"], r["id"], now_ts)
+                and not run_lease.is_held(r["project"], r["id"], now_ts)
+            )
+            if age_h < limit_h and not orphaned:
                 continue
+            if r.get("cancel_requested_at"):
+                try:
+                    r = STORE.book_canceled(r["project"], r["id"])
+                except (RunStoreError, OSError):
+                    continue
+                run_lease.forget(r["project"], r["id"])
+                _logger.info("run %s had a cancel request — booked canceled", r["id"])
+                continue
+            error = _t("runs.orphaned_error") if orphaned else _t("runs.stale_error", hours=f"{limit_h:.0f}")
             # Via the store: precondition `running` — a run the engine has meanwhile
             # ended is not overwritten (PreconditionError → skip).
             try:
-                r = STORE.reap(r["project"], r["id"], error=f"stale: >{limit_h:.0f}h in 'running' — Dead-Man's-Switch")
+                r = STORE.reap(r["project"], r["id"], error=error)
             except (RunStoreError, OSError):
                 continue
-            metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="stale")
-            _logger.warning("STALE RUN %s (%.1fh) → error", r["id"], age_h)
+            run_lease.forget(r["project"], r["id"])
+            metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="orphaned" if orphaned else "stale")
+            if orphaned:
+                _logger.warning("orphaned run %s (%.1fh) → error", r["id"], age_h)
+            else:
+                _logger.warning("STALE RUN %s (%.1fh) → error", r["id"], age_h)
             if projects is None:
                 projects = load_projects()
             spec = projects.get(r["project"], {})
