@@ -756,12 +756,12 @@ def reap_orphaned_runs() -> list[str]:
     try:
         running = STORE.load_records(status=RunStatus.RUNNING)
     except (OSError, RunStoreError) as e:
-        print(t("runs.fabrikant_orphaned_runs_unreadable", e=e))
+        log.warning(t("runs.fabrikant_orphaned_runs_unreadable", e=e))
         running = []
     for r in running:
         project, run_id = r["project"], r.get("id", "")
         if run_lease.is_held_elsewhere(project, run_id):
-            print(f"[fabrikant] run {run_id} is still alive in another process → not reaped")
+            log.info("run %s is still alive in another process → not reaped", run_id)
             continue
         # Via the store: precondition `running` — a run that has meanwhile a
         # different status is not overwritten (PreconditionError → skip).
@@ -775,7 +775,7 @@ def reap_orphaned_runs() -> list[str]:
         retry_chains.record_run_end(project, r, projects)
         metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="restart")
         reaped.append(run_id)
-        print(f"[fabrikant] orphaned run {run_id} → error (restart)")
+        log.warning("orphaned run %s → error (restart)", run_id)
     # Release remaining claims of runs that are no longer running (ADR 0036,
     # decision 3) — otherwise the chain would stay claimed forever.
     retry_chains.release_stale_claims()
@@ -796,7 +796,7 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
         found = STORE.get_record(run_id, project) if project else None
         return found if found is not None else STORE.get_record(run_id)
     except RunStoreError as e:
-        print(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
+        log.warning(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
         return None
 
 

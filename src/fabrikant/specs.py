@@ -977,7 +977,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
             _t("specs.must_be_registered_provider", v1=HOSTING_KEY, v2=registered_providers(), name=hosting_name)
         )
     if extra_context.KEY in spec:
-        errs += extra_context.validate(spec[extra_context.KEY], "projekt", allow_false=False)
+        errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
     errs += branchprotection.validate(spec)
     mp = spec.get("max_parallel")

@@ -26,7 +26,7 @@ from .runmodel import FAILED_STEP_STATUSES, FailureKind
 ENVIRONMENT_EXIT_CODES = frozenset({126, 127})
 # sysexits.h: scripts report their failure class themselves via the exit code (takes precedence over the spec's `failure_kind`).
 EX_TEMPFAIL = 75  # temporary error, try again later
-EX_CONFIG = 78  # Konfigurationsfehler
+EX_CONFIG = 78  # configuration error
 _EXIT_CODE_KINDS = {
     **dict.fromkeys(ENVIRONMENT_EXIT_CODES, FailureKind.ENVIRONMENT),
     EX_TEMPFAIL: FailureKind.TRANSIENT,

@@ -1,7 +1,7 @@
-"""Spec-Validierung: alle _validate_spec-Fehlerzweige + load_spec/load_projects-Edge-Cases.
+"""Spec validation: all _validate_spec error branches + load_spec/load_projects edge cases.
 
-Komplementär zu test_core.py (dort: root-Expansion, verify-Checks). Hier: die
-übrigen Validierungs-Fehlerpfade, damit jeder Zweig von _validate_spec gedeckt ist.
+Complementary to test_core.py (there: root expansion, verify checks). Here: the
+remaining validation error paths, so every branch of _validate_spec is covered.
 """
 
 import logging
@@ -13,7 +13,7 @@ from fabrikant.backends import known_backends
 
 
 def _valid_spec(root: str) -> dict:
-    """Minimal gültige Spec (root muss ein existierendes Verzeichnis sein)."""
+    """Minimally valid spec (root must be an existing directory)."""
     return {
         "name": "p",
         "root": root,
@@ -26,14 +26,14 @@ def _valid_spec(root: str) -> dict:
 
 
 def _step(spec: dict, step: dict) -> dict:
-    """Ersetzt den einzigen Step des einzigen Loops und liefert die Spec."""
+    """Replace the only step of the only loop and return the spec."""
     spec["loops"]["l1"]["steps"] = [step]
     return spec
 
 
 # ---------------------------------------------------------------- _validate_spec
 def test_validate_ok(tmp_path):
-    specs._validate_spec(_valid_spec(str(tmp_path)))  # kein Raise
+    specs._validate_spec(_valid_spec(str(tmp_path)))  # no raise
 
 
 def test_sandboxed_shell_requires_worktree(tmp_path):
@@ -91,8 +91,8 @@ def test_validate_bad_step_type(tmp_path):
 
 @pytest.mark.parametrize("bad_type", [["shell"], {"type": "shell"}, 42, None])
 def test_validate_unhashable_step_type_reports_error_not_crash(tmp_path, bad_type):
-    """Unhashable/ungewöhnliche `type`-Werte (z. B. `type: [shell]` in YAML)
-    dürfen ValueError liefern, nicht TypeError."""
+    """Unhashable/unusual `type` values (e.g. `type: [shell]` in YAML)
+    must yield ValueError, not TypeError."""
     with pytest.raises(ValueError, match="steps/0/type"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": bad_type}))
 
@@ -106,7 +106,7 @@ def test_validate_alert_route_ok(tmp_path):
     s = _valid_spec(str(tmp_path))
     s["loops"]["l2"] = {"steps": [{"type": "shell", "cmd": "echo x"}]}
     s["loops"]["l1"]["steps"] = [{"type": "alert_route", "routes": {"bug": "l2"}}]
-    specs._validate_spec(s)  # kein Raise
+    specs._validate_spec(s)  # no raise
 
 
 def test_validate_alert_route_cycle_rejected(tmp_path):
@@ -121,7 +121,7 @@ def test_validate_alert_route_cycle_rejected(tmp_path):
 
 def test_validate_approval_when_ok(tmp_path):
     step = {"type": "shell", "cmd": "x", "approval_when": {"label": ["needs approval", "close"], "n": 1}}
-    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # kein Raise
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # no raise
 
 
 @pytest.mark.parametrize(
@@ -142,7 +142,7 @@ def test_validate_approval_when_invalid(tmp_path, approval_when, extra, match):
 
 def test_validate_approval_reason(tmp_path):
     ok = {"type": "shell", "cmd": "x", "approval": True, "approval_reason": "{reasoning}"}
-    specs._validate_spec(_step(_valid_spec(str(tmp_path)), ok))  # kein Raise
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), ok))  # no raise
     with pytest.raises(ValueError, match="approval_reason muss ein String"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {**ok, "approval_reason": ["x"]}))
 
@@ -195,7 +195,7 @@ def test_validate_agent_timeout_non_numeric(tmp_path):
 @pytest.mark.parametrize("role", ["dev", "reviewer"])
 def test_validate_agent_github_identity_ok(tmp_path, role):
     step = {"type": "agent", "prompt": "x", "github_identity": role, "allow_agent_token": True}
-    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # kein Raise
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # no raise
 
 
 def test_validate_agent_github_identity_unknown(tmp_path):
@@ -270,7 +270,7 @@ def test_validate_agent_tool_lists(tmp_path, key):
 
 def test_validate_agent_variant(tmp_path):
     base = _valid_spec(str(tmp_path))
-    specs._validate_spec(_step(base, {"type": "agent", "prompt": "x", "variant": "medium"}))  # kein Raise
+    specs._validate_spec(_step(base, {"type": "agent", "prompt": "x", "variant": "medium"}))  # no raise
     with pytest.raises(ValueError, match="variant muss String sein"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "agent", "prompt": "x", "variant": 3}))
 
@@ -286,7 +286,7 @@ def test_validate_review_bad_backend(tmp_path):
 
 
 def test_validate_root_missing_offline(tmp_path):
-    specs._validate_spec(_valid_spec(str(tmp_path / "nope")), check_root=False)  # kein Raise
+    specs._validate_spec(_valid_spec(str(tmp_path / "nope")), check_root=False)  # no raise
 
 
 def test_validate_root_empty_offline(tmp_path):
@@ -306,7 +306,7 @@ def test_validate_pr_review_ok(tmp_path):
         "max_rounds": 2,
         "max_findings": 5,
     }
-    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # kein Raise
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # no raise
 
 
 def test_validate_pr_review_no_repo(tmp_path):
@@ -354,9 +354,9 @@ def test_validate_pr_merge_checks_timeout_rejected_at_load(tmp_path, value):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
 
 
-# ------------------------------------------------- Step-Validierungs-Helfer (direkt)
+# ------------------------------------------------- step validation helpers (direct)
 def test_step_validators_map_covers_all_inline_types():
-    """Jeder Step-Type mit Typ-spezifischer Validierung hat einen Eintrag in der Map."""
+    """Every step type with type-specific validation has an entry in the map."""
     assert set(specs._STEP_VALIDATORS) == {
         "shell",
         "git",
@@ -479,9 +479,9 @@ def test_validate_step_pr_review_reports_all_errors():
     ]
 
 
-# ---------------------------------------------------------------- Trigger-Validierung
+# ---------------------------------------------------------------- trigger validation
 def _trigger_spec(root: str, trig: dict, github: str | None = None) -> dict:
-    """Spec mit einem Loop, der den gegebenen Trigger hat."""
+    """Spec with one loop that has the given trigger."""
     spec = _valid_spec(root)
     spec["loops"]["l1"]["triggers"] = [trig]
     if github:
@@ -490,21 +490,21 @@ def _trigger_spec(root: str, trig: dict, github: str | None = None) -> dict:
 
 
 def test_validate_on_pr_ok(tmp_path):
-    specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr", "repo": "o/r"}))  # kein Raise
+    specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr", "repo": "o/r"}))  # no raise
 
 
 def test_validate_on_pr_states_ok(tmp_path):
     trig = {"type": "on_pr", "repo": "o/r", "states": ["open", "closed"]}
-    specs._validate_spec(_trigger_spec(str(tmp_path), trig))  # kein Raise
+    specs._validate_spec(_trigger_spec(str(tmp_path), trig))  # no raise
 
 
 def test_validate_on_pr_repo_from_spec_github(tmp_path):
-    """repo darf auf Spec-Ebene (`github`) stehen — Trigger ohne repo ist dann ok."""
-    specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr"}, github="o/r"))  # kein Raise
+    """repo may live at spec level (`github`) — a trigger without repo is then ok."""
+    specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr"}, github="o/r"))  # no raise
 
 
 def test_validate_on_pr_no_repo(tmp_path):
-    """on_pr ohne repo (Trigger- UND Spec-Ebene) → Config-Fehler (kein Silent-Noop)."""
+    """on_pr without repo (trigger AND spec level) → config error (no silent no-op)."""
     with pytest.raises(ValueError, match="on_pr ohne repo"):
         specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr"}))
 
@@ -532,19 +532,19 @@ def test_validate_on_pr_states_not_list(tmp_path):
 @pytest.mark.parametrize("rec", [True, False, "head", "updated"])
 def test_validate_on_pr_reconcile_ok(tmp_path, rec):
     trig = {"type": "on_pr", "repo": "o/r", "reconcile": rec}
-    specs._validate_spec(_trigger_spec(str(tmp_path), trig))  # kein Raise
+    specs._validate_spec(_trigger_spec(str(tmp_path), trig))  # no raise
 
 
 def test_validate_on_pr_reconcile_bad_value(tmp_path):
-    """Tippfehler wie `reconcile: heads` → Config-Fehler statt stillem PR-Modus."""
+    """A typo like `reconcile: heads` → config error instead of silently using PR mode."""
     with pytest.raises(ValueError, match="reconcile"):
         specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr", "repo": "o/r", "reconcile": "heads"}))
 
 
 def test_validate_skip_blocked_requires_on_issue_reconcile(tmp_path):
-    """ADR 0031: im Event-Modus ginge ein blockiertes Issue verloren → Config-Fehler."""
+    """ADR 0031: in event mode a blocked issue would be lost → config error."""
     ok = {"type": "on_issue", "repo": "o/r", "reconcile": True, "skip_blocked": True}
-    specs._validate_spec(_trigger_spec(str(tmp_path), ok))  # kein Raise
+    specs._validate_spec(_trigger_spec(str(tmp_path), ok))  # no raise
     for bad in ({**ok, "reconcile": False}, {"type": "on_pr", "repo": "o/r", "reconcile": True, "skip_blocked": True}):
         with pytest.raises(ValueError, match="skip_blocked"):
             specs._validate_spec(_trigger_spec(str(tmp_path), bad))
@@ -552,7 +552,7 @@ def test_validate_skip_blocked_requires_on_issue_reconcile(tmp_path):
 
 def test_validate_on_start_only_bool_on_cron(tmp_path):
     ok = {"type": "cron", "cron": "*/30 * * * *", "on_start": True}
-    specs._validate_spec(_trigger_spec(str(tmp_path), ok))  # kein Raise
+    specs._validate_spec(_trigger_spec(str(tmp_path), ok))  # no raise
     for bad in ({**ok, "on_start": "yes"}, {"type": "manual", "on_start": True}):
         with pytest.raises(ValueError, match="on_start"):
             specs._validate_spec(_trigger_spec(str(tmp_path), bad))
@@ -592,8 +592,8 @@ def test_load_projects_missing_dir(tmp_path, monkeypatch):
 
 
 def test_load_projects_marks_broken_spec_with_error(projects_dir, tmp_path):
-    """Defekte Spec (ungültiger Step-Type) wird nicht verworfen, sondern mit
-    `_error` gemarke — so sieht die UI den Grund statt einer leisen Lücke."""
+    """A broken spec (invalid step type) is not discarded but marked with
+    `_error` — so the UI shows the reason instead of a silent gap."""
     (projects_dir / "broken.fabrikant.yaml").write_text(
         f"root: {tmp_path}\nloops:\n  l1:\n    steps:\n      - type: bogus\n"
     )
@@ -603,13 +603,13 @@ def test_load_projects_marks_broken_spec_with_error(projects_dir, tmp_path):
     assert "type" in projects["broken"]["_error"]
 
 
-# ---------------------------------------------------------------- approval-Loop (ADR 0011)
+# ---------------------------------------------------------------- approval loop (ADR 0011)
 def _approval_loop_spec(root: str) -> dict:
-    """Der `approval`-Loop aus projects/fabrikant.fabrikant.yaml (ADR 0011).
+    """The `approval` loop from projects/fabrikant.fabrikant.yaml (ADR 0011).
 
-    Pinnt die Struktur, auf der das Approval-Request-Protokoll aufbaut:
-    on_pr-Trigger (reconcile) auf 'needs approval' + statisches approval-Gate
-    am pr_merge-Step (mergt den gestapelten ADR-PR nach Freigabe).
+    Pins the structure the approval-request protocol builds on:
+    on_pr trigger (reconcile) on 'needs approval' + static approval gate
+    on the pr_merge step (merges the stacked ADR PR after approval).
     """
     return {
         "name": "p",
@@ -642,19 +642,19 @@ def _approval_loop_spec(root: str) -> dict:
 
 
 def test_approval_loop_spec_valid(tmp_path):
-    """Der approval-Loop ist eine gültige Spec (reconcile-Trigger + Gate + Merge)."""
+    """The approval loop is a valid spec (reconcile trigger + gate + merge)."""
     spec = _approval_loop_spec(str(tmp_path))
-    specs._validate_spec(spec)  # kein Raise
+    specs._validate_spec(spec)  # no raise
     loop = spec["loops"]["approval"]
     trig = loop["triggers"][0]
     assert trig["type"] == "on_pr"
-    # AND-Filter: nur fabrikant-PRs mit 'needs approval' (nicht alle 'needs approval')
+    # AND filter: only fabrikant PRs with 'needs approval' (not every 'needs approval')
     assert trig["labels"] == ["fabrikant", "needs approval"]
-    # reconcile: true ist der Kern — ohne sie feuert der Trigger nicht auf
-    # bestehende ADR-PRs (Erst-Poll initialisiert nur).
+    # reconcile: true is the core — without it the trigger does not fire on
+    # existing ADR PRs (the first poll only initializes).
     assert trig["reconcile"] is True
-    # Das statische Gate ist der Kern des Protokolls: ohne `approval: true`
-    # würde der Run nicht pausieren und die Freigabe nie erbeten.
+    # The static gate is the core of the protocol: without `approval: true`
+    # the run would not pause and approval would never be requested.
     gate = [s for s in loop["steps"] if s.get("approval")]
     assert len(gate) == 1
     merge = [s for s in loop["steps"] if s.get("type") == "pr_merge"]
@@ -663,7 +663,7 @@ def test_approval_loop_spec_valid(tmp_path):
 
 
 def test_retry_cron_warning_logged_once(monkeypatch, capsys, caplog):
-    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal, via logging (stderr, stdout bleibt frei)."""
+    """Specs are reloaded every tick — the warning appears only once, via logging (stderr, stdout stays free)."""
     monkeypatch.setattr(specs, "_logged_retry_warnings", set())
     spec = {
         "name": "p",
@@ -674,7 +674,7 @@ def test_retry_cron_warning_logged_once(monkeypatch, capsys, caplog):
     with caplog.at_level(logging.WARNING, logger="fabrikant.specs"):
         assert specs._validate_retry_cron(spec, "l", ldef) == []
         assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert capsys.readouterr().out == ""  # stdout bleibt frei (list --json, mcp)
+    assert capsys.readouterr().out == ""  # stdout stays free (list --json, mcp)
     assert sum("Ticks werden übersprungen" in r.getMessage() for r in caplog.records) == 1
 
 

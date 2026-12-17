@@ -132,7 +132,7 @@ def _stream_text(out: str) -> str:
 
 
 class ClaudeCodeBackend(OneShotCliBackend):
-    """Agent-Adapter: Claude Code CLI (`claude -p`, headless Print-Mode)."""
+    """Agent adapter: Claude Code CLI (`claude -p`, headless print mode)."""
 
     name = "claude_code"
     # Silent while a tool runs (and until the first token): never stale below this floor.

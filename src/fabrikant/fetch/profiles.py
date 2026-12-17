@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-# --- Defaults (ADR 0060 §4: research-web-Beispiel) ----------------------------
+# --- Defaults (ADR 0060 §4: research-web example) --------------------------
 DEFAULT_FETCHES_PER_SESSION = 40
 DEFAULT_QUERIES_PER_SESSION = 15
 
@@ -234,7 +234,7 @@ def validate_access_spec(spec: object) -> list[str]:
     return problems
 
 
-# --- Fetcher-Anbindung ---------------------------------------------------------
+# --- Fetcher integration -----------------------------------------------------
 def fetcher_config_for(profiles: list[AccessProfile]) -> dict:
     """Merged fetcher config from active profiles.
 
@@ -264,7 +264,7 @@ class Grant:
     """A one-time grant for a profile, valid for one item, with expiry."""
 
     profile_name: str
-    item: str  # z. B. "PR #123" / "Relay-Task #45"
+    item: str  # e.g. "PR #123" / "Relay-Task #45"
     granted_at: datetime
     expires_at: datetime | None = None  # time expiry
     max_sessions: int | None = None  # sessions expiry
@@ -326,7 +326,7 @@ def _parse_dt(x: object) -> datetime | None:
 
 
 class GrantStore:
-    """Sammlung einmaliger Grants (persistierbar, defensive)."""
+    """Collection of one-time grants (persistable, defensive)."""
 
     def __init__(self, grants: list[Grant] | None = None):
         self.grants: list[Grant] = list(grants or [])

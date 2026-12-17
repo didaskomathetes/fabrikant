@@ -1,4 +1,4 @@
-"""Step: notify — _notify (Alerts laut Spec) + _step_notify (Step)."""
+"""Step: notify — _notify (alerts per spec) + _step_notify (step)."""
 
 from __future__ import annotations
 
@@ -23,13 +23,13 @@ def test_notify_no_config() -> None:
 
 
 def test_notify_event_not_configured() -> None:
-    # status=fail → ev=run_failed, aber events=run_passed → kein Fire
+    # status=fail → ev=run_failed, but events=run_passed → no fire
     spec = {"notify": {"events": ["run_passed"], "slack": "https://x"}}
     assert notify._notify(spec, _record(status="fail")) == []
 
 
 def test_notify_no_matching_event() -> None:
-    # status=pass → ev=run_passed, events=run_failed → kein Fire
+    # status=pass → ev=run_passed, events=run_failed → no fire
     spec = {"notify": {"events": ["run_failed"], "slack": "https://x"}}
     assert notify._notify(spec, _record(status="pass")) == []
 
@@ -160,9 +160,9 @@ def test_notify_github_issue_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_notify_github_issue_programming_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Programmierfehler im Alert-Issue-Pfad (kein API-Fehler) propagieren —
-    sie werden NICHT in einen Kanal-Eintrag verwandelt (sonst würden echte
-    Bugs als scheinbar normaler Kanalstatus verschluckt)."""
+    """Programming errors in the alert-issue path (not API errors) propagate —
+    they are NOT turned into a channel entry (otherwise real bugs would be
+    swallowed as an apparently normal channel status)."""
     monkeypatch.setattr(notify, "_http_post", lambda u, p: (200, "ok"))
 
     def _bug(provider, gh: str, labels: list[str], record: dict, tail: str) -> str:
@@ -175,9 +175,8 @@ def test_notify_github_issue_programming_error_propagates(monkeypatch: pytest.Mo
 
 
 def test_notify_github_issue_api_error_becomes_channel_entry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """API-/Token-/Netzwerkfehler (im _GH_API_ERRORS-Vertrag) werden weiterhin
-    in einen Kanal-Eintrag `issue:error(...)` übersetzt — der Run wird nicht
-    gekillt."""
+    """API/token/network errors (per the _GH_API_ERRORS contract) still become
+    a channel entry `issue:error(...)` — the run is not killed."""
     monkeypatch.setattr(notify, "_http_post", lambda u, p: (200, "ok"))
 
     def _api_err(provider, gh: str, labels: list[str], record: dict, tail: str) -> str:
@@ -190,27 +189,27 @@ def test_notify_github_issue_api_error_becomes_channel_entry(monkeypatch: pytest
 
 def test_notify_github_issue_no_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(notify, "_http_post", lambda u, p: (200, "ok"))
-    spec = {"notify": {"events": ["run_failed"], "github_issue": True}}  # kein github
+    spec = {"notify": {"events": ["run_failed"], "github_issue": True}}  # no github
     sent = notify._notify(spec, _record(status="fail"))
     assert sent == []
 
 
 def test_notify_log_tail(runs_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # Log-Datei existiert → log_tail wird gefüllt
+    # Log file exists → log_tail is filled
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
     (d / "r1.log").write_text("line1\nline2\n")
     seen: dict = {}
     monkeypatch.setattr(notify, "_http_post", lambda url, payload: seen.update(payload=payload) or (200, "ok"))
-    # Webhook-Payload trägt das volle Payload (inkl. log_tail); Slack packt den
-    # Tail in den Text.
+    # Webhook payload carries the full payload (incl. log_tail); Slack packs the
+    # tail into the text.
     spec = {"notify": {"events": ["run_failed"], "webhooks": [{"name": "w", "url": "https://x"}]}}
     notify._notify(spec, _record(status="fail"))
     assert "line2" in seen["payload"]["log_tail"]
 
 
 def test_notify_log_tail_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """log_tail wird vor dem Versand redigiert (ADR 0026)."""
+    """log_tail is redacted before sending (ADR 0026)."""
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
     (d / "r1.log").write_text("password=supersecret\n")
@@ -223,7 +222,7 @@ def test_notify_log_tail_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_notify_log_tail_redaction_disabled(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """ALERT_LOG_REDACTION=False → log_tail unverändert."""
+    """ALERT_LOG_REDACTION=False → log_tail unchanged."""
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
     (d / "r1.log").write_text("password=supersecret\n")
@@ -236,8 +235,8 @@ def test_notify_log_tail_redaction_disabled(runs_dir: Path, monkeypatch: pytest.
 
 
 def test_notify_log_tail_pii_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """PII im Log-Tail (Hostnames, Pfade) wird vor dem Versand redigiert — Alert-Kanäle sind
-    öffentlich (Issue: Alert-Issues lekten lokale Hostnames/Deployment-Pfade)."""
+    """PII in the log tail (hostnames, paths) is redacted before sending — alert channels are
+    public (issue: alert issues leaked local hostnames/deployment paths)."""
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
     (d / "r1.log").write_text("egress failed: llama.duckdns.org:8080 unreachable\nworkdir /home/alice/llama\n")
@@ -251,8 +250,8 @@ def test_notify_log_tail_pii_redacted(runs_dir: Path, monkeypatch: pytest.Monkey
 
 
 def test_notify_log_tail_bare_token_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ein langes base64/hex-Token ohne Known-Prefix, das kein registrierter Secret-Wert ist, wird
-    trotzdem redigiert: default-deny für token-ähnliche Shapes (Issue #321)."""
+    """A long base64/hex token without a known prefix that is not a registered secret value is
+    still redacted: default-deny for token-like shapes (issue #321)."""
     token = "qkcegjzcfn83x2vd01lmwp9kruhbtsypzvdx"
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
@@ -267,8 +266,8 @@ def test_notify_log_tail_bare_token_redacted(runs_dir: Path, monkeypatch: pytest
 
 
 def test_alert_issue_scrubs_pii_from_title_and_body(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Der Alert-Issue-Text (Titel: Fehlertext, Body: Log-Tail) ist vor dem Posten von Secrets und
-    PII gescrubt; der Dedup-Fingerprint bleibt unverändert (aus dem rohen Record)."""
+    """The alert-issue text (title: error text, body: log tail) is scrubbed of secrets and
+    PII before posting; the dedup fingerprint stays unchanged (from the raw record)."""
     d = runs_dir / "fabrikant"
     d.mkdir(parents=True, exist_ok=True)
     (d / "r1.log").write_text("egress failed: llama.duckdns.org:8080 unreachable\n")
@@ -286,7 +285,7 @@ def test_alert_issue_scrubs_pii_from_title_and_body(runs_dir: Path, monkeypatch:
 
 
 # ---------------------------------------------------------------- Alert-Dedup
-_COPILOT_FAIL = "agent session failed: copilot: Session endete ohne finale Antwort (session copilot-{sid})"
+_COPILOT_FAIL = "agent session failed: copilot: session ended without a final answer (session copilot-{sid})"
 
 
 def _failed(rid: str, sid: str = "8a1f1b454c95", summary: str = _COPILOT_FAIL, step: str = "review") -> dict:
@@ -299,7 +298,7 @@ def _failed(rid: str, sid: str = "8a1f1b454c95", summary: str = _COPILOT_FAIL, s
 
 
 class _FakeGitHub:
-    """`_gh_api`-Double: hält offene Issues, zeichnet Calls auf."""
+    """`_gh_api` double: holds open issues, records calls."""
 
     def __init__(self, open_issues: list[dict] | None = None, fail_lookup: bool = False) -> None:
         self.issues = list(open_issues or [])
@@ -351,23 +350,23 @@ def test_alert_fingerprint_differs_by_error_step_and_loop() -> None:
 
 
 def test_alert_fingerprint_keeps_meaningful_numbers() -> None:
-    """Kurze Zahlen sind bedeutungsvoll (Fehleranzahl, Port) → nicht normalisieren."""
+    """Short numbers are meaningful (error count, port) → do not normalize."""
     a = notify._alert_fingerprint(_failed("r1", summary="1 error(s) in build"))
     b = notify._alert_fingerprint(_failed("r2", summary="2 error(s) in build"))
     assert a != b
-    # Lange Hex-Tokens (IDs) werden weiterhin normalisiert
+    # Long hex tokens (IDs) are still normalized
     c = notify._alert_fingerprint(_failed("r1", summary="failed at 8a1f1b454c95"))
     d = notify._alert_fingerprint(_failed("r2", summary="failed at ee9f51d7ad6f"))
     assert c == d
 
 
 def test_alert_fingerprint_keeps_long_decimal_numbers() -> None:
-    """Lange Dezimalzahlen (Timestamps, Epoch-ms) sind keine Hex-Tokens →
-    erhalten bleiben (sonst würden unterschiedliche Fehler zusammenziehen)."""
+    """Long decimal numbers (timestamps, epoch ms) are not hex tokens →
+    they stay (otherwise different errors would collapse together)."""
     a = notify._alert_fingerprint(_failed("r1", summary="timeout after 1729345678901 ms"))
     b = notify._alert_fingerprint(_failed("r2", summary="timeout after 1729345679000 ms"))
     assert a != b
-    # Hex-Tokens mit a-f werden weiterhin normalisiert
+    # Hex tokens with a-f are still normalized
     c = notify._alert_fingerprint(_failed("r1", summary="failed at 8a1f1b454c95"))
     d = notify._alert_fingerprint(_failed("r2", summary="failed at ee9f51d7ad6f"))
     assert c == d
@@ -380,7 +379,7 @@ def test_alert_fingerprint_normalizes_uuids() -> None:
 
 
 def test_alert_fingerprint_stale_run_without_failed_step() -> None:
-    """Stale-Run (Dead-Man's-Switch): kein fehlgeschlagener Step → Run-Fehler."""
+    """Stale run (dead man's switch): no failed step → run error."""
     rec = _record(status="error", rid="r1")
     rec["error"] = "stale: >6h in 'running' — Dead-Man's-Switch"
     rec2 = {**rec, "id": "r2"}
@@ -389,8 +388,8 @@ def test_alert_fingerprint_stale_run_without_failed_step() -> None:
 
 
 def test_alert_dedup_comments_on_open_issue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression (2026-10-19): 22 Alert-Issues für denselben Fehler → jetzt
-    ein Issue, Folge-Runs werden kommentiert."""
+    """Regression (2026-10-19): 22 alert issues for the same error → now
+    one issue, follow-up runs get a comment."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     first = notify._notify(_gh_spec(), _failed("run-a", sid="aaaaaaaaaaaa"))
@@ -401,7 +400,7 @@ def test_alert_dedup_comments_on_open_issue(monkeypatch: pytest.MonkeyPatch) -> 
     (comment,) = fake.posts("/issues/100/comments")
     assert comment[2] is not None
     assert "run-b" in comment[2]["body"]
-    # Lookup filtert offene Issues mit den Alert-Labels
+    # Lookup filters open issues with the alert labels
     get_url = next(c[1] for c in fake.calls if c[0] == "GET")
     assert "state=open" in get_url
     assert "labels=fabrikant-alert" in get_url
@@ -411,13 +410,13 @@ def test_alert_new_issue_for_different_error(monkeypatch: pytest.MonkeyPatch) ->
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     notify._notify(_gh_spec(), _failed("run-a"))
-    sent = notify._notify(_gh_spec(), _failed("run-b", summary="agent timeout nach 1800s"))
+    sent = notify._notify(_gh_spec(), _failed("run-b", summary="agent timeout after 1800s"))
     assert sent == [ChannelResult("issue#101", ok=True)]
     assert len(fake.posts("/issues")) == 2
 
 
 def test_alert_new_issue_after_close(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Geschlossenes Issue zählt nicht — Fehler tritt wieder auf → neues Issue."""
+    """A closed issue does not count — the error recurs → new issue."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     notify._notify(_gh_spec(), _failed("run-a"))
@@ -439,7 +438,7 @@ def test_alert_issue_body_carries_marker_and_title_without_run_id(monkeypatch: p
 
 
 def test_alert_environment_title_bare_body_highlighted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`environment`: Titel trägt den kurzen Wert, der Body den hervorgehobenen Label (ADR 0035 Nr. 5)."""
+    """`environment`: the title carries the short value, the body the highlighted label (ADR 0035 no. 5)."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     rec = _failed("r-env")
@@ -453,7 +452,7 @@ def test_alert_environment_title_bare_body_highlighted(monkeypatch: pytest.Monke
 
 
 def test_alert_title_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Title: Whitespace kollabiert, Markdown/Klammern ersetzt, truncated."""
+    """Title: whitespace collapsed, markdown/brackets replaced, truncated."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     rec = _failed("r1", summary="line1\nline2 `code` [bracket] " + "x" * 120)
@@ -470,21 +469,21 @@ def test_alert_title_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_alert_lookup_failure_still_creates_issue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lookup kaputt → lieber Duplikat als verlorener Alert."""
+    """Broken lookup → rather a duplicate than a lost alert."""
     fake = _FakeGitHub(fail_lookup=True)
     _patch_gh(monkeypatch, fake)
     assert notify._notify(_gh_spec(), _failed("run-a")) == [ChannelResult("issue#100", ok=True)]
 
 
 def test_alert_lookup_paginates_beyond_first_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mehr offene Alert-Issues als eine Seite → Lookup paginiert weiter
-    (statt das relevante Issue auf Seite 2+ zu übersehen)."""
+    """More open alert issues than one page → lookup keeps paginating
+    (instead of overlooking the relevant issue on page 2+)."""
     monkeypatch.setattr(notify.config, "ALERT_OPEN_ISSUES_PAGE", 2)
     marker = notify._ALERT_MARKER.format(fp=notify._alert_fingerprint(_failed("run-a")))
     issues = [
-        {"number": 1, "state": "open", "body": "anderes Fehlerbild"},
-        {"number": 2, "state": "open", "body": "auch anders"},
-        {"number": 3, "state": "open", "body": f"irgendwas\n{marker}"},
+        {"number": 1, "state": "open", "body": "different error pattern"},
+        {"number": 2, "state": "open", "body": "also different"},
+        {"number": 3, "state": "open", "body": f"something\n{marker}"},
     ]
 
     def _paged(method: str, url: str, token: str, payload: dict | None = None, accept=None) -> object:
@@ -500,20 +499,20 @@ def test_alert_lookup_paginates_beyond_first_page(monkeypatch: pytest.MonkeyPatc
 
 
 def test_alert_lookup_caps_page_size_to_github_max(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ALERT_OPEN_ISSUES_PAGE > GitHub-Limit → per_page wird gekappt; sonst
-    würde die volle 100er-Seite als „letzte“ gelten und Seite 2 nie gelesen."""
+    """ALERT_OPEN_ISSUES_PAGE > GitHub limit → per_page is capped; otherwise
+    a full 100 page would count as the "last" one and page 2 would never be read."""
     monkeypatch.setattr(notify.config, "ALERT_OPEN_ISSUES_PAGE", 500)
     monkeypatch.setattr(notify.config, "GH_MAX_PER_PAGE", 2)
     marker = notify._ALERT_MARKER.format(fp=notify._alert_fingerprint(_failed("run-a")))
     issues = [
-        {"number": 1, "state": "open", "body": "anders"},
-        {"number": 2, "state": "open", "body": "anders"},
+        {"number": 1, "state": "open", "body": "different"},
+        {"number": 2, "state": "open", "body": "different"},
         {"number": 3, "state": "open", "body": marker},
     ]
 
     def _capped(method: str, url: str, token: str, payload: dict | None = None, accept=None) -> object:
         qs = parse.parse_qs(parse.urlparse(url).query)
-        page, per = int(qs["page"][0]), min(int(qs["per_page"][0]), 2)  # API-Kappung wie GitHub
+        page, per = int(qs["page"][0]), min(int(qs["per_page"][0]), 2)  # API cap like GitHub
         return issues[(page - 1) * per : page * per]
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -522,8 +521,8 @@ def test_alert_lookup_caps_page_size_to_github_max(monkeypatch: pytest.MonkeyPat
 
 
 def test_alert_lookup_aborts_after_max_pages(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Rate-Limit-Schutz: nach ALERT_LOOKUP_MAX_PAGES Seiten wird der Lookup
-    abgebrochen (None → Duplikat-Issue statt API-Budget-Aufbrauch)."""
+    """Rate-limit protection: after ALERT_LOOKUP_MAX_PAGES pages the lookup is
+    aborted (None → duplicate issue instead of burning the API budget)."""
     monkeypatch.setattr(notify.config, "ALERT_OPEN_ISSUES_PAGE", 2)
     monkeypatch.setattr(notify.config, "ALERT_LOOKUP_MAX_PAGES", 2)
     calls = 0
@@ -532,7 +531,7 @@ def test_alert_lookup_aborts_after_max_pages(monkeypatch: pytest.MonkeyPatch) ->
         nonlocal calls
         if method == "GET":
             calls += 1
-            return [{"number": calls * 10, "state": "open", "body": "kein Match"}] * 2
+            return [{"number": calls * 10, "state": "open", "body": "no match"}] * 2
         return {"number": 100}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -542,12 +541,12 @@ def test_alert_lookup_aborts_after_max_pages(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_alert_lookup_skips_pull_requests(monkeypatch: pytest.MonkeyPatch) -> None:
-    """GitHub-Issue-Liste enthält auch PRs (Feld `pull_request`) → werden
-    übersprungen; nur echte Issues werden auf den Marker geprüft."""
+    """The GitHub issue list also contains PRs (field `pull_request`) → they are
+    skipped; only real issues are checked for the marker."""
     marker = notify._ALERT_MARKER.format(fp=notify._alert_fingerprint(_failed("run-a")))
     issues = [
-        {"number": 1, "state": "open", "body": f"PR-Body mit {marker}", "pull_request": {"url": "x"}},
-        {"number": 2, "state": "open", "body": f"Issue-Body mit {marker}"},
+        {"number": 1, "state": "open", "body": f"PR body with {marker}", "pull_request": {"url": "x"}},
+        {"number": 2, "state": "open", "body": f"Issue body with {marker}"},
     ]
 
     def _gh(method: str, url: str, token: str, payload: dict | None = None, accept=None) -> object:
@@ -559,50 +558,50 @@ def test_alert_lookup_skips_pull_requests(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_alert_fingerprint_normalizes_ids_to_named_token() -> None:
-    """Normalisierte IDs werden durch das benannte Token ersetzt (nicht '#')."""
-    norm = notify._VOLATILE.sub(notify._VOLATILE_REPLACEMENT, "Fehler in 8a1f1b454c95 und 123e45678901")
+    """Normalized IDs are replaced by the named token (not '#')."""
+    norm = notify._VOLATILE.sub(notify._VOLATILE_REPLACEMENT, "Error in 8a1f1b454c95 and 123e45678901")
     assert notify._VOLATILE_REPLACEMENT in norm
     assert "#" not in norm
 
 
 def test_alert_fingerprint_is_16_hex_chars() -> None:
-    """Fingerprint-Länge 16 (64 Bit) → Kollisionsrisiko vernachlässigbar."""
+    """Fingerprint length 16 (64 bit) → collision risk negligible."""
     fp = notify._alert_fingerprint(_failed("r1"))
     assert len(fp) == 16
     assert all(c in "0123456789abcdef" for c in fp)
 
 
 def test_alert_fingerprint_hex_token_vs_decimal_token() -> None:
-    """Grenzfälle der _VOLATILE-Regex: Hex-Token (mind. ein a-f, ≥ 8 Zeichen)
-    wird normalisiert, reine Dezimalzahl (auch lang) bleibt erhalten."""
-    # Hex (mit a-f) → beide normalisiert → gleicher Fingerprint
+    """Edge cases of the _VOLATILE regex: a hex token (at least one a-f, ≥ 8 chars)
+    is normalized, a pure decimal number (even long) stays."""
+    # Hex (with a-f) → both normalized → same fingerprint
     hex_a = notify._alert_fingerprint(_failed("r1", summary="id 8a1f1b454c95"))
     hex_b = notify._alert_fingerprint(_failed("r2", summary="id ee9f51d7ad6f"))
     assert hex_a == hex_b
-    # Reine Dezimalzahl (kein a-f) → bleibt erhalten → unterschiedlich
+    # Pure decimal number (no a-f) → stays → different
     dec_a = notify._alert_fingerprint(_failed("r1", summary="id 123456789012"))
     dec_b = notify._alert_fingerprint(_failed("r2", summary="id 123456789013"))
     assert dec_a != dec_b
 
 
 def test_alert_fingerprint_embedded_id_in_longer_string() -> None:
-    """Eingebettete IDs (z. B. `copilot-8a1f1b454c95`) werden normalisiert,
-    der umgebende Text bleibt erhalten."""
+    """Embedded IDs (e.g. `copilot-8a1f1b454c95`) are normalized,
+    the surrounding text stays."""
     a = notify._alert_fingerprint(_failed("r1", summary="session copilot-8a1f1b454c95 ended"))
     b = notify._alert_fingerprint(_failed("r2", summary="session copilot-ee9f51d7ad6f ended"))
     assert a == b
 
 
 def test_alert_fingerprint_no_over_eager_normalization() -> None:
-    """Kein Zusammenziehen unterschiedlicher Fehlerbilder: kurze,
-    bedeutungsvolle Zahlen (Ports, Fehleranzahl) bleiben erhalten."""
+    """No collapsing of different error patterns: short,
+    meaningful numbers (ports, error counts) stay."""
     a = notify._alert_fingerprint(_failed("r1", summary="connect to port 8080 refused"))
     b = notify._alert_fingerprint(_failed("r2", summary="connect to port 8081 refused"))
     assert a != b
 
 
 def test_alert_dedup_with_multiple_labels(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mehrere issue_labels: Lookup filtert mit allen Labels, Dedup funktioniert."""
+    """Multiple issue_labels: lookup filters with all labels, dedup works."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     spec = _gh_spec()
@@ -620,9 +619,9 @@ def test_alert_dedup_with_multiple_labels(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_alert_lookup_labels_with_special_chars_are_percent_encoded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Labels mit Sonderzeichen (Leerzeichen, +, #) → percent-encodiert in der
-    Query; dekodiert ergibt sich wieder der Originalwert (GitHub akzeptiert
-    percent-encoding — urlencode ist hier sicher)."""
+    """Labels with special characters (spaces, +, #) → percent-encoded in the
+    query; decoded, that yields the original value again (GitHub accepts
+    percent-encoding — urlencode is safe here)."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     spec = _gh_spec()
@@ -634,7 +633,7 @@ def test_alert_lookup_labels_with_special_chars_are_percent_encoded(monkeypatch:
 
 
 def test_alert_post_without_number_reports_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """POST-Antwort ohne 'number' (Shape-Change/Fehler-Body) → klarer Fehler, kein Crash."""
+    """POST response without 'number' (shape change/error body) → clear error, no crash."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
 
@@ -650,8 +649,8 @@ def test_alert_post_without_number_reports_error(monkeypatch: pytest.MonkeyPatch
 
 
 def test_alert_lookup_unexpected_shape_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unerwartete API-Antwort (dict statt list) → Provider normalisiert zu leerer
-    Liste → Lookup liefert None (kein Crash)."""
+    """Unexpected API response (dict instead of list) → provider normalizes to an empty
+    list → lookup returns None (no crash)."""
 
     def _dict_response(method: str, url: str, token: str, payload: dict | None = None, accept=None) -> object:
         return {"message": "rate limited"}
@@ -662,12 +661,12 @@ def test_alert_lookup_unexpected_shape_returns_none(monkeypatch: pytest.MonkeyPa
 
 
 def test_alert_lookup_skips_non_dict_elements(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unerwartetes, nicht-Dict-Listenelement (Shape-Change) wird vom Provider
-    übersprungen (kein AttributeError); gültige Issues dahinter werden geprüft."""
+    """An unexpected non-dict list element (shape change) is skipped by the provider
+    (no AttributeError); valid issues behind it are still checked."""
     marker = notify._ALERT_MARKER.format(fp=notify._alert_fingerprint(_failed("run-a")))
     issues = [
-        "kaputtes Element",  # nicht-Dict → überspringen
-        {"number": 2, "state": "open", "body": f"Issue-Body mit {marker}"},
+        "broken element",  # not a dict → skip
+        {"number": 2, "state": "open", "body": f"Issue body with {marker}"},
     ]
 
     def _gh(method: str, url: str, token: str, payload: dict | None = None, accept=None) -> object:
@@ -679,7 +678,7 @@ def test_alert_lookup_skips_non_dict_elements(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_alert_comment_post_failure_reports_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Kommentar-POST schlägt fehl → klarer Kanal-Eintrag, kein Crash."""
+    """Comment POST fails → clear channel entry, no crash."""
     fake = _FakeGitHub(open_issues=[{"number": 7, "state": "open", "body": "x"}])
     marker = notify._ALERT_MARKER.format(fp=notify._alert_fingerprint(_failed("run-a")))
     fake.issues[0]["body"] = marker
@@ -695,7 +694,7 @@ def test_alert_comment_post_failure_reports_error(monkeypatch: pytest.MonkeyPatc
 
 
 def test_alert_issue_create_post_failure_reports_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Issue-Anlage-POST schlägt fehl → klarer Kanal-Eintrag, kein Crash."""
+    """Issue-creation POST fails → clear channel entry, no crash."""
 
     def _gh_api(method: str, url: str, token: str, payload: dict | None = None, accept=None) -> object:
         if method == "GET":
@@ -740,7 +739,7 @@ def test_step_notify_slack_dict(monkeypatch: pytest.MonkeyPatch) -> None:
     assert res["ok"] is True
 
 
-# ---------------------------------------------------------------- Retry-Ketten (ADR 0036)
+# ---------------------------------------------------------------- Retry chains (ADR 0036)
 def _retry_spec(events: list[str]) -> dict:
     return {"notify": {"events": events, "webhooks": [{"name": "dd", "url": "https://dd/x"}]}}
 
@@ -759,7 +758,7 @@ def test_notify_silent_while_chain_pending_or_dismissed(posted: list[dict], stat
 
 
 def test_notify_exhausted_reaches_run_failed_subscribers(posted: list[dict]) -> None:
-    """Wer nur run_failed abonniert hat, bekommt auch den endgültigen Fehlschlag."""
+    """Whoever subscribed only to run_failed also gets the final failure."""
     sent = notify._notify(_retry_spec(["run_failed"]), _record(), retry_state="exhausted")
     assert sent == [ChannelResult("dd:200", ok=True)]
     assert posted[0]["event"] == "run_exhausted"
@@ -769,4 +768,4 @@ def test_notify_exhausted_only_subscription(posted: list[dict]) -> None:
     assert notify._notify(_retry_spec(["run_exhausted"]), _record(), retry_state="exhausted") == [
         ChannelResult("dd:200", ok=True)
     ]
-    assert notify._notify(_retry_spec(["run_exhausted"]), _record()) == []  # run_failed nicht abonniert
+    assert notify._notify(_retry_spec(["run_exhausted"]), _record()) == []  # run_failed not subscribed

@@ -58,10 +58,10 @@ params=(
   --data-urlencode "privateKey@$SONAR_GH_PRIVATE_KEY"
 )
 if curl -sS -u "$AUTH" "$HOST_URL/api/alm_settings/list_definitions" | grep -q "\"key\":\"$ALM_KEY\""; then
-  log "Aktualisiere GitHub-Konfiguration '$ALM_KEY'"
+  log "Updating GitHub configuration '$ALM_KEY'"
   api alm_settings/update_github "${params[@]}"
 else
-  log "Lege GitHub-Konfiguration '$ALM_KEY' an"
+  log "Creating GitHub configuration '$ALM_KEY'"
   api alm_settings/create_github "${params[@]}"
 fi
 

@@ -558,7 +558,7 @@
           "x-types": ["llm"],
           "type": "array",
           "items": { "type": "string" },
-          "description": "llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, Leitprinzip 7)."
+          "description": "llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, guiding principle 7)."
         },
         "message": { "x-types": ["notify"], "type": "string", "description": "notify: message text (template allowed)." },
         "slack": {

@@ -293,6 +293,13 @@ AGENT_TIME_TO_FIRST_TOKEN_SECONDS = register_histogram(
 )
 
 
+# Observability events by kind and level (ADR 0091 stage 3): a live counter derived from the event
+# stream by `observability_live.MetricsSink`, not incremented by hand.
+FABRIKANT_EVENTS_TOTAL = register(
+    Counter("fabrikant_events_total", "Observability events emitted, by kind and level", ["kind", "level"])
+)
+
+
 def record_agent_tool_call(backend: str, model: str, tool: str) -> None:
     """Count one agent tool call; metrics must never fail the step that emits them."""
     AGENT_TOOL_CALLS_TOTAL.inc(backend=backend, model=model, tool=tool or "tool")

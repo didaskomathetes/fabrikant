@@ -15,15 +15,17 @@ as callables when building the launcher (``engine._get_launcher``).
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
-import traceback
 from collections.abc import Callable
 from typing import Any
 
 from .. import config
 from .port import LauncherStatus
+
+log = logging.getLogger(__name__)
 
 
 class SystemLane:
@@ -66,7 +68,7 @@ class SystemLane:
             try:
                 work()
             except Exception:
-                traceback.print_exc()
+                log.exception("system lane work item failed")
             finally:
                 with self._lock:
                     self._busy -= 1
@@ -106,7 +108,7 @@ class SystemLane:
         if first:
             dropped = self._drop_queued()
             if dropped:
-                print(f"[fabrikant] system lane closed: {dropped} queued run(s) dropped, not started")
+                log.warning("system lane closed: %s queued run(s) dropped, not started", dropped)
             for _ in threads:
                 self._queue.put(None)  # the workers finish their running item, then stop
         deadline = time.monotonic() + max(0.0, timeout)

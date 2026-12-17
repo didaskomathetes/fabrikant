@@ -1,4 +1,4 @@
-"""Engine: Builder-Tracking (letztes Agent-Modell + Backend) für review/pr_review."""
+"""Engine: builder tracking (last agent model + backend) for review/pr_review."""
 
 from __future__ import annotations
 

@@ -11,6 +11,9 @@ with authentication, a token per chat request bound to the logged-in user, and t
 Amendment 2026-12-07 (ADR 0078, "Stage 3: `spec_change`"): the spec-write proposals
 (`propose_spec_change`, `list_spec_proposals`, `fabrikant proposals`, the JSON store) are replaced by `spec_change`
 decision requests; `--allow-spec-write` gates creating them with `create_decision_request`.
+Amendment 2026-12-16 (#589): the general hosted profile — `/api/mcp` on the main server (`FABRIKANT_MCP_HTTP=1`,
+refused without authentication), per-user API tokens (hashed, optional expiry, revocable), audit actor
+`mcp:<user>`, ADR 0030 roles per call with operators also allowed `spec_change` requests (see *Profiles*).
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
@@ -98,6 +101,37 @@ tools. It follows the rules above: it refuses to run without authentication (the
 and the tools follow the ADR 0030 roles (read tools `viewer`, writes `operator`), checked on every call. Its
 credential is not a client login but a token per chat request, minted for a logged-in user's session and valid only
 on the endpoint's own listener. A general hosted profile (any MCP client, its own login) is still open.
+
+*Amendment 2026-12-16 (#589, "Hosted profile"):* the general hosted profile exists. Any MCP client reaches the
+tools of this server over the SDK's streamable-HTTP app in stateless JSON mode, at `/api/mcp`:
+
+- **Placement:** a path of the main HTTP server, not a listener of its own. A client reaches it where users reach
+  the UI — the same bind address, reverse proxy and TLS termination — so a server installation needs no second
+  port or ingress. (The chat endpoint keeps its own listener because sandbox containers must not reach the API;
+  the alternative "a `/mcp` route" rejected below was about the *local* profile and its unauthenticated stdio
+  trust.) The route checks its own bearer credential instead of the session gate; the webhook tunnel host never
+  reaches it. Opt-in with `FABRIKANT_MCP_HTTP=1`; with `FABRIKANT_AUTH=none` the server refuses to start, as
+  `auth.check_bind` does. A request with an `Origin` header is `403` (the transport's DNS-rebinding rule): MCP
+  clients send none, and a comparison with `Host` would not stop a rebinding page.
+- **Credential:** per-user API tokens (deferred "for later" in ADR 0030), table `api_tokens` in the store: a
+  `fbk_` prefix plus 256 random bits, shown once, stored only as its SHA-256 (a high-entropy secret needs no slow
+  KDF); optional expiry in days; revocation is a timestamp. Every request is authenticated (stateless), so a
+  revoked or expired token — or one of a deleted user — gets `401` on the client's next call. A token belongs to
+  a user of the local user store; the role is read from there on every call. Managed with
+  `fabrikant token create|list|revoke` (a local admin) and `/api/tokens` (own tokens; an admin anyone's; an OIDC
+  session only as admin, since its name is not tied to the local account). A token is bound to the account's salted
+  password hash (column `user_stamp`): a new password or a re-created user makes it `outdated`. The
+  shared `FABRIKANT_TOKEN` is not accepted: it names no user. OAuth 2.1 via the SDK stays a later step.
+- **RBAC on every call:** `viewer` the read tools; `operator` also `start_run`, decision requests — **including
+  `spec_change`**, which the local profile keeps behind `--allow-spec-write` — and memory proposals; `admin`
+  everything (no tool is admin-only). This changes "operator start/approve/reject, admin the rest" above:
+  approving is gone (ADR 0078), and asking a human for a spec change is an operator's act as in the chat
+  (ADR 0078 "Chat copilot"), since a human still decides it. A `tools/call` outside the role is `403` before the
+  tool runs, `tools/list` names only permitted tools, and the writing tools check the role again themselves.
+  `FABRIKANT_MCP_READONLY` limits every caller to the read tools.
+- **Audit and masking:** the actor is `mcp:<user>` (run `started_by`, request `requested_by`); results are masked
+  exactly as in the local profile, and a leaked `fbk_` token is masked in text. The stdio local profile is
+  unchanged (`mcp` / `mcp:<pid>`).
 
 ### Protocol handling
 

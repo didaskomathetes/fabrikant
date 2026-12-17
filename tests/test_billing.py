@@ -1,4 +1,4 @@
-"""Abrechnungsart: Erkennung aus der Auth je Backend, Spec-Override, Validierung, Kosten-Aufteilung."""
+"""Billing type: detection from the auth per backend, spec override, validation, cost split."""
 
 import pytest
 
@@ -16,7 +16,7 @@ _AUTH = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODE
 
 @pytest.fixture
 def auth(monkeypatch):
-    """Auth-Variablen leeren; ``auth(NAME, …)`` setzt einzelne."""
+    """Clear auth variables; ``auth(NAME, …)`` sets individual ones."""
     for name in _AUTH:
         monkeypatch.delenv(name, raising=False)
 
@@ -33,7 +33,7 @@ def auth(monkeypatch):
         ((), Billing.UNKNOWN),
         (("CLAUDE_CODE_OAUTH_TOKEN",), Billing.SUBSCRIPTION),
         (("ANTHROPIC_API_KEY",), Billing.API),
-        (("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"), Billing.API),  # Key gewinnt im -p-Modus
+        (("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"), Billing.API),  # key wins in -p mode
     ],
 )
 def test_claude_code_billing_follows_passed_auth(auth, names, expected):
@@ -44,7 +44,7 @@ def test_claude_code_billing_follows_passed_auth(auth, names, expected):
 @pytest.mark.parametrize(
     ("names", "expected"),
     [
-        ((), Billing.UNKNOWN),  # CLI liest ~/.codex/auth.json — Art offen
+        ((), Billing.UNKNOWN),  # CLI reads ~/.codex/auth.json — type unknown
         (("CODEX_AUTH_JSON_B64",), Billing.SUBSCRIPTION),
         (("OPENAI_API_KEY",), Billing.API),
         (("OPENAI_API_KEY", "CODEX_AUTH_JSON_B64"), Billing.UNKNOWN),

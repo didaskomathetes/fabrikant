@@ -1,8 +1,8 @@
-"""Engine: bedingtes Gate `approval_when` (ADR 0017).
+"""Engine: conditional gate `approval_when` (ADR 0017).
 
-Der Step pausiert VOR der Ausführung nur, wenn die Run-Variablen die Bedingung
-erfüllen (AND über Variablen, OR über Werte). Sonst läuft er ohne Pause durch.
-Resume führt den gepausten Step aus, ohne erneut zu gaten.
+The step pauses BEFORE execution only if the run variables satisfy the condition
+(AND across variables, OR across values). Otherwise it runs through without pausing.
+Resume executes the paused step without gating again.
 """
 
 from __future__ import annotations
@@ -42,10 +42,10 @@ _STEPS = (
         ({"approval_when": {"label": "close"}}, {"label": "close"}, "label = close"),
         ({"approval_when": {"label": ["a", "close"]}}, {"label": "close"}, "label = close"),
         ({"approval_when": {"label": "close"}}, {"label": "ready for development"}, None),
-        ({"approval_when": {"label": "close"}}, {}, None),  # fehlende Variable
-        ({"approval_when": {"label": ""}}, {}, None),  # leerer Sollwert + fehlende Variable
-        ({"approval_when": {"label": ["", "x"]}}, {}, None),  # leerer Wert in Liste + fehlende Variable
-        ({"approval_when": {"n": 1}}, {"n": "1"}, "n = 1"),  # Vergleich als String
+        ({"approval_when": {"label": "close"}}, {}, None),  # missing variable
+        ({"approval_when": {"label": ""}}, {}, None),  # empty target value + missing variable
+        ({"approval_when": {"label": ["", "x"]}}, {}, None),  # empty value in list + missing variable
+        ({"approval_when": {"n": 1}}, {"n": "1"}, "n = 1"),  # comparison as string
         ({"approval_when": {"a": "x", "b": "y"}}, {"a": "x", "b": "y"}, "a = x, b = y"),
         ({"approval_when": {"a": "x", "b": "y"}}, {"a": "x", "b": "z"}, None),  # AND
     ],
@@ -92,21 +92,21 @@ def test_condition_not_met_runs_through(runs_dir, projects_dir, tmp_path):
 
 
 def test_empty_allowed_string_missing_var_runs_through(runs_dir, projects_dir, tmp_path):
-    """Regression: leerer Sollwert + fehlende Variable → kein Gate, kein KeyError."""
+    """Regression: empty target value + missing variable → no gate, no KeyError."""
     steps = (
         "- name: gated\n  type: shell\n  cmd: echo gated-ran\n"
         '  approval_when:\n    label: ""\n'
         "- name: after\n  type: shell\n  cmd: echo after\n"
     )
     _write_spec(projects_dir, tmp_path, "aw_empty", steps)
-    rec = run_loop("aw_empty", "s", initial_vars={})  # `label` fehlt
+    rec = run_loop("aw_empty", "s", initial_vars={})  # `label` is missing
     assert rec["status"] == "pass"
     assert "approval" not in rec
     assert [s["status"] for s in rec["steps"]] == ["pass", "pass"]
 
 
 def test_unmet_condition_does_not_replace_tier_gate(runs_dir, projects_dir, tmp_path):
-    """T2: ein unerfülltes approval_when darf das End-Gate nicht aushebeln."""
+    """T2: an unmet approval_when must not override the final gate."""
     _write_spec(projects_dir, tmp_path, "aw_tier", _STEPS, tier=2)
     rec = run_loop("aw_tier", "s", initial_vars={"label": "ready for development"})
     assert rec["status"] == "needs_approval"

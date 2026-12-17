@@ -1,4 +1,4 @@
-"""runmodel: Übergangstabellen (alle erlaubten und alle verbotenen Übergänge), Fehlertyp, Run-Eigenschaften."""
+"""runmodel: transition tables (all allowed and all forbidden transitions), error type, run properties."""
 
 import itertools
 
@@ -22,7 +22,7 @@ MACHINES = [
     (ApprovalStatus, APPROVAL_TRANSITIONS),
 ]
 
-# Erwartete Übergänge, unabhängig von den Tabellen ausgeschrieben (ADR 0034 Nr. 2).
+# Expected transitions, spelled out independently of the tables (ADR 0034 no. 2).
 EXPECTED_RUN = {
     "queued": {"running", "error"},
     "running": {"needs_approval", "pass", "fail", "error", "rejected"},  # rejected: a resumed run's gate (ADR 0078)
@@ -94,13 +94,13 @@ def test_run_properties():
     assert done.is_terminal and not done.awaiting_tier_approval
 
 
-# ---------------------------------------------------------------- Verdikt (fachliches Step-Ergebnis)
+# ---------------------------------------------------------------- Verdict (business step result)
 def test_verdict_line_round_trips_and_rejects_invalid_words():
     from fabrikant.runmodel import split_verdict, verdict_line
 
     assert split_verdict(f"a\n{verdict_line('fail')}\nrelay done\n") == ("a\nrelay done\n", "fail")
-    assert split_verdict(f"{verdict_line('pass')}\n{verdict_line('blocked')}")[1] == "blocked"  # letztes gilt
-    assert split_verdict("::fabrikant-verdict::BAD\nx") == ("x", "")  # ungültig: entfernt, aber kein Verdikt
+    assert split_verdict(f"{verdict_line('pass')}\n{verdict_line('blocked')}")[1] == "blocked"  # last one wins
+    assert split_verdict("::fabrikant-verdict::BAD\nx") == ("x", "")  # invalid: removed, but no verdict
     assert split_verdict("say ::fabrikant-verdict::fail inline") == ("say ::fabrikant-verdict::fail inline", "")
     for bad in ("", "Fail", "x" * 21, "a b"):
         with pytest.raises(ValueError):

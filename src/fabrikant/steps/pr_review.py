@@ -14,7 +14,7 @@ Flow per round:
 
 ADR 0071 s.2 (the engine posts, the agent holds no token): the review carries the reviewed
 commit as ``commit_id`` (head binding — a push during the review is not posted), a verdict
-marker (ADR 0024, at most one review per SHA), and inline comments from the findings
+marker (ADR 0024, stamped with the run id — at most one review per run and SHA), and inline comments from the findings
 (``path``/``line``/``suggestion``; lines outside the diff move to the summary). Own PRs get a
 ``COMMENT`` review. With ``max_rounds: 0`` (review-only) a posted ``changes_requested`` is a
 successful run with that verdict; a review that could not be posted is a failure.
@@ -153,7 +153,7 @@ DEFAULT_MAX_FINDINGS = 5
 # unescaped characters in the JSON). A bounded retry heals this without discarding the round.
 VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
-DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
+DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 COMMENT_ONLY_KEY = "comment_only"  # step key (bool): post every verdict as a COMMENT review
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
@@ -221,11 +221,13 @@ READ_ONLY_REVIEWER: dict[str, ReadOnlyDefault] = {
 _EXPLICIT_TOOL_KEYS = ("tools", "permissions")
 
 # ADR 0071 s.2: the engine posts the review (the agent holds no token). The review carries the
-# reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
+# reviewed commit (head binding) and a verdict marker (ADR 0024, run-stamped); at most one review per run and SHA.
 # The marker format is shared with `pr-status.py` (`post-review`) — keep the two in sync.
 # Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
 # on open PRs and issues); they are only ever written as `fabrikant-…`.
-REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+REVIEW_MARKER_RE = re.compile(
+    r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40})(?: run=([\w.-]+))? -->"
+)
 # Mirrors `_ANY_FABRIKANT_MARKER_RE` in `pr-status.py` (a standalone script — no import): any
 # fabrikant marker. Agent text (summary, findings, suggestions) is stripped of these before
 # posting, so the only marker in a posted review is the engine's own (marker forgery).
@@ -319,9 +321,13 @@ def _format_acceptance(acceptance: list[dict]) -> str:
 # ── ADR 0071 s.2: the engine posts the review (head binding, marker, idempotency, inline) ──
 
 
-def _review_marker(verdict: str, sha: str) -> str:
-    """Verdict marker (ADR 0024): the verdict + the reviewed commit, in the review body."""
-    return f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
+def _review_marker(verdict: str, sha: str, run_id: str = "") -> str:
+    """Verdict marker (ADR 0024): the verdict + the reviewed commit, in the review body.
+
+    `run_id` stamps the posting run: another run's review on the same SHA must not satisfy
+    this run (two review loops on one PR each post their own)."""
+    run = f" run={run_id}" if run_id else ""
+    return f"<!-- fabrikant-review verdict={verdict} sha={sha}{run} -->"
 
 
 def _strip_markers(text: str) -> str:
@@ -456,17 +462,22 @@ def _reviewer_login(provider: Provider) -> str:
         return ""
 
 
-def _already_reviewed(provider: Provider, repo: str, pr_number: int, reviewer: str, sha: str) -> str | None:
+def _already_reviewed(
+    provider: Provider, repo: str, pr_number: int, reviewer: str, sha: str, run_id: str = ""
+) -> str | None:
     """Verdict of an existing review by the reviewer with a marker for this SHA (idempotency, ADR 0024).
 
     Returns ``None`` if there is no such review. The verdict is the one that was posted, so the
-    step reports that instead of this run's (possibly different) verdict.
+    step reports that instead of this run's (possibly different) verdict. With a run id known,
+    only a review stamped with that run counts — another run's review on the same SHA does not
+    make this run's review unnecessary (each review loop posts its own). Without a run id, any
+    marker for the SHA counts (markers posted before `run=` existed stay valid).
     """
     if not reviewer:
         return None
     for r in provider.list_reviews(repo, pr_number):
         m = REVIEW_MARKER_RE.search(r.body or "")
-        if r.author == reviewer and m and m.group(2) == sha:
+        if r.author == reviewer and m and m.group(2) == sha and (not run_id or m.group(3) == run_id):
             return m.group(1)
     return None
 
@@ -502,14 +513,16 @@ def _post_verdict(
     *,
     allowed_mentions: frozenset[str] = frozenset(),
     comment_only: bool = False,
+    run_id: str = "",
 ) -> dict:
     """Post the verdict as a host review (ADR 0071 s.2). Returns ``{"posted": bool, ...}``.
 
     - **Head binding:** the review carries ``commit_id`` = the reviewed head; if the head moved since
       the review started, nothing is posted (``posted: False, stale: True``).
-    - **Marker + idempotency:** the body carries a verdict marker; at most one review per SHA.
-      Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR.
-      Different loops that review the same PR belong in one `exclusive_group`.
+    - **Marker + idempotency:** the body carries a verdict marker stamped with this run's id;
+      at most one review per run and SHA. Runs of the same loop on one PR cannot race:
+      `runs.claim_run` dedups per loop + PR. Different loops that review the same PR each post
+      their own review (and belong in one `exclusive_group` if they must not run concurrently).
     - **Own PRs and** ``comment_only``: ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host
       forbids the latter on one's own PR; ``comment_only`` leaves the decision to a person). The body then
       starts with a visible verdict line, since a comment review does not show one.
@@ -529,13 +542,13 @@ def _post_verdict(
         verdict_line = t("steps.pr_review.comment_verdict", verdict=_verdict_label(verdict["verdict"]))
         body = f"{verdict_line}\n\n{body}" if body else verdict_line
     body = (
-        f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
+        f"{body}\n\n{_review_marker(verdict['verdict'], head_sha, run_id)}"
         if body
-        else _review_marker(verdict["verdict"], head_sha)
+        else _review_marker(verdict["verdict"], head_sha, run_id)
     )
     event = COMMENT_EVENT if as_comment else REVIEW_EVENTS[verdict["verdict"]]
 
-    if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
+    if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha, run_id):
         return {
             "posted": False,
             "skipped": True,
@@ -604,7 +617,7 @@ _HEAD_SYNC_INTERVAL_S = 3
 
 
 def _resolve_pr_number(ctx: dict, step: dict, repo: str, provider: Provider) -> int:
-    """PR-Number: Step-Def ({pr_number} substituiert) → ctx → Lookup per Head-Branch."""
+    """PR number: step def ({pr_number} substituted) → ctx → lookup by head branch."""
     raw = _substitute(str(step.get("pr") or ""), ctx).strip()
     if not raw:
         raw = str(ctx.get("pr_number") or "").strip()
@@ -838,6 +851,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 pr,
                 allowed_mentions=_allowed_mentions(step),
                 comment_only=step.get(COMMENT_ONLY_KEY) is True,
+                run_id=str(ctx.get("run_id") or ""),
             )
         except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
             return failed(

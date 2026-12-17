@@ -1,5 +1,5 @@
-"""runmigrate (#278): Run-JSON + sessionlog.db → SQL-Store — Probelauf ohne Schreiben, Idempotenz,
-Report über nicht abbildbare Records, Session-Log-Übernahme, Archivierung, show/export, CLI."""
+"""runmigrate (#278): run JSON + sessionlog.db → SQL store — dry run without writing, idempotency,
+report on records that cannot be mapped, session-log takeover, archiving, show/export, CLI."""
 
 import json
 import sqlite3
@@ -84,16 +84,16 @@ def _legacy_sessionlog(db, session_id, project):
 
 @pytest.fixture
 def history(runs_dir, tmp_path):
-    """Zwei gültige Runs (einer mit Review + Session-Log), ein defekter, ein nicht abbildbarer, eine Dublette.
+    """Two valid runs (one with review + session log), one corrupt, one unmappable, one duplicate.
 
-    Der Session-Log ist eine legacy sessionlog.db (Migrationsquelle, #62): Session ``a`` mit
-    3 Events, 1 Checkpoint, 1 Artifact; Session ``ghost`` ohne Run-Record (Waisen)."""
+    The session log is a legacy sessionlog.db (migration source, #62): session ``a`` with
+    3 events, 1 checkpoint, 1 artifact; session ``ghost`` without a run record (orphan)."""
     review = {"verdict": "changes_requested", "pr": 3, "round": 1, "findings": [FINDING]}
     _save(runs_dir, "p", _rec("a", steps=[{"name": "r", "type": "pr_review", "status": "pass", "review": review}]))
     _save(runs_dir, "p", _rec("b", status="needs_approval", approval={"reason": "step"}, vars={"n": 1}))
     (runs_dir / "p" / "broken.json").write_text("{")
     _save(runs_dir, "p", _rec("weird", surprise=True))
-    _save(runs_dir, "q", _rec("a"))  # gleiche Id in anderem Projekt
+    _save(runs_dir, "q", _rec("a"))  # same id in another project
     db = tmp_path / "sessionlog.db"
     conn = _legacy_sessionlog(db, "a", "p")
     for seq, kind, data in (
@@ -193,11 +193,11 @@ def test_clean_history_is_ok_and_typed_identical(runs_dir, tmp_path):
 
 def test_cli_migrate_runs(history, runs_dir, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
-    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)  # CLI liest die Legacy-DB aus FABRIKANT_HOME
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)  # CLI reads the legacy DB from FABRIKANT_HOME
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["migrate-runs", "--dry-run"])
     out = capsys.readouterr().out
-    assert exit_info.value.code == 1  # Probleme gefunden
+    assert exit_info.value.code == 1  # problems found
     assert "Runs: 5 gefunden, 2 importiert" in out
     assert "✖ broken" in out
     assert "testproj (1)" in out
@@ -250,7 +250,7 @@ def test_existing_target_is_read_in_dry_run(runs_dir, tmp_path):
 
 
 def test_import_runs_command_is_gone(capsys):
-    """Das JSON-Backend ist weg (#62): import-runs existiert nicht mehr (nur migrate-runs)."""
+    """The JSON backend is gone (#62): import-runs no longer exists (only migrate-runs)."""
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["import-runs"])
     assert exit_info.value.code == 2  # argparse: invalid choice
@@ -260,7 +260,7 @@ def test_import_runs_command_is_gone(capsys):
 def test_archive_moves_only_imported_files(history, runs_dir, tmp_path):
     archive = tmp_path / "archive"
     report = migrate_runs(runs_dir, history, _url(tmp_path), archive_dir=archive)
-    # importiert (a, b) → archiviert; defekt (broken), nicht abbildbar (weird), Dublette (q/a) bleiben
+    # imported (a, b) → archived; corrupt (broken), unmappable (weird), duplicate (q/a) stay
     assert report.runs_archived == 2 and report.archive_dir == str(archive)
     assert (archive / "p" / "a.json").is_file() and (archive / "p" / "b.json").is_file()
     assert not (runs_dir / "p" / "a.json").exists() and not (runs_dir / "p" / "b.json").exists()
@@ -271,8 +271,8 @@ def test_archive_moves_only_imported_files(history, runs_dir, tmp_path):
 
 
 def test_deviating_record_stays_in_runs_not_archived(runs_dir, tmp_path):
-    """Ein Record, der importiert aber vom gespeicherten Stand abweicht, bleibt in runs/ (nicht archiviert)."""
-    # Review-Finding mit nicht-string `severity`: parse_run → "", SQL-Store → str(5) → Mismatch after import
+    """A record that imports but differs from the stored state stays in runs/ (not archived)."""
+    # review finding with non-string `severity`: parse_run → "", SQL store → str(5) → mismatch after import
     finding = {"severity": 5, "text": "t", "suggestion": "fix it"}
     _save(
         runs_dir,
@@ -293,7 +293,7 @@ def test_deviating_record_stays_in_runs_not_archived(runs_dir, tmp_path):
     report = migrate_runs(runs_dir, tmp_path / "none.db", _url(tmp_path), archive_dir=archive)
     assert report.runs_imported == 1
     assert report.runs_archived == 0
-    assert (runs_dir / "p" / "dev.json").is_file()  # bleibt in runs/ liegen
+    assert (runs_dir / "p" / "dev.json").is_file()  # stays in runs/
     assert not (archive / "p" / "dev.json").exists()
     assert any(i.run_id == "dev" and i.reason.startswith("Abweichung nach dem Import: ") for i in report.issues)
     assert not report.ok
@@ -315,8 +315,8 @@ def test_second_run_after_archive_is_noop(history, runs_dir, tmp_path):
     with store.engine.connect() as conn:
         counts = [conn.execute(text(f"SELECT count(*) FROM {t}")).scalar() for t in tables]
     second = migrate_runs(runs_dir, history, _url(tmp_path), archive_dir=archive)
-    # q/a ist keine Dublette mehr (p/a archiviert) und "a" steht im Ziel → wird archiviert;
-    # broken/weird bleiben liegen
+    # q/a is no longer a duplicate (p/a archived) and "a" is in the target → gets archived;
+    # broken/weird stay put
     assert (second.runs_found, second.runs_imported, second.runs_existing, second.runs_archived) == (3, 0, 1, 1)
     assert (archive / "q" / "a.json").is_file() and not (runs_dir / "q" / "a.json").exists()
     assert (runs_dir / "p" / "broken.json").is_file() and (runs_dir / "p" / "weird.json").is_file()
@@ -327,11 +327,11 @@ def test_second_run_after_archive_is_noop(history, runs_dir, tmp_path):
 def test_archive_collision_keeps_source(history, runs_dir, tmp_path):
     archive = tmp_path / "archive"
     (archive / "p").mkdir(parents=True)
-    (archive / "p" / "a.json").write_text("besteht schon")
+    (archive / "p" / "a.json").write_text("already exists")
     report = migrate_runs(runs_dir, history, _url(tmp_path), archive_dir=archive)
-    assert report.runs_archived == 1  # nur b
-    assert (runs_dir / "p" / "a.json").is_file()  # Kollision → Quelle bleibt liegen
-    assert (archive / "p" / "a.json").read_text() == "besteht schon"
+    assert report.runs_archived == 1  # only b
+    assert (runs_dir / "p" / "a.json").is_file()  # collision → source stays
+    assert (archive / "p" / "a.json").read_text() == "already exists"
     assert any(i.run_id == "a" and i.reason == "Archiv-Kollision: Ziel existiert schon" for i in report.issues)
     assert not report.ok
 
@@ -369,7 +369,7 @@ def test_cli_runs_show_not_found(tmp_path, monkeypatch, capsys):
 
 
 def test_read_paths_after_switch_match_source(history, runs_dir, tmp_path, monkeypatch):
-    """Spot-Check: nach Import + Umschaltung auf SQL liefern die Lesepfade (CLI/UI/API) dieselben Runs."""
+    """Spot check: after import + switch to SQL the read paths (CLI/UI/API) return the same runs."""
     migrate_runs(runs_dir, history, _url(tmp_path))
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
     listed = {r["id"]: r for r in runs.list_runs()}

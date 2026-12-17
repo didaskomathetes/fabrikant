@@ -1,4 +1,4 @@
-"""scripts/sonar_report.py: Sonar-API-Antworten → Report + PR-Kommentar (Template, kein LLM)."""
+"""scripts/sonar_report.py: Sonar API responses → report + PR comment (template, no LLM)."""
 
 from __future__ import annotations
 
@@ -44,8 +44,8 @@ def _report(status: str = "OK", conditions: list | None = None, measures: list |
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        (_issue(impacts=["LOW", "HIGH"]), "HIGH"),  # höchste Impact-Severity
-        (_issue(severity="CRITICAL"), "HIGH"),  # Legacy ohne impacts → Impact-Skala
+        (_issue(impacts=["LOW", "HIGH"]), "HIGH"),  # highest impact severity
+        (_issue(severity="CRITICAL"), "HIGH"),  # legacy without impacts → impact scale
         (_issue(severity="MINOR"), "LOW"),
     ],
 )
@@ -56,8 +56,8 @@ def test_severity(raw, expected):
 def test_green_gate_without_issues_is_headline_table_footer_only():
     text = _report(measures=[{"metric": "new_coverage", "period": {"value": "87.25"}}]).comment(LINK)
     assert text.startswith("### SonarQube: Quality Gate ✅ passed")
-    assert "| Coverage on new code | 87.2 % |" in text  # period-Wert, eine Nachkommastelle
-    assert "| New issues | – |" in text  # fehlende Kennzahl
+    assert "| Coverage on new code | 87.2 % |" in text  # period value, one decimal place
+    assert "| New issues | – |" in text  # missing metric
     assert "Failed conditions" not in text and "**Issues**" not in text
     assert text.rstrip().endswith("Details: http://sonar/dashboard</sub>")
 
@@ -87,7 +87,7 @@ def test_issues_sorted_by_severity_capped_and_linked():
     assert len(listed) == sr.MAX_LISTED_ISSUES
     assert listed[0] == f"- **BLOCKER** [fabrikant/src/f99.py]({LINK}/fabrikant/src/f99.py) — m99 (`python:S99`)"
     assert f"[fabrikant/src/f0.py:3]({LINK}/fabrikant/src/f0.py#L3)" in text
-    assert "- … and 25 more" in text  # total zählt alle, nicht nur die abgerufenen
+    assert "- … and 25 more" in text  # total counts all, not just the fetched ones
 
 
 def test_cli_writes_report_and_comment(tmp_path):
@@ -107,7 +107,7 @@ def test_cli_writes_report_and_comment(tmp_path):
     assert rc == 0
     assert json.loads((out / "report.json").read_text())["issues"][0]["path"] == "fabrikant/src/f0.py"
     assert "⚠️ warning" in (out / "comment.md").read_text()
-    assert f"({LINK}/fabrikant/src/f0.py#L3)" in (out / "comment.md").read_text()  # kein doppelter Slash
+    assert f"({LINK}/fabrikant/src/f0.py#L3)" in (out / "comment.md").read_text()  # no double slash
 
 
 def test_cli_comment_requires_link_base(tmp_path):

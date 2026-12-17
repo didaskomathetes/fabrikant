@@ -20,10 +20,10 @@ from .runlog import RunLogStore, configured_store
 from .runs import get_run
 from .secrets import _redact
 
-POLL_INTERVAL_S = 0.5  # Log-/Status-Polling serverseitig (Ziel: < 2 s Latenz)
+POLL_INTERVAL_S = 0.5  # Server-side log/status polling (target: < 2 s latency)
 HEARTBEAT_S = 15.0  # SSE comment, keeps proxies open and detects dead clients
 CHUNK_BYTES = 64 * 1024  # max. bytes per log event (large logs come in small chunks)
-READ_BYTES = 1024 * 1024  # Lesefenster je Poll (Speicher/Redaction bleiben bounded)
+READ_BYTES = 1024 * 1024  # Read window per poll (memory/redaction stay bounded)
 ACTIVE_STATUSES = frozenset({"running", "queued", "needs_approval"})
 
 

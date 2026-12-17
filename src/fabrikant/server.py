@@ -1,9 +1,10 @@
-"""HTTP API + UI (ThreadingHTTPServer, Default 127.0.0.1; Auth/Rollen: ADR 0030)."""
+"""HTTP API + UI (ThreadingHTTPServer, default 127.0.0.1; auth/roles: ADR 0030)."""
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import signal
 import urllib.parse
@@ -15,11 +16,14 @@ from . import (
     alerts,
     auth,
     config,
+    mcp_hosted,
+    observability_live,
     oidc,
     procs,
     retry_chains,
     runartifacts,
     sandbox,
+    secrets,
     server_payloads,
     server_streaming,
     spec_proposals,
@@ -41,6 +45,7 @@ from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
+from .logsetup import configure_logging
 from .routes import Route, find_route
 from .runs import (
     reap_orphaned_runs,
@@ -49,9 +54,12 @@ from .scheduler import Scheduler
 from .server_endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
 from .server_endpoints_connections import ConnectionEndpointsMixin
 from .server_endpoints_decisions import DecisionEndpointsMixin
+from .server_endpoints_mcp import TOKENS_PATH, McpEndpointsMixin
 from .server_endpoints_projects import ProjectEndpointsMixin
 from .server_endpoints_runs import RunEndpointsMixin
 from .steps.escalation import migrate_waiting_runs
+
+_logger = logging.getLogger(__name__)
 
 DECISIONS_PATH = "/api/decision-requests"
 MEMORIES_PATH = "/api/memories"
@@ -65,6 +73,7 @@ class FabrikantHandler(
     ProjectEndpointsMixin,
     RunEndpointsMixin,
     ConnectionEndpointsMixin,
+    McpEndpointsMixin,
 ):
     """HTTP handler: plumbing/dispatch in this class, endpoints in the ``server_endpoints_*`` mixins."""
 
@@ -168,15 +177,16 @@ class FabrikantHandler(
         self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
-        """Serve a request by ``ROUTES``. Signed routes authenticate themselves; everything else passes the
-        tunnel and auth checks first, also unknown paths. An unknown GET is a UI file."""
+        """Serve a request by ``ROUTES``. Signed routes authenticate themselves; bearer routes too, after the tunnel
+        check; everything else passes the tunnel and auth checks first, also unknown paths. An unknown GET is a UI
+        file."""
         path = self.path.split("?")[0]
         found = find_route(ROUTES, method, path)
         if found is None or not found.route.signed:
             if self._tunnel_blocked(path):
                 self._json({"error": t("api.unknown_route")}, 404)
                 return
-            if not self._gate(method, path):
+            if not (found is not None and found.route.bearer) and not self._gate(method, path):
                 return
         if found is not None:
             found.route.handler(self, *found.args)
@@ -364,6 +374,13 @@ ROUTES: tuple[Route, ...] = (
         _H._run_transcript,
         "Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038)",
         query="project=&after=&limit=",
+    ),
+    Route(
+        "GET",
+        "/api/run/<id>/live",
+        _H._run_live,
+        "Live run view: the recent pipeline events of a run in this process (bounded, redacted, oldest first; "
+        "empty for a run not seen since the server started) (ADR 0091)",
     ),
     Route(
         "GET",
@@ -582,6 +599,21 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         "GET",
+        "/api/observability/alerts",
+        _H._get_alerts,
+        "Alert tail: the newest warning/error events of this process (run-log lines and process log), "
+        "redacted, oldest first; `limit` caps the count (ADR 0091)",
+        query="limit=",
+    ),
+    Route(
+        "GET",
+        "/api/observability/kill-switch",
+        _H._get_kill_switch,
+        "Orchestrator kill-switch (`FABRIKANT_KILL_SWITCH`): `enabled`, `consequence`, `tripped`, `blocked` "
+        "and the audited `decisions` (ADR 0091)",
+    ),
+    Route(
+        "GET",
         "/api/metrics",
         _H._get_metrics,
         "Prometheus text format: server metrics, KPIs, per-step durations, agent-backend and egress "
@@ -602,6 +634,34 @@ ROUTES: tuple[Route, ...] = (
         "Start a triage run from an `on_alert` trigger ([triggers](triggers.md))",
         signed=True,
     ),
+    # Hosted MCP profile (ADR 0064) and its per-user API tokens
+    Route(
+        "POST",
+        mcp_hosted.PATH,
+        _H._post_mcp,
+        "MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); "
+        "`Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile))",
+        body="JSON-RPC",
+        bearer=True,
+    ),
+    Route("GET", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no server-initiated stream (stateless)", bearer=True),
+    Route("DELETE", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no MCP session (stateless)", bearer=True),
+    Route(
+        "GET",
+        TOKENS_PATH,
+        _H._get_tokens,
+        "The caller's API tokens (never their secrets); an admin may pass `user` or `all=1`",
+        query="user=&all=",
+    ),
+    Route(
+        "POST",
+        TOKENS_PATH,
+        _H._post_token,
+        "Create an API token for the hosted MCP endpoint; the answer holds its `secret`, shown only once. "
+        "`user` other than the caller: admin",
+        body='{"name"?,"expires_days"?,"user"?}',
+    ),
+    Route("DELETE", TOKENS_PATH + "/<id>", _H._delete_token, "Revoke an API token (own; any as admin)"),
 )
 
 
@@ -626,12 +686,12 @@ def _check_sandbox_runtime() -> None:
     try:
         runtime = create_runtime()
     except sandbox.SandboxError as e:
-        print(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
+        _logger.warning(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
         return
     if problem := runtime.diagnose():
-        print(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
+        _logger.warning(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
     if n := runtime.sweep():
-        print(f"[fabrikant] removed {n} orphaned sandbox executions")
+        _logger.info("removed %s orphaned sandbox executions", n)
 
 
 def _pending_spec_changes():
@@ -644,17 +704,19 @@ def _migrate_spec_proposals() -> None:
     try:
         for done in spec_proposals.migrate_pending():
             if done.request_id:
-                print(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
+                _logger.info(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
             else:
-                print(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
+                _logger.warning(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
     except DecisionError as e:  # a store failure: the proposals wait for the next start
-        print(t("server.proposals_not_migrated", error=e))
+        _logger.warning(t("server.proposals_not_migrated", error=e))
 
 
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
     ``runartifacts.ArtifactStoreError``."""
+    configure_logging()  # the server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
+    secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()
@@ -664,38 +726,48 @@ def serve(port: int | None = None, host: str | None = None):
     from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
 
     mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")
+    mcp_hosted.check_config()  # nor the hosted MCP endpoint (ADR 0064 "Hosted profile")
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
-        print(warning)
+        _logger.warning(warning)
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]
-        print(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
+        _logger.info(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
+    if mcp_hosted.active():
+        _logger.info(t("server.mcp_hosted", url=f"http://{host}:{port}{mcp_hosted.PATH}"))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
-    for wt in cleanup_orphaned_worktrees():  # Reste gecrashter Runs (ADR 0028)
-        print(f"[fabrikant] removed orphaned worktree: {wt}")
+    for wt in cleanup_orphaned_worktrees():  # remnants of crashed runs (ADR 0028)
+        _logger.info("removed orphaned worktree: %s", wt)
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
     for rid in migrate_waiting_runs():  # ADR 0078 stage 2: open escalation runs wait on a human_input request
-        print(t("server.escalation_migrated", run_id=rid))
+        _logger.info(t("server.escalation_migrated", run_id=rid))
     _migrate_spec_proposals()  # ADR 0078 stage 3: the old JSON proposals become spec_change requests
     for rid in step_run.migrate_waiting_runs():  # ADR 0078 stage 2: open run gates wait on a step_run request
-        print(t("server.gate_migrated", run_id=rid))
+        _logger.info(t("server.gate_migrated", run_id=rid))
     set_decision_waker(wake_waiting_run)  # a gate decided while its run was still pausing is woken after the pause
     start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
-        print(t("server.approval_still_waiting", run_id=rid))
+        _logger.info(t("server.approval_still_waiting", run_id=rid))
     for rid in requeue_queued_runs():
-        print(t("server.queued_still_waiting", run_id=rid))
-    sched = Scheduler()
+        _logger.info(t("server.queued_still_waiting", run_id=rid))
+    sched = Scheduler(observability_live.configure_kill_switch(os.environ))  # FABRIKANT_KILL_SWITCH
     sched.start()
     workers = config.configured_workers()
-    print(
-        f"fabrikant: http://{host}:{port}  (Auth: {auth.mode()}, Specs: {config.PROJECTS_DIR} (+ FABRIKANT_PROJECTS_PATH, registrierte Zielrepos), Runs: {config.RUNS_DIR}, Workers: {workers})"
+    _logger.info(
+        "fabrikant: http://%s:%s  (Auth: %s, Specs: %s (+ FABRIKANT_PROJECTS_PATH, registered target repos), "
+        "Runs: %s, Workers: %s)",
+        host,
+        port,
+        auth.mode(),
+        config.PROJECTS_DIR,
+        config.RUNS_DIR,
+        workers,
     )
     try:
         with contextlib.suppress(KeyboardInterrupt):
@@ -721,7 +793,7 @@ def _shutdown() -> None:
         previous = _ignore_exit_signals()
         try:
             if n := procs.kill_all():
-                print(f"[fabrikant] terminated {n} running step process group(s)")
+                _logger.info("terminated %s running step process group(s)", n)
         finally:
             for sig, handler in previous.items():
                 if handler is not None:  # None: installed outside Python, cannot be restored

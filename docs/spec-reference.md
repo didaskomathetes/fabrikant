@@ -129,7 +129,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `max_tokens` | → `numeric` | optional | llm: max completion tokens (integer >= 1). |
 | `provider` | string | optional | llm: LLM provider (named connection, ADR 0052). |
 | `schema` | object | optional | llm: JSON schema the response must match. |
-| `untrusted` | list of string | optional | llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, Leitprinzip 7). |
+| `untrusted` | list of string | optional | llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, guiding principle 7). |
 | `message` | string | optional | notify: message text (template allowed). |
 | `slack` | string / object | optional | notify: Slack webhook URL (string or {url: ...}). |
 | `webhooks` | list of object | optional | notify: generic webhook targets (Datadog, CloudWatch, ...). |

@@ -289,7 +289,7 @@ def _spec(repo, name="p"):
 
 
 def test_ensure_worktree_separate_per_run(tmp_path, monkeypatch):
-    """Jeder Run bekommt einen eigenen Worktree (ADR 0028)."""
+    """Every run gets its own worktree (ADR 0028)."""
     from fabrikant import config
 
     repo = _make_repo(tmp_path)
@@ -303,7 +303,7 @@ def test_ensure_worktree_separate_per_run(tmp_path, monkeypatch):
 
 
 def test_ensure_worktree_resume_keeps_existing_state(tmp_path, monkeypatch):
-    """Resume: existierender Run-Worktree bleibt unangetastet (kein fetch/reset)."""
+    """Resume: an existing run worktree stays untouched (no fetch/reset)."""
     from fabrikant import config
 
     repo = _make_repo(tmp_path)
@@ -332,13 +332,13 @@ def test_remove_worktree_and_cleanup_run_worktree(tmp_path, monkeypatch, project
     assert gitops.cleanup_run_worktree("p", "r1") is True
     assert not base.exists()
     assert gitops.cleanup_run_worktree("p", "r1") is True  # idempotent
-    assert gitops.cleanup_run_worktree("unbekannt", "r1") is True  # unbekanntes Projekt: No-Op
+    assert gitops.cleanup_run_worktree("unknown", "r1") is True  # unknown project: no-op
     listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True).stdout
     assert "r1" not in listed
 
 
 def test_remove_worktree_fallback_rmtree_reports_git_failure(tmp_path):
-    """Kein gültiger Worktree: Verzeichnis weg, aber Git-Fehler bleibt sichtbar."""
+    """No valid worktree: directory gone, but the git error stays visible."""
     repo = _make_repo(tmp_path)
     stray = tmp_path / "stray"
     stray.mkdir()
@@ -346,7 +346,7 @@ def test_remove_worktree_fallback_rmtree_reports_git_failure(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         gitops.remove_worktree(repo, stray)
     assert not stray.exists()
-    assert gitops.remove_worktree(repo, stray) is True  # fehlender Pfad: No-Op
+    assert gitops.remove_worktree(repo, stray) is True  # missing path: no-op
 
 
 def test_remove_worktree_reports_prune_failure(tmp_path, monkeypatch):
@@ -366,7 +366,7 @@ def test_remove_worktree_reports_prune_failure(tmp_path, monkeypatch):
 
 
 def test_remove_worktree_reports_remaining_dir(tmp_path, monkeypatch):
-    """Verzeichnis lässt sich nicht entfernen → Git-Fehler bleibt sichtbar."""
+    """Directory cannot be removed → the git error stays visible."""
     repo = _make_repo(tmp_path)
     stray = tmp_path / "stray"
     stray.mkdir()
@@ -377,7 +377,7 @@ def test_remove_worktree_reports_remaining_dir(tmp_path, monkeypatch):
 
 
 def test_cleanup_orphaned_worktrees(tmp_path, monkeypatch, projects_dir, runs_dir):
-    """Beim Start: verwaiste Run-Worktrees und Legacy-Worktrees weg; needs_approval bleibt."""
+    """At startup: orphaned run worktrees and legacy worktrees gone; needs_approval stays."""
 
     from fabrikant import config
 
@@ -417,7 +417,7 @@ def test_cleanup_orphaned_worktrees_legacy_layout(tmp_path, monkeypatch, project
 def test_cleanup_orphaned_worktrees_empty(tmp_path, monkeypatch):
     from fabrikant import config
 
-    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "nichts")
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "nothing")
     assert gitops.cleanup_orphaned_worktrees() == []
 
 
@@ -465,7 +465,7 @@ def test_gh_api_empty_body(monkeypatch):
 
 
 def test_gh_api_retries_transient_network_errors(monkeypatch):
-    """DNS-Flakes/Resets → Retry, danach Erfolg."""
+    """DNS flakes/resets → retry, then success."""
     monkeypatch.setattr(gitops.config, "NET_RETRY_DELAYS_S", (0, 0, 0))
     calls = {"n": 0}
 
@@ -496,7 +496,7 @@ def test_gh_api_gives_up_after_max_retries(monkeypatch):
 
 
 def test_gh_api_http_error_not_retried(monkeypatch):
-    """4xx/5xx ist eine Antwort, kein Flake — kein Retry."""
+    """4xx/5xx is a response, not a flake — no retry."""
     monkeypatch.setattr(gitops.config, "NET_RETRY_DELAYS_S", (0, 0, 0))
     calls = {"n": 0}
     err = http_error(401, "https://x", "unauthorized")
@@ -571,7 +571,7 @@ def test_gh_dependencies_empty_and_invalid_kind(monkeypatch):
         gitops._gh_dependencies("o/r", 7, "tok", "parent")
 
 
-# ---------------------------------------------------------------- Legacy-Worktree-Wurzel (ADR 0047, Nachtrag)
+# ---------------------------------------------------------------- Legacy worktree root (ADR 0047, amendment)
 def test_run_worktree_path_new_root_by_default(tmp_path, monkeypatch):
     from fabrikant import config
 
@@ -581,7 +581,7 @@ def test_run_worktree_path_new_root_by_default(tmp_path, monkeypatch):
 
 
 def test_run_worktree_path_prefers_existing_legacy(tmp_path, monkeypatch):
-    """Vor dem Umzug pausierter Run (needs_approval) setzt im alten Worktree fort."""
+    """A run paused before the move (needs_approval) resumes in the old worktree."""
     from fabrikant import config
 
     monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
@@ -594,12 +594,12 @@ def test_run_worktree_path_prefers_existing_legacy(tmp_path, monkeypatch):
 
 
 def test_run_worktree_path_ignores_empty_legacy_dir(tmp_path, monkeypatch):
-    """Ein leerer/verwaister Legacy-Ordner (kein echter Worktree) verdeckt die neue Wurzel nicht."""
+    """An empty/orphaned legacy directory (no real worktree) does not hide the new root."""
     from fabrikant import config
 
     monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
     monkeypatch.setattr(config, "LEGACY_WORKTREES_DIR", tmp_path / "legacy")
-    (tmp_path / "legacy" / "p" / "r1").mkdir(parents=True)  # kein `.git` → kein Worktree
+    (tmp_path / "legacy" / "p" / "r1").mkdir(parents=True)  # no `.git` → no worktree
     assert gitops.run_worktree_path("p", "r1") == tmp_path / "wt" / "p" / "r1"
 
 
@@ -637,7 +637,7 @@ def test_cleanup_orphaned_worktrees_covers_legacy_root(tmp_path, monkeypatch, pr
 
 
 # ---------------------------------------------------------------- repo_lock (Issue #460)
-# git-Befehle, die `.git/worktrees` bzw. die Ref-Walks über alle Worktree-HEADs berühren.
+# git commands that touch `.git/worktrees` resp. the ref walks over all worktree HEADs.
 _REPO_MUTATING = ("fetch", "worktree")
 
 
@@ -649,19 +649,19 @@ def test_git_common_dir_shared_by_repo_and_worktree(tmp_path, monkeypatch):
     wt = gitops.ensure_worktree(_spec(repo), "r1")
     common = gitops._git_common_dir(repo)
     assert common == (repo / ".git").resolve()
-    assert gitops._git_common_dir(wt) == common  # ein Lock für Repo + alle Worktrees
+    assert gitops._git_common_dir(wt) == common  # one lock for repo + all worktrees
 
 
 def test_repo_lock_outside_git_is_noop(tmp_path):
     assert gitops._git_common_dir(tmp_path) is None
     with gitops.repo_lock(tmp_path):
         pass
-    assert not list(tmp_path.iterdir())  # kein Lockfile angelegt
+    assert not list(tmp_path.iterdir())  # no lock file created
 
 
 def test_parallel_worktree_ops_are_serialized(tmp_path, monkeypatch):
-    """Regression #460: fetch und worktree add/remove desselben Repos dürfen nie überlappen
-    (paralleles fetch sah ein halb angelegtes `.git/worktrees/<id>/HEAD` → `bad object`)."""
+    """Regression #460: fetch and worktree add/remove of the same repo must never overlap
+    (a parallel fetch saw a half-created `.git/worktrees/<id>/HEAD` → `bad object`)."""
     import threading
     import time
 
@@ -680,7 +680,7 @@ def test_parallel_worktree_ops_are_serialized(tmp_path, monkeypatch):
             with guard:
                 state["active"] += 1
                 state["max"] = max(state["max"], state["active"])
-            time.sleep(0.05)  # Überlappungsfenster vergrößern
+            time.sleep(0.05)  # widen the overlap window
         try:
             return real_run(argv, *args, **kwargs)
         finally:
@@ -694,7 +694,7 @@ def test_parallel_worktree_ops_are_serialized(tmp_path, monkeypatch):
     def attempt(fn):
         try:
             fn()
-        except Exception as e:  # pragma: no cover - nur bei Regression
+        except Exception as e:  # pragma: no cover - only on regression
             errors.append(e)
 
     jobs: list[Callable[[], object]] = [lambda i=i: gitops.ensure_worktree(_spec(repo), f"r{i}") for i in range(4)]

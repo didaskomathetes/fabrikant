@@ -1,4 +1,4 @@
-"""run_meta: Issue/PR-Links aus Variablen, Approval-Kontext und Trigger."""
+"""run_meta: issue/PR links from variables, approval context and trigger."""
 
 from fabrikant.runmeta import run_meta
 

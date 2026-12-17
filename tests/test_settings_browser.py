@@ -1,4 +1,4 @@
-"""Browser-Test (Playwright/Chromium) für das Einstellungs-Menü „Verbindungen“ (ADR 0052)."""
+"""Browser test (Playwright/Chromium) for the "Connections" settings menu (ADR 0052)."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def page(fabrikant_url):
 def test_add_edit_delete_connection_via_settings(page):
     page.click("#settingstoggle")
     page.wait_for_selector("#settingspanel:not(.hidden)")
-    page.wait_for_selector("text=no connections yet")  # Liste wird asynchron geladen
+    page.wait_for_selector("text=no connections yet")  # list is loaded asynchronously
 
     page.click("#connadd")
     page.fill("#cf-name", "oc")
@@ -95,7 +95,7 @@ def test_escape_closes_settings(page):
 
 
 def test_short_secret_shows_masking_hint(page):
-    """Secrets unter der Masking-Grenze (secrets.MIN_SECRET_LEN) bekommen beim Tippen einen Hinweis."""
+    """Secrets below the masking threshold (secrets.MIN_SECRET_LEN) get a hint while typing."""
     page.click("#settingstoggle")
     page.wait_for_selector("#settingspanel:not(.hidden)")
     page.wait_for_selector("text=no connections yet")

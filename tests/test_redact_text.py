@@ -1,4 +1,4 @@
-"""Tests für die pattern-basierte Redaction (secrets.redact_text / redact_alert_text)."""
+"""Tests for the pattern-based redaction (secrets.redact_text / redact_alert_text)."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def test_alert_text_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_alert_text_failsafe(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     def _boom(_: str) -> str:
-        raise ValueError("kaputt")
+        raise ValueError("broken")
 
     monkeypatch.setattr(secrets, "redact_text", _boom)
     with caplog.at_level(logging.WARNING, logger="fabrikant.secrets"):

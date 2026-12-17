@@ -16,9 +16,11 @@ double posts, wrong merges). This script encapsulates that via `gh`:
       which the verdict stays advisory and humans approve (team repos with CODEOWNERS).
       Inline lines outside the diff hunks are moved into the summary beforehand;
       422 from GitHub → fallback without any inline comments.
-  review-check <num> --repo R [--sha SHA]
+  review-check <num> --repo R [--sha SHA] [--run RUN_ID]
       Check AFTER the review agent: has the reviewer account posted a marker review for SHA (default:
-      current head)? An agent can report "done" without having posted.
+      current head)? An agent can report "done" without having posted. With `--run` (default:
+      `$FABRIKANT_RUN_ID`, which shell steps carry automatically) only a review stamped with this
+      run's id counts — another loop's review on the same head SHA must not pass this run.
       → {"reviewed": bool, "reason": "...", "head": "<sha>"}; exit 1 if not reviewed.
       If the head has moved on since SHA, that counts as ok (the agent then deliberately posts nothing;
       the next run reviews the new head).
@@ -108,9 +110,12 @@ stdout stays parseable JSON. Network blips of `gh` are retried (GH_RETRY_DELAYS_
 error persists, the script exits with 75 (EX_TEMPFAIL → failure class `transient`, run retry).
 
 Markers (HTML comments, invisible in the rendered text):
-  <!-- fabrikant-review verdict=approved|changes_requested sha=<40 hex> -->
+  <!-- fabrikant-review verdict=approved|changes_requested sha=<40 hex>[ run=<run_id>] -->
       Verdict in the review body. Valid only from the reviewer account (`gh api user`) and
-      only for the current head SHA — new commits need a new review.
+      only for the current head SHA — new commits need a new review. `run=` stamps the run that
+      posted it (optional in old markers, which stay parseable): `post-review` and `review-check`
+      scope idempotency / the posted check by it when a run id is known, so two review loops on
+      the same PR and SHA each need — and post — their own review.
       Needed because GitHub forbids approve/request-changes on one's own PRs.
   <!-- fabrikant-reply re=<key>[,<key>…] -->   (old form: <!-- fabrikant-reply -->)
       Reply of the pr-reply loop. Such comments are never "new" (no self-loop); the keys
@@ -140,7 +145,10 @@ from typing import NamedTuple
 
 # Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
 # on open PRs and issues); they are only ever written as `fabrikant-…`.
-REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+REVIEW_MARKER_RE = re.compile(
+    r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40})(?: run=([\w.-]+))? -->"
+)
+RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env a shell step (or the operator) carries the current run id in
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
 REPLY_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-reply(?: re=([\w,-]+))? -->")
 _ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup|human-input)\b[^>]*-->")
@@ -581,7 +589,7 @@ def sync_base(repo: str, num: int, conflict_label: str = CONFLICT_LABEL, merge_q
             conflict = "conflict" in (e.stderr or "").lower()
             result = {
                 "action": SYNC_CONFLICT if conflict else SYNC_PENDING,
-                "reason": f"update-branch abgelehnt (HTTP 422{', Konflikt' if conflict else ', Head bewegt'})",
+                "reason": f"update-branch rejected (HTTP 422{', conflict' if conflict else ', head moved'})",
             }
     if result["action"] != SYNC_PENDING:
         _set_label(repo, num, conflict_label, present=result["action"] == SYNC_CONFLICT, labels=labels)
@@ -600,20 +608,37 @@ VERDICTS = tuple(REVIEW_EVENTS)  # approved | changes_requested
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def with_verdict_marker(payload: dict, sha: str) -> dict:
+def _resolve_run_id(run_id: str = "") -> str:
+    """Run id to stamp / match: the explicit argument, else `$FABRIKANT_RUN_ID` (shell steps carry it)."""
+    return (run_id or os.environ.get(RUN_ID_ENV, "")).strip()
+
+
+def _review_marker(verdict: str, sha: str, run_id: str = "") -> str:
+    """Verdict marker (ADR 0024): verdict + reviewed commit, stamped with the posting run if known."""
+    run = f" run={run_id}" if run_id else ""
+    return f"<!-- fabrikant-review verdict={verdict} sha={sha}{run} -->"
+
+
+def with_verdict_marker(payload: dict, sha: str, run_id: str = "") -> dict:
     """Payload with verdict marker: if the body has none, the host builds it from the field `verdict` and
     the reviewed head SHA (`sha`, from the host). That way a forgotten marker does not sink a finished
     review; other fabrikant markers in the body (forged by the agent) are stripped. A marker in the body
-    takes precedence (old format). ValueError if both are missing or invalid."""
+    takes precedence (old format) — unless a run id is known and the marker is not stamped with it,
+    in which case the host stamps this run onto it (verdict/SHA stay the body's). ValueError if both
+    are missing or invalid."""
     body = str(payload.get("body") or "")
-    if REVIEW_MARKER_RE.search(body):
-        return payload
+    run_id = _resolve_run_id(run_id)
+    if m := REVIEW_MARKER_RE.search(body):
+        if not run_id or m.group(3) == run_id:
+            return payload
+        marker = _review_marker(m.group(1), m.group(2), run_id)
+        return {**payload, "body": body[: m.start()] + marker + body[m.end() :]}
     verdict = str(payload.get("verdict") or "").strip().lower().replace(" ", "_")
     if verdict not in VERDICTS:
         raise ValueError(f"review without verdict: `verdict` must be {' | '.join(VERDICTS)} (is {verdict!r})")
     if not _SHA_RE.fullmatch(sha or ""):
         raise ValueError("Review without marker and without --sha: reviewed commit unknown")
-    marker = f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
+    marker = _review_marker(verdict, sha, run_id)
     return {**payload, "body": f"{_strip_markers(body).rstrip()}\n{marker}"}
 
 
@@ -695,19 +720,28 @@ def with_issue_refs(payload: dict, refs: RefContext, issue_refs: tuple[IssueRef,
     return {**payload, "body": body, "comments": comments}
 
 
-def already_reviewed(reviews: list[dict], reviewer: str, sha: str) -> bool:
-    """Is there already a review by the reviewer with a marker for this SHA? (retry protection)"""
+def already_reviewed(reviews: list[dict], reviewer: str, sha: str, run_id: str = "") -> bool:
+    """Is there already a review by the reviewer with a marker for this SHA? (retry protection)
+
+    With a run id known (`run_id` argument or `$FABRIKANT_RUN_ID`) only a marker stamped with
+    exactly that run counts — another run's review on the same SHA does not make this run's
+    review unnecessary. Without a run id, any marker for the SHA counts (markers posted before
+    `run=` existed stay valid)."""
+    run_id = _resolve_run_id(run_id)
     return any(
-        _login(r) == reviewer and (m := REVIEW_MARKER_RE.search(r.get("body") or "")) and m.group(2) == sha
+        _login(r) == reviewer
+        and (m := REVIEW_MARKER_RE.search(r.get("body") or ""))
+        and m.group(2) == sha
+        and (not run_id or m.group(3) == run_id)
         for r in reviews
     )
 
 
-def review_check(pr: dict, reviewer: str, sha: str = "") -> dict:
+def review_check(pr: dict, reviewer: str, sha: str = "", run_id: str = "") -> dict:
     """Result of `review-check` from `gh pr view --json headRefOid,reviews` (see module doc)."""
     head = str(pr.get("headRefOid") or "")
     target = sha or head
-    if already_reviewed(pr.get("reviews") or [], reviewer, target):
+    if already_reviewed(pr.get("reviews") or [], reviewer, target, run_id):
         return {"reviewed": True, "reason": f"review by {reviewer} for {target[:7]} exists", "head": head}
     if sha and sha != head:
         return {
@@ -718,12 +752,17 @@ def review_check(pr: dict, reviewer: str, sha: str = "") -> dict:
     return {"reviewed": False, "reason": f"no review by {reviewer} for {target[:7]} posted", "head": head}
 
 
-def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = False, sha: str = "") -> dict:
+def post_review(
+    repo: str, num: int, payload: dict, *, comment_only: bool = False, sha: str = "", run_id: str = ""
+) -> dict:
     """Post a review (see build_review); only for the current head SHA,
-    idempotent per SHA, inline outside the diff → summary, 422 → without inline.
+    idempotent per run and SHA (another run's review on the same SHA does not block this run's),
+    inline outside the diff → summary, 422 → without inline.
     `comment_only` forces a COMMENT review (own PRs always get one).
-    `sha` = reviewed commit (host); with it, the field `verdict` in the payload suffices (with_verdict_marker)."""
-    payload = with_verdict_marker(payload, sha)
+    `sha` = reviewed commit (host); with it, the field `verdict` in the payload suffices (with_verdict_marker).
+    `run_id` stamps the marker (default: `$FABRIKANT_RUN_ID`)."""
+    run_id = _resolve_run_id(run_id)
+    payload = with_verdict_marker(payload, sha, run_id)
     reviewer = reviewer_login()
     pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", "author,reviews,headRefOid")
     comment_only = comment_only or _login(pr) == reviewer
@@ -740,7 +779,7 @@ def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = Fals
     if sha != head:
         # Payload for an old commit: neither post nor report "done" via idempotency.
         return {"posted": False, "stale": True, "reason": f"marker SHA {sha[:7]} ≠ head {head[:7]} — review again"}
-    if already_reviewed(pr.get("reviews") or [], reviewer, head):
+    if already_reviewed(pr.get("reviews") or [], reviewer, head, run_id):
         return {"posted": False, "reason": f"review for {head[:7]} already exists"}
 
     endpoint = f"repos/{repo}/pulls/{num}/reviews"
@@ -752,7 +791,7 @@ def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = Fals
             raise
     request = build_review(payload, comment_only=comment_only, inline=False)
     res = _gh_json("api", "--method", "POST", endpoint, "--input", "-", stdin=json.dumps(request))
-    return {"posted": True, "url": res.get("html_url", ""), "inline": 0, "fallback": "Inline abgelehnt (422)"}
+    return {"posted": True, "url": res.get("html_url", ""), "inline": 0, "fallback": "Inline rejected (422)"}
 
 
 # ── Threads ──
@@ -1827,6 +1866,10 @@ def main(argv: list[str] | None = None) -> int:
     cmds["post-review"].add_argument("--payload", type=Path, required=True)
     cmds["post-review"].add_argument("--comment-only", action="store_true")
     cmds["post-review"].add_argument("--sha", default="", help="reviewed commit; marker from `verdict` + SHA")
+    for rc in ("post-review", "review-check"):
+        cmds[rc].add_argument(
+            "--run", default="", help="run id stamped into / matched on the marker (default: $FABRIKANT_RUN_ID)"
+        )
     cmds["review-check"].add_argument("--sha", default="", help="reviewed head (default: current head)")
     cmds["new-comments"].add_argument("--state", type=Path, help="old state file (optional, additional)")
     cmds["new-comments"].add_argument("--ignore-bots", action="store_true", help="leave out bot comments")
@@ -1879,10 +1922,10 @@ def main(argv: list[str] | None = None) -> int:
     result: object
     if args.cmd == "post-review":
         payload = json.loads(args.payload.read_text())
-        result = post_review(repo, num, payload, comment_only=args.comment_only, sha=args.sha)
+        result = post_review(repo, num, payload, comment_only=args.comment_only, sha=args.sha, run_id=args.run)
     elif args.cmd == "review-check":
         pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", "headRefOid,reviews")
-        result = review_check(pr, reviewer_login(), args.sha)
+        result = review_check(pr, reviewer_login(), args.sha, args.run)
         json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
         print()
         return 0 if result["reviewed"] else 1

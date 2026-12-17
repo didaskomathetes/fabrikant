@@ -625,7 +625,10 @@ def _merge_directly(
             FailureKind.OUTCOME,
         )
 
-    return {"ok": True, "summary": f"PR #{pr_number} gemerged ({method}) {res.url}{note}"}
+    return {
+        "ok": True,
+        "summary": t("steps.pr_merge.pr_merge_merged", pr_number=pr_number, method=method, url=res.url, note=note),
+    }
 
 
 # ---------------------------------------------------------------- merge queue (issue #399)

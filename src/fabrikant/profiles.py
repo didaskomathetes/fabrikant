@@ -24,7 +24,7 @@ PROFILE_ENV = "FABRIKANT_PROFILE"
 
 
 class Profile(StrEnum):
-    """Deployment-Profil."""
+    """Deployment profile."""
 
     HOMELAB = "homelab"
     CLOUD = "cloud"
