@@ -199,7 +199,7 @@ def test_resume_wakes_a_run_whose_approved_request_was_not_woken(page, fabrikant
     page.wait_for_selector("#projects .project")
     page.evaluate(f"openRun('{rec['id']}', '{PROJECT}')")
     page.wait_for_selector("#runactions button[data-act=run-resume]")
-    assert page.inner_text("#runactions button") == page.evaluate("t('run.resume')")
+    assert page.inner_text("#runactions button[data-act=run-resume]") == page.evaluate("t('run.resume')")
     page.click("#runclose") if page.locator("#runclose").count() else page.keyboard.press("Escape")
     page.wait_for_selector("#runpanel", state="hidden")
 

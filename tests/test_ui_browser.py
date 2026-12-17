@@ -966,7 +966,8 @@ RUN_RECORD_QUEUED_RESUME = {
 
 def test_card_and_run_list_show_an_approved_queued_run_as_waiting_for_a_slot(page):
     """Not counted as awaiting approval on the card (still 2), but a separate badge with its place in line; the run
-    list labels it, offers no decision, and the run modal says who approved it and what it waits for."""
+    list labels it, offers no decision, and the run modal says who approved it and what it waits for, offering only
+    cancelling the waiting run (ADR 0098)."""
     put_run("uitest", RUN_RECORD_QUEUED_RESUME)
     page.reload()
     page.wait_for_selector("#projects .project .queuedbadge")
@@ -990,4 +991,5 @@ def test_card_and_run_list_show_an_approved_queued_run_as_waiting_for_a_slot(pag
     box = page.inner_text("#runlog .queuedresume")
     assert "anna" in box and "Platz 1 von 1" in box
     assert page.inner_text("#runstatus") == "freigegeben, wartet auf Slot"
-    assert page.locator("#runactions a, #runactions button").count() == 0
+    assert page.locator("#runactions [data-act=run-cancel]").count() == 1
+    assert page.locator("#runactions button:not([data-act=run-cancel]), #runactions a").count() == 0
