@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from .steps.gate_fix import parse_fix_round
 from .steps.pr import normalize_labels
 
 _log = logging.getLogger(__name__)
@@ -720,6 +721,7 @@ class StepInfo:
     name: str
     gate: bool
     handoffs: tuple[Handoff, ...] = ()
+    fix_rounds: int = 0  # max gate-fix rounds (``fix_round.max``, ADR 0097); 0 = none
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -728,6 +730,7 @@ class StepInfo:
             "name": self.name,
             "gate": self.gate,
             "handoffs": [h.to_dict() for h in self.handoffs],
+            "fix_rounds": self.fix_rounds,
         }
 
 
@@ -902,7 +905,12 @@ def _walk_steps(
                     f"{loop}#{i}->{HUMAN_NODE}", src, HUMAN_NODE, EdgeKind.GATE, step=i, label=str(step.get("type"))
                 )
             )
-        steps.append(StepInfo(i, str(step.get("type") or "?"), str(step.get("name") or ""), gate, tuple(made)))
+        fix = parse_fix_round(dict(step))
+        steps.append(
+            StepInfo(
+                i, str(step.get("type") or "?"), str(step.get("name") or ""), gate, tuple(made), fix.max if fix else 0
+            )
+        )
         handoffs += made
     return steps, handoffs
 

@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0022"
+    assert version == "0023"
 
 
 @sqlite_only
@@ -573,6 +573,63 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM step_usage").scalar() == 1
         assert conn.exec_driver_sql("SELECT verdict FROM steps").scalar() is None
+    engine.dispose()
+
+
+def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
+    """ADR 0097 (migration 0023): a step's extra visible records (fix session, re-run) round-trip in order."""
+    extras = [
+        {
+            "name": "test · fix 1",
+            "type": "agent",
+            "status": "pass",
+            "duration_s": 1.5,
+            "summary": "s",
+            "output": "o",
+            "usage": {"model": "m", "total_tokens": 7},
+        },
+        {
+            "name": "test · retry 1",
+            "type": "shell",
+            "status": "fail",
+            "duration_s": 0.2,
+            "summary": "",
+            "output": "x",
+            "failure_kind": "outcome",
+        },
+    ]
+    step = {"name": "test", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": extras}
+    sql.create("p", "fr", _rec(id="fr", status="fail", steps=[step]))
+    stored = runs.get_run("fr", "p")
+    assert stored["steps"][0]["extra_records"] == extras
+    with pytest.raises(InvalidRecordError):
+        sql.create(
+            "p", "bad", _rec(id="bad", status="fail", steps=[{**step, "extra_records": [{**extras[0], "x": 1}]}])
+        )
+    with pytest.raises(InvalidRecordError):
+        sql.create("p", "bad2", _rec(id="bad2", status="fail", steps=[{**step, "extra_records": [None]}]))
+
+    # 0021 → 0022 → 0023 on a DB with a step + child row: the new table leaves existing rows alone; downgrade drops it.
+    engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
+    migrate(engine, "0021")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO step_usage (run_id, step_idx, model) VALUES ('r1', 0, 'm')"))
+    migrate(engine)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM step_usage").scalar() == 1
+        conn.execute(
+            text(
+                "INSERT INTO step_records (run_id, step_idx, seq, name, type, status) VALUES ('r1', 0, 0, 'n', 'shell', 'pass')"
+            )
+        )
+    with engine.begin() as conn:
+        cfg = alembic_config()
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0021")
+    with engine.connect() as conn:
+        assert "step_records" not in inspect(conn).get_table_names()
+        assert conn.exec_driver_sql("SELECT count(*) FROM steps").scalar() == 1
     engine.dispose()
 
 

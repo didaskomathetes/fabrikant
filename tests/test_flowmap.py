@@ -1473,3 +1473,11 @@ def test_flow_endpoint(flow_project, monkeypatch):
 
     _H._get_flow(_H.__new__(_H), "missing")
     assert sent[1][0] == 404
+
+
+def test_a_gate_with_fix_round_shows_its_round_budget():
+    """ADR 0097: the drill-down shows a gate's opt-in fix rounds; other steps carry 0."""
+    gate = {"type": "shell", "name": "test", "cmd": "pytest", "fix_round": {"max": 2, "agent": "changes"}}
+    fmap = flowmap.build_flow_map(_spec(dev=_issue_loop(["a"], steps=[{"type": "shell", "cmd": "x"}, gate])))
+    node = next(n for n in fmap.to_dict()["nodes"] if n["id"] == "loop:dev")
+    assert [s["fix_rounds"] for s in node["steps"]] == [0, 2]
