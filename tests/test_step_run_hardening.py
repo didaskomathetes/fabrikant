@@ -247,6 +247,28 @@ def test_a_disabled_loop_is_not_woken(project):
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
 
 
+def test_requeue_approved_runs_does_not_respawn_a_decided_run_while_disabled(project, monkeypatch, capsys):
+    """ADR 0095 periodic sweep: a decided (applied) run of a disabled loop must not get a resume worker on every
+    sweep (the worker would discard it, and the decided request staying attached would re-trigger the next sweep);
+    it is left for ``wake_decided_runs`` when the loop resumes."""
+    rec, request_id = _waiting()
+    pause.set_state(PROJECT, None, pause.DISABLED, actor="test")
+    service.respond(request_id, "approve", None, actor=OPERATOR)
+    started: list[str] = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    capsys.readouterr()  # drain the pause announcement
+
+    assert chat.requeue_approved_runs() == []
+    assert chat.requeue_approved_runs() == []
+    assert started == []
+    assert "discarded" not in capsys.readouterr().out
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
+
+    pause.set_state(PROJECT, None, pause.ACTIVE, actor="test")
+    assert chat.wake_decided_runs(PROJECT, "gated") == [rec["id"]]
+    assert get_run(rec["id"], PROJECT)["status"] == "pass"
+
+
 def test_a_wake_while_the_runs_own_worker_holds_it_is_done_when_the_worker_lets_go(project):
     rec, request_id = _waiting()
     req = service.respond(request_id, "approve", None, actor=OPERATOR)

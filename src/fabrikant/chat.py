@@ -480,8 +480,12 @@ def requeue_approved_runs() -> list[str]:
     would be lost (the run would hang in needs_approval). The same holds for a run whose decision request reached
     its outcome just before a restart (a crash between the response and the wake): it is resumed, or ended if its
     ``step_run`` request was not approved. A request still ``approved`` is left to :func:`recover_decisions`, which
-    settles it first (resuming into it would report a failure while the push may have happened). Returns the run
-    ids."""
+    settles it first (resuming into it would report a failure while the push may have happened). A run whose loop
+    is manual-blocked (disabled) gets no resume worker here: with a decided request it is left for
+    :func:`wake_decided_runs` when the block lifts (spawning one would only discard it — and, the decided request
+    staying attached, spawn it again on every periodic sweep, ADR 0095); a pre-stage-2 ``approval_queued`` approval
+    is revoked here instead, once, as that worker's discard did (ADR 0019: approvable again after the loop resumes).
+    Returns the run ids."""
     started = []
     for run in list_runs(limit=None):
         if run.get("status") != "needs_approval":
@@ -492,7 +496,14 @@ def requeue_approved_runs() -> list[str]:
             if _end_gate(run["project"], run, decided):
                 started.append(run["id"])
             continue
-        if (run.get("approval_queued") or decided is not None) and _start_resume_worker(run["project"], run):
+        if not (run.get("approval_queued") or decided is not None):
+            continue
+        if blocked := pause.manual_block_reason(run["project"], run["loop"]):
+            if decided is None:
+                print(f"[fabrikant] Resume {run['id']} discarded: {blocked}")
+                _revoke_approval(run["project"], run["id"])
+            continue
+        if _start_resume_worker(run["project"], run):
             started.append(run["id"])
     return started
 

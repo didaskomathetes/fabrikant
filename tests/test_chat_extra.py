@@ -383,6 +383,23 @@ def test_requeue_approved_runs(runs_dir, monkeypatch):
     assert done.wait(5)
 
 
+def test_requeue_approved_runs_revokes_a_queued_approval_while_disabled(runs_dir, monkeypatch, capsys):
+    """ADR 0095 periodic sweep + ADR 0019: a pre-stage-2 ``approval_queued`` run of a disabled loop is revoked by
+    the sweep itself (once) instead of spawning a worker to discard it; later sweeps find nothing to do."""
+    _needs_approval_run("r1")
+    put_run("p", {**stored_run("r1", "p"), "approval_queued": "2026-10-19T00:00:00", "approved_by": "ann"})
+    started: list[str] = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    monkeypatch.setattr(chat.pause, "manual_block_reason", lambda *a: "p/l ist deaktiviert")
+
+    assert chat.requeue_approved_runs() == []
+    assert chat.requeue_approved_runs() == []
+    assert started == []
+    assert capsys.readouterr().out.count("discarded") == 1
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "needs_approval" and rec["approved_by"] is None and "approval_queued" not in rec
+
+
 def test_chat_resume_thread_start_fails(runs_dir, monkeypatch):
     """Thread-Start-Fehler → resumed=False, Slot wird freigegeben (robuster Start).
 
