@@ -2,6 +2,7 @@
 
 - ``hero.svg``: the banner; a work item travels the ``develop`` loop (issue → agent → checks → review → gate → PR).
 - ``demo.svg``: a terminal session of the quick start (``init`` → ``validate`` → ``run`` → ``serve``).
+- ``architecture.svg``: the components and how work flows between them (static, apart from the flow dashes).
 
 The animations are SMIL (``<animate>``, ``<animateMotion>``): GitHub and PyPI show an SVG through ``<img>``, which
 runs SMIL but no scripts. Colors are the web UI's (``src/fabrikant/web/style.css``). Re-run after a change to the
@@ -26,6 +27,7 @@ DIM = "#7d8899"
 ACC = "#ffb454"
 OK = "#7ec699"
 RUN = "#56b6c2"
+PANEL2 = "#1b1f26"
 MONO = "ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
 SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
 
@@ -284,10 +286,181 @@ def render_demo() -> str:
     return "\n".join(parts) + "\n"
 
 
+# ------------------------------------------------------------------------------------------- architecture diagram
+
+
+@dataclass(frozen=True)
+class Box:
+    """A component in the architecture diagram: position, title, subtitle and accent color (None = neutral)."""
+
+    x: float
+    y: float
+    title: str
+    sub: str
+    accent: str | None = None
+    w: float = 168
+    h: float = 58
+
+    @property
+    def cx(self) -> float:
+        """Horizontal center."""
+        return self.x + self.w / 2
+
+    @property
+    def cy(self) -> float:
+        """Vertical center."""
+        return self.y + self.h / 2
+
+    @property
+    def right(self) -> float:
+        """Right edge."""
+        return self.x + self.w
+
+    @property
+    def bottom(self) -> float:
+        """Bottom edge."""
+        return self.y + self.h
+
+
+ARCH_W, ARCH_H = 960, 476
+PANEL_W, PANEL_Y, PANEL_H = 200, 40, 320
+ROWS = (84, 174, 264)  # top of the boxes in rows 1-3
+COLUMNS = {"Inputs": 20, "Engine": 260, "Execution": 500, "Outside": 740}
+
+
+def _box_at(column: str, row: int, title: str, sub: str, accent: str | None = None) -> Box:
+    return Box(COLUMNS[column] + 16, ROWS[row], title, sub, accent)
+
+
+def render_architecture() -> str:
+    """The architecture SVG (the same components as the Mermaid source in docs/architecture.md)."""
+    b = {
+        "triggers": _box_at("Inputs", 0, "Triggers", "cron · issue/PR · webhook · Slack"),
+        "ui": _box_at("Inputs", 1, "Web UI · CLI", "chat · MCP · HTTP API"),
+        "specs": _box_at("Inputs", 2, "Specs", "YAML + plugins"),
+        "scheduler": _box_at("Engine", 0, "Scheduler", "polls · cron · webhooks"),
+        "conductor": _box_at("Engine", 1, "Conductor", "deterministic · gates", ACC),
+        "launcher": _box_at("Engine", 2, "Run launcher", "port"),
+        "sandbox": _box_at("Execution", 0, "Sandbox", "per-run container", RUN),
+        "agent": _box_at("Execution", 1, "Agent backend", "claude · codex · copilot · opencode"),
+        "runner": _box_at("Execution", 2, "Runner", "steps · git worktree"),
+        "egress": _box_at("Outside", 0, "Egress proxy", "default-deny allowlist", RUN),
+        "internet": _box_at("Outside", 1, "Internet", "LLM APIs"),
+        "host": _box_at("Outside", 2, "Code host", "GitHub · GitLab"),
+        "store": Box(300, 396, "Run store", "SQLite or PostgreSQL · records · session log", OK, w=360),
+    }
+    arrow_id = "ah"
+
+    def edge(
+        points: list[tuple[float, float]],
+        *,
+        start: bool = False,
+        end: bool = True,
+        flow: bool = False,
+        dashed: bool = False,
+        color: str = DIM,
+    ) -> str:
+        d = "M" + " L".join(f"{_num(x)},{_num(y)}" for x, y in points)
+        marks = (f' marker-start="url(#{arrow_id}s)"' if start else "") + (
+            f' marker-end="url(#{arrow_id})"' if end else ""
+        )
+        dash = ' stroke-dasharray="4 4"' if dashed else ""
+        out = f'<path d="{d}" fill="none" stroke="{color}" stroke-width="1.5"{dash}{marks}/>'
+        if flow:  # moving dashes along the main path of a run
+            out += (
+                f'<path d="{d}" fill="none" stroke="{ACC}" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8">'
+                '<animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>'
+            )
+        return out
+
+    t, u, sp, sc, co, la = b["triggers"], b["ui"], b["specs"], b["scheduler"], b["conductor"], b["launcher"]
+    sb, ag, ru, eg, it, ho, st = (
+        b["sandbox"],
+        b["agent"],
+        b["runner"],
+        b["egress"],
+        b["internet"],
+        b["host"],
+        b["store"],
+    )
+    gap = 2  # keep arrowheads off the box borders
+    edges = [
+        edge([(t.right, t.cy), (sc.x - gap, sc.cy)], flow=True),
+        edge([(sc.cx, sc.bottom), (sc.cx, co.y - gap)], flow=True),
+        edge([(u.right + gap, u.cy - 8), (co.x - gap, co.cy - 8)], start=True),
+        edge([(co.x, co.cy + 10), (u.right + gap, u.cy + 10)], dashed=True, color=ACC),
+        edge(
+            [
+                (sp.right, sp.cy),
+                (sp.right + 24, sp.cy),
+                (sp.right + 24, co.bottom + 14),
+                (co.x + 30, co.bottom + 14),
+                (co.x + 30, co.bottom + gap),
+            ]
+        ),
+        edge([(co.cx + 20, co.bottom), (co.cx + 20, la.y - gap)], flow=True),
+        edge([(la.right, la.cy), (ru.x - gap, ru.cy)], flow=True),
+        edge([(ru.cx, ru.y), (ru.cx, ag.bottom + gap)], flow=True),
+        edge([(ag.cx, ag.y), (ag.cx, sb.bottom)], end=False),
+        edge([(sb.right, sb.cy), (eg.x - gap, eg.cy)], flow=True),
+        edge([(eg.cx, eg.bottom), (eg.cx, it.y - gap)], flow=True),
+        edge([(ru.right, ru.cy), (ho.x - gap, ho.cy)], flow=True),
+        edge([(ru.cx - 30, ru.bottom), (ru.cx - 30, st.y - gap)]),
+        edge([(co.right, co.cy), (480, co.cy), (480, st.y - gap)], start=True),
+    ]
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" viewBox="0 0 {ARCH_W} {ARCH_H}" '
+        f'width="{ARCH_W}" height="{ARCH_H}" role="img" aria-label="fabrikant architecture: triggers, UI and specs '
+        "feed the scheduler and the deterministic conductor; the run launcher starts a runner in a git worktree; "
+        "agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; results go to the "
+        'code host as a branch and pull request; runs are recorded in the run store">',
+        "<defs>",
+        f'<marker id="{arrow_id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
+        f'orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="{DIM}"/></marker>',
+        f'<marker id="{arrow_id}s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
+        f'orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="{DIM}"/></marker>',
+        '<pattern id="adots" width="22" height="22" patternUnits="userSpaceOnUse">'
+        f'<circle cx="1" cy="1" r="1" fill="{LINE}"/></pattern>',
+        "</defs>",
+        f'<rect width="{ARCH_W}" height="{ARCH_H}" rx="16" fill="{BG}"/>',
+        f'<rect width="{ARCH_W}" height="{ARCH_H}" rx="16" fill="url(#adots)" opacity="0.6"/>',
+        f'<rect x="0.5" y="0.5" width="{ARCH_W - 1}" height="{ARCH_H - 1}" rx="15.5" fill="none" stroke="{LINE}"/>',
+    ]
+    for name, x in COLUMNS.items():
+        parts += [
+            f'<rect x="{x}" y="{PANEL_Y}" width="{PANEL_W}" height="{PANEL_H}" rx="12" fill="{PANEL}" '
+            f'stroke="{LINE}" opacity="0.85"/>',
+            f'<text x="{x + 16}" y="{PANEL_Y + 26}" font-family="{escape(MONO)}" font-size="11" letter-spacing="2" '
+            f'fill="{DIM}">{escape(name.upper())}</text>',
+        ]
+    parts += edges
+    # Edge label of the approval gate, in the gap between Inputs and Engine.
+    parts.append(
+        f'<text x="{_num((u.right + co.x) / 2)}" y="{_num(u.cy + 26)}" text-anchor="middle" '
+        f'font-family="{escape(SANS)}" font-size="10" fill="{ACC}">approval</text>'
+    )
+    for box in b.values():
+        stroke = box.accent or LINE
+        parts += [
+            f'<rect x="{_num(box.x)}" y="{_num(box.y)}" width="{_num(box.w)}" height="{_num(box.h)}" rx="9" '
+            f'fill="{PANEL2}" stroke="{stroke}" stroke-width="{1.6 if box.accent else 1.2}"/>',
+            f'<text x="{_num(box.cx)}" y="{_num(box.y + 25)}" text-anchor="middle" font-family="{escape(MONO)}" '
+            f'font-size="14" font-weight="600" fill="{box.accent or TEXT}">{escape(box.title)}</text>',
+            f'<text x="{_num(box.cx)}" y="{_num(box.y + 43)}" text-anchor="middle" font-family="{escape(SANS)}" '
+            f'font-size="11" fill="{DIM}">{escape(box.sub)}</text>',
+        ]
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
 def main() -> None:
-    """Write both SVGs."""
+    """Write the SVGs."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for name, svg in (("hero.svg", render_hero()), ("demo.svg", render_demo())):
+    for name, svg in (
+        ("hero.svg", render_hero()),
+        ("demo.svg", render_demo()),
+        ("architecture.svg", render_architecture()),
+    ):
         (OUT_DIR / name).write_text(svg, encoding="utf-8")
         print(f"wrote {OUT_DIR / name}")
 

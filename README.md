@@ -185,47 +185,16 @@ and a chat. It needs no frontend build step: it is plain JavaScript served by th
 Every box is a replaceable component behind a port, so the same engine runs on a laptop, a server or (with a
 different run launcher) a cluster.
 
-```mermaid
-flowchart LR
-    subgraph In["Inputs"]
-        TR["Triggers<br/>cron · issue/PR · webhook · Slack"]
-        UI["Web UI · CLI · Chat · MCP"]
-    end
-    SP[("Specs<br/>YAML + plugins")]
-    subgraph Core["Engine"]
-        SCH["Scheduler"]
-        ENG["Conductor<br/>deterministic, gates"]
-        LCH["Run launcher<br/>port"]
-    end
-    subgraph Work["Execution"]
-        RUN["Runner<br/>steps · worktree"]
-        AG["Agent backend<br/>Claude · Codex · Copilot · opencode"]
-        SBX["Sandbox<br/>per-run container"]
-    end
-    EGR["Egress proxy<br/>default-deny allowlist"]
-    ST[("Run store<br/>+ session logs")]
-    HOST["Code host<br/>GitHub · GitLab"]
-    NET(("Internet<br/>LLM APIs"))
-
-    TR --> SCH --> ENG
-    UI <--> ENG
-    SP --> ENG
-    ENG --> LCH --> RUN
-    RUN --> AG
-    AG --- SBX
-    SBX --> EGR --> NET
-    RUN --> HOST
-    ENG <--> ST
-    RUN --> ST
-    ENG -. approval gate .-> UI
-```
+<p align="center">
+  <img src="docs/images/architecture.svg" alt="Architecture: triggers, the UI and specs feed the scheduler and the deterministic conductor; the run launcher starts a runner in a git worktree; agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; results go to the code host; runs are recorded in the run store" width="100%">
+</p>
 
 With the sandbox on, agents never reach the internet directly: all egress goes through the allowlist proxy, and
 results leave as a branch + PR on the code host. Component details: [architecture](docs/architecture.md).
 
 ## Documentation
 
-| | |
+| Area | Pages |
 |---|---|
 | 🚀 **Start** | [Getting started](docs/getting-started.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) |
 | ✍️ **Write loops** | [Spec reference](docs/spec-reference.md) · [Step types](docs/steps.md) · [Triggers and alerts](docs/triggers.md) · [Templates](docs/templates.md) · [Configuration](docs/configuration.md) |

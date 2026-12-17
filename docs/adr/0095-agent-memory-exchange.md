@@ -1,6 +1,6 @@
 # ADR 0095: Agents read project memory through a gateway during the run and propose changes for after it
 
-**Status:** Proposed (2026-12-17)
+**Status:** Accepted (2026-12-17: server side implemented in #629; proposed 2026-12-17)
 **Amends:** ADR 0060 §4 (loop `access` as a mapping, built-in profiles; §4a)
 **Relates to:** ADR 0079 (project memory; decides the runtime query from the sandbox that decision 5 left open),
 ADR 0078 (decision requests), ADR 0071 (agent results are data), ADR 0060 (injection scan), ADR 0051/0054 (egress

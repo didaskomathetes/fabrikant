@@ -1,6 +1,6 @@
 # ADR 0097: Bounded gate-fix round for lint/test gate failures in develop loops
 
-**Status:** Proposed (2026-12-17, #458; amended 2026-12-17: per-round commits carry only the session
+**Status:** Accepted (2026-12-17: implemented in #617; proposed 2026-12-17, #458; amended 2026-12-17: per-round commits carry only the session
 delta, only a gate re-run decides the effective status, prompt-injection and worst-case time notes)
 **Relates to:** ADR 0035 (failure classification), ADR 0010 (dual-identity pipeline), ADR 0039
 (pr_review convergence), ADR 0054 (sandboxed steps), ADR 0047 (templates)

@@ -38,8 +38,46 @@ the [ADRs](adr/README.md); the plan is in the [roadmap](roadmap.md).
 
 ## Components
 
-The diagram in the [README](../README.md#how-it-fits-together) maps to code as follows. Each substrate-specific
-piece sits behind a port, so deployments (local, server, cluster) differ only in which adapter is registered.
+Each substrate-specific piece sits behind a port, so deployments (local, server, cluster) differ only in which
+adapter is registered. The diagram (the README shows a drawn version of it, `docs/images/architecture.svg`, generated
+by `scripts/render-readme-art.py`: keep the two in step):
+
+```mermaid
+flowchart LR
+    subgraph In["Inputs"]
+        TR["Triggers<br/>cron · issue/PR · webhook · Slack"]
+        UI["Web UI · CLI · Chat · MCP"]
+    end
+    SP[("Specs<br/>YAML + plugins")]
+    subgraph Core["Engine"]
+        SCH["Scheduler"]
+        ENG["Conductor<br/>deterministic, gates"]
+        LCH["Run launcher<br/>port"]
+    end
+    subgraph Work["Execution"]
+        RUN["Runner<br/>steps · worktree"]
+        AG["Agent backend<br/>Claude · Codex · Copilot · opencode"]
+        SBX["Sandbox<br/>per-run container"]
+    end
+    EGR["Egress proxy<br/>default-deny allowlist"]
+    ST[("Run store<br/>+ session logs")]
+    HOST["Code host<br/>GitHub · GitLab"]
+    NET(("Internet<br/>LLM APIs"))
+
+    TR --> SCH --> ENG
+    UI <--> ENG
+    SP --> ENG
+    ENG --> LCH --> RUN
+    RUN --> AG
+    AG --- SBX
+    SBX --> EGR --> NET
+    RUN --> HOST
+    ENG <--> ST
+    RUN --> ST
+    ENG -. approval gate .-> UI
+```
+
+The components map to code as follows:
 
 | Component | Role | Code |
 |---|---|---|
