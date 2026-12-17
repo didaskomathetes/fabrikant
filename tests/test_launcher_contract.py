@@ -11,10 +11,10 @@ import time
 
 import pytest
 
-from fabrikant import engine
-from fabrikant.launcher import InProcessLauncher
+from fabrikant import engine, runstore
+from fabrikant.launcher import InProcessLauncher, RunHandle, RunOutcome
 from fabrikant.runrequest import RunRequest
-from fabrikant.runstore import STORE
+from fabrikant.runstore import STORE, RunStoreError
 
 
 def _write_spec(projects_dir, tmp_path, name, steps_yaml):
@@ -69,9 +69,14 @@ def test_start_and_wait_passes_and_books_once(launcher_factory, projects_dir, tm
     stored = STORE.get_record("r-pass", "contract_pass")
     assert stored is not None and stored["status"] == "pass"
     assert [s["status"] for s in stored["steps"]] == ["pass"]
-    # Booking happened once: a second wait still reports the same terminal outcome.
+    assert not launcher._active  # outcome consumed -> no retained in-memory entry
+    # The second wait has no local outcome, so it reads the booked record from the store.
+    finished = stored.get("finished")
     again = launcher.wait(handle, 1)
     assert again is not None and again.status == "pass"
+    after = STORE.get_record("r-pass", "contract_pass")
+    assert after is not None and after.get("finished") == finished
+    assert [s["status"] for s in after["steps"]] == ["pass"]
 
 
 def test_cancel_running_run_books_canceled_once(launcher_factory, projects_dir, tmp_path):
@@ -97,6 +102,7 @@ def test_cancel_running_run_books_canceled_once(launcher_factory, projects_dir, 
     after = STORE.get_record("r-cancel", "contract_cancel")
     assert after is not None and after["status"] == "canceled"
     assert after.get("finished") == finished
+    assert not launcher._active
 
 
 def test_adopt_after_simulated_restart(launcher_factory, projects_dir, tmp_path):
@@ -112,8 +118,10 @@ def test_adopt_after_simulated_restart(launcher_factory, projects_dir, tmp_path)
     assert _wait(started.exists), "shell step did not start"
 
     restarted = launcher_factory()
+    assert not restarted._active  # a fresh process has no in-memory entry
     adopted = restarted.adopt("r-adopt")
     assert adopted is not None and adopted.run_id == "r-adopt"
+    assert adopted.launcher == "inprocess"
     assert restarted.cancel(adopted) is True
     outcome = restarted.wait(adopted, 10)
     assert outcome is not None and outcome.status == "canceled"
@@ -126,6 +134,7 @@ def test_adopt_unknown_and_finished_returns_none(launcher_factory, projects_dir,
     handle = launcher.start(_request("contract_none", run_id="r-done"))
     outcome = launcher.wait(handle, 10)
     assert outcome is not None and outcome.status == "pass"
+    assert not launcher._active
     assert launcher.adopt("r-done") is None
 
 
@@ -143,6 +152,7 @@ def test_runner_error_and_non_dict_outcome_do_not_book(tmp_path):
         assert outcome is not None and outcome.status == "error"
         assert outcome.record == {"id": "r-err", "error": "boom"}
         assert STORE.get_record("r-err", "contract_err") is None
+        assert not launcher._active
     finally:
         launcher.shutdown(timeout=0.1)
         pool.shutdown()
@@ -157,6 +167,7 @@ def test_runner_error_and_non_dict_outcome_do_not_book(tmp_path):
         handle = launcher2.start(_request("contract_obj", run_id="r-obj"))
         outcome = launcher2.wait(handle, 5)
         assert outcome is not None and outcome.status == "pass" and outcome.record is None
+        assert not launcher2._active
     finally:
         launcher2.shutdown(timeout=0.1)
         pool2.shutdown()
@@ -169,6 +180,7 @@ def test_start_submit_failure_cleans_active_entry():
     launcher = InProcessLauncher(pool_factory=fail_pool, pool_or_none=lambda: None)
     with pytest.raises(RuntimeError, match="no pool"):
         launcher.start(_request("contract_submit", run_id="r-submit-fail"))
+    assert not launcher._active
 
 
 def test_wait_polls_store_for_adopted_foreign_run_and_timeout():
@@ -200,18 +212,27 @@ def test_adopt_requires_live_lease_for_running_record():
     assert launcher.adopt("r-no-lease") is None
 
 
-def test_store_error_is_treated_as_unknown(monkeypatch):
-    from fabrikant import runstore
-    from fabrikant.launcher import RunHandle
-
+@pytest.mark.parametrize("error", [RunStoreError("store down"), OSError("disk gone")])
+def test_store_error_is_treated_as_unknown(monkeypatch, error):
     class _Boom:
         def get_record(self, *args, **kwargs):
-            raise RuntimeError("store down")
+            raise error
 
     monkeypatch.setattr(runstore, "STORE", _Boom())
     launcher = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
     assert launcher.adopt("r-any") is None
     assert launcher.wait(RunHandle("r-any", "contract_boom"), 0.01) is None
+
+
+def test_load_record_does_not_hide_unexpected_errors(monkeypatch):
+    class _Boom:
+        def get_record(self, *args, **kwargs):
+            raise RuntimeError("programming error")
+
+    monkeypatch.setattr(runstore, "STORE", _Boom())
+    launcher = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
+    with pytest.raises(RuntimeError, match="programming error"):
+        launcher.adopt("r-any")
 
 
 def test_cancel_before_record_exists_waits_for_just_started_run():
@@ -235,6 +256,7 @@ def test_cancel_before_record_exists_waits_for_just_started_run():
         outcome = launcher.wait(handle, 5)
         assert outcome is not None and outcome.status == "canceled"
         assert (STORE.get_record("r-early", "contract_early") or {}).get("cancel_requested_at")
+        assert not launcher._active
     finally:
         launcher.shutdown(timeout=0.1)
         pool.shutdown()
@@ -273,3 +295,111 @@ def test_wait_timeout_returns_none(launcher_factory, projects_dir, tmp_path):
     assert launcher.wait(handle, 0.05) is None
     launcher.cancel(handle)
     assert launcher.wait(handle, 5) is not None
+    assert not launcher._active
+
+
+def test_cancel_queued_run_books_canceled_directly():
+    from helpers import put_run
+
+    put_run("contract_queued", {"id": "r-queued", "project": "contract_queued", "loop": "s", "status": "queued"})
+    launcher = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
+    handle = RunHandle("r-queued", "contract_queued", launcher.name)
+    assert launcher.cancel(handle) is True
+    stored = STORE.get_record("r-queued", "contract_queued")
+    assert stored is not None and stored["status"] == "canceled"
+    assert stored["finished"]
+    assert stored["cancel_requested_at"]
+    outcome = launcher.wait(handle, 1)
+    assert outcome is not None and outcome.status == "canceled"
+    assert not launcher._active
+
+
+def test_wait_and_cancel_honour_handle_launcher():
+    from helpers import put_run
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(req):
+        started.set()
+        assert release.wait(5)
+        return {"id": req.run_id, "project": req.project, "status": "pass"}
+
+    pool = engine._WorkerPool(1)
+    launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool, runner=runner)
+    try:
+        handle = launcher.start(_request("contract_foreign", run_id="r-foreign"))
+        assert started.wait(2)
+        put_run("contract_foreign", {"id": "r-foreign", "project": "contract_foreign", "status": "pass"})
+        foreign = RunHandle("r-foreign", "contract_foreign", "elsewhere")
+        outcome = launcher.wait(foreign, 1)
+        assert outcome is not None and outcome.status == "pass"  # store, not local state
+        assert launcher.wait(handle, 0.05) is None  # local start still running
+        release.set()
+        local = launcher.wait(handle, 5)
+        assert local is not None and local.status == "pass"
+    finally:
+        release.set()
+        launcher.shutdown(timeout=0.1)
+        pool.shutdown()
+
+    started2 = threading.Event()
+    release2 = threading.Event()
+
+    def runner2(_req):
+        started2.set()
+        assert release2.wait(5)
+        return {"id": "r-foreign-cancel", "status": "pass"}
+
+    pool2 = engine._WorkerPool(1)
+    launcher2 = InProcessLauncher(pool_factory=lambda: pool2, pool_or_none=lambda: pool2, runner=runner2)
+    try:
+        handle2 = launcher2.start(_request("contract_foreign", run_id="r-foreign-cancel"))
+        assert started2.wait(2)
+        t0 = time.monotonic()
+        assert launcher2.cancel(RunHandle("r-foreign-cancel", "contract_foreign", "elsewhere")) is False
+        assert time.monotonic() - t0 < 1  # no local retry window for a foreign handle
+        release2.set()
+        assert launcher2.wait(handle2, 5) is not None
+    finally:
+        release2.set()
+        launcher2.shutdown(timeout=0.1)
+        pool2.shutdown()
+
+
+def test_shutdown_unblocks_wait_for_dropped_queued_run():
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(req):
+        if req.run_id == "r-first":
+            started.set()
+            assert release.wait(5)
+        return {"id": req.run_id, "project": req.project, "status": "pass"}
+
+    pool = engine._WorkerPool(1)
+    launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool, runner=runner)
+    outcome: dict[str, RunOutcome | None] = {}
+    try:
+        first = launcher.start(_request("contract_shutdown", run_id="r-first"))
+        assert started.wait(2)
+        second = launcher.start(_request("contract_shutdown", run_id="r-second"))
+        assert len(launcher._active) == 2
+        launcher.shutdown(timeout=0.1)
+
+        waiter = threading.Thread(target=lambda: outcome.setdefault("second", launcher.wait(second, None)), daemon=True)
+        waiter.start()
+        waiter.join(2)
+        assert not waiter.is_alive(), "wait(handle, None) blocked after shutdown"
+        dropped = outcome["second"]
+        assert dropped is not None and dropped.status == "error"
+        assert len(launcher._active) == 1  # the dropped entry was consumed and popped
+
+        release.set()
+        first_outcome = launcher.wait(first, 5)
+        assert first_outcome is not None and first_outcome.status == "pass"
+        assert not launcher._active
+    finally:
+        release.set()
+        launcher.shutdown(timeout=0.1)
+        pool.shutdown()

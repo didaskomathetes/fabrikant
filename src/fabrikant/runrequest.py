@@ -55,9 +55,23 @@ class RunRequest:
     chain_key: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.initial_vars, dict):
+        for name in ("project", "loop", "trigger", "run_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(t("runrequest.invalid_field", field=name))
+        variables = self.initial_vars
+        if not isinstance(variables, dict) or not all(isinstance(key, str) for key in variables):
             raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
-        object.__setattr__(self, "initial_vars", dict(self.initial_vars))
+        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
+            raise ValueError(t("runrequest.invalid_field", field="attempt"))
+        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(t("runrequest.invalid_field", field=name))
+        for name in ("actor", "resume_id"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(t("runrequest.invalid_field", field=name))
+        object.__setattr__(self, "initial_vars", dict(variables))
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready mapping including the schema version."""
@@ -91,36 +105,22 @@ class RunRequest:
             raise ValueError(t("runrequest.invalid_json")) from e
         if not isinstance(data, dict):
             raise ValueError(t("runrequest.invalid_json"))
-        if data.get("version") != SCHEMA_VERSION:
-            raise ValueError(t("runrequest.unsupported_version", version=data.get("version")))
+        version = data.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
+            raise ValueError(t("runrequest.unsupported_version", version=version))
         missing = [key for key in _REQUIRED if key not in data]
         if missing:
             raise ValueError(t("runrequest.missing_field", field=missing[0]))
         extra = sorted(set(data) - _ALLOWED)
         if extra:
             raise ValueError(t("runrequest.unknown_field", field=extra[0]))
-        for key in ("project", "loop", "trigger", "run_id"):
-            if not isinstance(data[key], str) or not data[key]:
-                raise ValueError(t("runrequest.invalid_field", field=key))
-        variables = data["initial_vars"]
-        if not isinstance(variables, dict) or not all(isinstance(k, str) for k in variables):
-            raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
-        attempt = data["attempt"]
-        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
-            raise ValueError(t("runrequest.invalid_field", field="attempt"))
-        for key in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key"):
-            if key in data and not isinstance(data[key], str):
-                raise ValueError(t("runrequest.invalid_field", field=key))
-        for key in ("actor", "resume_id"):
-            if key in data and data[key] is not None and not isinstance(data[key], str):
-                raise ValueError(t("runrequest.invalid_field", field=key))
         return cls(
             project=data["project"],
             loop=data["loop"],
             trigger=data["trigger"],
             run_id=data["run_id"],
-            initial_vars=dict(variables),
-            attempt=attempt,
+            initial_vars=data["initial_vars"],
+            attempt=data["attempt"],
             retry_of=data.get("retry_of", ""),
             replay_of=data.get("replay_of", ""),
             spec_snapshot=data.get("spec_snapshot", ""),

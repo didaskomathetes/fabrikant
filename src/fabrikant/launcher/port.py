@@ -77,7 +77,10 @@ class RunLauncher(Protocol):
         ...
 
     def cancel(self, handle: RunHandle) -> bool:
-        """Record a cancel request and stop the execution; True if the run was still active."""
+        """Record a cancel request and stop the execution; True if the run was still active.
+
+        May block for up to about 30 s while a just-started run has not written its
+        record yet, so an early cancel request is not lost."""
         ...
 
     def adopt(self, run_id: str) -> RunHandle | None:

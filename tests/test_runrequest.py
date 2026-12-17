@@ -65,6 +65,9 @@ def test_defaults_and_optional_fields_omitted_in_input():
     ("mutate", "match"),
     [
         (lambda d: d.update(version=999), "unsupported run request version"),
+        (lambda d: d.update(version=True), "unsupported run request version"),
+        (lambda d: d.update(version=1.0), "unsupported run request version"),
+        (lambda d: d.update(version="1"), "unsupported run request version"),
         (lambda d: d.pop("project"), "missing field 'project'"),
         (lambda d: d.update(extra=1), "unknown field 'extra'"),
         (lambda d: d.update(attempt=-1), "invalid field 'attempt'"),
@@ -91,3 +94,29 @@ def test_rejects_bad_json_and_non_object():
 def test_rejects_non_dict_initial_vars_at_construction():
     with pytest.raises(ValueError, match="invalid field 'initial_vars'"):
         RunRequest(project="p", loop="l", trigger="manual", run_id="r", initial_vars=cast(Any, []))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"project": ""}, "invalid field 'project'"),
+        ({"project": 1}, "invalid field 'project'"),
+        ({"loop": ""}, "invalid field 'loop'"),
+        ({"trigger": ""}, "invalid field 'trigger'"),
+        ({"run_id": ""}, "invalid field 'run_id'"),
+        ({"attempt": -1}, "invalid field 'attempt'"),
+        ({"attempt": True}, "invalid field 'attempt'"),
+        ({"attempt": 1.0}, "invalid field 'attempt'"),
+        ({"initial_vars": {1: "x"}}, "invalid field 'initial_vars'"),
+        ({"retry_of": 1}, "invalid field 'retry_of'"),
+        ({"replay_of": 1}, "invalid field 'replay_of'"),
+        ({"spec_snapshot": 1}, "invalid field 'spec_snapshot'"),
+        ({"note": 1}, "invalid field 'note'"),
+        ({"chain_key": 1}, "invalid field 'chain_key'"),
+        ({"actor": 1}, "invalid field 'actor'"),
+        ({"resume_id": 1}, "invalid field 'resume_id'"),
+    ],
+)
+def test_rejects_invalid_request_at_construction(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        _request(**overrides)
