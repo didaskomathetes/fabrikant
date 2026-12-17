@@ -165,7 +165,8 @@ def configure_logging(
     """
     env = os.environ if env is None else env
     level_name = env.get(LOG_LEVEL_ENV, default_level).strip().upper() or default_level
-    level = logging.getLevelNamesMapping().get(level_name, logging.INFO)
+    levels = logging.getLevelNamesMapping()
+    level = levels.get(level_name, levels.get(default_level.strip().upper(), logging.INFO))
     fmt = env.get(LOG_FORMAT_ENV, FORMAT_JSON).strip().lower()
     handler = _SafeStreamHandler(stream) if stream is not None else _StderrHandler()
     handler.setFormatter(RedactingTextFormatter(TEXT_FORMAT) if fmt == FORMAT_TEXT else JsonFormatter())

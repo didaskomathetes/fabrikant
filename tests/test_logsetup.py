@@ -51,6 +51,15 @@ def test_unknown_level_falls_back_and_default_stream_is_stderr(root_restore, cap
     assert "to stderr" in capsys.readouterr().err
 
 
+def test_unknown_level_falls_back_to_explicit_default_level(root_restore):
+    buf = io.StringIO()
+    logsetup.configure_logging({logsetup.LOG_LEVEL_ENV: "nope"}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
+    assert root_restore.level == logging.WARNING
+    logging.getLogger("fabrikant.quiet").info("hidden")
+    logging.getLogger("fabrikant.quiet").warning("shown")
+    assert "hidden" not in buf.getvalue() and "shown" in buf.getvalue()
+
+
 def test_secrets_are_redacted(monkeypatch, root_restore):
     monkeypatch.setattr("fabrikant.secrets._cached_secrets", lambda: ["hunter2"])
     for fmt in ("json", "text"):
