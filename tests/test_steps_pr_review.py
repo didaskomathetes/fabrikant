@@ -383,7 +383,7 @@ def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
 
 
 def test_prose_session_failure_exhausts_retries_and_reports_output_end(monkeypatch, tmp_path):
-    """Both attempts end with prose and exit 1 → 'kein Verdict' with the end of the output,
+    """Both attempts end with prose and exit 1 → 'no verdict' with the end of the output,
     class `outcome` (not `unknown`); the real backend error stays out (ADR 0012)."""
     _patch(monkeypatch, [])
     seen = []

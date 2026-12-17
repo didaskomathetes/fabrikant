@@ -140,7 +140,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # Credentials embedded in URLs: scheme://user:password@host
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(@)", re.I), r"\1" + REDACTED + r"\2"),
-    # Generische Assignments: key=…, "token": "…", password: …
+    # Generic assignments: key=…, "token": "…", password: …
     (
         re.compile(
             r"(?i)(\b[\w.-]*(?:api[_-]?key|key|secret|token|passw(?:or)?d|pwd|credential|access[_-]?key|auth)[\w.-]*"

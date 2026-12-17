@@ -317,7 +317,7 @@ def test_pr_creates(monkeypatch, tmp_path):
     assert seen["url"] == "https://api.github.com/repos/o/r/pulls"
     assert seen["payload"]["head"] == "dev"
     assert seen["payload"]["base"] == "main"
-    assert "r1" in seen["payload"]["title"]  # {run_id} substituiert
+    assert "r1" in seen["payload"]["title"]  # {run_id} substituted
     assert "labels" not in seen["payload"]  # labels never in the create payload (GitHub ignores them)
     # Follow-up steps (pr_review, pr_merge, human_gate) need {pr_number}/{pr_url}
     assert ctx["pr_number"] == "7"

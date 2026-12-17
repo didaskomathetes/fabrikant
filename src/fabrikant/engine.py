@@ -1301,7 +1301,7 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
     plugin = step_registry.get_step(t)
     if plugin is not None:
         return plugin.handler(ctx, step, emit)
-    raise ValueError(f"Unbekannter Step-Typ: {t}")
+    raise ValueError(f"unknown step type: {t}")
 
 
 # ---------------------------------------------------------------- Worker-Pool

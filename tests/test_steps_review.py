@@ -1,4 +1,4 @@
-"""Tests: review-Step (Cross-Model Cold Critic, ADR 0003, Issue #12)."""
+"""Tests: review step (cross-model cold critic, ADR 0003, issue #12)."""
 
 import pytest
 
@@ -13,7 +13,7 @@ def _ctx(**extra):
 
 
 class _ReviewFake:
-    """Fake opencode-Backend: Final-Text je Modell aus _RESPONSES."""
+    """Fake opencode backend: final text per model from _RESPONSES."""
 
     @classmethod
     def create(cls, step, endpoint, model, stale_after):
@@ -38,7 +38,7 @@ class _ReviewFake:
             return {"status": "running", "text": "", "tools": [], "tokens": {"input": 1, "output": 1}, "cost": 0}
         return {
             "status": "done",
-            "text": _RESPONSES.get(self._model, "kein json hier"),
+            "text": _RESPONSES.get(self._model, "no json here"),
             "tools": [],
             "tokens": {"input": 3, "output": 2},
             "cost": 0.001,
@@ -52,11 +52,11 @@ class _ReviewFake:
 
 
 _RESPONSES = {
-    "critic-1": '{"verdict": "approved", "findings": [], "summary": "sauber"}',
+    "critic-1": '{"verdict": "approved", "findings": [], "summary": "clean"}',
     "critic-2": (
         '{"verdict": "changes_requested", "findings": '
-        '[{"severity": "high", "text": "Bug in Zeile 5"}, {"severity": "low", "text": "Tippfehler"}], '
-        '"summary": "muss fixen"}'
+        '[{"severity": "high", "text": "Bug in line 5"}, {"severity": "low", "text": "typo"}], '
+        '"summary": "must fix"}'
     ),
 }
 
@@ -77,20 +77,20 @@ def _noop(*a):
 
 # ---------------------------------------------------------------- Parsing
 def test_parse_verdict_ok():
-    d = _parse_verdict('Vorwort\n{"verdict": "approved", "findings": [], "summary": "ok"}\nNachwort')
+    d = _parse_verdict('prefix\n{"verdict": "approved", "findings": [], "summary": "ok"}\nsuffix')
     assert d["verdict"] == "approved"
     assert d["findings"] == []
 
 
 def test_parse_verdict_bad():
-    assert _parse_verdict("kein json") is None
-    assert _parse_verdict('{"verdict": "vielleicht", "findings": []}') is None
+    assert _parse_verdict("no json") is None
+    assert _parse_verdict('{"verdict": "maybe", "findings": []}') is None
     assert _parse_verdict("") is None
 
 
-# ---------------------------------------------------------------- Unit: Verdict-Pfade
+# ---------------------------------------------------------------- Unit: verdict paths
 def test_review_approved(fake_agent):
-    res = _step_review(_ctx(last_agent_model="builder-model", last_agent_output="Builder-Output"), _step(), _noop)
+    res = _step_review(_ctx(last_agent_model="builder-model", last_agent_output="builder output"), _step(), _noop)
     assert res["ok"] is True
     assert res["review"]["verdict"] == "approved"
     assert res["review"]["model"] == "critic-1"
@@ -98,12 +98,12 @@ def test_review_approved(fake_agent):
 
 
 def test_review_changes_requested(fake_agent):
-    res = _step_review(_ctx(last_agent_output="Builder-Output"), _step("critic-2"), _noop)
+    res = _step_review(_ctx(last_agent_output="builder output"), _step("critic-2"), _noop)
     assert res["ok"] is False
     assert res["review"]["verdict"] == "changes_requested"
     assert len(res["review"]["findings"]) == 2
     assert "changes_requested" in res["summary"]
-    assert "Bug in Zeile 5" in res["summary"]
+    assert "Bug in line 5" in res["summary"]
 
 
 def test_review_model_must_differ_from_builder(fake_agent):
@@ -148,7 +148,7 @@ def _write_spec(projects_dir, tmp_path, name, steps_yaml):
 
 
 class _DualFake:
-    """Builder + Reviewer in einem Fake: Final-Text je Modell."""
+    """Builder + reviewer in one fake: final text per model."""
 
     @classmethod
     def create(cls, step, endpoint, model, stale_after):
@@ -174,14 +174,14 @@ class _DualFake:
         if self._model == "builder-model":
             return {
                 "status": "done",
-                "text": "Builder-Output: alles gebaut",
+                "text": "builder output: everything built",
                 "tools": ["bash"],
                 "tokens": {"input": 4, "output": 2},
                 "cost": 0.0005,
             }
         return {
             "status": "done",
-            "text": _RESPONSES.get(self._model, "keine"),
+            "text": _RESPONSES.get(self._model, "none"),
             "tools": [],
             "tokens": {"input": 3, "output": 2},
             "cost": 0.001,
@@ -196,7 +196,7 @@ class _DualFake:
 
 _SPEC_AGENT_REVIEW = (
     "- name: build\n  type: agent\n  backend: opencode\n"
-    "  endpoint: http://127.0.0.1:9\n  model: builder-model\n  prompt: Bau was\n"
+    "  endpoint: http://127.0.0.1:9\n  model: builder-model\n  prompt: Build something\n"
     "- name: critique\n  type: review\n  backend: opencode\n"
     "  endpoint: http://127.0.0.1:9\n  model: {critic}\n"
 )
@@ -211,7 +211,7 @@ def test_engine_review_pass(projects_dir, tmp_path, monkeypatch):
     rev = rec["steps"][1]
     assert rev["status"] == "pass"
     assert rev["review"]["verdict"] == "approved"
-    # Reviewer hat den Builder-Output als Ziel bekommen (Cross-Model-Funktionsnachweis)
+    # Reviewer got the builder output as its target (cross-model functional proof)
     assert rev["usage"]["model"] == "critic-1"
 
 
@@ -224,7 +224,7 @@ def test_engine_review_fail(projects_dir, tmp_path, monkeypatch):
     rev = rec["steps"][1]
     assert rev["status"] == "fail"
     assert rev["review"]["verdict"] == "changes_requested"
-    assert "Bug in Zeile 5" in rev["summary"]
+    assert "Bug in line 5" in rev["summary"]
 
 
 def test_engine_review_same_model_fails(projects_dir, tmp_path, monkeypatch):
@@ -237,7 +237,7 @@ def test_engine_review_same_model_fails(projects_dir, tmp_path, monkeypatch):
     assert "≠ Builder-Modell" in rec["steps"][1]["summary"]
 
 
-# ---------------------------------------------------------------- Fehlerklasse (ADR 0035)
+# ---------------------------------------------------------------- Failure class (ADR 0035)
 def test_review_kinds(fake_agent):
     assert _step_review(_ctx(last_agent_output="x"), _step("critic-2"), _noop)["failure_kind"] == "outcome"
     assert _step_review(_ctx(), _step(), _noop)["failure_kind"] == "environment"

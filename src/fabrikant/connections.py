@@ -322,7 +322,7 @@ def _load_key() -> bytes:
 
 
 def encrypt(plain: str) -> str:
-    """Klartext → Fernet-Token ('' bleibt '')."""
+    """Plaintext → Fernet token ('' stays '')."""
     return Fernet(_load_key()).encrypt(plain.encode()).decode() if plain else ""
 
 
@@ -338,7 +338,7 @@ def decrypt(token: str) -> str:
         ) from e
 
 
-# ---------------------------------------------------------------- Persistenz
+# ---------------------------------------------------------------- Persistence
 def _store():
     from .runstore_sql import store_for_url  # local: load SQLAlchemy only when used
 

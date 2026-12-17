@@ -676,7 +676,7 @@ def serve(port: int | None = None, host: str | None = None):
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
-    for wt in cleanup_orphaned_worktrees():  # Reste gecrashter Runs (ADR 0028)
+    for wt in cleanup_orphaned_worktrees():  # remnants of crashed runs (ADR 0028)
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.

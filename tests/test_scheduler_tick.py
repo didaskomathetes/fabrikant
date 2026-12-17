@@ -765,7 +765,7 @@ def test_skip_blocked_uses_summary_to_avoid_calls(monkeypatch, tmp_path):
 
 
 def test_skip_blocked_api_error_fails_closed(monkeypatch, tmp_path):
-    """Dependency-API-Fehler → Poll bricht ab, nichts startet."""
+    """Dependency API error → poll aborts, nothing starts."""
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 1), _dep_issue(2)], {})
 
     def _boom(repo, number, tok, kind="blocked_by"):

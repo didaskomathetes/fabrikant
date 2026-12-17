@@ -85,7 +85,7 @@ class AccessRequest:
     decided: dict[str, str] = field(default_factory=dict)  # url -> "granted" | "rejected"
     status: str = "open"  # open | resolved | expired
 
-    # --- Anblick / Selektion ---------------------------------------------------
+    # --- View / selection ------------------------------------------------------
     def pending(self) -> list[PendingURL]:
         """URLs still undecided (in the order requested)."""
         return [u for u in self.urls if self.decided.get(u.url) not in ("granted", "rejected")]
@@ -99,7 +99,7 @@ class AccessRequest:
         if self.status == "open" and self.is_expired(now):
             self.status = "expired"
 
-    # --- Entscheidungen --------------------------------------------------------
+    # --- Decisions -------------------------------------------------------------
     def _apply(self, urls: str | list[str] | tuple[str, ...], decision: str) -> list[str]:
         if urls == "all":
             targets = [u.url for u in self.pending()]
@@ -189,7 +189,7 @@ class AccessRequest:
             permissions=[],
         )
 
-    # --- Persistenz ------------------------------------------------------------
+    # --- Persistence -----------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
         return {
             "item": self.item,

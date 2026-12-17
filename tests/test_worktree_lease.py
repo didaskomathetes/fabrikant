@@ -411,7 +411,7 @@ def test_cleanup_removes_orphaned_lease_files(orphan_env, monkeypatch, alive):
     proj, _ = orphan_env
     monkeypatch.setattr("fabrikant.runs.get_run", lambda rid, p: None)
     _lease(proj / "gone-stale", OTHER_PID, time.time() - config.WORKTREE_LEASE_TIMEOUT_S - 1)
-    _lease(proj / "starting", OTHER_PID, time.time())  # Run legt Worktree gerade an
+    _lease(proj / "starting", OTHER_PID, time.time())  # run is just creating the worktree
     _lease(proj / "active", OTHER_PID, 1.0)
     gitops.cleanup_orphaned_worktrees(active_run_ids={"active"})
     assert not gitops.lease_path(proj / "gone-stale").exists()

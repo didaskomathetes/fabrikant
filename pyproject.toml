@@ -104,7 +104,7 @@ sources = "src"
 test = "tests"
 
 [tool.pyright]
-# Typecheck-Gate (scripts/lint.sh), Basic-Modus; strengere Modi schrittweise (wie zuvor mypy, Issue #18).
+# Typecheck gate (scripts/lint.sh), basic mode; stricter modes step by step (as before with mypy, issue #18).
 include = ["src", "scripts", "tests"]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"

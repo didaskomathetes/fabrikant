@@ -155,7 +155,7 @@ def load_template(name: str, spec_path: Path | None = None) -> dict:
 
 
 def _insert_steps(steps: list, insert, where: str) -> list:
-    """`insert: [{after: <step>, steps: [...]}]` — Zusatz-Steps hinter benannte Template-Steps."""
+    """`insert: [{after: <step>, steps: [...]}]` — extra steps after named template steps."""
     if not isinstance(insert, list):
         raise ValueError(t("spec_expand.insert_must_be_a_list", where=where))
     steps = list(steps)

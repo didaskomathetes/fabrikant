@@ -266,7 +266,7 @@ def test_http_httperror_not_retried(mod, monkeypatch):
     assert len(calls) == 1
 
 
-# ---------------------------------------------------------------- main: Token-Request-Pfad
+# ---------------------------------------------------------------- main: token request path
 def _main_env(mod, monkeypatch, tmp_path):
     key = tmp_path / "key.pem"
     key.write_text("dummy")

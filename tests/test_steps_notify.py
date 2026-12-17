@@ -452,7 +452,7 @@ def test_alert_environment_title_bare_body_highlighted(monkeypatch: pytest.Monke
 
 
 def test_alert_title_sanitized(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Title: Whitespace kollabiert, Markdown/Klammern ersetzt, truncated."""
+    """Title: whitespace collapsed, markdown/brackets replaced, truncated."""
     fake = _FakeGitHub()
     _patch_gh(monkeypatch, fake)
     rec = _failed("r1", summary="line1\nline2 `code` [bracket] " + "x" * 120)

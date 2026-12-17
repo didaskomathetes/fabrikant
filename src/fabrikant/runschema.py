@@ -310,7 +310,7 @@ run_vars = Table(
     CheckConstraint(in_enum("type", VarType), name="type"),
 )
 
-# ---------------------------------------------------------------- Session-Log (ADR 0002 → ADR 0034 Nr. 7)
+# ---------------------------------------------------------------- Session-Log (ADR 0002 → ADR 0034 no. 7)
 run_events = Table(
     "run_events",
     metadata,
@@ -322,7 +322,7 @@ run_events = Table(
     Column("step_name", Text, nullable=False, server_default=""),
     Column("step_type", Text, nullable=False, server_default=""),
     Column("status", Text, nullable=False, server_default=""),
-    # Opake Fremd-Payload (redigierter JSON-Text), siehe Moduldoku.
+    # Opaque external payload (redacted JSON text), see the module doc.
     Column("data", Text, nullable=False, server_default="{}"),
     CheckConstraint("kind <> ''", name="kind_not_empty"),
 )

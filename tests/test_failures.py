@@ -213,7 +213,7 @@ def test_typed_errors_keep_their_base_types():
 @pytest.mark.parametrize(
     ("stderr", "kind"),
     [
-        # Real (4×): git fetch Netzfehler
+        # Real (4×): git fetch network error
         (
             "fatal: unable to access 'https://github.com/didaskomathetes/fabrikant.git/': "
             "Could not resolve host: github.com",
