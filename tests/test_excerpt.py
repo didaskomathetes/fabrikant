@@ -17,12 +17,12 @@ def test_crash_dump_survives_noisy_tail():
     out += ["Fatal Python error: Segmentation fault", "", "Current thread 0x1 (most recent call first):"]
     out += [f'  File "x.py", line {i}' for i in range(5)]
     out += [f"+ more{i}==2.0" for i in range(300)]
-    out += ["rot: src/app"]
+    out += ["red: src/app"]
     ex = failure_excerpt("\n".join(out), max_lines=60, tail=10)
     text = ex.render()
     assert "Fatal Python error: Segmentation fault" in text
     assert "Current thread 0x1 (most recent call first):" in text
-    assert ex.lines[-1] == "rot: src/app"
+    assert ex.lines[-1] == "red: src/app"
     assert ex.lines[0] == "… (298 Zeilen)"  # window starts BEFORE=2 lines before the marker
     assert text.endswith(f"[Auszug: {ex.total - ex.omitted} von {ex.total} Zeilen; voller Output im Run-Record]")
     assert len(ex.lines) - sum(line.startswith("… (") for line in ex.lines) == ex.total - ex.omitted
@@ -53,5 +53,5 @@ def test_excerpt_text_in_english(monkeypatch):
 
 
 def test_failure_reason_is_last_marker_line():
-    assert failure_reason("1 failed, 3 passed\n851 passed\nrot: src/a\n") == "rot: src/a"
+    assert failure_reason("1 failed, 3 passed\n851 passed\nred: src/a\n") == "red: src/a"
     assert failure_reason("all good\n10 passed") == ""

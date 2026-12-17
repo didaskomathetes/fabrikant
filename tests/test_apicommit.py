@@ -1,8 +1,8 @@
-"""apicommit: lokale Commits per Git-Data-API nachbauen (signiert), Weg je Projekt (`commit_via`).
+"""apicommit: recreate local commits via the Git Data API (signed), route per project (`commit_via`).
 
-`FakeGitHub` spielt die Git-Data-API gegen ein lokales Bare-Repo (= origin) nach: Blobs per
-`hash-object`, Trees per temporärem Index, Commits per `commit-tree` mit fester Bot-Identität.
-So prüfen die Tests echte Tree-SHAs, Modi, Löschungen und Merge-Parents.
+`FakeGitHub` replays the Git Data API against a local bare repo (= origin): blobs via
+`hash-object`, trees via a temporary index, commits via `commit-tree` with a fixed bot identity.
+So the tests check real tree SHAs, modes, deletions and merge parents.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def git(repo: Path, *args: str, env: dict | None = None, data: bytes | None = No
 
 
 class FakeGitHub:
-    """Git-Data-API auf einem Bare-Repo; zählt Calls, kann Tree-SHAs verfälschen."""
+    """Git Data API on a bare repo; counts calls, can corrupt tree SHAs."""
 
     def __init__(self, bare: Path, verified: bool = True):
         self.bare = bare
@@ -73,7 +73,7 @@ class FakeGitHub:
                 raise http_error(422)
             git(self.bare, "update-ref", ref, payload["sha"])
             return {}
-        raise AssertionError(f"unerwarteter Call {method} {path}")
+        raise AssertionError(f"unexpected call {method} {path}")
 
     def _tree(self, payload: dict) -> str:
         env = {"GIT_INDEX_FILE": str(self.bare / "fake-index")}
@@ -85,7 +85,7 @@ class FakeGitHub:
 
 @pytest.fixture
 def remote(tmp_path, monkeypatch):
-    """(Arbeits-Repo auf Branch `feat`, Bare-origin, FakeGitHub als gitops._gh_api)."""
+    """(working repo on branch `feat`, bare origin, FakeGitHub as gitops._gh_api)."""
     bare = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True)
     repo = tmp_path / "repo"
@@ -172,11 +172,11 @@ def test_push_new_branch_recreates_commits_with_identical_trees(remote):
     assert result.commits == 2 and result.verified
     assert git(bare, "log", "--format=%T", "main..feat").split() == local_trees
     assert git(bare, "log", "--format=%an|%B", "-1", "feat").startswith("bot[bot]|feat: exec + symlink\n\nbody line")
-    # Lokal auf die signierten Commits umgesetzt, Arbeitsbaum sauber.
+    # Reset locally onto the signed commits, working tree clean.
     assert git(repo, "rev-parse", "HEAD") == git(bare, "rev-parse", "feat") == result.sha
     assert git(repo, "status", "--porcelain") == ""
     assert ("POST", "/git/refs") in fake.calls
-    assert "push feat via API (2 Commit(s), signiert" in result.summary
+    assert "push feat via API (2 Commit(s), signed" in result.summary
 
 
 def test_push_existing_branch_only_sends_new_commits(remote):
@@ -211,7 +211,7 @@ def test_push_branch_at_base_without_new_commits_only_creates_ref(remote):
 
 
 def _diverge(repo: Path, bare: Path) -> None:
-    """Remote-`feat` bekommt einen Commit, den das Arbeits-Repo nicht hat."""
+    """Remote `feat` gets a commit that the working repo does not have."""
     commit(repo, "one", **{"a.txt": "1\n"})
     pusher(repo).push("feat")
     other = repo.parent / "other"
@@ -254,7 +254,7 @@ def test_push_maps_merge_parents(remote):
 
 
 def test_push_uses_branch_tip_not_head(remote):
-    """Wie `git push origin <branch>`: gepusht wird der lokale Branch, nicht HEAD."""
+    """Like `git push origin <branch>`: the local branch is pushed, not HEAD."""
     repo, bare, _ = remote
     commit(repo, "one", **{"a.txt": "1\n"})
     tip = git(repo, "rev-parse", "feat")
@@ -263,7 +263,7 @@ def test_push_uses_branch_tip_not_head(remote):
     result = pusher(repo).push("feat")
     assert result.commits == 1
     assert git(bare, "rev-parse", "feat^{tree}") == git(repo, "rev-parse", f"{tip}^{{tree}}")
-    assert git(repo, "rev-parse", "feat") == result.sha  # lokaler Branch auf signiertem Commit
+    assert git(repo, "rev-parse", "feat") == result.sha  # local branch on signed commit
     assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "other"
 
 
@@ -288,7 +288,7 @@ def test_push_reports_unverified_commits(remote):
     fake.verified = False
     commit(repo, "one", **{"a.txt": "1\n"})
     result = pusher(repo).push("feat")
-    assert not result.verified and "NICHT signiert" in result.summary
+    assert not result.verified and "NOT signed" in result.summary
 
 
 def test_ref_update_422_becomes_non_fast_forward(remote, monkeypatch):
@@ -314,7 +314,7 @@ def test_push_branch_git_mode_uses_git_push(remote):
     repo, bare, fake = remote
     commit(repo, "one", **{"a.txt": "1\n"})
     assert push_branch(repo, "feat") == "push feat"
-    assert git(bare, "log", "--format=%an", "-1", "feat") == "t"  # lokaler Autor, kein API-Call
+    assert git(bare, "log", "--format=%an", "-1", "feat") == "t"  # local author, no API call
     assert fake.calls == []
 
 
@@ -329,12 +329,12 @@ def test_push_branch_api_mode_via_project_setting(remote, monkeypatch):
     commit(repo, "one", **{"a.txt": "1\n"})
     with gitops.project_github({gitops.SPEC_COMMIT_VIA_KEY: "api"}):
         summary = push_branch(repo, "feat")
-    assert summary.startswith("push feat via API (1 Commit(s), signiert")
+    assert summary.startswith("push feat via API (1 Commit(s), signed")
     assert git(bare, "log", "--format=%an", "-1", "feat") == "bot[bot]"
 
 
 def test_push_branch_api_mode_gitlab_refused(remote, monkeypatch):
-    """`commit_via: api` ist GitHub-spezifisch; GitLab-Host → `HostingNotSupported` (ADR 0062)."""
+    """`commit_via: api` is GitHub-specific; GitLab host → `HostingNotSupported` (ADR 0062)."""
     repo, bare, _ = remote
     monkeypatch.setattr(
         apicommit.subprocess,
@@ -350,7 +350,7 @@ def test_push_branch_api_mode_gitlab_refused(remote, monkeypatch):
 
 
 def test_push_branch_api_mode_non_github_refused_without_credentials(remote, monkeypatch):
-    """Nicht-GitHub-Host → klare HostingNotSupported, auch ohne Token (kein Credential-Fehler)."""
+    """Non-GitHub host → clear HostingNotSupported, also without token (no credential error)."""
     repo, bare, _ = remote
     monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": "")
     monkeypatch.delenv("FABRIKANT_GITLAB_TOKEN", raising=False)
@@ -367,7 +367,7 @@ def test_push_branch_api_mode_non_github_refused_without_credentials(remote, mon
 
 
 def test_push_branch_api_mode_spec_hosting_gitlab_refused(remote):
-    """Nackter owner/name-Slug + Spec `hosting: gitlab` → HostingNotSupported (nicht als GitHub behandelt)."""
+    """Bare owner/name slug + spec `hosting: gitlab` → HostingNotSupported (not treated as GitHub)."""
     repo, _bare, _ = remote
     commit(repo, "one", **{"a.txt": "1\n"})
     with (
@@ -379,7 +379,7 @@ def test_push_branch_api_mode_spec_hosting_gitlab_refused(remote):
 
 
 def _remote_url_override(real_run, url):
-    """`git remote get-url origin` → GitHub-URL (origin ist im Test ein lokales Bare-Repo)."""
+    """`git remote get-url origin` → GitHub URL (origin is a local bare repo in the test)."""
 
     def run(cmd, *args, **kwargs):
         if cmd[-3:] == ["remote", "get-url", "origin"]:
@@ -422,17 +422,17 @@ def test_cli_pushes_current_branch(remote, monkeypatch, capsys):
 
 
 def test_cli_maps_errors_to_exit_codes(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)  # kein Git-Repo
+    monkeypatch.chdir(tmp_path)  # no git repo
     assert apicommit.main([]) != 0
     assert "fabrikant push" in capsys.readouterr().err
 
 
-# ---------------------------------------------------------------- Projekt-Einstellung
+# ---------------------------------------------------------------- Project setting
 def test_commit_via_defaults_to_git_and_reads_env(monkeypatch):
     monkeypatch.delenv(gitops.COMMIT_VIA_VAR, raising=False)
     assert gitops.commit_via() == "git"
     monkeypatch.setenv(gitops.COMMIT_VIA_VAR, "api")
-    assert gitops.commit_via() == "api"  # Subprozess eines api-Projekts (Agent-CLI)
+    assert gitops.commit_via() == "api"  # subprocess of an api project (agent CLI)
 
 
 def test_project_github_exports_commit_via_to_subprocesses(monkeypatch):
@@ -451,7 +451,7 @@ def test_spec_rejects_unknown_commit_via(value):
         _validate_spec({"name": "x", "root": "/tmp", "loops": {}, "commit_via": value}, check_root=False)
 
 
-# ---------------------------------------------------------------- Aufrufer
+# ---------------------------------------------------------------- Caller
 def test_git_step_pushes_via_push_branch(remote, monkeypatch):
     from fabrikant.steps import git as git_step
 
@@ -505,7 +505,7 @@ def test_push_retry_after_failed_local_sync_only_catches_up(remote, monkeypatch)
         pusher(repo).push("feat")
     monkeypatch.setattr(ApiPusher, "_sync_local", real)
     fake.calls.clear()
-    result = pusher(repo).push("feat")  # Remote hat den signierten Commit, lokal noch der alte
+    result = pusher(repo).push("feat")  # remote has the signed commit, locally still the old one
     assert result.sha == git(bare, "rev-parse", "feat") == git(repo, "rev-parse", "feat")
     assert not [c for c in fake.calls if c[0] == "POST"]
 
@@ -516,7 +516,7 @@ def test_sync_local_resets_branch_checked_out_in_other_worktree(remote, tmp_path
     other = tmp_path / "other"
     git(repo, "checkout", "-q", "main")
     git(repo, "worktree", "add", "-q", str(other), "feat")
-    result = pusher(repo).push("feat")  # repo selbst steht auf main, feat liegt in `other`
+    result = pusher(repo).push("feat")  # repo itself is on main, feat is in `other`
     assert git(other, "rev-parse", "HEAD") == result.sha
     assert git(other, "status", "--porcelain") == ""
 

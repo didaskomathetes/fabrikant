@@ -84,7 +84,7 @@ class Change:
 def parse_diff_tree(raw: str) -> list[Change]:
     """`git diff-tree -r --raw -z --no-renames` → Changes.
 
-    Format per entry: `:<old-mode> <new-mode> <old-sha> <new-sha> <status>\\0<pfad>\\0`."""
+    Format per entry: `:<old-mode> <new-mode> <old-sha> <new-sha> <status>\\0<path>\\0`."""
     parts = raw.split("\0")
     changes: list[Change] = []
     for meta, path in zip(parts[0::2], parts[1::2], strict=False):
@@ -137,7 +137,7 @@ class PushResult:
 
     @property
     def summary(self) -> str:
-        sig = "signiert" if self.verified else "NICHT signiert"
+        sig = "signed" if self.verified else "NOT signed"
         return f"push {self.branch} via API ({self.commits} Commit(s), {sig}, {self.sha[:7]})"
 
 

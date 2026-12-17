@@ -119,7 +119,7 @@ def _check_vars(spec_vars) -> list[str]:
 
 
 def find_template(name: str, spec_path: Path | None) -> Path | None:
-    """Template-Datei suchen: `<spec-ordner>/templates`, `FABRIKANT_DATA/templates`, mitgelieferte."""
+    """Find the template file: `<spec dir>/templates`, `FABRIKANT_DATA/templates`, the bundled ones."""
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         return None
     dirs = [config.USER_TEMPLATES_DIR, config.TEMPLATES_DIR]
@@ -155,7 +155,7 @@ def load_template(name: str, spec_path: Path | None = None) -> dict:
 
 
 def _insert_steps(steps: list, insert, where: str) -> list:
-    """`insert: [{after: <step>, steps: [...]}]` — Zusatz-Steps hinter benannte Template-Steps."""
+    """`insert: [{after: <step>, steps: [...]}]` — extra steps after named template steps."""
     if not isinstance(insert, list):
         raise ValueError(t("spec_expand.insert_must_be_a_list", where=where))
     steps = list(steps)

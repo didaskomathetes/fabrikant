@@ -1,4 +1,4 @@
-"""ADR 0020: Loops mit `worktree: false` — kein Slot, Scratch-Workdir."""
+"""ADR 0020: loops with `worktree: false` — no slot, scratch workdir."""
 
 from __future__ import annotations
 
@@ -57,11 +57,11 @@ def test_claim_worktree_loop_uses_project_slot(projects_dir, tmp_path):
 def test_claim_lock_free_loop_has_own_scope_and_no_slot(projects_dir, tmp_path, monkeypatch):
     _write_spec(projects_dir, tmp_path, "lf_own", _LOOPS)
     monkeypatch.setattr(runs, "max_parallel_for", lambda _p: 1)
-    build = runs.claim_run("lf_own", "build")  # belegt den einzigen Slot
+    build = runs.claim_run("lf_own", "build")  # occupies the only slot
     assert build is not None
     triage = runs.claim_run("lf_own", "triage")
     assert triage is not None and triage.scope == "lf_own::triage" and not triage.uses_slot
-    assert runs.claim_run("lf_own", "triage") is None  # nie doppelt: Dedup pro Loop
+    assert runs.claim_run("lf_own", "triage") is None  # never twice: dedup per loop
     triage.release()
     build.release()
 
@@ -72,7 +72,7 @@ def test_lock_key_unknown_falls_back_to_project_scope(projects_dir, tmp_path, pr
     assert runs.lock_key(project, loop) == project
 
 
-# ---------------------------------------------------------------- Spec-Validierung
+# ---------------------------------------------------------------- spec validation
 def _spec(tmp_path, loop: dict) -> dict:
     return {"name": "v", "root": str(tmp_path), "loops": {"l": loop}}
 
@@ -90,7 +90,7 @@ def test_validate_worktree_false_rejects_worktree_steps(tmp_path, step_type):
 
 @pytest.mark.parametrize("step_type", config.WORKTREE_STEP_TYPES)
 def test_validate_worktree_false_rejects_nested_verify_checks(tmp_path, step_type):
-    """verify dispatcht seine Checks selbst — auch verschachtelt (verify in verify) geprüft."""
+    """verify dispatches its checks itself — nested checks too (verify in verify) are checked."""
     inner = {"type": "verify", "checks": [{"type": step_type}]}
     loop = {"worktree": False, "steps": [{"type": "verify", "checks": [{"type": "shell", "cmd": "true"}, inner]}]}
     with pytest.raises(ValueError, match=f"need the worktree \\({step_type}\\)"):
@@ -110,7 +110,7 @@ def test_validate_worktree_must_be_bool(tmp_path):
 # ---------------------------------------------------------------- Engine
 def test_lock_free_run_uses_scratch_dir(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
     def _no_worktree(*a, **k):
-        raise AssertionError("worktree: false darf den Projekt-Worktree nicht anfassen")
+        raise AssertionError("worktree: false must not touch the project worktree")
 
     monkeypatch.setattr(engine, "ensure_worktree", _no_worktree)
     monkeypatch.setattr(engine, "_worktree_sync_check", _no_worktree)
@@ -119,8 +119,8 @@ def test_lock_free_run_uses_scratch_dir(runs_dir, projects_dir, scratch_dir, tmp
     assert rec["status"] == "pass"
     log = (runs_dir / "lf_run" / f"{rec['id']}.log").read_text()
     assert f"workdir: {scratch_dir / rec['id']}" in log
-    assert f"(cwd={scratch_dir / rec['id']}," in log  # Shell-Step lief in der Scratch-Workdir
-    assert not (scratch_dir / rec["id"]).exists()  # am Run-Ende aufgeräumt
+    assert f"(cwd={scratch_dir / rec['id']}," in log  # shell step ran in the scratch workdir
+    assert not (scratch_dir / rec["id"]).exists()  # cleaned up at run end
 
 
 def test_lock_free_run_starts_with_empty_scratch_dir(runs_dir, projects_dir, scratch_dir, tmp_path):
@@ -137,7 +137,7 @@ def test_lock_free_run_starts_with_empty_scratch_dir(runs_dir, projects_dir, scr
 
 
 def test_safe_run_lock_free_loop_runs_while_project_busy(projects_dir, tmp_path, monkeypatch):
-    """Kern von ADR 0020: belegte Slots blockieren worktree-freie Loops nicht."""
+    """Core of ADR 0020: occupied slots do not block worktree-free loops."""
     _write_spec(projects_dir, tmp_path, "lf_busy", _LOOPS)
     monkeypatch.setattr(runs, "max_parallel_for", lambda _p: 1)
     ran: list[str] = []
@@ -148,14 +148,14 @@ def test_safe_run_lock_free_loop_runs_while_project_busy(projects_dir, tmp_path,
         done.set()
 
     monkeypatch.setattr(engine, "run_loop", fake_run_loop)
-    busy = runs.claim_run("lf_busy", "build")  # simuliert einen laufenden develop-Run
+    busy = runs.claim_run("lf_busy", "build")  # simulates a running develop run
     assert busy is not None
     try:
         engine._safe_run("lf_busy", "triage", "cron")
-        assert done.wait(5), "worktree-freier Loop lief nicht trotz belegtem Slot"
+        assert done.wait(5), "worktree-free loop did not run despite an occupied slot"
         done.clear()
         engine._safe_run("lf_busy", "build", "cron")
-        assert not done.wait(0.3), "Worktree-Loop darf bei belegtem Slot nicht laufen"
+        assert not done.wait(0.3), "worktree loop must not run with an occupied slot"
     finally:
         busy.release()
     assert ran == ["triage"]
@@ -174,7 +174,7 @@ def test_lock_key_matches_loop_definition():
 
 def test_run_loop_matching_scope_keeps_mode(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
     _write_spec(projects_dir, tmp_path, "lf_match", _LOOPS)
-    monkeypatch.setattr(engine, "ensure_worktree", lambda *a, **k: pytest.fail("kein Worktree erwartet"))
+    monkeypatch.setattr(engine, "ensure_worktree", lambda *a, **k: pytest.fail("no worktree expected"))
     rec = engine.run_loop("lf_match", "triage", held_scope="lf_match::triage")
     assert rec["status"] == "pass"
     log = (runs_dir / "lf_match" / f"{rec['id']}.log").read_text()
@@ -182,9 +182,9 @@ def test_run_loop_matching_scope_keeps_mode(runs_dir, projects_dir, scratch_dir,
 
 
 def test_run_loop_scope_mismatch_follows_current_spec(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
-    """Claim hielt den Projekt-Scope, der Loop ist inzwischen worktree-frei → Scratch, Notiz im Log."""
+    """The claim held the project scope, the loop is meanwhile worktree-free → scratch, note in the log."""
     _write_spec(projects_dir, tmp_path, "lf_toctou", _LOOPS)
-    monkeypatch.setattr(engine, "ensure_worktree", lambda *a, **k: pytest.fail("kein Worktree erwartet"))
+    monkeypatch.setattr(engine, "ensure_worktree", lambda *a, **k: pytest.fail("no worktree expected"))
     rec = engine.run_loop("lf_toctou", "triage", held_scope="lf_toctou")
     assert rec["status"] == "pass"
     log = (runs_dir / "lf_toctou" / f"{rec['id']}.log").read_text()
@@ -214,7 +214,7 @@ def test_cleanup_scratch_failure_is_logged_not_raised(scratch_dir, monkeypatch):
 
     monkeypatch.setattr(engine.shutil, "rmtree", boom)
     engine._cleanup_scratch("r1", msgs.append)
-    assert len(msgs) == 1 and "Scratch-Cleanup fehlgeschlagen" in msgs[0] and "denied" in msgs[0]
+    assert len(msgs) == 1 and "Scratch cleanup failed" in msgs[0] and "denied" in msgs[0]
 
 
 def test_run_survives_failing_scratch_cleanup(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
@@ -227,9 +227,9 @@ def test_run_survives_failing_scratch_cleanup(runs_dir, projects_dir, scratch_di
     rec = engine.run_loop("lf_clean", "triage")
     assert rec["status"] == "pass"
     stored = json.dumps(stored_run(rec["id"], "lf_clean"))
-    assert "Scratch-Cleanup fehlgeschlagen" in stored and "busy" in stored
+    assert "Scratch cleanup failed" in stored and "busy" in stored
     log = (runs_dir / "lf_clean" / f"{rec['id']}.log").read_text()
-    assert "Scratch-Cleanup fehlgeschlagen" in log and "busy" in log
+    assert "Scratch cleanup failed" in log and "busy" in log
 
 
 def test_startup_cleanup_failure_is_nonfatal(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
@@ -246,11 +246,11 @@ def test_startup_cleanup_failure_is_nonfatal(runs_dir, projects_dir, scratch_dir
     rec = engine.run_loop("lf_startup_clean", "triage", run_id=run_id)
 
     assert rec["status"] == "pass"
-    assert "Scratch-Cleanup fehlgeschlagen" in rec["scratch_cleanup_error"]
+    assert "Scratch cleanup failed" in rec["scratch_cleanup_error"]
     stored = json.dumps(stored_run(run_id, "lf_startup_clean"))
-    assert "Scratch-Cleanup fehlgeschlagen" in stored and "busy" in stored
+    assert "Scratch cleanup failed" in stored and "busy" in stored
     log = (runs_dir / "lf_startup_clean" / f"{run_id}.log").read_text()
-    assert "Scratch-Cleanup fehlgeschlagen" in log and "busy" in log
+    assert "Scratch cleanup failed" in log and "busy" in log
 
 
 def test_paused_run_cleans_scratch_dir(runs_dir, projects_dir, scratch_dir, tmp_path, monkeypatch):
@@ -282,18 +282,18 @@ def test_paused_run_records_scratch_cleanup_failure(runs_dir, projects_dir, scra
     rec = engine.run_loop("lf_paused_error", "triage")
 
     assert rec["status"] == "needs_approval"
-    assert "Scratch-Cleanup fehlgeschlagen" in rec["scratch_cleanup_error"]
+    assert "Scratch cleanup failed" in rec["scratch_cleanup_error"]
     stored = json.dumps(stored_run(rec["id"], "lf_paused_error"))
-    assert "Scratch-Cleanup fehlgeschlagen" in stored
+    assert "Scratch cleanup failed" in stored
 
 
-# ---------------------------------------------------------------- Prioritäts-Queue pro Scope
+# ---------------------------------------------------------------- priority queue per scope
 def test_priority_waiter_is_per_scope(projects_dir, tmp_path):
     _write_spec(projects_dir, tmp_path, "lf_prio", _LOOPS)
     runs.mark_priority_waiter("lf_prio::triage", +1)
     try:
-        assert runs.claim_run("lf_prio", "triage") is None  # Vorrang-Warter auf dem Loop-Scope
-        build = runs.claim_run("lf_prio", "build")  # Projekt-Scope unberührt
+        assert runs.claim_run("lf_prio", "triage") is None  # priority waiter on the loop scope
+        build = runs.claim_run("lf_prio", "build")  # project scope untouched
         assert build is not None
         build.release()
     finally:
@@ -302,7 +302,7 @@ def test_priority_waiter_is_per_scope(projects_dir, tmp_path):
 
 @pytest.mark.parametrize("name,loop", [("a::b", "c"), ("a", "b::c")])
 def test_validate_rejects_lock_key_separator_in_names(tmp_path, name, loop):
-    """Sonst könnten "a::b"+"c" und "a"+"b::c" denselben Lock-Schlüssel teilen."""
+    """Otherwise "a::b"+"c" and "a"+"b::c" could share the same lock key."""
     spec = {"name": name, "root": str(tmp_path), "loops": {loop: {"steps": [{"type": "shell", "cmd": "true"}]}}}
     with pytest.raises(ValueError, match="Lock-Schlüssel"):
         _validate_spec(spec)

@@ -31,7 +31,7 @@ def test_failed_step_usage_lands_in_step_done_event(runs_dir, projects_dir, tmp_
         "_dispatch_step",
         lambda ctx, step, emit: {
             "ok": False,
-            "summary": "kaputt",
+            "summary": "broken",
             "usage": USAGE,
             "failure_kind": "outcome",
         },
@@ -40,10 +40,10 @@ def test_failed_step_usage_lands_in_step_done_event(runs_dir, projects_dir, tmp_
     rec = run_loop("fail_usage", "s")
     assert rec["status"] == "fail"
     assert rec["steps"][0]["status"] == "fail"
-    # Das Step-Record behält das Usage ebenfalls (Tracing-Baustein).
+    # The step record also keeps the usage (tracing building block).
     assert rec["steps"][0]["usage"] == USAGE
 
-    # Das step_done-Event des fehlgeschlagenen Steps trägt das Usage.
+    # The step_done event of the failed step carries the usage.
     [event] = [
         e
         for e in sessionlog.session_log_dump(rec["id"])["events"]

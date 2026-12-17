@@ -1,5 +1,5 @@
-# ruff: noqa: F811  (Fixtures aus test_server_api werden importiert und als Argumente genutzt)
-"""OIDC-Login (ADR 0046): Fake-IdP mit signierten Test-Tokens, Rollen-Mapping, HTTP-Flow."""
+# ruff: noqa: F811  (fixtures from test_server_api are imported and used as arguments)
+"""OIDC login (ADR 0046): fake IdP with signed test tokens, role mapping, HTTP flow."""
 
 from __future__ import annotations
 
@@ -35,10 +35,11 @@ def _b64(n: int) -> str:
 
 
 class FakeIdP:
-    """Minimaler IdP: Discovery, JWKS, Token-Endpoint (mit PKCE-Prüfung). Tokens per ``claims``/``key`` steuerbar."""
+    """Minimal IdP: discovery, JWKS, token endpoint (with PKCE check).
+    Tokens are controllable via ``claims``/``key``."""
 
     def __init__(self):
-        self.claims: dict = {}  # Overrides/Ergänzungen der ID-Token-Claims; Wert None → Claim entfernen
+        self.claims: dict = {}  # overrides/additions to the ID token claims; value None → remove the claim
         self.key = _KEY
         self.drop_id_token = False
         self.codes: dict[str, dict] = {}  # code → {challenge, nonce}
@@ -84,7 +85,7 @@ class FakeIdP:
         }
 
     def authorize(self, url: str) -> tuple[str, str]:
-        """Simuliert den Browser-Besuch der Authorize-URL; liefert ``(code, state)``."""
+        """Simulates the browser visit to the authorize URL; returns ``(code, state)``."""
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
         assert q["response_type"] == "code" and q["code_challenge_method"] == "S256"
         code = f"code-{len(self.codes)}"
@@ -139,7 +140,7 @@ def idp(monkeypatch):
 
 
 def _start(idp: FakeIdP) -> tuple[oidc.OidcConfig, str, str]:
-    """Login beginnen und beim Fake-IdP autorisieren; liefert ``(cfg, code, state)``."""
+    """Start the login and authorize at the fake IdP; returns ``(cfg, code, state)``."""
     cfg = oidc.OidcConfig.from_env()
     code, state = idp.authorize(oidc.begin_login(cfg).url)
     return cfg, code, state
@@ -150,7 +151,7 @@ def _login(idp: FakeIdP) -> tuple[str, str]:
     return oidc.complete_login(cfg, code, state, state)
 
 
-# ---------------------------------------------------------------- Konfiguration
+# ---------------------------------------------------------------- configuration
 def test_parse_role_map():
     assert oidc.parse_role_map(" a=admin, b = viewer ,") == {"a": "admin", "b": "viewer"}
     assert oidc.parse_role_map("grp=with=eq=operator") == {"grp=with=eq": "operator"}
@@ -184,7 +185,7 @@ def test_config_requires_https_for_remote_issuer(idp, monkeypatch):
 def test_auth_mode_oidc_accepted(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AUTH", "oidc")
     assert auth.mode() == auth.MODE_OIDC
-    auth.check_bind("0.0.0.0")  # oidc ist Auth → Nicht-Loopback-Bind erlaubt
+    auth.check_bind("0.0.0.0")  # oidc is auth → non-loopback bind allowed
 
 
 def test_missing_extra_gives_clear_error(monkeypatch):
@@ -202,7 +203,7 @@ def test_missing_extra_gives_clear_error(monkeypatch):
         oidc.check_ready()
 
 
-# ---------------------------------------------------------------- Login-Ablauf
+# ---------------------------------------------------------------- login flow
 def test_happy_path_maps_role(idp):
     assert _login(idp) == ("anna", "operator")
 
@@ -309,11 +310,11 @@ def test_unknown_state_rejected(idp):
 
 @pytest.mark.parametrize("browser_state", [None, "", "other-browser"])
 def test_state_from_other_browser_rejected(idp, browser_state):
-    """Login-CSRF: code+state eines fremden Login-Versuchs ohne passendes State-Cookie."""
+    """Login CSRF: code+state of a foreign login attempt without a matching state cookie."""
     cfg, code, state = _start(idp)
     with pytest.raises(oidc.OidcError, match="Browser"):
         oidc.complete_login(cfg, code, state, browser_state)
-    # Fehlversuch verbraucht den Login-Versuch nicht; der richtige Browser kann ihn abschließen
+    # a failed attempt does not consume the login attempt; the right browser can complete it
     assert oidc.complete_login(cfg, code, state, state) == ("anna", "operator")
 
 
@@ -343,7 +344,7 @@ def test_pending_limit(idp, monkeypatch):
 
 def test_bad_code_surfaces_idp_error(idp):
     cfg, _, state = _start(idp)
-    with pytest.raises(oidc.OidcError, match="fehlgeschlagen"):
+    with pytest.raises(oidc.OidcError, match="failed"):
         oidc.complete_login(cfg, "bogus", state, state)
 
 
@@ -355,7 +356,7 @@ def test_discovery_issuer_mismatch(idp):
 
 def test_discovery_unreachable(idp, monkeypatch):
     monkeypatch.setenv("FABRIKANT_OIDC_ISSUER", "http://127.0.0.1:1")
-    with pytest.raises(oidc.OidcError, match="fehlgeschlagen"):
+    with pytest.raises(oidc.OidcError, match="failed"):
         oidc.begin_login(oidc.OidcConfig.from_env())
 
 
@@ -407,9 +408,9 @@ def _callback(url, idp, *, with_state_cookie=True, **claims):
 
 
 def _session_cookie(headers) -> str:
-    """Session-Cookie aus den (ggf. mehreren) Set-Cookie-Headern der Callback-Antwort."""
+    """Session cookie from the (possibly several) Set-Cookie headers of the callback response."""
     cookies = [c.split(";")[0] for c in headers.get_all("Set-Cookie")]
-    assert f"{oidc.STATE_COOKIE}=" in cookies  # State-Cookie wird gelöscht
+    assert f"{oidc.STATE_COOKIE}=" in cookies  # state cookie is being deleted
     return next(c for c in cookies if c.startswith(auth.COOKIE_NAME + "="))
 
 
@@ -421,7 +422,7 @@ def test_http_flow_creates_session_with_role(oidc_url, idp):
     session = json.loads(body)
     assert (session["mode"], session["user"], session["role"]) == ("oidc", "anna", "admin")
     assert session["csrf"]
-    # Rolle gilt auch für geschützte Routes; ohne Cookie 401
+    # the role also applies to protected routes; without a cookie 401
     assert _req(oidc_url + "/api/projects", headers={"Cookie": cookie})[0] == 200
     assert _req(oidc_url + "/api/projects")[0] == 401
 
@@ -446,7 +447,7 @@ def test_http_invalid_token_gets_401(oidc_url, idp):
 
 
 def test_http_callback_without_state_cookie_rejected(oidc_url, idp):
-    """Login-CSRF: Callback in einem Browser, der den Login nicht begonnen hat → keine Session."""
+    """Login CSRF: callback in a browser that did not start the login → no session."""
     status, body, headers = _callback(oidc_url, idp, with_state_cookie=False)
     assert status == 401 and "Browser" in json.loads(body)["error"]
     assert "Set-Cookie" not in headers
@@ -469,8 +470,8 @@ def test_oidc_routes_inactive_in_other_modes(fabrikant_url, idp, monkeypatch):
 
 
 def test_oidc_session_survives_local_user_store_changes(idp):
-    """OIDC-Sessions hängen nicht am lokalen Benutzer-Store (Rolle in der Session fixiert)."""
+    """OIDC sessions do not depend on the local user store (role is fixed in the session)."""
     sid, who = auth.create_session("anna", "operator")
     assert auth.session_principal(sid) == who
-    auth.drop_user_sessions("anna")  # lokale Operation darf OIDC-Session nicht beenden
+    auth.drop_user_sessions("anna")  # a local operation must not end an OIDC session
     assert auth.session_principal(sid) == who

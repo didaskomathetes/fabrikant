@@ -31,12 +31,16 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
 | `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
+| `cancel <run_id> [--project <PROJECT>] [--note <NOTE>]` | Record a cancel request for a run (the running server acts on it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>] [--sessionlog <PATH>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
 | `retry-backfill` | Create retry chains for triggers whose runs all failed (one-off, idempotent, ADR 0036) |
 | `pause <project> [<loop>] [--until <ISO>]` | Pause triggers (manual runs stay allowed) |
 | `resume <project> [<loop>]` | Resume project/loop |
 | `disable <project> [<loop>] [--until <ISO>]` | Block triggers AND manual runs |
 | `user add\|passwd\|role <name> [viewer\|operator\|admin] [--password-stdin]` | Manage users (FABRIKANT_AUTH=local, ADR 0030) |
+| `token create <user> [--name <NAME>] [--expires-days <DAYS>]` | Create a token for a user; prints its secret once |
+| `token list [<user>]` | List tokens (never their secrets) |
+| `token revoke <id>` | Revoke a token; a client using it is refused from its next call |
 | `chat <message>...` | Send a chat command or question to the copilot |
 | `alert [<test>] [--project <PROJECT>]` | Send a test message to the alert channels |
 | `agent-env` | Print the scrubbed agent env as KEY=VALUE (ADR 0050, for opencode-serve) |
@@ -79,6 +83,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `memory` | `--status <STATUS>` | list: active (default), expired or all |
 | `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
 | `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |
+| `cancel` | `--note <NOTE>` | Optional note for the audit (persisted with the cancel request) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
 | `migrate-runs` | `--sessionlog <PATH>` | Legacy session log file to import (default: $FABRIKANT_HOME/sessionlog.db) |
@@ -86,6 +91,9 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `disable` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
 | `user` | `viewer\|operator\|admin` | Role of the user (add: default viewer) |
 | `user` | `--password-stdin` | Read the password from stdin (automation) |
+| `token create` | `--name <NAME>` | Label, e.g. the client or machine it is for |
+| `token create` | `--expires-days <DAYS>` | Expire after this many days (default: never) |
+| `token list` | `<user>` | Only this user's tokens (default: every user's) |
 | `fetch` | `<url>` | URL to fetch (requires auto-approval) |
 | `fetch` | `--approved-domains <APPROVED_DOMAINS>` | Comma-separated domains (auto-approval) |
 | `fetch` | `--approved-urls <APPROVED_URLS>` | Comma-separated exact URLs (auto-approval) |

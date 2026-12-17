@@ -30,7 +30,7 @@ FAILURE_MARKERS = re.compile(
     r"|^=+ .*(?:FAILURES|ERRORS|short test summary).* =+$"
     r"|Fatal Python error"
     r"|^Traceback \(most recent call last\)"
-    r"|^rot: "  # verdict of scripts/ci-matrix-pytest.py
+    r"|^red: "  # verdict of scripts/ci-matrix-pytest.py
     r"|^error(?:\[\w+\])?:"  # uv, ruff, compilers
     r"|\b\d+ (?:failed|errors?)\b",  # pytest summary with failures
 )

@@ -1,16 +1,16 @@
-"""Git-Worktrees + GitHub-API + generischer HTTP-POST (fetch, worktree, Token, REST)."""
+"""Git worktrees + GitHub API + generic HTTP POST (fetch, worktree, token, REST)."""
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -59,6 +59,7 @@ DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detach
 ORIGIN = "origin"  # the remote every worktree fetches from and pushes to
 # `ls-remote --exit-code`: 0 = ref found, 2 = no matching ref (anything else is a failure)
 LS_REMOTE_OK_CODES = (0, 2)
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -112,12 +113,12 @@ def project_github(spec: dict | None) -> Iterator[None]:
 
 
 def token_env_file() -> Path:
-    """Aktuelle Token-Datei: Projekt-Override → FABRIKANT_ENV_FILE → Default."""
+    """Current token file: project override → FABRIKANT_ENV_FILE → default."""
     return _current().env_file or Path(os.environ.get(ENV_FILE_VAR, DEFAULT_ENV_FILE))
 
 
 def commit_via() -> str:
-    """Commit-Weg: Projekt (`commit_via`) → Env FABRIKANT_COMMIT_VIA (Subprozesse) → `git`."""
+    """Commit path: project (`commit_via`) → env FABRIKANT_COMMIT_VIA (subprocesses) → `git`."""
     return _current().commit_via or os.environ.get(COMMIT_VIA_VAR, "").strip() or COMMIT_VIA_GIT
 
 
@@ -143,7 +144,7 @@ def token_overrides() -> dict[str, str]:
     if dev:
         overrides[GH_CLI_TOKEN_VAR] = overrides[GH_TOKEN_ENV["dev"]] = dev
     else:
-        print(t("gitops.fabrikant_warning_missing_in", v1=GH_TOKEN_ENV["dev"], v2=token_env_file()), file=sys.stderr)
+        _logger.warning("%s", t("gitops.fabrikant_warning_missing_in", v1=GH_TOKEN_ENV["dev"], v2=token_env_file()))
     return overrides
 
 
@@ -262,10 +263,10 @@ def _git_remote(repo_root: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -
     token = _gh_token_safe()
     token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
     if token_env is None:
-        raise GitError(f"git {verb} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+        raise GitError(f"git {verb} failed: {_redact(p.stderr.strip())}", p.stderr)
     p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
     if p2.returncode not in ok_codes:
-        raise GitError(f"git {verb} (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+        raise GitError(f"git {verb} (token) failed: {_redact(p2.stderr.strip())}", p2.stderr)
     return p2
 
 
@@ -318,7 +319,7 @@ def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
         env=hardened_git_env(),
     )
     if p.returncode != 0:
-        raise GitError(f"git update-ref -d fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+        raise GitError(f"git update-ref -d failed: {_redact(p.stderr.strip())}", p.stderr)
     return False
 
 
@@ -410,7 +411,7 @@ def ensure_worktree(spec: dict, run_id: str) -> Path:
             )
         if p.returncode != 0:
             output = p.stderr.strip() or p.stdout.strip()
-            raise GitError(f"worktree add fehlgeschlagen: {_redact(output)}", output)
+            raise GitError(f"worktree add failed: {_redact(output)}", output)
     sub = repo.get("subpath")
     base = wt / sub if sub else wt
     if not base.is_dir():
@@ -881,7 +882,7 @@ def _gh_dependencies(repo: str, number: int | str, token: str, kind: str = "bloc
 
 
 def _gh_diff(repo: str, pr_number: int, token: str) -> str:
-    """PR-Diff als Text (Accept: application/vnd.github.diff)."""
+    """PR diff as text (Accept: application/vnd.github.diff)."""
     req = urllib.request.Request(
         f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
         method="GET",

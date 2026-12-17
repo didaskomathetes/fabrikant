@@ -96,7 +96,7 @@ _WHEN_REL_UNITS = {
 _WHEN_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 
 
-# ---------------------------------------------------------------- Cron-Ausblick
+# ---------------------------------------------------------------- Cron outlook
 
 next_cron_times = cron.next_times
 
@@ -123,7 +123,7 @@ def parse_when(raw: object, now: datetime | None = None) -> datetime:
     now = now or datetime.now()
     text = str(raw or "").strip()
     if not text:
-        raise ValueError("leere Zeitangabe — z. B. 15:05, in 10 min, 2026-11-06T09:00")
+        raise ValueError(t("schedule.empty_time"))
 
     m = _WHEN_TIME_RE.match(text)
     if m:
@@ -204,7 +204,7 @@ def _valid_project_loop(project: str, loop: str) -> None:
     if not spec or spec.get("_error"):
         raise NotFoundError(t("schedule.unknown_project", project=project))
     if loop not in (spec.get("loops") or {}):
-        raise NotFoundError(f"unbekannter Loop: {project}/{loop}")
+        raise NotFoundError(f"unknown loop: {project}/{loop}")
 
 
 def add_onetime(project: str, loop: str, at: datetime, note: str = "") -> dict:

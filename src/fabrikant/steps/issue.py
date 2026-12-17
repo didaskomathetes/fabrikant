@@ -61,7 +61,7 @@ from ..hosting import Provider, get_provider
 from ..hosting.base import HostingRefused
 from ..i18n import t
 from ..runmodel import FailureKind, register_created_issues
-from .pr import _normalize_labels
+from .pr import normalize_labels
 
 ACTIONS = ("create", "edit", "label", "close", "list", "block")
 _NUMBERLESS = ("create", "list")  # actions without a required `number`
@@ -91,7 +91,7 @@ def _labels(value: object, ctx: Mapping[str, object]) -> list[str]:
         items = value
     else:
         items = [value]
-    return _normalize_labels(_substitute(str(i), ctx) for i in items)
+    return normalize_labels(_substitute(str(i), ctx) for i in items)
 
 
 def _fail(msg: str, failure: Failure | None = None) -> dict:
@@ -291,7 +291,7 @@ def _move_dependents(provider: Provider, repo: str, number: str, original) -> li
 
 
 def _issue_line(it) -> str:
-    """Kompakte Prompt-Zeile: `#N [labels] Titel — Body-Auszug` (einzeilig)."""
+    """Compact prompt line: `#N [labels] title — body excerpt` (single line)."""
     labels = ", ".join(it.labels)
     body = " ".join(it.body.split())[:LIST_BODY_CHARS]
     line = f"#{it.number}" + (f" [{labels}]" if labels else "") + f" {it.title}"

@@ -79,7 +79,7 @@ class TokenCounts:
 
     @classmethod
     def from_usage(cls, u: Any) -> TokenCounts:
-        """Step-Usage-Form → TokenCounts; fehlende/malformierte Felder → 0."""
+        """Step usage form → TokenCounts; missing/malformed fields → 0."""
         if not isinstance(u, Mapping):
             return cls()
         return cls(
@@ -109,6 +109,6 @@ class TokenCounts:
         }
 
     def summary(self) -> str:
-        """Log-Zeile, z. B. ``1.30M in (1.28M cached) / 10.1k out tokens``."""
+        """Log line, e.g. ``1.30M in (1.28M cached) / 10.1k out tokens``."""
         cached = f" ({compact(self.cache_read)} cached)" if self.cache_read else ""
         return f"{compact(self.input)} in{cached} / {compact(self.output)} out tokens"

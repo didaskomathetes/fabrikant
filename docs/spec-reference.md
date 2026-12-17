@@ -128,7 +128,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `max_tokens` | → `numeric` | optional | llm: max completion tokens (integer >= 1). |
 | `provider` | string | optional | llm: LLM provider (named connection, ADR 0052). |
 | `schema` | object | optional | llm: JSON schema the response must match. |
-| `untrusted` | list of string | optional | llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, Leitprinzip 7). |
+| `untrusted` | list of string | optional | llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, guiding principle 7). |
 | `message` | string | optional | notify: message text (template allowed). |
 | `slack` | string / object | optional | notify: Slack webhook URL (string or {url: ...}). |
 | `webhooks` | list of object | optional | notify: generic webhook targets (Datadog, CloudWatch, ...). |
@@ -154,7 +154,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
 | `queue` | `auto` \| `always` \| `never` | optional | pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message. |
 | `delete_branch` | boolean | optional | pr_merge: delete the run's work branch on the host (and its local branch and tracking ref) after a confirmed merge, so a later feed starts from the base (default true; a failed deletion only warns). |
-| `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds (integer >= 0) to wait for the required checks on the head `update_branch` creates before merging (default 1800; 0 = don't wait, merge at once). A red required check or a push by someone else fails the step. |
+| `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds (integer >= 0) to wait for the required checks on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). A required check that has not started yet counts as pending; a merge refused with HTTP 405 while required checks are in progress waits and retries within the timeout. A red required check or a push by someone else fails the step. |
 | `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
 | `remove_labels` | list of string | optional | issue: labels to remove. |
 | `inherit_labels` | list of string | optional | issue (create): whitelist of labels inherited from the referenced issue (e.g. priority). |

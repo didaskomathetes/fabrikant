@@ -188,17 +188,17 @@ BASE="main"
 while [ $# -gt 0 ]; do
   case "$1" in
     --pr)
-      [ $# -ge 2 ] || { echo "[sonar-scan] --pr erwartet eine PR-Nummer" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "[sonar-scan] --pr expects a PR number" >&2; exit 2; }
       CLI_PR="$2"; shift 2 ;;
     --post) POST="--post"; shift ;;
     --base)
-      [ $# -ge 2 ] || { echo "[sonar-scan] --base erwartet einen Branch-Namen" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "[sonar-scan] --base expects a branch name" >&2; exit 2; }
       BASE="$2"; shift 2 ;;
-    *) echo "[sonar-scan] unbekannte Option: $1" >&2; exit 2 ;;
+    *) echo "[sonar-scan] unknown option: $1" >&2; exit 2 ;;
   esac
 done
 if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
-  echo "[sonar-scan] --pr erwartet eine PR-Nummer (ist: $CLI_PR)" >&2
+  echo "[sonar-scan] --pr expects a PR number (got: $CLI_PR)" >&2
   exit 2
 fi
 

@@ -1,4 +1,4 @@
-"""Engine-Helfer: Record-Persist (Store-Write: Indentation + Redaction) und Abbruch-Status-Mapping."""
+"""Engine helpers: record persistence (store write: indentation + redaction) and abort-status mapping."""
 
 import pytest
 from helpers import stored_run
@@ -11,8 +11,8 @@ from fabrikant import engine
 def test_persist_redacts(runs_dir, monkeypatch):
     engine.STORE.create("p", "r2", {"id": "r2", "loop": "l", "status": "running", "note": "secret"})
 
-    # Redaction passiert im Store (runstore_sql.redact_run_record) — dort patchen, nicht in engine.
-    # In-place, wie der echte `redact_run_record` (der Return-Wert wird ignoriert).
+    # Redaction happens in the store (runstore_sql.redact_run_record) — patch there, not in engine.
+    # In place, like the real `redact_run_record` (the return value is ignored).
     def _fake_redact(r):
         r["note"] = "***"
 
@@ -27,8 +27,8 @@ def test_abort_status_mapping():
 
 @pytest.mark.parametrize("cmd", ["true", "false"])
 def test_run_reaped_before_final_write_keeps_reaper_outcome(runs_dir, projects_dir, monkeypatch, cmd):
-    """Reaper/Stale-Check beendet den Run vor dem finalen Write (running → error, Kette und
-    Alerts dort gebucht): die Engine überschreibt den Record nicht und bucht nichts doppelt."""
+    """Reaper/stale check finishes the run before the final write (running → error, chain and
+    alerts booked there): the engine does not overwrite the record and books nothing twice."""
     (projects_dir / "reaped.fabrikant.yaml").write_text(
         f"name: reaped\nroot: /tmp\nloops:\n  t:\n    steps:\n      - type: shell\n        cmd: '{cmd}'\n"
     )
@@ -51,19 +51,19 @@ def test_run_reaped_before_final_write_keeps_reaper_outcome(runs_dir, projects_d
 
 
 def test_fail_queued_record_leaves_started_run(runs_dir, monkeypatch):
-    """Race: queued gelesen, run_loop übernimmt den Platzhalter (running) vor dem Write — der
-    laufende Run wird nicht mit error überschrieben."""
+    """Race: read as queued, run_loop takes over the placeholder (running) before the write —
+    the running run is not overwritten with error."""
     engine.STORE.create("p", "r1", {"id": "r1", "loop": "l", "status": "running", "note": "live"})
     monkeypatch.setattr(engine, "get_run", lambda run_id, project: {"id": run_id, "status": "queued"})
-    engine._fail_queued_record("p", "r1", "Worker-Start fehlgeschlagen")
+    engine._fail_queued_record("p", "r1", "Worker start failed")
     assert stored_run("r1", "p")["status"] == "running"
 
 
 def test_dispatch_unknown_connection_fails_as_environment():
-    """Step mit unbekannter `connection:` → Environment-Fehler statt Crash (ADR 0052)."""
+    """Step with an unknown `connection:` → environment error instead of a crash (ADR 0052)."""
     from fabrikant.engine import _dispatch_step
     from fabrikant.failures import FailureKind
 
-    res = _dispatch_step({}, {"type": "agent", "connection": "gibt-es-nicht", "prompt": "x"}, lambda *_: None)
+    res = _dispatch_step({}, {"type": "agent", "connection": "does-not-exist", "prompt": "x"}, lambda *_: None)
     assert res["ok"] is False and "unbekannt" in res["summary"]
     assert res["failure_kind"] == FailureKind.ENVIRONMENT.value

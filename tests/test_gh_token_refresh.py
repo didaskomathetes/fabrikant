@@ -1,5 +1,5 @@
-"""scripts/gh-token-refresh.py (ADR 0010) — JWT-Struktur, Env-File-Write, Config-Checks,
-Token-Request-Pfad (gemockt), HTTP-Retry, Dateirechte."""
+"""scripts/gh-token-refresh.py (ADR 0010) — JWT structure, env-file write, config checks,
+token request path (mocked), HTTP retry, file permissions."""
 
 from __future__ import annotations
 
@@ -35,19 +35,19 @@ def test_b64url_no_padding(mod):
 
 @pytest.mark.parametrize("issuer", ["12345", "Iv23liAbCdEf0123"])
 def test_make_jwt_structure(mod, tmp_path, issuer):
-    """iss: numerische App-ID oder (von GitHub empfohlen) Client-ID — unverändert übernommen."""
+    """iss: numeric app ID or (GitHub-recommended) client ID — passed through unchanged."""
     key = tmp_path / "key.pem"
     subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
     jwt = mod._make_jwt(issuer, key)
     header_b64, payload_b64, sig_b64 = jwt.split(".")
     header = json.loads(base64.urlsafe_b64decode(_pad(header_b64)))
     payload = json.loads(base64.urlsafe_b64decode(_pad(payload_b64)))
-    assert header == {"alg": "RS256", "typ": "JWT"}  # GitHub akzeptiert nur RS256
+    assert header == {"alg": "RS256", "typ": "JWT"}  # GitHub accepts only RS256
     assert payload["iss"] == issuer
     now = int(time.time())
     assert payload["exp"] - payload["iat"] == mod.JWT_LIFETIME_S + mod.JWT_SKEW_S
-    assert payload["iat"] <= now - mod.JWT_SKEW_S + 2  # Skew in der Vergangenheit
-    assert len(base64.urlsafe_b64decode(_pad(sig_b64))) == 256  # RSA-2048-Signatur
+    assert payload["iat"] <= now - mod.JWT_SKEW_S + 2  # skew in the past
+    assert len(base64.urlsafe_b64decode(_pad(sig_b64))) == 256  # RSA-2048 signature
 
 
 def test_write_token_replaces_existing(mod, tmp_path):
@@ -74,29 +74,29 @@ def test_write_token_creates_file(mod, tmp_path):
 def test_main_missing_config_fails(mod, monkeypatch, tmp_path, capsys):
     for k in ("BUILDER_APP_ID", "BUILDER_APP_KEY_FILE", "BUILDER_INSTALLATION_ID"):
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setattr(mod, "FABRIKANT_HOME", tmp_path)  # echtes fabrikant.env nicht laden
+    monkeypatch.setattr(mod, "FABRIKANT_HOME", tmp_path)  # do not load the real fabrikant.env
     assert mod.main() == 1
-    assert "Config fehlt" in capsys.readouterr().err
+    assert "config missing" in capsys.readouterr().err
 
 
 def test_main_missing_key_file_fails(mod, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("BUILDER_APP_ID", "1")
-    monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(tmp_path / "kein.pem"))
+    monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(tmp_path / "missing.pem"))
     monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
     assert mod.main() == 1
-    assert "Key-Datei fehlt" in capsys.readouterr().err
+    assert "key file missing" in capsys.readouterr().err
 
 
-# ---------------------------------------------------------------- Dateirechte
+# ---------------------------------------------------------------- file permissions
 def test_write_token_sets_0600(mod, tmp_path):
-    """Env-File enthält den Token → nur Owner darf lesen (0600)."""
+    """The env file contains the token → only the owner may read it (0600)."""
     f = tmp_path / ".env"
     mod._write_token(f, "tok")
     assert (f.stat().st_mode & 0o777) == 0o600
 
 
 def test_write_token_tightens_existing_loose_file(mod, tmp_path):
-    """Vorhandene 0644-Datei wird beim Rewrite auf 0600 gezogen."""
+    """An existing 0644 file is tightened to 0600 on rewrite."""
     f = tmp_path / ".env"
     f.write_text("GITHUB_TOKEN=old\n")
     f.chmod(0o644)
@@ -106,7 +106,7 @@ def test_write_token_tightens_existing_loose_file(mod, tmp_path):
 
 # ------------------------------------------------- immutable .env (chattr +i)
 class _FakeAttrTools:
-    """Ersetzt `subprocess.run` für lsattr/chattr; protokolliert Aufrufe + os.replace in `events`."""
+    """Replaces `subprocess.run` for lsattr/chattr; logs calls + os.replace in `events`."""
 
     def __init__(self, immutable: bool, chattr_rc: dict[str, int] | None = None, lsattr_missing: bool = False):
         self.immutable = immutable
@@ -146,7 +146,7 @@ def attr_tools(mod, monkeypatch):
 
 
 def test_write_token_lifts_and_restores_immutable_flag(mod, tmp_path, attr_tools):
-    """Immutable .env (chattr +i): -i vor dem Rename, +i danach."""
+    """Immutable .env (chattr +i): -i before the rename, +i after."""
     f = tmp_path / ".env"
     f.write_text("GITHUB_REVIEWER_TOKEN=old\n")
     fake = attr_tools(immutable=True)
@@ -156,7 +156,7 @@ def test_write_token_lifts_and_restores_immutable_flag(mod, tmp_path, attr_tools
 
 
 def test_write_token_leaves_mutable_file_mutable(mod, tmp_path, attr_tools):
-    """Nicht-immutable Datei wird NICHT nachträglich +i gesetzt."""
+    """A non-immutable file is NOT made immutable afterwards."""
     f = tmp_path / ".env"
     f.write_text("GITHUB_TOKEN=old\n")
     fake = attr_tools(immutable=False)
@@ -171,7 +171,7 @@ def test_write_token_new_file_skips_attr_tools(mod, tmp_path, attr_tools):
 
 
 def test_write_token_without_lsattr_still_writes(mod, tmp_path, attr_tools):
-    """Kein e2fsprogs (macOS/minimaler Container) → kein Crash, normaler Write."""
+    """No e2fsprogs (macOS/minimal container) → no crash, normal write."""
     f = tmp_path / ".env"
     f.write_text("GITHUB_TOKEN=old\n")
     fake = attr_tools(immutable=True, lsattr_missing=True)
@@ -196,7 +196,7 @@ def test_write_token_restores_immutable_flag_when_replace_fails(mod, tmp_path, a
 
 
 def test_write_token_chattr_failure_is_loud(mod, tmp_path, attr_tools):
-    """chattr -i scheitert (kein root) → klarer Fehler statt EPERM aus os.replace; Datei unverändert."""
+    """chattr -i fails (no root) → clear error instead of EPERM from os.replace; file unchanged."""
     f = tmp_path / ".env"
     f.write_text("GITHUB_TOKEN=old\n")
     fake = attr_tools(immutable=True, chattr_rc={"-i": 1})
@@ -222,7 +222,7 @@ class _FakeResp:
 
 
 def test_http_retries_on_urlerror(mod, monkeypatch):
-    """Transiente Netzwerkfehler (URLError) → Retry, danach Erfolg."""
+    """Transient network errors (URLError) → retry, then success."""
     calls = []
 
     def fake_urlopen(req, timeout=30):
@@ -253,7 +253,7 @@ def test_http_gives_up_after_retries(mod, monkeypatch):
 
 
 def test_http_httperror_not_retried(mod, monkeypatch):
-    """HTTP-Antwort (z. B. 401) ist KEIN Flake → sofort weiterreichen."""
+    """An HTTP response (e.g. 401) is NOT a flake → propagate immediately."""
     calls = []
 
     def fake_urlopen(req, timeout=30):
@@ -266,7 +266,7 @@ def test_http_httperror_not_retried(mod, monkeypatch):
     assert len(calls) == 1
 
 
-# ---------------------------------------------------------------- main: Token-Request-Pfad
+# ---------------------------------------------------------------- main: token request path
 def _main_env(mod, monkeypatch, tmp_path):
     key = tmp_path / "key.pem"
     key.write_text("dummy")
@@ -288,7 +288,7 @@ def test_main_success_writes_token(mod, monkeypatch, tmp_path, capsys):
 
 
 def test_main_token_request_network_error_fails_closed(mod, monkeypatch, tmp_path, capsys):
-    """Netzwerkfehler → Exit 1 (fail-closed), keine Datei-Anfassung."""
+    """Network error → exit 1 (fail closed), the file is not touched."""
     _main_env(mod, monkeypatch, tmp_path)
 
     def boom(method, url, token, payload=None):
@@ -296,7 +296,7 @@ def test_main_token_request_network_error_fails_closed(mod, monkeypatch, tmp_pat
 
     monkeypatch.setattr(mod, "_http", boom)
     assert mod.main() == 1
-    assert "Token-Request" in capsys.readouterr().err
+    assert "token request" in capsys.readouterr().err
     assert not (tmp_path / ".env").exists()
 
 
@@ -304,11 +304,11 @@ def test_main_token_request_missing_token_fails(mod, monkeypatch, tmp_path, caps
     _main_env(mod, monkeypatch, tmp_path)
     monkeypatch.setattr(mod, "_http", lambda m, u, t, p=None: {"expires_at": "2026-01-01"})
     assert mod.main() == 1
-    assert "kein Token" in capsys.readouterr().err
+    assert "no token" in capsys.readouterr().err
 
 
 def test_main_reviewer_role_writes_reviewer_token(mod, monkeypatch, tmp_path, capsys):
-    """--role reviewer: REVIEWER_*-Config → GITHUB_REVIEWER_TOKEN; GITHUB_TOKEN bleibt."""
+    """--role reviewer: REVIEWER_* config → GITHUB_REVIEWER_TOKEN; GITHUB_TOKEN stays."""
     key = tmp_path / "qa.pem"
     key.write_text("dummy")
     for k, v in (("REVIEWER_APP_ID", "3"), ("REVIEWER_APP_KEY_FILE", str(key)), ("REVIEWER_INSTALLATION_ID", "4")):

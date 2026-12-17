@@ -1,4 +1,4 @@
-"""CLI-LLM-Provider: Registry-Parsing, argv ohne Tools, Poll-Loop, complete()-Dispatch."""
+"""CLI LLM provider: registry parsing, argv without tools, poll loop, complete() dispatch."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def test_mcp_access_refuses_tool_names_that_would_widen_a_filter(tool):
 
 # ---------------------------------------------------------------- _run
 class _FakeBackend(OneShotCliBackend):
-    """Poll-Sequenz aus ``states``; der letzte Zustand bleibt stehen."""
+    """Poll sequence from ``states``; the last state stays put."""
 
     def __init__(self, states):
         super().__init__()
@@ -173,13 +173,13 @@ def test_complete_claude_uses_temp_system_file(clean_llm_env, monkeypatch):
         seen["sys"] = Path(backend.system_file).read_text()
         seen["path"] = backend.system_file
         seen["prompt"] = prompt
-        return {"status": "done", "text": "antwort", "tokens": {"input": 3, "output": 2}}
+        return {"status": "done", "text": "answer", "tokens": {"input": 3, "output": 2}}
 
     monkeypatch.setattr(llm_cli, "_run", fake_run)
     text, tokens = llm_cli.complete("claude", "m", "SYSTEM", "USER", 10)
-    assert (text, tokens) == ("antwort", {"input": 3, "output": 2})
+    assert (text, tokens) == ("answer", {"input": 3, "output": 2})
     assert seen["sys"] == "SYSTEM" and seen["prompt"] == "USER"
-    assert not Path(seen["path"]).exists()  # Temp-Datei aufgeräumt
+    assert not Path(seen["path"]).exists()  # temp file cleaned up
 
 
 def test_complete_copilot_prepends_system(clean_llm_env, monkeypatch):
@@ -239,7 +239,7 @@ def test_registry_complete_dispatches_to_cli(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("raw", [None, {"prompt_tokens": "x"}, "kaputt"])
+@pytest.mark.parametrize("raw", [None, {"prompt_tokens": "x"}, "broken"])
 def test_usage_malformed_is_zero(raw):
     assert llm._usage(raw) == {
         "prompt_tokens": 0,
@@ -251,7 +251,7 @@ def test_usage_malformed_is_zero(raw):
 
 
 def test_complete_errors_carry_failure_kind(clean_llm_env, monkeypatch):
-    """LlmCliError trägt die Klasse (ADR 0035): CLI-Text → Fallback, unbekannte CLI → environment."""
+    """LlmCliError carries the class (ADR 0035): CLI text → fallback, unknown CLI → environment."""
     monkeypatch.setattr(llm_cli, "_run", lambda *a: {"status": "failed", "text": "429 Too Many Requests"})
     with pytest.raises(llm_cli.LlmCliError) as exc:
         llm_cli.complete("copilot", "m", "s", "u", 10)

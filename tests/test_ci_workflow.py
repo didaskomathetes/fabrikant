@@ -1,4 +1,4 @@
-"""Guards für den CI-Workflow (docs/ci.md): keine Secret-/state-Leaks."""
+"""Guards for the CI workflow (docs/ci.md): no secret/state leaks."""
 
 import re
 import subprocess
@@ -12,7 +12,7 @@ import yaml
 from conftest import pytest_collection_modifyitems
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO_ROOT = ROOT  # Standalone-Repo: Repo-Root == Paket-Root; GitHub lädt nur <repo-root>/.github/workflows
+REPO_ROOT = ROOT  # standalone repo: repo root == package root; GitHub only loads <repo-root>/.github/workflows
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "fabrikant-ci.yml"
 
 
@@ -48,7 +48,7 @@ def test_state_not_uploaded_as_artifact():
 
 
 def test_sonar_password_not_exposed_to_pr_code():
-    """Browser-Tests führen PR-Code aus: kein Secret in deren Umgebung."""
+    """Browser tests run PR code: no secret in their environment."""
     text = WORKFLOW.read_text()
     assert "secrets.SONAR_ADMIN_PASSWORD" not in text
     assert "echo $SONAR_ADMIN_PASSWORD" not in text
@@ -67,7 +67,7 @@ def test_default_job_excludes_browser_tests():
 
 
 def test_perf_tests_run_serially():
-    """Wall-Clock-Budgets nicht unter xdist-CPU-Konkurrenz: parallel ohne perf, perf ohne -n."""
+    """Wall-clock budgets not under xdist CPU contention: parallel without perf, perf without -n."""
     runs = [s.get("run", "") for s in _steps(_load())]
     parallel = [r for r in runs if "pytest" in r and " -n " in r]
     assert parallel and all("not perf" in r for r in parallel)
@@ -100,11 +100,11 @@ def test_env_file_copies_gitignored(path, ignored):
 
 def test_workflow_at_repo_root_where_github_discovers_it():
     assert WORKFLOW.is_file()
-    assert REPO_ROOT == ROOT  # Workflow liegt direkt an der Repo-Root (kein Monorepo-Unterverzeichnis)
+    assert REPO_ROOT == ROOT  # workflow sits directly at the repo root (no monorepo subdirectory)
 
 
 def test_quality_gates_present():
-    """Coverage-Gate, JS-Lint und Dependency-Audit laufen in CI (AGENTS.md)."""
+    """Coverage gate, JS lint and dependency audit run in CI (AGENTS.md)."""
     runs = [s.get("run", "") for s in _steps(_load())]
     assert any("--cov=fabrikant" in r and "not browser" in r for r in runs)
     assert any("biome" in r and "lint" in r for r in runs)

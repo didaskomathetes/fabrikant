@@ -67,17 +67,25 @@ requires `local` or `oidc`. See [auth](auth.md).
 
 The `pr_review` step and the `review-pr` template do not read PR comments by themselves. To hand the open review
 threads to the reviewer, add them to `review_context` (works for the `develop` and `review-pr` templates; needs `gh`
-on the host):
+on the host). `with.review_context` **replaces** the template's default list instead of extending it, so a spec
+that sets it must repeat the defaults it still wants: for `review-pr` that is `linked_issues`, `quality_report` and
+`adr_index` (`docs/adr/README.md`):
 
 ```yaml
 loops:
   review-pr:
     use: review-pr
     with:
-      repo: owner/name  # also in the command below
+      repo: owner/name  # also in the commands below
       prompt_file: prompts/review.md
       reviewer_model: <review model>
       review_context:
+        - name: linked_issues
+          cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo owner/name'
+        - name: quality_report
+          cmd: 'python3 "{fabrikant_scripts}/pr-status.py" quality-report {pr_number} --repo owner/name'
+        - name: adr_index
+          file: docs/adr/README.md
         - name: threads
           cmd: 'python3 "{fabrikant_scripts}/pr-status.py" threads {pr_number} --repo owner/name'
 ```

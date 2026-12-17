@@ -10,7 +10,7 @@ Step def:
     pr: {pr_number}        # optional; default: ctx variable pr_number (pr step)
     method: squash         # squash | merge | rebase (default: squash)
     update_branch: false   # true: bring the PR branch up to the base before merging (default false)
-    update_branch_checks_timeout: 1800  # s to wait for required checks on the updated head (0 = don't wait)
+    update_branch_checks_timeout: 1800  # s to wait for the required checks of the head being merged (0 = don't wait)
 
 `update_branch`: if the PR branch falls behind the base (e.g. while a human_gate waits), the step calls
 `PUT /pulls/{n}/update-branch` (with `expected_head_sha`) and waits a bounded time (`_UPDATE_WAIT_TIMEOUT_S`) until the
@@ -18,14 +18,20 @@ host reports the new head and its mergeability. That head, the commit update-bra
 merges (the merge call's `sha`):
 
 - Checks: the update invalidates the checks a `wait-ci` gate passed on the old head, so the step polls (bounded by
-  `update_branch_checks_timeout`, default 1800 s, `0` disables) while the host reports the new head blocked
-  (`mergeable_state` `blocked`/`unknown`): merging at once would make the merge API answer HTTP 405. A red required
-  check (`Provider.required_checks`) fails the step at once (`outcome`). When the wait runs out the step merges anyway
-  and the host's answer decides (HTTP 405 is an `outcome` failure).
+  `update_branch_checks_timeout`, default 1800 s, `0` disables) while the new head still has outstanding required
+  checks: the host reports it blocked (`mergeable_state` `blocked`/`unknown`, a secondary signal) **or**
+  `Provider.required_checks` reports its checks `pending` or `missing` (required, but no run on the new head yet —
+  right after the update GitHub may report a non-blocking state while no check run exists at all; merging then
+  earns HTTP 405 a moment later). A red required check fails the step at once (`outcome`). When the wait runs out
+  the step merges anyway and the host's answer decides — except a 405 "required status checks are in progress",
+  which inside the timeout waits and retries, and only after it becomes the `outcome` failure. Waiting for the
+  required checks of the head being merged is the engine's job also without `update_branch` (same timeout; a
+  spec no longer needs its own `wait-ci` gate in front of `pr_merge`).
 - Head moved: a push by anyone else during the wait is a head no earlier step (`pr_review`, `human_gate`) saw: the
   step fails (`outcome`) and never merges it.
 - Base moved: when the base moves on during the wait (`mergeable_state` `behind`), the step updates again, at most
-  `_UPDATE_MAX_ROUNDS` updates in all, each with its own checks wait; then it fails (`outcome`) and the next run tries.
+  `_UPDATE_MAX_ROUNDS` updates in all, all sharing the one `update_branch_checks_timeout` deadline (the pre-merge
+  wait and a 405 retry wait share it too); then it fails (`outcome`) and the next run tries.
 - Conflict (HTTP 422 or `mergeable: false`): `outcome` with a message including the PR — a human resolves it, there
   is no automatic routing.
 - Cancellation: the engine gives steps no cancel signal, so the wait cannot be cancelled; the timeouts above bound it.
@@ -60,7 +66,9 @@ merged with the latest base) and the queue's merge method applies (a different `
 it deletes the run's work branch (`branch` in the context) on the host, and in the server repo the local branch and
 its stale `origin/<branch>` tracking ref, so a later feed of the same issue starts fresh from the base instead of
 continuing the merged branch (issue #323). Only a branch that is the PR's head in the same repository, and not pushed
-again since the merge, is deleted; a failed deletion is a warning, never a failed step (the merge happened). A PR only
+again since the merge, is deleted — and never the repository's default branch, the spec's configured base, or the
+PR's base branch (issue #602: a manual run's `branch` is the configured base, so a release PR whose head is that
+branch must not delete it); a failed deletion is a warning, never a failed step (the merge happened). A PR only
 queued is merged later by the host, so its branch is left to the host (GitHub: `delete_branch_on_merge`). Failed runs
 never reach this, so their branches stay as the checkpoint-recovery source.
 """
@@ -78,8 +86,15 @@ from .. import gitops
 from ..context import _substitute
 from ..failures import ConfigError, Failure, GitError, classify_http, failed
 from ..gitauth import origin_url
-from ..hosting import HostingNotSupported, Provider, get_provider
-from ..hosting.base import EnqueueRejected, HostingError, HostingRefused, MergeQueue, PullRequest
+from ..hosting import HostingNotSupported, Provider, current_spec, get_provider
+from ..hosting.base import (
+    EnqueueRejected,
+    HostingError,
+    HostingRefused,
+    MergeQueue,
+    PullRequest,
+    RequiredChecks,
+)
 from ..i18n import t
 from ..runmodel import FailureKind
 
@@ -166,8 +181,122 @@ def _checks_pending(pr: PullRequest) -> bool:
 
     Reads GitHub's ``mergeable_state`` (``blocked`` = required checks/approvals outstanding,
     ``unknown`` = still computing). A host that reports no ``mergeable_state`` is never pending here:
-    the old behaviour (merge at once, the host decides) stands."""
+    the old behaviour (merge at once, the host decides) stands. This is only a secondary signal — right
+    after an update-branch the new head may have no check runs yet while GitHub already reports a
+    non-blocking state; :class:`_RequiredChecksReader` (``pending``/``missing``) is the primary one."""
     return pr.raw.get("mergeable_state") in _MERGEABLE_STATES_PENDING
+
+
+class _RequiredChecksReader:
+    """Best-effort reads of :meth:`Provider.required_checks` for one step run.
+
+    A host that cannot report required checks (:class:`HostingNotSupported`) is asked once and then
+    never again — the wait falls back to ``mergeable_state``. A failed single read is ignored for
+    that poll; the merge API remains the last word."""
+
+    def __init__(self, provider: Provider, repo: str, pr_number: int) -> None:
+        self.provider, self.repo, self.pr_number = provider, repo, pr_number
+        self._readable = True
+
+    def read(self) -> RequiredChecks | None:
+        """The required checks of the PR's current head, or ``None`` when unreadable this poll."""
+        if not self._readable:
+            return None
+        required_checks = getattr(self.provider, "required_checks", None)
+        if required_checks is None:  # a duck-typed host without the port operation: never readable
+            self._readable = False
+            return None
+        try:
+            return required_checks(self.repo, self.pr_number)
+        except HostingNotSupported:
+            self._readable = False
+            return None
+        except _HOST_ERRORS:
+            return None
+
+
+def _checks_for_head(checks: RequiredChecks | None, head_sha: str) -> RequiredChecks | None:
+    """``checks`` when they belong to ``head_sha``; ``None`` when they describe another head (a stale rollup
+    of the previous head must neither fail nor clear the wait for the head being merged). A rollup without a
+    head sha is taken at face value — the host gave nothing to compare against."""
+    if checks is None:
+        return None
+    if head_sha and checks.head_sha and checks.head_sha != head_sha:
+        return None
+    return checks
+
+
+def _checks_outstanding(pr: PullRequest, checks: RequiredChecks | None) -> bool:
+    """Whether required checks of ``pr``'s head are still outstanding, from the two signals.
+
+    The rollup is primary: ``pending`` (still running) and ``missing`` (a required check with no run on
+    the head yet) count regardless of ``mergeable_state`` — right after an update-branch (or a push)
+    GitHub can report a non-blocking, even ``clean``, state while a required check has not started or
+    is still running on the new head, and merging then earns HTTP 405. ``mergeable_state``
+    (``blocked``/``unknown``) is the secondary signal when the rollup is unreadable or green."""
+    if checks is not None and (checks.missing or checks.pending):
+        return True
+    return _checks_pending(pr)
+
+
+def _wait_before_merge(
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    deadline: float | None,
+    known_pr: PullRequest | None = None,
+    reader: _RequiredChecksReader | None = None,
+) -> tuple[dict | None, PullRequest | None]:
+    """Wait (until ``deadline`` on the monotonic clock) until the head being merged has no outstanding checks.
+
+    The non-``update_branch`` path (and an ``update_branch`` that created no new head): poll while the
+    host blocks the PR (``mergeable_state``) or the required checks of its current head are pending or
+    have not started yet (``missing`` — e.g. right after a push). A red required check fails at once
+    (``outcome``). ``deadline=None`` disables the wait entirely (``update_branch_checks_timeout: 0``);
+    the caller computes the one deadline the pre-merge wait and any 405 retry wait share.
+    ``known_pr`` reuses a PR read moments ago (the queue check's) instead of reading it again; polling
+    reads fresh PRs.
+
+    Returns ``(failure, last_pr)``: ``failure`` is the finished step result for a red check, else
+    ``None`` (merge now: green, unreadable, merged/unmergeable, or the wait ran out — the merge API
+    decides). ``last_pr`` is the freshest PR read (``known_pr`` when never re-read, ``None`` when a
+    read failed): the caller keeps it as the current read, so a later merge-queue refusal enqueues
+    the head this wait ended on, not a stale pre-wait one."""
+    if deadline is None:
+        return None, known_pr
+    reader = reader or _RequiredChecksReader(provider, repo, pr_number)
+    pr: PullRequest | None = known_pr
+    while True:
+        if pr is None:
+            try:
+                pr = provider.get_pr(repo, pr_number)
+            except _HOST_ERRORS:
+                return None, None
+        if pr.merged or pr.mergeable is False:
+            return None, pr
+        if time.monotonic() >= deadline:
+            return None, pr
+        checks = _checks_for_head(reader.read(), pr.head_sha)
+        if checks is not None and checks.failed:
+            return (
+                failed(
+                    t(
+                        "steps.pr_merge.checks_failed",
+                        pr_number=pr_number,
+                        head=(pr.head_sha or checks.head_sha)[:12],
+                        checks=", ".join(checks.failed),
+                    ),
+                    FailureKind.OUTCOME,
+                ),
+                pr,
+            )
+        if not _checks_outstanding(pr, checks):
+            return None, pr
+        time.sleep(_UPDATE_CHECKS_POLL_INTERVAL_S)
+        try:
+            pr = provider.get_pr(repo, pr_number)
+        except _HOST_ERRORS:
+            return None, None
 
 
 class _BranchUpdate:
@@ -176,11 +305,22 @@ class _BranchUpdate:
     :attr:`head` is the commit the last update-branch created (``""``: nothing updated); it is the only head the step
     merges. Every failure raises :class:`_UpdateBranchError` with the finished step result."""
 
-    def __init__(self, provider: Provider, repo: str, pr_number: int, checks_timeout_s: int) -> None:
+    def __init__(
+        self,
+        provider: Provider,
+        repo: str,
+        pr_number: int,
+        checks_timeout_s: int,
+        deadline: float | None = None,
+        reader: _RequiredChecksReader | None = None,
+    ) -> None:
         self.provider, self.repo, self.pr_number = provider, repo, pr_number
         self.checks_timeout_s = checks_timeout_s
+        # The one checks deadline of the step (computed by the caller before any wait): every update
+        # round waits only until it, never a fresh timeout per round.
+        self._deadline = time.monotonic() + checks_timeout_s if deadline is None else deadline
         self.head = ""
-        self._checks_readable = True  # False once the host says it cannot report required checks
+        self._checks = reader or _RequiredChecksReader(provider, repo, pr_number)
 
     def run(self) -> str:
         """Update while the PR is behind (at most ``_UPDATE_MAX_ROUNDS`` times); returns :attr:`head`."""
@@ -234,11 +374,14 @@ class _BranchUpdate:
         return pr
 
     def _wait_for_checks(self, pr: PullRequest) -> PullRequest | None:
-        """Poll (up to ``checks_timeout_s``) while the host blocks :attr:`head` on pending checks.
+        """Poll (until the step's shared checks deadline) while :attr:`head` still has outstanding checks.
 
-        ``None``: merge now (nothing pending, or the wait ran out: the merge API decides). A PR: the base moved on
-        (``behind``), update again."""
-        deadline = time.monotonic() + self.checks_timeout_s
+        Pending means: the host blocks the PR (``mergeable_state``) **or** the head's required checks are
+        ``pending``/``missing`` — right after the update the new head often has no check runs registered
+        yet, while GitHub already reports a non-blocking ``mergeable_state``; waiting only on that state
+        merged at once and the merge API refused a moment later (HTTP 405). A red required check fails
+        at once. ``None``: merge now (nothing pending, or the wait ran out: the merge API decides).
+        A PR: the base moved on (``behind``), update again."""
         while True:
             self._ensure_own_head(pr)
             if pr.mergeable is False:
@@ -246,9 +389,23 @@ class _BranchUpdate:
                 raise _UpdateBranchError(_conflict(self.repo, self.pr_number, why))
             if pr.raw.get("mergeable_state") == _MERGEABLE_STATE_BEHIND:
                 return pr
-            if not _checks_pending(pr) or time.monotonic() >= deadline:
+            if time.monotonic() >= self._deadline:
                 return None
-            self._fail_on_red_checks()
+            checks = _checks_for_head(self._checks.read(), self.head)
+            if checks is not None and checks.failed:
+                raise _UpdateBranchError(
+                    failed(
+                        t(
+                            "steps.pr_merge.update_checks_failed",
+                            pr_number=self.pr_number,
+                            head=self.head[:12],
+                            checks=", ".join(checks.failed),
+                        ),
+                        FailureKind.OUTCOME,
+                    )
+                )
+            if not _checks_outstanding(pr, checks):
+                return None
             time.sleep(_UPDATE_CHECKS_POLL_INTERVAL_S)
             pr = self.provider.get_pr(self.repo, self.pr_number)
 
@@ -267,41 +424,19 @@ class _BranchUpdate:
                 )
             )
 
-    def _fail_on_red_checks(self) -> None:
-        """A red required check on :attr:`head` will not turn green by waiting: fail now instead of at the timeout.
-
-        Best effort: a host that cannot report checks, or a failed read, leaves the decision to ``mergeable_state``
-        and, at the end, the merge API."""
-        if not self._checks_readable:
-            return
-        try:
-            checks = self.provider.required_checks(self.repo, self.pr_number)
-        except HostingNotSupported:
-            self._checks_readable = False
-            return
-        except _HOST_ERRORS:
-            return
-        if checks.head_sha == self.head and checks.failed:
-            raise _UpdateBranchError(
-                failed(
-                    t(
-                        "steps.pr_merge.update_checks_failed",
-                        pr_number=self.pr_number,
-                        head=self.head[:12],
-                        checks=", ".join(checks.failed),
-                    ),
-                    FailureKind.OUTCOME,
-                )
-            )
-
 
 def _update_branch_if_behind(
-    provider: Provider, repo: str, pr_number: int, checks_timeout_s: int = _UPDATE_CHECKS_WAIT_TIMEOUT_S
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    checks_timeout_s: int = _UPDATE_CHECKS_WAIT_TIMEOUT_S,
+    deadline: float | None = None,
+    reader: _RequiredChecksReader | None = None,
 ) -> str:
     """Bring the PR branch up to the base if it is behind; returns the head to merge ("" = unchanged).
 
     See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
-    return _BranchUpdate(provider, repo, pr_number, checks_timeout_s).run()
+    return _BranchUpdate(provider, repo, pr_number, checks_timeout_s, deadline, reader).run()
 
 
 def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
@@ -353,7 +488,12 @@ def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int
     Returns a note for the summary ("" = nothing to delete). Only the run's ``branch`` is deleted, and only when it
     is the merged PR's head in this repository (never a fork's branch, never another PR's) and — with a checkout to
     ask origin through — still at the merged head (a branch pushed again since is kept). The local branch and its
-    tracking ref go too (:func:`~fabrikant.gitops.drop_merged_branch`). Failures are warnings."""
+    tracking ref go too (:func:`~fabrikant.gitops.drop_merged_branch`). Failures are warnings.
+
+    Never deleted, whatever the head match: the repository's default branch as the host reports it, the spec's
+    configured base (``repo.branch``, and a ``base`` start variable naming it), and the merged PR's base branch.
+    A manual run fills ``branch`` from ``repo.branch``, so a manual merge of a PR whose head *is* the base or
+    default branch (a release PR ``main → release/x``) would otherwise delete that branch (issue #602)."""
     branch = str(ctx.get("branch") or "").strip()
     if not branch:
         return ""
@@ -362,6 +502,10 @@ def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int
         pr = provider.get_pr(repo, pr_number)
         if pr.head_ref != branch or not pr.same_repository:
             return ""
+        if branch in _never_delete_branches(ctx, provider, repo, pr):
+            return _warn(
+                emit, t("steps.pr_merge.branch_kept", branch=branch, detail=t("steps.pr_merge.branch_protected"))
+            )
         if root is not None and gitops.remote_branch_head(root, branch) not in (None, pr.head_sha):
             return _warn(emit, t("steps.pr_merge.branch_kept", branch=branch, detail=t("steps.pr_merge.branch_moved")))
         provider.delete_branch(repo, branch)
@@ -374,6 +518,21 @@ def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int
         except GitError as e:
             note += _warn(emit, t("steps.pr_merge.local_branch_kept", branch=branch, detail=str(e)[:300]))
     return note
+
+
+def _never_delete_branches(ctx: dict, provider: Provider, repo: str, pr: PullRequest) -> frozenset[str]:
+    """Branches the post-merge deletion must never touch (issue #602), by explicit value only — never by
+    branch-name convention: the merged PR's base branch, a ``base`` start variable, the spec's ``repo.branch``,
+    and the repository's default branch as the host reports it (a host that does not report one, e.g. GitLab,
+    contributes nothing; the PR base and the spec still guard)."""
+    names = {pr.base_ref, str(ctx.get("base") or "").strip()}
+    spec_repo = current_spec().get("repo")
+    if isinstance(spec_repo, dict):
+        names.add(str(spec_repo.get("branch") or "").strip())
+    # A host that does not report a default branch (GitLab) contributes nothing — the other values still guard.
+    with contextlib.suppress(HostingNotSupported):
+        names.add(str(provider.default_branch(repo) or "").strip())
+    return frozenset(name for name in names if name)
 
 
 def _warn(emit: Emit, note: str) -> str:
@@ -392,15 +551,25 @@ def _checkout_root(ctx: dict) -> Path | None:
 def _merge_directly(
     provider: Provider, repo: str, pr_number: int, step: dict, method: str, queue_mode: str, merge: _QueueMerge
 ) -> dict:
-    """The direct merge (the behaviour without a merge queue); a merge-queue refusal hands over to the queue."""
+    """The direct merge (the behaviour without a merge queue); a merge-queue refusal hands over to the queue.
+
+    Waiting for the required checks of the head being merged is the engine's job, with or without
+    ``update_branch`` (bounded by ``update_branch_checks_timeout``): after an update-branch the
+    :class:`_BranchUpdate` wait covers the created head; otherwise :func:`_wait_before_merge` polls here.
+    A merge the host refuses because required checks are still in progress is retried within the same
+    timeout instead of failing at once."""
     sha: str | None = None
     note = ""
+    checks_timeout = step.get(UPDATE_CHECKS_TIMEOUT_KEY)  # an int >= 0 (validated at spec load)
+    checks_timeout_s = _UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout is None else int(checks_timeout)
+    # One deadline for every checks wait of this step — the update-branch wait, the pre-merge wait and
+    # any 405 retry wait share it (None = timeout 0: no waiting anywhere, a 405 fails at once).
+    deadline = time.monotonic() + checks_timeout_s if checks_timeout_s > 0 else None
+    reader = _RequiredChecksReader(provider, repo, pr_number)
     if step.get("update_branch"):
-        checks_timeout = step.get(UPDATE_CHECKS_TIMEOUT_KEY)  # an int >= 0 (validated at spec load)
-        checks_timeout_s = _UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout is None else int(checks_timeout)
         try:
             # merge only the head the update created (a later push by anyone else fails the step)
-            sha = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s) or None
+            sha = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader) or None
             if sha:
                 merge.accept_own_head(sha)
         except HostingNotSupported:
@@ -412,33 +581,54 @@ def _merge_directly(
             return failed(f"pr_merge: update-branch failed (HTTP {e.status})", FailureKind.ENVIRONMENT)
         except urllib.error.HTTPError as e:
             return failed(f"pr_merge: update-branch failed (HTTP {e.code})", classify_http(e.code, e.headers))
-    try:
-        res = provider.merge_pr(repo, pr_number, method=method, sha=sha)
-    except HostingRefused as e:
-        # the adapter translated a rejected credential into the port error (ADR 0076)
-        return failed(
-            t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.status, detail=str(e)),
-            FailureKind.ENVIRONMENT,
-        )
-    except urllib.error.HTTPError as e:
-        detail = ""
-        with contextlib.suppress(Exception):  # body read is best-effort
-            detail = e.read().decode()[:300]
-        if _is_queue_refusal(e.code, detail):
-            if queue_mode == QUEUE_NEVER:
-                return failed(t("steps.pr_merge.queue_never_refused", pr_number=pr_number), FailureKind.ENVIRONMENT)
-            return merge.after_refusal()
-        return failed(
-            t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.code, detail=detail),
-            _merge_refusal(e),
-        )
+    if sha is None:
+        # No head was created (and waited on) by an update-branch: wait for the current head's checks here.
+        wait_failure, last_pr = _wait_before_merge(provider, repo, pr_number, deadline, merge._read, reader)
+        merge._read = last_pr  # the freshest read (None after a failed poll read): never enqueue a stale head
+        if wait_failure is not None:
+            return wait_failure
+    while True:
+        try:
+            res = provider.merge_pr(repo, pr_number, method=method, sha=sha)
+        except HostingRefused as e:
+            # the adapter translated a rejected credential into the port error (ADR 0076)
+            return failed(
+                t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.status, detail=str(e)),
+                FailureKind.ENVIRONMENT,
+            )
+        except urllib.error.HTTPError as e:
+            detail = ""
+            with contextlib.suppress(Exception):  # body read is best-effort
+                detail = e.read().decode()[:300]
+            if _is_queue_refusal(e.code, detail):
+                if queue_mode == QUEUE_NEVER:
+                    return failed(t("steps.pr_merge.queue_never_refused", pr_number=pr_number), FailureKind.ENVIRONMENT)
+                return merge.after_refusal()
+            if _is_checks_in_progress(e.code, detail) and deadline is not None and time.monotonic() < deadline:
+                # Inside the timeout: re-read the PR and its required checks before retrying — a check
+                # that turned red fails here at once, green (or unreadable) retries the merge, still
+                # pending/missing waits out the rest of the deadline in `_wait_before_merge`.
+                time.sleep(_UPDATE_CHECKS_POLL_INTERVAL_S)
+                wait_failure, last_pr = _wait_before_merge(provider, repo, pr_number, deadline, None, reader)
+                merge._read = last_pr
+                if wait_failure is not None:
+                    return wait_failure
+                continue
+            return failed(
+                t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.code, detail=detail),
+                _merge_refusal(e),
+            )
+        break
     if res.raw.get("merged") is False:
         return failed(
             t("steps.pr_merge.pr_merge_pr_not_merged", pr_number=pr_number, v2=res.raw.get("message", "?")),
             FailureKind.OUTCOME,
         )
 
-    return {"ok": True, "summary": f"PR #{pr_number} gemerged ({method}) {res.url}{note}"}
+    return {
+        "ok": True,
+        "summary": t("steps.pr_merge.pr_merge_merged", pr_number=pr_number, method=method, url=res.url, note=note),
+    }
 
 
 # ---------------------------------------------------------------- merge queue (issue #399)
@@ -447,6 +637,17 @@ def _merge_directly(
 def _is_queue_refusal(status: int, detail: str) -> bool:
     """GitHub's answer to a direct merge into a branch that requires a merge queue."""
     return status == _QUEUE_REFUSAL_STATUS and _QUEUE_REFUSAL_TEXT in detail.lower()
+
+
+def _is_checks_in_progress(status: int, detail: str) -> bool:
+    """GitHub's HTTP 405 for a merge whose required checks are still running (or not yet reported):
+    "2 of 7 required status checks are in progress" / 'Required status check "test" is expected.'"""
+    text = detail.lower()
+    return (
+        status == _QUEUE_REFUSAL_STATUS
+        and "required status check" in text
+        and ("in progress" in text or "is expected" in text)
+    )
 
 
 def _provider_key(provider: Provider) -> str:

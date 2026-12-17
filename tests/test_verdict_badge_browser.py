@@ -1,7 +1,7 @@
-"""Browser-Test: Verdikt-Badge (fachliches Ergebnis) neben dem Run-Status.
+"""Browser test: verdict badge (business result) next to the run status.
 
-Ein echter Run, dessen Shell-Step grün endet und `::fabrikant-verdict::fail` meldet (wie relay
-audit-publish): Run-Status bleibt `pass`, die UI zeigt zusätzlich ein rotes Verdikt-Badge.
+A real run whose shell step ends green and reports `::fabrikant-verdict::fail` (like relay
+audit-publish): the run status stays `pass`, the UI additionally shows a red verdict badge.
 """
 
 from __future__ import annotations

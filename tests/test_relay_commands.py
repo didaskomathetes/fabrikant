@@ -1,4 +1,4 @@
-"""Relay-Subcommands gegen ein echtes Git-Repo (tmp) und einen Fake-GitHub."""
+"""Relay subcommands against a real git repo (tmp) and a fake GitHub."""
 
 import io
 import json
@@ -58,7 +58,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 def init_repo(tmp_path: Path) -> Path:
-    """Arbeitskopie auf `fabrikant/relay/<ISSUE>` mit lokalem Bare-Origin (auch für andere Testmodule)."""
+    """Working copy on `fabrikant/relay/<ISSUE>` with a local bare origin (also for other test modules)."""
     origin, wt = tmp_path / "origin.git", tmp_path / "wt"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(wt)], check=True)
@@ -154,7 +154,7 @@ def make_task(number=ISSUE, labels=(LABELS.task,), body=BODY, **kw) -> Task:
 
 @dataclass
 class RecordingContext(commands.RelayContext):
-    """Push ohne Remote: zeichnet nur den gepushten HEAD auf."""
+    """Push without a remote: only records the pushed HEAD."""
 
     pushed: list[str] = field(default_factory=list)
 
@@ -184,14 +184,14 @@ def test_checkout_first_session_writes_handoff_and_session_files(repo):
     assert "2026-10-21T12:30:00Z" in session_md and "2026-10-21T12:20:00Z" in session_md
     assert "cat count.txt" in session_md and "`src/**`" in session_md
     assert "Batches of 100" in (repo / SESSION_DIR / "BRIEF.md").read_text()
-    # Session-Dateien sind lokal ignoriert, das Relay-Verzeichnis nicht.
+    # Session files are ignored locally, the relay directory is not.
     status = git(repo, "status", "--porcelain", "--untracked-files=all")
     assert SESSION_DIR not in status and PRIVATE_DIR not in status and handoff_path(ISSUE) in status
 
 
 def test_agent_facing_session_dir_holds_no_harness_state(repo):
-    # Die Sandbox trägt SESSION_DIR zum Agenten und zurück: Plan (Scope, Verify) und Snapshot
-    # dürfen dort nicht liegen, sonst könnte der Agent seinen eigenen Scope erweitern.
+    # The sandbox carries SESSION_DIR to the agent and back: the plan (scope, verify) and snapshot
+    # must not lie there, otherwise the agent could widen its own scope.
     commands.checkout(make_ctx(repo, FakeGitHub([make_task()])), ISSUE)
     agent_side = sorted(p.name for p in (repo / SESSION_DIR).iterdir())
     assert agent_side == [HARNESS_LOCAL_FILE, "BRIEF.md", "SESSION.md"]
@@ -276,7 +276,7 @@ def test_checkin_restores_broken_handoff_and_blocks(repo):
     summary = commands.checkin(ctx, ISSUE, verify=verify)
     assert "blocked" in summary and "Handoff nach der Session ungültig" in summary
     assert ws.read_handoff().session == 1
-    assert calls == []  # ungültiger Handoff → Verify (teuer, Seiteneffekte) entfällt
+    assert calls == []  # invalid handoff → verify (expensive, side effects) is skipped
 
 
 def test_checkin_blocks_after_two_sessions_without_progress(repo):
@@ -284,7 +284,7 @@ def test_checkin_blocks_after_two_sessions_without_progress(repo):
     ctx, ws = checked_out(repo, gh)
     agent_writes(ws)
     commands.checkin(ctx, ISSUE, verify=fake_verify("same"))
-    assert ws.read_handoff().stalled == 0  # "" → "same" ist Fortschritt
+    assert ws.read_handoff().stalled == 0  # "" → "same" is progress
     for expected in (1, 2):
         commands.checkout(make_ctx(repo, gh), ISSUE)
         agent_writes(ws)
@@ -322,15 +322,15 @@ def test_checkin_blocks_on_out_of_scope_and_forbidden_changes(repo):
     assert h.status is Status.BLOCKED
     assert "README.md" in h.blocked_reason and "src/secret/k.py" in h.blocked_reason
     assert "src/ok.py" not in h.blocked_reason
-    # Ausgeblendet: verworfen, damit nach dem Entblocken nicht dieselben Pfade blockieren.
+    # Hidden away: discarded, so the same paths do not block again after unblocking.
     assert (repo / "README.md").read_text() == "x\n"
     assert not (repo / "src" / "secret" / "k.py").exists()
-    assert (repo / "src" / "ok.py").read_text() == "x"  # in Scope bleibt
+    assert (repo / "src" / "ok.py").read_text() == "x"  # stays in scope
 
 
 def test_checkin_ignores_untracked_agent_tool_state(repo):
-    # Der Serena-MCP-Server legt `.serena/` im Arbeitsverzeichnis an — das ist kein Agent-Diff
-    # und darf die Session nicht blockieren (#312 s1).
+    # The Serena MCP server creates `.serena/` in the working directory — that is not an agent diff
+    # and must not block the session (#312 s1).
     ctx, ws = checked_out(repo)
     agent_writes(ws, progress="1")
     (repo / ".serena").mkdir()
@@ -341,7 +341,7 @@ def test_checkin_ignores_untracked_agent_tool_state(repo):
 
 
 def test_checkin_still_sees_tracked_files_in_agent_tool_dirs(repo):
-    # Nur ungetrackter Werkzeug-Zustand ist ausgeblendet: eine getrackte Datei dort bleibt ein Diff.
+    # Only untracked tool state is hidden: a tracked file there remains a diff.
     (repo / ".serena").mkdir()
     (repo / ".serena" / "project.yml").write_text("x")
     git(repo, "add", ".serena/project.yml")
@@ -407,11 +407,11 @@ def test_publish_leaves_out_of_scope_changes_uncommitted(repo):
     assert "README.md" not in git(repo, "show", "--name-only", "--format=", "HEAD")
 
 
-# ── Merge der Base / Agent-Git-Zustand (#1159 s3) ─────────────────────────────
+# ── Merging the base / agent git state (#1159 s3) ─────────────────────────────
 
 
 def commit_on(repo: Path, branch: str, files: dict[str, str | None], message: str = "upstream") -> None:
-    """Commit auf `branch` (eigener Worktree) pushen + fetchen; `None` löscht die Datei."""
+    """Push + fetch a commit on `branch` (own worktree); `None` deletes the file."""
     other = repo.parent / f"wt-{branch.replace('/', '-')}"
     if not other.exists():
         git(repo, "worktree", "add", "-q", "-B", branch, str(other), f"origin/{branch}" if branch == "main" else "HEAD")
@@ -429,7 +429,7 @@ def commit_on(repo: Path, branch: str, files: dict[str, str | None], message: st
 
 @pytest.fixture
 def behind_main(repo: Path) -> Path:
-    """Branch mit `old.md`, danach ändert main README, legt `new.md` an und löscht `old.md`."""
+    """Branch with `old.md`, then main changes README, adds `new.md` and deletes `old.md`."""
     commit_on(repo, "main", {"old.md": "old\n"})
     git(repo, "merge", "-q", "--ff-only", "origin/main")
     commit_on(repo, "main", {"README.md": "main\n", "new.md": "new\n", "old.md": None})
@@ -451,7 +451,7 @@ def test_merge_of_base_is_not_out_of_scope_and_commits_complete(behind_main):
     assert ws.read_handoff().status is Status.ACTIVE
     commands.publish(ctx, ISSUE)
     assert parents(repo)[1] == git(repo, "rev-parse", "origin/main").strip()
-    # Nichts von main zurückgedreht: der Branch weicht von main nur im Scope ab.
+    # Nothing of main rolled back: the branch differs from main only in scope.
     diff = git(repo, "diff", "--name-only", "origin/main", "HEAD").split()
     assert all(p.startswith(("src/", ".fabrikant/")) for p in diff), diff
 
@@ -465,28 +465,28 @@ def test_out_of_scope_edit_during_merge_falls_back_to_base_version(behind_main):
     commands.checkin(ctx, ISSUE, verify=fake_verify("1"))
     h = not_none(ws.read_handoff())
     assert h.status is Status.BLOCKED and h.blocked_reason.endswith("README.md")
-    assert "new.md" not in h.blocked_reason  # kam unverändert aus main
+    assert "new.md" not in h.blocked_reason  # came unchanged from main
     commands.publish(ctx, ISSUE)
     assert len(parents(repo)) == 2
-    assert git(repo, "show", "HEAD:README.md") == "main\n"  # Stand von main, nicht der alte Branch-Stand
+    assert git(repo, "show", "HEAD:README.md") == "main\n"  # main's state, not the old branch state
     assert git(repo, "ls-tree", "--name-only", "HEAD", "new.md", "old.md").split() == ["new.md"]
 
 
 def test_merge_take_ours_of_base_file_is_out_of_scope_and_falls_back_to_base(behind_main):
-    """Agent stellt eine von main geänderte Datei auf den alten Branch-Stand zurück ("take ours"):
-    unsichtbar für `diff HEAD`, muss trotzdem blockieren — sonst dreht der Merge-Commit main zurück."""
+    """Agent resets a file changed by main to the old branch state ("take ours"):
+    invisible to `diff HEAD`, must still block — otherwise the merge commit rolls main back."""
     repo = behind_main
     ctx, ws = checked_out(repo)
     agent_writes(ws, progress="1")
     git(repo, "merge", "-q", "--no-ff", "--no-commit", "origin/main")
-    git(repo, "checkout", "-q", "HEAD", "--", "README.md")  # "take ours": alter Branch-Stand
+    git(repo, "checkout", "-q", "HEAD", "--", "README.md")  # "take ours": old branch state
     commands.checkin(ctx, ISSUE, verify=fake_verify("1"))
     h = not_none(ws.read_handoff())
     assert h.status is Status.BLOCKED and h.blocked_reason.endswith("README.md")
-    assert "new.md" not in h.blocked_reason  # kam unverändert aus main
+    assert "new.md" not in h.blocked_reason  # came unchanged from main
     commands.publish(ctx, ISSUE)
     assert len(parents(repo)) == 2
-    assert git(repo, "show", "HEAD:README.md") == "main\n"  # Base-Stand überlebt den Merge-Commit
+    assert git(repo, "show", "HEAD:README.md") == "main\n"  # the base state survives the merge commit
 
 
 def test_merge_of_foreign_branch_is_dropped_and_its_files_reverted(repo):
@@ -520,8 +520,8 @@ def test_agent_commit_does_not_bypass_scope_check(repo):
 
 
 def test_agent_commit_with_in_progress_merge_is_settled_and_blocked(repo):
-    """Agent committet UND lässt einen Base-Merge laufen: Merge wird verworfen, der Commit in den
-    Worktree zurückgeholt, die fremden Dateien blockieren."""
+    """Agent commits AND lets a base merge run: the merge is discarded, the commit is pulled
+    back into the worktree, the foreign files block."""
     commit_on(repo, "main", {"README.md": "main\n", "new.md": "new\n"})
     ctx, ws = checked_out(repo)
     start = ws.head_sha()
@@ -534,9 +534,9 @@ def test_agent_commit_with_in_progress_merge_is_settled_and_blocked(repo):
     commands.checkin(ctx, ISSUE, verify=fake_verify("1"))
     h = not_none(ws.read_handoff())
     assert h.status is Status.BLOCKED and "README.md" in h.blocked_reason and "new.md" in h.blocked_reason
-    assert "Agent-Commits" in h.section("log")  # Merge lief mit dem Soft-Reset unter
+    assert "Agent-Commits" in h.section("log")  # the merge went under with the soft reset
     commands.publish(ctx, ISSUE)
-    assert parents(repo) == [start]  # kein Merge-Commit, Agent-Commit gefaltet
+    assert parents(repo) == [start]  # no merge commit, agent commit folded in
     assert git(repo, "show", "HEAD:README.md") == "x\n"
     assert git(repo, "ls-tree", "--name-only", "HEAD", "new.md") == ""
     assert git(repo, "show", "HEAD:src/ok.py") == "x"
@@ -568,7 +568,7 @@ def test_scope_block_reason_counts_paths_beyond_the_listed_ones(repo):
     for i in range(commands.SCOPE_REASON_PATHS + 2):
         (repo / f"f{i}.md").write_text("x")
     commands.checkin(ctx, ISSUE, verify=fake_verify("1"))
-    assert ws.read_handoff().blocked_reason.endswith("(+2 weitere)")
+    assert ws.read_handoff().blocked_reason.endswith("(+2 more)")
 
 
 def test_push_refuses_other_branches(repo):
@@ -581,7 +581,7 @@ def test_push_refuses_other_branches(repo):
 
 
 def finished(repo: Path) -> FakeGitHub:
-    """Eine committete, abgeschlossene Session auf dem Branch."""
+    """A committed, finished session on the branch."""
     gh = FakeGitHub([make_task()])
     ctx, ws = checked_out(repo, gh)
     agent_writes(ws, progress="300/300", status=Status.DONE)
@@ -621,7 +621,7 @@ def test_audit_prepare_restores_deleted_files_and_reveal_removes_them_again(repo
     readme = repo / "README.md"
     assert not readme.exists()
     commands.audit_prepare(ctx, ISSUE)
-    assert readme.exists()  # Löschung ist in der Blind-Phase nicht sichtbar
+    assert readme.exists()  # the deletion is not visible in the blind phase
     commands.audit_reveal(ctx, ISSUE)
     assert not readme.exists() and git(repo, "status", "--porcelain", "README.md").strip() == ""
 
@@ -673,8 +673,8 @@ def test_audit_publish_ignores_auditor_edits_outside_the_report(repo):
     session_before = ws.read_handoff().session
     forged = not_none(ws.read_handoff())
     forged.session, forged.status = 99, Status.ACTIVE
-    ws.write_handoff(forged)  # Prüfer fälscht den Handoff …
-    (ws.relay / "scripts" / "evil.sql").write_text("drop table x")  # … und legt ein Skript ab
+    ws.write_handoff(forged)  # auditor forges the handoff …
+    (ws.relay / "scripts" / "evil.sql").write_text("drop table x")  # … and drops a script
     (repo / SESSION_DIR / "audit" / "AUDIT.md").write_text("ok\n<!-- relay-audit verdict=pass -->\n")
     commands.audit_publish(ctx, ISSUE)
     h = not_none(ws.read_handoff())
@@ -684,8 +684,8 @@ def test_audit_publish_ignores_auditor_edits_outside_the_report(repo):
 
 
 def test_audit_publish_drops_in_progress_merge(repo):
-    """Prüfer lässt einen Merge im Worktree: wird verworfen, sonst committete `commit()`
-    den ganzen Merge als "audit"-Commit."""
+    """Auditor leaves a merge in the worktree: it is discarded, otherwise `commit()` would
+    commit the whole merge as the "audit" commit."""
     commit_on(repo, "main", {"README.md": "main\n"})
     gh = finished(repo)
     ctx = make_ctx(repo, gh)
@@ -694,13 +694,13 @@ def test_audit_publish_drops_in_progress_merge(repo):
     git(repo, "merge", "-q", "--no-commit", "origin/main")
     (repo / SESSION_DIR / "audit" / "AUDIT.md").write_text("ok\n<!-- relay-audit verdict=pass -->\n")
     commands.audit_publish(ctx, ISSUE)
-    assert len(parents(repo)) == 1  # kein Merge-Commit
-    assert git(repo, "show", "HEAD:README.md") == "x\n"  # Base-Änderung nicht mitcommittet
+    assert len(parents(repo)) == 1  # no merge commit
+    assert git(repo, "show", "HEAD:README.md") == "x\n"  # the base change is not committed along
 
 
 def test_audit_publish_commits_only_top_level_evidence(repo, monkeypatch):
-    """Arbeitskopien des Prüfers (ganze Trees, #1159/#312: 1 275 bzw. 2 552 Dateien) gehören nicht
-    in den PR: nur Dateien direkt in `blind/` bis zur Größengrenze, der Rest steht in SKIPPED.md."""
+    """Auditor working copies (whole trees, #1159/#312: 1,275 resp. 2,552 files) do not belong
+    in the PR: only files directly in `blind/` up to the size limit, the rest is in SKIPPED.md."""
     monkeypatch.setattr(workspace_mod, "MAX_EVIDENCE_FILE_BYTES", 10)
     gh = finished(repo)
     ctx = make_ctx(repo, gh)
@@ -736,7 +736,7 @@ def test_copy_evidence_skips_symlinks(tmp_path):
 
 
 def test_copy_evidence_skips_non_regular_files(tmp_path):
-    """FIFOs & Co. dürfen den Publish-Step nicht crashen (shutil.copy2 wirft SpecialFileError)."""
+    """FIFOs & co. must not crash the publish step (shutil.copy2 raises SpecialFileError)."""
     src = tmp_path / "src"
     src.mkdir()
     (src / "01.sql").write_text("q")
@@ -746,7 +746,7 @@ def test_copy_evidence_skips_non_regular_files(tmp_path):
 
 
 def test_copy_evidence_replaces_stale_manifest(tmp_path):
-    """Neuer Lauf ohne Skips entfernt das Manifest des vorherigen Laufs."""
+    """A new run without skips removes the previous run's manifest."""
     src, dest = tmp_path / "src", tmp_path / "dest"
     src.mkdir()
     (src / "sub").mkdir()
@@ -758,7 +758,7 @@ def test_copy_evidence_replaces_stale_manifest(tmp_path):
 
 
 def test_copy_evidence_skips_auditor_manifest_name(tmp_path):
-    """Ein vom Prüfer angelegtes SKIPPED.md wird nicht kopiert, sondern durch die Liste ersetzt."""
+    """A SKIPPED.md created by the auditor is not copied but replaced by the list."""
     src, dest = tmp_path / "src", tmp_path / "dest"
     src.mkdir()
     (src / workspace_mod.SKIPPED_EVIDENCE_FILE).write_text("auditor")
@@ -772,7 +772,7 @@ LINT_REL = f".fabrikant/relay/{ISSUE}/{workspace_mod.LINT_CONFIG_FILE}"
 
 
 def test_session_commits_lint_exclusion_for_relay_dir(repo):
-    """Relay-Skripte/Evidenz dürfen den Lint des Zielrepos nicht brechen (#1160/#313: ruff auf audit/blind/*.py)."""
+    """Relay scripts/evidence must not break the target repo's lint (#1160/#313: ruff on audit/blind/*.py)."""
     ctx, ws = checked_out(repo)
     agent_writes(ws, progress="1")
     commands.checkin(ctx, ISSUE, verify=fake_verify("1"))
@@ -801,19 +801,19 @@ def test_audit_adds_lint_exclusion_to_tasks_from_before(repo):
     assert LINT_REL in git(repo, "show", "--name-only", "--format=", "HEAD").split()
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="ruff nicht installiert")
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="ruff not installed")
 def test_lint_config_takes_relay_dir_out_of_ruff(tmp_path):
-    """Echte ruff-Semantik: verschachtelte Config schließt das Relay-Verzeichnis aus, Rest bleibt geprüft."""
+    """Real ruff semantics: the nested config excludes the relay directory, the rest stays checked."""
     (tmp_path / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["E", "S"]\n')
     relay = tmp_path / ".fabrikant" / "relay" / "1" / "audit" / "blind"
     relay.mkdir(parents=True)
     (relay / "08-sample.py").write_text("import os, random\nx = random.Random(1); y = 2\n")
     (tmp_path / ".fabrikant" / "relay" / "1" / workspace_mod.LINT_CONFIG_FILE).write_text(workspace_mod.LINT_CONFIG)
-    (tmp_path / "app.py").write_text("import os, sys\nx = 1; y = 2\n")  # Lint- und Format-Befunde
+    (tmp_path / "app.py").write_text("import os, sys\nx = 1; y = 2\n")  # lint and format findings
     for cmd in (["check", "--no-cache", "."], ["format", "--check", "--no-cache", "."]):
         out = subprocess.run(["ruff", *cmd], cwd=tmp_path, capture_output=True, text=True)
         report = out.stdout + out.stderr
-        assert out.returncode == 1 and "app.py" in report, (cmd, report)  # Produktcode wird weiter geprüft
+        assert out.returncode == 1 and "app.py" in report, (cmd, report)  # product code is still checked
         assert ".fabrikant" not in report, (cmd, report)
 
 
@@ -834,7 +834,7 @@ def remote_handoff(gh: FakeGitHub, issue: int, **kw) -> None:
 
 
 def fake_history(monkeypatch, records: list[dict]) -> None:
-    """Run-Historie aus rohen Records (wie im Store) — typisiert über den echten Parser."""
+    """Run history from raw records (as in the store) — typed via the real parser."""
     monkeypatch.setattr(commands.runs, "load_runs", lambda project: runs.parse_runs(records, project))
 
 
@@ -868,7 +868,7 @@ def test_dispatch_prefers_new_tasks_and_starts_audits(repo, no_runs):
     remote_handoff(gh, 1, session=3, last_session=NOW - timedelta(days=1))
     calls: list = []
     commands.dispatch(make_ctx(repo, gh), start=starter(calls))
-    assert calls[0][1:] == (LOOP_SESSION, 2, "relay #2 s1")  # kein Handoff = wartet am längsten
+    assert calls[0][1:] == (LOOP_SESSION, 2, "relay #2 s1")  # no handoff = waiting the longest
     gh2 = FakeGitHub([make_task(1, labels=(LABELS.task, LABELS.done))])
     remote_handoff(gh2, 1, session=3)
     commands.dispatch(make_ctx(repo, gh2), start=starter(calls))
@@ -888,15 +888,15 @@ def test_dispatch_applies_blocks_and_notes_without_starting(repo, no_runs):
     assert gh.states[3].verify_pending == Brief("t", BODY).verify_sha256
     assert "mallory" in gh.states[2].note and LABELS.blocked not in gh.task(2, "").labels
     assert "Handoff auf dem Branch ungültig" in gh.states[4].note
-    # Zweiter Tick: Notiz unverändert → kein erneutes Schreiben.
+    # Second tick: note unchanged → no rewriting.
     gh.comments.clear()
     commands.dispatch(make_ctx(repo, gh), start=starter(calls))
     assert 2 not in gh.comments
 
 
 def test_dispatch_isolates_transient_github_error_per_task(repo, no_runs):
-    """Ein GitHubError beim Handoff-Lesen blockiert nur den betroffenen Task —
-    die übrigen Tasks im Tick werden weiterverarbeitet (nächster Tick erneut)."""
+    """A GitHubError while reading the handoff blocks only the affected task —
+    the remaining tasks in the tick are processed further (again on the next tick)."""
     gh = FakeGitHub([make_task(1), make_task(2)])
     remote_handoff(gh, 1, session=1, last_session=NOW - timedelta(hours=2))
     remote_handoff(gh, 2, session=1, last_session=NOW - timedelta(hours=1))
@@ -906,7 +906,7 @@ def test_dispatch_isolates_transient_github_error_per_task(repo, no_runs):
     assert calls == [("demo", LOOP_SESSION, 2, "relay #2 s2")]
     assert "#1: skip — GitHub-Fehler beim Handoff-Lesen" in out
     assert "#2: session" in out
-    assert 1 not in gh.comments  # kein Status-Kommentar für den übersprungenen Task
+    assert 1 not in gh.comments  # no status comment for the skipped task
 
 
 def test_dispatch_waits_while_relay_run_is_active(repo, monkeypatch):
@@ -922,8 +922,8 @@ def test_dispatch_waits_while_relay_run_is_active(repo, monkeypatch):
 
 
 def test_dispatch_busy_guard_scans_full_history_not_recent_window(repo, monkeypatch):
-    # >50 neuere Runs anderer Loops: der laufende Relay-Run fällt aus jedem
-    # "neueste 50"-Fenster — der Guard muss ihn trotzdem sehen.
+    # >50 newer runs of other loops: the running relay run falls out of every
+    # "newest 50" window — the guard must still see it.
     records = [{"id": f"new-{i}", "loop": "develop", "status": "pass"} for i in range(60)]
     records.append({"id": "r1", "loop": LOOP_SESSION, "status": "running"})
     fake_history(monkeypatch, records)
@@ -931,7 +931,7 @@ def test_dispatch_busy_guard_scans_full_history_not_recent_window(repo, monkeypa
     assert out == "relay: läuft bereits — r1 (running)"
 
 
-# ── Helfer ───────────────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 
 def test_run_verify_success_failure_and_timeout(tmp_path):
@@ -1009,10 +1009,10 @@ def test_main_validates_issue_and_maps_errors(monkeypatch, capsys):
         relay_main._ISSUE_COMMANDS, "checkout", lambda ctx, issue: commands.StepSummary("relay #7 audit: fail", "fail")
     )
     assert relay_main.main(["checkout", "--project", "demo", "--issue", "7"]) == 0
-    assert capsys.readouterr().out == "::fabrikant-verdict::fail\nrelay #7 audit: fail\n"  # Verdikt vor der Summary
-    monkeypatch.setattr(commands, "dispatch", lambda ctx: "relay: nichts fällig")
+    assert capsys.readouterr().out == "::fabrikant-verdict::fail\nrelay #7 audit: fail\n"  # verdict before summary
+    monkeypatch.setattr(commands, "dispatch", lambda ctx: "relay: nothing due")
     assert relay_main.main(["dispatch", "--project", "demo"]) == 0
-    assert "nichts fällig" in capsys.readouterr().out
+    assert "nothing due" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1020,13 +1020,13 @@ def test_main_validates_issue_and_maps_errors(monkeypatch, capsys):
     [
         (http_error(502, "u", "Bad Gateway", body=b""), EX_TEMPFAIL),
         (commands.urllib.error.URLError("dns"), EX_TEMPFAIL),
-        (ConfigError("bot_login passt nicht"), EX_CONFIG),
+        (ConfigError("bot_login does not match"), EX_CONFIG),
         (commands.RelayError("api down", FailureKind.TRANSIENT), EX_TEMPFAIL),
         (KeyError("bug"), 1),
     ],
 )
 def test_main_reports_failure_class_as_exit_code(monkeypatch, capsys, exc, code):
-    # ADR 0035: Exit-Code = Fehlerklasse, damit relay.retry (on: transient) überhaupt greift.
+    # ADR 0035: exit code = failure class, so that relay.retry (on: transient) engages at all.
     cfg = RelayConfig(project="demo", repo="o/r", allowed=frozenset({"me"}), bot_login="my-builder-app")
     monkeypatch.setattr(relay_main, "load", lambda project: ({}, cfg))
 
@@ -1051,8 +1051,8 @@ def test_recent_outcomes_groups_finished_relay_runs_by_issue(monkeypatch):
     records = [
         run_record("r5", 7, status="fail", published=True, kind="transient", finished="2026-10-21T10:00:00+00:00"),
         run_record("r4", 7, status="error"),
-        run_record("r3", 7, status="running"),  # nicht beendet
-        run_record("r2", 8, loop="develop"),  # kein Relay-Loop
+        run_record("r3", 7, status="running"),  # not finished
+        run_record("r2", 8, loop="develop"),  # no relay loop
         {"id": "r1", "loop": LOOP_SESSION, "status": "fail", "vars": {"issue_number": "{issue_number}"}},
         run_record("r0", 9, status="pass", published=True, loop=LOOP_AUDIT),
     ]
@@ -1061,7 +1061,7 @@ def test_recent_outcomes_groups_finished_relay_runs_by_issue(monkeypatch):
     assert got == {
         7: [
             commands.RunOutcome("r5", True, FailureKind.TRANSIENT, datetime(2026, 10, 21, 10, tzinfo=UTC)),
-            commands.RunOutcome("r4", False, FailureKind.UNKNOWN),  # Altbestand ohne Klasse
+            commands.RunOutcome("r4", False, FailureKind.UNKNOWN),  # legacy stock without a class
         ],
         9: [commands.RunOutcome("r0", True, None)],
     }
@@ -1077,7 +1077,7 @@ def test_dispatch_blocks_task_after_unclassified_failure_until_unblocked(repo, m
     assert calls == [] and "keine automatische Wiederholung" in out
     assert LABELS.blocked in gh.task(ISSUE, "").labels
     assert gh.states[ISSUE].failures_seen == "20261021T000000Z-relay-session"
-    # Mensch entfernt das Label → quittiert, nächster Tick startet wieder.
+    # Human removes the label → acknowledged, the next tick starts again.
     gh.sync_labels(ISSUE, gh.task(ISSUE, "").labels, set(), {LABELS.blocked})
     commands.dispatch(make_ctx(repo, gh), start=starter(calls))
     assert [c[1] for c in calls] == [LOOP_SESSION]
@@ -1098,7 +1098,7 @@ def test_dispatch_honors_retry_backoff(repo, monkeypatch):
     assert [c[1] for c in calls] == [LOOP_SESSION]
 
 
-# ── Bot-Autor, Ergebnis, Audit-Abschnitt ──────────────────────────────────
+# ── Bot author, result, audit section ──────────────────────────────────
 
 
 def test_publish_commits_as_bot_when_identity_known(repo):

@@ -342,7 +342,7 @@ def load_spec(path: Path, *, check_root: bool = True) -> dict:
         # so a scaffolded spec stays portable.
         data["root"] = str(root if root.is_absolute() else (config.FABRIKANT_HOME / root).resolve())
     data["_path"] = str(path)
-    expand_relay_loops(data)  # `relay:` → generierte Relay-Loops (ADR 0037), danach normal validiert
+    expand_relay_loops(data)  # `relay:` → generated relay loops (ADR 0037), validated normally afterwards
     _validate_spec(data, check_root=check_root)
     return data
 
@@ -480,7 +480,7 @@ def _validate_pr_review_mentions(st: dict, where: str) -> list[str]:
 
 
 def _validate_pr_review_fix(st: dict, where: str) -> list[str]:
-    """pr_review-Fix-Runden: ``fix_variant`` String, ``fix_timeout``/``fix_check_timeout`` int >= 1,
+    """pr_review fix rounds: ``fix_variant`` string, ``fix_timeout``/``fix_check_timeout`` int >= 1,
     ``fix_checks`` list of non-empty strings."""
     errs = _validate_int_field(st, "fix_timeout", where, 1) + _validate_int_field(st, "fix_check_timeout", where, 1)
     if st.get("fix_variant") is not None and not isinstance(st["fix_variant"], str):
@@ -947,7 +947,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
             _t("specs.must_be_registered_provider", v1=HOSTING_KEY, v2=registered_providers(), name=hosting_name)
         )
     if extra_context.KEY in spec:
-        errs += extra_context.validate(spec[extra_context.KEY], "projekt", allow_false=False)
+        errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
     errs += branchprotection.validate(spec)
     mp = spec.get("max_parallel")

@@ -1,4 +1,4 @@
-"""SSE-Stream (stream.py), Transkript (sessionlog.transcript) und die Endpoints dazu."""
+"""SSE stream (stream.py), transcript (sessionlog.transcript) and their endpoints."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _write(runs_dir, status="pass", log="", rid=RID):
 
 
 def _parse(events):
-    """SSE-Wire-Text → [(event, id, data)] (Kommentare übersprungen)."""
+    """SSE wire text → [(event, id, data)] (comments skipped)."""
     out = []
     for e in events:
         if e.startswith(":"):
@@ -45,7 +45,7 @@ def test_finished_run_streams_full_log_then_ends(runs_dir):
     ev = _parse(stream.iter_run_events(RID, "p", sleep=lambda s: None))
     assert [e[0] for e in ev] == ["status", "log", "end"]
     assert ev[1][2]["text"] == "a\nb\n"
-    assert ev[1][1] == "4"  # Byte-Offset hinter der letzten Zeile
+    assert ev[1][1] == "4"  # byte offset after the last line
     assert ev[2][2] == {"status": "pass"}
 
 
@@ -68,7 +68,7 @@ def test_running_run_pushes_new_lines_and_incomplete_line_waits(runs_dir):
 
     ev = _parse(stream.iter_run_events(RID, "p", sleep=sleeper))
     texts = [e[2]["text"] for e in ev if e[0] == "log"]
-    assert texts[0] == "one\n"  # "part" ist unvollständig → zurückgehalten
+    assert texts[0] == "one\n"  # "part" is incomplete → held back
     assert "".join(texts) == "one\npartmore\nial\n"
     assert [e[0] for e in ev if e[0] != "log"] == ["status", "status", "end"]
 
@@ -115,26 +115,26 @@ def test_stream_redacts_secrets(runs_dir, monkeypatch):
 
 
 def test_redact_with_offsets_payload_and_boundaries_stay_aligned(monkeypatch):
-    """Payload und Offsets kommen aus demselben Durchlauf → Längen stimmen immer."""
+    """Payload and offsets come from the same pass → lengths always match."""
     monkeypatch.setattr(secrets, "_runtime_secrets", [SECRET])
     text, boundaries = stream._redact_with_offsets(f"a {SECRET} b\n", 100)
     assert len(text) == len(boundaries)
     assert SECRET not in text
-    # Offsets sind Byte-Positionen HINTER dem jeweiligen Zeichen (ab offset=100).
+    # Offsets are byte positions AFTER the respective character (starting at offset=100).
     assert boundaries[0] == 101  # 'a'
     assert boundaries[-1] == 100 + len(f"a {SECRET} b\n".encode())
 
 
 def test_redact_with_offsets_fails_loud_on_redact_divergence(monkeypatch):
-    """Weicht secrets._redact ab, schlägt der Cross-Check laut fehl (keine stillen Offset-Drifts)."""
+    """If secrets._redact diverges, the cross-check fails loudly (no silent offset drift)."""
     monkeypatch.setattr(secrets, "_runtime_secrets", [SECRET])
-    monkeypatch.setattr(stream, "_redact", lambda s: s.replace(SECRET, "X"))  # andere Länge
+    monkeypatch.setattr(stream, "_redact", lambda s: s.replace(SECRET, "X"))  # different length
     with pytest.raises(AssertionError):
         stream._redact_with_offsets(f"a {SECRET} b\n", 0)
 
 
 def test_read_is_bounded_per_call(tmp_path, monkeypatch):
-    """Ein großer Log-Rest wird fensterweise gelesen, nicht komplett materialisiert."""
+    """A large log remainder is read in windows, not fully materialized."""
     monkeypatch.setattr(stream, "READ_BYTES", 8)
     log = tmp_path / "x.log"
     log.write_bytes(b"aaa\nbbb\nccc\nddd\n")
@@ -150,7 +150,7 @@ def test_read_window_grows_for_long_line(tmp_path, monkeypatch):
     log = tmp_path / "x.log"
     log.write_bytes(b"abcdefghij\nrest")
     assert stream.read_chunk(log, 0) == ("abcdefghij\n", 11)
-    assert stream.read_chunk(log, 11) == ("", 11)  # unvollständige Zeile wartet
+    assert stream.read_chunk(log, 11) == ("", 11)  # incomplete line waits
     assert stream.read_chunk(log, 11, final=True) == ("rest", 15)
 
 
@@ -170,7 +170,7 @@ def test_read_chunk_missing_file(tmp_path):
     assert stream.read_chunk(tmp_path / "x.log", 0) == ("", 0)
 
 
-# ---------------------------------------------------------------- Transkript
+# ---------------------------------------------------------------- Transcript
 def test_transcript_roles_and_pagination():
     put_run("p", {"id": RID, "status": "running"})  # the SQL session log hangs off the run
     lg = sessionlog.SessionLog(RID, "p", "l")
@@ -215,7 +215,7 @@ def test_stream_endpoint_ends_at_run_end_and_redacts(base, runs_dir, monkeypatch
     status, ctype, body = _get(base, f"/api/run/{RID}/stream?project=p")
     assert status == 200 and ctype.startswith("text/event-stream")
     assert SECRET not in body and "event: end" in body
-    # Reconnect via Last-Event-ID: nur der Rest
+    # Reconnect via Last-Event-ID: only the rest
     off = len(f"hello {SECRET}\n".encode())
     _, _, rest = _get(base, f"/api/run/{RID}/stream?project=p", {"Last-Event-ID": str(off)})
     assert "bye" in rest and "hello" not in rest

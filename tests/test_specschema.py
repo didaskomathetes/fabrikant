@@ -286,7 +286,7 @@ def test_loops_empty():
 
 
 def test_unknown_keys_are_accepted():
-    # Parität mit specs._validate_spec: unbekannte Keys werden nicht abgelehnt.
+    # Parity with specs._validate_spec: unknown keys are not rejected.
     assert validate_spec({**_valid_spec(), "loopz": {}}) == []
     assert validate_spec(_with_step({"type": "shell", "cmd": "echo", "bogus": 1})) == []
     spec = _valid_spec()
@@ -300,7 +300,7 @@ def test_hosting_is_an_optional_string():
 
 
 def test_schema_and_semantic_errors_are_not_duplicated(tmp_path):
-    # Ein Fehler (z. B. falscher Step-Typ) darf nur einmal in der Liste stehen.
+    # One error (e.g. wrong step type) must appear only once in the list.
     spec = {**_valid_spec(), "root": str(tmp_path), "commit_via": "x", "github_env_file": 5}
     spec["loops"]["l1"]["tier"] = 9
     spec["loops"]["l1"]["triggers"] = [{"type": "bogus"}]
@@ -356,7 +356,7 @@ def test_max_parallel_non_numeric_string_rejected():
     spec = _valid_spec()
     spec["max_parallel"] = "abc"
     assert validate_spec(spec)
-    spec["max_parallel"] = "3"  # Zahl-String aus vars: ok
+    spec["max_parallel"] = "3"  # numeric string from vars: ok
     assert validate_spec(spec) == []
 
 
@@ -438,13 +438,15 @@ def test_e2e_valid_spec_runs_through_engine(projects_dir, tmp_path):
     assert [s["name"] for s in rec["steps"]] == ["greet", "mark"]
 
 
-def test_e2e_invalid_spec_rejected_at_load(projects_dir, tmp_path):
+@pytest.mark.parametrize(("lang", "message"), [("en", "Broken spec"), ("de", "Spec defekt")])
+def test_e2e_invalid_spec_rejected_at_load(projects_dir, tmp_path, monkeypatch, lang, message):
     """An invalid spec is marked at load time with schema errors (pointer paths)
     and the engine refuses the run before any step starts."""
     from fabrikant.engine import run_loop
     from fabrikant.failures import SetupError
     from fabrikant.specs import load_projects
 
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
     root = tmp_path / "proj"
     root.mkdir()
     (projects_dir / "bad.fabrikant.yaml").write_text(
@@ -457,12 +459,13 @@ def test_e2e_invalid_spec_rejected_at_load(projects_dir, tmp_path):
     err = load_projects()["bad"]["_error"]
     assert "loops/broken/steps/0" in err
     assert "nonexistent" in err
-    with pytest.raises(SetupError, match="Spec defekt"):
+    with pytest.raises(SetupError, match=message):
         run_loop("bad", "broken", trigger="test")
 
 
 def test_schema_ships_inside_the_package():
-    """Das Schema muss im Paketverzeichnis liegen, sonst fehlt es in Wheel-Installs (hatch packt nur src/fabrikant)."""
+    """The schema must live in the package directory, otherwise it is missing from wheel
+    installs (hatch only packs src/fabrikant)."""
     import fabrikant
 
     assert SCHEMA_PATH.is_file()

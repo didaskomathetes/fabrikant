@@ -412,7 +412,7 @@ def complete(
     mcp: McpAccess | None = None,
     chat: bool = False,
 ) -> tuple[str, dict]:
-    """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``. ``mcp``: see :class:`McpAccess`; ``chat``:
+    """→ ``(text, {"input": n, "output": n})``. Raises ``LlmCliError``. ``mcp``: see :class:`McpAccess`; ``chat``:
     a chat call without tools — also only in the sandbox, behind the chat egress proxy."""
     if cli not in CLIS:
         raise LlmCliError(f"unknown CLI '{cli}' (allowed: {', '.join(CLIS)})", FailureKind.ENVIRONMENT)
@@ -428,5 +428,5 @@ def complete(
             failure = classify_agent_output(text)
         # The egress refusal hint (if any) is already in the text: the session's poll appends it once
         # (`_oneshot._annotate_refusal`, the setting of the session's egress profile).
-        raise LlmCliError(f"{cli}: {text or 'fehlgeschlagen'}", failure.kind, failure.retry_after)
+        raise LlmCliError(f"{cli}: {text or 'failed'}", failure.kind, failure.retry_after)
     return res.get("text") or "", res.get("tokens") or {}

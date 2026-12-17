@@ -1,4 +1,4 @@
-"""Trail-Archiv (ADR 0037, Nachtrag 2026-11-03): Hash, Methoden, archivieren + entfernen, wiederherstellen."""
+"""Trail archive (ADR 0037, amendment 2026-11-03): hash, methods, archive + strip, restore."""
 
 import subprocess
 from pathlib import Path
@@ -81,7 +81,7 @@ def test_digest_ignores_only_the_trailer_line_of_the_report():
     signed = report + archive.audit_trailer("a" * 64)
     assert archive.trail_digest({"AUDIT.md": signed.encode()}) == base
     assert archive.trail_digest({"AUDIT.md": (signed + "tampered\n").encode()}) != base
-    # Nur in AUDIT.md: dieselbe Zeile in einer anderen Datei zählt mit.
+    # Only in AUDIT.md: the same line in another file counts.
     assert archive.trail_digest({"x.md": signed.encode()}) != archive.trail_digest({"x.md": report.encode()})
 
 
@@ -115,7 +115,7 @@ def test_config_parses_known_methods_and_rejects_planned_and_unknown_ones():
         RelayConfig.from_spec(spec({"type": "local", "bucket": "b"}))
 
 
-# ── audit-publish: archivieren + entfernen ───────────────────────────────────
+# ── audit-publish: archive + strip ───────────────────────────────────
 
 
 def test_pass_with_git_ref_archives_audit_commit_then_strips_trail(repo):
@@ -126,7 +126,7 @@ def test_pass_with_git_ref_archives_audit_commit_then_strips_trail(repo):
     audit_commit = git(repo, "rev-parse", "HEAD~1").strip()
     assert gh.refs == {f"refs/fabrikant/relay/{ISSUE}/audit-1": audit_commit} and ref.commit == audit_commit
     assert ref.sha256 == state.trail_sha256
-    # Audit-Commit enthält den Trail inkl. Hash-Zeile; der Lösch-Commit danach nichts mehr davon.
+    # The audit commit contains the trail incl. the hash line; the delete commit after it contains none of it.
     report = git(repo, "show", f"{audit_commit}:{TRAIL}/AUDIT.md")
     assert report.endswith(archive.audit_trailer(ref.sha256)) and "All good." in report
     assert f"{TRAIL}/scripts/s1-01.sql" in tracked(repo, audit_commit) and tracked(repo) == []
@@ -134,7 +134,7 @@ def test_pass_with_git_ref_archives_audit_commit_then_strips_trail(repo):
     assert len(ctx.pushed) == 2 and "Trail archiviert (audit-1" in summary
     comment = gh.comments[ISSUE]
     assert "`audit-1`" in comment and f"blob/{audit_commit}/{handoff_path(ISSUE)}" in comment
-    assert "Trail:" not in comment  # keine Warnung
+    assert "Trail:" not in comment  # no warning
 
 
 def test_pass_with_local_archive_writes_manifest_and_files(repo, local_base):
@@ -168,12 +168,12 @@ def test_failed_archive_keeps_trail_and_warns(repo, monkeypatch):
     assert state.archive is None and "trail not archived" in state.trail_warning
     assert f"{TRAIL}/HANDOFF.md" in tracked(repo) and len(ctx.pushed) == 1
     assert "Trail nicht archiviert" in summary and "⚠️ **Trail:**" in gh.comments[ISSUE]
-    assert state.audit == "pass"  # das Verdikt bleibt gültig
+    assert state.audit == "pass"  # the verdict stays valid
 
 
 def test_unverifiable_archive_is_not_stripped(repo, monkeypatch):
     gh = finished(repo)
-    monkeypatch.setattr(gh, "ref_sha", lambda ref: None)  # Ref nach dem Anlegen nicht auffindbar
+    monkeypatch.setattr(gh, "ref_sha", lambda ref: None)  # ref not findable after creating it
     audit(repo, gh, trail_archive=GIT_REF)
     assert gh.states[ISSUE].archive is None and f"{TRAIL}/HANDOFF.md" in tracked(repo)
 
@@ -183,7 +183,7 @@ def test_fail_verdict_archives_nothing(repo):
     audit(repo, gh, report=FAIL, trail_archive=GIT_REF)
     assert gh.refs == {} and gh.states[ISSUE].archive is None
     assert f"{TRAIL}/AUDIT.md" in tracked(repo)
-    assert gh.states[ISSUE].trail_sha256  # auch ein fail ist an den Trail gebunden
+    assert gh.states[ISSUE].trail_sha256  # a fail is also bound to the trail
 
 
 def test_without_config_warns_when_a_pr_contains_the_trail(repo):
@@ -200,7 +200,7 @@ def test_without_config_and_without_pr_there_is_no_warning(repo):
     assert gh.states[ISSUE].trail_warning == ""
 
 
-# ── Trail-Link im PR-Body ────────────────────────────────────────────────────
+# ── Trail link in the PR body ────────────────────────────────────────────────────
 
 PR = 42
 BRANCH = f"fabrikant/relay/{ISSUE}"
@@ -265,11 +265,11 @@ def test_restoring_the_trail_removes_the_pr_link(repo):
     assert gh.pr_bodies[PR] == "Body\n" and "Trail-Link entfernt" in summary
 
 
-# ── Wiederherstellen ─────────────────────────────────────────────────────────
+# ── Restore ─────────────────────────────────────────────────────────
 
 
 def reopen(gh: FakeGitHub) -> None:
-    """Mensch entfernt `done`/`audited`: es soll weitergearbeitet werden."""
+    """Human removes `done`/`audited`: work should continue there."""
     gh.sync_labels(ISSUE, gh.task(ISSUE, "").labels, set(), {LABELS.done, LABELS.audited})
 
 
@@ -313,7 +313,7 @@ def test_dispatcher_reads_the_handoff_from_a_git_ref_archive(repo, no_runs):
     gh.files[f"{ref.commit}:{handoff_path(ISSUE)}"] = git(repo, "show", f"{ref.commit}:{handoff_path(ISSUE)}")
     calls: list = []
     commands.dispatch(make_ctx(repo, gh, trail_archive=GIT_REF), start=starter(calls))
-    assert calls == [("demo", LOOP_SESSION, ISSUE, f"relay #{ISSUE} s2")]  # nicht „erste Session“
+    assert calls == [("demo", LOOP_SESSION, ISSUE, f"relay #{ISSUE} s2")]  # not "first session"
 
 
 def test_dispatcher_blocks_when_the_archive_is_unreadable(repo, no_runs, local_base):
@@ -340,7 +340,7 @@ def test_git_ref_restore_fetches_a_missing_commit(tmp_path):
         fetched.append(spec)
 
     gh = FakeGitHub([])
-    with pytest.raises(archive.ArchiveError):  # Fetch ist ein Fake: Commit bleibt unbekannt
+    with pytest.raises(archive.ArchiveError):  # fetch is a fake: the commit stays unknown
         archive.GitRefArchive(gh, "o/r", root, fetch).restore(ref)
     assert fetched == [f"+refs/fabrikant/relay/{ISSUE}/audit-1:refs/fabrikant/relay/{ISSUE}/audit-1"]
     with pytest.raises(archive.ArchiveError, match="kein Fetch"):

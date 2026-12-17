@@ -133,7 +133,7 @@ def env_providers() -> list[dict]:
 
 
 def list_providers() -> list[dict]:
-    """Alle Provider: Env-Provider, dazu UI-Verbindungen (ADR 0052; gleicher Name → UI ersetzt Env)."""
+    """All providers: env providers plus UI connections (ADR 0052; same name → the UI one replaces the env one)."""
     merged = {p["name"]: p for p in env_providers()}
     try:
         for c in connections.db_connections(connections.ConnectionKind.LLM):

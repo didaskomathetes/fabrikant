@@ -1,4 +1,4 @@
-"""Golden Runs + Eval-Harness (Roadmap #130, auf ADR 0061 Replay aufbauend).
+"""Golden runs + eval harness (Roadmap #130; builds on ADR 0061 replay).
 
 Covers ``stable_outcomes``/``capture_golden`` (pinned baseline), golden-file
 load/save (``projects/<p>.golden.json``), ``compare_golden`` (regression

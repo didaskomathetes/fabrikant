@@ -1,4 +1,4 @@
-"""agent_state + filelock: gemeinsamer, gelockter Agent-State über parallele Runs (ADR 0028)."""
+"""agent_state + filelock: shared, locked agent state across parallel runs (ADR 0028)."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def test_resume_seed_preserves_local_state_and_original_snapshot(tmp_path):
 
 
 def test_parallel_runs_lose_no_updates(tmp_path):
-    """Zwei Runs seeden denselben Stand, ändern verschiedene Keys → beide bleiben erhalten."""
+    """Two runs seed the same state, change different keys → both are preserved."""
     wd1, wd2 = tmp_path / "wd1", tmp_path / "wd2"
     snap1 = agent_state.seed("p", wd1)
     snap2 = agent_state.seed("p", wd2)
@@ -73,11 +73,11 @@ def test_merge_updates_and_deletions(tmp_path):
     (shared / "replied-comments.json").write_text(json.dumps({"a": True, "b": True, "c": True}))
     wd = tmp_path / "wd"
     snap = agent_state.seed("p", wd)
-    _write(wd, "replied-comments.json", {"a": True, "c": "neu", "d": True})  # b gelöscht, c geändert, d neu
-    # zwischenzeitlich schreibt ein anderer Run "e"
+    _write(wd, "replied-comments.json", {"a": True, "c": "new", "d": True})  # b deleted, c changed, d new
+    # in the meantime, another run writes "e"
     (shared / "replied-comments.json").write_text(json.dumps({"a": True, "b": True, "c": True, "e": True}))
     agent_state.merge_back("p", wd, snap)
-    assert _read(shared / "replied-comments.json") == {"a": True, "c": "neu", "d": True, "e": True}
+    assert _read(shared / "replied-comments.json") == {"a": True, "c": "new", "d": True, "e": True}
 
 
 @pytest.mark.parametrize("merge_delete_first", [True, False])
@@ -104,9 +104,9 @@ def test_merge_delete_does_not_lose_concurrent_update(tmp_path, merge_delete_fir
 
 def test_merge_rejects_corrupt_local_file_without_touching_shared_state(tmp_path):
     wd = tmp_path / "wd"
-    agent_state.merge_back("p", wd)  # keine Dateien: No-Op
+    agent_state.merge_back("p", wd)  # no files: no-op
     (wd / "state").mkdir(parents=True)
-    (wd / "state" / "reviewed-prs.json").write_text("{kaputt")
+    (wd / "state" / "reviewed-prs.json").write_text("{corrupt")
     shared = agent_state.shared_dir("p") / "reviewed-prs.json"
     shared.parent.mkdir(parents=True)
     shared.write_text(json.dumps({"valid": True}))
@@ -118,12 +118,12 @@ def test_merge_rejects_corrupt_local_file_without_touching_shared_state(tmp_path
 def test_merge_rejects_corrupt_shared_file_without_overwriting_it(tmp_path):
     shared = agent_state.shared_dir("p") / "reviewed-prs.json"
     shared.parent.mkdir(parents=True)
-    shared.write_text("{kaputt")
+    shared.write_text("{corrupt")
     wd = tmp_path / "wd"
     _write(wd, "reviewed-prs.json", {"new": True})
     with pytest.raises(agent_state.AgentStateError):
         agent_state.merge_back("p", wd, {})
-    assert shared.read_text() == "{kaputt"
+    assert shared.read_text() == "{corrupt"
 
 
 def test_concurrent_merges_threads(tmp_path):
@@ -162,7 +162,7 @@ def test_locked_is_exclusive(tmp_path):
 
 
 def test_state_step_concurrent_add_loses_nothing(tmp_path):
-    """state-Step: paralleles `add` auf denselben Zähler (Read-Modify-Write unter Lock)."""
+    """state step: parallel `add` on the same counter (read-modify-write under lock)."""
     from fabrikant.steps.state import _step_state
 
     root = tmp_path / "root"
@@ -186,7 +186,7 @@ def _git(cwd, *args):
 
 @pytest.mark.parametrize("subpath", ["", "fabrikant"])
 def test_seed_excludes_state_dir_anchored_to_workdir(tmp_path, subpath):
-    """state/ landet nie im Commit — gleichnamige Verzeichnisse woanders bleiben sichtbar."""
+    """state/ never lands in the commit — same-named directories elsewhere remain visible."""
     repo = tmp_path / "repo"
     workdir = repo / subpath if subpath else repo
     workdir.mkdir(parents=True)
@@ -202,5 +202,5 @@ def test_seed_excludes_state_dir_anchored_to_workdir(tmp_path, subpath):
 
 
 def test_seed_outside_git_is_noop_for_exclude(tmp_path):
-    agent_state.seed("p", tmp_path)  # kein Git-Checkout → kein Fehler
+    agent_state.seed("p", tmp_path)  # no git checkout → no error
     assert (tmp_path / "state").is_dir()

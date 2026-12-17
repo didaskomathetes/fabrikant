@@ -1,7 +1,8 @@
-"""Per-Run-Agent-Sandbox (ADR 0054): Env, docker-run-Rendering, git-Austausch, Container-Stop."""
+"""Per-run agent sandbox (ADR 0054): env, docker-run rendering, git exchange, container stop."""
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -14,13 +15,13 @@ import pytest
 from fabrikant import config, egress, sandbox
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 
-_REAL_STOP_CONTAINER = sandbox.stop_container  # vor dem autouse-Mock
+_REAL_STOP_CONTAINER = sandbox.stop_container  # before the autouse mock
 _EX = sandbox.Exchange(tmpdir=Path("/x/ex"), base="abc", ref="refs/fabrikant/sandbox/sid123")
 
 
 @pytest.fixture(autouse=True)
 def _no_real_docker(monkeypatch):
-    """`finish_exchange` stoppt den Container — in Tests ohne echtes docker; Aufrufe werden gesammelt."""
+    """`finish_exchange` stops the container — in tests without real docker; calls are collected."""
     stopped: list[str] = []
     monkeypatch.setattr(sandbox, "stop_container", stopped.append)
     return stopped
@@ -54,7 +55,7 @@ def test_from_env_defaults_and_overrides(monkeypatch):
     assert cfg.memory == "4g" and cfg.cpus == "2" and cfg.pids_limit == 512
     assert cfg.network == "fabrikant-sandbox"
     assert cfg.work_size == sandbox.DEFAULT_WORK_SIZE and cfg.tmp_size == sandbox.DEFAULT_TMP_SIZE
-    assert cfg.proxy_url == egress.agent_proxy_url()  # Default: der von `fabrikant egress start` gestartete Proxy
+    assert cfg.proxy_url == egress.agent_proxy_url()  # default: the proxy started by `fabrikant egress start`
 
     env = {
         sandbox.IMAGE_VAR: "my/img:1",
@@ -73,10 +74,10 @@ def test_from_env_defaults_and_overrides(monkeypatch):
 
 
 def test_from_env_invalid_pids_limit_raises_cleanly(monkeypatch):
-    """Nicht-numerische PIDs-Limit → saubere RuntimeError mit Var-Namen
-    (gleiche Fehlerklasse wie egress' Port-Validation)."""
+    """Non-numeric PIDs limit → clean RuntimeError naming the variable
+    (same error class as egress's port validation)."""
     with pytest.raises(RuntimeError, match=sandbox.PIDS_LIMIT_VAR):
-        sandbox.SandboxConfig.from_env({sandbox.PIDS_LIMIT_VAR: "fünfhundert"})
+        sandbox.SandboxConfig.from_env({sandbox.PIDS_LIMIT_VAR: "five hundred"})
 
 
 def test_container_name_is_docker_safe():
@@ -104,8 +105,8 @@ def _cfg(proxy_url: str = "http://proxy:8888") -> sandbox.SandboxConfig:
 
 
 def _effective_env(cmd: list[str], host_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Die im Container effektive Env: `-e K=V` (fester Wert) bzw. `-e K` (Wert aus der Env des
-    docker-CLI-Prozesses = `host_env`); letztes Flag gewinnt (Docker-Semantik bei doppeltem -e)."""
+    """The env effective in the container: `-e K=V` (fixed value) or `-e K` (value from the
+    docker CLI process' env = `host_env`); the last flag wins (Docker semantics for duplicate -e)."""
     env: dict[str, str] = {}
     for i, arg in enumerate(cmd):
         if arg == "-e" and i + 1 < len(cmd):
@@ -119,7 +120,7 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     cmd = sandbox.render_docker_cmd(_cfg(), "sid123", ["claude", "--print"], _EX, host_env)
     assert cmd[:2] == ["docker", "run"]
     assert "--rm" in cmd and "--init" in cmd and sandbox.container_name("sid123") in cmd
-    # Prompt kommt via stdin: ohne -i hängt docker stdin nicht an (kein -t: kein TTY)
+    # The prompt comes via stdin: without -i docker does not attach stdin (no -t: no TTY)
     assert "-i" in cmd and "-t" not in cmd
     assert cmd[cmd.index("--network") + 1] == "fabrikant-sandbox"
     assert cmd[cmd.index("--cap-drop") + 1] == "ALL"
@@ -127,14 +128,14 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     assert cmd[cmd.index("--memory") + 1] == "4g"
     assert cmd[cmd.index("--cpus") + 1] == "2"
     assert cmd[cmd.index("--pids-limit") + 1] == "512"
-    assert cmd[cmd.index("--memory-swap") + 1] == "4g"  # = memory: kein Swap
+    assert cmd[cmd.index("--memory-swap") + 1] == "4g"  # = memory: no swap
     assert cmd[cmd.index("--pull") + 1] == "never"
     assert "--read-only" in cmd
     assert cmd[cmd.index("-u") + 1] == "1000:1000"
-    # Kein Worktree-Mount: Bundle read-only hinein, nur das Austauschverzeichnis schreibbar.
+    # No worktree mount: bundle read-only in, only the exchange directory writable.
     mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
     assert mounts == ["/x/ex/base.bundle:/in/base.bundle:ro", "/x/ex/out:/out"]
-    # Arbeitsklon im tmpfs (exec für Build-Tools, Größe begrenzt), read-only root fs.
+    # Working clone in tmpfs (exec for build tools, size bounded), read-only root fs.
     tmpfs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--tmpfs"]
     assert tmpfs == [
         "/tmp:size=1g",  # /tmp sized by `tmp_size` (test runners write temp files here)
@@ -142,28 +143,28 @@ def test_render_docker_cmd_has_hardening_and_mounts():
         "/work:rw,exec,mode=1777,size=2g",
     ]
     assert cmd[cmd.index("-w") + 1] == "/work"
-    # Env als explizite -e-Flags (kein --env-file, kein os.environ).
+    # Env as explicit -e flags (no --env-file, no os.environ).
     env = _effective_env(cmd, host_env)
     assert env["TZ"] == "UTC" and env["GH_TOKEN"] == "ghs_SECRET"
-    # Secrets nie im argv (`ps`, `docker inspect`): nur `-e GH_TOKEN`, der Wert kommt aus der CLI-Env.
+    # Secrets never in argv (`ps`, `docker inspect`): only `-e GH_TOKEN`, the value comes from the CLI env.
     assert "ghs_SECRET" not in " ".join(cmd) and "GH_TOKEN" in cmd
-    assert "PATH" not in env  # Host-PATH würde die Image-Binaries verdecken
+    assert "PATH" not in env  # The host PATH would shadow the image binaries
     assert env["HOME"] == "/home/agent"
-    # Proxy-Env nur wenn konfiguriert.
+    # Proxy env only when configured.
     assert env["HTTP_PROXY"] == "http://proxy:8888" and env["HTTPS_PROXY"] == "http://proxy:8888"
     assert env["http_proxy"] == env["https_proxy"] == "http://proxy:8888"
-    # Loopback am Proxy vorbei (lokale Test-Server), in beiden Schreibweisen.
+    # Loopback bypasses the proxy (local test servers), in both spellings.
     assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1"
-    # Entrypoint-Skript mit Basis-Ref, dann der Agent-Befehl.
+    # Entrypoint script with the base ref, then the agent command.
     assert cmd[cmd.index("--entrypoint") + 1] == "sh"
     i = cmd.index("test/img:1")
     assert cmd[i + 1 :] == ["-c", sandbox.entrypoint_script(), "fabrikant-sandbox", _EX.ref, "claude", "--print"]
 
 
 def test_realistic_host_env_is_stripped_and_overridden():
-    """Reale ADR-0050-Env (HOME=/root, XDG_*, TMPDIR): im Container müssen die
-    Host-Pfade weg sein — sonst zeigt HOME auf die READ-ONLY-Root-FS und jeder
-    Run bricht mit Permission denied."""
+    """Real ADR 0050 env (HOME=/root, XDG_*, TMPDIR): in the container the host paths
+    must be gone — otherwise HOME points at the read-only root fs and every run
+    fails with permission denied."""
     host_env = {
         "HOME": "/root",
         "PATH": "/root/.local/bin:/usr/local/bin:/usr/bin",
@@ -180,10 +181,10 @@ def test_realistic_host_env_is_stripped_and_overridden():
     assert env["XDG_CONFIG_HOME"] == "/home/agent/.config"
     assert env["XDG_CACHE_HOME"] == "/home/agent/.cache"
     assert env["TMPDIR"] == "/tmp"
-    assert env["UV_CACHE_DIR"] == "/work/.uv-cache"  # neben dem Klon /work/repo, nicht darin
+    assert env["UV_CACHE_DIR"] == "/work/.uv-cache"  # next to the clone /work/repo, not in it
     assert env["TZ"] == "UTC" and env["USER"] == "dom"
     assert "PATH" not in env
-    # Kein Host-Pfad darf in der effektiven Env landen.
+    # No host path may end up in the effective env.
     assert not any(str(v).startswith("/root") for v in env.values())
 
 
@@ -204,10 +205,10 @@ def test_stop_container_calls_docker_rm_f(monkeypatch):
 
 def test_stop_container_survives_hanging_docker(monkeypatch):
     def hang(*a, **k):
-        raise subprocess.TimeoutExpired(a[0], k["timeout"])  # stop_container setzt immer ein Timeout
+        raise subprocess.TimeoutExpired(a[0], k["timeout"])  # stop_container always sets a timeout
 
     monkeypatch.setattr(sandbox.subprocess, "run", hang)
-    _REAL_STOP_CONTAINER("sid")  # kein Fehler: cancel() darf nicht mit hängen
+    _REAL_STOP_CONTAINER("sid")  # no error: cancel() must not hang on it
 
 
 def _fake_run(calls, ps_out="a\nb\n", rc=0):
@@ -298,7 +299,7 @@ def test_config_from_env_mounts_packaged_scripts_only_if_present(monkeypatch, tm
     assert sandbox.SandboxConfig.from_env({}).helper_scripts == ()
 
 
-# --- git-Austausch (ohne Docker: das Entrypoint-Skript läuft lokal mit Host-Pfaden) -----------------
+# --- git exchange (without Docker: the entrypoint script runs locally with host paths) -----------------
 
 
 def _sh(cwd: Path, *cmd: str) -> str:
@@ -307,14 +308,14 @@ def _sh(cwd: Path, *cmd: str) -> str:
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    """Worktree mit einem Commit: a.txt, gone.txt, bin.dat (binär)."""
+    """Worktree with one commit: a.txt, gone.txt, bin.dat (binary)."""
     wt = tmp_path / "wt"
     wt.mkdir()
     _sh(wt, "git", "init", "-q", "-b", "main")
     _sh(wt, "git", "config", "user.name", "t")
     _sh(wt, "git", "config", "user.email", "t@t")
-    (wt / "a.txt").write_text("eins\n")
-    (wt / "gone.txt").write_text("weg\n")
+    (wt / "a.txt").write_text("one\n")
+    (wt / "gone.txt").write_text("gone\n")
     (wt / "bin.dat").write_bytes(bytes(range(256)))
     (wt / ".gitignore").write_text("ignored.log\n")
     _sh(wt, "git", "add", "-A")
@@ -323,7 +324,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> subprocess.CompletedProcess[bytes]:
-    """Das Entrypoint-Skript wie im Container ausführen — `agent` ist ein sh-Snippet im Klon."""
+    """Run the entrypoint script as in the container — `agent` is an sh snippet in the clone."""
     script = sandbox.entrypoint_script(
         work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
     )
@@ -331,7 +332,7 @@ def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> subproce
     p = subprocess.run(
         ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", agent], env=env, capture_output=True
     )
-    assert b"fabrikant-base" not in p.stdout  # git-Ausgaben gehen nach stderr, stdout gehört dem Agenten
+    assert b"fabrikant-base" not in p.stdout  # git output goes to stderr, stdout belongs to the agent
     return p
 
 
@@ -352,82 +353,82 @@ def _state(wt: Path) -> tuple[str, str, str]:
 def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     head, staged, refs = _state(repo)
     ex = sandbox.prepare_exchange("sid-1", str(repo))
-    # Sauberer Worktree → Basis ist der HEAD-Baum, aber flach (#148): ein Commit ohne Eltern, keine Geschichte.
+    # Clean worktree → the base is the HEAD tree, but shallow (#148): one commit without parents, no history.
     assert ex.base != head.strip()
     assert _sh(repo, "git", "rev-list", "--count", ex.base.strip()) == "1\n"
     assert _sh(repo, "git", "rev-parse", f"{ex.base.strip()}^{{tree}}") == _sh(
         repo, "git", "rev-parse", f"{head.strip()}^{{tree}}"
     )
     agent = (
-        "printf 'zwei\\n' >> a.txt && rm gone.txt && echo neu > new.txt && echo x > ignored.log && printf 'agent-out'"
+        "printf 'two\\n' >> a.txt && rm gone.txt && echo new > new.txt && echo x > ignored.log && printf 'agent-out'"
     )
     assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
-    assert (repo / "a.txt").read_text() == "eins\nzwei\n"
+    assert (repo / "a.txt").read_text() == "one\ntwo\n"
     assert not (repo / "gone.txt").exists()
-    assert (repo / "new.txt").read_text() == "neu\n"
-    assert not (repo / "ignored.log").exists()  # ignorierte Dateien bleiben im Container
+    assert (repo / "new.txt").read_text() == "new\n"
+    assert not (repo / "ignored.log").exists()  # ignored files stay in the container
     assert (repo / "bin.dat").read_bytes() == bytes(range(256))
-    # HEAD, Index und Refs unverändert; Austauschverzeichnis weg.
+    # HEAD, index and refs unchanged; exchange directory gone.
     assert _state(repo) == (head, staged, refs)
     assert not ex.tmpdir.exists()
 
 
 def _deep_repo(tmp_path: Path) -> Path:
-    """Ein Repo mit langer Geschichte und gelöschten Dateien (#148): unkomprimierbarer Inhalt pro Commit,
-    alte Dateien (die "alten Geheimnisse") stehen nur in der Geschichte, nicht im Stand."""
+    """A repo with long history and deleted files (#148): incompressible content per commit,
+    old files (the "old secrets") are only in the history, not in the current state."""
     wt = tmp_path / "deep"
     wt.mkdir()
     _sh(wt, "git", "init", "-q", "-b", "main")
     _sh(wt, "git", "config", "user.name", "t")
     _sh(wt, "git", "config", "user.email", "t@t")
     for i in range(20):
-        (wt / "current.dat").write_bytes(os.urandom(131072))  # unkomprimierbar: Delta-Packung hilft nichts
+        (wt / "current.dat").write_bytes(os.urandom(131072))  # incompressible: delta packing does not help
         (wt / f"secret-{i}.dat").write_bytes(f"secret {i}\n".encode())
         _sh(wt, "git", "add", "-A")
         _sh(wt, "git", "commit", "-q", "-m", f"c{i}")
         if i:
-            (wt / f"secret-{i - 1}.dat").unlink()  # alt wird gelöscht, bleibt in der Geschichte
+            (wt / f"secret-{i - 1}.dat").unlink()  # the old one is deleted, stays in the history
             _sh(wt, "git", "add", "-A")
             _sh(wt, "git", "commit", "-q", "-m", f"rm{i}")
     return wt
 
 
 def test_shallow_bundle_of_a_large_repository_ships_no_history(tmp_path):
-    """#148: Große Repos reisen flach — der Stand als ein Commit, die Geschichte (gelöschte Dateien,
-    alte Geheimnisse) bleibt auf dem Host. Verglichen mit dem Full-History-Bundle der alten Weise."""
+    """#148: Large repos travel shallow — the current state as one commit, the history (deleted files,
+    old secrets) stays on the host. Compared with the old way's full-history bundle."""
     repo = _deep_repo(tmp_path)
     head = _sh(repo, "git", "rev-parse", "HEAD").strip()
     full = tmp_path / "full.bundle"
     _sh(repo, "git", "bundle", "create", "-q", str(full), "HEAD")
     ex = sandbox.prepare_exchange("shallow-big", str(repo))
     try:
-        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # Stand allein << ganze Geschichte
+        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # state alone << whole history
         clone = tmp_path / "clone"
         clone.mkdir()
-        _sh(clone, "git", "init", "-q")  # der Bundle-Inhalt, wie im Container: init + Fetch der Base-Ref
+        _sh(clone, "git", "init", "-q")  # the bundle content, as in the container: init + fetch of the base ref
         _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
-        assert _sh(clone, "git", "rev-list", "--count", "refs/heads/base").strip() == "1"  # genau ein Commit
+        assert _sh(clone, "git", "rev-list", "--count", "refs/heads/base").strip() == "1"  # exactly one commit
         assert (
             _sh(clone, "git", "rev-parse", "refs/heads/base^{tree}").strip()
             == _sh(repo, "git", "rev-parse", f"{head}^{{tree}}").strip()
-        )  # der Stand selbst ist vollständig
+        )  # the state itself is complete
         listing = _sh(clone, "git", "ls-tree", "-r", "--name-only", "refs/heads/base")
         assert "current.dat" in listing
-        assert "secret-0.dat" not in listing  # gelöschte Geheimnisse reisen nicht mit
+        assert "secret-0.dat" not in listing  # deleted secrets do not travel along
     finally:
         sandbox.discard_exchange(ex, str(repo))
 
 
 def test_roundtrip_on_a_large_repository_still_exchanges(tmp_path):
-    """Die flache Weise lässt den Austausch unverändert: Agentenänderung kommt zurück, Refs bleiben sauber."""
+    """The shallow way leaves the exchange unchanged: the agent change comes back, refs stay clean."""
     deep = _deep_repo(tmp_path)
     ex = sandbox.prepare_exchange("shallow-rt", str(deep))
-    assert _run_container(ex, tmp_path, "echo mehr >> current.dat && echo neu > neu.txt").returncode == 0
+    assert _run_container(ex, tmp_path, "echo more >> current.dat && echo new > new.txt").returncode == 0
     assert sandbox.finish_exchange(ex, str(deep)) is None
-    assert (deep / "current.dat").read_bytes().endswith(b"mehr\n")
-    assert (deep / "neu.txt").read_text() == "neu\n"
-    assert "refs/fabrikant/sandbox" not in _sh(deep, "git", "for-each-ref")  # aufgeräumt
+    assert (deep / "current.dat").read_bytes().endswith(b"more\n")
+    assert (deep / "new.txt").read_text() == "new\n"
+    assert "refs/fabrikant/sandbox" not in _sh(deep, "git", "for-each-ref")  # cleaned up
     assert not ex.tmpdir.exists()
 
 
@@ -509,17 +510,17 @@ def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
 
 
 def test_roundtrip_carries_uncommitted_host_state_without_touching_index(repo, tmp_path):
-    (repo / "a.txt").write_text("host-geaendert\n")
-    (repo / "untracked.txt").write_text("vom vorigen Step\n")
+    (repo / "a.txt").write_text("host-changed\n")
+    (repo / "untracked.txt").write_text("from the previous step\n")
     head, staged, _ = _state(repo)
     ex = sandbox.prepare_exchange("sid-2", str(repo))
-    assert ex.base != head.strip()  # temporärer Commit mit dem Host-Stand
-    assert _sh(repo, "git", "status", "--porcelain") == " M a.txt\n?? untracked.txt\n"  # Index unberührt
-    agent = "test \"$(cat untracked.txt)\" = 'vom vorigen Step' && echo agent >> a.txt"
+    assert ex.base != head.strip()  # temporary commit with the host state
+    assert _sh(repo, "git", "status", "--porcelain") == " M a.txt\n?? untracked.txt\n"  # index untouched
+    agent = "test \"$(cat untracked.txt)\" = 'from the previous step' && echo agent >> a.txt"
     assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
-    assert (repo / "a.txt").read_text() == "host-geaendert\nagent\n"
-    assert (repo / "untracked.txt").read_text() == "vom vorigen Step\n"
+    assert (repo / "a.txt").read_text() == "host-changed\nagent\n"
+    assert (repo / "untracked.txt").read_text() == "from the previous step\n"
     assert _state(repo)[:2] == (head, staged)
 
 
@@ -530,18 +531,18 @@ def test_agent_commits_are_collapsed_into_worktree_changes(repo, tmp_path):
     assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert _state(repo)[0] == head
-    assert (repo / "a.txt").read_text() == "eins\nc\n" and (repo / "d.txt").exists()
+    assert (repo / "a.txt").read_text() == "one\nc\n" and (repo / "d.txt").exists()
 
 
 def test_failed_agent_keeps_exit_code_and_changes_are_applied(repo, tmp_path):
     ex = sandbox.prepare_exchange("sid-4", str(repo))
-    assert _run_container(ex, tmp_path, "echo halb >> a.txt; exit 3").returncode == 3
+    assert _run_container(ex, tmp_path, "echo half >> a.txt; exit 3").returncode == 3
     assert sandbox.finish_exchange(ex, str(repo)) is None
-    assert (repo / "a.txt").read_text() == "eins\nhalb\n"
+    assert (repo / "a.txt").read_text() == "one\nhalf\n"
 
 
 def _harness(repo: Path) -> Path:
-    """Austauschverzeichnis wie bei Relay: lokal ausgeschlossen, mit Arbeitskopie und Local-Datei."""
+    """Exchange directory like in relay: locally excluded, with a working copy and local file."""
     h = repo / HARNESS_DIR
     (repo / ".git" / "info" / "exclude").write_text(f"/{HARNESS_DIR}/\n")
     (h / "audit" / "work").mkdir(parents=True)
@@ -554,13 +555,13 @@ def _harness(repo: Path) -> Path:
 def test_harness_dir_travels_both_ways_but_local_paths_stay(repo, tmp_path):
     h = _harness(repo)
     head, staged, _ = _state(repo)
-    assert _sh(repo, "git", "status", "--porcelain") == ""  # nur Lokal-Ignoriertes
+    assert _sh(repo, "git", "status", "--porcelain") == ""  # only locally ignored
     ex = sandbox.prepare_exchange("sid-h", str(repo))
-    assert ex.base != head.strip()  # trotz sauberem Status: das Austauschverzeichnis reist mit
+    assert ex.base != head.strip()  # despite the clean status: the exchange directory travels along
     agent = (
         f'test "$(cat {HARNESS_DIR}/BRIEF.md)" = brief && test ! -e {HARNESS_DIR}/audit/work'
         f" && mkdir -p {HARNESS_DIR}/audit && echo report > {HARNESS_DIR}/audit/AUDIT.md"
-        f" && echo evidence > {HARNESS_DIR}/audit/ignored.log"  # .gitignore des Repos gilt hier nicht
+        f" && echo evidence > {HARNESS_DIR}/audit/ignored.log"  # the repo's .gitignore does not apply here
         f" && mkdir -p {HARNESS_DIR}/audit/work && echo c > {HARNESS_DIR}/audit/work/scratch"
     )
     assert _run_container(ex, tmp_path, agent).returncode == 0
@@ -586,11 +587,11 @@ def test_embedded_repo_in_harness_dir_is_not_carried(repo):
 
 
 def test_entrypoint_without_harness_dir_still_returns_changes(repo, tmp_path):
-    # Kein Austauschverzeichnis (Nicht-Relay-Step): Staging der Carry-Pfade ist ein No-Op.
+    # No exchange directory (non-relay step): staging the carry paths is a no-op.
     ex = sandbox.prepare_exchange("sid-e", str(repo))
-    assert _run_container(ex, tmp_path, "echo neu > new.txt").returncode == 0
+    assert _run_container(ex, tmp_path, "echo new > new.txt").returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
-    assert (repo / "new.txt").read_text() == "neu\n"
+    assert (repo / "new.txt").read_text() == "new\n"
     assert not (repo / HARNESS_DIR).exists()
 
 
@@ -603,8 +604,8 @@ def test_no_result_bundle_changes_nothing(repo):
 
 
 def _forge_result_head(ex: sandbox.Exchange, repo: Path, tree_entries: str, parent: str) -> None:
-    """Ergebnis-Bundle eines manipulierten Containers: Commit mit beliebigem Tree (mktree),
-    als `HEAD` gebündelt wie im Entrypoint — gebaut in einem Wegwerf-Klon."""
+    """Result bundle of a tampered container: commit with an arbitrary tree (mktree),
+    bundled as `HEAD` as in the entrypoint — built in a throwaway clone."""
     tree = subprocess.run(
         ["git", "mktree"], cwd=repo, input=tree_entries, check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -612,7 +613,7 @@ def _forge_result_head(ex: sandbox.Exchange, repo: Path, tree_entries: str, pare
     forge = ex.tmpdir / "forge"
     _sh(ex.tmpdir, "git", "init", "-q", str(forge))
     _sh(forge, "git", "fetch", "-q", str(repo), commit)
-    _sh(forge, "git", "update-ref", "--no-deref", "HEAD", commit)  # kein Checkout: .GIT im Tree
+    _sh(forge, "git", "update-ref", "--no-deref", "HEAD", commit)  # no checkout: .GIT in the tree
     _sh(forge, "git", "bundle", "create", "-q", str(ex.result_bundle), "HEAD")
 
 
@@ -648,7 +649,7 @@ def test_result_touching_private_harness_dir_is_rejected(repo, tmp_path):
     entries = f"040000 tree {harness}\t{HARNESS_PRIVATE_DIR}\n100644 blob {_blob(repo, 'x')}\ta.txt\n"
     _forge_result_head(ex, repo, entries, ex.base)
     before = _sh(repo, "git", "status", "--porcelain")
-    with pytest.raises(sandbox.SandboxError, match="Harness"):
+    with pytest.raises(sandbox.SandboxError, match="harness"):
         sandbox.apply_result(ex, str(repo))
     assert _sh(repo, "git", "status", "--porcelain") == before
     assert not (repo / HARNESS_PRIVATE_DIR).exists()
@@ -657,17 +658,17 @@ def test_result_touching_private_harness_dir_is_rejected(repo, tmp_path):
 
 def test_result_not_descending_from_base_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-7", str(repo))
-    _forge_result_head(ex, repo, f"100644 blob {_blob(repo, 'fremd')}\tfremd.txt\n", "")
+    _forge_result_head(ex, repo, f"100644 blob {_blob(repo, 'foreign')}\tforeign.txt\n", "")
     with pytest.raises(sandbox.SandboxError, match="Basis-Commit"):
         sandbox.apply_result(ex, str(repo))
-    assert not (repo / "fremd.txt").exists()
+    assert not (repo / "foreign.txt").exists()
     sandbox.discard_exchange(ex, str(repo))
 
 
 def test_symlinked_result_bundle_is_rejected(repo, tmp_path):
     ex = sandbox.prepare_exchange("sid-8", str(repo))
     secret = tmp_path / "host-secret"
-    secret.write_text("geheim")
+    secret.write_text("secret")
     ex.result_bundle.symlink_to(secret)
     assert "keine reguläre Datei" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
@@ -708,7 +709,7 @@ def _container_clone(ex: sandbox.Exchange, repo: Path, tmp_path: Path) -> Path:
 def _bundle_container_result(ex: sandbox.Exchange, clone: Path) -> None:
     """The entrypoint's result step: commit everything, bundle `fabrikant-base..HEAD`."""
     _sh(clone, "git", "add", "-A")
-    _sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "fabrikant-sandbox: Ergebnis")
+    _sh(clone, "git", "commit", "-q", "--allow-empty", "-m", "fabrikant-sandbox: result")
     _sh(clone, "git", "bundle", "create", "-q", str(ex.result_bundle), "fabrikant-base..HEAD")
 
 
@@ -777,15 +778,15 @@ def test_amend_of_anchor_is_rejected(repo, tmp_path):
 
 def test_result_ending_on_unnamed_main_is_rejected(repo, tmp_path):
     """A result ending on a host branch the step did not name (here main) would silently revert the
-    worktree state (the uncommitted `lokal`) — it is rejected retryably, the worktree stays."""
-    (repo / "a.txt").write_text("lokal\n")  # uncommitted worktree change → base tree ≠ main
+    worktree state (the uncommitted `local`) — it is rejected retryably, the worktree stays."""
+    (repo / "a.txt").write_text("local\n")  # uncommitted worktree change → base tree ≠ main
     ex = sandbox.prepare_exchange("sid-main", str(repo), result_refs=(_PR_REF,))
     try:
         clone = _container_clone(ex, repo, tmp_path)
         _sh(clone, "git", "checkout", "-q", "main")
         _bundle_container_result(ex, clone)
         _assert_rejected(ex, repo)
-        assert (repo / "a.txt").read_text() == "lokal\n"
+        assert (repo / "a.txt").read_text() == "local\n"
     finally:
         sandbox.discard_exchange(ex, str(repo))
 
@@ -829,7 +830,7 @@ def test_reject_unsafe_paths_allows_lookalikes():
 
 
 def test_effective_user_defaults(monkeypatch):
-    """Explizit > host uid:gid > (als root) unprivilegierter User."""
+    """Explicit > host uid:gid > (as root) unprivileged user."""
     assert sandbox.SandboxConfig(user="7:8").effective_user == "7:8"
     monkeypatch.setattr(sandbox.os, "getuid", lambda: 1234)
     monkeypatch.setattr(sandbox.os, "getgid", lambda: 4321)
@@ -842,7 +843,7 @@ def test_docker_cli_env_adds_daemon_vars_but_not_to_container():
     host = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock", "XDG_RUNTIME_DIR": "/run/user/1000", "SECRET": "x"}
     cli_env = sandbox.docker_cli_env({"TZ": "UTC"}, host)
     assert cli_env == {"TZ": "UTC", "DOCKER_HOST": host["DOCKER_HOST"], "XDG_RUNTIME_DIR": "/run/user/1000"}
-    # ... und landen nicht im Container: `render_docker_cmd` bekommt nur die gescrubte Env.
+    # ... and do not land in the container: `render_docker_cmd` only gets the scrubbed env.
     cmd = sandbox.render_docker_cmd(_cfg(), "s", ["a"], _EX, {"TZ": "UTC"})
     assert "DOCKER_HOST" not in " ".join(cmd)
 
@@ -885,7 +886,7 @@ def test_result_with_symlink_is_rejected(repo):
 def test_result_with_gitlink_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-sub2", str(repo))
     _forge_result_head(ex, repo, f"160000 commit {ex.base}\tsubmod\n", ex.base)
-    with pytest.raises(sandbox.SandboxError, match="Submodul"):
+    with pytest.raises(sandbox.SandboxError, match="Submodule"):
         sandbox.apply_result(ex, str(repo))
     sandbox.discard_exchange(ex, str(repo))
 
@@ -900,7 +901,7 @@ def test_oversized_bundle_and_patch_are_rejected(repo, monkeypatch):
     monkeypatch.setattr(sandbox, "MAX_PATCH_BYTES", 10)
     with pytest.raises(sandbox.SandboxError, match="Patch zu groß"):
         sandbox.apply_result(ex, str(repo))
-    assert (repo / "a.txt").read_text() == "eins\n"  # nichts angewendet
+    assert (repo / "a.txt").read_text() == "one\n"  # nothing applied
     sandbox.discard_exchange(ex, str(repo))
 
 
@@ -1208,7 +1209,7 @@ def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monk
     assert stopped == ["sid"] and not gh_dir.exists()
 
 
-def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, capsys):
+def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, caplog):
     """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
     from fabrikant import gitops
     from fabrikant.execution import docker
@@ -1218,14 +1219,15 @@ def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_p
     gh_dir = tmp_path / "gh"
     gh_dir.mkdir()
     ref = docker.TokenRefresher(gh_dir, source, gitops.GH_TOKEN_ENV["dev"], interval=0.01)
-    ref.start()
-    try:
-        assert not (gh_dir / "token").exists()
-        assert "UnicodeDecodeError" in capsys.readouterr().err
-        source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\n")
-        deadline = time.monotonic() + 5.0
-        while not (gh_dir / "token").exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert (gh_dir / "token").read_text() == "tok-1"
-    finally:
-        ref.stop()
+    with caplog.at_level(logging.WARNING):
+        ref.start()
+        try:
+            assert not (gh_dir / "token").exists()
+            assert "UnicodeDecodeError" in caplog.text
+            source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\n")
+            deadline = time.monotonic() + 5.0
+            while not (gh_dir / "token").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (gh_dir / "token").read_text() == "tok-1"
+        finally:
+            ref.stop()

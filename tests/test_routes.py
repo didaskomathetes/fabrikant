@@ -15,6 +15,7 @@ from fabrikant.server import INTAKE_PATH_PREFIXES, ROUTES
 
 PARAMETER = re.compile(r"<[a-z_]+>")
 SIGNED = "signature"
+BEARER = "API token"
 PUBLIC = "public"
 VIEW, OPER, ADM = auth.ROLES
 
@@ -32,6 +33,7 @@ EXPECTED_ACCESS = {
         "GET /api/projects",
         "GET /api/projects/<name>/spec",
         "GET /api/projects/<name>/spec.yaml",
+        "GET /api/projects/<name>/flow",
         "GET /api/templates/<name>/params",
         "GET /api/projects/<name>/branches",
         "GET /api/runs",
@@ -54,6 +56,12 @@ EXPECTED_ACCESS = {
         "GET /api/kpis/costs",
         "GET /api/kpis/dashboard",
         "GET /api/metrics",
+        "GET /api/observability/alerts",
+        "GET /api/observability/kill-switch",
+        "GET /api/run/<id>/live",
+        "GET /api/tokens",
+        "POST /api/tokens",
+        "DELETE /api/tokens/<id>",
     ],
     OPER: [
         "PUT /api/projects/<name>/spec",
@@ -63,6 +71,7 @@ EXPECTED_ACCESS = {
         "DELETE /api/schedule/onetime",
         "POST /api/approve",
         "POST /api/reject",
+        "POST /api/run/<id>/cancel",
         "POST /api/retry-chains/dismiss",
         "POST /api/retry-chains/retry-now",
         "POST /api/chat",
@@ -79,11 +88,20 @@ EXPECTED_ACCESS = {
         "POST /api/connections/<name>/test",
     ],
     SIGNED: ["POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
+    BEARER: ["POST /api/mcp", "GET /api/mcp", "DELETE /api/mcp"],
 }
 
 
 def _key(route: Route) -> str:
     return f"{route.method} {route.path}"
+
+
+def _access(route: Route) -> str:
+    if route.signed:
+        return SIGNED
+    if route.bearer:
+        return BEARER
+    return auth.required_role(route.method, _example(route)) or PUBLIC
 
 
 def _example(route: Route) -> str:
@@ -92,7 +110,7 @@ def _example(route: Route) -> str:
 
 def test_every_route_has_the_expected_access():
     expected = {key: access for access, keys in EXPECTED_ACCESS.items() for key in keys}
-    actual = {_key(r): SIGNED if r.signed else auth.required_role(r.method, _example(r)) or PUBLIC for r in ROUTES}
+    actual = {_key(r): _access(r) for r in ROUTES}
 
     assert actual == expected
     assert len(actual) == len(ROUTES), "a route is listed twice"
@@ -150,7 +168,7 @@ def _status(url: str, method: str, path: str) -> int:
         conn.close()
 
 
-@pytest.mark.parametrize("route", [r for r in ROUTES if not r.signed], ids=_key)
+@pytest.mark.parametrize("route", [r for r in ROUTES if not (r.signed or r.bearer)], ids=_key)
 def test_anonymous_is_refused_unless_the_route_is_public(live_server, monkeypatch, route):
     monkeypatch.setenv("FABRIKANT_AUTH", "local")
     public = _key(route) in EXPECTED_ACCESS[PUBLIC]

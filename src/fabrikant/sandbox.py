@@ -111,7 +111,7 @@ DEFAULT_WORK_SIZE = "2g"
 DEFAULT_TMP_SIZE = "1g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
-AGENT_LABEL = "fabrikant.agent=1"  # Marker an jedem Agent-Container (Startup-Sweep)
+AGENT_LABEL = "fabrikant.agent=1"  # marker on every agent container (startup sweep)
 # Unprivileged default user when fabrikant itself runs as root (root in the container = root uid
 # on the host as long as no userns remap is active). `out/` is 0777 for that.
 UNPRIVILEGED_USER = "10001:10001"
@@ -124,7 +124,7 @@ SMALL_TMPFS_SIZE = "256m"  # /home/agent (HOME); /tmp is sized by `SandboxConfig
 # gitlink/submodule.
 _FORBIDDEN_MODES = frozenset({"120000", "160000"})
 
-# Pfade im Container (Austausch-Mounts, Arbeitsklon).
+# Paths in the container (exchange mounts, working clone).
 IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
@@ -210,7 +210,7 @@ rc=0
   && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && {_ENTRYPOINT_GIT} \\
-    commit -q --no-verify --allow-empty -m "fabrikant-sandbox: Ergebnis" \\
+    commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\
   && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
   || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
 exit "$rc"
@@ -295,7 +295,7 @@ class SandboxConfig:
     image: str = DEFAULT_IMAGE
     memory: str = DEFAULT_MEMORY
     cpus: str = DEFAULT_CPUS
-    user: str = ""  # leer → host uid:gid; als root: UNPRIVILEGED_USER (s. `effective_user`)
+    user: str = ""  # empty → host uid:gid; as root: UNPRIVILEGED_USER (see `effective_user`)
     pids_limit: int = DEFAULT_PIDS_LIMIT
     network: str = DEFAULT_NETWORK
     work_size: str = DEFAULT_WORK_SIZE
@@ -524,7 +524,7 @@ def _git(
     p = _run_git(workdir, *args, env=env, stdin=stdin)
     if p.returncode != 0:
         err = p.stderr.decode(errors="replace").strip()
-        raise SandboxError(f"git {args[0]} fehlgeschlagen (exit {p.returncode}): {err}")
+        raise SandboxError(f"git {args[0]} failed (exit {p.returncode}): {err}")
     return p
 
 
@@ -778,11 +778,11 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
         if any(part.lower() == ".git" for part in path.split("/")):
             raise SandboxError(t("sandbox.result_rejected_path_touches_git", path=path))
         if path.split("/", 1)[0] == HARNESS_PRIVATE_DIR:
-            raise SandboxError(f"Ergebnis abgewiesen: Pfad {path!r} liegt im privaten Harness-Verzeichnis")
+            raise SandboxError(f"result rejected: path {path!r} is in the private harness directory")
 
 
 def _parse_raw_diff(raw: str) -> list[tuple[str, str]]:
-    """`git diff --raw -z` → [(new mode, path)]. Format per entry: `:<old> <new> <sha> <sha> <status>\0<pfad>\0`."""
+    """`git diff --raw -z` → [(new mode, path)]. Format per entry: `:<old> <new> <sha> <sha> <status>\0<path>\0`."""
     tokens = raw.split("\0")
     entries: list[tuple[str, str]] = []
     for meta, path in zip(tokens[0::2], tokens[1::2], strict=False):
@@ -798,8 +798,8 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
     _reject_unsafe_paths([path for _, path in entries])
     for mode, path in entries:
         if mode in _FORBIDDEN_MODES:
-            kind = "Symlink" if mode == "120000" else "Submodul"
-            raise SandboxError(f"Ergebnis abgewiesen: {kind} {path!r} (Modus {mode})")
+            kind = "Symlink" if mode == "120000" else "Submodule"
+            raise SandboxError(f"result rejected: {kind} {path!r} (mode {mode})")
 
 
 def _resolve_anchors(workdir: str, refs: tuple[str, ...]) -> tuple[str, ...]:
@@ -994,7 +994,7 @@ def render_docker_cmd(
 
 
 _DOCKER_CLI_ENV_PREFIXES = ("DOCKER_",)
-_DOCKER_CLI_ENV_NAMES = ("XDG_RUNTIME_DIR",)  # rootless-Docker-Socket
+_DOCKER_CLI_ENV_NAMES = ("XDG_RUNTIME_DIR",)  # rootless Docker socket
 
 
 def docker_cli_env(base: Mapping[str, str], host: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1066,6 +1066,7 @@ def run_shell(
     env: dict[str, str],
     timeout: float,
     helper_files: tuple[str, ...] = (),
+    cancel=None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a shell step's command in an isolated execution (the configured sandbox runtime).
 
@@ -1095,4 +1096,4 @@ def run_shell(
         shell_step=True,
         extra_refs=default_branch_refs(workdir),
     )
-    return run(runtime, request, timeout, stdin=subprocess.DEVNULL)
+    return run(runtime, request, timeout, stdin=subprocess.DEVNULL, cancel=cancel)

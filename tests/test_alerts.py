@@ -1,4 +1,4 @@
-"""Alert-Intake + Incident-Roundtrip (ADR 0045): Parser, Auth, Routing, E2E ohne externe Dienste."""
+"""Alert intake + incident roundtrip (ADR 0045): parser, auth, routing, E2E without external services."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def test_parse_sentry_modern_and_legacy():
 @pytest.mark.parametrize(
     ("payload", "service"),
     [
-        # Issue-Alert: data.event.project ist die numerische ID, data.issue.project trägt den Slug
+        # Issue alert: data.event.project is the numeric ID, data.issue.project carries the slug
         ({"data": {"event": {"title": "t", "project": 42}, "issue": {"project": {"slug": "api", "id": "42"}}}}, "api"),
         ({"data": {"event": {"title": "t", "project": 42}}}, "42"),
         ({"message": "t", "project_slug": "web", "project": "Web App"}, "web"),
@@ -110,7 +110,7 @@ def test_authenticate_accepts_fabrikant_and_sentry_signature(monkeypatch):
     assert alerts.authenticate(TRIG, body, webhook.sign(SECRET, body)) is TRIG
     raw = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
     assert alerts.authenticate(TRIG, body, "", raw) is TRIG
-    # falsche Fabrikant-Signatur, aber gültige Sentry-Signatur → akzeptiert
+    # wrong Fabrikant signature, but valid Sentry signature → accepted
     assert alerts.authenticate(TRIG, body, "sha256=bad", raw) is TRIG
 
 
@@ -146,7 +146,7 @@ def test_authenticate_rejects_wrong_signature(monkeypatch):
     ],
 )
 def test_validate_route_step(step, n_errs):
-    # Der Step liegt im Loop `triage` der Spec (so wird er auch von `_validate_spec` geprüft).
+    # The step is in the spec's `triage` loop (so `_validate_spec` checks it the same way).
     full = {"type": "alert_route", **step}
     spec = {"loops": {"triage": {"steps": [full]}, "hotfix": {}, "manual": {}}}
     assert len(alerts.validate_route_step(step, spec, "w")) == n_errs
@@ -218,7 +218,7 @@ loops:
     steps:
       - name: triage
         type: llm
-        prompt: "Klassifiziere den Alert {{alert_title}}"
+        prompt: "Classify the alert {{alert_title}}"
         untrusted: [alert_title, alert_message]
         schema:
           category: {{type: string, enum: [bug, infra, noise, unknown], default: unknown}}
@@ -305,16 +305,16 @@ def test_spec_with_unknown_route_target_is_invalid(incident):
     path = config.PROJECTS_DIR / "incident.fabrikant.yaml"
     path.write_text(path.read_text().replace("routes: {bug: hotfix}", "routes: {bug: hotfx}"))
     err = specs.load_projects()["incident"].get("_error") or ""
-    assert "unbekannter Loop 'hotfx'" in err
+    assert "unknown loop 'hotfx'" in err
 
 
 def test_intake_accepts_sentry_signature_header_case_insensitive(incident, fabrikant_url):  # noqa: F811
-    """HTTP-Header sind case-insensitiv; Proxies/HTTP/2 (Tunnel) liefern sie kleingeschrieben."""
+    """HTTP headers are case-insensitive; proxies/HTTP/2 (tunnels) deliver them lowercased."""
     body = json.dumps(SENTRY).encode()
     raw = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
     url = urllib.parse.urlsplit(fabrikant_url)
     conn = http.client.HTTPConnection(url.hostname, url.port)
-    try:  # http.client sendet Header-Namen unverändert
+    try:  # http.client sends header names unchanged
         conn.request("POST", "/api/alert/incident/triage", body, {"sentry-hook-signature": raw})
         resp = conn.getresponse()
         assert resp.status == 200 and json.loads(resp.read())["started"]

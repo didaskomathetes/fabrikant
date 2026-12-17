@@ -20,6 +20,7 @@ instead fails closed on a store error and skips the run.
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import os
 import socket
@@ -33,6 +34,8 @@ from pathlib import Path
 from . import config
 from .gitops import HeartbeatLease, LeaseHeldError, lease_held_by_other
 from .runstore import RunStoreError
+
+_logger = logging.getLogger(__name__)
 
 # Opaque per-process owner token of the store lease (the PID analogue for other hosts).
 _OWNER = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
@@ -75,7 +78,7 @@ class _StoreHeartbeat:
             except (RunStoreError, OSError):
                 continue  # store hiccup: the next tick retries, expiry after the timeout is the fallback
             if not renewed:
-                print(f"[fabrikant] run lease for {self._run_id} lost (store) — heartbeat stopped")
+                _logger.warning("run lease for %s lost (store) — heartbeat stopped", self._run_id)
                 return
 
     def stop(self) -> None:
@@ -103,7 +106,7 @@ def held(project: str, run_id: str) -> Iterator[None]:
         try:
             claimed = _store().run_lease_claim(project, run_id, _OWNER, time.time())
         except (RunStoreError, OSError) as e:  # degraded: file lease only (as before)
-            print(f"[fabrikant] run lease in store unavailable for {run_id} ({e}) — file lease only")
+            _logger.warning("run lease in store unavailable for %s (%s) — file lease only", run_id, e)
             claimed = None
         if claimed is False:  # a fresh foreign store lease stands (another host/process)
             lease.release()
@@ -129,7 +132,7 @@ def is_held_elsewhere(project: str, run_id: str, now: float | None = None) -> bo
     try:
         row = _store().run_lease(project, run_id)
     except (RunStoreError, OSError) as e:
-        print(f"[fabrikant] run lease unreadable for {run_id} ({e}) — not reaped")
+        _logger.warning("run lease unreadable for %s (%s) — not reaped", run_id, e)
         return True
     if row is None:
         return False

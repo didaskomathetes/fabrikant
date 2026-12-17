@@ -1,10 +1,10 @@
-"""Browser-Tests (Playwright/Chromium) für die UI-Sprache (ADR 0049, Issue #370).
+"""Browser tests (Playwright/Chromium) for the UI language (ADR 0049, issue #370).
 
-Lädt die UI mit deutscher bzw. englischer Browser-Sprache und prüft:
-- <html lang> folgt der aufgelösten Sprache (localStorage > Browser > "en")
-- Beispiel-Texte sind in der jeweiligen Sprache
-- Der Umschalter im Header wechselt die Sprache und persistiert sie in
-  localStorage; die gespeicherte Wahl schlägt die Browser-Sprache.
+Loads the UI with a German or English browser language and checks:
+- <html lang> follows the resolved language (localStorage > browser > "en")
+- example texts are in the respective language
+- the toggle in the header switches the language and persists it in
+  localStorage; the stored choice wins over the browser language.
 """
 
 from __future__ import annotations
@@ -20,13 +20,13 @@ pytestmark = pytest.mark.browser
 
 SPEC_YAML = """\
 name: uitest
-description: "i18n-Testprojekt"
+description: "i18n test project"
 root: __ROOT__
 repo:
   branch: main
 loops:
   lint:
-    description: "Lint-Loop"
+    description: "Lint loop"
     triggers:
       - {type: manual}
     steps:
@@ -36,7 +36,7 @@ loops:
 
 @pytest.fixture
 def fabrikant_home(tmp_path, monkeypatch):
-    """Isolierte FABRIKANT_HOME mit Test-Spec (toucht echte Daten nicht)."""
+    """Isolated FABRIKANT_HOME with a test spec (does not touch real data)."""
     home = tmp_path / "fabrikant_home"
     (home / "projects").mkdir(parents=True)
     (home / "runs" / "uitest").mkdir(parents=True)
@@ -48,13 +48,13 @@ def fabrikant_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def fabrikant_url(fabrikant_home, live_server):
-    """fabrikant-HTTP-Server auf einem freien Port (ohne Scheduler)."""
+    """fabrikant HTTP server on a free port (without a scheduler)."""
     return live_server()
 
 
 @pytest.fixture
 def i18n_page(fabrikant_url):
-    """Factory: Chromium-Seite mit vorgegebener Browser-Sprache (navigator.language)."""
+    """Factory: Chromium page with a preset browser language (navigator.language)."""
     from playwright.sync_api import sync_playwright
 
     @contextmanager
@@ -72,7 +72,7 @@ def i18n_page(fabrikant_url):
 
 
 def test_german_browser_gets_german_ui(i18n_page):
-    """Browser-Sprache de → <html lang="de"> + deutsche Beispiel-Texte."""
+    """Browser language de → <html lang="de"> + German example texts."""
     with i18n_page("de-DE") as pg:
         pg.wait_for_function("document.documentElement.lang === 'de'")
         assert pg.get_attribute("html", "lang") == "de"
@@ -83,7 +83,7 @@ def test_german_browser_gets_german_ui(i18n_page):
 
 
 def test_english_browser_gets_english_ui(i18n_page):
-    """Browser-Sprache en → <html lang="en"> + englische Beispiel-Texte."""
+    """Browser language en → <html lang="en"> + English example texts."""
     with i18n_page("en-US") as pg:
         pg.wait_for_function("document.documentElement.lang === 'en'")
         assert pg.get_attribute("html", "lang") == "en"
@@ -92,14 +92,14 @@ def test_english_browser_gets_english_ui(i18n_page):
 
 
 def test_unknown_browser_language_falls_back_to_english(i18n_page):
-    """Unbekannte Browser-Sprache (z. B. fr) → Fallback 'en'."""
+    """Unknown browser language (e.g. fr) → 'en' fallback."""
     with i18n_page("fr-FR") as pg:
         pg.wait_for_function("document.documentElement.lang === 'en'")
         assert pg.inner_text("#placeholder") == "Select a project"
 
 
 def test_toggle_switches_language_and_persists(i18n_page):
-    """Umschalter im Header: de → en, persistiert in localStorage, überlebt Reload."""
+    """Toggle in the header: de → en, persists in localStorage, survives a reload."""
     with i18n_page("de-DE") as pg:
         pg.wait_for_function("document.documentElement.lang === 'de'")
         pg.click("#langtoggle")
@@ -107,18 +107,18 @@ def test_toggle_switches_language_and_persists(i18n_page):
         assert pg.inner_text("#placeholder") == "Select a project"
         assert pg.inner_text("#langtoggle") == "EN"
         assert pg.evaluate("localStorage.getItem('fabrikant.lang')") == "en"
-        # Zweiter Klick zurück nach de.
+        # Second click back to de.
         pg.click("#langtoggle")
         pg.wait_for_function("document.documentElement.lang === 'de'")
         assert pg.inner_text("#placeholder") == "Projekt wählen"
-        # Reload: die gespeicherte Wahl (de) schlägt die Browser-Sprache.
+        # Reload: the stored choice (de) wins over the browser language.
         pg.reload()
         pg.wait_for_function("document.documentElement.lang === 'de'")
         assert pg.inner_text("#placeholder") == "Projekt wählen"
 
 
 def test_stored_choice_wins_over_browser_language(i18n_page):
-    """Gespeicherte Sprachwahl (localStorage) schlägt die Browser-Sprache."""
+    """Stored language choice (localStorage) wins over the browser language."""
     with i18n_page("de-DE") as pg:
         pg.wait_for_function("document.documentElement.lang === 'de'")
         pg.evaluate("localStorage.setItem('fabrikant.lang', 'en')")
@@ -128,19 +128,19 @@ def test_stored_choice_wins_over_browser_language(i18n_page):
 
 
 def test_detail_view_renders_in_active_language(i18n_page):
-    """Dynamische Views (Detail-View) folgen der aktiven Sprache."""
+    """Dynamic views (detail view) follow the active language."""
     with i18n_page("en-US") as pg:
         pg.wait_for_function("document.documentElement.lang === 'en'")
         pg.click("#projects .project")
         pg.wait_for_selector("#detail .loop")
-        # Detail-View-Buttons in Englisch.
+        # Detail-view buttons in English.
         assert pg.locator("#detail button:has-text('graph')").count() >= 1
         assert pg.locator("#detail button:has-text('spec')").count() >= 1
-        # Sprachwechsel → dieselbe View in Deutsch, Buttons übersetzt.
+        # Language switch → same view in German, buttons translated.
         pg.click("#langtoggle")
         pg.wait_for_function("document.documentElement.lang === 'de'")
         assert pg.locator("#detail .loop").count() >= 1
-        # Toggle-Button zeigt im Listen-Modus "Graph"; Run-Button ist übersetzt.
+        # Toggle button shows "Graph" in list mode; the run button is translated.
         assert pg.locator("#detail button:has-text('Graph')").count() >= 1
         assert pg.locator("#detail button:has-text('starten')").count() >= 1
 

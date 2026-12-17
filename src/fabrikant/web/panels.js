@@ -670,6 +670,7 @@ $("#runbackdrop").addEventListener("click", closeRun);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
   else if (e.key === "Escape" && !$("#runpanel").classList.contains("hidden")) closeRun();
+  else onGraphKey(e); // only when no modal panel took the key
 });
 $("#loginform").addEventListener("submit", (e) => void doLogin(e));
 $("#logout").addEventListener("click", () => void doLogout());
@@ -682,7 +683,16 @@ $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
 $("#runactions").addEventListener("click", (e) => {
   const el = e.target.closest("[data-act=run-resume]");
-  if (el) void resumeDecidedRun(el.dataset.project, el.dataset.run);
+  if (el) { void resumeDecidedRun(el.dataset.project, el.dataset.run); return; }
+  const cancel = e.target.closest("[data-act=run-cancel]");
+  if (cancel) {
+    const rec = runPanelRec;
+    if (!rec || !confirm(t("run.cancelConfirm", { runId: rec.id }))) return;
+    void postJson(`/api/run/${encodeURIComponent(rec.id)}/cancel`, { project: rec.project })
+      .then(() => api(`/api/run/${encodeURIComponent(rec.id)}?project=${encodeURIComponent(rec.project || "")}`))
+      .then((fresh) => { runPanelRec = fresh; setRunStatus(fresh.status); renderRunActions(fresh.status); })
+      .catch(() => {});
+  }
 });
 $("#inbox").addEventListener("change", onInboxChange);
 $("#memory").addEventListener("click", onMemoryClick);
@@ -690,6 +700,9 @@ $("#memory").addEventListener("change", onMemoryChange);
 $("#dashboard").addEventListener("click", onDashboardClick);
 $("#dashboard").addEventListener("change", onDashboardChange);
 $("#dashboard").addEventListener("input", onDashboardInput);
+$("#detail").addEventListener("click", onFlowClick);
+$("#detail").addEventListener("change", onFlowChange);
+document.addEventListener("keydown", onFlowKey);
 window.addEventListener("hashchange", applyRoute);
 // Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
 document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });

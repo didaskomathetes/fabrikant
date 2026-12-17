@@ -27,6 +27,7 @@ names (identical objects), so importers keep using ``fabrikant.retry_chains``.
 
 from __future__ import annotations
 
+import logging
 import urllib.error
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -83,6 +84,8 @@ from .runs import load_records
 from .runstore import attempt_of
 from .specs import load_projects
 
+log = logging.getLogger(__name__)
+
 __all__ = [
     "ATTEMPT_START_DEFER",
     "CHAIN_TRANSITIONS",
@@ -117,7 +120,7 @@ __all__ = [
 ]
 
 
-# ---------------------------------------------------------------- Ketten-Updates
+# ---------------------------------------------------------------- Chain updates
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,9 +160,9 @@ class RunEnd:
 
 
 class ChainAction(StrEnum):
-    NONE = "none"  # nichts schreiben
-    CREATE = "create"  # neue Kette
-    TRANSITION = "transition"  # Zustandswechsel (+ Claim-Freigabe)
+    NONE = "none"  # write nothing
+    CREATE = "create"  # new chain
+    TRANSITION = "transition"  # state change (+ claim release)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,7 +203,7 @@ def _decide_outcome(chain: RetryChain | None, policy: RetryPolicy | None, run: R
 
     - ``pass`` (of any run) → ``resolved``.
     - If *another* run holds the claim, only that one decides — do nothing.
-    - ``rejected`` of an attempt → ``dismissed``.
+    - ``rejected`` or ``canceled`` of an attempt → ``dismissed`` (human decision, ADR 0098).
     - Not yet finished (``needs_approval``): do nothing, the claim stays.
     - Failure of an attempt of a finished chain (e.g. discarded during the
       attempt): plans nothing any more.
@@ -221,7 +224,7 @@ def _decide_outcome(chain: RetryChain | None, policy: RetryPolicy | None, run: R
         )
     if chain is not None and chain.is_claimed and not belongs:
         return _NOT_IN_CHAIN
-    if run.status == RunStatus.REJECTED:
+    if run.status in (RunStatus.REJECTED, RunStatus.CANCELED):
         if belongs and active:
             return ChainDecision(
                 ChainAction.TRANSITION, ChainState.DISMISSED, next_attempt_at=None, attempt=run.attempt
@@ -304,7 +307,7 @@ def on_run_finished_safe(spec: dict, project: str, loop_name: str, record: dict)
     try:
         return on_run_finished(spec, project, loop_name, record)
     except (OSError, ValueError) as e:
-        print(_t("retry_chains.fabrikant_retry_chain_run_end", project=project, loop_name=loop_name, e=e))
+        log.warning(_t("retry_chains.fabrikant_retry_chain_run_end", project=project, loop_name=loop_name, e=e))
         return {"in_chain": False}
 
 
@@ -320,7 +323,7 @@ def record_run_end(project: str, record: dict, projects: Mapping[str, dict] | No
     return on_run_finished_safe(spec, project, str(record.get("loop") or ""), record)
 
 
-# ---------------------------------------------------------------- Versuche starten
+# ---------------------------------------------------------------- Starting attempts
 
 
 def _attempt_vars(
@@ -335,7 +338,7 @@ def _attempt_vars(
     a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
     (:func:`pr_accepts_forks`). Cron triggers have no variables:
     ``({}, False)``."""
-    from .scheduler import issue_vars, pr_vars, unknown_origin_message  # lokal: scheduler importiert engine (Zyklus)
+    from .scheduler import issue_vars, pr_vars, unknown_origin_message  # local: scheduler imports engine (cycle)
 
     m = _GH_KEY_RE.match(trigger_key)
     if not m:
@@ -348,7 +351,7 @@ def _attempt_vars(
         return issue_vars(item), False
     if not item.same_repository and not accept_forks:
         if item.from_fork is None:
-            print(unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
+            log.info("%s", unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
         return None, False
     return pr_vars(item), False
 
@@ -372,19 +375,19 @@ def _load_item(
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None, False
-        print(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
+        log.warning(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
         return None, True
     except (AttributeError, KeyError, TypeError):  # the answer is not an issue/PR
         return None, False
     except Exception as e:
-        print(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
+        log.warning(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
         return None, True
     if item.number != num or (item.state != "open" and not accept_closed):
         return None, False
     return item, False
 
 
-# ---------------------------------------------------------------- Bestandsabgleich
+# ---------------------------------------------------------------- Backfill / reconciliation
 
 
 @dataclass(slots=True)
@@ -472,7 +475,13 @@ def backfill_chains(
                         name, lname, key, next_attempt_at=max(due, now), last_run_id=str(last.get("id") or ""), now=now
                     )
                     summary.pending += 1
-                    print(f"[fabrikant] Reconciliation {name}/{lname} {key}: chain pending (class {kind.value})")
+                    log.info(
+                        "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
+                        name,
+                        lname,
+                        key,
+                        kind.value,
+                    )
                 else:
                     store.create(
                         name,
@@ -484,14 +493,17 @@ def backfill_chains(
                         state=ChainState.EXHAUSTED,
                     )
                     summary.exhausted += 1
-                    print(
-                        f"[fabrikant] Bestandsabgleich {name}/{lname} {key}: Kette exhausted "
-                        f"(class {kind.value if kind else 'none'})"
+                    log.info(
+                        "[fabrikant] Backfill %s/%s %s: chain exhausted (class %s)",
+                        name,
+                        lname,
+                        key,
+                        kind.value if kind else "none",
                     )
     return summary
 
 
-# ---------------------------------------------------------------- UI-Aktionen
+# ---------------------------------------------------------------- UI actions
 
 
 def dismiss_chain(project: str, loop: str, trigger_key: str, actor: str = "unknown") -> RetryChain | None:
@@ -506,8 +518,8 @@ def dismiss_chain(project: str, loop: str, trigger_key: str, actor: str = "unkno
     try:
         updated = store.set_state(project, loop, trigger_key, ChainState.DISMISSED, config.utcnow())
     except InvalidTransition:
-        return store.get(project, loop, trigger_key)  # parallel beendet
-    print(f"[fabrikant] Retry chain {chain.key} dismissed ({actor})")
+        return store.get(project, loop, trigger_key)  # finished in parallel
+    log.info("Retry chain %s dismissed (%s)", chain.key, actor)
     return updated
 
 
@@ -533,7 +545,7 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
     run_id = f"{config.now_id()}-{loop}"
     if not store.claim(project, loop, trigger_key, run_id, config.utcnow(), force=True):
         return None
-    print(f"[fabrikant] Retry chain {chain.key}: retrying now ({actor or 'api'}, run {run_id})")
+    log.info("Retry chain %s: retrying now (%s, run %s)", chain.key, actor or "api", run_id)
     spec = load_projects().get(project) or {}
     attempt = _Attempt(
         chain,
@@ -549,6 +561,6 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
     try:
         _spawn_manual(attempt)
     except RuntimeError as e:
-        attempt.abort(f"Worker-Start fehlgeschlagen: {e}")
-        raise RetryBlocked(f"Worker-Start fehlgeschlagen: {e}") from e
+        attempt.abort(f"{_t('engine.worker_start_failed')}: {e}")
+        raise RetryBlocked(f"{_t('engine.worker_start_failed')}: {e}") from e
     return run_id

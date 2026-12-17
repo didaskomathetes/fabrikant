@@ -1,4 +1,4 @@
-"""gitops: Dual-Identity-Token-Auflösung (ADR 0010) — dev (Builder-App) vs. reviewer (Reviewer-App)."""
+"""gitops: dual-identity token resolution (ADR 0010) — dev (builder app) vs. reviewer (reviewer app)."""
 
 from __future__ import annotations
 

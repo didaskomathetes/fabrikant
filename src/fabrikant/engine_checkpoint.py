@@ -154,7 +154,7 @@ def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as e:
-        message = f"⚠ Scratch-Cleanup fehlgeschlagen: {path}: {e}"
+        message = f"⚠ Scratch cleanup failed: {path}: {e}"
         emit(message)
         return message
     return None
@@ -167,7 +167,7 @@ def _merge_agent_state(rn: _Run) -> str | None:
     try:
         agent_state.merge_back(rn.project, rn.base, rn.state_snapshot)
     except (OSError, ValueError) as e:
-        message = f"⚠ Agent-State-Merge fehlgeschlagen: {e}"
+        message = f"⚠ Agent state merge failed: {e}"
         rn.emit(message)
         return message
     return None
@@ -178,7 +178,7 @@ def _cleanup_worktree(project: str, run_id: str, emit: Callable[[str], None]) ->
     try:
         removed = _eng().cleanup_run_worktree(project, run_id)
     except (OSError, subprocess.SubprocessError) as e:
-        message = f"⚠ Worktree-Cleanup fehlgeschlagen: {e}"
+        message = f"⚠ Worktree cleanup failed: {e}"
     else:
         if removed:
             return None

@@ -25,6 +25,7 @@ from typing import Any
 
 from . import (
     agent_state,
+    cancellation,
     checkpoint,
     config,
     connections,
@@ -122,7 +123,7 @@ from .engine_worker import (
     start_priority_run,
     start_run,
 )
-from .excerpt import failure_excerpt
+from .excerpt import cap_output, failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
     WorktreeLease,
@@ -134,6 +135,7 @@ from .gitops import (
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
+from .observability import Level
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     claim_run,
@@ -303,10 +305,10 @@ class _Run:
     run_dir: Path
     record: dict
     log: SessionLog
-    emit: Callable[[str], None]
+    emit: Callable[..., None]  # (message, level=Level.INFO): warnings/errors reach the alert tail
     ctx: dict = field(default_factory=dict)
     worktree: bool = True  # False: scratch workdir instead of run worktree (ADR 0020)
-    base: Path | None = None  # Workdir des Runs, sobald angelegt
+    base: Path | None = None  # workdir of the run, once created
     state_snapshot: dict = field(default_factory=dict)  # agent state snapshot at start (ADR 0028)
     aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
@@ -376,7 +378,7 @@ def _withdraw_orphan(rn: _Run, request_id: str) -> None:
         req = decisions.get(request_id)
         decisions.withdraw(req.id, actor=Actor.agent(req.source), reason=_t("engine.gate_request_orphaned"))
     except DecisionError as e:
-        rn.emit(_t("engine.gate_request_orphan_failed", id=request_id, error=e))
+        rn.emit(_t("engine.gate_request_orphan_failed", id=request_id, error=e), Level.WARNING)
 
 
 #: The waker of this process (:func:`set_decision_waker`): the server's resumes in a worker, the CLI's in-process.
@@ -402,7 +404,7 @@ def _wake_if_decided(rn: _Run, paused: dict) -> None:
     try:
         req = decisions.get(request_id)
     except DecisionError as e:
-        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
+        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e), Level.WARNING)
         return
     if req.is_open or req.status is DecisionStatus.APPROVED:
         return
@@ -410,7 +412,7 @@ def _wake_if_decided(rn: _Run, paused: dict) -> None:
     try:
         _decision_waker(req)
     except Exception as e:  # noqa: BLE001 — the run stays needs_approval; "Resume" or a restart wakes it
-        rn.emit(_t("engine.wake_failed", id=req.id, error=e))
+        rn.emit(_t("engine.wake_failed", id=req.id, error=e), Level.WARNING)
 
 
 def _gate_request(
@@ -507,6 +509,14 @@ def _init_record(
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
         }
+        with contextlib.suppress(RunStoreError):
+            previous = STORE.get_record(run_id, project_name)
+            if previous and previous.get("cancel_requested_at"):
+                record["cancel_requested_at"] = previous["cancel_requested_at"]
+                if previous.get("cancel_requested_by"):
+                    record["cancel_requested_by"] = previous["cancel_requested_by"]
+                if previous.get("cancel_requested_note"):
+                    record["cancel_requested_note"] = previous["cancel_requested_note"]
         if initial_vars:
             # The start variables are part of the record from the start (not only at the first
             # persist): a run that dies before it ends — a pod death — still carries its issue
@@ -541,7 +551,7 @@ def _resume_point(steps: list[dict]) -> int:
 
 
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
-    """Variablen-Kontext aufbauen (Worktree, Resume-Vars, Env, Trigger-Vars)."""
+    """Build the variable context (worktree, resume vars, env, trigger vars)."""
     spec = rn.spec
     recovered: checkpoint.Recovery | None = None
     if rn.worktree:
@@ -644,7 +654,7 @@ def _set_step_record(record: dict, i: int, new: dict) -> dict:
 
 
 def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: float) -> None:
-    """Erfolgreichen Step im Record/Log festhalten."""
+    """Record a successful step in the record/log."""
     sname = step_record["name"]
     step_record.update(status="pass", duration_s=dur, summary=res.get("summary", ""))
     # Builder tracking for review steps (cross-model check, pr_review fix rounds):
@@ -664,13 +674,13 @@ def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: 
 
 
 def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> None:
-    """Fehlgeschlagenen Step (ok=False) im Record/Log festhalten."""
+    """Record a failed step (ok=False) in the record/log."""
     sname = step_record["name"]
     step_record.update(status="fail", duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
     step_record.update(from_result(res).fields())
     extra = {"usage": res["usage"]} if "usage" in res else {}  # Usage also on failure (cost/debugging)
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="fail", duration_s=dur, **extra)
-    rn.emit(f"✖ {sname} fehlgeschlagen (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}")
+    rn.emit(f"✖ {sname} failed (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}", Level.WARNING)
     out = (res.get("output") or "").strip()
     if out:
         # Failure-aware excerpt into the log (markers + tail, cuts are stated): a plain tail showed only
@@ -725,18 +735,30 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         if not ok:
             return "fail"
         return "done" if res.get("done") else "pass"
+    except cancellation.RunCanceled as exc:
+        partial = (exc.output or "").rstrip()
+        if exc.stderr and exc.stderr.strip():
+            partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
+        step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
+        if partial:
+            # Partial output at the cancel point (ADR 0081) stays in the record and the run log.
+            step_record["output"] = cap_output(partial)
+            rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
+        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="canceled")
+        rn.emit(_t("engine.step_canceled", sname=sname))
+        return "canceled"
     except subprocess.TimeoutExpired:
         step_record.update(status="timeout", duration_s=round(time.time() - t0, 2), **Failure().fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout")
-        rn.emit(f"✖ {sname} timed out after {step.get('timeout', '?')}s")
+        rn.emit(f"✖ {sname} timed out after {step.get('timeout', '?')}s", Level.WARNING)
         return "timeout"
     except Exception as e:
         step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
         step_record.update(classify_exception(e).fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="error")
-        rn.emit(_t("engine.error", sname=sname, e=e))
+        rn.emit(_t("engine.error", sname=sname, e=e), Level.ERROR)
         # Traceback into the log: "Error: <msg>" alone does not say WHERE it hangs.
-        rn.emit(traceback.format_exc(limit=5))
+        rn.emit(traceback.format_exc(limit=5), Level.ERROR)
         return "error"
 
 
@@ -817,7 +839,7 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         req = decisions.get(request_id)
     except DecisionError as e:
         # Fail closed: an unreadable decision never opens the gate; the run waits again (and is woken again).
-        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
+        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e), Level.WARNING)
         return _Grant.WAIT
     if req.is_open:
         return _Grant.WAIT
@@ -894,7 +916,7 @@ def _grant_human_answer(rn: _Run) -> None:
         try:
             req = human_input.latest_answer(rn.project, repo, item_type, int(number))
         except Exception as e:  # noqa: BLE001 — the answer is context: a failed lookup does not fail the run
-            rn.emit(_t("engine.human_answer_unreadable", error=e))
+            rn.emit(_t("engine.human_answer_unreadable", error=e), Level.WARNING)
             return
         if req is not None:
             rn.ctx[HUMAN_ANSWER_CTX] = HumanAnswer(req, secrets.token_hex(8))
@@ -918,7 +940,7 @@ def _grant_earlier_rejection(rn: _Run) -> None:
             rn.project, str(rn.record.get("loop") or ""), key, started=started, run_id=rn.run_id
         )
     except Exception as e:  # noqa: BLE001 — the decision is context: a failed lookup does not fail the run
-        rn.emit(_t("engine.gate_decision_unreadable", error=e))
+        rn.emit(_t("engine.gate_decision_unreadable", error=e), Level.WARNING)
         return
     if req is None:
         return
@@ -929,6 +951,42 @@ def _grant_earlier_rejection(rn: _Run) -> None:
     rn.emit(_t("engine.gate_rejection_received", id=req.id, by=req.decided_by or "-"))
 
 
+def _copy_cancel_request_fields(project: str, run_id: str, record: dict) -> None:
+    """Keep the cancel request audit fields from the stored record (ADR 0098): the running
+    record in memory may not have seen the read-modify-write request of another process."""
+    try:
+        stored = STORE.get_record(run_id, project)
+    except RunStoreError:
+        return
+    if not stored or not stored.get("cancel_requested_at"):
+        return
+    record["cancel_requested_at"] = stored["cancel_requested_at"]
+    if stored.get("cancel_requested_by"):
+        record["cancel_requested_by"] = stored["cancel_requested_by"]
+    if stored.get("cancel_requested_note"):
+        record["cancel_requested_note"] = stored["cancel_requested_note"]
+
+
+def _cancel_requested(rn: _Run) -> bool:
+    """Whether a human asked to cancel this run (ADR 0098): the stored record carries a
+    ``cancel_requested_at`` the orchestrator has not acted on yet. Best effort — a store error
+    must not fail the run, so it is treated as "no request"."""
+    token = cancellation.current(rn.project, rn.run_id)
+    if token is not None and token.check(force=True):
+        _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
+        return True
+    if token is not None:
+        return False
+    try:
+        rec = STORE.get_record(rn.run_id, rn.project)
+    except RunStoreError:
+        return False
+    if rec and rec.get("cancel_requested_at"):
+        _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
+        return True
+    return False
+
+
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
@@ -937,6 +995,13 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     for i, step in enumerate(loop["steps"], 1):
         if i <= start_i:
             continue
+        # A cancel request (ADR 0098) is honoured between steps: the orchestrator books the run as
+        # canceled instead of running the next step (never retried, no alert, no failure class).
+        if _cancel_requested(rn):
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         sname = step.get("name", f"step-{i}")
         # On resume the paused step is deliberately executed again — without another gate.
         condition = None if resuming and i == start_i + 1 else _approval_condition(step, rn.ctx)
@@ -960,6 +1025,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
             outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         finally:
             rn.ctx.pop(DECISION_CTX, None)
+        if outcome == "canceled":
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         if outcome in ("pass", "done", "waiting"):
             # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
             # after every step — a pod death loses at most the in-flight step.
@@ -1010,7 +1080,7 @@ def _classify_run(rn: _Run) -> None:
         return
     failure = rn.abort_failure or run_failure(record["steps"], rn.aborted_by)
     record.update(failure.fields())
-    rn.emit(f"Fehlerklasse: {failure.kind.value}")
+    rn.emit(f"Failure class: {failure.kind.value}")
 
 
 def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None) -> list[str]:
@@ -1080,7 +1150,7 @@ def run_loop(
         if not spec:
             raise SetupError(_t("engine.unknown_project", project_name=project_name))
         if spec.get("_error"):
-            raise SetupError(f"Spec defekt: {spec['_error']}")
+            raise SetupError(_t("engine.broken_spec", error=spec["_error"]))
         if not resume_id:
             try:
                 # Only this loop's references must be snapshotable here: load already refused a missing
@@ -1146,6 +1216,21 @@ def _run_loop(
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
     :mod:`fabrikant.spec_snapshot`)."""
     run_dir = runs_dir_for(project_name)
+    if run_id:
+        with contextlib.suppress(RunStoreError):
+            existing = STORE.get_record(run_id, project_name)
+            if existing and existing.get("status") == RunStatus.CANCELED.value:
+                return existing
+            if (
+                existing
+                and existing.get("cancel_requested_at")
+                and existing.get("status")
+                in (
+                    RunStatus.QUEUED.value,
+                    RunStatus.NEEDS_APPROVAL.value,
+                )
+            ):
+                return STORE.book_canceled(project_name, run_id)
     record, run_id, start_i = _init_record(
         spec,
         project_name,
@@ -1171,16 +1256,17 @@ def _run_loop(
     # One observability pipeline (ADR 0091): a run-log line becomes a `log` event, redacted once at emit, and
     # the run-log sink renders it through the run log port (ADR 0083) — byte-identical to before; at the
     # size cap the sink goes quiet and the run is never failed over its log. The session log is a sink of
-    # the same stream (stage 2).
+    # the same stream (stage 2); so are the live sinks — Prometheus counters, alert tail, live run view (stage 3).
     from .observability import Correlation, EventPipeline, RunLogSink, log_event
+    from .observability_live import live_sinks
 
-    events = EventPipeline([RunLogSink(project_name, run_id)])
+    events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
     correlation = Correlation(project=project_name, run_id=run_id)
     log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
     log.start()  # INSERT OR IGNORE — on resume the session already exists
 
-    def emit(msg: str):
-        events.emit(log_event(msg, correlation))
+    def emit(msg: str, level: Level = Level.INFO):
+        events.emit(log_event(msg, correlation, level))
 
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.
@@ -1194,7 +1280,20 @@ def _run_loop(
         # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
         # on resume, whose ctx holds step/LLM/agent outputs.
         target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))
-        with pushtarget.run_context(target):
+        launcher = _get_launcher()
+
+        def _stop_launcher() -> None:
+            launcher.stop(run_id)
+
+        with (
+            cancellation.active(
+                project_name,
+                run_id,
+                on_stop=_stop_launcher,
+                launcher=launcher,
+            ),
+            pushtarget.run_context(target),
+        ):
             paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)
@@ -1204,8 +1303,8 @@ def _run_loop(
         record["status"] = "error"
         record["error"] = str(e)
         rn.abort_failure = classify_exception(e)
-        emit(_t("engine.run_aborted", e=e))
-        emit(traceback.format_exc(limit=3))
+        emit(_t("engine.run_aborted", e=e), Level.ERROR)
+        emit(traceback.format_exc(limit=3), Level.ERROR)
 
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
@@ -1271,7 +1370,7 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
 def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
     t = step["type"]
     try:
-        step = connections.apply_to_step(step)  # benannte/Default-Verbindung (ADR 0052)
+        step = connections.apply_to_step(step)  # named/default connection (ADR 0052)
     except connections.InvalidConnection as e:
         return failed(str(e), FailureKind.ENVIRONMENT)
     builtin = _builtin_handlers().get(t)
@@ -1294,14 +1393,14 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
                 }
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text + "\n", encoding="utf-8")
-            emit(f"ℹ Report geschrieben: {p}")
+            emit(f"ℹ Report written: {p}")
             return {"ok": True, "summary": f"Report: {p}"}
         emit(f"ℹ {text}")
         return {"ok": True, "summary": text}
     plugin = step_registry.get_step(t)
     if plugin is not None:
         return plugin.handler(ctx, step, emit)
-    raise ValueError(f"Unbekannter Step-Typ: {t}")
+    raise ValueError(_t("engine.unknown_step_type", step_type=t))
 
 
 # ---------------------------------------------------------------- Worker-Pool

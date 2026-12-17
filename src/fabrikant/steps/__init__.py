@@ -1,4 +1,4 @@
-"""Step-Implementierungen (shell, git, pr, pr_review, pr_merge, human_gate, escalation,
+"""Step implementations (shell, git, pr, pr_review, pr_merge, human_gate, escalation,
 agent, http, issue, llm, notify, state, review, verify, alert_route)."""
 
 from .agent import _step_agent, _step_agent_backend

@@ -34,8 +34,8 @@ ACCEPTED_SUBTYPES = (None, "bot_message")  # Joins, edits, deletes etc. are not 
 TRIGGER_PREFIX = "on_slack:"
 VAR_TEXT, VAR_CHANNEL, VAR_TS = "alert_text", "alert_channel", "alert_ts"
 ALERT_VARS = (VAR_TEXT, VAR_CHANNEL, VAR_TS)  # runtime variables of an on_slack run
-SLACK_TS_RE = re.compile(r"^\d{1,12}\.\d{1,9}$")  # Slack-`ts`, z. B. "1729650000.000100"
-CHANNEL_ID_RE = re.compile(r"^[A-Z0-9]{2,32}$")  # Channel-/DM-ID, z. B. "C0123ALERTS"
+SLACK_TS_RE = re.compile(r"^\d{1,12}\.\d{1,9}$")  # Slack `ts`, e.g. "1729650000.000100"
+CHANNEL_ID_RE = re.compile(r"^[A-Z0-9]{2,32}$")  # Channel/DM ID, e.g. "C0123ALERTS"
 
 # Scheduler thread (poll) and worker threads (mark_started) write the same
 # state file; without a lock updates are lost (→ double run of a pending alert).
@@ -57,11 +57,11 @@ class Alert:
 
     @property
     def trigger(self) -> str:
-        """Trigger-String des Run-Records (`on_slack:<channel>:<ts>`)."""
+        """Trigger string of the run record (`on_slack:<channel>:<ts>`)."""
         return f"{TRIGGER_PREFIX}{self.channel}:{self.ts}"
 
     def variables(self) -> dict[str, str]:
-        """Initial-Variablen (untrusted, framework §1.4)."""
+        """Initial variables (untrusted, framework §1.4)."""
         return {VAR_TEXT: self.text, VAR_CHANNEL: self.channel, VAR_TS: self.ts}
 
 
@@ -184,7 +184,7 @@ def validate_trigger(trig: dict, where: str) -> list[str]:
 
 
 def state_path(project: str, loop: str) -> Path:
-    """State-Datei des Triggers (`state/slack/<projekt>__<loop>.json`)."""
+    """State file of the trigger (`state/slack/<project>__<loop>.json`)."""
     return config.STATE_DIR / "slack" / f"{project}__{loop}.json"
 
 
@@ -246,10 +246,10 @@ def poll(
     for channel, (oldest, latest) in ranges.items():
         try:
             fetched[channel] = client.history(channel, oldest, latest=latest, max_pages=pages)
-        except SlackError as e:  # Slack-Fehlercode, nie Request-Details
-            print(f"[fabrikant] on_slack Poll {channel} fehlgeschlagen: {e}")
+        except SlackError as e:  # Slack error code, never request details
+            log.warning("on_slack poll %s failed: %s", channel, e)
         except Exception as e:
-            print(f"[fabrikant] on_slack Poll {channel} fehlgeschlagen: {type(e).__name__}")
+            log.warning("on_slack poll %s failed: %s", channel, type(e).__name__)
     rules = _MatchRules(pattern=trig.get("pattern"), max_chars=max_alert_chars(trig), defer_seen=defer_seen)
     alerts: list[Alert] = []
     with _state_lock:
@@ -267,7 +267,7 @@ def poll(
 
 
 def _channel_state(state: dict, channel: str) -> dict:
-    """Channel-Eintrag im State (fehlende/defekte Felder normalisiert)."""
+    """Channel entry in the state (missing/broken fields normalized)."""
     st = state.get(channel)
     if not isinstance(st, dict):
         st = state[channel] = {}
