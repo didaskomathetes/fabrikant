@@ -37,6 +37,8 @@ CLI_DEFAULT_LEVEL = "WARNING"
 TEXT_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 #: Event kind of a stdlib log record rendered through the pipeline's event model.
 PROCESS_LOG_KIND = "process.log"
+#: Fixed diagnostic on a bridge failure: the raw record must never reach stderr (it may hold secrets).
+BRIDGE_ERROR_DIAGNOSTIC = "fabrikant: process-log pipeline failed; record dropped"
 #: Marker attribute on the handler installed here (idempotent re-configuration).
 _HANDLER_MARK = "_fabrikant_handler"
 
@@ -98,6 +100,10 @@ class PipelineBridgeHandler(logging.Handler):
             self.handleError(record)
         finally:
             self._local.active = False
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Report a pipeline failure with a fixed diagnostic, never the raw (possibly secret) record."""
+        sys.stderr.write(BRIDGE_ERROR_DIAGNOSTIC + "\n")
 
 
 class JsonFormatter(logging.Formatter):

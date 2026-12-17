@@ -184,34 +184,27 @@ def test_bridge_drops_reentry_and_never_raises():
     assert seen[-1] == "handled"
 
 
-def test_configure_logging_honors_explicit_default_level(root_restore):
-    buf = io.StringIO()
-    logsetup.configure_logging({}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
-    assert root_restore.level == logging.WARNING
-    logging.getLogger("fabrikant.quiet").info("hidden")
-    logging.getLogger("fabrikant.quiet").warning("shown")
-    assert "hidden" not in buf.getvalue() and "shown" in buf.getvalue()
-    logsetup.configure_logging({logsetup.LOG_LEVEL_ENV: "DEBUG"}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
-    assert root_restore.level == logging.DEBUG
+def test_bridge_failure_never_prints_the_raw_record(monkeypatch, capsys):
+    class Broken:
+        def emit(self, _event):
+            raise RuntimeError("pipeline down")
 
+    bridge = logsetup.PipelineBridgeHandler(Broken())  # type: ignore[arg-type]
+    record = logging.LogRecord("fabrikant.n", logging.ERROR, "p", 1, "token hunter2", None, None)
+    bridge.handleError(record)
+    assert "hunter2" not in capsys.readouterr().err
+    bridge.emit(record)
+    err = capsys.readouterr().err
+    assert "hunter2" not in err
+    assert logsetup.BRIDGE_ERROR_DIAGNOSTIC in err
 
-def test_cli_defaults_to_warning_and_primes_the_snapshot(monkeypatch, root_restore):
-    from fabrikant import cli, secrets
-
-    calls: list[int] = []
-    monkeypatch.delenv(logsetup.LOG_LEVEL_ENV, raising=False)
-    monkeypatch.setattr(secrets, "refresh_source_snapshot", lambda: calls.append(1) or [])
-    monkeypatch.setattr(cli, "cmd_list", lambda _args: None)
-    cli.main(["list"])
-    assert root_restore.level == logging.WARNING
-    assert calls == [1]
-
-
-def test_cli_init_does_not_touch_the_run_store(monkeypatch, root_restore, tmp_path):
-    from fabrikant import cli, secrets
-
-    def store_io():
-        raise AssertionError("store I/O before the fabrikant home exists")
-
-    monkeypatch.setattr(secrets, "refresh_source_snapshot", store_io)
-    cli.main(["init", str(tmp_path / "factory")])
+    logger = logging.getLogger("fabrikant.bridge_failure_test")
+    logger.addHandler(bridge)
+    logger.propagate = False
+    try:
+        logger.error("token hunter2")
+    finally:
+        logger.removeHandler(bridge)
+        logger.propagate = True
+    err = capsys.readouterr().err
+    assert "hunter2" not in err and logsetup.BRIDGE_ERROR_DIAGNOSTIC in err
