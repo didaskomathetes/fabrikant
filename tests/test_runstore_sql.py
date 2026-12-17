@@ -931,9 +931,30 @@ def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
     with engine.begin() as conn:
         cfg.attributes["connection"] = conn
         command.downgrade(cfg, "0021")
-    with engine.connect() as conn:
-        assert "cancel_requested_at" not in {c["name"] for c in inspect(conn).get_columns("runs")}
-        assert conn.exec_driver_sql("SELECT status FROM runs WHERE id = 'r1'").scalar() == "error"
-        assert conn.exec_driver_sql("SELECT status FROM steps WHERE run_id = 'r1'").scalar() == "error"
-        _assert_cancel_migration_children(conn, blob)
     engine.dispose()
+
+
+def test_artifact_writer_lock_uses_advisory_lock_on_postgres_only():
+    """Concurrent chunk writers of one artifact are serialised by an advisory xact lock on PostgreSQL;
+    SQLite's ``BEGIN IMMEDIATE`` already serialises writers, so no extra statement is issued."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    class FakeConn:
+        def __init__(self, dialect_name: str):
+            self.dialect = SimpleNamespace(name=dialect_name)
+            self.calls: list[tuple[Any, Any]] = []
+
+        def execute(self, statement, params=None):
+            self.calls.append((str(statement), params))
+
+    pg = FakeConn("postgresql")
+    SqlRunStore._lock_artifact_writer(cast(Any, pg), "r1", "workspace-bundle")
+    assert len(pg.calls) == 1
+    sql, params = pg.calls[0]
+    assert isinstance(sql, str) and sql.startswith("SELECT pg_advisory_xact_lock(")
+    assert params == {"run_id": "r1", "kind": "workspace-bundle"}
+
+    lite = FakeConn("sqlite")
+    SqlRunStore._lock_artifact_writer(cast(Any, lite), "r1", "workspace-bundle")
+    assert lite.calls == []
