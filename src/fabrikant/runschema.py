@@ -224,7 +224,7 @@ step_usage = Table(
     _step_fk(),
 )
 
-# Extra visible executions a step produced besides its own record (ADR 0097, migration 0021), e.g. a gate's
+# Extra visible executions a step produced besides its own record (ADR 0097, migration 0023), e.g. a gate's
 # "test · fix 1" agent session and "test · retry 1" re-run; ordered by ``seq``, usage inline (one session each).
 step_records = Table(
     "step_records",

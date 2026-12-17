@@ -33,7 +33,7 @@ ADR reuses it for the lint/test gates of develop loops.
    The record mechanism is generic: a loop step keeps exactly one record in `record["steps"]` (its
    index stays the one the engine resumes, aborts and checkpoints by), and the executions the engine
    runs on its behalf go to that record's `extra_records` list (`fabrikant.steprecords`; store table
-   `step_records`, migration 0021; the typed `Step.extra_records`). Each is also logged as its own
+   `step_records`, migration 0023; the typed `Step.extra_records`). Each is also logged as its own
    `step_start`/`step_done` pair, so the run trace shows it as a step block. The effective outcome of
    the step is its last extra record's status. Other hidden sub-executions (the `pr_review` fix
    rounds, #621) can reuse the same mechanism.

@@ -4,16 +4,16 @@ A step may produce extra visible executions besides its own record — a shell g
 record "test · fix 1" (the agent session) and "test · retry 1" (the gate re-run) next to the
 original "test" failure, each with its own status, output, summary, duration and usage.
 
-Revision ID: 0021
-Revises: 0020
+Revision ID: 0023
+Revises: 0021
 Create Date: 2026-12-17
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0021"
-down_revision = "0020"
+revision = "0023"
+down_revision = "0021"
 branch_labels = None
 depends_on = None
 

@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0021"
+    assert version == "0023"
 
 
 @sqlite_only
@@ -575,7 +575,7 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
 
 
 def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
-    """ADR 0097 (migration 0021): a step's extra visible records (fix session, re-run) round-trip in order."""
+    """ADR 0097 (migration 0023): a step's extra visible records (fix session, re-run) round-trip in order."""
     extras = [
         {
             "name": "test · fix 1",
@@ -607,9 +607,9 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
     with pytest.raises(InvalidRecordError):
         sql.create("p", "bad2", _rec(id="bad2", status="fail", steps=[{**step, "extra_records": [None]}]))
 
-    # 0020 → 0021 on a DB with a step + child row: the new table leaves existing rows alone; downgrade drops it.
+    # 0021 → 0023 on a DB with a step + child row: the new table leaves existing rows alone; downgrade drops it.
     engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
-    migrate(engine, "0020")
+    migrate(engine, "0021")
     with engine.begin() as conn:
         _seed_step(conn)
         conn.execute(text("INSERT INTO step_usage (run_id, step_idx, model) VALUES ('r1', 0, 'm')"))
@@ -624,7 +624,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
     with engine.begin() as conn:
         cfg = alembic_config()
         cfg.attributes["connection"] = conn
-        command.downgrade(cfg, "0020")
+        command.downgrade(cfg, "0021")
     with engine.connect() as conn:
         assert "step_records" not in inspect(conn).get_table_names()
         assert conn.exec_driver_sql("SELECT count(*) FROM steps").scalar() == 1
