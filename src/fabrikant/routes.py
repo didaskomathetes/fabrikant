@@ -1,7 +1,7 @@
 """HTTP routes as data: what the server dispatches on and what ``docs/api.md`` is generated from (issue #105).
 
 The table itself is ``fabrikant.server.ROUTES``. A route says nothing about authorization: the minimum role
-comes from ``auth.required_role``, the only exception being :attr:`Route.signed`.
+comes from ``auth.required_role``, the only exceptions being :attr:`Route.signed` and :attr:`Route.bearer`.
 """
 
 from __future__ import annotations
@@ -32,6 +32,9 @@ class Route:
     #: The route authenticates the raw body itself (HMAC): no session, origin or tunnel-host check. It takes
     #: every path below its fixed prefix, so a malformed one is answered like a bad signature.
     signed: bool = False
+    #: The route checks its own bearer credential (the hosted MCP endpoint's per-user API token): no session,
+    #: origin, CSRF or role check here; unlike a signed route it is not reachable through the tunnel host.
+    bearer: bool = False
     _pattern: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

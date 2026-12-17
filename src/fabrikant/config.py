@@ -568,7 +568,17 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608)",
         internal=True,
     ),
-    EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
+    EnvVar(
+        "FABRIKANT_MCP_READONLY",
+        _R,
+        "Truthy: the MCP server offers no writing tools (the hosted endpoint: to no caller, whatever their role)",
+    ),
+    EnvVar(
+        "FABRIKANT_MCP_HTTP",
+        _S,
+        "Truthy: `fabrikant serve` also serves the hosted MCP endpoint `/api/mcp` (per-user API tokens, ADR 0064); "
+        "refused with `FABRIKANT_AUTH=none`",
+    ),
     EnvVar(
         "FABRIKANT_MCP_ALLOW_APPROVALS",
         _R,

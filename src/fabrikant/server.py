@@ -15,6 +15,7 @@ from . import (
     alerts,
     auth,
     config,
+    mcp_hosted,
     oidc,
     procs,
     retry_chains,
@@ -49,6 +50,7 @@ from .scheduler import Scheduler
 from .server_endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
 from .server_endpoints_connections import ConnectionEndpointsMixin
 from .server_endpoints_decisions import DecisionEndpointsMixin
+from .server_endpoints_mcp import TOKENS_PATH, McpEndpointsMixin
 from .server_endpoints_projects import ProjectEndpointsMixin
 from .server_endpoints_runs import RunEndpointsMixin
 from .steps.escalation import migrate_waiting_runs
@@ -65,6 +67,7 @@ class FabrikantHandler(
     ProjectEndpointsMixin,
     RunEndpointsMixin,
     ConnectionEndpointsMixin,
+    McpEndpointsMixin,
 ):
     """HTTP handler: plumbing/dispatch in this class, endpoints in the ``server_endpoints_*`` mixins."""
 
@@ -168,15 +171,16 @@ class FabrikantHandler(
         self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
-        """Serve a request by ``ROUTES``. Signed routes authenticate themselves; everything else passes the
-        tunnel and auth checks first, also unknown paths. An unknown GET is a UI file."""
+        """Serve a request by ``ROUTES``. Signed routes authenticate themselves; bearer routes too, after the tunnel
+        check; everything else passes the tunnel and auth checks first, also unknown paths. An unknown GET is a UI
+        file."""
         path = self.path.split("?")[0]
         found = find_route(ROUTES, method, path)
         if found is None or not found.route.signed:
             if self._tunnel_blocked(path):
                 self._json({"error": t("api.unknown_route")}, 404)
                 return
-            if not self._gate(method, path):
+            if not (found is not None and found.route.bearer) and not self._gate(method, path):
                 return
         if found is not None:
             found.route.handler(self, *found.args)
@@ -602,6 +606,34 @@ ROUTES: tuple[Route, ...] = (
         "Start a triage run from an `on_alert` trigger ([triggers](triggers.md))",
         signed=True,
     ),
+    # Hosted MCP profile (ADR 0064) and its per-user API tokens
+    Route(
+        "POST",
+        mcp_hosted.PATH,
+        _H._post_mcp,
+        "MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); "
+        "`Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile))",
+        body="JSON-RPC",
+        bearer=True,
+    ),
+    Route("GET", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no server-initiated stream (stateless)", bearer=True),
+    Route("DELETE", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no MCP session (stateless)", bearer=True),
+    Route(
+        "GET",
+        TOKENS_PATH,
+        _H._get_tokens,
+        "The caller's API tokens (never their secrets); an admin may pass `user` or `all=1`",
+        query="user=&all=",
+    ),
+    Route(
+        "POST",
+        TOKENS_PATH,
+        _H._post_token,
+        "Create an API token for the hosted MCP endpoint; the answer holds its `secret`, shown only once. "
+        "`user` other than the caller: admin",
+        body='{"name"?,"expires_days"?,"user"?}',
+    ),
+    Route("DELETE", TOKENS_PATH + "/<id>", _H._delete_token, "Revoke an API token (own; any as admin)"),
 )
 
 
@@ -664,6 +696,7 @@ def serve(port: int | None = None, host: str | None = None):
     from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
 
     mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")
+    mcp_hosted.check_config()  # nor the hosted MCP endpoint (ADR 0064 "Hosted profile")
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
@@ -673,6 +706,8 @@ def serve(port: int | None = None, host: str | None = None):
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]
         print(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
+    if mcp_hosted.active():
+        print(t("server.mcp_hosted", url=f"http://{host}:{port}{mcp_hosted.PATH}"))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run

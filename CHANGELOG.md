@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Hosted MCP profile (ADR 0064, #589): with `FABRIKANT_MCP_HTTP=1` and authentication on, `fabrikant serve`
+  serves the MCP tools over streamable HTTP at `/api/mcp` for any MCP client with a personal API token
+  (`fabrikant token create|list|revoke`, `/api/tokens`): hashed at rest, optional expiry, revocable from the next
+  call. A token is void after a password change or re-creation of its user; with an OIDC login
+  only admins manage tokens. Each call is checked against the token user's ADR 0030 role and audited as `mcp:<user>`
+  ([docs/mcp.md](docs/mcp.md#hosted-profile)).
 - Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
   checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
   The agreed test is pinned: the run fails if the fix changes it. It never merges.
