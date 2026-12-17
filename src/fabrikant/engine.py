@@ -175,7 +175,7 @@ from .steps import (
 )
 from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
-from .steps.extra_context import effective_step
+from .steps.extra_context import effective_step, render_extra_context
 from .steps.notify import alert_summary
 
 __all__ = [
@@ -985,8 +985,8 @@ def _gate_fix_rounds(rn: _Run, step: dict, step_record: dict, res: dict, dur: fl
 
 def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
     """One gate-fix agent session (ADR 0097): the agent step resolved like any dispatched step
-    (named/default connection, image context), but with the gate-fix prompt as is — the gate output
-    is untrusted data and must not go through placeholder substitution."""
+    (named/default connection, image context). The gate-fix prompt (gate output: untrusted data) goes
+    through no placeholder substitution; the builder step's ``extra_context`` is appended."""
     agent_step, failure = _with_connection(agent_step)
     if failure is not None:
         return failure
@@ -994,7 +994,7 @@ def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
     if not backend:
         return failed(_t("gate_fix.no_backend", agent=agent_step.get("name", "")), FailureKind.ENVIRONMENT)
     with sandbox.step_image_context(agent_step):
-        return _step_agent_backend(ctx, agent_step, emit, backend, prompt)
+        return _step_agent_backend(ctx, agent_step, emit, backend, prompt + render_extra_context(ctx, agent_step, emit))
 
 
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:

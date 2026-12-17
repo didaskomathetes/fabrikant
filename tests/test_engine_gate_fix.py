@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,8 @@ _STEPS = """\
   backend: opencode
   model: m
   prompt: build it
+  extra_context:
+    - {name: builder_note, value: "builder context body"}
 - name: test
   type: shell
   cmd: test -f fixed
@@ -69,7 +72,7 @@ def fake_agent(monkeypatch):
 
 
 def _write_fix(ctx):
-    (__import__("pathlib").Path(ctx["workdir"]) / "fixed").write_text("x")
+    (Path(ctx["workdir"]) / "fixed").write_text("x")
     return {"ok": True, "summary": "fixed", "usage": {"total_tokens": 7, "model": "m"}}
 
 
@@ -100,6 +103,7 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     assert t("gate_fix.fix_name", gate="test", n=1) in fake_agent["connections"]
     name, backend, prompt = fake_agent["sessions"][0]
     assert name == _names(1)[0] and backend == "opencode" and "test -f fixed" in prompt
+    assert "builder context body" in prompt  # the builder step's extra_context is kept
     # Stored records round-trip with their extra records (store + API read the same record).
     stored = engine.get_run(rec["id"], "gf_one")
     assert [e["name"] for e in next(s for s in stored["steps"] if s["name"] == "test")[EXTRA_RECORDS_KEY]] == _names(1)
@@ -147,3 +151,18 @@ def test_without_fix_round_the_gate_fails_without_extra_records(runs_dir, projec
     rec = run_loop("gf_off", "s")
     test = next(s for s in rec["steps"] if s["name"] == "test")
     assert rec["status"] == "fail" and EXTRA_RECORDS_KEY not in test and not fake_agent["sessions"]
+
+
+def test_gate_retry_reporting_done_ends_the_run(runs_dir, projects_dir, tmp_path, fake_agent):
+    steps = _STEPS.replace("cmd: test -f fixed", 'cmd: "test -f fixed && echo ::fabrikant-done::"').replace(
+        "  failure_kind: outcome\n", "  done_marker: true\n  failure_kind: outcome\n", 1
+    )
+    _spec(projects_dir, tmp_path, "gf_done", steps)
+    fake_agent["fixes"] = [_write_fix]
+    rec = run_loop("gf_done", "s")
+    assert rec["status"] == "pass"
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert effective_status(test) == "pass"
+    assert test[EXTRA_RECORDS_KEY][-1]["name"] == _names(1)[1] and test[EXTRA_RECORDS_KEY][-1]["status"] == "pass"
+    ship = next(s for s in rec["steps"] if s["name"] == "ship")
+    assert ship["status"] == "skipped"

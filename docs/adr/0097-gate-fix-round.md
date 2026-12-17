@@ -1,6 +1,7 @@
 # ADR 0097: Bounded gate-fix round for lint/test gate failures in develop loops
 
-**Status:** Proposed (2026-12-17, #458)
+**Status:** Proposed (2026-12-17, #458; amended 2026-12-17: per-round commits exclude the builder's pending
+work, only a gate re-run decides the effective status, prompt-injection and worst-case time notes)
 **Relates to:** ADR 0035 (failure classification), ADR 0010 (dual-identity pipeline), ADR 0039
 (pr_review convergence), ADR 0054 (sandboxed steps), ADR 0047 (templates)
 
@@ -35,12 +36,18 @@ ADR reuses it for the lint/test gates of develop loops.
    runs on its behalf go to that record's `extra_records` list (`fabrikant.steprecords`; store table
    `step_records`, migration 0023; the typed `Step.extra_records`). Each is also logged as its own
    `step_start`/`step_done` pair, so the run trace shows it as a step block. The effective outcome of
-   the step is its last extra record's status. Other hidden sub-executions (the `pr_review` fix
-   rounds, #621) can reuse the same mechanism.
+   the step is the status of its last extra record of the step's own type — the gate re-run (`retry`);
+   a fix-session record (type `agent`) never decides the outcome, so an interrupted round cannot turn
+   a failed gate green on resume. Other hidden sub-executions (the `pr_review` fix rounds, #621) can
+   reuse the same mechanism.
 
 2. **Per-round commits.** Each successful fix round commits its changes as its own commit
    `fix(gate): <gate> round N` in the worktree, so the PR history and the review tell them apart from
-   the builder's work. The fix session never pushes; the loop's `ship` step pushes.
+   the builder's work. Before each fix session the engine snapshots the worktree's dirty paths (with
+   content fingerprints); after the session only the paths the session changed (new dirty paths or
+   changed fingerprints) are committed and reported as the round's changed files. The builder's
+   pending uncommitted work stays out of the round commit and changed-files record. The fix session
+   never pushes; the loop's `ship` step pushes.
 
 3. **Gate output → findings.** Free text. The gate's failing output (already capped by the shell
    step's `cap_output`) is handed to the fix session as **untrusted data** in a prompt that says so
@@ -48,7 +55,10 @@ ADR reuses it for the lint/test gates of develop loops.
    (redacted). The prompt is passed to the agent backend as is — never through placeholder
    substitution. There is no structured parsing
    of pytest/diff-cover/pyright output — the same "here is the failing check, fix it" shape a review
-   fix round already uses.
+   fix round already uses. The builder step's `extra_context` is appended to the fix prompt as usual;
+   the gate output itself stays unsubstituted. **Risk:** prompt injection is mitigated, not removed —
+   gate output is attacker-influenced text handed to a full-permission builder session in the
+   worktree, which can run tools (same threat model as the review fix round).
 
 4. **Opt-in, default off.** A shell step opts in with `fix_round: {max, agent, timeout?}`: `max` (≥ 1)
    bound, `agent` the name of the loop's builder agent step, `timeout` the fix-session timeout
@@ -66,8 +76,9 @@ ADR reuses it for the lint/test gates of develop loops.
 6. **Time budget and slots.** Each gate run still honours the shell step's own `timeout`; the fix
    session honours `fix_round.timeout` (else the agent step's `timeout`). The fix round runs inside
    the gate's slot, so it occupies no additional parallel slot and needs no
-   `build_budget_min`/`time_budget` change — the run's total budget is unchanged, only spent more
-   usefully.
+   `build_budget_min`/`time_budget` change — the configured total budget is unchanged, only spent
+   more usefully. A round cannot be interrupted by `time_budget` (checked between steps), so the
+   worst-case added time per gate is `max x (fix timeout + gate timeout)`.
 
 ## Consequences
 

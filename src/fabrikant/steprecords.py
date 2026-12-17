@@ -15,8 +15,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from .failures import from_result
+from .runmodel import FAILED_STEP_STATUSES, StepStatus
 
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
+_FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
 
 
 @dataclass(frozen=True)
@@ -34,13 +36,22 @@ class ExtraRecord:
 
     @classmethod
     def from_result(cls, name: str, step_type: str, res: dict, duration_s: float) -> ExtraRecord:
-        """Record of a step-handler result (``ok``/``summary``/``output``/``usage``; failures classified)."""
+        """Record of a step-handler result (``ok``/``summary``/``output``/``usage``; failures classified).
+
+        A failed result may name its terminal status (``fail``/``timeout``/``error``); otherwise it is
+        recorded as ``fail``."""
         ok = bool(res.get("ok", True))
+        if ok:
+            status = StepStatus.PASS.value
+        else:
+            status = str(res.get("status") or StepStatus.FAIL.value)
+            if status not in _FAILED_STATUS_VALUES:
+                status = StepStatus.FAIL.value
         usage = res.get("usage")
         return cls(
             name=name,
             type=step_type,
-            status="pass" if ok else "fail",
+            status=status,
             duration_s=round(duration_s, 2),
             summary=str(res.get("summary") or ""),
             output=str(res.get("output") or ""),
@@ -71,11 +82,15 @@ def append_extra(step_record: dict, extra: ExtraRecord) -> None:
 
 
 def effective_status(step_record: dict) -> str:
-    """What the step finally amounted to: the last extra record's status, else the step's own.
+    """What the step finally amounted to: the last extra record of the step's own type, else its own status.
 
-    A gate that failed and passed on its retry record is effectively ``pass``, although its own
-    record keeps ``fail`` with the original output."""
+    Only a re-run of the step (same type as the parent, e.g. a gate's ``retry`` shell record) can decide
+    the outcome; a fix-session record (type ``agent``) never turns a failed gate green. A gate that
+    failed and passed on its retry record is effectively ``pass``, although its own record keeps
+    ``fail`` with the original output."""
     extras = step_record.get(EXTRA_RECORDS_KEY) or []
-    if extras and isinstance(extras[-1], dict) and extras[-1].get("status"):
-        return str(extras[-1]["status"])
+    step_type = step_record.get("type")
+    for extra in reversed(extras):
+        if isinstance(extra, dict) and extra.get("status") and extra.get("type") == step_type:
+            return str(extra["status"])
     return str(step_record.get("status") or "")

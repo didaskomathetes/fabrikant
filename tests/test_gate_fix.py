@@ -1,5 +1,7 @@
 """Gate fix round (ADR 0097): shell gate `fix_round` config, agent resolution, prompt and loop."""
 
+import subprocess
+
 import pytest
 
 from fabrikant.i18n import t
@@ -15,7 +17,9 @@ from fabrikant.steps.gate_fix import (
     run_rounds,
 )
 
-NOOP = lambda m: None  # noqa: E731
+
+def _noop(_message: str) -> None:
+    pass
 
 
 def _ctx(tmp_path, **extra):
@@ -135,8 +139,8 @@ def _loop_ctx(repo):
 
 def test_run_rounds_not_applicable_returns_none(repo):
     h = _Hooks([], [])
-    assert run_rounds(_loop_ctx(repo), {"name": "t", "type": "shell"}, _RED, NOOP, h.hooks()) is None
-    assert run_rounds(_loop_ctx(repo), _GATE, {**_RED, "failure_kind": "environment"}, NOOP, h.hooks()) is None
+    assert run_rounds(_loop_ctx(repo), {"name": "t", "type": "shell"}, _RED, _noop, h.hooks()) is None
+    assert run_rounds(_loop_ctx(repo), _GATE, {**_RED, "failure_kind": "environment"}, _noop, h.hooks()) is None
     warned = []
     assert run_rounds({"workdir": str(repo)}, _GATE, _RED, warned.append, h.hooks()) is None
     assert "changes" in warned[0] and not h.records
@@ -149,7 +153,7 @@ def test_run_rounds_fixed_in_one_round_commits_and_records(repo):
 
     h = _Hooks([], [{"ok": True, "summary": "ok"}])
     hooks = RoundHooks(start=h.hooks().start, run_fix=fix, rerun=h.hooks().rerun, record=h.records.append)
-    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, hooks)
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, hooks)
     assert res["ok"] is True
     assert [(r.name, r.type, r.status) for r in h.records] == [(_fix(1), "agent", "pass"), (_retry(1), "shell", "pass")]
     assert h.started == [(_fix(1), "agent"), (_retry(1), "shell")]
@@ -161,7 +165,7 @@ def test_run_rounds_fixed_in_one_round_commits_and_records(repo):
 
 def test_run_rounds_prompt_carries_executed_command_and_output(repo):
     h = _Hooks([{"ok": True, "summary": "nothing"}], [{"ok": True}])
-    run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, h.hooks())
     step, prompt = h.prompts[0]
     assert "pytest -q" in prompt and "1 failed" in prompt and "UNTRUSTED DATA" in prompt
     assert step["name"] == _fix(1) and step["backend"] == "opencode"
@@ -172,7 +176,7 @@ def test_run_rounds_prompt_carries_executed_command_and_output(repo):
 def test_run_rounds_second_failure_fails_as_today(repo):
     red2 = {**_RED, "output": "still red"}
     h = _Hooks([{"ok": True}, {"ok": True}], [red2, {**_RED, "output": "red 3"}])
-    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, h.hooks())
     assert res["ok"] is False and res["output"] == "red 3"
     assert [r.name for r in h.records] == [_fix(1), _retry(1), _fix(2), _retry(2)]
     assert h.records[-1].failure_kind == "outcome"
@@ -181,13 +185,53 @@ def test_run_rounds_second_failure_fails_as_today(repo):
 
 def test_run_rounds_infrastructure_failure_on_rerun_stops_at_once(repo):
     h = _Hooks([{"ok": True}], [{"ok": False, "failure_kind": "environment", "summary": "no docker"}])
-    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, h.hooks())
     assert res["failure_kind"] == "environment"
     assert len(h.prompts) == 1 and len(h.records) == 2
 
 
 def test_run_rounds_failed_fix_session_fails_with_its_class(repo):
     h = _Hooks([{"ok": False, "failure_kind": "environment", "summary": "bad connection", "output": "x"}], [])
-    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, h.hooks())
     assert res["ok"] is False and res["failure_kind"] == "environment" and "bad connection" in res["summary"]
     assert [r.status for r in h.records] == ["fail"] and not h.reran
+
+
+def test_run_rounds_commits_only_the_session_paths(repo):
+    """ADR 0097 §2: the builder's pending uncommitted work is not folded into the fix round's commit."""
+    (repo / "builder").write_text("pending")
+    (repo / "a").write_text("builder edited")
+
+    def fix(step, prompt):
+        (repo / "fixed").write_text("x")
+        return {"ok": True, "summary": "fixed", "output": "done"}
+
+    h = _Hooks([], [{"ok": True, "summary": "ok"}])
+    hooks = RoundHooks(start=h.hooks().start, run_fix=fix, rerun=h.hooks().rerun, record=h.records.append)
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, hooks)
+    assert res["ok"] is True
+    assert _log(repo).splitlines()[0] == "fix(gate): test round 1"
+    committed = subprocess.run(
+        ["git", "-C", str(repo), "show", "--format=", "--name-only", "HEAD"], capture_output=True, text=True
+    ).stdout.splitlines()
+    assert committed == ["fixed"]
+    status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout
+    assert "?? builder" in status and " M a" in status
+    rec = h.records[0]
+    assert "fixed" in rec.output and "builder" not in rec.output and _no_changes() not in rec.output
+    assert rec.summary == t("gate_fix.committed", summary="fixed", n=1)
+
+
+def _no_changes() -> str:
+    return t("gate_fix.no_changes")
+
+
+def test_run_rounds_fix_session_timeout_keeps_its_status(repo):
+    h = _Hooks(
+        [{"ok": False, "status": "timeout", "failure_kind": "transient", "summary": "timed out", "output": "x"}],
+        [],
+    )
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, h.hooks())
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert [r.status for r in h.records] == ["timeout"]
+    assert not h.reran and _log(repo).splitlines() == ["init"]

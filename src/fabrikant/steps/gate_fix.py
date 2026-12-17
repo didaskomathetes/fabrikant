@@ -17,8 +17,10 @@ as it would without the key. Default off (key absent).
 
 from __future__ import annotations
 
+import hashlib
+import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +28,7 @@ from ..context import _cap, step_workdir
 from ..failures import FailureKind, failed, from_result
 from ..i18n import t
 from ..steprecords import ExtraRecord
-from .git import STAGE_ALL, _git, _nothing_staged
+from .git import _git
 
 FIX_ROUND_KEY = "fix_round"  # shell step key (dict): opt-in gate-fix round (ADR 0097)
 DEFAULT_FIX_TIMEOUT_S = 1800  # fallback when neither fix_round.timeout nor the agent step name one
@@ -50,6 +52,14 @@ class FixRound:
     max: int
     agent: str
     timeout: int | None = None
+
+
+@dataclass(frozen=True)
+class WorktreeSnapshot:
+    """Dirty paths of a worktree and their content fingerprints before a fix session (ADR 0097 §2)."""
+
+    root: Path
+    states: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -113,16 +123,63 @@ def applies(res: dict) -> bool:
     return from_result(res).kind is FailureKind.OUTCOME
 
 
-def commit_round(ctx: dict, step: dict, gate: str, round_no: int) -> tuple[list[str], bool]:
-    """Stage and commit a fix round's changes in the gate's worktree; returns (changed paths, committed).
+_MISSING_FINGERPRINT = "missing"  # fingerprint of a dirty path deleted from the worktree
 
-    A session that changed nothing is a no-op (nothing to commit), never an error."""
+
+def _repo_root(ctx: dict, base: Path) -> Path:
+    """Top-level directory of the git worktree containing ``base``."""
+    return Path(_git(ctx, base, "rev-parse", "--show-toplevel"))
+
+
+def _dirty_paths(ctx: dict, root: Path) -> list[str]:
+    """Repo-relative paths with unstaged, staged or untracked changes (without ignored)."""
+    unstaged = _git(ctx, root, "diff", "--name-only", "--", ":/")
+    staged = _git(ctx, root, "diff", "--cached", "--name-only", "--", ":/")
+    untracked = _git(ctx, root, "ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/")
+    return sorted({p for out in (unstaged, staged, untracked) for p in out.splitlines() if p})
+
+
+def _fingerprint(root: Path, rel: str) -> str:
+    """Content fingerprint of one repo-relative path (survives edits of files already dirty before the session)."""
+    path = root / rel
+    try:
+        if path.is_symlink():
+            return f"link:{os.readlink(path)}"
+        if not path.exists():
+            return _MISSING_FINGERPRINT
+        if path.is_dir():
+            return "dir"
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as e:
+        return f"error:{type(e).__name__}"
+
+
+def snapshot_worktree(ctx: dict, step: dict) -> WorktreeSnapshot:
+    """Snapshot the worktree's dirty paths before a fix session (ADR 0097 §2)."""
+    root = _repo_root(ctx, Path(step_workdir(ctx, step)))
+    return WorktreeSnapshot(root=root, states={p: _fingerprint(root, p) for p in _dirty_paths(ctx, root)})
+
+
+def commit_round(
+    ctx: dict, step: dict, gate: str, round_no: int, before: WorktreeSnapshot | None = None
+) -> tuple[list[str], bool]:
+    """Stage and commit only the paths a fix session changed in the gate's worktree; returns (changed, committed).
+
+    ``before`` is the :func:`snapshot_worktree` taken before the session: paths dirty then (the builder's
+    pending work) are left alone unless the session changed their content. Without it, every dirty path
+    counts as changed. A session that changed nothing is a no-op (nothing to commit), never an error."""
     base = Path(step_workdir(ctx, step))
-    _git(ctx, base, "add", STAGE_ALL)
-    if _nothing_staged(base):
+    root = before.root if before is not None else _repo_root(ctx, base)
+    prior = before.states if before is not None else {}
+    current = {p: _fingerprint(root, p) for p in _dirty_paths(ctx, root)}
+    candidates = sorted(p for p, fp in current.items() if prior.get(p) != fp)
+    if not candidates:
         return [], False
-    changed = [p for p in _git(ctx, base, "diff", "--cached", "--name-only").splitlines() if p]
-    _git(ctx, base, "commit", "-m", FIX_COMMIT_MESSAGE.format(gate=gate, round=round_no))
+    _git(ctx, root, "add", "--", *candidates)
+    changed = [p for p in _git(ctx, root, "diff", "--cached", "--name-only", "--", *candidates).splitlines() if p]
+    if not changed:
+        return [], False
+    _git(ctx, root, "commit", "-m", FIX_COMMIT_MESSAGE.format(gate=gate, round=round_no), "--", *changed)
     return changed, True
 
 
@@ -156,9 +213,10 @@ def run_rounds(ctx: dict, step: dict, failing: dict, emit, hooks: RoundHooks) ->
         fix_name = t("gate_fix.fix_name", gate=gate, n=n)
         hooks.start(fix_name, AGENT_TYPE)
         prompt = fix_prompt(str(res.get("command") or ""), str(res.get("output") or ""))
+        before = snapshot_worktree(ctx, step)
         t0 = time.time()
         fix_res = hooks.run_fix(fix_session_step(agent_step, fr, fix_name), prompt)
-        changed, committed = commit_round(ctx, step, gate, n) if fix_res.get("ok") else ([], False)
+        changed, committed = commit_round(ctx, step, gate, n, before) if fix_res.get("ok") else ([], False)
         hooks.record(_fix_record(fix_name, fix_res, time.time() - t0, changed, committed))
         if not fix_res.get("ok"):
             summary = t("gate_fix.fix_failed", n=n, summary=fix_res.get("summary", ""))
