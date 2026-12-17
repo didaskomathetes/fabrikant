@@ -14,7 +14,20 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, NamedTuple
 
-from . import auth, config, costs, dashboard, egress, kpis, metrics, pause, retry_chains, schedule, server_payloads
+from . import (
+    auth,
+    config,
+    costs,
+    dashboard,
+    egress,
+    kpis,
+    metrics,
+    observability_live,
+    pause,
+    retry_chains,
+    schedule,
+    server_payloads,
+)
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _finish_chat, _register_chat, decide_run_gate
 from .decisions import api as decision_api
@@ -168,6 +181,25 @@ class RunEndpointsMixin(HandlerBase):
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(body)
+
+    def _get_alerts(self) -> None:
+        """GET /api/observability/alerts[?limit=] (a non-numeric ``limit`` is ignored, as ``lines`` of the log)"""
+        limit = self._query_param("limit") or ""
+        count: int | None = None
+        if limit.lstrip("-").isdigit():
+            try:
+                count = int(limit)
+            except ValueError:  # e.g. beyond Python's int string-digit limit or a non-ASCII digit
+                count = None
+        self._json({"alerts": observability_live.ALERT_TAIL.tail(count)})
+
+    def _get_kill_switch(self) -> None:
+        """GET /api/observability/kill-switch"""
+        self._json(observability_live.kill_switch_status())
+
+    def _run_live(self, rid: str) -> None:
+        """GET /api/run/<id>/live"""
+        self._json({"run_id": rid, "events": observability_live.LIVE_RUN_VIEW.events(rid)})
 
     def _get_llm(self) -> None:
         """GET /api/llm"""

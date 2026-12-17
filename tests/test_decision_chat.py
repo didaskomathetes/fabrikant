@@ -136,12 +136,12 @@ def test_a_run_whose_request_is_still_being_applied_is_not_resumed(waiting):
     assert resumed is False and started == [] and f"#/requests/{req.id}" in reply
 
 
-def test_a_waker_that_starts_no_worker_logs_and_leaves_the_run_resumable(waiting, monkeypatch, capsys):
+def test_a_waker_that_starts_no_worker_logs_and_leaves_the_run_resumable(waiting, monkeypatch, logs):
     req, _started = waiting
     monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: False)
     decided = store.decision_store().transition(req.id, DecisionStatus.REJECTED, note="no", decided_by="ann")
     chat.wake_waiting_run(decided)
-    assert RUN_ID in capsys.readouterr().out
+    assert RUN_ID in logs()
     started: list[str] = []
     monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
     assert chat._chat_resume("p", RUN_ID, True, actor="ann")[1] is True and started == [RUN_ID]

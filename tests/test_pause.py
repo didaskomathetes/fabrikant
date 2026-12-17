@@ -228,7 +228,7 @@ def test_list_json_parseable_despite_retry_cron_warning(proj, projects_dir, tmp_
     assert any("Ticks werden übersprungen" in r.getMessage() for r in caplog.records)  # Warnung via logging
 
 
-def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, capsys):
+def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, logs):
     """Transiente Load-Fehler beim Start: melden, nicht werfen — der Scheduler-Thread muss weiterlaufen."""
 
     def boom():
@@ -236,17 +236,17 @@ def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, capsys):
 
     monkeypatch.setattr(scheduler, "load_projects", boom)
     Scheduler()._log_paused_loops()  # darf nicht werfen
-    assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
+    assert "loop" in logs().lower()  # Fehlersmeldung (sprachenunabhängig)
 
 
-def test_scheduler_start_unexpected_scan_error_does_not_raise(proj, monkeypatch, capsys):
+def test_scheduler_start_unexpected_scan_error_does_not_raise(proj, monkeypatch, logs):
     """A broken spec entry (not a mapping) is reported, not raised — the whole scan is guarded."""
     monkeypatch.setattr(scheduler, "load_projects", lambda: {"p": object()})
     Scheduler()._log_paused_loops()  # darf nicht werfen
-    assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
+    assert "loop" in logs().lower()  # Fehlersmeldung (sprachenunabhängig)
 
 
-def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, capsys):
+def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, logs):
     """A per-loop state error (e.g. RecursionError from a malformed run-state file) is reported, not raised."""
 
     def boom(name, lname):
@@ -254,19 +254,19 @@ def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, ca
 
     monkeypatch.setattr(pause, "trigger_blocked", boom)
     Scheduler()._log_paused_loops()  # darf nicht werfen
-    assert "loop" in capsys.readouterr().out.lower()  # Fehlermeldung (sprachenunabhängig)
+    assert "loop" in logs().lower()  # Fehlermeldung (sprachenunabhängig)
 
 
-def test_scheduler_start_logs_paused_loop(proj, capsys):
+def test_scheduler_start_logs_paused_loop(proj, logs):
     pause.set_state("p", "l", "paused", until=_future(), actor="t")
-    capsys.readouterr()  # Audit-Zeilen
+    logs()  # audit lines
     Scheduler()._log_paused_loops()
-    out = capsys.readouterr().out
+    out = logs()
     assert "p/l" in out and "paused" in out  # sprachenunabhängig (FABRIKANT_LANG)
     pause.set_state("p", "l", "active", actor="t")
-    capsys.readouterr()
+    logs()
     Scheduler()._log_paused_loops()
-    assert capsys.readouterr().out == ""  # aktive Loops werden nicht geloggt
+    assert logs() == ""  # aktive Loops werden nicht geloggt
 
 
 def test_scheduler_skips_paused(proj, monkeypatch):

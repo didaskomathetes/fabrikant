@@ -148,7 +148,7 @@ def test_raw_http_rate_limited_403_does_not_degrade(monkeypatch):
     assert not trigger_health.is_degraded("p")
 
 
-def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
+def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, logs):
     provider = _FakeProvider(_auth_error(401))
     _check(monkeypatch, provider)
 
@@ -158,7 +158,7 @@ def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
     assert (outage.trigger, outage.repo, outage.status) == ("on_issue", "o/r", 401)
     assert trigger_health.is_degraded("p")
 
-    out = capsys.readouterr().out
+    out = logs()
     assert "on_issue" in out and "o/r" in out and "401" in out
 
     # The second failed poll is still in the same outage: no duplicate state.

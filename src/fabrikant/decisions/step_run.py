@@ -384,7 +384,7 @@ def migrate_waiting_runs() -> list[str]:
         try:
             req = create_for_gate(project, subject)
         except DecisionError as e:
-            print(t("step_run.migrate_failed", run_id=run_id, error=e))
+            log.warning("%s", t("step_run.migrate_failed", run_id=run_id, error=e))
             continue
         try:
             STORE.attach_decision_request(project, run_id, req.id, reference=reference(req).to_dict())

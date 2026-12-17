@@ -241,7 +241,7 @@ def test_on_pr_no_repo_no_fire(monkeypatch):
     assert fired == []
 
 
-def test_on_pr_no_token_degrades(monkeypatch, capsys):
+def test_on_pr_no_token_degrades(monkeypatch, logs):
     """Kein GitHub-Token → kein API-Call, kein Fire — aber laut: degraded-State statt
     stiller Skip (#241, ADR 0077)."""
     sched = _FakePrScheduler()
@@ -255,10 +255,10 @@ def test_on_pr_no_token_degrades(monkeypatch, capsys):
     assert api_calls == []
     assert fired == []
     assert trigger_health.is_degraded("p")
-    assert "failed" in capsys.readouterr().out
+    assert "failed" in logs()
 
 
-def test_on_issue_no_token_degrades(monkeypatch, capsys):
+def test_on_issue_no_token_degrades(monkeypatch, logs):
     """A missing token is as loud as a rejected one (#241): the poll is skipped,
     the trigger is recorded degraded, and the skip is visible in the log."""
     sched = _FakePrScheduler()
@@ -269,7 +269,7 @@ def test_on_issue_no_token_degrades(monkeypatch, capsys):
     assert api_calls == []
     assert trigger_health.is_degraded("p")
     assert trigger_health.entries("p")[0].status == 401
-    assert "failed" in capsys.readouterr().out
+    assert "failed" in logs()
 
 
 def test_on_pr_api_error_no_fire(monkeypatch):
@@ -743,13 +743,13 @@ def _fork_pr(number, updated_at, repo=None):
 
 
 @pytest.mark.parametrize("source", ["someone/r", None])
-def test_on_pr_skips_forks_and_logs_each_once(monkeypatch, capsys, source):
+def test_on_pr_skips_forks_and_logs_each_once(monkeypatch, logs, source):
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1"), _fork_pr(2, "t2", source)])
     trig["reconcile"] = True
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert {t for t, _ in fired} == {"on_pr:#1"}
-    assert capsys.readouterr().out.count("o/r#2") == 1
+    assert logs().count("o/r#2") == 1
 
 
 def test_on_pr_forks_opt_in_fires(monkeypatch):
@@ -859,7 +859,7 @@ def test_on_issue_with_gitlab_issues(monkeypatch):
     }
 
 
-def test_on_issue_skip_blocked_on_gitlab_starts_nothing(monkeypatch, capsys):
+def test_on_issue_skip_blocked_on_gitlab_starts_nothing(monkeypatch, logs):
     """GitLab has no native dependencies: better no run than a run for a blocked issue."""
     fired = _gitlab(monkeypatch, lambda path: [_gl_issue(1, [])])
 
@@ -868,7 +868,7 @@ def test_on_issue_skip_blocked_on_gitlab_starts_nothing(monkeypatch, capsys):
     )
 
     assert fired == []
-    assert "issue" in capsys.readouterr().out
+    assert "issue" in logs()
 
 
 @pytest.mark.parametrize(

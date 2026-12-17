@@ -505,6 +505,7 @@ def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models:
         else:
             db.execute(insert(t).values(name=conn.name, **values))
     _invalidate()
+    secrets.refresh_source_snapshot()  # process logs mask the new/rotated secret immediately
     saved = next(c for c in db_connections(conn.kind) if c.name == conn.name)
     return replace(saved)
 
@@ -514,6 +515,8 @@ def delete_connection(name: str) -> bool:
     with _store().write_tx() as db:
         deleted = db.execute(delete(connections_table).where(connections_table.c.name == name)).rowcount
     _invalidate()
+    if deleted:
+        secrets.refresh_source_snapshot()  # stop masking a deleted connection's secret
     return bool(deleted)
 
 

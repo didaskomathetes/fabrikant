@@ -27,6 +27,7 @@ names (identical objects), so importers keep using ``fabrikant.retry_chains``.
 
 from __future__ import annotations
 
+import logging
 import urllib.error
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -82,6 +83,8 @@ from .runs import get_run as get_run  # re-export: retry_attempts resolves it he
 from .runs import load_records
 from .runstore import attempt_of
 from .specs import load_projects
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "ATTEMPT_START_DEFER",
@@ -304,7 +307,7 @@ def on_run_finished_safe(spec: dict, project: str, loop_name: str, record: dict)
     try:
         return on_run_finished(spec, project, loop_name, record)
     except (OSError, ValueError) as e:
-        print(_t("retry_chains.fabrikant_retry_chain_run_end", project=project, loop_name=loop_name, e=e))
+        log.warning(_t("retry_chains.fabrikant_retry_chain_run_end", project=project, loop_name=loop_name, e=e))
         return {"in_chain": False}
 
 
@@ -348,7 +351,7 @@ def _attempt_vars(
         return issue_vars(item), False
     if not item.same_repository and not accept_forks:
         if item.from_fork is None:
-            print(unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
+            log.info("%s", unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
         return None, False
     return pr_vars(item), False
 
@@ -372,12 +375,12 @@ def _load_item(
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None, False
-        print(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
+        log.warning(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
         return None, True
     except (AttributeError, KeyError, TypeError):  # the answer is not an issue/PR
         return None, False
     except Exception as e:
-        print(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
+        log.warning(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
         return None, True
     if item.number != num or (item.state != "open" and not accept_closed):
         return None, False
@@ -472,7 +475,13 @@ def backfill_chains(
                         name, lname, key, next_attempt_at=max(due, now), last_run_id=str(last.get("id") or ""), now=now
                     )
                     summary.pending += 1
-                    print(f"[fabrikant] Reconciliation {name}/{lname} {key}: chain pending (class {kind.value})")
+                    log.info(
+                        "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
+                        name,
+                        lname,
+                        key,
+                        kind.value,
+                    )
                 else:
                     store.create(
                         name,
@@ -484,9 +493,12 @@ def backfill_chains(
                         state=ChainState.EXHAUSTED,
                     )
                     summary.exhausted += 1
-                    print(
-                        f"[fabrikant] Backfill {name}/{lname} {key}: chain exhausted "
-                        f"(class {kind.value if kind else 'none'})"
+                    log.info(
+                        "[fabrikant] Backfill %s/%s %s: chain exhausted (class %s)",
+                        name,
+                        lname,
+                        key,
+                        kind.value if kind else "none",
                     )
     return summary
 
@@ -507,7 +519,7 @@ def dismiss_chain(project: str, loop: str, trigger_key: str, actor: str = "unkno
         updated = store.set_state(project, loop, trigger_key, ChainState.DISMISSED, config.utcnow())
     except InvalidTransition:
         return store.get(project, loop, trigger_key)  # finished in parallel
-    print(f"[fabrikant] Retry chain {chain.key} dismissed ({actor})")
+    log.info("Retry chain %s dismissed (%s)", chain.key, actor)
     return updated
 
 
@@ -533,7 +545,7 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
     run_id = f"{config.now_id()}-{loop}"
     if not store.claim(project, loop, trigger_key, run_id, config.utcnow(), force=True):
         return None
-    print(f"[fabrikant] Retry chain {chain.key}: retrying now ({actor or 'api'}, run {run_id})")
+    log.info("Retry chain %s: retrying now (%s, run %s)", chain.key, actor or "api", run_id)
     spec = load_projects().get(project) or {}
     attempt = _Attempt(
         chain,

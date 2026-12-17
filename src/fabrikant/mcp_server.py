@@ -29,10 +29,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import importlib.metadata
+import logging
 import os
 import sys
 import threading
-import traceback
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -44,7 +44,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import auth, config, engine
+from . import auth, config, engine, secrets
 from .chat import wake_waiting_run
 from .decisions import api as decision_api
 from .decisions import memory_change
@@ -52,6 +52,7 @@ from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError
 from .engine import start_priority_run
 from .i18n import t
+from .logsetup import configure_logging
 from .memory import api as memory_api
 from .memory.model import MemoryKind
 from .runs import (
@@ -85,6 +86,7 @@ DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 1000
 DEFAULT_LOG_LINES = 2000  # bound for get_run_log when `lines` is omitted
 DRAIN_TIMEOUT_S = 600  # on stdin EOF, wait this long for in-flight run workers
+_logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # Options / gating.
@@ -119,7 +121,7 @@ class McpOptions:
         """Options from the environment; a ``True`` argument (CLI flag) switches the option on. ``allow_approvals``
         (``--allow-approvals``, :data:`ALLOW_APPROVALS_ENV`) is accepted and ignored with a warning."""
         if allow_approvals or env_flag(ALLOW_APPROVALS_ENV):
-            print(t("mcp.allow_approvals_removed"), file=sys.stderr)
+            _logger.warning("%s", t("mcp.allow_approvals_removed"))
         return cls(
             read_only=read_only or read_only_env(),
             allow_spec_write=allow_spec_write or env_flag(ALLOW_SPEC_WRITE_ENV),
@@ -828,9 +830,9 @@ def _startup_recovery() -> None:
     """Reap ``running`` records left by a previous process (same as the HTTP server start)."""
     try:
         for rid in reap_orphaned_runs():
-            print(f"[fabrikant] reaped orphaned run {rid}", file=sys.stderr)
-    except Exception:  # recovery is best effort; the server must still come up
-        traceback.print_exc(file=sys.stderr)
+            _logger.info("[fabrikant] reaped orphaned run %s", rid)
+    except Exception as e:  # recovery is best effort; the server must still come up
+        _logger.exception("startup recovery failed: %s", e)
 
 
 def _drain_workers(baseline: set[threading.Thread], timeout_s: float = DRAIN_TIMEOUT_S) -> None:
@@ -854,6 +856,8 @@ def serve_stdio(options: McpOptions | None = None) -> None:
 
     The SDK keeps stdout for protocol messages (fd 1 is diverted to stderr meanwhile).
     """
+    configure_logging()  # long-lived MCP server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
+    secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     baseline = set(threading.enumerate())
     _startup_recovery()
     build_server(options).run("stdio")

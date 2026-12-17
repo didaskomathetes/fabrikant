@@ -36,6 +36,7 @@ Step-Def:
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -50,6 +51,8 @@ from ..hosting import Provider, get_provider
 from ..i18n import t
 from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..secrets import secret_shapes
+
+log = logging.getLogger(__name__)
 
 COMMENTS_PER_PAGE = 100
 MAX_WHY_CHARS = 1500  # keep the reason in the gate short; the link leads to the full comment
@@ -324,7 +327,7 @@ def _wake(req) -> None:
 
         wake_waiting_run(req)
     except Exception as e:  # noqa: BLE001 — the run is resumed at the next server start
-        print(t("escalation.wake_failed", id=req.id, error=e))
+        log.warning(t("escalation.wake_failed", id=req.id, error=e))
 
 
 def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: int, label: str, pull_request: bool):
@@ -542,7 +545,7 @@ def migrate_waiting_runs() -> list[str]:
         step = _waiting_step(spec, record)
         found = _migrated_subject(approval, step, {k: str(v) for k, v in (record.get("vars") or {}).items()})
         if not step or found is None:
-            print(t("escalation.migrate_skipped", run_id=run_id))
+            log.warning(t("escalation.migrate_skipped", run_id=run_id))
             continue
         subject, repo, pull_request = found
         actor = Actor.agent(f"run:{run_id}")
@@ -558,7 +561,7 @@ def migrate_waiting_runs() -> list[str]:
                 server_context={human_input.ESCALATION_CONTEXT: {"marker": "", "migrated": True}},
             )
         except DecisionError as e:
-            print(t("escalation.migrate_failed", run_id=run_id, error=e))
+            log.warning(t("escalation.migrate_failed", run_id=run_id, error=e))
             continue
         try:
             STORE.attach_decision_request(project, run_id, req.id)
@@ -572,7 +575,7 @@ def migrate_waiting_runs() -> list[str]:
                 body = notice(req, "asked")
                 _post(provider, repo, int(subject["item"]["number"]), body, pull_request=pull_request)
         except Exception as e:  # noqa: BLE001 — the notification is best effort, the request is what counts
-            print(t("escalation.notify_failed", id=req.id, error=e))
+            log.warning(t("escalation.notify_failed", id=req.id, error=e))
     return migrated
 
 
@@ -629,7 +632,7 @@ def withdraw_by_hand(req, label: str, *, by: str):
         )
     except DecisionError:
         return None  # answered (or replaced) meanwhile
-    print(t("escalation.withdrawn", id=req.id, number=req.subject["item"]["number"], label=label))
+    log.info(t("escalation.withdrawn", id=req.id, number=req.subject["item"]["number"], label=label))
     _wake(done)
     return done
 
@@ -666,5 +669,5 @@ def reconcile_open_requests(projects: dict) -> list[str]:
                 elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
                     acted.append(req.id)
             except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
-                print(t("escalation.reconcile_failed", id=req.id, error=e))
+                log.warning(t("escalation.reconcile_failed", id=req.id, error=e))
     return acted

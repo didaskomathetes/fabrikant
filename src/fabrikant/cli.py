@@ -20,6 +20,7 @@ from . import (
     retry_chains,
     sandbox,
     scaffold,
+    secrets,
     spec_snapshot,
     spec_sources,
     specschema,
@@ -55,6 +56,7 @@ from .golden import (
     save_golden,
 )
 from .i18n import t
+from .logsetup import CLI_DEFAULT_LEVEL, configure_logging
 from .memory import api as memory_api
 from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
@@ -1147,6 +1149,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    configure_logging(default_level=CLI_DEFAULT_LEVEL)  # quiet unless FABRIKANT_LOG_LEVEL says otherwise
+    if args.cmd != "init":  # init creates the home: no store I/O before the fabrikant home is known
+        secrets.refresh_source_snapshot()  # prime store-free process-log redaction before the first log line
     try:
         # Composition root: resolve profile and adapters once at startup (ADR 0056)
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))

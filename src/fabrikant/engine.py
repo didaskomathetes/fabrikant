@@ -134,6 +134,7 @@ from .gitops import (
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
+from .observability import Level
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     claim_run,
@@ -303,7 +304,7 @@ class _Run:
     run_dir: Path
     record: dict
     log: SessionLog
-    emit: Callable[[str], None]
+    emit: Callable[..., None]  # (message, level=Level.INFO): warnings/errors reach the alert tail
     ctx: dict = field(default_factory=dict)
     worktree: bool = True  # False: scratch workdir instead of run worktree (ADR 0020)
     base: Path | None = None  # workdir of the run, once created
@@ -376,7 +377,7 @@ def _withdraw_orphan(rn: _Run, request_id: str) -> None:
         req = decisions.get(request_id)
         decisions.withdraw(req.id, actor=Actor.agent(req.source), reason=_t("engine.gate_request_orphaned"))
     except DecisionError as e:
-        rn.emit(_t("engine.gate_request_orphan_failed", id=request_id, error=e))
+        rn.emit(_t("engine.gate_request_orphan_failed", id=request_id, error=e), Level.WARNING)
 
 
 #: The waker of this process (:func:`set_decision_waker`): the server's resumes in a worker, the CLI's in-process.
@@ -402,7 +403,7 @@ def _wake_if_decided(rn: _Run, paused: dict) -> None:
     try:
         req = decisions.get(request_id)
     except DecisionError as e:
-        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
+        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e), Level.WARNING)
         return
     if req.is_open or req.status is DecisionStatus.APPROVED:
         return
@@ -410,7 +411,7 @@ def _wake_if_decided(rn: _Run, paused: dict) -> None:
     try:
         _decision_waker(req)
     except Exception as e:  # noqa: BLE001 — the run stays needs_approval; "Resume" or a restart wakes it
-        rn.emit(_t("engine.wake_failed", id=req.id, error=e))
+        rn.emit(_t("engine.wake_failed", id=req.id, error=e), Level.WARNING)
 
 
 def _gate_request(
@@ -670,7 +671,7 @@ def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -
     step_record.update(from_result(res).fields())
     extra = {"usage": res["usage"]} if "usage" in res else {}  # Usage also on failure (cost/debugging)
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="fail", duration_s=dur, **extra)
-    rn.emit(f"✖ {sname} failed (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}")
+    rn.emit(f"✖ {sname} failed (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}", Level.WARNING)
     out = (res.get("output") or "").strip()
     if out:
         # Failure-aware excerpt into the log (markers + tail, cuts are stated): a plain tail showed only
@@ -728,15 +729,15 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     except subprocess.TimeoutExpired:
         step_record.update(status="timeout", duration_s=round(time.time() - t0, 2), **Failure().fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout")
-        rn.emit(f"✖ {sname} timed out after {step.get('timeout', '?')}s")
+        rn.emit(f"✖ {sname} timed out after {step.get('timeout', '?')}s", Level.WARNING)
         return "timeout"
     except Exception as e:
         step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
         step_record.update(classify_exception(e).fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="error")
-        rn.emit(_t("engine.error", sname=sname, e=e))
+        rn.emit(_t("engine.error", sname=sname, e=e), Level.ERROR)
         # Traceback into the log: "Error: <msg>" alone does not say WHERE it hangs.
-        rn.emit(traceback.format_exc(limit=5))
+        rn.emit(traceback.format_exc(limit=5), Level.ERROR)
         return "error"
 
 
@@ -817,7 +818,7 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         req = decisions.get(request_id)
     except DecisionError as e:
         # Fail closed: an unreadable decision never opens the gate; the run waits again (and is woken again).
-        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
+        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e), Level.WARNING)
         return _Grant.WAIT
     if req.is_open:
         return _Grant.WAIT
@@ -894,7 +895,7 @@ def _grant_human_answer(rn: _Run) -> None:
         try:
             req = human_input.latest_answer(rn.project, repo, item_type, int(number))
         except Exception as e:  # noqa: BLE001 — the answer is context: a failed lookup does not fail the run
-            rn.emit(_t("engine.human_answer_unreadable", error=e))
+            rn.emit(_t("engine.human_answer_unreadable", error=e), Level.WARNING)
             return
         if req is not None:
             rn.ctx[HUMAN_ANSWER_CTX] = HumanAnswer(req, secrets.token_hex(8))
@@ -918,7 +919,7 @@ def _grant_earlier_rejection(rn: _Run) -> None:
             rn.project, str(rn.record.get("loop") or ""), key, started=started, run_id=rn.run_id
         )
     except Exception as e:  # noqa: BLE001 — the decision is context: a failed lookup does not fail the run
-        rn.emit(_t("engine.gate_decision_unreadable", error=e))
+        rn.emit(_t("engine.gate_decision_unreadable", error=e), Level.WARNING)
         return
     if req is None:
         return
@@ -1171,16 +1172,17 @@ def _run_loop(
     # One observability pipeline (ADR 0091): a run-log line becomes a `log` event, redacted once at emit, and
     # the run-log sink renders it through the run log port (ADR 0083) — byte-identical to before; at the
     # size cap the sink goes quiet and the run is never failed over its log. The session log is a sink of
-    # the same stream (stage 2).
+    # the same stream (stage 2); so are the live sinks — Prometheus counters, alert tail, live run view (stage 3).
     from .observability import Correlation, EventPipeline, RunLogSink, log_event
+    from .observability_live import live_sinks
 
-    events = EventPipeline([RunLogSink(project_name, run_id)])
+    events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
     correlation = Correlation(project=project_name, run_id=run_id)
     log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
     log.start()  # INSERT OR IGNORE — on resume the session already exists
 
-    def emit(msg: str):
-        events.emit(log_event(msg, correlation))
+    def emit(msg: str, level: Level = Level.INFO):
+        events.emit(log_event(msg, correlation, level))
 
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.
@@ -1204,8 +1206,8 @@ def _run_loop(
         record["status"] = "error"
         record["error"] = str(e)
         rn.abort_failure = classify_exception(e)
-        emit(_t("engine.run_aborted", e=e))
-        emit(traceback.format_exc(limit=3))
+        emit(_t("engine.run_aborted", e=e), Level.ERROR)
+        emit(traceback.format_exc(limit=3), Level.ERROR)
 
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for

@@ -171,7 +171,7 @@ def _recorded_cron(monkeypatch) -> list[str]:
     return fired
 
 
-def test_cron_slow_tick_across_due_minute_fires_once_late(projects_dir, tmp_path, monkeypatch, capsys):
+def test_cron_slow_tick_across_due_minute_fires_once_late(projects_dir, tmp_path, monkeypatch, logs):
     """Regression (#389): a 90 s tick jumped over 10:00 and token-refresh (*/30) never fired; 401s for 90 min."""
     _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
     fired = _recorded_cron(monkeypatch)
@@ -180,7 +180,7 @@ def test_cron_slow_tick_across_due_minute_fires_once_late(projects_dir, tmp_path
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1, 0))  # the tick before took 90 s
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1, 2))
     assert fired == ["p/l"]
-    assert "Cron p/l 60 s verspätet gefeuert (fällig 10:00)" in capsys.readouterr().out
+    assert "Cron p/l 60 s verspätet gefeuert (fällig 10:00)" in logs()
     fire = scheduler.schedule.last_cron_fire("p", "l")
     assert (fire.due, fire.late_s) == (datetime(2026, 12, 8, 10, 0), 60)
 
@@ -279,27 +279,25 @@ def test_tick_evaluates_crons_of_all_projects_before_the_polls(projects_dir, tmp
     assert events == ["cron b/l", "poll a/l"]
 
 
-def test_tick_slower_than_threshold_logs_a_warning_with_the_slowest_trigger(
-    projects_dir, tmp_path, monkeypatch, capsys
-):
+def test_tick_slower_than_threshold_logs_a_warning_with_the_slowest_trigger(projects_dir, tmp_path, monkeypatch, logs):
     _poll_and_cron_specs(projects_dir, tmp_path)
     _recorded_cron(monkeypatch)
     s = _FakeSched()
     _slow_polls(monkeypatch, s, [], took=45)
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
-    assert "WARNUNG: Scheduler-Tick dauerte 45 s (langsamster: a/l on_pr, 45 s)" in capsys.readouterr().out
+    assert "WARNUNG: Scheduler-Tick dauerte 45 s (langsamster: a/l on_pr, 45 s)" in logs()
 
 
-def test_tick_fast_does_not_warn(projects_dir, tmp_path, monkeypatch, capsys):
+def test_tick_fast_does_not_warn(projects_dir, tmp_path, monkeypatch, logs):
     _poll_and_cron_specs(projects_dir, tmp_path)
     _recorded_cron(monkeypatch)
     s = _FakeSched()
     _slow_polls(monkeypatch, s, [], took=1)
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
-    assert "Scheduler-Tick dauerte" not in capsys.readouterr().out
+    assert "Scheduler-Tick dauerte" not in logs()
 
 
-def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, tmp_path, monkeypatch, capsys):
+def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, tmp_path, monkeypatch, logs):
     """Polls past the budget wait for the next tick and go first there: a slow repo cannot starve the others."""
     _poll_and_cron_specs(projects_dir, tmp_path)
     (projects_dir / "c.fabrikant.yaml").write_text(
@@ -312,7 +310,7 @@ def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, t
     _slow_polls(monkeypatch, s, events, took=scheduler.POLL_BUDGET_S)
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
     assert events == ["poll a/l"]
-    assert "1 Trigger-Poll(s) laufen im nächsten Tick weiter" in capsys.readouterr().out
+    assert "1 Trigger-Poll(s) laufen im nächsten Tick weiter" in logs()
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0, 30))
     assert events == ["poll a/l", "poll c/l"]
 
@@ -735,12 +733,12 @@ def test_skip_blocked_completed_blockers_do_not_block(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("reason", ["duplicate", "not_planned"])
-def test_skip_blocked_duplicate_or_not_planned_still_blocks(monkeypatch, tmp_path, capsys, reason):
+def test_skip_blocked_duplicate_or_not_planned_still_blocks(monkeypatch, tmp_path, logs, reason):
     """Die Vorarbeit fehlt weiter → Issue wartet; der Grund steht im Log."""
     s, fired, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 1)], {1: [(9, "closed", reason)]})
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == []
-    assert f"#9 ({reason})" in capsys.readouterr().out
+    assert f"#9 ({reason})" in logs()
 
 
 def test_skip_blocked_fires_after_blocker_closes(monkeypatch, tmp_path):
@@ -784,18 +782,18 @@ def test_skip_blocked_off_ignores_dependencies(monkeypatch, tmp_path):
     assert fired == ["on_issue:#1"]
 
 
-def test_skip_blocked_logs_only_on_change(monkeypatch, tmp_path, capsys):
+def test_skip_blocked_logs_only_on_change(monkeypatch, tmp_path, logs):
     blockers: dict[int, list[tuple]] = {1: [(9, "open")]}
     s, _, trig, _ = _mk_blocked_test(monkeypatch, tmp_path, [_dep_issue(1, 2)], blockers)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
-    assert capsys.readouterr().out.count("wartet auf Blocker: #9\n") == 1
+    assert logs().count("wartet auf Blocker: #9\n") == 1
     blockers[1] = [(9, "open"), (10, "open")]
     s._check_issue("p", "l", {"github": "o/r"}, trig)
-    assert "#9, #10" in capsys.readouterr().out
+    assert "#9, #10" in logs()
 
 
-def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch, tmp_path, capsys):
+def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch, tmp_path, logs):
     """Unerwarteter Fehler beim Lesen der Run-Records bricht den Reconcile-Poll
     ab (kein Feuer) — kein Doppel-Run, wenn ein Run-Record existiert."""
     s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(1), _issue(2)])
@@ -806,7 +804,7 @@ def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch
     monkeypatch.setattr(scheduler, "loop_run_triggers", _boom)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == []  # Poll abgebrochen, nichts gefeuert
-    out = capsys.readouterr().out
+    out = logs()
     assert "on_issue poll o/r failed" in out
 
 
@@ -857,7 +855,7 @@ def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, m
     assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
 
 
-def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects_dir, monkeypatch, capsys):
+def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects_dir, monkeypatch, logs):
     started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
     results = [ChannelResult("slack:200", ok=True), ChannelResult("dd:500", ok=False)]
@@ -865,7 +863,7 @@ def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects
 
     _FakeSched()._check_stale_runs()
 
-    assert f"[fabrikant] {alert_summary(results)}\n" in capsys.readouterr().out
+    assert f"{alert_summary(results)}\n" in logs()
 
 
 def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):
@@ -1056,7 +1054,7 @@ def test_tick_checks_pending_requests_for_staleness_every_reconcile(projects_dir
     assert calls == [chat.wake_waiting_run]  # once per reconcile period, ending runs with the server's waker
 
 
-def test_a_failing_stale_check_never_stops_the_tick(monkeypatch, capsys):
+def test_a_failing_stale_check_never_stops_the_tick(monkeypatch, logs):
     from fabrikant.decisions import staleness
 
     def broken(wake=None):
@@ -1064,4 +1062,21 @@ def test_a_failing_stale_check_never_stops_the_tick(monkeypatch, capsys):
 
     monkeypatch.setattr(staleness, "reconcile_pending", broken)
     Scheduler._reconcile_stale_requests()
-    assert "database is locked" in capsys.readouterr().out
+    assert "database is locked" in logs()
+
+
+def test_tripped_kill_switch_holds_back_the_tick(monkeypatch):
+    """ADR 0091 decision 5: the scheduler ticks the kill-switch and starts nothing while it blocks."""
+    from fabrikant import observability_live as live
+    from fabrikant.scheduler import Scheduler
+
+    ks = live.OrchestratorKillSwitch(live.Consequence.STOP, tail=live.AlertTailSink())
+    ks.stopped = True
+    loaded: list[int] = []
+    monkeypatch.setattr("fabrikant.scheduler.load_projects", lambda: loaded.append(1) or {})
+    Scheduler(ks).tick()
+    assert loaded == [] and len(ks.switch.audit) == 0  # the tick sampled (healthy) and returned early
+    ks.stopped = False
+    monkeypatch.setattr("fabrikant.scheduler.retry_chains.start_due_attempts", lambda projects: None)
+    Scheduler(ks).tick()
+    assert loaded == [1]

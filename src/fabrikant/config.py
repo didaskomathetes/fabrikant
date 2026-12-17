@@ -256,6 +256,11 @@ ALERT_LOG_REDACTION = True
 # line or `;`-separated; every match is replaced with `[REDACTED]` before an alert is posted
 # (e.g. the operator's own subdomain). Invalid patterns are skipped with a warning.
 REDACT_PATTERNS_ENV = "FABRIKANT_REDACT_PATTERNS"
+# Process logging (fabrikant.logsetup, ADR 0091 decision 6): root level and `json`/`text` format on stderr.
+LOG_LEVEL_ENV = "FABRIKANT_LOG_LEVEL"
+LOG_FORMAT_ENV = "FABRIKANT_LOG_FORMAT"
+# Orchestrator kill-switch (fabrikant.observability_live, ADR 0091 decision 5): `off`, `pause` or `stop`.
+KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
 STEP_TYPES = (
     "shell",
     "git",
@@ -476,6 +481,22 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_LANG", _G, "Language of CLI and server messages: `en` or `de`", "`en`"),
     EnvVar("FABRIKANT_PROFILE", _G, "Deployment profile: `homelab` or `cloud` (`--profile` wins)", "`homelab`"),
+    EnvVar(
+        "FABRIKANT_LOG_LEVEL", _G, "Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`)", "`INFO`"
+    ),
+    EnvVar(
+        "FABRIKANT_LOG_FORMAT",
+        _G,
+        "Format of the process log on stderr: `json` (one event per line) or `text`",
+        "`json`",
+    ),
+    EnvVar(
+        "FABRIKANT_KILL_SWITCH",
+        _G,
+        "Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back "
+        "until it re-arms) or `stop` (held back until restart)",
+        "`off`",
+    ),
     EnvVar("FABRIKANT_PORT", _S, "Port of `fabrikant serve` (`--port` wins)", "`8321`"),
     EnvVar(
         "FABRIKANT_HOST",
