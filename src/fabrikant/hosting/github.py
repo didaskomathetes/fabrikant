@@ -396,6 +396,9 @@ class GitHubProvider(Provider, SignedPush):
 
     def __init__(self, role: str = "dev"):
         self._role = role
+        # Configured required contexts per (repo, base branch): a step holds one provider and polls
+        # `required_checks` for up to its checks timeout, but the names rarely change during one step.
+        self._configured_required_cache: dict[tuple[str, str], frozenset[str]] = {}
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -539,16 +542,32 @@ class GitHubProvider(Provider, SignedPush):
         """The required check contexts the base ``branch`` names — from its rulesets (branch rules API) and
         its classic branch protection, unioned. Best effort per source: a source the token cannot read (classic
         protection needs administration rights; no protection at all answers 404) contributes nothing, so the
-        caller falls back to the rollup plus ``mergeable_state``."""
+        caller falls back to the rollup plus ``mergeable_state``.
+
+        Cached per (repo, branch) on this provider instance: a step builds one provider and polls
+        :meth:`required_checks` every few seconds, but the configured contexts do not change during a step —
+        the rollup is re-read each poll, only these two config reads are spared."""
         if not branch:
             return frozenset()
+        cache = self._configured_required_cache
+        key = (ref, branch)
+        if key in cache:
+            return cache[key]
         quoted = urllib.parse.quote(branch, safe="")
         names: set[str] = set()
         with contextlib.suppress(HostingError, urllib.error.HTTPError):
-            names |= _required_names_from_rules(self._api("GET", f"/repos/{ref}/rules/branches/{quoted}"))
+            names |= _required_names_from_rules(self._branch_rules(ref, branch))
         with contextlib.suppress(HostingError, urllib.error.HTTPError):
             names |= _required_names_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection"))
-        return frozenset(names)
+        result = frozenset(names)
+        cache[key] = result
+        return result
+
+    def _branch_rules(self, ref: str, branch: str) -> list[Any]:
+        """The raw entries of ``GET /repos/{ref}/rules/branches/{branch}`` (``[]`` for a non-list answer);
+        shared by :meth:`branch_rules` and the configured-required-checks read."""
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return list(rules) if isinstance(rules, list) else []
 
     def _repo_vars(self, ref: str) -> dict[str, Any]:
         r = self.parse_repo(ref)
@@ -601,8 +620,9 @@ class GitHubProvider(Provider, SignedPush):
     def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
         # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
         # `administration: read`, which the builder app does not have).
-        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
-        return frozenset(str(r.get("type")) for r in rules or [] if isinstance(r, dict) and r.get("type"))
+        return frozenset(
+            str(r.get("type")) for r in self._branch_rules(ref, branch) if isinstance(r, dict) and r.get("type")
+        )
 
     def compare(self, ref, base, head):
         res = self._api(

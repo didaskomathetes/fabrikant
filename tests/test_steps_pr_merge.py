@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from helpers import http_error
 
@@ -335,8 +337,12 @@ def test_update_branch_red_required_check_fails_fast(monkeypatch):
     ],
 )
 def test_update_branch_pending_or_unrelated_checks_keep_waiting(monkeypatch, rollup):
+    # The scripted rollup answers once, then the head's checks are green: `pending` in particular now
+    # counts even on a `clean` PR (the host state catches up a poll later), so it must turn green here.
     calls = _patch_update(
-        monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, True, "clean")], checks=[rollup]
+        monkeypatch,
+        pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, True, "clean")],
+        checks=[rollup, _rollup(NEW)],
     )
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is True
@@ -463,6 +469,63 @@ def test_405_required_checks_in_progress_waits_and_retries(monkeypatch):
     res = _run_checks_host(monkeypatch, host)
     assert res["ok"] is True
     assert host.merge_calls == 2
+
+
+def test_pending_required_check_waits_even_when_mergeable_clean(monkeypatch):
+    """A required check still running (`pending`) counts even when GitHub reports `clean` — the lagging
+    state must not win over the rollup (same race as `missing`): wait until it finishes, then merge."""
+    host = _ChecksHost(
+        checks=[RequiredChecks(head_sha=OLD, pending=("test",)), RequiredChecks(head_sha=OLD)],
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True
+    assert host.check_calls == 2 and host.merge_calls == 1  # pending first, then green — no merge in between
+
+
+def test_405_retry_red_required_check_fails_fast(monkeypatch):
+    """A required check that turns red while a 405 "in progress" is retried fails at once with the
+    red-check message — the retry loop re-reads the checks instead of blindly re-merging to the timeout."""
+    err = http_error(
+        405,
+        "u",
+        "Method Not Allowed",
+        body=b'{"message": "2 of 7 required status checks are in progress"}',
+    )
+    host = _ChecksHost(
+        checks=[RequiredChecks(head_sha=OLD), RequiredChecks(head_sha=OLD, failed=("test",))],
+        merge_errors=[err],
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "test" in res["summary"] and "HTTP 405" not in res["summary"]
+    assert host.merge_calls == 1 and host.check_calls == 2  # green wait, 405, red on the retry re-read
+
+
+def test_405_persistent_after_wait_consumed_timeout_is_outcome_at_deadline(monkeypatch):
+    """One timeout bounds the whole step: the pre-merge wait consumes it (checks never appear), the
+    merge then earns a persistent 405 — the step fails once the original timeout elapses, not after a
+    second full timeout of retries."""
+    err = http_error(
+        405,
+        "u",
+        "Method Not Allowed",
+        body=b'{"message": "2 of 7 required status checks are in progress"}',
+    )
+
+    class _Always405Host(_ChecksHost):
+        def merge_pr(self, repo, number, *, method="squash", sha=None):
+            self.merge_calls += 1
+            raise err
+
+    host = _Always405Host(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0.05)
+    start = time.monotonic()
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r", "update_branch_checks_timeout": 1})
+    elapsed = time.monotonic() - start
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "HTTP 405" in res["summary"] and host.merge_calls >= 1
+    assert 0.9 <= elapsed < 1.8  # ~the one timeout (wait), not wait + a second retry timeout
 
 
 def test_405_required_checks_in_progress_after_timeout_is_outcome(monkeypatch):

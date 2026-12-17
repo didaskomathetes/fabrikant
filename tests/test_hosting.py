@@ -1458,6 +1458,34 @@ class TestGitHubRequiredChecks:
             "https://api.github.com/repos/o/r/branches/main/protection",
         ]
 
+    def test_configured_required_checks_are_cached_for_the_provider(self, monkeypatch):
+        """Polling `required_checks` (a checks wait reads it every few seconds) re-reads the rollup,
+        but the base branch's configured contexts — rules and classic protection — only once per
+        provider (a step builds one provider): no two extra REST requests per poll."""
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append(url)
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                return [
+                    {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}
+                ]
+            if url.endswith("/branches/main/protection"):
+                return {"required_status_checks": {"strict": True, "contexts": ["deploy"], "checks": []}}
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        provider = GitHubProvider()
+        first = provider.required_checks("o/r", 7)
+        second = provider.required_checks("o/r", 7)
+        assert first == second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert seen.count("https://api.github.com/graphql") == 2  # the rollup is re-read every poll
+        assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
+        assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
+
     def test_missing_survives_unreadable_config_sources(self, monkeypatch):
         """Classic protection 404 (none configured) and an unreadable rules list contribute nothing;
         the rollup still reads, with `missing` empty (the caller falls back to `mergeable_state`)."""

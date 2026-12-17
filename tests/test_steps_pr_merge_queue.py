@@ -23,6 +23,7 @@ from fabrikant.hosting import (
     MergeQueueStatus,
     PullRequest,
     RepoRef,
+    RequiredChecks,
 )
 from fabrikant.steps import pr_merge
 
@@ -195,6 +196,47 @@ def test_auto_enqueues_after_queue_refusal_with_head_oid(monkeypatch):
     assert "#7" in res["summary"] and "2" in res["summary"]
     # the PR read before the merge is reused: no second get_pr after the refusal
     assert host.calls == ["get_pr", "merge_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+
+
+def test_auto_refusal_after_checks_wait_enqueues_the_polled_head(monkeypatch):
+    """The head moves during the pre-merge checks wait, then the direct merge is refused for the queue:
+    `after_refusal` must enqueue the head the wait last polled, not the stale pre-wait read."""
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0)
+
+    class MovingHost(QueueHost):
+        def __init__(self):
+            super().__init__(SQUASH_QUEUE)
+            self._heads = [HEAD, MOVED]
+            self._checks = [
+                RequiredChecks(head_sha=HEAD, missing=("test",)),
+                RequiredChecks(head_sha=MOVED),
+            ]
+
+        def get_pr(self, ref, number):
+            self.calls.append("get_pr")
+            head = self._heads.pop(0) if len(self._heads) > 1 else self._heads[0]
+            self.head = head
+            return PullRequest(
+                number,
+                "t",
+                "",
+                "open",
+                [],
+                f"https://host.example/o/r/pull/{number}",
+                "f",
+                head,
+                self.base,
+                raw={"mergeable_state": "clean"},
+            )
+
+        def required_checks(self, ref, number):
+            return self._checks.pop(0) if len(self._checks) > 1 else self._checks[0]
+
+    host = MovingHost()
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert f"enqueue_pr:{MOVED}" in host.calls  # the polled head, not the pre-wait HEAD
+    assert host.calls.count("get_pr") == 2  # queue-auto read + one wait poll; the refusal reuses that read
 
 
 def test_auto_second_run_skips_the_merge_api_and_is_idempotent(monkeypatch):
