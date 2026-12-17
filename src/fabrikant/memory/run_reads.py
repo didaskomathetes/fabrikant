@@ -4,7 +4,8 @@ The memory gateway (in the egress network) calls these on behalf of a session, i
 sandbox never reaches the server. Memories are trusted input (human-approved): the gateway hands them over as such.
 
 - **A live run** reads the active memories of its project and the global ones. A memory it read once keeps that version
-  for the rest of the run, so two sessions of one run never see two versions of it.
+  for the rest of the run, so two sessions of one run never see two versions of it. Each scope returns at most
+  :data:`READABLE_SET_MAX` newest active memories; when a scope has more, the result carries ``"truncated": true``.
 - **A replay or golden eval** (``replay_of``, followed to the original run) reads only the frozen set: the versions
   the original run fetched. Everything else answers "not found", as if it did not exist. A frozen version that is gone
   (deleted, or sealed — sealing wins over replay, ADR 0089) is reported unavailable and recorded as a gap: the replay
@@ -29,11 +30,19 @@ from .store import MemoryStore, memory_store
 
 #: How far a replay or retry chain is followed at most (guards a broken record that links in a circle).
 CHAIN_MAX = 50
+#: Most active memories one scope (global or project) contributes to a live run's readable set. Deliberately separate
+#: from the memory store's similarity scan cap; a truncated set is reported in the tool result.
+READABLE_SET_MAX = 1_000
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 GAP_DELETED = "deleted"
 GAP_CHANGED = "changed"
 GAP_SEALED = "sealed"
+
+
+def retry_chain(run_id: str, project: str) -> tuple[str, ...]:
+    """The ids of the runs linked before ``run_id`` by ``retry_of``, nearest first."""
+    return tuple(str(r["id"]) for r in _chain(run_id, project, "retry_of"))
 
 
 def _chain(run_id: str, project: str, link: str) -> list[dict[str, Any]]:
@@ -73,7 +82,7 @@ class RunScope:
             run_id=run_id,
             project=project,
             frozen_from=str(replays[-1]["id"]) if replays else None,
-            retry_chain=tuple(str(r["id"]) for r in _chain(run_id, project, "retry_of")),
+            retry_chain=retry_chain(run_id, project),
         )
 
     @property
@@ -83,10 +92,11 @@ class RunScope:
 
 @dataclass
 class ReadResult:
-    """Memories a read returns, and the frozen versions it could not return."""
+    """Memories a read returns, the frozen versions it could not return, and whether the readable set was capped."""
 
     memories: list[MemoryVersion] = field(default_factory=list)
     unavailable: list[MemoryGap] = field(default_factory=list)
+    truncated: bool = False
 
 
 def _unavailable_reason(ref: MemoryRef, found: MemoryVersion | None) -> str:
@@ -134,31 +144,42 @@ class RunMemoryReader:
                 out.memories.append(got)
         return out
 
+    def _bounded_active(self, project: str | None) -> tuple[list[MemoryVersion], bool]:
+        """Up to :data:`READABLE_SET_MAX` newest active memories of ``project``, and whether more exist."""
+        versions = self._memories.active(project, limit=READABLE_SET_MAX + 1)
+        return versions[:READABLE_SET_MAX], len(versions) > READABLE_SET_MAX
+
     def _readable(self) -> ReadResult:
         """Every memory the run may read now, newest first."""
         if self.scope.frozen_from is not None:
             frozen = self._recorded(self.scope.frozen_from)
             return ReadResult(_newest_first(frozen.memories), frozen.unavailable)
-        by_id = {v.memory_id: v for v in self._memories.active(None) + self._memories.active(self.scope.project)}
+        global_versions, global_truncated = self._bounded_active(None)
+        project_versions, project_truncated = self._bounded_active(self.scope.project)
+        by_id = {v.memory_id: v for v in global_versions + project_versions}
         own = self._recorded(self.scope.run_id)
         for version in own.memories:  # read before: the run keeps that version
             by_id[version.memory_id] = version
         for gap in own.unavailable:  # read before and gone since: not served in another version either
             by_id.pop(gap.memory_id, None)
-        return ReadResult(_newest_first(by_id.values()), own.unavailable)
+        return ReadResult(
+            _newest_first(by_id.values()), own.unavailable, truncated=global_truncated or project_truncated
+        )
 
-    def _answer(self, memories: list[MemoryVersion], unavailable: list[MemoryGap]) -> ReadResult:
+    def _answer(
+        self, memories: list[MemoryVersion], unavailable: list[MemoryGap], *, truncated: bool = False
+    ) -> ReadResult:
         self._runs.record_fetches(self.scope.run_id, memories)
         if unavailable and self.scope.is_replay:
             self._runs.record_gaps(self.scope.run_id, unavailable)
-        return ReadResult(memories, unavailable)
+        return ReadResult(memories, unavailable, truncated=truncated)
 
     # ------------------------------------------------------------ reads
     def list(self, *, kind: str | None = None, limit: object = None) -> ReadResult:
         """The readable memories (of ``kind``), newest first."""
         readable = self._readable()
         found = [v for v in readable.memories if kind is None or v.content.kind == kind]
-        return self._answer(found[: _limit(limit)], readable.unavailable)
+        return self._answer(found[: _limit(limit)], readable.unavailable, truncated=readable.truncated)
 
     def get(self, memory_id: str) -> ReadResult:
         """One memory by id; empty (not found) if it is not readable for the run — never a hint that it exists."""
@@ -166,7 +187,11 @@ class RunMemoryReader:
             return ReadResult()
         readable = self._readable()
         found = [v for v in readable.memories if v.memory_id == memory_id]
-        return self._answer(found, [g for g in readable.unavailable if g.memory_id == memory_id])
+        return self._answer(
+            found,
+            [g for g in readable.unavailable if g.memory_id == memory_id],
+            truncated=readable.truncated,
+        )
 
     def search(self, query: str, *, limit: object = None) -> ReadResult:
         """Readable memories sharing significant words with ``query`` (title, body, tags), most shared first; a
@@ -181,7 +206,7 @@ class RunMemoryReader:
             if shared := len(words & significant_words(text)):
                 scored.append((shared, version))
         scored.sort(key=lambda item: -item[0])  # stable: equal scores stay newest first
-        return self._answer([v for _, v in scored[: _limit(limit)]], [])
+        return self._answer([v for _, v in scored[: _limit(limit)]], [], truncated=readable.truncated)
 
     def proposed(self) -> list[StoredProposal]:
         """The proposals of the run and of the earlier attempts of its retry chain (unapproved data, scanned)."""
@@ -218,6 +243,8 @@ def _result(result: ReadResult) -> dict[str, Any]:
     out: dict[str, Any] = {"memories": [memory_view(v) for v in result.memories]}
     if result.unavailable:
         out["unavailable"] = [{"memory_id": g.memory_id, "version": g.version} for g in result.unavailable]
+    if result.truncated:
+        out["truncated"] = True
     return out
 
 

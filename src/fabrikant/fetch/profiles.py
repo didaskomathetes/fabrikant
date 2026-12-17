@@ -275,9 +275,9 @@ def validate_access_spec(spec: object) -> list[str]:
     if isinstance(loops, dict):
         for ln, lb in loops.items():
             if isinstance(lb, dict):
-                loop_map[_s(ln)] = list(_to_tuple_str(lb.get("access")))
+                loop_map[_s(ln)] = [n for n, state in loop_access(lb.get("access")).items() if state == GRANTED]
     if isinstance(spec.get("relay"), dict):
-        loop_map["relay"] = list(_to_tuple_str(spec["relay"].get("access")))
+        loop_map["relay"] = [n for n, state in loop_access(spec["relay"].get("access")).items() if state == GRANTED]
     for loop_name, names in sorted(loop_map.items()):
         fetch_profs = [n for n in names if profiles.get(n) and profiles[n].fetch is not None]
         write_egress = [

@@ -12,24 +12,25 @@ f. the agent step and the engine: prompt note, a token per session, proposals ta
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from helpers import put_run, stored_run
-from sqlalchemy import delete
+from sqlalchemy import delete, select, update
 from test_server_api import _req, fabrikant_home, fabrikant_url  # noqa: F401
 
 from fabrikant import auth, config, engine
 from fabrikant.decisions import memory_change, service
 from fabrikant.decisions import store as decision_store
-from fabrikant.decisions.model import Actor
+from fabrikant.decisions.model import Actor, RequestInvalid
 from fabrikant.engine import run_loop
 from fabrikant.memory import gateway, run_proposals, run_reads
 from fabrikant.memory.run_reads import RunMemoryReader, RunScope
-from fabrikant.memory.run_store import run_memory_store
+from fabrikant.memory.run_store import TOKEN_TTL, run_memory_store
 from fabrikant.memory.store import memory_store
 from fabrikant.runmodel import DecisionStatus
-from fabrikant.runschema import memories
+from fabrikant.runschema import memories, run_memory_refs, run_memory_tokens
 from fabrikant.steps import agent as agent_step
 
 ANN = Actor.human("ann", auth.OPERATOR)
@@ -175,6 +176,19 @@ def test_harvest_limits_size_and_count_and_never_follows_a_link(tmp_path, monkey
     assert run_proposals.harvest(tmp_path).kept == [] and not link.exists() and target.exists()
 
 
+def test_harvest_refuses_a_symlinked_memory_directory(tmp_path):
+    session = tmp_path / "session"
+    directory = run_proposals.memory_dir(session)
+    directory.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / run_proposals.REQUESTS_FILE
+    target.write_text(json.dumps([{"op": "create", "memory": CONTENT}]), encoding="utf-8")
+    directory.symlink_to(outside, target_is_directory=True)
+    assert run_proposals.harvest(session).kept == []
+    assert target.exists()  # never following the link to remove something outside
+
+
 def test_take_stores_the_kept_proposals_and_survives_a_store_failure(project, tmp_path, monkeypatch):
     lines: list[str] = []
     _requests_file(tmp_path, [{"op": "create", "memory": CONTENT}])
@@ -217,6 +231,16 @@ def test_get_answers_not_found_for_what_the_run_may_not_read(project):
     assert _reader().get(other).memories == [] and _reader().get("not-an-id").memories == []
 
 
+def test_a_truncated_readable_set_is_reported(project, monkeypatch):
+    _create(project, title="One")
+    _create(project, title="Two")
+    monkeypatch.setattr(run_reads, "READABLE_SET_MAX", 1)
+    reader = _reader()
+    result = reader.list()
+    assert result.truncated and len(result.memories) == 1
+    assert run_reads.TOOLS["memory_list"](reader, {})["truncated"] is True
+
+
 def test_search_ranks_by_shared_words_and_lists_filter_and_limit(project):
     _create(project, title="Router rules", body="endpoint router versions")
     best = _create(project, title="Router endpoint versions", body="router endpoint versions rules")
@@ -255,6 +279,21 @@ def test_a_gone_frozen_version_is_a_gap_and_the_replay_not_faithful(project):
     assert [g.memory_id for g in run_memory_store().gaps("20261218-replay")] == [mid]
 
 
+def test_a_frozen_version_whose_hash_changed_is_a_changed_gap(project):
+    mid = _create(project)
+    _reader().get(mid)
+    with memory_store()._sql.write_tx() as conn:
+        conn.execute(
+            update(run_memory_refs)
+            .where(run_memory_refs.c.run_id == RUN, run_memory_refs.c.memory_id == mid)
+            .values(content_hash="0" * 64)
+        )
+    _run("20261218-replay", replay_of=RUN)
+    read = _reader("20261218-replay").list()
+    assert read.memories == [] and read.unavailable[0].reason == run_reads.GAP_CHANGED
+    assert [g.reason for g in run_memory_store().gaps("20261218-replay")] == [run_reads.GAP_CHANGED]
+
+
 # --------------------------------------------------------------------------- d. proposals readable in the run
 
 
@@ -285,6 +324,17 @@ def test_run_tokens_are_valid_only_while_unrevoked_and_the_run_runs(project, mon
     token = store.mint_token(RUN)
     _run(RUN, status="pass")
     assert store.token_run(token) is None
+
+
+def test_run_tokens_expire_and_are_purged(project, monkeypatch):
+    store = run_memory_store()
+    token = store.mint_token(RUN)
+    later = config.utcnow() + TOKEN_TTL + timedelta(seconds=1)
+    monkeypatch.setattr(config, "utcnow", lambda: later)
+    assert store.token_run(token) is None
+    assert store.purge_tokens() >= 1
+    with store._sql.read_tx() as conn:
+        assert conn.execute(select(run_memory_tokens)).first() is None
 
 
 def _call(token: str, body: object, credential: str = CREDENTIAL) -> tuple[int, dict]:
@@ -321,6 +371,8 @@ def test_the_http_route(project, fabrikant_url, monkeypatch):
     assert status == 200 and json.loads(body)["result"] == {"memories": []}
     status, _body, _ = _req(f"{fabrikant_url}{gateway.PATH}", "POST", {}, {**headers, "Origin": "https://evil"})
     assert status == 403
+    status, _body, _ = _req(f"{fabrikant_url}{gateway.PATH}", "POST", "x" * (gateway.MAX_BODY_BYTES + 1), headers)
+    assert status == 413
 
 
 def test_a_session_token_needs_a_gateway_and_the_loops_consent(project, monkeypatch):
@@ -332,6 +384,40 @@ def test_a_session_token_needs_a_gateway_and_the_loops_consent(project, monkeypa
     with gateway.loop_policy({"steps": []}), gateway.session(RUN) as token:
         assert gateway.current_run_token() == token and run_memory_store().token_run(token) == RUN
     assert run_memory_store().token_run(token) is None
+
+
+def test_a_session_revokes_its_token_when_the_session_raises(project, monkeypatch):
+    monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
+    with pytest.raises(RuntimeError), gateway.session(RUN) as token:
+        assert run_memory_store().token_run(token) == RUN
+        raise RuntimeError("boom")
+    assert run_memory_store().token_run(token) is None
+    with run_memory_store()._sql.read_tx() as conn:
+        assert conn.execute(select(run_memory_tokens)).first() is None
+
+
+def test_a_session_survives_token_store_failures(project, monkeypatch):
+    monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
+
+    class _Down:
+        def mint_token(self, run_id: str) -> str:
+            raise RuntimeError("database gone")
+
+    with gateway.session(RUN, store=_Down()) as token:  # type: ignore[arg-type]
+        assert token == "" and gateway.current_run_token() == ""
+
+    class _NoRevoke:
+        def mint_token(self, run_id: str) -> str:
+            return "fbk_run_test"
+
+        def revoke_token(self, token: str) -> None:
+            raise RuntimeError("database gone")
+
+        def purge_tokens(self) -> int:
+            return 0
+
+    with gateway.session(RUN, store=_NoRevoke()) as token:  # type: ignore[arg-type]
+        assert token == "fbk_run_test"
 
 
 # --------------------------------------------------------------------------- f. agent step and engine
@@ -400,6 +486,54 @@ def test_filing_is_idempotent_records_refusals_and_shows_the_scan(project):
     assert service.detail(req.id)["review"]["scan"] == {"verdict": "suspicious", "findings": findings}
     assert [p.filed for p in store.proposals([RUN])] == [True, True]
     assert not run_proposals.file_run_proposals(project, RUN, print).any
+
+
+class _CrashAfterCreate:
+    """Store wrapper whose first ``mark_filed`` fails, like a crash after the request was created."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._crashed = False
+
+    def proposals(self, run_ids):
+        return self._inner.proposals(run_ids)
+
+    def mark_filed(self, run_id: str, seq: int, **kwargs) -> None:
+        if not self._crashed:
+            self._crashed = True
+            raise RuntimeError("crash after create")
+        self._inner.mark_filed(run_id, seq, **kwargs)
+
+
+def test_filing_survives_a_crash_between_create_and_mark_filed(project):
+    store = run_memory_store()
+    store.add_proposals(RUN, "build", [({"op": "create", "memory": CONTENT}, "clean", [])])
+    with pytest.raises(RuntimeError):
+        run_proposals.file_run_proposals(project, RUN, print, store=_CrashAfterCreate(store))  # type: ignore[arg-type]
+    assert len(_pending(project)) == 1 and not store.proposals([RUN])[0].filed
+    outcome = run_proposals.file_run_proposals(project, RUN, print)
+    assert outcome.filed == [_pending(project)[0].id]
+    assert len(_pending(project)) == 1
+    assert store.proposals([RUN])[0].request_id == outcome.filed[0]
+
+
+def test_a_retry_files_the_proposals_of_a_run_that_died_before_filing(project):
+    store = run_memory_store()
+    died, retry = "20261217-died", "20261217-retry-filing"
+    _run(died, status="error")
+    _run(retry, retry_of=died)
+    store.add_proposals(died, "build", [({"op": "create", "memory": CONTENT}, "clean", [])])
+    outcome = run_proposals.file_run_proposals(project, retry, print)
+    assert len(outcome.filed) == 1
+    (req,) = _pending(project)
+    assert req.run_id == died and req.requested_by == f"run:{died}"
+    assert [p.filed for p in store.proposals([died])] == [True]
+    assert not run_proposals.file_run_proposals(project, retry, print).any
+
+
+def test_a_deterministic_request_id_is_validated(project):
+    with pytest.raises(RequestInvalid, match="invalid decision request id"):
+        memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, request_id="bad")
 
 
 def _spec(projects_dir: Path, tmp_path: Path, name: str, loop_extra: str = "") -> None:

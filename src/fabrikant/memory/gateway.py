@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import hmac
 import json
+import logging
 import os
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
@@ -28,6 +29,8 @@ from ..fetch import profiles as access_profiles
 from ..i18n import t
 from .run_reads import TOOLS, RunMemoryReader, RunScope
 from .run_store import RunMemoryStore, run_memory_store
+
+log = logging.getLogger("fabrikant.memory")
 
 #: The gateway's credential (bearer of every call it makes to the route).
 TOKEN_VAR = "FABRIKANT_MEMORY_GATEWAY_TOKEN"
@@ -93,13 +96,22 @@ def session(run_id: str, store: RunMemoryStore | None = None) -> Iterator[str]:
         yield ""
         return
     store = store or run_memory_store()
-    token = store.mint_token(run_id)
+    try:
+        token = store.mint_token(run_id)
+    except Exception as e:  # noqa: BLE001 — a store failure loses memory reads, never the step
+        log.warning(t("memory_runtime.token_failed", error=e))
+        yield ""
+        return
     reset = _run_token.set(token)
     try:
         yield token
     finally:
         _run_token.reset(reset)
-        store.revoke_token(token)
+        try:
+            store.revoke_token(token)
+            store.purge_tokens()
+        except Exception as e:  # noqa: BLE001 — the TTL bounds a lost revocation; never fail the step
+            log.warning(t("memory_runtime.token_revoke_failed", error=e))
 
 
 # --------------------------------------------------------------------------- the route

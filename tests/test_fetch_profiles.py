@@ -162,6 +162,20 @@ def test_validate_ignores_ro_egress_with_fetch():
     assert validate_access_spec(spec) == []
 
 
+def test_validate_conflict_on_mapping_form_access():
+    # The mapping form (ADR 0060 §4a) names granted/forbidden per profile: granted still conflicts.
+    spec = {
+        "access": SPEC["access"],
+        "loops": {
+            "L": {"access": {"research-web": "granted", "dangerous-write": "granted"}},
+            "forbidden": {"access": {"research-web": "granted", "dangerous-write": "forbidden"}},
+        },
+    }
+    problems = validate_access_spec(spec)
+    assert len(problems) == 1
+    assert "L" in problems[0] and "fetch profile" in problems[0]
+
+
 # --- Fetcher wiring -------------------------------------------------------------
 def test_fetcher_config_union_and_min():
     spec = {

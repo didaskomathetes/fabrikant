@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -207,12 +207,14 @@ class RunMemoryStore:
         """A new run token for one agent session of ``run_id``; the secret is returned once and never stored."""
         secret = TOKEN_PREFIX + secrets.token_urlsafe(TOKEN_BYTES)
         now = config.utcnow()
+        now_text = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         with self._sql.write_tx() as conn:
+            _purge_tokens(conn, now_text)
             conn.execute(
                 insert(run_memory_tokens).values(
                     token_hash=_hash(secret),
                     run_id=run_id,
-                    created_at=now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    created_at=now_text,
                     expires_at=(now + TOKEN_TTL).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 )
             )
@@ -242,6 +244,21 @@ class RunMemoryStore:
                 .where(run_memory_tokens.c.token_hash == _hash(secret), run_memory_tokens.c.revoked_at.is_(None))
                 .values(revoked_at=_now())
             )
+
+    def purge_tokens(self) -> int:
+        """Delete revoked or expired run tokens; returns the number of rows removed."""
+        with self._sql.write_tx() as conn:
+            return _purge_tokens(conn, _now())
+
+
+def _purge_tokens(conn: Connection, now: str) -> int:
+    """Delete run tokens that are revoked or expired at ``now`` (ISO text, comparable as text)."""
+    result = conn.execute(
+        delete(run_memory_tokens).where(
+            or_(run_memory_tokens.c.revoked_at.is_not(None), run_memory_tokens.c.expires_at <= now)
+        )
+    )
+    return int(result.rowcount or 0)
 
 
 def run_memory_store() -> RunMemoryStore:

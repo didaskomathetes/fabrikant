@@ -353,11 +353,12 @@ def propose(
     reason: str = "",
     run_id: str | None = None,
     server_context: Mapping[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> DecisionRequest:
     """Create a ``memory_change`` request as ``actor`` (an MCP session or the chat copilot): the one write the agent
     tools offer. An update or expiry without ``project`` takes the memory's own project; the kind still refuses a
     project that is not the memory's. ``server_context`` is fabrikant's own (the scan of a run's proposal), never a
-    client's."""
+    client's. ``request_id`` is fabrikant's deterministic id for a run's proposal."""
     from . import service
 
     if project is None and memory_id and op != OP_CREATE and valid_memory_id(memory_id):
@@ -370,7 +371,13 @@ def propose(
         if value is not None:
             subject[key] = value
     return service.create(
-        KIND, subject, actor=actor, project=project or None, run_id=run_id or None, server_context=server_context
+        KIND,
+        subject,
+        actor=actor,
+        project=project or None,
+        run_id=run_id or None,
+        server_context=server_context,
+        request_id=request_id,
     )
 
 

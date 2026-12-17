@@ -17,6 +17,8 @@ proposal is data (ADR 0071). Deterministic steps, never the agent, take it from 
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -29,6 +31,7 @@ from ..fetch.scan import scan as injection_findings
 from ..fetch.scan import verdict as injection_verdict
 from ..i18n import t
 from ..secrets import secret_shapes
+from .run_reads import retry_chain
 from .run_store import RunMemoryStore, StoredProposal, run_memory_store
 
 #: Directory of the exchange inside the session directory (relative to the agent's working directory).
@@ -175,21 +178,54 @@ def scan_proposal(proposal: Proposal) -> Scanned:
     )
 
 
-def _read_requests(path: Path, out: Harvest) -> list[Any]:
-    """The entries of the requests file (removed in any case); problems go to ``out``."""
-    if not path.is_file() or path.is_symlink():
+def _confined_to_workdir(path: Path, workdir: Path) -> bool:
+    """Whether ``path`` stays under ``workdir`` with no symlinked component along the way."""
+    root = workdir.resolve()
+    lexical_root = workdir.absolute()
+    try:
+        relative = path.absolute().relative_to(lexical_root)
+    except ValueError:
+        return False
+    if not relative.parts:
+        return False
+    current = lexical_root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    try:
+        return path.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _read_requests(path: Path, workdir: Path, out: Harvest) -> list[Any]:
+    """The entries of the requests file (removed in any case); problems go to ``out``.
+
+    Refuses a symlinked component or a path outside ``workdir``, and reads at most ``REQUESTS_MAX_BYTES + 1`` bytes in
+    one open (no separate stat)."""
+    if path.is_symlink():
         path.unlink(missing_ok=True)
         return []
+    if not _confined_to_workdir(path, workdir):
+        return []
     try:
-        if path.stat().st_size > REQUESTS_MAX_BYTES:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return []
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(REQUESTS_MAX_BYTES + 1)
+        if len(data) > REQUESTS_MAX_BYTES:
             out.problems.append(t("memory_runtime.requests_too_large", limit=REQUESTS_MAX_BYTES))
             return []
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(data.decode("utf-8"))
     except (OSError, ValueError, RecursionError) as e:
         out.problems.append(t("memory_runtime.requests_unreadable", error=str(e)[:200]))
         return []
     finally:
-        path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
     entries = raw.get("requests") if isinstance(raw, Mapping) else raw
     if not isinstance(entries, list):
         out.problems.append(t("memory_runtime.requests_not_list"))
@@ -225,7 +261,8 @@ def harvest(workdir: str | os.PathLike[str]) -> Harvest:
     """Take the requests file from the session (removing it) and :func:`screen` its entries; nothing here fails
     the step."""
     out = Harvest()
-    return screen(_read_requests(memory_dir(workdir) / REQUESTS_FILE, out), out)
+    root = Path(workdir)
+    return screen(_read_requests(memory_dir(root) / REQUESTS_FILE, root, out), out)
 
 
 def take(workdir: str, run_id: str, step: str, emit: Emit, store: RunMemoryStore | None = None) -> list[StoredProposal]:
@@ -264,8 +301,26 @@ class FilingOutcome:
         return bool(self.filed or self.refused)
 
 
-def _file_one(stored: StoredProposal, project: str, run_id: str) -> str:
-    """File one stored proposal as a ``memory_change`` request of the run; returns the request id."""
+def filing_request_id(run_id: str, seq: int) -> str:
+    """Deterministic decision-request id for one stored proposal (retry-safe across a crash before ``mark_filed``)."""
+    from ..decisions.model import ID_HEX_BYTES, ID_PREFIX
+
+    digest = hashlib.sha256(f"fabrikant:memory-proposal:{run_id}:{seq}".encode()).hexdigest()
+    return ID_PREFIX + digest[: 2 * ID_HEX_BYTES]
+
+
+def _existing_request(request_id: str) -> Any | None:
+    from ..decisions import service
+    from ..decisions.model import RequestNotFound
+
+    try:
+        return service.get(request_id)
+    except RequestNotFound:
+        return None
+
+
+def _file_one(stored: StoredProposal, project: str) -> str:
+    """File one stored proposal as a ``memory_change`` request of its run; returns the request id."""
     from ..decisions import memory_change
     from ..decisions.model import Actor
 
@@ -276,7 +331,7 @@ def _file_one(stored: StoredProposal, project: str, run_id: str) -> str:
         else None
     )
     req = memory_change.propose(
-        Actor.agent(f"run:{run_id}"),
+        Actor.agent(f"run:{stored.run_id}"),
         op=proposal.op,
         memory=proposal.memory,
         project=project if proposal.op == "create" else None,
@@ -284,28 +339,46 @@ def _file_one(stored: StoredProposal, project: str, run_id: str) -> str:
         base_version=proposal.base_version,
         base_hash=proposal.base_hash,
         reason=proposal.reason,
-        run_id=run_id,
+        run_id=stored.run_id,
         server_context=scan_context,
+        request_id=filing_request_id(stored.run_id, stored.seq),
     )
     return req.id
 
 
 def file_run_proposals(project: str, run_id: str, emit: Emit, store: RunMemoryStore | None = None) -> FilingOutcome:
-    """File the run's unfiled proposals (safe to repeat: a filed or refused one is skipped)."""
-    from ..decisions.model import DecisionError
+    """File the unfiled proposals of ``run_id`` and of the earlier attempts of its retry chain (safe to repeat: a
+    filed or refused one is skipped, and a deterministic request id survives a crash before ``mark_filed``)."""
+    from sqlalchemy.exc import IntegrityError
+
+    from ..decisions import service
+    from ..decisions.model import DecisionError, RequestNotFound
 
     store = store or run_memory_store()
     outcome = FilingOutcome()
-    for stored in store.proposals([run_id]):
+    for stored in store.proposals((run_id, *retry_chain(run_id, project))):
         if stored.filed:
             continue
+        deterministic_id = filing_request_id(stored.run_id, stored.seq)
+        if _existing_request(deterministic_id) is not None:
+            store.mark_filed(stored.run_id, stored.seq, request_id=deterministic_id)
+            outcome.filed.append(deterministic_id)
+            continue
         try:
-            request_id = _file_one(stored, project, run_id)
+            request_id = _file_one(stored, project)
+        except IntegrityError:
+            try:
+                existing = service.get(deterministic_id)
+            except RequestNotFound:
+                raise
+            store.mark_filed(stored.run_id, stored.seq, request_id=existing.id)
+            outcome.filed.append(existing.id)
+            continue
         except (DecisionError, ProposalInvalid) as e:
-            store.mark_filed(run_id, stored.seq, error=str(e)[:500])
+            store.mark_filed(stored.run_id, stored.seq, error=str(e)[:500])
             outcome.refused.append(t("memory_runtime.request_refused", op=stored.proposal.get("op"), error=e))
             continue
-        store.mark_filed(run_id, stored.seq, request_id=request_id)
+        store.mark_filed(stored.run_id, stored.seq, request_id=request_id)
         outcome.filed.append(request_id)
     for line in outcome.refused:
         emit(line)
