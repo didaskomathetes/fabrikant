@@ -68,8 +68,8 @@ These take effect when this ADR is accepted. ADR 0051's text is not changed here
   grants no more than the run already has.
 - Changing egress no longer needs `helm upgrade` or `fabrikant egress start`; something must render and reload the
   proxy when the database changes (open question 2).
-- ADR 0051's residual risks remain: the shared `opencode serve` process is not behind the proxy, allowed domains are
-  channels, and concurrent containers share the sandbox network.
+- ADR 0051's residual risks remain: without the sandbox, a shared `opencode serve` process is not behind the proxy,
+  allowed domains are channels, and concurrent containers share the sandbox network.
 - Stages depend on other work: project scope needs the project id (#478), credentials need #477.
 
 ## Alternatives considered
