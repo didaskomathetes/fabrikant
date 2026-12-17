@@ -14,6 +14,7 @@ from typing import Any
 from . import api_tokens, auth, mcp_hosted
 from .i18n import t
 from .mcp_asgi import FORBIDDEN, INVALID_REQUEST, MAX_BODY_BYTES, HttpResponse, jsonrpc_error
+from .memory import gateway as memory_gateway
 from .server_handler_base import HandlerBase
 
 #: Path of the token API (all methods: role ``viewer``, ownership checked per token).
@@ -67,6 +68,26 @@ class McpEndpointsMixin(HandlerBase):
         if self._mcp_refused():
             return
         self._json({"error": t("mcp.hosted_method")}, 405, headers={"Allow": mcp_hosted.ALLOWED_METHODS})
+
+    # ------------------------------------------------------------------ /api/memory-gateway
+    def _post_memory_gateway(self) -> None:
+        """POST /api/memory-gateway — one read of an agent session, made by the memory gateway (ADR 0095) with its
+        credential and the session's run token. No browser calls it: a request with ``Origin`` is refused."""
+        if not memory_gateway.active():
+            self._json({"error": t("api.unknown_route")}, 404)
+            return
+        if self.headers.get("Origin") is not None:
+            self._json({"error": t("mcp.hosted_origin")}, 403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > memory_gateway.MAX_BODY_BYTES:
+            self._json({"error": t("memory_gateway.body_too_large", limit=memory_gateway.MAX_BODY_BYTES)}, 413)
+            return
+        status, payload = memory_gateway.handle(dict(self.headers.items()), self.rfile.read(length) if length else b"")
+        self._json(payload, status)
 
     # ------------------------------------------------------------------ /api/tokens
     def _token_caller(self) -> auth.Principal | None:

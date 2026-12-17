@@ -209,9 +209,12 @@ def test_cancel_unknown_session_is_noop(tmp_path, monkeypatch):
 
 
 def test_dispatch_agent_step_codex(tmp_path, monkeypatch):
+    from fabrikant.steps import agent as agent_step
     from fabrikant.steps.agent import _step_agent
 
     _mk(tmp_path, monkeypatch)
+    # Popen is faked for the backend; the memory exchange's git call (ADR 0095) is not what this test drives.
+    monkeypatch.setattr(agent_step, "_memory_offered", lambda ctx, step: False)
     monkeypatch.setattr(FakePopen, "initial_returncode", 0)  # process is finished immediately
     ctx = {"project": "p", "run_id": "r1", "workdir": str(tmp_path)}
     step = {"name": "a", "prompt": "p", "backend": "codex"}

@@ -56,6 +56,9 @@ MEMORY_ID_PREFIX = "mem_"
 VERSION_ID_PREFIX = "mv_"
 ID_HEX_BYTES = 12
 _ID_RE = re.compile(rf"^{MEMORY_ID_PREFIX}[0-9a-f]{{{2 * ID_HEX_BYTES}}}$")
+#: Words shorter than this do not count for a word match ("the", "and", "API" do not make two entries alike).
+SIGNIFICANT_WORD_MIN = 4
+_WORD_RE = re.compile(r"[\w-]+", re.UNICODE)
 #: Fields of the content (the hash covers them and the project).
 CONTENT_FIELDS = ("kind", "title", "body", "scopes", "tags", "valid_until")
 
@@ -69,6 +72,11 @@ def clean_text(value: str, field: str, *, allowed: frozenset[str] = frozenset())
             name = unicodedata.name(char, unicodedata.category(char))
             raise RequestInvalid(t("memory.invisible_char", field=field, code=f"{ord(char):04X}", name=name))
     return value
+
+
+def significant_words(text: str) -> set[str]:
+    """The lower-cased words of ``text`` long enough to count for a word match (similar entries, search)."""
+    return {w for w in (m.group(0).lower() for m in _WORD_RE.finditer(text)) if len(w) >= SIGNIFICANT_WORD_MIN}
 
 
 class MemoryNotFound(RequestNotFound):

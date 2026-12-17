@@ -540,6 +540,49 @@ run_memory_refs = Table(
 )
 Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)
 
+# Memory gaps of a run (ADR 0095): a version a replay or golden eval should get from its frozen set but cannot (deleted,
+# or sealed — sealing wins over replay). A run with a gap is not a faithful replay.
+run_memory_gaps = Table(
+    "run_memory_gaps",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("memory_id", Text, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("noted_at", Text, nullable=False),
+)
+
+# Memory proposals of a run's agent sessions (ADR 0095): taken and scanned when the session ends, shared with later
+# sessions of the run and its retry chain as unapproved data, filed as ``memory_change`` requests after the run.
+run_memory_proposals = Table(
+    "run_memory_proposals",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("step", Text, nullable=False),
+    Column("proposal", Text, nullable=False),  # JSON: the agent's proposal as taken (shape-checked)
+    Column("scan_verdict", Text, nullable=False),  # clean | suspicious (quarantined ones are never stored)
+    Column("scan_findings", Text, nullable=False),  # JSON list of {rule, severity, snippet}
+    Column("created_at", Text, nullable=False),
+    Column("request_id", Text),  # the memory_change request it was filed as
+    Column("filing_error", Text),  # why filing it was refused
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+)
+
+# Run tokens of the memory gateway (ADR 0095): one per agent session, only the SHA-256 of the secret is stored. Valid
+# until it expires or is revoked, and only while its run is running.
+run_memory_tokens = Table(
+    "run_memory_tokens",
+    metadata,
+    Column("token_hash", Text, primary_key=True),
+    Column("run_id", Text, _run_fk(), nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("expires_at", Text, nullable=False),
+    Column("revoked_at", Text),
+    CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
+)
+Index("ix_run_memory_tokens_run", run_memory_tokens.c.run_id)
+
 # Run liveness lease in the store (ADR 0075 stage 2, #51): one row per live run, claimed before
 # the run record exists (hence no FK to ``runs``), renewed by the orchestrator's heartbeat
 # (``heartbeat`` = epoch seconds of the last renewal, owner = opaque per-process token).

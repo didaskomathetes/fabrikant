@@ -14,6 +14,13 @@ from fabrikant.runmodel import FailureKind
 from fabrikant.steps import agent as agent_step
 
 
+@pytest.fixture(autouse=True)
+def _no_memory_exchange(monkeypatch):
+    """These tests drive the backend mechanics (with a mocked clock); the memory exchange (ADR 0095) has its own
+    tests in test_memory_run_access.py."""
+    monkeypatch.setattr(agent_step, "_memory_offered", lambda ctx, step: False)
+
+
 class _FakeBackend:
     """Fake AgentBackend: poll() returns a fixed status sequence (the last
     entry is repeated while the loop keeps polling). `transcript`

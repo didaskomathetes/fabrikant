@@ -661,6 +661,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
         "network; needs authentication",
     ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_TOKEN",
+        _L,
+        "Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent "
+        "session; unset: agents cannot read memory during a run",
+        secret=True,
+    ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
         "FABRIKANT_SANDBOX_RUNTIME",
