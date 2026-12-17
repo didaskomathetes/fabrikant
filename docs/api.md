@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # HTTP API
 
 Served by `fabrikant serve` (default `127.0.0.1:8321`). The table is generated from the server's route table

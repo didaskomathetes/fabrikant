@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Agents](README.md#-agents)</sub>
+
 # Agent backends
 
 Agent steps (`backend:` in the step) use a pluggable backend interface, the structural `AgentBackend` protocol in

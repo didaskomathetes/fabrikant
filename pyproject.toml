@@ -67,6 +67,20 @@ replacement = '![fabrikant architecture](https://raw.githubusercontent.com/didas
 pattern = '\]\((?!https?://|#)([^)]+)\)'
 replacement = '](https://github.com/didaskomathetes/fabrikant/blob/main/\1)'
 
+# The README's HTML (banner, highlights, screenshots): images from raw, links to the repository.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'src="(?!https?://)([^"]+)"'
+replacement = 'src="https://raw.githubusercontent.com/didaskomathetes/fabrikant/main/\1"'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'href="(?!https?://|#)([^"]+)"'
+replacement = 'href="https://github.com/didaskomathetes/fabrikant/blob/main/\1"'
+
+# GitHub alerts (`> [!IMPORTANT]`) are plain blockquotes on PyPI.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '> \[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\n'
+replacement = '> **\1**  \n'
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/fabrikant"]
 

@@ -1,6 +1,6 @@
 # ADR 0088: Profiling metrics — store-derived step/backend families, live tool/TTFT counters, egress requests per host
 
-Status: Proposed (2026-12-14; revised 2026-12-15: review findings, per-client egress waits for ADR 0087)
+Status: Accepted (2026-12-17: implemented in #540 and #578; proposed 2026-12-14; revised 2026-12-15: review findings, per-client egress waits for ADR 0087)
 
 ## Context
 

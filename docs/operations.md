@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Operate it](README.md#-operate-it)</sub>
+
 # Operations
 
 ## Local operation (systemd user units)

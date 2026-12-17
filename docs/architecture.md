@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Start here](README.md#-start-here)</sub>
+
 # Architecture overview
 
 fabrikant defines agentic development loops as YAML specs, runs them locally and lets you steer them from a web
@@ -47,7 +49,7 @@ piece sits behind a port, so deployments (local, server, cluster) differ only in
 | Runner | steps in an isolated git worktree | `steps/`, `gitops.py` |
 | Agent backend (port) | replaceable CLI/server agents | `backends/` |
 | Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`), ADR 0054 exchange | `sandbox.py` |
-| Sandbox runtime port | where an execution runs: host, Docker (ADR 0075); the core imports no adapter | `execution/` |
+| Sandbox runtime port | where an execution runs: host, Docker or Kubernetes (`FABRIKANT_SANDBOX_RUNTIME`, ADR 0075); the core imports no adapter | `execution/`, `k8s/` |
 | Egress proxy | default-deny allowlist for agent traffic (ADR 0051) | `egress.py` |
 | Run store | SQL store (SQLite or PostgreSQL), session log | `runstore.py`, `runstore_sql.py` |
 | Code host (port) | GitHub, GitLab or registered provider | `hosting/` |

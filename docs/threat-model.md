@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Secure it](README.md#-secure-it)</sub>
+
 # fabrikant threat model
 
 **Status:** DRAFT — not an ADR. A living document: update it when a trust boundary or

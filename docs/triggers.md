@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Triggers, pause/disable and alerts
 
 Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`, `on_pr`, `on_webhook`,

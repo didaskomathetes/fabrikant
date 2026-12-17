@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Operate it](README.md#-operate-it)</sub>
+
 # Prometheus metrics (`GET /api/metrics`)
 
 `GET /api/metrics` serves one Prometheus text export. It combines three sources:
