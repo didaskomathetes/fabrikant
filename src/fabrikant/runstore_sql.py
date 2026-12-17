@@ -1047,10 +1047,25 @@ class SqlRunStore(BaseRunStore):
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.
+    @staticmethod
+    def _lock_artifact_writer(conn: Connection, run_id: str, kind: str) -> None:
+        """Serialise writers of one ``(run_id, kind)`` artifact on PostgreSQL (no-op on SQLite).
+
+        On READ COMMITTED, two transactions can both delete the old chunks and then both insert the
+        new ones, violating the primary key. The transaction-scoped advisory lock is held until
+        commit, so the second writer sees the first one's rows; SQLite's ``BEGIN IMMEDIATE`` already
+        serialises writers. A hash collision only causes harmless extra serialisation."""
+        if conn.dialect.name == "postgresql":
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:run_id), hashtext(:kind))"),
+                {"run_id": run_id, "kind": kind},
+            )
+
     def artifact_put(self, run_id: str, kind: str, chunks: Sequence[bytes]) -> None:
         """Replace the run's artifact ``kind`` with ``chunks`` (one transaction: readers see the old or the new one)."""
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
+            self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
             rows = [{"run_id": run_id, "kind": kind, "seq": seq, "data": chunk} for seq, chunk in enumerate(chunks)]
             conn.execute(insert(run_artifact_chunks), rows)
@@ -1069,6 +1084,7 @@ class SqlRunStore(BaseRunStore):
         """Delete the run's artifact ``kind`` (a missing one is no error)."""
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
+            self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
