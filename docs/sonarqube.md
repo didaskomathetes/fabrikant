@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Operate it](README.md#-operate-it)</sub>
+
 # SonarQube (local)
 
 `compose.yaml` starts SonarQube Community **with the

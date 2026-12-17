@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Contribute](README.md#-contribute)</sub>
+
 # Releasing fabrikant
 
 Releases are tag-driven (`.github/workflows/release.yml`); see ADR 0069.

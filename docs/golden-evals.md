@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Agents](README.md#-agents)</sub>
+
 # Golden Runs & Eval
 
 Golden runs pin the **stable outcome** of a loop as a reviewable, committed

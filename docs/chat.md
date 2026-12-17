@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # Chat, LLM providers and connections
 
 The chat interface (UI, `fabrikant chat "..."`, `POST /api/chat`) builds, changes and debugs loops — via commands

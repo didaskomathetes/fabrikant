@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # MCP server (ADR 0064)
 
 > Two profiles: the **local profile** below (`fabrikant mcp`, stdio, the OS user is the identity) and the

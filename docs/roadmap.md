@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Start here](README.md#-start-here)</sub>
+
 # Roadmap
 
 Living plan for fabrikant: principles, the P0→P3 phase structure and KPI definitions,

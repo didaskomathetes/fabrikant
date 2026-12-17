@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Start here](README.md#-start-here)</sub>
+
 # Architecture overview
 
 fabrikant defines agentic development loops as YAML specs, runs them locally and lets you steer them from a web
