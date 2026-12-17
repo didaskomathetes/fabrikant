@@ -912,6 +912,42 @@ def test_requeue_approved_swallows_errors(monkeypatch, capsys):
     assert "approved runs" in capsys.readouterr().out
 
 
+def test_tick_requeues_approved_runs_on_the_sixtieth_tick(projects_dir, monkeypatch):
+    """ADR 0095: the tick itself runs the approved-run requeue (with the stale sweep, ~every 2 min) — the
+    wiring that picks up a decision a CLI process recorded and then exited."""
+    calls: list[bool] = []
+    monkeypatch.setattr("fabrikant.chat.requeue_approved_runs", lambda: calls.append(True) or [])
+    s = _FakeSched()
+    for _ in range(59):
+        s.tick()
+    assert calls == []  # not on every tick
+    s.tick()
+    assert calls == [True]
+
+
+def test_requeue_approved_requeues_an_approval_queued_run(runs_dir, monkeypatch):
+    """ADR 0095: ``Scheduler._requeue_approved`` hands a run whose approval was queued elsewhere (no process
+    resumed it) to the resume worker."""
+    from fabrikant import chat
+
+    put_run(
+        "p",
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "status": "needs_approval",
+            "started": datetime.now(UTC).isoformat(),
+            "approval_queued": datetime.now(UTC).isoformat(),
+            "approved_by": "cli:ann",
+        },
+    )
+    started: list[str] = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    scheduler.Scheduler._requeue_approved()
+    assert started == ["r1"]
+
+
 def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "pass"})
     s = _FakeSched()

@@ -567,8 +567,10 @@ def _record_decision(project: str, run_id: str, approve: bool, note: str = "") -
 
 
 def _defer_wake(req: DecisionRequest) -> None:
-    """No-op waker for ``fabrikant approve|reject`` (ADR 0095): the decision is recorded durably, the server's
-    periodic requeue (:func:`fabrikant.chat.requeue_approved_runs`) wakes the run — a wake in this process would
+    """No-op waker for the CLI's decision commands (ADR 0095): ``fabrikant approve|reject`` and
+    ``fabrikant requests approve|reject|answer`` only record the decision (and run the request's own effect,
+    in :func:`fabrikant.decisions.service.respond`); the server's periodic requeue
+    (:func:`fabrikant.chat.requeue_approved_runs`) wakes or ends the waiting run — a wake in this process would
     resume the run here and orphan a long step when the CLI exits (#605)."""
     return None
 
@@ -589,9 +591,11 @@ def _wait_for_run(project: str, run_id: str) -> dict | None:
 
 
 def _wake_sync(req: DecisionRequest) -> None:
-    """CLI waker (ADR proposal 0078, decision 6): wake the run that waits on the decided request, in this process
-    (daemon threads would die with it) — resume it, like ``fabrikant approve``, or end it ``rejected`` if its
-    ``step_run`` request was not approved."""
+    """In-process waker for a run executing in this process (the engine waker registered in :func:`main`, for a
+    gate decided while its run was still pausing, and the tests' stand-in for the server's waker): wake the run
+    that waits on the decided request here — resume it, or end it ``rejected`` if its ``step_run`` request was
+    not approved. The CLI's decision commands must not use it (ADR 0095): they record the decision and defer
+    the wake to the server (:func:`_defer_wake`), so a long resumed step is never orphaned by the CLI exiting."""
     project = req.project
     run = get_run(req.run_id, project) if req.run_id and project else None
     if not project or not run or waiting_on(run) != req.id:
@@ -685,7 +689,9 @@ def cmd_requests(args):
     """Decision requests (ADR proposal 0078): list / show / approve / reject / answer, as the local human operator.
 
     ``answer --response TEXT`` answers a ``human_input`` request; ``reject --note`` gives it up (an explicit action:
-    the text "reject" given to ``answer`` is an answer)."""
+    the text "reject" given to ``answer`` is an answer). A decision records the answer and runs the request's own
+    effect (e.g. a ``git_push``) here, but never resumes the waiting run in this process (ADR 0095): the wake is
+    deferred to the server's periodic requeue, like ``fabrikant approve|reject``."""
     actor = Actor.human(_cli_actor(), auth.OPERATOR)
     try:
         if args.action == "list":
@@ -700,7 +706,7 @@ def cmd_requests(args):
             print(t("cli.request_id_required"))
             sys.exit(2)
         if args.action == "show":
-            _print_request(decision_service.detail(args.id, wake=_wake_sync))
+            _print_request(decision_service.detail(args.id, wake=_defer_wake))
             return
         give_up = args.action == "reject"  # the explicit rejection: gives up a human_input question
         if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text
@@ -710,7 +716,7 @@ def cmd_requests(args):
             response = args.response
         else:
             response = "approve" if args.action == "approve" else None
-        req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_wake_sync)
+        req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_defer_wake)
         status = decision_service.status_label(req)
         print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
         if args.action == "answer" and human_input.is_escalation(req):

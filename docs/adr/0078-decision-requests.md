@@ -5,7 +5,9 @@ requests; revised 2026-12-06: the net patch decides, one bound push branch per r
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
 and ends the waiting run; PR notices quote text inert, secret-shaped answers withheld (#359); amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420); amended 2026-12-15 (#443):
-the new kind `project_change`, for ADR 0090)
+the new kind `project_change`, for ADR 0090; amended 2026-12-17 by ADR 0095 (#605): a decision recorded by a
+CLI process (`fabrikant approve|reject`, `fabrikant requests ...`) is woken — or, for a rejection, ended — by
+the server's periodic requeue, not synchronously in the deciding process)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -188,6 +190,11 @@ flowchart LR
    or when the effect runs) or `withdrawn` (the source cancelled it). A request that is still `approved` (its
    effect running or being reconciled, 13) does not wake the run. Waiting on other events (a check run that completes) can
    reuse it later and is not decided here.
+    *(Amended 2026-12-17 by ADR 0095 (#605): decision 6 requires only that the response wakes the run — the
+    run does not poll. It does not say the deciding process resumes the run synchronously. For a decision
+    recorded by a CLI process (`fabrikant approve|reject`, `fabrikant requests ...`) the CLI passes a no-op
+    waker; the server's resume worker wakes (or ends) the run, reached from its periodic requeue (~2 min) or
+    at server start. A decision made in the server still wakes at once.)*
    *(Amended 2026-12-08, #378: staleness is stored, never only shown. A pending request whose subject no longer
    applies becomes `stale` wherever that is noticed — when the request is read (its page, `requests show`), at a
    response, and in the server's light reconcile (about every two minutes, beside the `human_input` one; host
@@ -547,6 +554,10 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
      gate's rejection does today: `rejected_by` is the decider, the `decision_*` variables (with
      `decision_note`) are stored with the run, its workdir is removed and its retry chain is dismissed. A
      rejection is a human's no, not a failure, so nothing retries it; the code has no retry semantics for gates.
+      *(Amended 2026-12-17 by ADR 0095 (#605): "at once" applies to a decision made in the server (UI/API). A
+      rejection recorded by a CLI process (`fabrikant approve|reject <run>` or `fabrikant requests reject <id>`)
+      ends the run at the server's next periodic requeue (~2 min) instead — the CLI records the decision durably
+      and returns without executing anything.)*
    - A crash between the response and the wake is caught at the next start: a run that waits on a decided request
      is woken then. Ending (`needs_approval → rejected`) and resuming (`needs_approval → running`) are both
      compare-and-set on the run, so it is woken exactly once.

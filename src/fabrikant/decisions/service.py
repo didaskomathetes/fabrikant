@@ -9,8 +9,9 @@
   runs :func:`recover` in the background, with backoff);
 - :func:`withdraw` — the source (or a human operator) cancels a pending request;
 - ``wake``: after a response or a withdrawal the run that waits on the request (``blocks``) is resumed by the
-  caller's waker (the server starts a resume worker; ``fabrikant approve|reject`` passes a no-op — it only
-  records the decision and the server's periodic requeue wakes the run, ADR 0095);
+  caller's waker (the server starts a resume worker; the CLI's decision commands — ``fabrikant approve|reject``
+  and ``fabrikant requests ...`` — pass a no-op: they record the decision and run the request's own effect, and
+  the server's periodic requeue wakes the run, ADR 0095);
 - :func:`recover` — at server start (in the background), an ``approved`` request whose effect was interrupted is
   settled: an ``internal`` kind never leaves a request ``approved`` (it is applied with the response), so only a row
   from before that is completed; an ``external`` one is reconciled once no live process still runs

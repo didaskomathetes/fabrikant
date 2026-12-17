@@ -20,13 +20,17 @@ g. a restart while waiting wakes nothing; a crash between the response and the w
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 from test_server_api import _req
 
-from fabrikant import chat, cli, engine, mcp_server
+from fabrikant import chat, cli, config, engine, mcp_server, scheduler
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import service, step_run, store
@@ -573,3 +577,66 @@ def test_cli_reject_records_only_the_server_ends_the_run(project, monkeypatch):
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # gate not ended by the CLI
     chat.requeue_approved_runs()
     assert get_run(rec["id"], PROJECT)["status"] == "rejected"
+
+
+def test_cli_requests_approve_records_only_the_server_resumes(project, monkeypatch):
+    """ADR 0095: ``fabrikant requests approve`` records the decision (and the request's effect) but must not
+    resume the waiting run in the CLI process — the server's requeue does."""
+    rec, request_id = _waiting()
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI process must not execute the resumed run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    cli.main(["requests", "approve", request_id, "--note", "go"])
+    assert service.get(request_id).status is S.APPLIED  # decision recorded durably
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # not executed by the CLI process
+    scheduler.Scheduler._requeue_approved()
+    assert _wait_terminal(rec["id"])["status"] == "pass"
+
+
+def test_cli_approve_subprocess_killed_after_recording_the_server_resumes_the_run(project):
+    """ADR 0095 (#605), acceptance: ``fabrikant approve`` in its own process, killed right after the decision
+    is recorded — the server (here: the scheduler's requeue) resumes the run to a terminal status."""
+    rec, request_id = _waiting()
+    env = dict(os.environ)
+    env.update(
+        {
+            "FABRIKANT_HOME": str(config.STATE_DIR.parent),
+            "FABRIKANT_DATA": str(Path(config.PROJECTS_DIR).parent),
+            "FABRIKANT_DB_URL": config.db_url(),
+            "FABRIKANT_WORKTREES": str(config.WORKTREES_DIR),
+            "FABRIKANT_NO_ENV_FILE": "1",
+            "FABRIKANT_LANG": "en",
+            "PYTHONPATH": str(Path(cli.__file__).resolve().parent.parent)
+            + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
+        }
+    )
+    env.pop("FABRIKANT_TOKEN", None)
+    # --wait keeps the CLI process alive after recording (it only follows the run), so the kill below really
+    # lands after the decision is durable and before any server has resumed the run.
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "fabrikant", "approve", rec["id"], "--project", PROJECT, "--wait"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 60
+        while service.get(request_id).status is not S.APPLIED and time.time() < deadline:
+            assert proc.poll() is None, f"CLI subprocess exited early: {proc.communicate()}"
+            time.sleep(0.1)
+        assert service.get(request_id).status is S.APPLIED  # recorded durably by the subprocess
+        assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"  # but not resumed by it
+        proc.terminate()  # the CLI process dies right after approving
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    assert proc.returncode is not None
+    # The server picks the recorded approval up through the scheduler's periodic requeue.
+    scheduler.Scheduler._requeue_approved()
+    final = _wait_terminal(rec["id"])
+    assert final["status"] == "pass", final

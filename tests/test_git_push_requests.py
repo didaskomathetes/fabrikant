@@ -12,6 +12,7 @@ import os
 import socket
 import subprocess
 import threading
+import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -673,7 +674,15 @@ def test_cli_shows_the_diff_and_its_rejection_resumes_the_run(host, projects_dir
 
     cli.main(["requests", "reject", request_id, "--note", "use the shared workflow"])
 
+    # ADR 0095: the CLI records the rejection only; the server's requeue resumes the run into the rejection.
+    assert get_run(rec["id"], "dp")["status"] == "needs_approval"
+    assert rec["id"] in chat.requeue_approved_runs()
+    deadline = time.time() + 20
     final = get_run(rec["id"], "dp")
+    while final["status"] in ("needs_approval", "running", "queued") and time.time() < deadline:
+        time.sleep(0.1)
+        final = get_run(rec["id"], "dp")
+
     assert final["status"] == "fail" and final["vars"]["decision_note"] == "use the shared workflow"
     assert service.get(request_id).decided_by.startswith("cli:")
 
