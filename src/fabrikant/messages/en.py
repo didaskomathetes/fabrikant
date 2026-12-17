@@ -765,6 +765,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.update_rejected": "update-branch rejected (HTTP {status})",
     "steps.pr_merge.update_head_moved": "pr_merge: PR #{pr_number}: the head moved from {expected} (the commit update-branch created) to {head} while the step waited for its checks — not merged; the next run checks the new head",
     "steps.pr_merge.update_checks_failed": "pr_merge: PR #{pr_number}: required checks failed on the updated head {head}: {checks} — not merged",
+    "steps.pr_merge.checks_failed": "pr_merge: PR #{pr_number}: required checks failed on head {head}: {checks} — not merged",
     "steps.pr_merge.update_base_kept_moving": "pr_merge: PR #{pr_number}: the base kept moving — still behind after {rounds} update-branch rounds; not merged, the next run tries again",
     "steps.pr_merge.queue_invalid": "pr_merge: queue '{mode}' invalid (allowed: {allowed})",
     "steps.pr_merge.queue_never_refused": "pr_merge: PR #{pr_number}: the base branch requires a merge queue, and the step has `queue: never` — set `queue: auto` (or `always`) to add the PR to the queue",
