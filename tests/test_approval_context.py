@@ -112,21 +112,21 @@ def test_step_intent_shell():
 def test_step_intent_agent():
     out = _step_intent({"type": "agent", "backend": "opencode", "model": "anthropic/claude"})
     assert "Agent-Backend: opencode" in out
-    assert "model: anthropic/claude" in out
+    assert "anthropic/claude" in out
 
 
 def test_step_intent_git():
     assert (
-        _step_intent({"type": "git", "fetch": True, "branch": "main", "push": True}) == "Git: fetch, branch main, push"
+        _step_intent({"type": "git", "fetch": True, "branch": "main", "push": True}) == "Git: fetch, Zweig main, push"
     )
 
 
 def test_step_intent_pr():
-    assert _step_intent({"type": "pr", "repo": "owner/repo", "base": "main"}) == "Create PR: owner/repo (base main)"
+    assert _step_intent({"type": "pr", "repo": "owner/repo", "base": "main"}) == "PR anlegen: owner/repo (Basis main)"
 
 
 def test_step_intent_unknown_type():
-    assert _step_intent({"type": "teleport"}) == "Step-Typ: teleport"
+    assert _step_intent({"type": "teleport"}) == "Schritttyp: teleport"
 
 
 def test_step_intent_shell_substitutes_run_vars():
@@ -143,7 +143,7 @@ def test_step_intent_unknown_vars_stay_unsubstituted():
 
 def test_step_intent_git_substitutes_branch():
     step = {"type": "git", "branch": "fabrikant/auto/{issue_number}"}
-    assert _step_intent(step, {"issue_number": "9"}) == "Git: branch fabrikant/auto/9"
+    assert _step_intent(step, {"issue_number": "9"}) == "Git: Zweig fabrikant/auto/9"
 
 
 def test_step_intent_issue_label_shows_number_and_diff():
@@ -160,7 +160,7 @@ def test_step_intent_issue_label_shows_number_and_diff():
 
 def test_step_intent_issue_label_scalar_and_empty():
     assert _step_intent({"type": "issue", "action": "label", "number": "5", "labels": "bug"}) == "Issue #5: +bug"
-    assert _step_intent({"type": "issue", "action": "label", "number": "5"}) == "Issue #5: labels unchanged"
+    assert _step_intent({"type": "issue", "action": "label", "number": "5"}) == "Issue #5: Beschriftungen unverändert"
 
 
 def test_step_intent_issue_other_action():

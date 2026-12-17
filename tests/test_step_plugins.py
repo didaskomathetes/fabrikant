@@ -39,6 +39,9 @@ def test_register_rejects_bad_or_builtin_names(name):
 def test_register_rejects_non_callable_and_duplicates():
     with pytest.raises(StepRegistryError, match="not callable"):
         register_step("x", "nope")  # type: ignore[arg-type]
+    with pytest.raises(StepRegistryError, match="intent.*not callable"):
+        register_step("x", _hello, intent="nope")  # type: ignore[arg-type]
+    assert registry.get_step("x") is None  # rejected registration leaves nothing behind
     register_step("x", _hello)
     with pytest.raises(StepRegistryError, match="already"):
         register_step("x", _hello)
