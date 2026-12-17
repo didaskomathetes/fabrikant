@@ -94,9 +94,10 @@ class McpEndpointsMixin(HandlerBase):
             return
         params = self._query_params()
         if params.get("all") == _YES:
-            user = None  # every user's: as if asking for another user's
-            if not self._may_manage(who, ""):
+            if not who.allows(auth.ADMIN):
+                self._json({"error": t("api.role_required", role=auth.ADMIN)}, 403)
                 return
+            user = None
         else:
             user = params.get("user") or who.name
             if not self._may_manage(who, user):
@@ -124,7 +125,11 @@ class McpEndpointsMixin(HandlerBase):
         except api_tokens.TokenError as e:
             self._json({"error": str(e)}, 400)
             return
-        self._json({"token": created.token.to_payload(), "secret": created.secret}, 201)
+        self._json(
+            {"token": created.token.to_payload(), "secret": created.secret},
+            201,
+            headers={"Cache-Control": "no-store"},
+        )
 
     def _delete_token(self, token_id: str) -> None:
         """DELETE /api/tokens/<id> — revoke a token (own, or any as admin)."""
@@ -137,7 +142,12 @@ class McpEndpointsMixin(HandlerBase):
             return
         if not self._may_manage(who, token.user):
             return
-        self._json({"token": api_tokens.revoke(token_id, revoked_by=who.name).to_payload()})
+        try:
+            revoked = api_tokens.revoke(token_id, revoked_by=who.name)
+        except api_tokens.TokenError:
+            self._json({"error": t("tokens.unknown_token", id=token_id)}, 404)
+            return
+        self._json({"token": revoked.to_payload()})
 
 
 def _as_int(value: Any) -> Any:

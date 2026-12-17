@@ -226,6 +226,8 @@ def authenticate(secret: str) -> auth.Principal | None:
     token, a user who no longer exists, or one whose password changed since. Records the use (at most every :data:`LAST_USED_RESOLUTION_S`)."""
     if not secret.startswith(PREFIX):
         return None
+    # Lookup is by the SHA-256 of the presented secret: a stored hash is not itself a credential, and the
+    # 256-bit secret cannot be guessed from a timing difference, so no constant-time comparison is needed.
     with _store().read_tx() as conn:
         row = conn.execute(select(_table).where(_table.c.token_hash == _hash(secret))).mappings().first()
     if row is None:

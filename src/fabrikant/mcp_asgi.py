@@ -75,16 +75,28 @@ def tool_calls(body: bytes) -> list[str]:
     return [str((m.get("params") or {}).get("name", "")) if isinstance(m.get("params"), dict) else "" for m in calls]
 
 
+def _filter_tools_list(message: object, keep: Callable[[str], bool]) -> bool:
+    """Reduce one JSON-RPC ``tools/list`` answer in place; whether ``message`` was one."""
+    result = message.get("result") if isinstance(message, dict) else None
+    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        return False
+    result["tools"] = [tool for tool in result["tools"] if keep(str(tool.get("name", "")))]
+    return True
+
+
 def only_tools(resp: HttpResponse, keep: Callable[[str], bool]) -> HttpResponse:
-    """A ``tools/list`` answer reduced to the tools ``keep`` accepts (any other answer unchanged)."""
+    """A ``tools/list`` answer (or each such item of a batch) reduced to the tools ``keep`` accepts (any other
+    answer unchanged)."""
     try:
         message = json.loads(resp.body)
     except ValueError:
         return resp
-    result = message.get("result") if isinstance(message, dict) else None
-    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+    messages = message if isinstance(message, list) else [message]
+    filtered = False
+    for item in messages:
+        filtered = _filter_tools_list(item, keep) or filtered
+    if not filtered:
         return resp
-    result["tools"] = [tool for tool in result["tools"] if keep(str(tool.get("name", "")))]
     return HttpResponse(resp.status, json.dumps(message).encode(), resp.headers)
 
 

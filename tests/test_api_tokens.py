@@ -14,6 +14,7 @@ from pg_support import sqlite_only
 from sqlalchemy import inspect, select
 
 from fabrikant import api_tokens, auth, cli, config
+from fabrikant.i18n import t
 from fabrikant.runschema import api_tokens as table
 from fabrikant.runstore_sql import alembic_config, make_engine, migrate, store_for_url
 from fabrikant.secrets import REDACTED, redact_text, secret_shapes
@@ -232,9 +233,10 @@ def as_user(live_server):
 
 def test_a_viewer_manages_their_own_tokens(as_user):
     viewer = as_user(auth.VIEWER)
-    status, created, _ = viewer.call("POST", auth.TOKENS_PATH, {"name": "laptop", "expires_days": 30})
+    status, created, headers = viewer.call("POST", auth.TOKENS_PATH, {"name": "laptop", "expires_days": 30})
 
     assert status == 201
+    assert headers.get("Cache-Control") == "no-store"
     assert api_tokens.authenticate(created["secret"]) == auth.Principal(auth.VIEWER, auth.VIEWER)
     listed = viewer.call("GET", auth.TOKENS_PATH)[1]["tokens"]
     assert [t["id"] for t in listed] == [created["token"]["id"]] and "secret" not in listed[0]
@@ -282,6 +284,17 @@ def test_an_admin_manages_every_user_s_tokens(as_user):
 
 def test_an_unknown_token_is_404(as_user):
     assert as_user(auth.ADMIN).call("DELETE", f"{auth.TOKENS_PATH}/tok_nope")[0] == 404
+
+
+def test_a_token_that_vanishes_between_get_and_revoke_is_404(as_user, monkeypatch):
+    viewer = as_user(auth.VIEWER)
+    created = api_tokens.create(auth.VIEWER, created_by="t").token
+
+    def vanish(token_id, *, revoked_by):
+        raise api_tokens.TokenError(t("tokens.unknown_token", id=token_id))
+
+    monkeypatch.setattr(api_tokens, "revoke", vanish)
+    assert viewer.call("DELETE", f"{auth.TOKENS_PATH}/{created.id}")[0] == 404
 
 
 def test_tokens_need_a_logged_in_user(as_user, monkeypatch):

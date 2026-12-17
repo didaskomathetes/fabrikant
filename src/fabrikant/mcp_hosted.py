@@ -97,6 +97,7 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
         )
         return jsonrpc_error(403, FORBIDDEN, message)
     for name in called:
-        log.info("mcp tool %s by %s (%s)", name, caller.actor, caller.role)  # the audit names the user
+        if name in mcp_server.TOOL_NAMES:  # known names only: the request's own string may not reach the log
+            log.info("mcp tool %s by %s (%s)", name, caller.actor, caller.role)  # the audit names the user
     resp = _bridge.get().request(lambda: mcp_server.acting_as(caller), headers, body)
     return only_tools(resp, permitted.__contains__)

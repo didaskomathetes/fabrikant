@@ -28,7 +28,7 @@ from mcp.types import TextContent
 from fabrikant import api_tokens, auth, config, mcp_hosted, mcp_server, server
 from fabrikant.decisions import service as decisions
 from fabrikant.i18n import t
-from fabrikant.mcp_asgi import FORBIDDEN, MAX_BODY_BYTES, UNAUTHORIZED
+from fabrikant.mcp_asgi import FORBIDDEN, MAX_BODY_BYTES, UNAUTHORIZED, HttpResponse, only_tools
 from fabrikant.secrets import MASKED_VALUE
 
 SECRET = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
@@ -154,6 +154,23 @@ def test_a_viewer_is_refused_every_writing_tool_with_403(project, url, tool):
 def test_a_batch_with_one_forbidden_call_is_refused_whole(project, url):
     batch = [_call("list_projects"), _call("start_run", {"project": "p", "loop": "build"})]
     assert _post(url, batch, _token(auth.VIEWER))[0] == 403
+
+
+def test_a_batch_tools_list_is_filtered_per_item():
+    tools = [{"name": "get_spec"}, {"name": "start_run"}]
+    batch = [
+        {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}},
+        {"jsonrpc": "2.0", "id": 2, "result": {"content": []}},
+        {"jsonrpc": "2.0", "id": 3, "result": {"tools": tools}},
+    ]
+    resp = only_tools(HttpResponse(200, json.dumps(batch).encode()), {"get_spec"}.__contains__)
+
+    filtered = json.loads(resp.body)
+    assert [[tool["name"] for tool in item.get("result", {}).get("tools", [])] for item in filtered] == [
+        ["get_spec"],
+        [],
+        ["get_spec"],
+    ]
 
 
 def test_an_unknown_tool_gets_the_protocol_s_error_not_403(project, url):
@@ -283,6 +300,13 @@ def test_a_deleted_user_s_token_is_401(project, url):
     users = auth.load_users()
     del users[auth.VIEWER]
     auth._save_users(users)
+    assert _post(url, LIST, token)[0] == 401
+
+
+def test_a_token_outdated_by_a_password_change_is_401(project, url):
+    token = _token(auth.VIEWER)
+    assert _post(url, LIST, token)[0] == 200
+    auth.set_password(auth.VIEWER, "another-long-password")
     assert _post(url, LIST, token)[0] == 401
 
 
