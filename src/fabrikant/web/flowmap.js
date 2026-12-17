@@ -428,7 +428,7 @@ function flowShowStep(id) {
   const handoffs = step.handoffs.map((h) => `<li>${esc(flowHandoffText(h))}</li>`).join("");
   const out = flow.data.edges.filter((e) => e.source === loop.id && e.step === step.index);
   flowPanel(esc(`${step.index + 1}. ${step.name || step.type}`), `
-    <div class="dim">${esc(step.type)}${step.gate ? ` · ${esc(t("flow.gate"))}` : ""}</div>
+    <div class="dim">${esc(step.type)}${step.gate ? ` · ${esc(t("flow.gate"))}` : ""}${step.fix_rounds ? ` · ${esc(t("flow.fixRounds", { n: step.fix_rounds }))}` : ""}</div>
     ${handoffs ? `<div class="flowsec"><div class="flowsec-h">${esc(t("flow.panel.changes"))}</div><ul class="flowlist">${handoffs}</ul></div>` : ""}
     <div class="flowsec"><div class="flowsec-h">${esc(t("flow.panel.handsOn"))}</div>${flowEdgeList(out, "target")}</div>`);
 }

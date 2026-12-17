@@ -38,6 +38,7 @@ from . import (
     slack,
 )
 from .approval import ApprovalRequest
+from .backends import agent_backend_name
 from .context import _cap, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions import step_run
@@ -154,6 +155,7 @@ from .secrets import _runtime_secrets
 from .sessionlog import SessionLog
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
+from .steprecords import ExtraRecord, append_extra, effective_status
 from .steps import (
     _notify,
     _step_agent,
@@ -172,9 +174,11 @@ from .steps import (
     _step_shell,
     _step_state,
     _step_verify,
+    gate_fix,
 )
 from .steps import registry as step_registry
-from .steps.extra_context import effective_step
+from .steps.agent import _step_agent_backend
+from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
 
 __all__ = [
@@ -549,7 +553,7 @@ def _resume_point(steps: list[dict]) -> int:
     for i, s in enumerate(steps):
         if s.get("status") == StepStatus.WAITING:
             return i
-    return next((i for i, s in enumerate(steps) if s.get("status") != StepStatus.PASS), 0)
+    return next((i for i, s in enumerate(steps) if effective_status(s) != StepStatus.PASS), 0)
 
 
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
@@ -643,6 +647,10 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     else:
         ctx["branch"] = "-"
         rn.emit(f"workdir: {base}")
+    # Engine-internal: the loop's steps, for a shell step's `fix_round.agent` name lookup (ADR 0097).
+    # A list is never persisted into the record (_persist_vars keeps scalars only) and wins over any
+    # same-named start variable set above.
+    ctx["_loop_steps"] = (spec.get("loops") or {}).get(loop_name, {}).get("steps") or []
     return ctx
 
 
@@ -712,7 +720,8 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     t0 = time.time()
     try:
         eff = with_default_repo(rn.spec, step)
-        res = _dispatch_step(rn.ctx, effective_step(rn.spec, eff), rn.emit)
+        eff = effective_step(rn.spec, eff)
+        res = _dispatch_step(rn.ctx, eff, rn.emit)
         dur = round(time.time() - t0, 2)
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).
@@ -722,6 +731,8 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             approval = approval.merged(res.get("approval"))
             _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
             return "waiting"
+        if (fixed := _gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
+            return fixed
         # Structured additional data from step results into the run record.
         for extra in STEP_RESULT_FIELDS:
             if extra in res:
@@ -953,6 +964,66 @@ def _grant_earlier_rejection(rn: _Run) -> None:
     rn.emit(_t("engine.gate_rejection_received", id=req.id, by=req.decided_by or "-"))
 
 
+def _gate_fix_rounds(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> str | None:
+    """Engine-driven gate-fix rounds (ADR 0097) for a failed gate that opts in; None if not applicable.
+
+    The gate's own record keeps its original failure (output never overwritten); each fix session
+    and gate re-run becomes an extra visible record (:mod:`fabrikant.steprecords`). Returns the
+    step outcome: ``pass``/``done`` if a re-run went green, else ``fail``."""
+    if res.get("ok", True) or gate_fix.parse_fix_round(step) is None or not gate_fix.applies(res):
+        return None
+    for extra in STEP_RESULT_FIELDS:
+        if extra in res:
+            step_record[extra] = res[extra]
+    _step_fail(rn, step, step_record, res, dur)
+
+    def start(name: str, step_type: str) -> None:
+        rn.emit(f"▶ {name} [{step_type}]")
+        rn.log.event("step_start", step_name=name, step_type=step_type)
+
+    def record(extra: ExtraRecord) -> None:
+        append_extra(step_record, extra)
+        usage = {"usage": extra.usage} if extra.usage else {}
+        rn.log.event(
+            "step_done",
+            step_name=extra.name,
+            step_type=extra.type,
+            status=extra.status,
+            duration_s=extra.duration_s,
+            **usage,
+        )
+        rn.emit(f"{'✔' if extra.status == StepStatus.PASS else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
+
+    hooks = gate_fix.RoundHooks(
+        start=start,
+        run_fix=lambda agent_step, prompt: _run_fix_session(
+            rn.ctx, effective_step(rn.spec, agent_step), prompt, rn.emit
+        ),
+        rerun=lambda gate_step: _dispatch_step(rn.ctx, gate_step, rn.emit),
+        record=record,
+    )
+    final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
+    if final is None or not final.get("ok", True):
+        return "fail"
+    return "done" if final.get("done") else "pass"
+
+
+def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
+    """One gate-fix agent session (ADR 0097): the agent step resolved like any dispatched step
+    (named/default connection, image context). The gate-fix prompt (gate output: untrusted data) goes
+    through no placeholder substitution; the builder step's effective ``extra_context`` and the run's
+    human decisions are appended."""
+    agent_step, failure = _with_connection(agent_step)
+    if failure is not None:
+        return failure
+    backend = agent_backend_name(agent_step)
+    if not backend:
+        return failed(_t("gate_fix.no_backend", agent=agent_step.get("name", "")), FailureKind.ENVIRONMENT)
+    prompt = with_human_decision(prompt + render_extra_context(ctx, agent_step, emit), ctx)
+    with sandbox.step_image_context(agent_step):
+        return _step_agent_backend(ctx, agent_step, emit, backend, prompt)
+
+
 def _copy_cancel_request_fields(project: str, run_id: str, record: dict) -> None:
     """Keep the cancel request audit fields from the stored record (ADR 0098): the running
     record in memory may not have seen the read-modify-write request of another process."""
@@ -993,7 +1064,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
     # A resumed run keeps the failures of the gate: false steps it ran before the pause (they are not run again).
-    any_failed = resuming and any(s.get("status") in _FAILED_STEP_STATUSES for s in record["steps"][:start_i])
+    any_failed = resuming and any(effective_status(s) in _FAILED_STEP_STATUSES for s in record["steps"][:start_i])
     for i, step in enumerate(loop["steps"], 1):
         if i <= start_i:
             continue
@@ -1398,12 +1469,19 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
     }
 
 
+def _with_connection(step: dict) -> tuple[dict, dict | None]:
+    """The step with its named/default connection applied (ADR 0052), or (step, environment failure)."""
+    try:
+        return connections.apply_to_step(step), None
+    except connections.InvalidConnection as e:
+        return step, failed(str(e), FailureKind.ENVIRONMENT)
+
+
 def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
     t = step["type"]
-    try:
-        step = connections.apply_to_step(step)  # named/default connection (ADR 0052)
-    except connections.InvalidConnection as e:
-        return failed(str(e), FailureKind.ENVIRONMENT)
+    step, failure = _with_connection(step)
+    if failure is not None:
+        return failure
     builtin = _builtin_handlers().get(t)
     if builtin is not None:
         with sandbox.step_image_context(step):  # the step's `image:` name for its executions (#163)

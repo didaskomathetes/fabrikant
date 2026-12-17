@@ -28,7 +28,7 @@ from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
 from ..memory import gateway as memory_gateway
 from ..memory import run_proposals as memory_proposals
-from ..runmodel import FailureKind
+from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
 from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
@@ -802,6 +802,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     return failed(
                         _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
                         FailureKind.TRANSIENT,
+                        status=StepStatus.TIMEOUT.value,
                         **err_extra,
                     )
                 last_txt = (last.get("text") or "").strip()
@@ -841,6 +842,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
                     kind,
+                    status=StepStatus.TIMEOUT.value,
                     **result_extra,
                 )
             if last["status"] != "done":

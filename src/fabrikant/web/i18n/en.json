@@ -584,6 +584,7 @@
   "flow.steps": "steps ▸",
   "flow.edit": "edit in graph",
   "flow.gate": "waits for a person",
+  "flow.fixRounds": "up to {n} fix round(s) on a failing check",
   "flow.panel.triggers": "Started by",
   "flow.panel.fedBy": "Fed by",
   "flow.panel.handsOn": "Hands on to",

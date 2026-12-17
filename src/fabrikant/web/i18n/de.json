@@ -584,6 +584,7 @@
   "flow.steps": "Steps ▸",
   "flow.edit": "im Graph bearbeiten",
   "flow.gate": "wartet auf einen Menschen",
+  "flow.fixRounds": "bis zu {n} Fix-Runde(n) bei rotem Check",
   "flow.panel.triggers": "Gestartet durch",
   "flow.panel.fedBy": "Gespeist von",
   "flow.panel.handsOn": "Übergibt an",
