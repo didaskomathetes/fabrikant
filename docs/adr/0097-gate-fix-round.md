@@ -1,7 +1,7 @@
 # ADR 0097: Bounded gate-fix round for lint/test gate failures in develop loops
 
-**Status:** Proposed (2026-12-17, #458; amended 2026-12-17: per-round commits exclude the builder's pending
-work, only a gate re-run decides the effective status, prompt-injection and worst-case time notes)
+**Status:** Proposed (2026-12-17, #458; amended 2026-12-17: per-round commits carry only the session
+delta, only a gate re-run decides the effective status, prompt-injection and worst-case time notes)
 **Relates to:** ADR 0035 (failure classification), ADR 0010 (dual-identity pipeline), ADR 0039
 (pr_review convergence), ADR 0054 (sandboxed steps), ADR 0047 (templates)
 
@@ -43,11 +43,14 @@ ADR reuses it for the lint/test gates of develop loops.
 
 2. **Per-round commits.** Each successful fix round commits its changes as its own commit
    `fix(gate): <gate> round N` in the worktree, so the PR history and the review tell them apart from
-   the builder's work. Before each fix session the engine snapshots the worktree's dirty paths (with
-   content fingerprints); after the session only the paths the session changed (new dirty paths or
-   changed fingerprints) are committed and reported as the round's changed files. The builder's
-   pending uncommitted work stays out of the round commit and changed-files record. The fix session
-   never pushes; the loop's `ship` step pushes.
+   the builder's work. Before each fix session the engine snapshots the worktree's dirty paths (their
+   content and content fingerprints); after the session only the paths the session changed (new dirty
+   paths or changed fingerprints) are committed and reported as the round's changed files. A path the
+   builder had already changed and the session changed again is split: the builder's pre-session
+   version of just that path is committed first with the builder's commit message (the loop's next
+   `git` commit step, else a conventional fallback), then the round commit carries only the session's
+   delta. Builder pending work on paths the session did not touch stays uncommitted and out of the
+   changed-files record. The fix session never pushes; the loop's `ship` step pushes.
 
 3. **Gate output → findings.** Free text. The gate's failing output (already capped by the shell
    step's `cap_output`) is handed to the fix session as **untrusted data** in a prompt that says so
@@ -86,8 +89,9 @@ ADR reuses it for the lint/test gates of develop loops.
   worktree survives a red gate, and the repair is visible in the run as its own step records.
 - Every user-visible message (emit lines, summaries, warnings) goes through the i18n catalog
   (`messages/en.py` and `de.py`).
-- The fix session never commits with the builder's message or pushes (the loop's `ship`/`git` step
-  does); each round commits as `fix(gate): <gate> round N`.
+- The fix session never pushes (the loop's `ship`/`git` step does); each round commits as
+  `fix(gate): <gate> round N`, and any builder pending work on the same path is committed separately
+  first with the builder's message.
 - The agent step's name is resolved from the loop's steps (passed via the engine's internal
   `ctx["_loop_steps"]`); a missing or malformed reference is skipped with a warning, never a crash.
 - The schema (`x-types: ["shell"]`) and the generated spec reference document `fix_round`; the

@@ -5,7 +5,7 @@ record "test · fix 1" (the agent session) and "test · retry 1" (the gate re-ru
 original "test" failure, each with its own status, output, summary, duration and usage.
 
 Revision ID: 0023
-Revises: 0021
+Revises: 0022
 Create Date: 2026-12-17
 """
 
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0023"
-down_revision = "0021"
+down_revision = "0022"
 branch_labels = None
 depends_on = None
 

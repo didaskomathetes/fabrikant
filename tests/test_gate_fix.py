@@ -128,9 +128,15 @@ def repo(tmp_path):
 
 
 def _log(repo):
-    import subprocess
-
     return subprocess.run(["git", "-C", str(repo), "log", "--format=%s"], capture_output=True, text=True).stdout
+
+
+def _show(repo, ref):
+    return subprocess.run(["git", "-C", str(repo), "show", ref], capture_output=True, text=True).stdout
+
+
+def _status(repo):
+    return subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout
 
 
 def _loop_ctx(repo):
@@ -215,11 +221,55 @@ def test_run_rounds_commits_only_the_session_paths(repo):
         ["git", "-C", str(repo), "show", "--format=", "--name-only", "HEAD"], capture_output=True, text=True
     ).stdout.splitlines()
     assert committed == ["fixed"]
-    status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout
+    status = _status(repo)
     assert "?? builder" in status and " M a" in status
     rec = h.records[0]
     assert "fixed" in rec.output and "builder" not in rec.output and _no_changes() not in rec.output
     assert rec.summary == t("gate_fix.committed", summary="fixed", n=1)
+
+
+def test_run_rounds_commits_only_the_session_delta_on_a_dirty_path(repo):
+    """ADR 0097 §2: a builder-dirty path changed by the session is split — builder version first
+    (builder's message), then the round commit with only the session's delta."""
+    (repo / "a").write_text("builder edit\n")
+
+    def fix(step, prompt):
+        (repo / "a").write_text("builder edit\nsession fix\n")
+        return {"ok": True, "summary": "fixed", "output": "done"}
+
+    ctx = _loop_ctx(repo)
+    ctx["run_id"] = "r1"
+    ctx["_loop_steps"] = [
+        *ctx["_loop_steps"],
+        {"name": "ship", "type": "git", "commit": {"message": "builder commit {run_id}"}},
+    ]
+    h = _Hooks([], [{"ok": True, "summary": "ok"}])
+    hooks = RoundHooks(start=h.hooks().start, run_fix=fix, rerun=h.hooks().rerun, record=h.records.append)
+    res = run_rounds(ctx, _GATE, _RED, _noop, hooks)
+    assert res["ok"] is True
+    assert _log(repo).splitlines() == ["fix(gate): test round 1", "builder commit r1", "init"]
+    assert _show(repo, "HEAD:a") == "builder edit\nsession fix\n"
+    assert _show(repo, "HEAD^:a") == "builder edit\n"
+    assert _status(repo) == ""
+    rec = h.records[0]
+    assert "a" in rec.output and rec.summary == t("gate_fix.committed", summary="fixed", n=1)
+
+
+def test_run_rounds_no_changes_keeps_builder_work_uncommitted(repo):
+    """ADR 0097 §2: a fix session that changed nothing is a no-op and leaves builder work untouched."""
+    (repo / "a").write_text("builder edit\n")
+
+    def fix(step, prompt):
+        return {"ok": True, "summary": "tried", "output": "nothing changed"}
+
+    h = _Hooks([], [{"ok": True, "summary": "ok"}])
+    hooks = RoundHooks(start=h.hooks().start, run_fix=fix, rerun=h.hooks().rerun, record=h.records.append)
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, _noop, hooks)
+    assert res["ok"] is True
+    assert _log(repo).splitlines() == ["init"]
+    rec = h.records[0]
+    assert t("gate_fix.no_changes") in rec.output and rec.summary == "tried"
+    assert " M a" in _status(repo)
 
 
 def _no_changes() -> str:

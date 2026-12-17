@@ -31,15 +31,16 @@ _STEPS = """\
 """
 
 
-def _spec(projects_dir, tmp_path, name: str, steps: str = _STEPS):
+def _spec(projects_dir, tmp_path, name: str, steps: str = _STEPS, project_extra: str = ""):
     root = tmp_path / f"root-{name}"
     root.mkdir()
     for args in (["init", "-q"], ["config", "user.email", "t@e"], ["config", "user.name", "t"]):
         subprocess.run(["git", "-C", str(root), *args], check=True)
     subprocess.run(["git", "-C", str(root), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
     body = "\n".join("    " + ln for ln in steps.splitlines())
+    project = f"extra_context:\n{project_extra}" if project_extra else ""
     (projects_dir / f"{name}.fabrikant.yaml").write_text(
-        f"name: {name}\nroot: {root}\nloops:\n  s:\n    steps:\n{body}\n"
+        f"name: {name}\nroot: {root}\n{project}loops:\n  s:\n    steps:\n{body}\n"
     )
     return root
 
@@ -144,6 +145,20 @@ def test_agent_step_without_backend_fails_the_fix_session(runs_dir, projects_dir
     rec = run_loop("gf_nobe", "s")
     fix = next(s for s in rec["steps"] if s["name"] == "test")[EXTRA_RECORDS_KEY][0]
     assert fix["failure_kind"] == "environment" and fix["status"] == "fail"
+
+
+def test_fix_session_gets_project_extra_context(runs_dir, projects_dir, tmp_path, fake_agent):
+    _spec(
+        projects_dir,
+        tmp_path,
+        "gf_project_ctx",
+        project_extra='  - {name: project_note, value: "project context body"}\n',
+    )
+    fake_agent["fixes"] = [_write_fix]
+    rec = run_loop("gf_project_ctx", "s")
+    assert rec["status"] == "pass"
+    prompt = fake_agent["sessions"][0][2]
+    assert "project context body" in prompt and "builder context body" in prompt
 
 
 def test_without_fix_round_the_gate_fails_without_extra_records(runs_dir, projects_dir, tmp_path, fake_agent):

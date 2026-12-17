@@ -7,7 +7,9 @@ step itself stays a plain shell step. Each round is two visible extra step recor
 
 - ``<gate> · fix N``: a fresh session of the builder agent step named by ``fix_round.agent`` in the
   same worktree, prompted with the executed gate command and its failing output (untrusted data).
-  Its changes are committed as ``fix(gate): <gate> round N`` (no push — the loop's ship step pushes).
+  Its changes are committed as ``fix(gate): <gate> round N`` (no push — the loop's ship step pushes);
+  pending builder work on a path the session changed is committed first so the round commit carries
+  only the session's delta.
 - ``<gate> · retry N``: the gate re-run.
 
 A green re-run passes the step; a re-run that fails with another class (environment, transient …)
@@ -19,12 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import stat
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..context import _cap, step_workdir
+from ..context import _cap, _substitute, step_workdir
 from ..failures import FailureKind, failed, from_result
 from ..i18n import t
 from ..steprecords import ExtraRecord
@@ -34,6 +38,7 @@ FIX_ROUND_KEY = "fix_round"  # shell step key (dict): opt-in gate-fix round (ADR
 DEFAULT_FIX_TIMEOUT_S = 1800  # fallback when neither fix_round.timeout nor the agent step name one
 AGENT_TYPE = "agent"  # step type of a fix-session record
 FIX_COMMIT_MESSAGE = "fix(gate): {gate} round {round}"  # Conventional Commit per successful fix round
+BUILDER_COMMIT_FALLBACK = "chore: builder work before {gate} fix"  # when no git step delivers the builder's message
 
 _GATE_FIX_TEMPLATE = (
     "You are the developer of this branch. A gate check failed. Fix the failing work in the\n"
@@ -55,11 +60,26 @@ class FixRound:
 
 
 @dataclass(frozen=True)
+class FileState:
+    """Content state of one worktree path: kind, bytes/mode or symlink target (``other`` = not splittable)."""
+
+    kind: str  # "file", "link", "missing" or "other"
+    content: bytes = b""
+    mode: int = 0
+    target: str = ""
+
+
+_RESTORABLE_KINDS = frozenset({"file", "link", "missing"})
+
+
+@dataclass(frozen=True)
 class WorktreeSnapshot:
-    """Dirty paths of a worktree and their content fingerprints before a fix session (ADR 0097 §2)."""
+    """Dirty paths of a worktree with fingerprints and pre-session content before a fix session (ADR 0097 §2)."""
 
     root: Path
     states: Mapping[str, str]
+    entries: Mapping[str, FileState] = field(default_factory=dict)
+    builder_paths: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -139,43 +159,131 @@ def _dirty_paths(ctx: dict, root: Path) -> list[str]:
     return sorted({p for out in (unstaged, staged, untracked) for p in out.splitlines() if p})
 
 
-def _fingerprint(root: Path, rel: str) -> str:
-    """Content fingerprint of one repo-relative path (survives edits of files already dirty before the session)."""
-    path = root / rel
+def _read_state(path: Path) -> tuple[str, FileState]:
+    """Fingerprint and content state of one path (``other`` for entries we cannot restore byte-for-byte)."""
     try:
         if path.is_symlink():
-            return f"link:{os.readlink(path)}"
+            target = os.readlink(path)
+            return f"link:{target}", FileState("link", target=target)
         if not path.exists():
-            return _MISSING_FINGERPRINT
+            return _MISSING_FINGERPRINT, FileState("missing")
         if path.is_dir():
-            return "dir"
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+            return "dir", FileState("other")
+        data = path.read_bytes()
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        return hashlib.sha256(data).hexdigest(), FileState("file", content=data, mode=mode)
     except OSError as e:
-        return f"error:{type(e).__name__}"
+        return f"error:{type(e).__name__}", FileState("other")
+
+
+def _fingerprint(root: Path, rel: str) -> str:
+    """Content fingerprint of one repo-relative path (survives edits of files already dirty before the session)."""
+    return _read_state(root / rel)[0]
+
+
+def _clear_path(path: Path) -> None:
+    """Remove a worktree entry (file, symlink or directory) if present."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _restore_state(root: Path, rel: str, state: FileState) -> None:
+    """Put a snapshotted file state back on disk (temporary, to split builder and session deltas)."""
+    path = root / rel
+    _clear_path(path)
+    if state.kind == "missing":
+        return
+    if state.kind == "link":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(state.target, path)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(state.content)
+    os.chmod(path, state.mode or 0o644)
+
+
+def _builder_paths(ctx: dict, root: Path) -> frozenset[str]:
+    """Paths whose worktree content differs from HEAD (incl. untracked): the builder's pending work."""
+    changed = _git(ctx, root, "diff", "--name-only", "HEAD", "--", ":/")
+    untracked = _git(ctx, root, "ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/")
+    return frozenset(p for out in (changed, untracked) for p in out.splitlines() if p)
 
 
 def snapshot_worktree(ctx: dict, step: dict) -> WorktreeSnapshot:
-    """Snapshot the worktree's dirty paths before a fix session (ADR 0097 §2)."""
+    """Snapshot the worktree's dirty paths and their content before a fix session (ADR 0097 §2)."""
     root = _repo_root(ctx, Path(step_workdir(ctx, step)))
-    return WorktreeSnapshot(root=root, states={p: _fingerprint(root, p) for p in _dirty_paths(ctx, root)})
+    states: dict[str, str] = {}
+    entries: dict[str, FileState] = {}
+    for rel in _dirty_paths(ctx, root):
+        fingerprint, state = _read_state(root / rel)
+        states[rel], entries[rel] = fingerprint, state
+    return WorktreeSnapshot(root=root, states=states, entries=entries, builder_paths=_builder_paths(ctx, root))
+
+
+def _builder_commit_message(ctx: Mapping[str, object], step: Mapping[str, object], gate: str) -> str:
+    """The builder's commit message: the loop's next git commit step, else a conventional fallback."""
+    steps = ctx.get("_loop_steps")
+    if isinstance(steps, list):
+        gate_name, gate_type = step.get("name"), step.get("type")
+        start = 0
+        for i, candidate in enumerate(steps):
+            if (
+                isinstance(candidate, Mapping)
+                and candidate.get("name") == gate_name
+                and candidate.get("type") == gate_type
+            ):
+                start = i + 1
+                break
+        for candidate in [*steps[start:], *steps[:start]]:
+            commit = candidate.get("commit") if isinstance(candidate, Mapping) else None
+            if isinstance(candidate, Mapping) and candidate.get("type") == "git" and isinstance(commit, Mapping):
+                message = commit.get("message")
+                if isinstance(message, str) and message.strip():
+                    return _substitute(message, ctx)
+    return BUILDER_COMMIT_FALLBACK.format(gate=gate)
 
 
 def commit_round(
     ctx: dict, step: dict, gate: str, round_no: int, before: WorktreeSnapshot | None = None
 ) -> tuple[list[str], bool]:
-    """Stage and commit only the paths a fix session changed in the gate's worktree; returns (changed, committed).
+    """Commit only the paths a fix session changed in the gate's worktree; returns (changed, committed).
 
-    ``before`` is the :func:`snapshot_worktree` taken before the session: paths dirty then (the builder's
-    pending work) are left alone unless the session changed their content. Without it, every dirty path
+    ``before`` is the :func:`snapshot_worktree` taken before the session: paths the session did not touch
+    (the builder's pending work) stay uncommitted. A path already dirty before the session whose content
+    the session changed is split: its pre-session version is committed first with the builder's commit
+    message, then the round commit carries only the session's delta. Without ``before``, every dirty path
     counts as changed. A session that changed nothing is a no-op (nothing to commit), never an error."""
     base = Path(step_workdir(ctx, step))
     root = before.root if before is not None else _repo_root(ctx, base)
     prior = before.states if before is not None else {}
-    current = {p: _fingerprint(root, p) for p in _dirty_paths(ctx, root)}
+    current: dict[str, str] = {}
+    current_entries: dict[str, FileState] = {}
+    for rel in _dirty_paths(ctx, root):
+        fingerprint, state = _read_state(root / rel)
+        current[rel], current_entries[rel] = fingerprint, state
     candidates = sorted(p for p, fp in current.items() if prior.get(p) != fp)
     if not candidates:
         return [], False
-    _git(ctx, root, "add", "--", *candidates)
+    if before is not None and before.builder_paths:
+        isolate = sorted(
+            p
+            for p in candidates
+            if p in before.builder_paths
+            and before.entries.get(p, FileState("other")).kind in _RESTORABLE_KINDS
+            and current_entries[p].kind in _RESTORABLE_KINDS
+        )
+        if isolate:
+            try:
+                for rel in isolate:
+                    _restore_state(root, rel, before.entries[rel])
+                _git(ctx, root, "add", "-A", "--", *isolate)
+                _git(ctx, root, "commit", "-m", _builder_commit_message(ctx, step, gate), "--", *isolate)
+            finally:
+                for rel in isolate:
+                    _restore_state(root, rel, current_entries[rel])
+    _git(ctx, root, "add", "-A", "--", *candidates)
     changed = [p for p in _git(ctx, root, "diff", "--cached", "--name-only", "--", *candidates).splitlines() if p]
     if not changed:
         return [], False
