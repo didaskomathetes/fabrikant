@@ -210,6 +210,27 @@ def test_bridge_failure_never_prints_the_raw_record(monkeypatch, capsys):
     assert "hunter2" not in err and logsetup.BRIDGE_ERROR_DIAGNOSTIC in err
 
 
+@pytest.mark.parametrize("fmt", ("json", "text"))
+@pytest.mark.parametrize("use_default_stderr", (False, True))
+def test_stream_handler_failure_never_prints_the_raw_record(root_restore, capsys, fmt, use_default_stderr):
+    """A malformed log call must not leak its message/args through logging.Handler.handleError."""
+    stream = None if use_default_stderr else io.StringIO()
+    handler = logsetup.configure_logging({logsetup.LOG_FORMAT_ENV: fmt}, stream=stream)
+    logger = logging.getLogger("fabrikant.malformed")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        logger.error("msg-secret %s %s", "arg-secret")
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+    err = capsys.readouterr().err
+    assert "msg-secret" not in err and "arg-secret" not in err
+    assert logsetup.STREAM_ERROR_DIAGNOSTIC in err
+    if stream is not None:
+        assert "msg-secret" not in stream.getvalue() and "arg-secret" not in stream.getvalue()
+
+
 def test_configure_logging_honors_explicit_default_level(root_restore):
     buf = io.StringIO()
     logsetup.configure_logging({}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)

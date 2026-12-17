@@ -39,6 +39,8 @@ TEXT_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 PROCESS_LOG_KIND = "process.log"
 #: Fixed diagnostic on a bridge failure: the raw record must never reach stderr (it may hold secrets).
 BRIDGE_ERROR_DIAGNOSTIC = "fabrikant: process-log pipeline failed; record dropped"
+#: Fixed diagnostic on a stream-handler failure: never print the raw record (it may hold secrets).
+STREAM_ERROR_DIAGNOSTIC = "fabrikant: process-log write failed; record dropped"
 #: Marker attribute on the handler installed here (idempotent re-configuration).
 _HANDLER_MARK = "_fabrikant_handler"
 
@@ -122,7 +124,18 @@ class RedactingTextFormatter(logging.Formatter):
         return redact_cached(super().format(record))
 
 
-class _StderrHandler(logging.StreamHandler):
+class _SafeStreamHandler(logging.StreamHandler):
+    """Stream handler whose failure path never falls back to :meth:`logging.Handler.handleError`.
+
+    The stdlib implementation dumps ``record.msg`` and ``record.args`` raw to stderr, bypassing the
+    redacting formatter; this handler emits a fixed diagnostic instead."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Report a formatting/write failure with a fixed diagnostic, never the raw (possibly secret) record."""
+        sys.stderr.write(STREAM_ERROR_DIAGNOSTIC + "\n")
+
+
+class _StderrHandler(_SafeStreamHandler):
     """Writes to whatever ``sys.stderr`` is at emit time (it may be swapped after configuration)."""
 
     def __init__(self) -> None:
@@ -154,7 +167,7 @@ def configure_logging(
     level_name = env.get(LOG_LEVEL_ENV, default_level).strip().upper() or default_level
     level = logging.getLevelNamesMapping().get(level_name, logging.INFO)
     fmt = env.get(LOG_FORMAT_ENV, FORMAT_JSON).strip().lower()
-    handler = logging.StreamHandler(stream) if stream is not None else _StderrHandler()
+    handler = _SafeStreamHandler(stream) if stream is not None else _StderrHandler()
     handler.setFormatter(RedactingTextFormatter(TEXT_FORMAT) if fmt == FORMAT_TEXT else JsonFormatter())
     bridge = PipelineBridgeHandler()
     root = logging.getLogger()
