@@ -451,7 +451,7 @@ def test_write_ops_reject_invalid_ids(store):
 
 
 def test_store_readers(store):
-    """get/get_record/load_records/load_all/loop_triggers/load_report des SQL-Stores."""
+    """get/get_record/load_records/load_all/loop_triggers/load_report of the SQL store."""
     store.create("p", "a", _rec(id="a", status="running", trigger="on_issue:#1", started="2026-01-01T00:00:00"))
     store.create("p", "b", _rec(id="b", status="pass", trigger="on_issue:#2"))
     store.create("q", "c", _rec(id="c", status="running", loop="other"))
