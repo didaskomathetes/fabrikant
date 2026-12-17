@@ -199,11 +199,11 @@ def _read_requests(path: Path, out: Harvest) -> list[Any]:
     return entries[:PROPOSALS_MAX]
 
 
-def harvest(workdir: str | os.PathLike[str]) -> Harvest:
-    """Take the requests file from the session (removing it): shape check and scans per entry. Malformed,
-    quarantined or secret-holding entries are dropped with their reason; nothing here fails the step."""
-    out = Harvest()
-    for i, entry in enumerate(_read_requests(memory_dir(workdir) / REQUESTS_FILE, out), start=1):
+def screen(entries: list[Any], out: Harvest | None = None) -> Harvest:
+    """Shape check and scans per entry (numbered from 1): malformed, secret-holding or quarantined entries are
+    dropped with their reason, the rest kept with their verdict."""
+    out = out or Harvest()
+    for i, entry in enumerate(entries, start=1):
         try:
             proposal = Proposal.parse(entry)
         except ProposalInvalid as e:
@@ -219,6 +219,13 @@ def harvest(workdir: str | os.PathLike[str]) -> Harvest:
             continue
         out.kept.append(scanned)
     return out
+
+
+def harvest(workdir: str | os.PathLike[str]) -> Harvest:
+    """Take the requests file from the session (removing it) and :func:`screen` its entries; nothing here fails
+    the step."""
+    out = Harvest()
+    return screen(_read_requests(memory_dir(workdir) / REQUESTS_FILE, out), out)
 
 
 def take(workdir: str, run_id: str, step: str, emit: Emit, store: RunMemoryStore | None = None) -> list[StoredProposal]:

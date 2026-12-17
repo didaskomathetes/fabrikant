@@ -115,24 +115,26 @@ def test_a_malformed_proposal_is_refused_with_the_reason(raw, message):
         run_proposals.Proposal.parse(raw)
 
 
-def test_harvest_scans_each_proposal(tmp_path):
-    secret = "ghp_" + "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8"
-    path = _requests_file(
-        tmp_path,
-        {
-            "requests": [
-                {"op": "create", "memory": CONTENT},
-                {"op": "create", "memory": {**CONTENT, "body": f"token {secret}"}},
-                {"op": "create", "memory": {**CONTENT, "body": INJECTION}},
-                {"op": "bogus"},
-            ]
-        },
+def test_screening_drops_secrets_injections_and_malformed_entries():
+    credential_shaped = "ghp_" + "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8"
+    taken = run_proposals.screen(
+        [
+            {"op": "create", "memory": CONTENT},
+            {"op": "create", "memory": {**CONTENT, "body": f"use {credential_shaped}"}},
+            {"op": "create", "memory": {**CONTENT, "body": INJECTION}},
+            {"op": "bogus"},
+        ]
     )
-    taken = run_proposals.harvest(tmp_path)
     assert [s.verdict for s in taken.kept] == ["clean"]
-    assert any("secret-looking" in p for p in taken.problems)
+    assert any("proposal 2" in p and "secret-looking" in p for p in taken.problems)
     assert any("quarantined by the injection scan (override_ignore)" in p for p in taken.problems)
     assert any("proposal 4 dropped" in p for p in taken.problems)
+
+
+def test_harvest_takes_the_file_and_removes_it(tmp_path):
+    path = _requests_file(tmp_path, {"requests": [{"op": "create", "memory": CONTENT}, {"op": "bogus"}]})
+    taken = run_proposals.harvest(tmp_path)
+    assert [s.verdict for s in taken.kept] == ["clean"] and "proposal 2 dropped" in taken.problems[0]
     assert not path.exists()
 
 
