@@ -1,8 +1,8 @@
-"""Retry-Ketten (ADR 0036): Store, Zustandsautomat, Policy, Trigger-Schlüssel,
-Cron-Validierung, Ketten-Updates, Versuche starten, UI-Aktionen.
+"""Retry chains (ADR 0036): store, state machine, policy, trigger keys,
+cron validation, chain updates, starting attempts, UI actions.
 
-Isoliert über ``ChainStore(path=tmp)``; ``config.STATE_DIR`` ist pro Test
-bereits isoliert (conftest).
+Isolated via ``ChainStore(path=tmp)``; ``config.STATE_DIR`` is already
+isolated per test (conftest).
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ PR_KEY = "pr:owner/repo#7"
 
 @pytest.fixture(autouse=True)
 def _clear_cron_cache():
-    """Cron-Intervall-Cache pro Test leeren (modul-global)."""
+    """Clear the cron interval cache per test (module-global)."""
     retry_chains._cron_interval_cache.clear()
     yield
     retry_chains._cron_interval_cache.clear()
@@ -69,13 +69,13 @@ def store(tmp_path):
 
 @pytest.fixture
 def fake_now(monkeypatch):
-    """``config.utcnow`` auf den festen ``NOW`` legen (Due-Checks deterministisch)."""
+    """Pin ``config.utcnow`` to the fixed ``NOW`` (deterministic due checks)."""
     monkeypatch.setattr(config, "utcnow", lambda: NOW)
     return NOW
 
 
 def _write_chain(store, project="p", loop="l", key=CRON_KEY, state=ChainState.PENDING, **fields):
-    """Kette mit voller Feld-Kontrolle in den Store schreiben (merge, nicht Replace)."""
+    """Write a chain with full field control into the store (merge, not replace)."""
     chain = RetryChain(
         project=project,
         loop=loop,
@@ -94,7 +94,7 @@ def _write_chain(store, project="p", loop="l", key=CRON_KEY, state=ChainState.PE
 
 
 def _spec(github="owner/repo", trigger_type="on_issue", loop_retry=None, project_retry=None):
-    """Minimal-Spec für Policy-/Trigger-Tests."""
+    """Minimal spec for policy/trigger tests."""
     loop = {"triggers": [{"type": trigger_type, "repo": github}]}
     if loop_retry is not None:
         loop["retry"] = loop_retry
@@ -104,7 +104,7 @@ def _spec(github="owner/repo", trigger_type="on_issue", loop_retry=None, project
     return spec
 
 
-# ---------------------------------------------------------------- Zustandsautomat
+# ---------------------------------------------------------------- State machine
 def test_chain_transitions_table():
     assert CHAIN_TRANSITIONS[ChainState.PENDING] == frozenset(
         {ChainState.EXHAUSTED, ChainState.RESOLVED, ChainState.DISMISSED}
@@ -174,7 +174,7 @@ def test_create_allowed_after_terminal(store, state):
 
 
 def test_create_exhausted_for_backfill(store):
-    """Bestandsabgleich: direkt ``exhausted`` anlegen (ohne fälligen Versuch)."""
+    """Backfill: create directly as ``exhausted`` (without a due attempt)."""
     chain = store.create(
         "p", "l", ISSUE_KEY, next_attempt_at=None, last_run_id="r9", now=NOW, state=ChainState.EXHAUSTED
     )
@@ -223,7 +223,7 @@ def test_claim_force_from_exhausted(store):
     _write_chain(store, state=ChainState.EXHAUSTED)
     assert store.claim("p", "l", CRON_KEY, "run1", NOW, force=True) is True
     chain = store.get("p", "l", CRON_KEY)
-    # In derselben Transaktion wieder pending — der Claim bleibt beim neuen Run.
+    # Back to pending in the same transaction — the claim stays with the new run.
     assert (chain.state, chain.claimed_run_id, chain.next_attempt_at) == (ChainState.PENDING, "run1", "")
 
 
@@ -309,7 +309,7 @@ def test_release_claim_by_owner(store):
 
 
 def test_release_claim_of_other_run_is_noop(store):
-    """Compare-and-Release: fremder Claim bleibt unangetastet."""
+    """Compare-and-release: a foreign claim stays untouched."""
     _write_chain(store, claimed_run_id="other", next_attempt_at=NOW.isoformat())
     assert store.release_claim("p", "l", CRON_KEY, "run1", NOW) is None
     assert store.get("p", "l", CRON_KEY).claimed_run_id == "other"
@@ -379,13 +379,13 @@ def test_get_missing_returns_none(store):
 
 
 def test_load_corrupt_file_raises(store):
-    store.root.write_text("{nicht json")
+    store.root.write_text("{not json")
     with pytest.raises(retry_chains.ChainStoreCorrupt):
         store._load()
 
 
 def test_corrupt_store_refuses_mutation(store):
-    """Ein abgeschnittener Store darf beim nächsten Schreiben nicht alle Ketten löschen."""
+    """A truncated store must not delete all chains on the next write."""
     store.root.write_text('{"p::l::cron:x": {"state": "pending"')
     with pytest.raises(retry_chains.ChainStoreCorrupt):
         store.create("p", "l", CRON_KEY, next_attempt_at=NOW, last_run_id="r0", now=NOW)
@@ -428,10 +428,10 @@ def test_policy_for_loop_max_zero_disables():
 
 
 def test_policy_for_tolerant_parse_of_bad_block():
-    # Defekte Blöcke sind Spec-Fehler (specs.py validiert); hier tolerant:
-    # kein Raise, sondern Policy mit Defaults (Fehler landen in `errs`, die
-    # `policy_for` verwirft).
-    spec = _spec(loop_retry={"max": "viel"})
+    # Broken blocks are spec errors (specs.py validates); tolerant here:
+    # no raise, but a policy with defaults (errors land in `errs`, which
+    # `policy_for` discards).
+    spec = _spec(loop_retry={"max": "lots"})
     policy = policy_for(spec, "l")
     assert policy is not None
     assert policy.max == 3  # Default
@@ -468,7 +468,7 @@ def test_trigger_key_manual_is_none():
 
 
 def test_trigger_key_uses_repo_of_matching_trigger_type():
-    """on_issue in Repo A, on_pr in Repo B: jeder Schlüssel trägt das Repo seines Triggers."""
+    """on_issue in repo A, on_pr in repo B: every key carries its trigger's repo."""
     spec = {
         "name": "p",
         "github": "owner/repo",
@@ -494,7 +494,7 @@ def test_cron_min_interval_zero_step_is_invalid():
 
 def test_trigger_key_repo_falls_back_to_github():
     spec = _spec(github="owner/repo")
-    spec["loops"]["l"]["triggers"] = [{"type": "on_issue"}]  # kein repo-Feld
+    spec["loops"]["l"]["triggers"] = [{"type": "on_issue"}]  # no repo field
     assert trigger_key(spec, "l", "on_issue:#9") == "issue:owner/repo#9"
 
 
@@ -512,14 +512,14 @@ def test_trigger_for_key_cron():
 
 
 def test_trigger_for_key_pr_per_update_uses_updated_at():
-    """`reconcile: updated`: Versuch trägt den beobachteten updated_at-Key, den der Scheduler prüft."""
+    """`reconcile: updated`: the attempt carries the observed updated_at key that the scheduler checks."""
     v = {"pr_head_sha": "abc123", "pr_updated_at": "2026-11-13T15:00:00Z"}
     assert _trigger_for_key(PR_KEY, v, per_update=True) == "on_pr:#7@u20261113T150000Z"
     assert _trigger_for_key(PR_KEY, {}, per_update=True) == "on_pr:#7"
 
 
 def test_trigger_for_key_pr_uses_head_sha():
-    """PR-Versuche tragen den aktuellen Head-SHA (ADR 0023) — Reconcile-Kompatibilität."""
+    """PR attempts carry the current head SHA (ADR 0023) — reconcile compatibility."""
     assert _trigger_for_key(PR_KEY, {"pr_head_sha": "abc123"}) == "on_pr:#7@abc123"
 
 
@@ -546,12 +546,12 @@ def test_cron_min_interval_invalid_is_none():
 
 
 def test_cron_min_interval_uses_shortest_gap_not_first():
-    """01:00→23:00 sind 22 h, aber 23:00→01:00 nur 2 h."""
+    """01:00→23:00 is 22 h, but 23:00→01:00 is only 2 h."""
     assert cron_min_interval("0 1,23 * * *") == timedelta(hours=2)
 
 
 def test_cron_min_interval_shortest_gap_across_months():
-    # 1. und 28. jedes Monats: kürzester Abstand 28.2.2028 → 1.3.2028 (Schaltjahr) = 2 Tage.
+    # 1st and 28th of each month: shortest gap 28 Feb 2028 → 1 Mar 2028 (leap year) = 2 days.
     assert cron_min_interval("0 0 1,28 * *") == timedelta(days=2)
 
 
@@ -560,7 +560,7 @@ def test_cron_min_interval_weekly():
 
 
 def test_cron_min_interval_single_tick_is_none():
-    assert cron_min_interval("0 0 29 2 *") is None  # nur der 29.2. im Fenster
+    assert cron_min_interval("0 0 29 2 *") is None  # only 29 Feb in the window
 
 
 def test_cron_min_interval_invalid_field_is_none():
@@ -570,7 +570,7 @@ def test_cron_min_interval_invalid_field_is_none():
 def test_cron_min_interval_cached():
     first = cron_min_interval("* * * * *")
     retry_chains._cron_interval_cache.clear()
-    # Nach Cache-Leeren wird neu berechnet — gleiches Ergebnis.
+    # After clearing the cache it is recomputed — same result.
     assert cron_min_interval("* * * * *") == first
 
 
@@ -597,7 +597,7 @@ def test_validate_retry_cron_backoff_below_interval_no_error():
 
 
 def test_validate_retry_cron_ignores_backoff_beyond_max():
-    """max: 1 nutzt nur den ersten Backoff-Wert; 2h (nie benutzt) ist kein Fehler."""
+    """max: 1 uses only the first backoff value; 2h (never used) is not an error."""
     policy = RetryPolicy(
         max=1, backoff=(timedelta(minutes=5), timedelta(hours=2)), on=frozenset({FailureKind.TRANSIENT})
     )
@@ -647,7 +647,7 @@ def _end(status="fail", kind=FailureKind.TRANSIENT, attempt=0, run_id="r1", retr
 
 
 def _attempt_run(status="fail", kind=FailureKind.TRANSIENT, attempt=1):
-    """Versuch r1, der den Claim einer pending-Kette hält."""
+    """Attempt r1, which holds the claim of a pending chain."""
     return _chain(ChainState.PENDING, claimed="r1"), _end(status, kind, attempt, retry_of="r0")
 
 
@@ -658,7 +658,7 @@ def test_decide_pass_resolves_pending():
 
 
 def test_decide_pass_resolves_even_while_other_attempt_claims():
-    """ADR 0036: ein pass desselben Schlüssels (auch manuell) löst die Kette."""
+    """ADR 0036: a pass of the same key (even a manual one) resolves the chain."""
     d = _decide_outcome(_chain(ChainState.PENDING, claimed="other"), _policy(), _end("pass"))
     assert (d.action, d.target) == (ChainAction.TRANSITION, ChainState.RESOLVED)
 
@@ -715,7 +715,7 @@ def test_decide_attempt_fail_out_of_on_exhausts():
 
 
 def test_decide_attempt_fail_without_policy_exhausts():
-    """Retry abgeschaltet, während die Kette lief: Kette endet, Claim wird frei."""
+    """Retry switched off while the chain was running: the chain ends, the claim is freed."""
     chain, run = _attempt_run()
     d = _decide_outcome(chain, None, run)
     assert (d.action, d.target) == (ChainAction.TRANSITION, ChainState.EXHAUSTED)
@@ -741,14 +741,14 @@ def test_decide_terminal_reopen_creates_fresh_chain():
 
 
 def test_decide_late_attempt_of_dismissed_chain_plans_nothing():
-    """Verwerfen während eines laufenden Versuchs: der Versuch plant nichts mehr."""
+    """Dismissing while an attempt is running: the attempt plans nothing more."""
     d = _decide_outcome(_chain(ChainState.DISMISSED, last="r0"), _policy(), _end(attempt=1, retry_of="r0"))
     assert d.action is ChainAction.NONE
-    assert d.in_chain is True  # Zustand dismissed → kein Alert
+    assert d.in_chain is True  # dismissed state → no alert
 
 
 def test_decide_foreign_fail_while_attempt_claims_is_none():
-    """Ein dritter Run (manuell/Webhook) darf den Claim eines laufenden Versuchs nicht freigeben."""
+    """A third run (manual/webhook) must not release the claim of a running attempt."""
     d = _decide_outcome(_chain(ChainState.PENDING, claimed="attempt"), _policy(), _end(run_id="manual"))
     assert d.action is ChainAction.NONE and d.in_chain is False
 
@@ -764,7 +764,7 @@ def test_decide_foreign_fail_reopens_exhausted_chain():
 
 
 def test_decide_foreign_non_retryable_fail_on_exhausted_is_not_in_chain():
-    """Sonst würde ein unabhängiger Fehlschlag als run_exhausted gemeldet."""
+    """Otherwise an unrelated failure would be reported as run_exhausted."""
     d = _decide_outcome(_chain(ChainState.EXHAUSTED), _policy(), _end(kind=FailureKind.OUTCOME, run_id="tick"))
     assert d.action is ChainAction.NONE and d.in_chain is False
 
@@ -780,7 +780,7 @@ def test_decide_retry_after_capped_by_max_wait():
         max=3, backoff=(timedelta(minutes=5),), on=frozenset({FailureKind.TRANSIENT}), max_wait=timedelta(hours=1)
     )
     d = _decide_outcome(None, policy, _end(retry_after=FINISHED + timedelta(hours=5)))
-    assert d.next_attempt_at == FINISHED + timedelta(hours=1)  # auf max_wait gekappt
+    assert d.next_attempt_at == FINISHED + timedelta(hours=1)  # capped at max_wait
 
 
 def test_run_end_from_record_clamps_attempt():
@@ -826,11 +826,11 @@ def test_on_run_finished_creates_chain_on_first_failure(store, monkeypatch):
 
 
 def test_on_run_finished_uses_record_trigger_key(store, monkeypatch):
-    """Spec-Änderung während des Runs (Cron-Ausdruck): die Kette wird über den
-    Record-Schlüssel gebucht, nicht über den neuen Spec-Schlüssel."""
+    """Spec change during the run (cron expression): the chain is booked
+    via the record key, not via the new spec key."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     spec = _spec(trigger_type="cron", loop_retry={"max": 3})
-    spec["loops"]["l"]["triggers"] = [{"type": "cron", "cron": "*/10 * * * *"}]  # geändert
+    spec["loops"]["l"]["triggers"] = [{"type": "cron", "cron": "*/10 * * * *"}]  # changed
     record = {
         "id": "r1",
         "project": "p",
@@ -849,8 +849,8 @@ def test_on_run_finished_uses_record_trigger_key(store, monkeypatch):
 
 
 def test_on_run_finished_safe_swallows_store_errors(store, monkeypatch):
-    """Volles Dateisystem: die Ketten-Buchhaltung darf nicht propagieren
-    (sonst würde das Alert des Runs übersprungen)."""
+    """Full filesystem: the chain bookkeeping must not propagate
+    (otherwise the run's alert would be skipped)."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
 
     def boom(chains):
@@ -862,9 +862,9 @@ def test_on_run_finished_safe_swallows_store_errors(store, monkeypatch):
 
 
 def test_on_run_finished_corrupt_store_is_reported(store, monkeypatch, capsys):
-    """Defekter Ketten-Store ist kein Konflikt: on_run_finished propagiert, _safe meldet ihn."""
+    """A corrupt chain store is not a conflict: on_run_finished propagates it, _safe reports it."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
-    store.root.write_text("{nicht json")
+    store.root.write_text("{not json")
     spec = _spec(loop_retry={"max": 3})
     with pytest.raises(retry_chains.ChainStoreCorrupt):
         retry_chains.on_run_finished(spec, "p", "l", _fail_record())
@@ -873,9 +873,9 @@ def test_on_run_finished_corrupt_store_is_reported(store, monkeypatch, capsys):
 
 
 def test_record_run_end_uses_given_projects(store, monkeypatch):
-    """Aufrufer mit vielen Runs (Reaper) reichen die einmal geladenen Specs durch."""
+    """Callers with many runs (reaper) pass the once-loaded specs through."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
-    monkeypatch.setattr(retry_chains, "load_projects", lambda: pytest.fail("Specs erneut geladen"))
+    monkeypatch.setattr(retry_chains, "load_projects", lambda: pytest.fail("specs reloaded"))
     info = retry_chains.record_run_end("p", _fail_record(), {"p": _spec(loop_retry={"max": 3})})
     assert info["in_chain"] is True
 
@@ -928,8 +928,8 @@ def test_on_run_finished_coerces_bad_attempt_to_zero(store, monkeypatch):
 
 
 def test_on_run_finished_conflict_retry_recovers(store, monkeypatch):
-    """Paralleler Zustandswechsel: erster Transition-Versuch schlägt fehl,
-    zweiter gelingt (neu entscheiden)."""
+    """Parallel state change: the first transition attempt fails,
+    the second succeeds (re-decide)."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     spec = _spec(loop_retry={"max": 3, "backoff": ["5m"]})
     _write_chain(store, key=ISSUE_KEY, state=ChainState.EXHAUSTED, last_run_id="r0")
@@ -948,17 +948,17 @@ def test_on_run_finished_conflict_retry_recovers(store, monkeypatch):
     def flaky_transition(*a, **kw):
         flaky_transition.calls = getattr(flaky_transition, "calls", 0) + 1
         if flaky_transition.calls == 1:
-            # Simuliere: Kette wurde parallel auf pending gesetzt → EXHAUSTED→PENDING
-            # wäre erlaubt, aber wir zwingen einen Konflikt, indem wir den Zustand
-            # zwischen Lesen und Schreiben drehen.
+            # Simulate: the chain was concurrently set to pending → EXHAUSTED→PENDING
+            # would be allowed, but we force a conflict by flipping the state
+            # between reading and writing.
             _write_chain(store, key=ISSUE_KEY, state=ChainState.PENDING, last_run_id="r0")
-            raise InvalidTransition("simulierter Konflikt")
+            raise InvalidTransition("simulated conflict")
         return real_transition(*a, **kw)
 
     monkeypatch.setattr(store, "transition", flaky_transition)
     info = on_run_finished(spec, "p", "l", record)
-    # Neu entschieden aus pending: der Run hält keinen Claim → fremder Run,
-    # die Kette plant unverändert weiter (Budget nicht zurückgesetzt).
+    # Re-decided from pending: the run holds no claim → foreign run,
+    # the chain keeps planning unchanged (budget not reset).
     assert flaky_transition.calls == 1
     assert info == {"in_chain": False}
     chain = store.get("p", "l", ISSUE_KEY)
@@ -968,7 +968,7 @@ def test_on_run_finished_conflict_retry_recovers(store, monkeypatch):
 # ---------------------------------------------------------------- Tri-State GitHub-Fetch
 @pytest.fixture
 def gh(monkeypatch):
-    """GitHub-API stubben; liefert die aufgerufenen URLs."""
+    """Stub the GitHub API; returns the called URLs."""
     calls = []
     state = {"response": {}, "token": "tok"}
 
@@ -1006,13 +1006,13 @@ def test_gh_get_pr_uses_pulls_endpoint(gh):
 
 @pytest.mark.parametrize("kind", ["issue", "pr"])
 def test_gh_get_closed_is_gone(gh, kind):
-    """Geschlossene Issues und gemergte/geschlossene PRs liefern 200 — gelten aber als weg."""
+    """Closed issues and merged/closed PRs answer 200 — but count as gone."""
     gh["response"] = {"number": 1, "state": "closed", "merged": kind == "pr"}
     assert _load("owner/repo", kind, "1") == (None, False)
 
 
 def test_gh_get_closed_pr_accepted_when_loop_fires_on_closed(gh):
-    """on_pr mit ``states: [closed]``: ein geschlossener PR ist der Trigger, nicht sein Ende."""
+    """on_pr with ``states: [closed]``: a closed PR is the trigger, not its end."""
     gh["response"] = {"number": 7, "state": "closed"}
     data, api_error = _load("owner/repo", "pr", "7", accept_closed=True)
     assert (data.number, api_error) == (7, False)
@@ -1065,7 +1065,7 @@ def test_gh_get_malformed_response_is_gone(gh):
 
 
 def test_attempt_vars_issue_uses_repo_from_key(monkeypatch):
-    """Das Repo kommt aus dem Ketten-Schlüssel (Trigger-repo), nicht aus spec.github."""
+    """The repo comes from the chain key (trigger repo), not from spec.github."""
     seen = []
 
     def fake_get(spec, repo, kind, num, accept_closed=False):
@@ -1122,7 +1122,7 @@ def test_attempt_vars_cron_is_empty():
     assert _attempt_vars(CRON_KEY) == ({}, False)
 
 
-# ---------------------------------------------------------------- on_run_finished: Claim-Besitz
+# ---------------------------------------------------------------- on_run_finished: claim ownership
 def _fail_record(run_id="r1", attempt=0, retry_of="", status="fail", kind="transient"):
     return {
         "id": run_id,
@@ -1141,7 +1141,7 @@ def test_on_run_finished_foreign_run_keeps_attempt_claim(store, monkeypatch):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     _write_chain(store, key=ISSUE_KEY, claimed_run_id="attempt", last_run_id="r0", next_attempt_at=NOW.isoformat())
     info = on_run_finished(_spec(loop_retry={"max": 3}), "p", "l", _fail_record("manual"))
-    assert info == {"in_chain": False}  # klassisches run_failed
+    assert info == {"in_chain": False}  # classic run_failed
     chain = store.get("p", "l", ISSUE_KEY)
     assert (chain.claimed_run_id, chain.last_run_id) == ("attempt", "r0")
 
@@ -1191,7 +1191,7 @@ def test_record_run_end_unknown_project(monkeypatch):
     assert record_run_end("p", _fail_record()) == {"in_chain": False}
 
 
-# ---------------------------------------------------------------- UI-Aktionen
+# ---------------------------------------------------------------- UI actions
 def test_dismiss_chain_from_pending(store, monkeypatch):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     _write_chain(store, next_attempt_at=NOW.isoformat())
@@ -1222,8 +1222,8 @@ def test_dismiss_chain_terminal_returns_none(store, monkeypatch):
 
 @pytest.fixture
 def manual_env(store, monkeypatch, fake_now, runs_dir):
-    """retry_now mit abgefangenem Vorrang-Worker: ``spawned`` sammelt die
-    Aufrufe, ``run(claim)`` führt den Versuch aus."""
+    """retry_now with an intercepted priority worker: ``spawned`` collects the
+    calls, ``run(claim)`` executes the attempt."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})
     spawned = []
@@ -1241,15 +1241,15 @@ def test_retry_now_from_exhausted_keeps_claim(manual_env):
     _write_chain(store, state=ChainState.EXHAUSTED, last_run_id="r0")
     run_id = retry_now("p", "l", CRON_KEY, actor="x")
     assert run_id is not None
-    # Kette ist wieder pending (volles Budget); der neue Run hält den Claim.
+    # Chain is pending again (full budget); the new run holds the claim.
     chain = store.get("p", "l", CRON_KEY)
     assert (chain.state, chain.next_attempt_at, chain.claimed_run_id) == (ChainState.PENDING, "", run_id)
     assert len(manual_env["spawned"]) == 1
 
 
 def test_retry_now_queues_with_priority_claim_on_trigger(manual_env):
-    """Kein nicht-blockierender Claim: der Vorrang-Worker wartet auf den Slot
-    (ADR 0015) — mit dem Issue-Bezug aus dem Schlüssel für die Dedup."""
+    """No non-blocking claim: the priority worker waits for the slot
+    (ADR 0015) — with the issue reference from the key for dedup."""
     _write_chain(manual_env["store"], key=ISSUE_KEY, state=ChainState.EXHAUSTED, last_run_id="r0")
     retry_now("p", "l", ISSUE_KEY)
     assert manual_env["spawned"][0][0] == {"issue_number": 42}
@@ -1265,7 +1265,7 @@ def test_retry_now_runs_attempt_zero(manual_env):
 
 
 def test_retry_now_passes_actor_to_run(manual_env):
-    """Der Auslöser landet als Name in ``started_by`` (Audit, ADR 0030)."""
+    """The actor lands as a name in ``started_by`` (audit, ADR 0030)."""
     _write_chain(manual_env["store"], state=ChainState.EXHAUSTED, last_run_id="r0")
     retry_now("p", "l", CRON_KEY, actor="alice")
     manual_env["run"]()
@@ -1273,13 +1273,13 @@ def test_retry_now_passes_actor_to_run(manual_env):
 
 
 def test_retry_now_cannot_start_shelves_chain_and_records_error(manual_env, monkeypatch):
-    """Start scheitert (z. B. Loop gelöscht): Kette wieder exhausted, und die
-    gemeldete Run-Id zeigt auf einen error-Record mit dem Grund."""
+    """Start fails (e.g. loop deleted): chain back to exhausted, and the
+    reported run id points to an error record with the reason."""
     from fabrikant.failures import SetupError
     from fabrikant.runs import get_run
 
     def boom(*a, **k):
-        raise SetupError("Loop unbekannt: l")
+        raise SetupError("Unknown loop: l")
 
     monkeypatch.setattr("fabrikant.engine.run_loop", boom)
     store = manual_env["store"]
@@ -1289,7 +1289,7 @@ def test_retry_now_cannot_start_shelves_chain_and_records_error(manual_env, monk
     chain = store.get("p", "l", CRON_KEY)
     assert (chain.state, chain.claimed_run_id, chain.last_run_id) == (ChainState.EXHAUSTED, "", "r0")
     rec = get_run(run_id, "p")
-    assert rec["status"] == "error" and "Loop unbekannt" in rec["error"]
+    assert rec["status"] == "error" and "Unknown loop" in rec["error"]
     assert (rec["started_by"], rec["retry_of"], rec["trigger_key"]) == ("alice", "r0", CRON_KEY)
 
 
@@ -1317,7 +1317,7 @@ def test_retry_now_worker_start_failure(manual_env, monkeypatch):
 
 def test_retry_now_disabled_loop_raises(store, monkeypatch):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
-    monkeypatch.setattr(pause, "manual_block_reason", lambda p, loop: "deaktiviert")
+    monkeypatch.setattr(pause, "manual_block_reason", lambda p, loop: "disabled")
     _write_chain(store, state=ChainState.EXHAUSTED)
     with pytest.raises(RetryBlocked):
         retry_now("p", "l", CRON_KEY)
@@ -1343,7 +1343,7 @@ def _write_run(runs_dir, rec):
 def test_release_stale_claims_frees_inactive(store, monkeypatch, runs_dir, fake_now):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     _write_chain(store, claimed_run_id="r1", last_run_id="r0", next_attempt_at=NOW.isoformat())
-    # Run r1 existiert nicht → nicht aktiv → Claim wird freigegeben.
+    # Run r1 does not exist → not active → claim is released.
     freed = release_stale_claims()
     assert freed == 1
     chain = store.get("p", "l", CRON_KEY)
@@ -1351,9 +1351,9 @@ def test_release_stale_claims_frees_inactive(store, monkeypatch, runs_dir, fake_
 
 
 def test_release_stale_claims_forced_claim_goes_exhausted(store, monkeypatch, runs_dir, fake_now):
-    """jetzt erneut + Neustart, bevor der Versuch einen Record schreibt: die
-    Kette darf nicht pending ohne Fälligkeitszeit hängen bleiben (Cron-Loop
-    tot) — zurück nach exhausted."""
+    """retry now again + restart before the attempt writes a record: the
+    chain must not stay pending without a due time (cron loop
+    dead) — back to exhausted."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     _write_chain(store, claimed_run_id="r1", last_run_id="r0", next_attempt_at="")
     freed = release_stale_claims()
@@ -1363,7 +1363,7 @@ def test_release_stale_claims_forced_claim_goes_exhausted(store, monkeypatch, ru
 
 
 def test_release_stale_claims_records_finished_run(store, monkeypatch, runs_dir, fake_now):
-    """Run beendet, Kette aber nie aktualisiert (z. B. Absturz): Ende nachtragen."""
+    """Run finished but the chain was never updated (e.g. crash): record the end."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})
     _write_chain(store, key=ISSUE_KEY, claimed_run_id="r1", last_run_id="r0")
@@ -1395,12 +1395,12 @@ def test_release_stale_claims_ignores_unclaimed(store, monkeypatch, fake_now):
 
 
 def test_reaper_interrupted_run_opens_chain(store, monkeypatch, runs_dir, fake_now):
-    """Neustart während Run 0: der Reaper eröffnet die Kette (on: [interrupted])."""
+    """Restart during run 0: the reaper opens the chain (on: [interrupted])."""
     from fabrikant import runs
 
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})
-    monkeypatch.setattr(specs, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})  # Reaper lädt einmal
+    monkeypatch.setattr(specs, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})  # reaper loads once
     _write_run(runs_dir, {"id": "r1", "status": "running", "trigger": "on_issue:#42"})
     assert runs.reap_orphaned_runs() == ["r1"]
     chain = store.get("p", "l", ISSUE_KEY)
@@ -1408,12 +1408,12 @@ def test_reaper_interrupted_run_opens_chain(store, monkeypatch, runs_dir, fake_n
 
 
 def test_reaper_interrupted_attempt_consumes_budget(store, monkeypatch, runs_dir, fake_now):
-    """Neustart während Versuch n: Versuch verbraucht, nächster nach Backoff, last_run_id rückt vor."""
+    """Restart during attempt n: the attempt is consumed, the next one after backoff, last_run_id advances."""
     from fabrikant import runs
 
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})
-    monkeypatch.setattr(specs, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})  # Reaper lädt einmal
+    monkeypatch.setattr(specs, "load_projects", lambda: {"p": _spec(loop_retry={"max": 3})})  # reaper loads once
     _write_chain(store, key=ISSUE_KEY, claimed_run_id="r2", last_run_id="r1", next_attempt_at=NOW.isoformat())
     _write_run(runs_dir, {"id": "r2", "status": "running", "trigger": "on_issue:#42", "attempt": 1, "retry_of": "r1"})
     runs.reap_orphaned_runs()
@@ -1423,7 +1423,7 @@ def test_reaper_interrupted_attempt_consumes_budget(store, monkeypatch, runs_dir
 
 
 def test_reaper_loads_specs_once(store, monkeypatch, runs_dir, fake_now):
-    """Mehrere verwaiste Runs: die Specs werden einmal geladen, nicht je Run."""
+    """Several orphaned runs: the specs are loaded once, not per run."""
     from fabrikant import runs
 
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
@@ -1439,7 +1439,7 @@ def test_reaper_loads_specs_once(store, monkeypatch, runs_dir, fake_now):
 # ---------------------------------------------------------------- start_due_attempts
 @pytest.fixture
 def due_env(store, monkeypatch, fake_now):
-    """Store, Pool und Projekt-Spec für start_due_attempts."""
+    """Store, pool and project spec for start_due_attempts."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     submitted = []
     monkeypatch.setattr("fabrikant.engine._get_run_pool", lambda: _FakePool(submitted))
@@ -1481,7 +1481,7 @@ def test_attempt_dismisses_gone_trigger(due_env, monkeypatch):
 
 
 def test_start_due_attempts_makes_no_github_calls(due_env, monkeypatch):
-    """Der Scheduler-Tick (2 s) blockiert nicht auf GitHub — der Abruf läuft im Worker."""
+    """The scheduler tick (2 s) does not block on GitHub — the fetch runs in the worker."""
     fetches = []
     monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: fetches.append(key) or ({}, False))
     _write_chain(due_env["store"], key=ISSUE_KEY, next_attempt_at=_PAST)
@@ -1491,7 +1491,7 @@ def test_start_due_attempts_makes_no_github_calls(due_env, monkeypatch):
 
 def test_start_due_attempts_uses_given_projects(due_env, monkeypatch):
     def no_load():
-        raise AssertionError("load_projects darf nicht erneut laufen")
+        raise AssertionError("load_projects must not run again")
 
     monkeypatch.setattr(retry_chains, "load_projects", no_load)
     _write_chain(due_env["store"], next_attempt_at=_PAST)
@@ -1508,8 +1508,8 @@ def test_start_due_attempts_passes_accept_closed(due_env):
 
 
 def test_attempt_keeps_pending_on_api_error(due_env, monkeypatch):
-    """Transienter API-Fehler: Kette bleibt pending, aber um ATTEMPT_START_DEFER
-    verschoben — kein Claim-Sturm (GitHub-GET) alle 2 s."""
+    """Transient API error: the chain stays pending but is deferred by ATTEMPT_START_DEFER
+    — no claim storm (GitHub GET) every 2 s."""
     store = due_env["store"]
     monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, True))
     _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
@@ -1518,12 +1518,12 @@ def test_attempt_keeps_pending_on_api_error(due_env, monkeypatch):
     chain = store.get("p", "l", ISSUE_KEY)
     assert chain.state is ChainState.PENDING
     assert chain.next_attempt_at == (NOW + retry_chains.ATTEMPT_START_DEFER).isoformat()
-    assert start_due_attempts() == []  # nächster Tick: nicht fällig
+    assert start_due_attempts() == []  # next tick: not due
 
 
 def test_start_due_attempts_exhausts_when_retry_disabled(due_env):
     store = due_env["store"]
-    due_env["projects"]["p"] = _spec()  # retry-Block entfernt
+    due_env["projects"]["p"] = _spec()  # retry block removed
     _write_chain(store, next_attempt_at=_PAST)
     assert start_due_attempts() == []
     chain = store.get("p", "l", CRON_KEY)
@@ -1533,7 +1533,7 @@ def test_start_due_attempts_exhausts_when_retry_disabled(due_env):
 def test_start_due_attempts_dismisses_when_loop_gone(due_env):
     store = due_env["store"]
     spec = _spec(loop_retry={"max": 3})
-    spec["loops"] = {"other": spec["loops"]["l"]}  # Loop "l" entfernt
+    spec["loops"] = {"other": spec["loops"]["l"]}  # loop "l" removed
     due_env["projects"]["p"] = spec
     _write_chain(store, next_attempt_at=_PAST)
     assert start_due_attempts() == []
@@ -1541,8 +1541,8 @@ def test_start_due_attempts_dismisses_when_loop_gone(due_env):
 
 
 def test_start_due_attempts_keeps_pending_when_project_missing(due_env):
-    """Fehlendes Projekt (Spec z. B. gerade defekt): Kette bleibt pending,
-    kein Dismiss — der nächste Tick probiert es erneut."""
+    """Missing project (spec currently broken, say): the chain stays pending,
+    no dismiss — the next tick tries again."""
     store = due_env["store"]
     due_env["projects"].clear()
     _write_chain(store, next_attempt_at=_PAST)
@@ -1552,7 +1552,7 @@ def test_start_due_attempts_keeps_pending_when_project_missing(due_env):
 
 def test_start_due_attempts_keeps_pending_when_spec_broken(due_env):
     store = due_env["store"]
-    due_env["projects"]["p"] = {"name": "p", "_error": "defekt"}
+    due_env["projects"]["p"] = {"name": "p", "_error": "broken"}
     _write_chain(store, next_attempt_at=_PAST)
     assert start_due_attempts() == []
     assert store.get("p", "l", CRON_KEY).state is ChainState.PENDING
@@ -1588,8 +1588,8 @@ def test_start_due_attempts_fetches_github_once(due_env, monkeypatch):
 
 
 def test_start_due_attempts_pr_trigger_has_head_sha(due_env, monkeypatch):
-    """PR-Retry auf dem neuen Head: Trigger trägt den SHA (ADR 0023) — sonst
-    würde das Reconcile einen zweiten Run auslösen."""
+    """PR retry on the new head: the trigger carries the SHA (ADR 0023) — otherwise
+    reconcile would spawn a second run."""
     store = due_env["store"]
     runs = []
     monkeypatch.setattr(
@@ -1612,8 +1612,8 @@ def test_start_due_attempts_pr_trigger_has_head_sha(due_env, monkeypatch):
     ],
 )
 def test_start_due_attempts_pr_trigger_keeps_run_key_form(due_env, monkeypatch, last_trigger, expected):
-    """Retry eines `reconcile: updated`-Runs trägt den aktuellen updated_at-Key (den der Scheduler
-    über loop_run_triggers prüft), nicht den Head-SHA — sonst feuert der nächste Poll doppelt."""
+    """A retry of a `reconcile: updated` run carries the current updated_at key (which the scheduler
+    checks via loop_run_triggers), not the head SHA — otherwise the next poll fires twice."""
     store = due_env["store"]
     runs = []
     v = {"pr_number": 7, "pr_head_sha": "abc123", "pr_updated_at": "2026-11-13T15:00:00Z"}
@@ -1629,7 +1629,7 @@ def test_start_due_attempts_pr_trigger_keeps_run_key_form(due_env, monkeypatch, 
 
 
 def test_attempt_without_slot_is_deferred(due_env, monkeypatch):
-    """Kein Slot: Claim frei, aber next_attempt_at verschoben — kein Claim-Sturm alle 2 s."""
+    """No slot: claim freed but next_attempt_at deferred — no claim storm every 2 s."""
     store = due_env["store"]
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: None)
     _write_chain(store, next_attempt_at=_PAST)
@@ -1638,7 +1638,7 @@ def test_attempt_without_slot_is_deferred(due_env, monkeypatch):
     chain = store.get("p", "l", CRON_KEY)
     assert chain.claimed_run_id == ""
     assert chain.next_attempt_at == (NOW + retry_chains.ATTEMPT_START_DEFER).isoformat()
-    assert start_due_attempts() == []  # nächster Tick: nicht fällig
+    assert start_due_attempts() == []  # next tick: not due
 
 
 def test_attempt_paused_after_queueing_is_deferred(due_env, monkeypatch):
@@ -1669,9 +1669,9 @@ def test_attempt_run_loop_error_releases_claim(due_env, monkeypatch):
 
 
 def test_attempt_crash_after_record_consumes_budget(due_env, monkeypatch, runs_dir):
-    """run_loop scheitert nach dem Anlegen des Records (z. B. _persist):
-    Record wird error, der Versuch zählt — sonst liefe ein dauerhafter
-    Absturz endlos jede Minute."""
+    """run_loop fails after creating the record (e.g. _persist):
+    record becomes error, the attempt counts — otherwise a permanent
+    crash would loop every minute endlessly."""
     from fabrikant.runs import get_run
 
     store = due_env["store"]
@@ -1689,12 +1689,12 @@ def test_attempt_crash_after_record_consumes_budget(due_env, monkeypatch, runs_d
     rec = get_run(run_id, "p")
     assert (rec["status"], rec["error"]) == ("error", "disk full")
     chain = store.get("p", "l", CRON_KEY)
-    assert (chain.claimed_run_id, chain.last_run_id) == ("", run_id)  # Versuch verbucht
+    assert (chain.claimed_run_id, chain.last_run_id) == ("", run_id)  # attempt booked
 
 
 def test_attempt_record_carries_chain_key(due_env, monkeypatch):
-    """Der Versuch meldet sich bei der Kette, deren Claim er hält — auch wenn
-    sich der Cron-Ausdruck seitdem geändert hat."""
+    """The attempt reports to the chain whose claim it holds — even if
+    the cron expression has changed since."""
     store = due_env["store"]
     runs = []
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
@@ -1706,8 +1706,8 @@ def test_attempt_record_carries_chain_key(due_env, monkeypatch):
 
 
 def test_attempt_stops_when_claim_cleared(due_env, monkeypatch):
-    """Verwerfen zwischen Claim und Start: der Versuch darf nicht starten
-    (die Kette ist bereits beendet)."""
+    """Dismissing between claim and start: the attempt must not start
+    (the chain is already finished)."""
     store = due_env["store"]
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
     runs = []
@@ -1727,9 +1727,9 @@ def test_start_due_attempts_skips_not_due(due_env):
 
 
 def test_due_attempts_survive_restart(due_env, runs_dir):
-    """Neustart (analog `requeue_queued_runs`): Ketten, die vor dem Neustart fällig
-    wurden, startet der erste Tick — überfällige sofort, Versuchszahl aus dem letzten
-    Run abgeleitet (ADR 0036, Entscheidung 5)."""
+    """Restart (analogous to `requeue_queued_runs`): chains that became due before the restart
+    are started by the first tick — overdue ones immediately, the attempt number derived
+    from the last run (ADR 0036, decision 5)."""
     from fabrikant import runs
 
     store = due_env["store"]
@@ -1745,8 +1745,8 @@ def test_due_attempts_survive_restart(due_env, runs_dir):
         },
     )
     _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST, last_run_id="r1")
-    # Neustart: verwaiste Runs reppen (keine), veraltete Claims freigeben (keine),
-    # erster Scheduler-Tick startet fällige Versuche.
+    # Restart: reap orphaned runs (none), release stale claims (none),
+    # first scheduler tick starts due attempts.
     assert runs.reap_orphaned_runs() == []
     started = start_due_attempts(due_env["projects"])
     assert len(started) == 1
@@ -1754,9 +1754,9 @@ def test_due_attempts_survive_restart(due_env, runs_dir):
     assert (chain.state, chain.claimed_run_id, chain.last_run_id) == (ChainState.PENDING, started[0], "r1")
 
 
-# ---------------------------------------------------------------- Bestandsabgleich
+# ---------------------------------------------------------------- Backfill
 def _mk_backfill(runs_dir, store, spec=None):
-    """Runs schreiben + `backfill_chains` gegen die feste Zeit `NOW` aufrufen."""
+    """Write runs + call `backfill_chains` against the fixed time `NOW`."""
     spec = spec or _spec(loop_retry={"max": 3})
 
     def run(run_id, num, kind=None, status="fail", started="2026-01-01T00:00:00+00:00", finished=None, **extra):
@@ -1780,7 +1780,7 @@ def test_backfill_retryable_last_run_is_pending(runs_dir, store, kind):
     assert backfill() == BackfillSummary(pending=1)
     chain = store.get("p", "l", ISSUE_KEY)
     assert (chain.state, chain.last_run_id) == (ChainState.PENDING, "r1")
-    # Run ist lange zu Ende → 5m-Backoff abgelaufen → ab sofort fällig.
+    # Run finished long ago → 5m backoff elapsed → due from now on.
     assert chain.next_attempt_at == NOW.isoformat()
 
 
@@ -1808,9 +1808,9 @@ def test_backfill_respects_backoff_for_recent_run(runs_dir, store):
     ],
 )
 def test_backfill_checks_kind_against_policy_on(runs_dir, store, on, kind, state):
-    """Klasse des letzten Runs wird gegen `on` der Policy des Loops geprüft,
-    nicht gegen die globalen Retry-Klassen — ein `on`-Subset wird im Abgleich
-    nicht aufgeweitet."""
+    """The last run's class is checked against the loop policy's `on`,
+    not against the global retry classes — an `on` subset is not widened
+    in the backfill."""
     run, backfill = _mk_backfill(runs_dir, store, spec=_spec(loop_retry={"max": 3, "on": on}))
     run("r1", 42, kind=kind, finished="2026-01-01T00:10:00+00:00")
     summary = backfill()
@@ -1821,14 +1821,14 @@ def test_backfill_checks_kind_against_policy_on(runs_dir, store, on, kind, state
 
 
 def test_backfill_caps_retry_after_at_max_wait(runs_dir, store):
-    """Ein gemeldetes `retry_after` des letzten Runs bestimmt die Fälligkeit,
-    auf `max_wait` gekappt (gleiche Semantik wie im laufenden Retry)."""
+    """A reported `retry_after` of the last run determines the due time,
+    capped at `max_wait` (same semantics as in a live retry)."""
     run, backfill = _mk_backfill(runs_dir, store, spec=_spec(loop_retry={"max": 3, "max_wait": "2h"}))
     finished = NOW - timedelta(hours=1)
     run("r1", 42, kind="transient", finished=finished.isoformat(), retry_after=(NOW + timedelta(hours=5)).isoformat())
     backfill()
     chain = store.get("p", "l", ISSUE_KEY)
-    # retry_after = finished + 5h, max_wait = 2h → fällig um finished + 2h.
+    # retry_after = finished + 5h, max_wait = 2h → due at finished + 2h.
     assert chain.next_attempt_at == (NOW + timedelta(hours=1)).isoformat()
 
 
@@ -1842,7 +1842,7 @@ def test_backfill_non_retryable_last_run_is_exhausted(runs_dir, store, kind):
 
 
 def test_backfill_run_without_kind_is_exhausted(runs_dir, store):
-    """Altbestand ohne `failure_kind` → nie automatisch wiederholt, abgelegt."""
+    """Legacy data without `failure_kind` → never retried automatically, filed away."""
     run, backfill = _mk_backfill(runs_dir, store)
     run("r1", 42)
     backfill()
@@ -1850,7 +1850,7 @@ def test_backfill_run_without_kind_is_exhausted(runs_dir, store):
 
 
 def test_backfill_uses_kind_of_last_run(runs_dir, store):
-    """Klasse des letzten (neuesten) Runs bestimmt den Kette-Zustand."""
+    """The last (newest) run's class determines the chain state."""
     run, backfill = _mk_backfill(runs_dir, store)
     run("r1", 42, kind="interrupted", started="2026-01-01T00:00:00+00:00")
     run("r2", 42, kind="environment", started="2026-01-01T01:00:00+00:00")
@@ -1890,7 +1890,7 @@ def test_backfill_skips_loop_without_retry(runs_dir, store):
 
 
 def test_backfill_skips_trigger_without_key(runs_dir, store):
-    """Trigger ohne kanonischen Schlüssel (manual) → keine Kette, nicht einmal übersprungen."""
+    """Trigger without a canonical key (manual) → no chain, not even skipped."""
     run, backfill = _mk_backfill(runs_dir, store)
     _write_run(
         runs_dir,
@@ -1918,12 +1918,12 @@ def test_backfill_skips_error_spec(runs_dir, store):
             "started": "2026-01-01T00:00:00+00:00",
         },
     )
-    assert backfill_chains(projects={"p": {"_error": "kaputt"}}, store=store, now=NOW) == BackfillSummary()
+    assert backfill_chains(projects={"p": {"_error": "broken"}}, store=store, now=NOW) == BackfillSummary()
     assert store.all() == []
 
 
 def test_backfill_pending_chain_starts_with_scheduler(due_env, runs_dir):
-    """End-to-End: Abgleich legt fällige Kette an, der erste Tick startet den Versuch."""
+    """End-to-end: the backfill creates a due chain, the first tick starts the attempt."""
     store = due_env["store"]
     _write_run(
         runs_dir,
@@ -1942,14 +1942,14 @@ def test_backfill_pending_chain_starts_with_scheduler(due_env, runs_dir):
 
 
 def test_backfill_multiple_old_runs_get_full_budget(due_env, runs_dir, monkeypatch):
-    """Mehrere gescheiterte Altruns (``attempt`` 0 bzw. fehlend) zählen nicht gegen
-    das Budget: eine Kette mit dem letzten Run als ``last_run_id``, und der erste
-    Versuch des ersten Ticks ist Versuch 1 — volles Budget von ``max``."""
+    """Several failed legacy runs (``attempt`` 0 or missing) do not count against
+    the budget: one chain with the last run as ``last_run_id``, and the first
+    attempt of the first tick is attempt 1 — the full ``max`` budget."""
     from fabrikant.runs import get_run
 
     store = due_env["store"]
     started = []
-    monkeypatch.setattr(retry_chains, "get_run", get_run)  # Altruns wirklich lesen
+    monkeypatch.setattr(retry_chains, "get_run", get_run)  # really read legacy runs
     monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: ({"issue_number": 42}, False))
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
     monkeypatch.setattr("fabrikant.engine.run_loop", lambda *a, **k: started.append(k) or {})
@@ -1985,11 +1985,11 @@ def test_backfill_multiple_old_runs_get_full_budget(due_env, runs_dir, monkeypat
 
 
 def test_backfill_pending_chain_for_gone_trigger_dismisses_on_first_tick(due_env, runs_dir, monkeypatch):
-    """Der Trigger existiert nicht mehr (Issue zu, PR gemergt): der Abgleich legt
-    trotzdem eine `pending`-Kette an (er fragt kein GitHub ab), aber der Versuch
-    des ersten Ticks legt sie als `dismissed` ab."""
+    """The trigger no longer exists (issue closed, PR merged): the backfill still
+    creates a `pending` chain (it does not query GitHub), but the first tick's
+    attempt files it as `dismissed`."""
     store = due_env["store"]
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, False))  # Issue geschlossen
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, False))  # issue closed
     _write_run(
         runs_dir,
         {
@@ -2003,13 +2003,13 @@ def test_backfill_pending_chain_for_gone_trigger_dismisses_on_first_tick(due_env
     )
     assert backfill_chains(projects=due_env["projects"], store=store, now=NOW) == BackfillSummary(pending=1)
     assert len(start_due_attempts(due_env["projects"])) == 1
-    due_env["submitted"][0]()  # Worker fragt GitHub ab
+    due_env["submitted"][0]()  # worker queries GitHub
     chain = store.get("p", "l", ISSUE_KEY)
     assert (chain.state, chain.claimed_run_id) == (ChainState.DISMISSED, "")
 
 
 def test_backfill_defaults_load_from_environment(monkeypatch, runs_dir):
-    """Ohne Argumente: Specs, Store (``state/retry-chains.json``) und Zeit aus der Umgebung."""
+    """Without arguments: specs, store (``state/retry-chains.json``) and time from the environment."""
     _write_run(
         runs_dir,
         {
@@ -2029,7 +2029,7 @@ def test_backfill_defaults_load_from_environment(monkeypatch, runs_dir):
 
 
 def test_backfill_ignores_runs_of_loops_without_retry(runs_dir, store):
-    """Runs eines Loops ohne Retry-Policy werden ignoriert (nicht einmal übersprungen)."""
+    """Runs of a loop without a retry policy are ignored (not even skipped)."""
     spec = _spec(loop_retry={"max": 3})
     spec["loops"]["other"] = {"triggers": [{"type": "on_issue", "repo": "owner/repo"}]}
     _write_run(
@@ -2054,11 +2054,11 @@ def test_backfill_ignores_runs_of_loops_without_retry(runs_dir, store):
         },
     )
     assert backfill_chains(projects={"p": spec}, store=store, now=NOW) == BackfillSummary(pending=1)
-    assert store.get("p", "l", "issue:owner/repo#42") is None  # falscher Loop
+    assert store.get("p", "l", "issue:owner/repo#42") is None  # wrong loop
     assert store.get("p", "l", "issue:owner/repo#43") is not None
 
 
-# ---------------------------------------------------------------- Hilfsklassen
+# ---------------------------------------------------------------- Helper classes
 class _FakePool:
     def __init__(self, submitted):
         self._submitted = submitted
@@ -2075,9 +2075,9 @@ class _FakeClaim:
         pass
 
 
-# ---------------------------------------------------------------- Engine: Ketten-Schlüssel im Record
+# ---------------------------------------------------------------- Engine: chain key in the record
 def test_init_record_prefers_chain_key(runs_dir, projects_dir):
-    """Ein Versuch trägt den Schlüssel seiner Kette, nicht den aus der geänderten Spec."""
+    """An attempt carries its chain's key, not the one from the changed spec."""
     from fabrikant import engine
 
     spec = {

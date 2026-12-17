@@ -1,4 +1,4 @@
-"""Deployment-Profil + Adapter-Registry (ADR 0056)."""
+"""Deployment profile + adapter registry (ADR 0056)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from fabrikant import cli, profiles, runstore
 from fabrikant.profiles import AdapterRegistry, Port, Profile, ProfileError
 
 SRC = Path(profiles.__file__).parent
-# Einzige Module, die Profilnamen kennen dürfen: Profil-Mechanismus + Composition Root.
+# The only modules that may know profile names: profile mechanism + composition root.
 ALLOWED = {"profiles.py", "cli.py"}
 
 
@@ -45,7 +45,7 @@ def test_invalid_profile_names_allowed_values():
 
 
 def test_homelab_storage_is_local_store():
-    """Homelab löst auf genau die Store-Instanz auf, die die Business-Logik nutzt (ADR 0034)."""
+    """Homelab resolves to exactly the store instance the business logic uses (ADR 0034)."""
     st = profiles.DEFAULT_REGISTRY.resolve(Profile.HOMELAB, Port.STORAGE)
     assert st is runstore.STORE
     assert isinstance(st.backend(), runstore.BaseRunStore)
@@ -99,7 +99,7 @@ def test_cli_main_rejects_invalid_and_unimplemented_profile(monkeypatch, capsys)
 
 
 def test_business_logic_does_not_know_profile_names():
-    """Kein Profilname als String-Literal und kein Zugriff auf `Profile` außerhalb von Config/Composition Root."""
+    """No profile name as a string literal and no access to `Profile` outside config/composition root."""
     names = {p.value for p in Profile}
     offenders = []
     for f in SRC.rglob("*.py"):
@@ -110,4 +110,4 @@ def test_business_logic_does_not_know_profile_names():
                 offenders.append(f"{f.relative_to(SRC)}:{node.lineno}")
             if isinstance(node, ast.Name) and node.id == "Profile":
                 offenders.append(f"{f.relative_to(SRC)}:{node.lineno}")
-    assert not offenders, f"Profilname außerhalb Config/Composition Root: {offenders}"
+    assert not offenders, f"profile name outside config/composition root: {offenders}"

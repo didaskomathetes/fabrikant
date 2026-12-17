@@ -426,14 +426,14 @@ def test_main_chat_passes_cli_actor(monkeypatch, capsys):
 
 
 def test_main_chat_run_records_cli_actor(monkeypatch, capsys):
-    """Integration: `chat lauf` passes the CLI actor through to the run start."""
+    """Integration: `chat run` passes the CLI actor through to the run start."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
     monkeypatch.setattr(
         "fabrikant.chat._chat_start_run", lambda *a, actor=None, **k: seen.update(actor=actor) or "started"
     )
     monkeypatch.setattr("fabrikant.chat.load_projects", lambda: {"p": {"loops": {"l": {}}}})
-    cli.main(["chat", "lauf", "p", "l"])
+    cli.main(["chat", "run", "p", "l"])
     assert seen["actor"] == "cli:anna"
 
 
@@ -459,7 +459,7 @@ def test_resume_sync_failed_resume_stays_decidable(runs_dir, projects_dir, tmp_p
     _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
 
     def _boom(*a, **k):
-        raise RuntimeError("Projekt unbekannt")
+        raise RuntimeError("unknown project")
 
     monkeypatch.setattr(cli, "run_loop", _boom)
     assert "Resume fehlgeschlagen" in cli._resume_sync("p", "r1", True)

@@ -1,4 +1,4 @@
-"""on_slack: Match/Kein-Match, Dedup, Channel-Whitelist, Validierung, Scheduler-Anbindung (ADR 0040)."""
+"""on_slack: match/no-match, dedup, channel whitelist, validation, scheduler integration (ADR 0040)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from fabrikant import scheduler, slack
 
 
 class FakeSlack:
-    """Fake-Client wie Slack: oldest < ts < latest, neueste zuerst, `page_size` Nachrichten pro Seite."""
+    """Fake client like Slack: oldest < ts < latest, newest first, `page_size` messages per page."""
 
     def __init__(self, data: dict[str, list[dict]], page_size: int = 1000):
         self.data = data
@@ -45,7 +45,7 @@ def state(tmp_path):
 def test_first_poll_only_sets_cursor(state):
     c = FakeSlack({"C1": [_msg("200.0")]})
     assert slack.poll(c, _trig(), state, "100.0") == []
-    assert c.asked == []  # kein Backlog-Abruf
+    assert c.asked == []  # no backlog fetch
 
 
 def test_match_and_variables(state):
@@ -79,11 +79,11 @@ def test_bot_message_and_no_pattern(state):
 
 
 def test_double_delivery_yields_one_run(state):
-    msgs = [_msg("200.0"), _msg("200.0")]  # Doppelzustellung im selben Batch
+    msgs = [_msg("200.0"), _msg("200.0")]  # double delivery in the same batch
     c = FakeSlack({"C1": msgs})
     slack.poll(c, _trig(), state, "100.0")
     assert len(slack.poll(c, _trig(), state, "300.0")) == 1
-    # Redelivery nach Cursor-Verlust (State ohne Cursor-Fortschritt) bleibt dank `seen` einmalig
+    # Redelivery after cursor loss (state without cursor progress) stays unique thanks to `seen`
     saved = json.loads(state.read_text())
     saved["C1"]["cursor"] = "100.0"
     state.write_text(json.dumps(saved))
@@ -141,7 +141,7 @@ def test_validate_trigger():
     assert "token gehört nicht" in text and "token_env" in text and "channels" in text and "Regex" in text
     assert slack.validate_trigger(_trig(pattern=5), "w")
     assert slack.validate_trigger(_trig(channels=[""]), "w")
-    assert slack.validate_trigger(_trig(channels=["../etc"]), "w")  # nur Slack-IDs (Großbuchstaben/Ziffern)
+    assert slack.validate_trigger(_trig(channels=["../etc"]), "w")  # only Slack IDs (uppercase letters/digits)
 
 
 def test_spec_validation_accepts_on_slack(projects_dir, tmp_path):
@@ -213,7 +213,7 @@ def test_web_api_client_follows_pagination(monkeypatch):
 
 # ---------------------------------------------------------------- Scheduler
 class _Sched(scheduler.Scheduler):
-    """Echter Scheduler (nicht gestartet) mit kurzem Aufruf für `_check_slack`."""
+    """Real scheduler (not started) with a short call for `_check_slack`."""
 
     def check(self, trig, client=None):
         self._check_slack("p", "l", trig, client)
@@ -226,10 +226,10 @@ def test_scheduler_starts_run_via_safe_run(monkeypatch):
     trig = _trig(poll=0)
     s = _Sched()
     monkeypatch.setattr(scheduler.time, "time", lambda: 100.0)
-    s.check(trig, c)  # initialisiert Cursor
+    s.check(trig, c)  # initializes cursor
     monkeypatch.setattr(scheduler.time, "time", lambda: 300.0)
     s.check(trig, c)
-    s.check(trig, c)  # Doppelzustellung/Re-Poll → kein zweiter Run
+    s.check(trig, c)  # double delivery/re-poll → no second run
     assert len(fired) == 1
     assert fired[0][:3] == ("p", "l", "on_slack:C1:200.0")
     assert fired[0][3]["initial_vars"] == {
@@ -267,7 +267,7 @@ def test_scheduler_claimed_alert_is_not_restarted(monkeypatch):
     s.check(_trig(poll=0), c)
     monkeypatch.setattr(scheduler.time, "time", lambda: 300.0)
     s.check(_trig(poll=0), c)
-    calls[0]["on_claimed"]()  # Worker hat den Run geclaimt
+    calls[0]["on_claimed"]()  # worker claimed the run
     s.check(_trig(poll=0), c)
     assert len(calls) == 1 and not s._slack_pending
     assert json.loads(slack.state_path("p", "l").read_text())["C1"]["seen"] == ["200.0"]
@@ -279,14 +279,14 @@ def test_scheduler_poll_interval_and_missing_token(monkeypatch):
     monkeypatch.setattr(slack, "WebApiClient", lambda tok: built.append(tok))
     s = _Sched()
     s.check(_trig())
-    assert built == []  # kein Token → kein Client
+    assert built == []  # no token → no client
     monkeypatch.setenv("T", "tok")
-    s.check(_trig())  # innerhalb des Poll-Intervalls
+    s.check(_trig())  # within the poll interval
     assert built == []
 
 
 def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, capsys):
-    monkeypatch.setattr(scheduler, "_safe_run", lambda *a, **k: pytest.fail("kein Run"))
+    monkeypatch.setattr(scheduler, "_safe_run", lambda *a, **k: pytest.fail("no run"))
     monkeypatch.setattr(slack, "poll", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("xoxb-secret")))
     _Sched().check(_trig(poll=0), FakeSlack({}))
     out = capsys.readouterr().out
@@ -294,9 +294,9 @@ def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, capsys):
 
 
 def test_invalid_ts_and_text_are_ignored(state):
-    """Untrusted Slack-Daten: nur wohlgeformte `ts` und String-Texte werden zu Alerts."""
+    """Untrusted Slack data: only well-formed `ts` and string texts become alerts."""
     c = FakeSlack({"C1": [_msg("200.0"), {"ts": "1e3", "text": "ALERT"}, {"ts": "201.0", "text": ["ALERT"]}]})
-    c.history = lambda channel, oldest, **_: slack.History(c.data[channel])  # ohne ts-Filter (ungültige ts)
+    c.history = lambda channel, oldest, **_: slack.History(c.data[channel])  # without ts filter (invalid ts)
     slack.poll(c, _trig(), state, "100.0")
     assert [a.ts for a in slack.poll(c, _trig(), state, "300.0")] == ["200.0"]
 
@@ -309,17 +309,17 @@ def test_corrupt_cursor_resets_without_backlog(state):
 
 
 def test_pending_survives_concurrent_mark_started(state):
-    """mark_started während des Slack-Abrufs (Worker-Thread) geht nicht verloren."""
+    """mark_started during the Slack fetch (worker thread) is not lost."""
     first = FakeSlack({"C1": [_msg("200.0")]})
     slack.poll(first, _trig(), state, "100.0")
     [alert] = slack.poll(first, _trig(), state, "300.0", include_pending=True, defer_seen=True)
 
     class Racing(FakeSlack):
         def history(self, channel, oldest, **_):
-            slack.mark_started(state, alert)  # läuft zwischen Laden und Speichern des Polls
+            slack.mark_started(state, alert)  # runs between loading and saving the poll
             return slack.History()
 
-    # Bereits gestartet → nicht erneut geliefert, und der Poll überschreibt das Update nicht.
+    # Already started → not delivered again, and the poll does not overwrite the update.
     assert slack.poll(Racing({}), _trig(), state, "400.0", include_pending=True, defer_seen=True) == []
     saved = json.loads(state.read_text())["C1"]
     assert saved["pending"] == [] and saved["seen"] == ["200.0"]
@@ -393,17 +393,17 @@ def test_web_api_client_stops_at_page_limit(monkeypatch):
 
 
 def test_page_limit_loses_no_message(state, caplog):
-    """Seitenlimit: kein Alert geht verloren, keiner doppelt — auch mit neuen Nachrichten während der Lücke."""
+    """Page limit: no alert is lost, none duplicated — also with new messages during the gap."""
     data = {"C1": [_msg(f"{200 + i}.0") for i in range(5)]}
     c = FakeSlack(data, page_size=2)
     trig = _trig(max_pages=1)
     slack.poll(c, trig, state, "100.0")
     first = [a.ts for a in slack.poll(c, trig, state, "300.0")]
-    assert first == ["203.0", "204.0"]  # Slack liefert die neuesten zuerst
+    assert first == ["203.0", "204.0"]  # Slack delivers the newest first
     assert "Seitenlimit" in caplog.text
     saved = json.loads(state.read_text())["C1"]
     assert saved["cursor"] == "100.0" and saved["gap_latest"] == "203.0" and saved["gap_high"] == "204.0"
-    data["C1"].append(_msg("205.0"))  # neue Nachricht während der Lücke
+    data["C1"].append(_msg("205.0"))  # new message during the gap
     second = [a.ts for a in slack.poll(c, trig, state, "400.0")]
     third = [a.ts for a in slack.poll(c, trig, state, "500.0")]
     fourth = [a.ts for a in slack.poll(c, trig, state, "600.0")]
@@ -422,7 +422,7 @@ def test_alert_text_is_capped(state, caplog):
     assert a.text == "ALERT xxxx… [gekürzt, 56 Zeichen]"
     assert json.loads(state.read_text())["C1"]["pending"][0]["text"] == a.text
     assert "gekürzt" in caplog.text
-    assert slack.cap_text("kurz", 10) == "kurz"
+    assert slack.cap_text("short", 10) == "short"
 
 
 def test_pattern_matches_full_text_before_cap(state):

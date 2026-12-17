@@ -1,4 +1,4 @@
-"""Step: git (fetch/branch/commit/push, geschützte Branches) + pr (GitHub-PR)."""
+"""Step: git (fetch/branch/commit/push, protected branches) + pr (GitHub PR)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from fabrikant.steps import git, pr, pr_merge
 
 
 def _make_repo(tmp_path):
-    """Lokales Git-Repo mit origin (bare) + einem Commit auf main."""
+    """Local git repo with origin (bare) + one commit on main."""
     origin = tmp_path / "origin.git"
     origin.mkdir()
     subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
@@ -40,7 +40,7 @@ def _ctx(tmp_path):
 # ---------------------------------------------------------------- _git
 def test_git_raises_on_error(tmp_path):
     with pytest.raises(RuntimeError, match="git"):
-        git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref")
+        git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "missing/ref")
 
 
 def test_git_returns_stdout_only(tmp_path, monkeypatch):
@@ -129,8 +129,8 @@ def test_step_git_commit_does_not_run_tracked_hooks(tmp_path):
 
 
 def test_step_git_branch_substitutes_variables(tmp_path):
-    # Regression (Issue #70): `branch: fabrikant/auto/{issue_number}` wurde wörtlich
-    # als Branch-Name angelegt — Variablen müssen substituiert werden.
+    # Regression (issue #70): `branch: fabrikant/auto/{issue_number}` was created literally
+    # as a branch name — variables must be substituted.
     repo = _make_repo(tmp_path)
     ctx = {**_ctx(repo), "issue_number": "70"}
     res = git._step_git(ctx, {"branch": "fabrikant/auto/{issue_number}"})
@@ -143,14 +143,14 @@ def test_step_git_branch_substitutes_variables(tmp_path):
 
 
 def test_step_git_branch_names_missing_variable(tmp_path):
-    # Manueller Run ohne --var issue_number: klare Meldung statt "unzulässige Zeichen".
+    # Manual run without --var issue_number: clear message instead of "invalid characters".
     repo = _make_repo(tmp_path)
     with pytest.raises(ValueError, match=r"variable\(s\) missing: issue_number \(manual: --var issue_number=…\)"):
         git._step_git(_ctx(repo), {"branch": "fabrikant/relay/{issue_number}"})
 
 
 def _subdir_repo(tmp_path):
-    """Monorepo-Fall: workdir ist ein Subpfad, Änderung liegt an der Repo-Wurzel."""
+    """Monorepo case: workdir is a subpath, the change lies at the repo root."""
     repo = _make_repo(tmp_path)
     sub = repo / "proj"
     sub.mkdir()
@@ -167,7 +167,7 @@ def _committed_files(repo):
 
 
 def test_step_git_commit_default_stages_repo_root_from_subdir(tmp_path):
-    # Regression (Issue #83 / PR #201): `.github/` außerhalb des Subpfads fehlte im Commit
+    # Regression (issue #83 / PR #201): `.github/` outside the subpath was missing from the commit
     repo, sub = _subdir_repo(tmp_path)
     res = git._step_git(_ctx(sub), {"commit": {"message": "m"}})
     assert res["ok"] is True
@@ -175,18 +175,18 @@ def test_step_git_commit_default_stages_repo_root_from_subdir(tmp_path):
 
 
 def test_step_git_commit_blocks_on_unstaged_leftovers(tmp_path):
-    # Enger Pathspec lässt Änderungen liegen → fail statt stillem Verwerfen
+    # Narrow pathspec leaves changes behind → fail instead of silently discarding them
     repo, sub = _subdir_repo(tmp_path)
     head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
     res = git._step_git(_ctx(sub), {"commit": {"add": ["."], "message": "m"}, "push": True})
     assert res["ok"] is False
     assert ".github/workflows/ci.yml" in res["summary"]
     after = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-    assert after == head  # kein Commit, kein Push
+    assert after == head  # no commit, no push
 
 
 def test_step_git_commit_clean_tree_is_noop(tmp_path, monkeypatch):
-    # Mock git-Aufruf, der 'nothing to commit' liefert → erfolgreicher No-Op
+    # Mock git call that returns 'nothing to commit' → successful no-op
     repo = _make_repo(tmp_path)
     real_git = git._git
 
@@ -202,7 +202,7 @@ def test_step_git_commit_clean_tree_is_noop(tmp_path, monkeypatch):
 
 
 def test_step_git_commit_clean_tree_noop_real_repo(tmp_path):
-    # Echte Integration: Repo ohne Änderungen → No-Op, kein Raise
+    # Real integration: repo without changes → no-op, no raise
     repo = _make_repo(tmp_path)
     res = git._step_git(_ctx(repo), {"commit": {"message": "msg"}})
     assert res["ok"] is True
@@ -210,9 +210,9 @@ def test_step_git_commit_clean_tree_noop_real_repo(tmp_path):
 
 
 def test_step_git_commit_real_error_still_raises(tmp_path, monkeypatch):
-    # Andere Commit-Fehler bleiben fatal (Verhalten unverändert)
+    # Other commit errors stay fatal (behavior unchanged)
     repo = _make_repo(tmp_path)
-    (repo / "new.txt").write_text("x")  # gestagte Änderung → Commit-Pfad wird erreicht
+    (repo / "new.txt").write_text("x")  # staged change → commit path is reached
     real_git = git._git
 
     def _fake_git(ctx, base, *args):
@@ -245,7 +245,7 @@ def test_step_git_fetch_uses_authenticated_fetch(tmp_path, monkeypatch):
 
 def test_step_git_push_protected(tmp_path):
     repo = _make_repo(tmp_path)
-    res = git._step_git(_ctx(repo), {"push": True})  # HEAD = main (geschützt)
+    res = git._step_git(_ctx(repo), {"push": True})  # HEAD = main (protected)
     assert res["ok"] is False
     assert "BLOCKED" in res["summary"]
 
@@ -261,8 +261,8 @@ def test_step_git_push_custom_protected(tmp_path):
 
 
 def test_run_loop_continues_after_clean_tree_commit(runs_dir, projects_dir, tmp_path):
-    # run_loop bricht bei einem No-Op-Commit nicht ab und fährt mit dem
-    # nächsten Step fort (Regression: Issue #62).
+    # run_loop does not abort on a no-op commit and continues with the
+    # next step (regression: issue #62).
     root = tmp_path / "root"
     root.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
@@ -318,15 +318,15 @@ def test_pr_creates(monkeypatch, tmp_path):
     assert seen["payload"]["head"] == "dev"
     assert seen["payload"]["base"] == "main"
     assert "r1" in seen["payload"]["title"]  # {run_id} substituiert
-    assert "labels" not in seen["payload"]  # labels nie im Create-Payload (GitHub ignoriert sie)
-    # Folge-Steps (pr_review, pr_merge, human_gate) brauchen {pr_number}/{pr_url}
+    assert "labels" not in seen["payload"]  # labels never in the create payload (GitHub ignores them)
+    # Follow-up steps (pr_review, pr_merge, human_gate) need {pr_number}/{pr_url}
     assert ctx["pr_number"] == "7"
     assert ctx["pr_url"] == "https://gh/pr/7"
 
 
 def test_pr_head_and_base_substitute_variables(monkeypatch, tmp_path):
-    # Regression (Issue #70): `head: fabrikant/auto/{issue_number}` muss substituiert
-    # werden, sonst zeigt die PR auf einen nicht existierenden Branch.
+    # Regression (issue #70): `head: fabrikant/auto/{issue_number}` must be substituted,
+    # otherwise the PR points at a non-existent branch.
     repo = _make_repo(tmp_path)
     seen = {}
 
@@ -344,8 +344,8 @@ def test_pr_head_and_base_substitute_variables(monkeypatch, tmp_path):
 
 
 def _get_answer(url: str, listing: list[dict]):
-    """Fake-GitHub GET: PR-Liste (Reuse-Lookup); ``/pulls/{n}`` (get_pr des Reuse-Checks) → der gelistete PR;
-    ``/compare/`` → nicht hinter der Base (kein update-branch)."""
+    """Fake GitHub GET: PR list (reuse lookup); ``/pulls/{n}`` (get_pr of the reuse check) → the listed PR;
+    ``/compare/`` → not behind the base (no update-branch)."""
     if "/compare/" in url:
         return {"ahead_by": 1, "behind_by": 0}
     if re.search(r"/pulls/\d+$", url):
@@ -354,7 +354,7 @@ def _get_answer(url: str, listing: list[dict]):
 
 
 def test_pr_reuses_existing_open_pr(monkeypatch, tmp_path):
-    """Idempotenz: offener PR mit gleichem Head-Branch → wiederverwendet, kein Create."""
+    """Idempotence: open PR with the same head branch → reused, no create."""
     repo = _make_repo(tmp_path)
     calls: list[tuple[str, str]] = []
 
@@ -371,14 +371,14 @@ def test_pr_reuses_existing_open_pr(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert "PR #42" in res["summary"]
     assert "wiederverwendet" in res["summary"]
-    # Nur Lese-Calls (Lookup head=owner:branch, Reuse-Check), kein Create-Call
+    # Read calls only (lookup head=owner:branch, reuse check), no create call
     assert {m for m, _ in calls} == {"GET"}
     assert "head=o%3Adev" in calls[0][1]
     assert "state=open" in calls[0][1]
-    # Folge-Steps (pr_review, pr_merge) bekommen die BESTEHENDE PR
+    # Follow-up steps (pr_review, pr_merge) get the EXISTING PR
     assert ctx["pr_number"] == "42"
     assert ctx["pr_url"] == "https://gh/pr/42"
-    assert "pr_title" not in ctx  # API-Antwort ohne Titel → kein leerer Wert
+    assert "pr_title" not in ctx  # API response without a title → no empty value
 
 
 _OLD_HEAD, _NEW_HEAD = "abc123def0000", "fff999eee0000"
@@ -539,7 +539,7 @@ def test_pr_reused_pr_conflict_is_noted_without_update(monkeypatch, tmp_path, me
     res, _ = _run_reuse(monkeypatch, tmp_path, host)
     assert res["ok"] is True
     assert host.updates == []
-    assert "Konflikt" in res["summary"]  # deutscher Katalog (conftest: FABRIKANT_LANG=de)
+    assert "Konflikt" in res["summary"]  # German catalog (conftest: FABRIKANT_LANG=de)
 
 
 def test_pr_reused_pr_in_merge_queue_is_not_updated(monkeypatch, tmp_path):
@@ -594,23 +594,23 @@ def test_pr_reused_pr_host_without_update_branch(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("existing", [True, False])
 def test_pr_exports_title_for_approval_context(monkeypatch, tmp_path, existing):
-    """Issue #354: Approval-Gates nach dem pr-Step zeigen den PR-Titel (ADR 0011)."""
+    """Issue #354: approval gates after the pr step show the PR title (ADR 0011)."""
     repo = _make_repo(tmp_path)
 
     def _fake(method, url, token, payload=None):
         if method == "GET":
-            return _get_answer(url, [{"number": 42, "html_url": "u", "title": "Alt-Titel"}] if existing else [])
+            return _get_answer(url, [{"number": 42, "html_url": "u", "title": "Old title"}] if existing else [])
         return {"number": 43, "html_url": "u", "title": payload["title"]}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", _fake)
     ctx = _ctx(repo)
-    pr._step_pr(ctx, {"repo": "o/r", "head": "dev", "title": "Neu {run_id}"})
-    assert ctx["pr_title"] == ("Alt-Titel" if existing else "Neu r1")
+    pr._step_pr(ctx, {"repo": "o/r", "head": "dev", "title": "New {run_id}"})
+    assert ctx["pr_title"] == ("Old title" if existing else "New r1")
 
 
 def test_pr_creates_when_lookup_empty(monkeypatch, tmp_path):
-    """Kein offener PR für den Head-Branch → normaler Create-Pfad."""
+    """No open PR for the head branch → normal create path."""
     repo = _make_repo(tmp_path)
     calls: list[str] = []
 
@@ -629,7 +629,7 @@ def test_pr_creates_when_lookup_empty(monkeypatch, tmp_path):
 
 
 def _compare_fake(monkeypatch, compare: object) -> list[tuple[str, str]]:
-    """Fake-GitHub: kein offener PR, Compare liefert `compare`, Create → PR #9."""
+    """Fake GitHub: no open PR, compare returns `compare`, create → PR #9."""
     calls: list[tuple[str, str]] = []
 
     def _fake(method, url, token, payload=None):
@@ -646,7 +646,7 @@ def _compare_fake(monkeypatch, compare: object) -> list[tuple[str, str]]:
 
 
 def test_pr_without_commits_ends_run_instead_of_create(monkeypatch, tmp_path):
-    """Head ohne Commits vor base (Agent hat nichts geändert) → kein Create (GitHub: 422), Run endet."""
+    """Head without commits ahead of base (agent changed nothing) → no create (GitHub: 422), run ends."""
     calls = _compare_fake(monkeypatch, {"ahead_by": 0, "behind_by": 3})
     ctx = {**_ctx(_make_repo(tmp_path)), "issue_number": "181"}
     res = pr._step_pr(ctx, {"repo": "o/r", "base": "main", "head": "fabrikant/auto/{issue_number}"})
@@ -655,7 +655,7 @@ def test_pr_without_commits_ends_run_instead_of_create(monkeypatch, tmp_path):
         "done": True,
         "summary": "keine Commits auf fabrikant/auto/181 gegenüber main — kein PR",
     }
-    # Branch-Namen sind im Compare-Pfad vollständig percent-encoded (`safe=""`).
+    # Branch names are fully percent-encoded in the compare path (`safe=""`).
     assert ("GET", "https://api.github.com/repos/o/r/compare/main...fabrikant%2Fauto%2F181") in calls
     assert all(m == "GET" for m, _ in calls)
     assert "pr_number" not in ctx
@@ -663,7 +663,7 @@ def test_pr_without_commits_ends_run_instead_of_create(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("compare", [{"ahead_by": 2}, {}, [], {"ahead_by": "0"}])
 def test_pr_creates_when_commits_ahead_or_unknown(monkeypatch, tmp_path, compare):
-    """Commits vor base oder unklare Compare-Antwort → normaler Create-Pfad."""
+    """Commits ahead of base or unclear compare response → normal create path."""
     calls = _compare_fake(monkeypatch, compare)
     res = pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev"})
     assert "done" not in res
@@ -672,7 +672,7 @@ def test_pr_creates_when_commits_ahead_or_unknown(monkeypatch, tmp_path, compare
 
 
 def test_pr_compare_url_encodes_slashed_branch_names(monkeypatch, tmp_path):
-    """`/` im Branch-Namen muss im Compare-Pfad percent-encoded sein (sonst 404)."""
+    """`/` in a branch name must be percent-encoded in the compare path (otherwise 404)."""
     calls = _compare_fake(monkeypatch, {"ahead_by": 0})
     res = pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "base": "release/1.0", "head": "feature/foo"})
     assert res["done"] is True
@@ -680,8 +680,8 @@ def test_pr_compare_url_encodes_slashed_branch_names(monkeypatch, tmp_path):
 
 
 def test_pr_compare_http_error_falls_back_to_create(monkeypatch, tmp_path):
-    """Compare-Fehler (z. B. 404: Head-Branch nicht auf dem Remote) → Create-Pfad,
-    der die klarere GitHub-Fehlermeldung liefert."""
+    """Compare error (e.g. 404: head branch not on the remote) → create path,
+    which yields the clearer GitHub error message."""
     calls: list[tuple[str, str]] = []
 
     def _fake(method, url, token, payload=None):
@@ -701,9 +701,9 @@ def test_pr_compare_http_error_falls_back_to_create(monkeypatch, tmp_path):
 
 
 def _label_calls(monkeypatch, *, existing: dict | None = None) -> list[tuple[str, str, dict | None]]:
-    """Fake-GitHub für Label-Tests: protokolliert (method, url, payload) aller Calls.
+    """Fake GitHub for label tests: logs (method, url, payload) of all calls.
 
-    GET (Lookup) → [existing] oder []; POST /pulls → PR #8; sonst {}."""
+    GET (lookup) → [existing] or []; POST /pulls → PR #8; otherwise {}."""
     calls: list[tuple[str, str, dict | None]] = []
 
     def _fake(method, url, token, payload=None):
@@ -720,7 +720,7 @@ def _label_calls(monkeypatch, *, existing: dict | None = None) -> list[tuple[str
 
 
 def _labels_posted(calls) -> list[str] | None:
-    """Payload-Labels des Issues-Labels-Calls (None, wenn keiner erfolgte)."""
+    """Payload labels of the issue-labels call (None if there was none)."""
     for method, url, payload in calls:
         if method == "POST" and url.endswith("/labels"):
             return payload["labels"]
@@ -728,7 +728,7 @@ def _labels_posted(calls) -> list[str] | None:
 
 
 def test_pr_labels_set_via_issues_api(monkeypatch, tmp_path):
-    """labels: [fabrikant] → nach dem Create über issues/{n}/labels (POST /pulls ignoriert labels)."""
+    """labels: [fabrikant] → after the create via issues/{n}/labels (POST /pulls ignores labels)."""
     calls = _label_calls(monkeypatch)
     res = pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": ["fabrikant"]})
     assert res["ok"] is True
@@ -738,7 +738,7 @@ def test_pr_labels_set_via_issues_api(monkeypatch, tmp_path):
 
 
 def test_pr_labels_added_to_reused_pr(monkeypatch, tmp_path):
-    """Wiederverwendeter PR bekommt die Labels ebenfalls (heilt PRs ohne Label)."""
+    """A reused PR gets the labels too (heals PRs without a label)."""
     calls = _label_calls(monkeypatch, existing={"number": 42, "html_url": "https://gh/pr/42"})
     pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": ["fabrikant"]})
     assert [m for m, _, _ in calls if m != "GET"] == ["POST"]
@@ -752,7 +752,7 @@ def test_pr_labels_coerced_to_strings(monkeypatch, tmp_path):
 
 
 def test_pr_labels_filtered_deduped(monkeypatch, tmp_path):
-    """Leere/Whitespace-Labels gefiltert, Duplikate entfernt, Reihenfolge bleibt."""
+    """Empty/whitespace labels filtered, duplicates removed, order kept."""
     calls = _label_calls(monkeypatch)
     labels = ["fabrikant", "fabrikant", "", "  ", "ui"]
     pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": labels})
@@ -760,14 +760,14 @@ def test_pr_labels_filtered_deduped(monkeypatch, tmp_path):
 
 
 def test_pr_labels_all_empty_skips_call(monkeypatch, tmp_path):
-    """Nur leere Labels → kein Labels-Call."""
+    """Only empty labels → no labels call."""
     calls = _label_calls(monkeypatch)
     pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": ["", "  "]})
     assert _labels_posted(calls) is None
 
 
 def test_pr_labels_none_and_dict_coerced(monkeypatch, tmp_path):
-    """None/Dict-Einträge werden per str() coerced (dokumentiertes Verhalten)."""
+    """None/dict entries are coerced via str() (documented behavior)."""
     calls = _label_calls(monkeypatch)
     pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": [None, {"a": 1}]})
     assert _labels_posted(calls) == ["None", "{'a': 1}"]

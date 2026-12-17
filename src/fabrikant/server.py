@@ -1,4 +1,4 @@
-"""HTTP API + UI (ThreadingHTTPServer, Default 127.0.0.1; Auth/Rollen: ADR 0030)."""
+"""HTTP API + UI (ThreadingHTTPServer, default 127.0.0.1; auth/roles: ADR 0030)."""
 
 from __future__ import annotations
 

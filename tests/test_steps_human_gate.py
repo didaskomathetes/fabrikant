@@ -1,4 +1,4 @@
-"""Step: human_gate (ADR 0010) — Kritizitäts-Check, Pause bei kritisch, fail-closed."""
+"""Step: human_gate (ADR 0010) — criticality check, pause when critical, fail-closed."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def _ctx():
 
 
 def _patch(monkeypatch, files, llm=None, llm_ok=True):
-    """GitHub-API + LLM faken. llm=None → LLM-Call soll nicht stattfinden."""
+    """Fake the GitHub API + LLM. llm=None → no LLM call should happen."""
     calls = {"api": [], "llm": 0}
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
 
@@ -31,12 +31,12 @@ def _patch(monkeypatch, files, llm=None, llm_ok=True):
         calls["llm"] += 1
         calls["llm_step"] = step
         if llm is None and llm_ok:
-            raise AssertionError("LLM-Call ohne konfiguriertes Ergebnis (llm: false erwartet)")
+            raise AssertionError("LLM call without a configured result (expected llm: false)")
         if not llm_ok:
             return {"ok": False, "summary": "provider down", "output": "garbage"}
         if llm.get("gate_critical"):
             ctx["gate_critical"] = True
-            ctx["gate_reason"] = llm.get("gate_reason", "kritisch")
+            ctx["gate_reason"] = llm.get("gate_reason", "critical")
         return {"ok": True, "summary": "ok", "usage": {"total_tokens": 1}}
 
     monkeypatch.setattr(human_gate, "_step_llm", _llm)
@@ -49,8 +49,8 @@ def test_adr_path_triggers_pause(monkeypatch):
     res = human_gate._step_human_gate(ctx, {"repo": "o/r"}, lambda m: None)
     assert res["needs_approval"] is True
     assert "ADR" in res["approval"]["what"]
-    assert ctx["human_gate_passed"] == "true"  # Flag für Resume persistierbar
-    assert calls["llm"] == 0  # Heuristik reicht — kein LLM-Call
+    assert ctx["human_gate_passed"] == "true"  # flag persistable for resume
+    assert calls["llm"] == 0  # heuristic suffices — no LLM call
 
 
 def test_diff_size_triggers_pause(monkeypatch):
@@ -77,10 +77,10 @@ def test_keyword_triggers_pause(monkeypatch):
 
 
 def test_llm_critical_triggers_pause(monkeypatch):
-    calls = _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": True, "gate_reason": "Architektur-Change"})
+    calls = _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": True, "gate_reason": "Architecture change"})
     res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, lambda m: None)
     assert res["needs_approval"] is True
-    assert "Architektur-Change" in res["approval"]["what"]
+    assert "Architecture change" in res["approval"]["what"]
     assert calls["llm"] == 1
 
 
@@ -98,12 +98,12 @@ def test_llm_failure_fails_closed(monkeypatch):
     res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, lambda m: None)
     assert res["ok"] is False
     assert "fail-closed" in res["summary"]
-    assert res["output"] == "garbage"  # Roh-Antwort fürs Debugging im Run-Record
+    assert res["output"] == "garbage"  # raw response for debugging in the run record
 
 
 def test_llm_provider_and_budget_passthrough(monkeypatch):
-    """provider/model/max_tokens/timeout aus der Step-Def landen im llm-Step;
-    ohne Angabe gilt dessen Default (kein hartes Mini-Budget)."""
+    """provider/model/max_tokens/timeout from the step def land in the llm step;
+    without them its default applies (no hard mini-budget)."""
     calls = _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": False})
     step = {"repo": "o/r", "provider": "copilot", "model": "m", "max_tokens": 4000, "timeout": 60}
     human_gate._step_human_gate(_ctx(), step, lambda m: None)
@@ -123,11 +123,11 @@ def test_llm_disabled_skips_llm(monkeypatch):
 def test_resume_after_approval_skips_check(monkeypatch):
     calls = _patch(monkeypatch, FILES_ADR, llm={"gate_critical": False})
     ctx = _ctx()
-    ctx["human_gate_passed"] = "true"  # aus record["vars"] nach Resume
+    ctx["human_gate_passed"] = "true"  # from record["vars"] after resume
     res = human_gate._step_human_gate(ctx, {"repo": "o/r"}, lambda m: None)
     assert res["ok"] is True
     assert "Resume" in res["summary"]
-    assert calls["api"] == []  # kein API-Call beim Resume
+    assert calls["api"] == []  # no API call on resume
 
 
 def test_custom_thresholds(monkeypatch):

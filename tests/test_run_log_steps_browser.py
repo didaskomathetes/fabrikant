@@ -1,8 +1,8 @@
-"""Browser-Test: Step-Leiste im Log-Tab (RunLogView) segmentiert das echte Engine-Log.
+"""Browser test: step bar in the log tab (RunLogView) segments the real engine log.
 
-Der Test fährt einen echten 2-Step-Run, füttert dessen Log-Datei (Marker-Format der
-Engine ist damit Teil des Vertrags) zeilenweise in die View und prüft aktiven Step,
-Endzustände und den Klick-Filter.
+The test drives a real 2-step run, feeds its log file (the engine's marker
+format is thus part of the contract) line by line into the view and checks the active step,
+end states and the click filter.
 """
 
 from __future__ import annotations
@@ -64,19 +64,19 @@ def test_step_bar_tracks_running_step_and_filters(page, fabrikant_home):
     page.evaluate("() => openRunPanel('uitest / two', 'running')")
     page.evaluate("() => { window.v = new RunLogView(document.querySelector('#runlog')); }")
 
-    # Mitten im zweiten Step: erster fertig, zweiter aktiv.
+    # Midway through the second step: first done, second active.
     page.evaluate("(t) => v.append(t)", "".join(lines[: start2 + 1]))
     states = page.evaluate("() => v.segs.filter(s => !s.prelude).map(s => [s.name, s.state])")
     assert states == [["first step", "pass"], ["second", "running"]]
     assert page.locator(".logchip.running").inner_text().strip().endswith("second")
 
-    # Rest inkl. Fehlschlag + Run-Ende.
+    # Rest including failure + run end.
     page.evaluate("(t) => v.append(t)", "".join(lines[start2 + 1 :]))
     states = page.evaluate("() => v.segs.filter(s => !s.prelude).map(s => [s.name, s.state])")
     assert states == [["first step", "pass"], ["second", "fail"]]
     assert page.locator(".logchip.running").count() == 0
 
-    # Klick auf den ersten Step zeigt nur dessen Log.
+    # Click on the first step shows only its log.
     page.locator(".logchip", has_text="first step").click()
     assert page.locator(".logseg:visible", has_text="hello-one").count() == 1
     assert page.locator(".logseg:visible", has_text="hello-two").count() == 0

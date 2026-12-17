@@ -541,7 +541,7 @@ def _resume_point(steps: list[dict]) -> int:
 
 
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
-    """Variablen-Kontext aufbauen (Worktree, Resume-Vars, Env, Trigger-Vars)."""
+    """Build the variable context (worktree, resume vars, env, trigger vars)."""
     spec = rn.spec
     recovered: checkpoint.Recovery | None = None
     if rn.worktree:
@@ -644,7 +644,7 @@ def _set_step_record(record: dict, i: int, new: dict) -> dict:
 
 
 def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: float) -> None:
-    """Erfolgreichen Step im Record/Log festhalten."""
+    """Record a successful step in the record/log."""
     sname = step_record["name"]
     step_record.update(status="pass", duration_s=dur, summary=res.get("summary", ""))
     # Builder tracking for review steps (cross-model check, pr_review fix rounds):
@@ -664,7 +664,7 @@ def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: 
 
 
 def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> None:
-    """Fehlgeschlagenen Step (ok=False) im Record/Log festhalten."""
+    """Record a failed step (ok=False) in the record/log."""
     sname = step_record["name"]
     step_record.update(status="fail", duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
     step_record.update(from_result(res).fields())
@@ -1080,7 +1080,7 @@ def run_loop(
         if not spec:
             raise SetupError(_t("engine.unknown_project", project_name=project_name))
         if spec.get("_error"):
-            raise SetupError(f"Spec defekt: {spec['_error']}")
+            raise SetupError(f"Broken spec: {spec['_error']}")
         if not resume_id:
             try:
                 # Only this loop's references must be snapshotable here: load already refused a missing
@@ -1271,7 +1271,7 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
 def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
     t = step["type"]
     try:
-        step = connections.apply_to_step(step)  # benannte/Default-Verbindung (ADR 0052)
+        step = connections.apply_to_step(step)  # named/default connection (ADR 0052)
     except connections.InvalidConnection as e:
         return failed(str(e), FailureKind.ENVIRONMENT)
     builtin = _builtin_handlers().get(t)

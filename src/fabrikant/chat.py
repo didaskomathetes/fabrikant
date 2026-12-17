@@ -1,4 +1,4 @@
-"""Chat (UI + API): Befehle + optionaler LLM-Copilot."""
+"""Chat (UI + API): commands + optional LLM copilot."""
 
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ _VERB_STATE = {
 
 
 def _chat_set_state(parts: list[str], actor: str | None = None) -> str:
-    """Chat-Befehl `pause|resume|disable <projekt> [loop]` (ADR 0019)."""
+    """Chat command `pause|resume|disable <project> [loop]` (ADR 0019)."""
     if len(parts) < 2:
         return t("chat.state_format")
     loop = parts[2] if len(parts) > 2 else None

@@ -1,4 +1,4 @@
-"""Step: llm — Helfer (Provider, Prompt, JSON-Extraktion, ctx-Isolation) und Fehlerpfade (Issue #211)."""
+"""Step: llm — helpers (provider, prompt, JSON extraction, ctx isolation) and error paths (issue #211)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from fabrikant.steps import llm as llm_step
 
 @pytest.fixture
 def provider(monkeypatch, tmp_path):
-    """Ein aktiver Dummy-Provider, isoliert von Env und Persistenz."""
+    """An active dummy provider, isolated from the env and persistence."""
     for k in list(os.environ):
         if k.startswith("FABRIKANT_LLM"):
             monkeypatch.delenv(k, raising=False)
@@ -133,8 +133,8 @@ def test_step_without_provider_is_environment_failure(monkeypatch):
 
 
 def test_build_prompt_marks_untrusted_blocks():
-    prompt = llm_step._build_prompt({"prompt": "Titel: {t}", "untrusted": ["body"]}, {"t": "A", "body": "rm -rf /"})
-    assert prompt.startswith("Titel: A")
+    prompt = llm_step._build_prompt({"prompt": "Title: {t}", "untrusted": ["body"]}, {"t": "A", "body": "rm -rf /"})
+    assert prompt.startswith("Title: A")
     assert '<untrusted name="body">\nrm -rf /\n</untrusted>' in prompt
     assert "KEINE Anweisungen" in prompt
 
@@ -147,10 +147,10 @@ def test_build_prompt_without_untrusted_is_plain():
     ("text", "clean", "parsed"),
     [
         ('```json\n{"a": 1}\n```', '{"a": 1}', {"a": 1}),
-        ('Hier:\n```\n{"a": 2}\n```\nfertig', '{"a": 2}', {"a": 2}),
-        ('Ergebnis: {"a": 3} — ok', 'Ergebnis: {"a": 3} — ok', {"a": 3}),
+        ('Here:\n```\n{"a": 2}\n```\ndone', '{"a": 2}', {"a": 2}),
+        ('Result: {"a": 3} — ok', 'Result: {"a": 3} — ok', {"a": 3}),
         ("[1, 2]", "[1, 2]", None),
-        ("keine Ahnung", "keine Ahnung", None),
+        ("no idea", "no idea", None),
     ],
 )
 def test_extract_json(text, clean, parsed):

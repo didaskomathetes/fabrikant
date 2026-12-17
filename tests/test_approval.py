@@ -1,4 +1,4 @@
-"""Tests: ApprovalRequest (typisierter record['approval'])."""
+"""Tests: ApprovalRequest (typed record['approval'])."""
 
 from __future__ import annotations
 
@@ -25,16 +25,16 @@ def test_from_dict_roundtrip_and_unknown_keys():
 
 def test_from_dict_tolerates_non_dict_and_missing_reason():
     assert ApprovalRequest.from_dict(None) == ApprovalRequest(reason="")
-    assert ApprovalRequest.from_dict("kaputt").lines() == []
+    assert ApprovalRequest.from_dict("broken").lines() == []
     assert ApprovalRequest.from_dict({"what": "x", "tier": None}).tier is None
 
 
 def test_merged_overrides_and_keeps_reason_when_absent():
-    base = ApprovalRequest(reason="gate", step="hg", what="Kritizitäts-Check", issue="http://i")
-    merged = base.merged({"reason": "criticality", "what": "Kritische Änderung: ADR"})
+    base = ApprovalRequest(reason="gate", step="hg", what="criticality check", issue="http://i")
+    merged = base.merged({"reason": "criticality", "what": "Critical change: ADR"})
     assert (merged.reason, merged.what, merged.step, merged.issue) == (
         "criticality",
-        "Kritische Änderung: ADR",
+        "Critical change: ADR",
         "hg",
         "http://i",
     )

@@ -1,4 +1,4 @@
-"""Worktree-Lease (ADR 0028): Ownership-Prüfung im Orphan-Cleanup."""
+"""Worktree lease (ADR 0028): ownership check in orphan cleanup."""
 
 from __future__ import annotations
 
@@ -31,13 +31,13 @@ def alive(monkeypatch):
 
 
 def test_lease_timeout_exceeds_heartbeat_interval():
-    """Invariante (ADR 0028): Timeout > Heartbeat-Intervall + Puffer.
+    """Invariant (ADR 0028): timeout > heartbeat interval + buffer.
 
-    `lease_lock` wird nur für die kurze Lease-Prüfung/den Claim gehalten, nie über
-    die `repo_lock`-Erwerbung in `remove_worktree`; Heartbeats lebender Runs können
-    daher nie so lange blockiert werden, dass eine lebende Lease abläuft. Das Timeout
-    muss nur das Heartbeat-Intervall plus einen Puffer für ein blockiertes Schreiben
-    übersteigen — nicht den `repo_lock`-Halt."""
+    `lease_lock` is held only for the short lease check/claim, never across the
+    `repo_lock` acquisition in `remove_worktree`; heartbeats of live runs can
+    therefore never be blocked so long that a live lease expires. The timeout
+    only needs to exceed the heartbeat interval plus a buffer for a blocked write
+    — not the `repo_lock` hold."""
     assert config.WORKTREE_LEASE_HEARTBEAT_S * 2 < config.WORKTREE_LEASE_TIMEOUT_S
 
 
@@ -160,7 +160,7 @@ def test_release_waits_for_inflight_heartbeat(tmp_path, monkeypatch):
 def test_heartbeat_survives_write_error(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORKTREE_LEASE_HEARTBEAT_S", 0.01)
     lease = gitops.WorktreeLease(_wt(tmp_path))
-    gitops.write_lease(lease._wt, lease._token)  # Heartbeat erneuert nur eine eigene Lease
+    gitops.write_lease(lease._wt, lease._token)  # heartbeat renews only its own lease
     calls = []
 
     def boom(wt, token):
@@ -219,7 +219,7 @@ def _own_lease(tmp_path):
 
 def test_renew_stops_when_lease_removed(tmp_path):
     wt, lease = _own_lease(tmp_path)
-    gitops.lease_path(wt).unlink()  # z. B. abgelaufen und von fremdem Cleanup weggeräumt
+    gitops.lease_path(wt).unlink()  # e.g. expired and cleared away by a foreign cleanup
     assert not lease._renew()
     assert not gitops.lease_path(wt).exists()
 
@@ -258,7 +258,7 @@ def test_renew_waits_while_cleanup_holds_lock(tmp_path):
 
 
 def test_cleanup_checks_under_lock_and_removes_outside(orphan_env, monkeypatch):
-    """ADR 0028: Lease-Prüfung + Claim unter `lease_lock`, `remove_worktree` außerhalb."""
+    """ADR 0028: lease check + claim under `lease_lock`, `remove_worktree` outside."""
     proj, _ = orphan_env
     monkeypatch.setattr("fabrikant.runs.get_run", lambda rid, p: None)
     lock_key = str(proj.with_name(proj.name + ".lock"))
@@ -277,8 +277,8 @@ def test_cleanup_checks_under_lock_and_removes_outside(orphan_env, monkeypatch):
 
 
 def test_cleanup_claims_lease_before_removal(orphan_env, monkeypatch, alive):
-    """ADR 0028: Die Lease wird unter `lease_lock` entfernt (Claim), bevor `remove_worktree` läuft;
-    eine frische Lease eines lebenden Prozesses bleibt unangetastet."""
+    """ADR 0028: the lease is removed under `lease_lock` (claim) before `remove_worktree` runs;
+    a fresh lease of a live process stays untouched."""
     proj, _ = orphan_env
     monkeypatch.setattr("fabrikant.runs.get_run", lambda rid, p: None)
     _lease(proj / "stale", OTHER_PID, time.time() - config.WORKTREE_LEASE_TIMEOUT_S - 1)
@@ -291,7 +291,7 @@ def test_cleanup_claims_lease_before_removal(orphan_env, monkeypatch, alive):
 
     monkeypatch.setattr(gitops, "remove_worktree", fake_remove)
     gitops.cleanup_orphaned_worktrees()
-    assert seen and not any(seen)  # Claim: Lease weg, bevor `remove_worktree` aufgerufen wird
+    assert seen and not any(seen)  # claim: lease gone before `remove_worktree` is called
     assert gitops.lease_path(proj / "live").exists()
 
 
@@ -353,7 +353,7 @@ def test_lease_info_roundtrip():
 
 
 def test_heartbeat_slightly_in_future_still_protects(tmp_path, alive):
-    """Uhr zurückgestellt (NTP): eine lebende Lease darf nicht ungeschützt werden."""
+    """Clock turned back (NTP): a live lease must not become unprotected."""
     wt = _wt(tmp_path)
     now = time.time()
     _lease(wt, OTHER_PID, now + config.WORKTREE_LEASE_TIMEOUT_S / 2)
@@ -396,9 +396,9 @@ def test_remove_worktree_keeps_lease_renewed_meanwhile(tmp_path, monkeypatch):
 
     def renew_then_remove(*args, **kwargs):
         argv = list(args[0]) if args else []
-        if "rev-parse" in argv:  # repo_lock → _git_common_dir: kein Git-Repo → kein Lock
+        if "rev-parse" in argv:  # repo_lock → _git_common_dir: no git repo → no lock
             return types.SimpleNamespace(returncode=1, args=argv, stdout="", stderr="")
-        gitops.write_lease(wt)  # z. B. Heartbeat des Besitzers während des git-Aufrufs
+        gitops.write_lease(wt)  # e.g. heartbeat of the owner during the git call
         wt.rmdir()
         return types.SimpleNamespace(returncode=0, args=argv, stdout="", stderr="")
 
@@ -423,7 +423,7 @@ def test_finish_workdir_releases_lease_on_exception(monkeypatch):
     released = []
 
     def boom(rn):
-        raise RuntimeError("merge kaputt")
+        raise RuntimeError("merge broken")
 
     monkeypatch.setattr(engine, "_merge_agent_state", boom)
     rn = types.SimpleNamespace(
@@ -435,7 +435,7 @@ def test_finish_workdir_releases_lease_on_exception(monkeypatch):
         emit=print,
         lease=types.SimpleNamespace(release=lambda: released.append(True)),
     )
-    with pytest.raises(RuntimeError, match="merge kaputt"):
+    with pytest.raises(RuntimeError, match="merge broken"):
         engine._finish_workdir(rn, paused=False)  # type: ignore[reportArgumentType]
     assert released == [True]
     assert rn.lease is None

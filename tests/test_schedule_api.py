@@ -36,7 +36,7 @@ def sched_home(tmp_path, monkeypatch):
         "    triggers:\n      - {type: manual}\n"
         '    steps:\n      - {type: shell, name: a, cmd: "true"}\n'
         "  slowloop:\n"
-        "    description: slow-loop (Queue-Test, eigener Scope ohne Worktree)\n"
+        "    description: slow-loop (queue test, own scope without worktree)\n"
         "    worktree: false\n"
         "    max_parallel: 1\n"
         "    triggers:\n      - {type: manual}\n"
@@ -84,8 +84,8 @@ def test_get_schedule_shape(sched_url):
     assert status == 200
     assert set(body) == {"now", "loops", "onetime", "queue"}
     assert body["onetime"] == []
-    assert len(body["loops"]) == 1  # nur der cron-Loop
-    # Queue: leer (keine Runs); Pool-Größe ist Modul-Global (Suite-Zustand erlaubt)
+    assert len(body["loops"]) == 1  # only the cron loop
+    # Queue: empty (no runs); pool size is a module global (suite state is allowed)
     queue = body["queue"]
     assert set(queue) == {
         "pool",
@@ -109,7 +109,7 @@ def test_get_schedule_shape(sched_url):
     assert loop["last"] is None
     assert loop["last_fire"] is None  # no cron fire in this server process yet (#389)
     assert loop["next_due"] == loop["next"][0]
-    # Nächste Fire-Zeiten: > now, 10er-Minuten, aufsteigend
+    # Next fire times: > now, 10-minute marks, ascending
     now = datetime.fromisoformat(body["now"])
     assert 0 < len(loop["next"]) <= 5
     for iso in loop["next"]:
@@ -119,7 +119,7 @@ def test_get_schedule_shape(sched_url):
 
 
 def test_onetime_post_and_delete_roundtrip(sched_url):
-    # Ansetzen (Uhrzeit heute — parse_when rollt zurück, falls schon vorbei)
+    # Schedule it (time today — parse_when rolls it back if already past)
     at = datetime.now().replace(second=0, microsecond=0) + timedelta(minutes=37)
     status, body = _req(
         f"{sched_url}/api/schedule/onetime",
@@ -131,13 +131,13 @@ def test_onetime_post_and_delete_roundtrip(sched_url):
     assert entry["project"] == "sched" and entry["loop"] == "cronloop" and entry["note"] == "test"
     assert datetime.fromisoformat(entry["at"]) > datetime.now()
 
-    # GET /api/schedule zeigt den Eintrag (global + am Loop)
+    # GET /api/schedule shows the entry (globally + on the loop)
     status, body = _req(f"{sched_url}/api/schedule")
     assert status == 200
     assert body["onetime"] == [entry]
     assert body["loops"][0]["onetime"] == entry
 
-    # Ersetzen (dieselbe Projekt/Loop → nur ein Eintrag)
+    # Replace (same project/loop → only one entry)
     at2 = at + timedelta(minutes=10)
     status, body = _req(
         f"{sched_url}/api/schedule/onetime",
@@ -147,7 +147,7 @@ def test_onetime_post_and_delete_roundtrip(sched_url):
     assert status == 200
     assert len(schedule.list_onetimes()) == 1
 
-    # Entfernen
+    # Remove
     status, body = _req(
         f"{sched_url}/api/schedule/onetime",
         "DELETE",
@@ -179,15 +179,15 @@ def test_onetime_post_validation(sched_url):
 
 
 def test_queue_shows_running_and_waiting(sched_url):
-    """Queue-Sektion: laufender Run (Elapsed) + zweiter Run wartet (slot/Scope).
+    """Queue section: a running run (elapsed) + a second run waiting (slot/scope).
 
-    slowloop = `worktree: false` → eigener Scope `sched::slowloop`, kein
-    Worktree nötig. Run 1 läuft 30 s (sleep); Run 2 blockiert auf dem Claim
-    desselben Scopes → queued-Record mit `est: slot`."""
+    slowloop = `worktree: false` → its own scope `sched::slowloop`, no
+    worktree needed. Run 1 runs for 30 s (sleep); run 2 blocks on the claim
+    of the same scope → queued record with `est: slot`."""
     status, body = _req(f"{sched_url}/api/runs", "POST", {"project": "sched", "loop": "slowloop"})
     assert status in (200, 202), body
 
-    # Run 1 wird als running sichtbar (Record entsteht nach Claim)
+    # Run 1 becomes visible as running (the record is created after the claim)
     deadline = time.time() + 10
     running = []
     while time.time() < deadline:
@@ -196,22 +196,22 @@ def test_queue_shows_running_and_waiting(sched_url):
         if running:
             break
         time.sleep(0.2)
-    assert running, "slowloop-Run wurde nicht als running sichtbar"
+    assert running, "slowloop run did not become visible as running"
     assert running[0]["project"] == "sched" and running[0]["loop"] == "slowloop"
     assert running[0]["trigger"] == "manual"
     assert running[0]["elapsed_s"] >= 0 and running[0]["started"]
 
-    # Run 2 (gleicher Scope) → wartet als Vorrang-Claim (queued-Record sofort)
-    status, body = _req(f"{sched_url}/api/runs", "POST", {"project": "sched", "loop": "slowloop", "note": "wartend"})
+    # Run 2 (same scope) → waits as a priority claim (queued record immediately)
+    status, body = _req(f"{sched_url}/api/runs", "POST", {"project": "sched", "loop": "slowloop", "note": "waiting"})
     assert status in (200, 202), body
     _, body = _req(f"{sched_url}/api/schedule")
     queue = body["queue"]
     waiting = [e for e in queue["queued"] if e["loop"] == "slowloop"]
-    assert waiting, f"wartender Run nicht in Queue: {queue}"
+    assert waiting, f"waiting run not in queue: {queue}"
     assert waiting[0]["est"] == "slot"
     assert waiting[0]["queued_at"]
     assert queue["priority_waiters"].get("sched::slowloop", 0) >= 1
-    # Slot-Kontext: Projekt im Snapshot, eigener Scope belegt keinen Projekt-Slot
+    # Slot context: project in the snapshot, its own scope occupies no project slot
     assert {p["name"] for p in queue["projects"]} == {"sched"}
     proj = queue["projects"][0]
     assert proj["slots_used"] == 0 and proj["slots_limit"] == 1
@@ -237,7 +237,7 @@ def test_queue_shows_loop_limit(sched_url):
 
 
 def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
-    """Pool-Queue: `now` nur, solange belegte Worker + FIFO-Position < Pool-Größe."""
+    """Pool queue: `now` only while busy workers + FIFO position < pool size."""
     from fabrikant import server_payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
 
     monkeypatch.setattr(server, "pool_status", lambda: {"workers": 2, "busy": 1, "queue": 2})
@@ -255,9 +255,9 @@ def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
 
 
 def test_queue_trigger_snapshot_refines_persisted_queued_est(sched_url, monkeypatch):
-    """Persistierter queued Trigger-Record + Pool-Snapshot (gleicher Key): der
-    Snapshot überschreibt die `slot`-Schätzung des Records mit der FIFO-Schätzung
-    (kein Duplikat, kein `slot` für einen im Pool wartenden Trigger-Run)."""
+    """Persisted queued trigger record + pool snapshot (same key): the
+    snapshot overwrites the record's `slot` estimate with the FIFO estimate
+    (no duplicate, no `slot` for a trigger run waiting in the pool)."""
     from helpers import put_run
 
     from fabrikant import server_payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
@@ -289,6 +289,6 @@ def test_queue_trigger_snapshot_refines_persisted_queued_est(sched_url, monkeypa
     cron_entries = [e for e in queued if e["loop"] == "cronloop"]
     assert len(cron_entries) == 1
     assert cron_entries[0]["id"] == "r-queued-cron"
-    assert cron_entries[0]["est"] == "now"  # Snapshot (busy 1 + FIFO 0 < 2 workers), nicht "slot"
+    assert cron_entries[0]["est"] == "now"  # Snapshot (busy 1 + FIFO 0 < 2 workers), not "slot"
     est = {e["loop"]: e["est"] for e in queued}
     assert est == {"cronloop": "now", "manualloop": "worker"}

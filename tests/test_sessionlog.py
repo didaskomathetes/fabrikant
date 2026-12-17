@@ -94,8 +94,8 @@ def test_serve_reaps_before_scheduler(monkeypatch):
 
 
 def test_resume_no_seq_collision():
-    # Review M1/L3: Resume setzt den seq-Counter an, Status zurück auf running,
-    # keine doppelte sessions-Zeile.
+    # Review M1/L3: resume sets the seq counter, status back to running,
+    # no duplicate sessions row.
     lg = _session_log("r1")
     lg.start()
     lg.event("step_start", step_name="a", step_type="shell")
@@ -104,12 +104,12 @@ def test_resume_no_seq_collision():
     lg2.event("step_done", step_name="a", step_type="shell", status="pass")
     lg2.finish("pass")
     seqs = [e["seq"] for e in sessionlog.session_log_dump("r1")["events"]]
-    assert len(seqs) == len(set(seqs)) and seqs == sorted(seqs)  # eindeutig + monoton
+    assert len(seqs) == len(set(seqs)) and seqs == sorted(seqs)  # unique + monotonic
     assert len(seqs) == 5
 
 
 def test_checkpoint_duplicate_kept():
-    # Review M3: append-only — Dup-Checkpoint (Step-Rerun) bleibt das alte.
+    # Review M3: append-only — a duplicate checkpoint (step rerun) keeps the old one.
     lg = _session_log("s9")
     lg.start()
     lg.checkpoint(0, "a", "pass", duration_s=1.0)
@@ -120,23 +120,23 @@ def test_checkpoint_duplicate_kept():
 
 # ---------------------------------------------------------------- Redaction
 def test_event_data_redacted(monkeypatch):
-    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["hidden-value-123"])
     lg = _session_log("s3")
     lg.start()
-    lg.event("step_done", step_name="a", status="pass", output="PASS=geheim-wert-123 ok")
+    lg.event("step_done", step_name="a", status="pass", output="PASS=hidden-value-123 ok")
     blobs = [e["data"] for e in sessionlog.session_log_dump("s3")["events"]]
-    assert blobs and all("geheim-wert-123" not in b for b in blobs)
+    assert blobs and all("hidden-value-123" not in b for b in blobs)
 
 
 def test_artifact_and_checkpoint_redacted_once_at_emit(monkeypatch):
     """ADR 0091 stage 2: every session-log entry is redacted by the pipeline, not by the channel."""
-    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["hidden-value-123"])
     lg = _session_log("s4")
     lg.start()
-    lg.artifact("step-geheim-wert-123", "file", "/tmp/geheim-wert-123.txt")
-    lg.checkpoint(0, "a", "pass", note="geheim-wert-123", api_token="plain-but-secret-key")
+    lg.artifact("step-hidden-value-123", "file", "/tmp/hidden-value-123.txt")
+    lg.checkpoint(0, "a", "pass", note="hidden-value-123", api_token="plain-but-secret-key")
     dump = json.dumps(sessionlog.session_log_dump("s4"))
-    assert "geheim-wert-123" not in dump
+    assert "hidden-value-123" not in dump
     [checkpoint] = _checkpoints("s4")
     assert json.loads(checkpoint["data"])["api_token"] == secrets.MASKED_VALUE
 
@@ -166,20 +166,20 @@ def test_step_finish_token_counts_survive_the_real_session_log():
 
 def test_secret_dict_keys_redacted_in_tool_payloads(monkeypatch):
     """Parsed tool-call JSON can carry a secret as a key; the emit redaction covers keys too."""
-    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["hidden-value-123"])
     lg = _session_log("s9")
     lg.start()
-    lg.event("tool_call", step_name="a", tool={"call": {"geheim-wert-123": "v"}})
+    lg.event("tool_call", step_name="a", tool={"call": {"hidden-value-123": "v"}})
     [data] = _event_data("s9", "tool_call")
     assert data == {"tool": {"call": {"[REDACTED]": "v"}}}
 
 
 def test_non_json_data_is_stringified_before_redaction(monkeypatch):
-    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["hidden-value-123"])
 
     class Opaque:
         def __str__(self):
-            return "obj geheim-wert-123"
+            return "obj hidden-value-123"
 
     lg = _session_log("s6")
     lg.start()
@@ -241,7 +241,7 @@ def test_engine_approval_event(projects_dir, tmp_path):
 
 # ---------------------------------------------------------------- Agent
 class _FakeOpenCode:
-    """Fakes den opencode-Poll-Stream: 2 Polls (running → done), 2 Tools."""
+    """Fakes the opencode poll stream: 2 polls (running → done), 2 tools."""
 
     @classmethod
     def create(cls, step, endpoint, model, stale_after):
@@ -252,14 +252,14 @@ class _FakeOpenCode:
             [
                 {
                     "status": "running",
-                    "text": "arbeite...",
+                    "text": "working...",
                     "tools": ["read"],
                     "tokens": {"input": 4, "output": 1},
                     "cost": 0.0,
                 },
                 {
                     "status": "done",
-                    "text": "Erledigt",
+                    "text": "Done",
                     "tools": ["read", "bash"],
                     "tokens": {"input": 10, "output": 5},
                     "cost": 0.001,
@@ -297,15 +297,15 @@ def test_agent_events_landed(projects_dir, tmp_path, monkeypatch):
         tmp_path,
         "agentproj",
         "- name: agent-step\n  type: agent\n  backend: opencode\n"
-        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Mach was\n",
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Do something\n",
     )
     rec = run_loop("agentproj", "s", trigger="test")
     assert rec["status"] == "pass"
     kinds = _events(rec["id"])
     assert "tool_call" in kinds and "message" in kinds and "cost" in kinds
     tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
-    assert tools == ["read", "bash"]  # Dedupe: read nur einmal
-    # keine Doppelzählung: das Usage steht nur in den step_done-Events (cost-Events sind Telemetrie)
+    assert tools == ["read", "bash"]  # Dedupe: read only once
+    # no double counting: the usage is only in the step_done events (cost events are telemetry)
     usages = [d.get("usage") or {} for d in _event_data(rec["id"], "step_done")]
     assert sum(u.get("prompt_tokens", 0) for u in usages) == 10
     assert sum(u.get("completion_tokens", 0) for u in usages) == 5
@@ -313,7 +313,7 @@ def test_agent_events_landed(projects_dir, tmp_path, monkeypatch):
 
 
 class _FlakyTranscriptOpenCode(_FakeOpenCode):
-    """Transcript liefert erst Messages (mit Tool-Part), dann temporär ``[]``."""
+    """The transcript first delivers messages (with a tool part), then temporarily ``[]``."""
 
     def __init__(self, endpoint, model, stale_after=900):
         super().__init__(endpoint, model, stale_after)
@@ -339,12 +339,12 @@ def test_agent_empty_transcript_poll_does_not_duplicate_tools(projects_dir, tmp_
         tmp_path,
         "agentproj3",
         "- name: agent-step\n  type: agent\n  backend: opencode\n"
-        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Mach was\n",
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Do something\n",
     )
     rec = run_loop("agentproj3", "s", trigger="test")
     assert rec["status"] == "pass"
     tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
-    # Poll 1: Tool aus der Message; Poll 2 (leeres Transcript): nur das neue "bash".
+    # Poll 1: tool from the message; poll 2 (empty transcript): only the new "bash".
     assert [t["tool"] if isinstance(t, dict) else t for t in tools] == ["read", "bash"]
 
 
@@ -359,7 +359,7 @@ def test_agent_usage_in_run_record(projects_dir, tmp_path, monkeypatch):
         tmp_path,
         "agentproj2",
         "- name: agent-step\n  type: agent\n  backend: opencode\n"
-        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Mach was\n",
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Do something\n",
     )
     rec = run_loop("agentproj2", "s", trigger="test")
     step = rec["steps"][0]
@@ -376,7 +376,7 @@ class _ToolCallsOpenCode(_FakeOpenCode):
         super().__init__(endpoint, model, stale_after)
         calls = [{"tool": "bash", "input": {"command": "ls -la"}, "status": "completed"}]
         self._seq = iter(
-            [{"status": "done", "text": "Erledigt", "tools": ["bash"], "tool_calls": calls, "tokens": {}, "cost": 0.0}]
+            [{"status": "done", "text": "Done", "tools": ["bash"], "tool_calls": calls, "tokens": {}, "cost": 0.0}]
         )
 
 
@@ -392,7 +392,7 @@ def test_agent_trace_records_tool_arguments(projects_dir, tmp_path, monkeypatch)
         tmp_path,
         "agentproj4",
         "- name: agent-step\n  type: agent\n  backend: opencode\n"
-        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Mach was\n",
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Do something\n",
     )
     rec = run_loop("agentproj4", "s", trigger="test")
     assert rec["status"] == "pass"
@@ -423,7 +423,7 @@ def test_agent_trace_tool_calls_not_duplicated_across_polls(projects_dir, tmp_pa
         tmp_path,
         "agentproj5",
         "- name: agent-step\n  type: agent\n  backend: opencode\n"
-        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Mach was\n",
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Do something\n",
     )
     rec = run_loop("agentproj5", "s", trigger="test")
     assert rec["status"] == "pass"

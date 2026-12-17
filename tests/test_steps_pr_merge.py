@@ -1,4 +1,4 @@
-"""Step: pr_merge (ADR 0010) — PR mergen via Developer-Token."""
+"""Step: pr_merge (ADR 0010) — merge a PR via the developer token."""
 
 from __future__ import annotations
 
@@ -37,10 +37,10 @@ def test_merge_ok_squash(monkeypatch):
     seen = _patch(monkeypatch, {"merged": True, "html_url": "https://gh/commit/x"})
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
     assert res["ok"] is True
-    assert "gemerged" in res["summary"]
+    assert "merged" in res["summary"]
     assert seen["method"] == "PUT"
     assert seen["url"] == "https://api.github.com/repos/o/r/pulls/7/merge"
-    assert seen["token"] == "tok-dev"  # Developer-Identity (App)
+    assert seen["token"] == "tok-dev"  # developer identity (app)
     assert seen["payload"] == {"merge_method": "squash"}
 
 
@@ -106,7 +106,7 @@ def test_merge_missing_repo_raises():
         pr_merge._step_pr_merge({"pr_number": "1"}, {})
 
 
-# ---------------------------------------------------------------- Fehlerklasse (ADR 0035)
+# ---------------------------------------------------------------- Failure class (ADR 0035)
 @pytest.mark.parametrize(
     ("code", "kind"), [(405, "outcome"), (409, "outcome"), (502, "transient"), (403, "environment")]
 )
@@ -130,7 +130,7 @@ def test_merge_auth_error_from_adapter_is_environment(monkeypatch, code):
 def test_merge_config_and_refusal_kinds(monkeypatch):
     _patch(monkeypatch, {"merged": False, "message": "nope"})
     assert pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})["failure_kind"] == "outcome"
-    # PR-Number fehlt im Kontext (z. B. kein PR im Vorlauf) — kein Umgebungsfehler
+    # PR number missing from the context (e.g. no PR in the preceding steps) — not an environment error
     assert pr_merge._step_pr_merge({}, {"repo": "o/r"})["failure_kind"] == "unknown"
     assert pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r", "method": "x"})["failure_kind"] == "environment"
 
@@ -139,7 +139,7 @@ def test_merge_config_and_refusal_kinds(monkeypatch):
 OLD, NEW = "old111", "new222"
 
 
-def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeable=null = noch nicht berechnet
+def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeable=null = not yet computed
     return {"head": {"sha": head}, "base": {"ref": "main"}, "mergeable": mergeable, "mergeable_state": state}
 
 
@@ -154,7 +154,7 @@ def _run_check(name, status="COMPLETED", conclusion: str | None = "SUCCESS", req
 
 
 def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None, checks=None, merge_exc=None):
-    """Fake-GitHub: GET pull liefert ``pr_seq`` nacheinander (letzter bleibt), compare ``behind_by``.
+    """Fake GitHub: GET pull yields ``pr_seq`` one after another (the last one stays), compare ``behind_by``.
 
     ``checks``: GraphQL answers of `required_checks` one after the other (the last one stays; default: no checks);
     ``merge_exc``: the merge raises it."""
@@ -617,7 +617,7 @@ def test_update_branch_unmergeable_after_update(monkeypatch):
 
 
 def test_update_branch_wait_timeout_is_transient(monkeypatch):
-    _patch_update(monkeypatch, pr_seq=[_pr(OLD)])  # Head ändert sich nie
+    _patch_update(monkeypatch, pr_seq=[_pr(OLD)])  # head never changes
     monkeypatch.setattr(pr_merge, "_UPDATE_WAIT_TIMEOUT_S", 0)
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and res["failure_kind"] == "transient"

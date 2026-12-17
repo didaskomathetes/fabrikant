@@ -581,7 +581,7 @@ def sync_base(repo: str, num: int, conflict_label: str = CONFLICT_LABEL, merge_q
             conflict = "conflict" in (e.stderr or "").lower()
             result = {
                 "action": SYNC_CONFLICT if conflict else SYNC_PENDING,
-                "reason": f"update-branch abgelehnt (HTTP 422{', Konflikt' if conflict else ', Head bewegt'})",
+                "reason": f"update-branch rejected (HTTP 422{', conflict' if conflict else ', head moved'})",
             }
     if result["action"] != SYNC_PENDING:
         _set_label(repo, num, conflict_label, present=result["action"] == SYNC_CONFLICT, labels=labels)
@@ -752,7 +752,7 @@ def post_review(repo: str, num: int, payload: dict, *, comment_only: bool = Fals
             raise
     request = build_review(payload, comment_only=comment_only, inline=False)
     res = _gh_json("api", "--method", "POST", endpoint, "--input", "-", stdin=json.dumps(request))
-    return {"posted": True, "url": res.get("html_url", ""), "inline": 0, "fallback": "Inline abgelehnt (422)"}
+    return {"posted": True, "url": res.get("html_url", ""), "inline": 0, "fallback": "Inline rejected (422)"}
 
 
 # ── Threads ──

@@ -24,7 +24,7 @@ from . import config
 from .i18n import t
 
 VIEWER, OPERATOR, ADMIN = "viewer", "operator", "admin"
-ROLES = (VIEWER, OPERATOR, ADMIN)  # aufsteigende Rechte
+ROLES = (VIEWER, OPERATOR, ADMIN)  # ascending privileges
 MODE_NONE, MODE_LOCAL, MODE_OIDC = "none", "local", "oidc"
 MODES = (MODE_NONE, MODE_LOCAL, MODE_OIDC)
 
@@ -63,7 +63,7 @@ class Principal:
         return ROLES.index(self.role) >= ROLES.index(required)
 
 
-# ---------------------------------------------------------------- Konfiguration
+# ---------------------------------------------------------------- Configuration
 def mode() -> str:
     """Active auth mode from ``FABRIKANT_AUTH`` (default ``none``)."""
     value = os.environ.get("FABRIKANT_AUTH", MODE_NONE).strip().lower() or MODE_NONE
@@ -73,7 +73,7 @@ def mode() -> str:
 
 
 def session_ttl() -> int:
-    """Session-Lebensdauer in Sekunden (``FABRIKANT_SESSION_TTL``)."""
+    """Session lifetime in seconds (``FABRIKANT_SESSION_TTL``)."""
     try:
         return max(60, int(os.environ.get("FABRIKANT_SESSION_TTL", DEFAULT_SESSION_TTL_S)))
     except ValueError:
@@ -98,7 +98,7 @@ def check_bind(host: str) -> None:
 
 # ---------------------------------------------------------------- passwords
 def hash_password(password: str) -> str:
-    """scrypt-Hash im Format ``scrypt$n$r$p$salt$hash`` (hex)."""
+    """scrypt hash in the format ``scrypt$n$r$p$salt$hash`` (hex)."""
     salt = secrets.token_bytes(SCRYPT_SALT_BYTES)
     digest = _scrypt(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)
     return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt.hex()}${digest.hex()}"
@@ -123,7 +123,7 @@ def verify_password(password: str, stored: str) -> bool:
 _DUMMY_HASH = hash_password(secrets.token_hex(8))  # same compute time for an unknown user
 
 
-# ---------------------------------------------------------------- Benutzer-Store
+# ---------------------------------------------------------------- User store
 class UserEntry(TypedDict):
     """Persisted user entry; a missing ``role`` counts as ``viewer``."""
 
@@ -278,7 +278,7 @@ def drop_user_sessions(name: str) -> None:
             del _sessions[key]
 
 
-# ---------------------------------------------------------------- Autorisierung
+# ---------------------------------------------------------------- Authorization
 def required_role(method: str, path: str) -> str | None:
     """Minimum role for a route; ``None`` = public.
 

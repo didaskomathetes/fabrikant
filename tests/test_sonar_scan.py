@@ -1,6 +1,6 @@
 """scripts/sonar-scan.sh: exit codes report the failure class (ADR 0035, sysexits 75/78).
 
-Runs against a guaranteed-closed port resp. a health stub; `docker` and `uv` are stubs in the PATH.
+Runs against a guaranteed-closed port or a health stub; `docker` and `uv` are stubs in the PATH.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def _stub(bindir: Path, name: str, body: str) -> None:
     exe.chmod(0o755)
 
 
-def _sonar_stub(health_status: int = 200, token_body: bytes = b'{"token": "neu"}') -> type[BaseHTTPRequestHandler]:
+def _sonar_stub(health_status: int = 200, token_body: bytes = b'{"token": "new"}') -> type[BaseHTTPRequestHandler]:
     """SonarQube stub: GET (Health) answers `health_status` with GREEN, POST (token creation) `token_body`."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -199,9 +199,9 @@ def test_failed_upload_is_tempfail(tmp_path, green_server):
 
 @pytest.mark.parametrize("status", [401, 403])
 def test_rejected_cached_token_is_config_not_tempfail(tmp_path, status):
-    """Widerrufener Token: Warten heilt das nicht (ADR 0035 → environment)."""
+    """Revoked token: waiting does not fix it (ADR 0035 → environment)."""
     with _serve(_sonar_stub(health_status=status)) as url:
-        p = _run(tmp_path, token="alt", host_url=url)
+        p = _run(tmp_path, token="old", host_url=url)
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
     assert "scanner token rejected" in p.stdout
 
@@ -578,7 +578,7 @@ def _bindir_with(tmp_path: Path, **stubs: str) -> Path:
 
 
 def test_default_scan_has_no_branch_params(tmp_path, green_server):
-    """Ohne SONAR_BRANCH/SONAR_PR bleibt es bei der Main-Branch-Analyse (Loop `sonar-scan`)."""
+    """Without SONAR_BRANCH/SONAR_PR it stays with the main-branch analysis (loop `sonar-scan`)."""
     args = _scan_args(tmp_path, green_server, {})
     assert "sonar.branch" not in args and "sonar.pullrequest" not in args
 
@@ -603,7 +603,7 @@ def test_pr_passes_pull_request_params(tmp_path, green_server):
     args = _scan_args(tmp_path, green_server, {"SONAR_PR": "42", "SONAR_BRANCH": "ignored"}, bindir=bindir)
     for param in ("sonar.pullrequest.key=42", "sonar.pullrequest.branch=feat/z", "sonar.pullrequest.base=main"):
         assert f"-D{param}" in args
-    assert "sonar.branch.name" not in args  # PR hat Vorrang
+    assert "sonar.branch.name" not in args  # PR takes precedence
 
 
 def test_cli_pr_scan_uses_native_pull_request_params(tmp_path, green_server):
@@ -696,13 +696,13 @@ def test_auto_on_detached_head_is_config(tmp_path, green_server):
 
 
 def test_unresolved_placeholder_means_no_pr(tmp_path, green_server):
-    """Cron-Run desselben Loops: `{pr_number}` bleibt literal → Main-Branch-Analyse, kein gh-Aufruf."""
+    """Cron run of the same loop: `{pr_number}` stays literal → main-branch analysis, no gh call."""
     bindir = _bindir_with(tmp_path, gh="exit 99")
     args = _scan_args(tmp_path, green_server, {"SONAR_PR": "{pr_number}", "SONAR_BRANCH": "{x}"}, bindir=bindir)
     assert "sonar.branch" not in args and "sonar.pullrequest" not in args
 
 
-# --- Ergebnis-Report (SONAR_REPORT_FILE) ---------------------------------------------------------
+# --- Result report (SONAR_REPORT_FILE) ---------------------------------------------------------
 
 _REPORT_API = {
     "/api/ce/task": {"task": {"status": "SUCCESS"}},
@@ -753,7 +753,7 @@ def _report_stub() -> type[BaseHTTPRequestHandler]:
 
 
 def test_report_file_is_written_even_when_gate_is_red(tmp_path):
-    """Rotes Gate: Exit 1 (outcome), aber der Report liegt vor — der PR-Kommentar braucht ihn."""
+    """Red gate: exit 1 (outcome), but the report is written — the PR comment needs it."""
     report = tmp_path / "out" / "report.json"
     comment = tmp_path / "out" / "comment.md"
     uv = (
@@ -785,11 +785,11 @@ def test_report_file_is_written_even_when_gate_is_red(tmp_path):
     assert "[src/x.py:3](https://github.com/o/r/blob/abc/src/x.py#L3)" in comment.read_text()
 
 
-# --- Fremde Projekte (SONAR_PROJECT_DIR, SONAR_TEST_CMD, SONAR_SCANNER, SONAR_SCANNER_ARGS) ------------
+# --- External projects (SONAR_PROJECT_DIR, SONAR_TEST_CMD, SONAR_SCANNER, SONAR_SCANNER_ARGS) ------------
 
 
 def test_other_project_uses_its_dir_test_cmd_scanner_and_args(tmp_path, green_server):
-    """Merchant-Assistant & Co.: Tests/Scanner laufen im Projekt, nicht im fabrikant-Verzeichnis."""
+    """Merchant Assistant & co.: tests/scanner run in the project, not in the fabrikant directory."""
     project = tmp_path / "proj"
     project.mkdir()
     out = tmp_path / "scanner-call"
@@ -885,7 +885,7 @@ def test_empty_coverage_paths_passes_no_coverage_arg(tmp_path, green_server):
     assert out.read_text().split() == ["-Dsonar.branch.name=feat/x"]
 
 
-# --- Analyzer-Reports (SONAR_LINT_CMD → ruff/bandit/pyright als externe Issues) ---------------------------------
+# --- Analyzer reports (SONAR_LINT_CMD → ruff/bandit/pyright as external issues) ---------------------------------
 
 
 def test_lint_reports_are_passed_to_scanner(tmp_path, green_server):
@@ -938,7 +938,7 @@ def test_other_project_has_no_default_lint_cmd(tmp_path, green_server):
 
 
 def test_fabrikant_default_lint_cmd_runs_lint_reports(tmp_path, green_server):
-    """Ohne SONAR_LINT_CMD ruft der fabrikant-Scan `scripts/lint.sh --reports <SONAR_LINT_DIR>` im Projekt auf."""
+    """Without SONAR_LINT_CMD the fabrikant scan calls `scripts/lint.sh --reports <SONAR_LINT_DIR>` in the project."""
     scripts = tmp_path / "fab" / "scripts"
     scripts.mkdir(parents=True)
     script = scripts / "sonar-scan.sh"

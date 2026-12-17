@@ -1,4 +1,4 @@
-"""`gh`-Wrapper: frisches Identity-Token pro Call aus FABRIKANT_ENV_FILE (ADR 0010)."""
+"""`gh` wrapper: fresh identity token per call from FABRIKANT_ENV_FILE (ADR 0010)."""
 
 import os
 import stat
@@ -11,7 +11,7 @@ from fabrikant import gitops
 
 @pytest.fixture
 def fake_gh(tmp_path, monkeypatch):
-    """Fake-`gh` im PATH, das das effektive GH_TOKEN ausgibt."""
+    """Fake `gh` in PATH that prints the effective GH_TOKEN."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
     gh = bindir / "gh"
@@ -32,7 +32,7 @@ def test_wrapper_picks_up_refreshed_token_after_spawn(fake_gh):
     fake_gh.write_text("GITHUB_TOKEN=old\n")
     env = gitops.github_env("dev")
     assert _run_gh(env) == "token=old/old"
-    # Cron-Refresh nach > 1h überschreibt die Datei — die Prozess-Env bleibt fix
+    # Cron refresh after > 1h overwrites the file — the process env stays fixed
     fake_gh.write_text('OTHER=1\nGITHUB_TOKEN="new"\n')
     assert env["GH_TOKEN"] == "old"
     assert _run_gh(env) == "token=new/new"

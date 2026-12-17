@@ -1,4 +1,4 @@
-"""Schedule-View-Backend: Cron-Ausblick, When-Parsing, One-time-Store, Scheduler-Fire."""
+"""Schedule-view backend: cron preview, when parsing, one-time store, scheduler fire."""
 
 from __future__ import annotations
 
@@ -35,24 +35,24 @@ def test_cron_crosses_year():
 
 
 def test_cron_never_matching_returns_empty():
-    # Februar hat nie 31 Tage → nie passend (wie cron_matches: False für immer)
+    # February never has 31 days → never matches (like cron_matches: False forever)
     assert schedule.next_cron_times("0 31 2 * *", NOW, 3) == []
 
 
 def test_cron_invalid_expression_returns_empty():
-    assert schedule.next_cron_times("nicht cron", NOW, 3) == []
-    assert schedule.next_cron_times("* * * *", NOW, 3) == []  # 4 Felder
+    assert schedule.next_cron_times("not cron", NOW, 3) == []
+    assert schedule.next_cron_times("* * * *", NOW, 3) == []  # 4 fields
 
 
 def test_cron_matches_cron_matches_semantics():
-    """Jede zurückgegebene Zeit erfüllt cron_matches; ein Minuten-Scan findet
-    nichts dazwischen (exakt dieselbe Semantik wie der Scheduler)."""
+    """Every returned time satisfies cron_matches; a minute scan finds
+    nothing in between (exactly the scheduler's semantics)."""
     for expr in ("*/15 8-18 * * 1-5", "0 12 15 * 1", "5,20,50 6 * * *"):
         out = schedule.next_cron_times(expr, NOW, 3)
         assert out, expr
         for t in out:
             assert cron_matches(expr, t), (expr, t)
-        # Minuten-Scan über das Fenster bis zum letzten Ergebnis: keine Lücken
+        # minute scan over the window up to the last result: no gaps
         last = out[-1]
         scanned = []
         t = NOW.replace(second=0, microsecond=0) + timedelta(minutes=1)
@@ -80,7 +80,7 @@ def test_parse_when_relative():
     assert schedule.parse_when("in 2h", NOW) == NOW + timedelta(hours=2)
     assert schedule.parse_when("in 5 sec", NOW) == NOW + timedelta(seconds=5)
     assert schedule.parse_when("in 1 tag", NOW) == NOW + timedelta(days=1)
-    assert schedule.parse_when("IN 10 Min", NOW) == NOW + timedelta(minutes=10)
+    assert schedule.parse_when("IN 10 MIN", NOW) == NOW + timedelta(minutes=10)
 
 
 def test_parse_when_iso():
@@ -89,7 +89,7 @@ def test_parse_when_iso():
 
 
 def test_parse_when_iso_with_timezone_converted_to_local():
-    # Machine-unabhängig: 09:00+01:00 == 08:00 UTC → in die lokale Zeit konvertiert
+    # machine-independent: 09:00+01:00 == 08:00 UTC → converted to local time
     expected = datetime(2026, 11, 6, 8, 0, tzinfo=UTC).astimezone().replace(tzinfo=None)
     dt = schedule.parse_when("2026-11-06T09:00:00+01:00", NOW)
     assert dt.tzinfo is None
@@ -122,7 +122,7 @@ def _write_project(projects_dir: Path, name: str = "p", loop: str = "l") -> None
 def test_onetime_add_list_remove(projects_dir):
     _write_project(projects_dir)
     at = datetime(2026, 11, 5, 15, 5)
-    entry = schedule.add_onetime("p", "l", at, "notiz")
+    entry = schedule.add_onetime("p", "l", at, "note")
     assert entry["project"] == "p" and entry["loop"] == "l"
     assert entry["at"] == "2026-11-05T15:05:00"
     assert schedule.list_onetimes() == [entry]
@@ -134,7 +134,7 @@ def test_onetime_add_list_remove(projects_dir):
 def test_onetime_add_replaces_existing(projects_dir):
     _write_project(projects_dir)
     schedule.add_onetime("p", "l", datetime(2026, 11, 5, 15, 5))
-    entry = schedule.add_onetime("p", "l", datetime(2026, 11, 5, 16, 0), "neu")
+    entry = schedule.add_onetime("p", "l", datetime(2026, 11, 5, 16, 0), "new")
     assert schedule.list_onetimes() == [entry]
 
 
@@ -151,17 +151,17 @@ def test_onetime_pop_due_removes_atomically(projects_dir):
     due = schedule.add_onetime("p", "l", NOW - timedelta(seconds=1))
     got = schedule.pop_due(NOW)
     assert got == [due]
-    assert schedule.pop_due(NOW) == []  # zweiter Pop: leer (atomar entfernt)
+    assert schedule.pop_due(NOW) == []  # second pop: empty (atomically removed)
     assert schedule.list_onetimes() == []
 
 
-# ---------------------------------------------------------------- Scheduler-Fire
+# ---------------------------------------------------------------- scheduler fire
 
 
 def test_fire_onetimes_starts_run_and_removes(projects_dir, monkeypatch):
     _write_project(projects_dir)
     at = NOW - timedelta(seconds=1)
-    schedule.add_onetime("p", "l", at, "wichtig")
+    schedule.add_onetime("p", "l", at, "important")
     started = []
 
     def fake_start(name, lname, trigger, *, run_id, note="", initial_vars=None, actor=None):
@@ -174,7 +174,7 @@ def test_fire_onetimes_starts_run_and_removes(projects_dir, monkeypatch):
     name, lname, trigger, run_id, note, actor = started[0]
     assert (name, lname, trigger, actor) == ("p", "l", "once", "scheduler")
     assert run_id.endswith("-l")
-    assert "15:05" not in note and "scheduled" in note and "wichtig" in note
+    assert "15:05" not in note and "scheduled" in note and "important" in note
     assert schedule.list_onetimes() == []
 
 
@@ -186,7 +186,7 @@ def test_fire_onetimes_disabled_drops_without_start(projects_dir, monkeypatch):
     monkeypatch.setattr(scheduler_mod, "start_priority_run", lambda *a, **k: started.append(1))
     Scheduler()._fire_onetimes(NOW)
     assert started == []
-    assert schedule.list_onetimes() == []  # verworfen, nicht retryt
+    assert schedule.list_onetimes() == []  # dropped, not retried
 
 
 def _boom(*a, **k):
@@ -198,7 +198,7 @@ def test_fire_onetimes_start_failure_requeues_with_backoff(projects_dir, monkeyp
     schedule.add_onetime("p", "l", NOW - timedelta(seconds=1))
     monkeypatch.setattr(scheduler_mod, "start_priority_run", _boom)
     Scheduler()._fire_onetimes(NOW)
-    # erneut angesetzt — mit Backoff statt alter (vergangener) Zeit → kein 2-s-Retry-Sturm
+    # rescheduled — with backoff instead of the old (past) time → no 2-s retry storm
     [entry] = schedule.list_onetimes()
     assert entry["at"] == (NOW + schedule.ONETIME_RETRY_DELAY).isoformat(timespec="seconds")
     assert entry["attempts"] == 1
@@ -217,17 +217,17 @@ def test_fire_onetimes_start_failure_gives_up_after_max_attempts(projects_dir, m
 
 
 def test_requeue_failed_keeps_newer_user_entry(projects_dir):
-    """Zwischen Pop und Requeue neu angesetzt → der neue Eintrag gewinnt."""
+    """Rescheduled between pop and requeue → the new entry wins."""
     _write_project(projects_dir)
     stale = schedule.add_onetime("p", "l", NOW - timedelta(seconds=1))
     assert schedule.pop_due(NOW) == [stale]
-    newer = schedule.add_onetime("p", "l", NOW + timedelta(hours=1), "neu")
+    newer = schedule.add_onetime("p", "l", NOW + timedelta(hours=1), "new")
     assert schedule.requeue_failed(stale, NOW) is None
     assert schedule.list_onetimes() == [newer]
 
 
 def test_onetime_with_offset_in_file_is_normalized(projects_dir):
-    """Hand-editierter Eintrag mit Offset: pop_due vergleicht ohne TypeError."""
+    """Hand-edited entry with an offset: pop_due compares without a TypeError."""
     _write_project(projects_dir)
     schedule.add_onetime("p", "l", NOW)
     path = schedule._onetime_path()
@@ -244,7 +244,7 @@ def test_onetime_add_unknown_raises_not_found(projects_dir):
         schedule.add_onetime("ghost", "l", NOW)
 
 
-# ---------------------------------------------------------------- Queue-Snapshot
+# ---------------------------------------------------------------- queue snapshot
 
 
 def test_queued_trigger_snapshot_ordering(monkeypatch):
@@ -252,7 +252,7 @@ def test_queued_trigger_snapshot_ordering(monkeypatch):
 
     monkeypatch.setattr(engine, "_queued_triggers", {("p", "b", "cron"): 200.0, ("p", "a", "cron"): 100.0})
     snap = engine.queued_trigger_snapshot()
-    assert [e["loop"] for e in snap] == ["a", "b"]  # Einreichungsreihenfolge
+    assert [e["loop"] for e in snap] == ["a", "b"]  # submission order
     assert snap[0] == {"project": "p", "loop": "a", "trigger": "cron", "enqueued_at": 100.0}
 
 
@@ -264,7 +264,7 @@ def test_pool_status_without_pool(monkeypatch):
 
     monkeypatch.setattr(engine, "_run_pool", None)
     monkeypatch.setenv("FABRIKANT_WORKERS", "7")
-    # Konfigurierte Größe, nicht 0 (Pool entsteht erst mit dem 1. Trigger-Run)
+    # configured size, not 0 (pool is only created with the 1st trigger run)
     assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
 
 
@@ -277,11 +277,11 @@ def test_slot_snapshot(monkeypatch):
     snap = runs.slot_snapshot()
     assert snap["slots_used"] == {"p": 2}
     assert snap["active"] == [["p", "l", "issue=1"]]
-    assert snap["priority_waiters"] == {"p": 1}  # Null-Warter werden herausgefiltert
+    assert snap["priority_waiters"] == {"p": 1}  # zero waiters are filtered out
 
 
 def test_worker_pool_counts_busy_workers():
-    """`busy` = laufende Works (Grundlage der `est`-Einschätzung der Pool-Queue)."""
+    """`busy` = running work (basis for the pool-queue `est` estimate)."""
     import threading
 
     from fabrikant import engine

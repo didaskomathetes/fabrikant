@@ -1,4 +1,4 @@
-"""Token-Zähler mit Cache-Aufschlüsselung: Formen (Poll/Usage), Summen, Log-Zeile, Agent-Usage."""
+"""Token counter with cache breakdown: forms (poll/usage), sums, log line, agent usage."""
 
 import pytest
 
@@ -26,7 +26,7 @@ def test_add_sums_every_field():
 
 def test_fresh_input_excludes_cache_reads_and_never_goes_negative():
     assert TokenCounts(input=100, cache_read=80, cache_write=15).fresh_input == 20
-    assert TokenCounts(input=5, cache_read=9).fresh_input == 0  # inkonsistente Backend-Zahlen
+    assert TokenCounts(input=5, cache_read=9).fresh_input == 0  # inconsistent backend numbers
 
 
 def test_billable_fresh_excludes_cache_reads_and_writes_and_never_goes_negative():
@@ -37,7 +37,7 @@ def test_billable_fresh_excludes_cache_reads_and_writes_and_never_goes_negative(
 def test_poll_form_round_trips_and_tolerates_garbage():
     t = TokenCounts(100, 5, 60, 10)
     assert TokenCounts.from_poll(t.as_poll()) == t
-    assert TokenCounts.from_poll({"input": 3, "output": 1}) == TokenCounts(3, 1)  # Alt-Form ohne Cache
+    assert TokenCounts.from_poll({"input": 3, "output": 1}) == TokenCounts(3, 1)  # old form without cache
     assert TokenCounts.from_poll(None) == TokenCounts()
     assert TokenCounts.from_poll({"input": "x", "cache_read": -1}) == TokenCounts()
 
@@ -52,7 +52,7 @@ def test_usage_form_round_trips():
         "cache_write_tokens": 10,
     }
     assert TokenCounts.from_usage(t.usage_fields()) == t
-    assert TokenCounts.from_usage("kaputt") == TokenCounts()
+    assert TokenCounts.from_usage("broken") == TokenCounts()
 
 
 def test_summary_shows_cached_share_only_when_reported():
@@ -68,7 +68,7 @@ def test_opencode_tokens_adds_cache_to_input_and_reasoning_to_output():
 
 
 def test_agent_usage_carries_cache_split_of_earlier_attempts():
-    """Ein verworfener Versuch kostet auch Cache-Tokens — sie gehören in die Summe."""
+    """A discarded attempt also costs cache tokens — they belong in the sum."""
     first = {"tokens": TokenCounts(1000, 10, 800, 100).as_poll(), "cost": 0.5}
     carry = _agent_usage(first, "claude_code", "sonnet")
     last = {"tokens": TokenCounts(500, 5, 400, 50).as_poll(), "cost": 0.25}

@@ -153,7 +153,7 @@ DEFAULT_MAX_FINDINGS = 5
 # unescaped characters in the JSON). A bounded retry heals this without discarding the round.
 VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
-DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
+DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 COMMENT_ONLY_KEY = "comment_only"  # step key (bool): post every verdict as a COMMENT review
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
@@ -604,7 +604,7 @@ _HEAD_SYNC_INTERVAL_S = 3
 
 
 def _resolve_pr_number(ctx: dict, step: dict, repo: str, provider: Provider) -> int:
-    """PR-Number: Step-Def ({pr_number} substituiert) → ctx → Lookup per Head-Branch."""
+    """PR number: step def ({pr_number} substituted) → ctx → lookup by head branch."""
     raw = _substitute(str(step.get("pr") or ""), ctx).strip()
     if not raw:
         raw = str(ctx.get("pr_number") or "").strip()

@@ -1,4 +1,4 @@
-"""Pause/Disable: Zustand, Präzedenz, Persistenz, until, Scheduler-Skip, API/CLI/Chat."""
+"""Pause/Disable: state, precedence, persistence, until, scheduler skip, API/CLI/chat."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def test_persists_and_survives_spec_change(proj, projects_dir):
     pause.set_state("p", "l", "paused", until=_future(), actor="t")
     spec = projects_dir / "p.fabrikant.yaml"
     spec.write_text(spec.read_text() + "\n# edit\n")
-    st = pause.get_state("p", "l")  # frischer Read von Disk = "Restart"
+    st = pause.get_state("p", "l")  # fresh read from disk = "restart"
     assert st["state"] == "paused" and st["until"]
 
 
@@ -110,7 +110,7 @@ def test_audit_log(proj):
         ("l", "paused", "garbage"),
         ("l", "paused", "2000-01-01T00:00:00"),
     ],
-    # Feste IDs: _future() im ID würde je Collection variieren (bricht pytest-xdist).
+    # Fixed IDs: _future() in the ID would vary per collection (breaks pytest-xdist).
     ids=["unknown-loop", "bad-state", "active-with-until", "bad-until", "past-until"],
 )
 def test_set_state_validation(proj, loop, state, until):
@@ -142,7 +142,7 @@ def test_effective_state_detail(proj):
     until = _future()
     pause.set_state("p", "l", "paused", until=until, actor="t")
     assert pause.effective_state_detail("p", "l") == {"state": "paused", "until": until}
-    pause.set_state("p", None, "paused", actor="t")  # Projekt schlägt Loop
+    pause.set_state("p", None, "paused", actor="t")  # project beats loop
     det = pause.effective_state_detail("p", "l")
     assert det["state"] == "paused" and det["until"] is None
 
@@ -159,19 +159,17 @@ def test_list_shows_paused_project_and_loop(proj, projects_dir, tmp_path, capsys
     _write_q(projects_dir, tmp_path)
     until = _future()
     proj_until = _future(h=2)
-    pause.set_state("q", None, "paused", until=proj_until, actor="t")  # Projekt pausiert bis morgen
-    pause.set_state("q", "m", "disabled", actor="t")  # Loop-Deaktivierung wird vom Projekt verdeckt
+    pause.set_state("q", None, "paused", until=proj_until, actor="t")  # project paused until tomorrow
+    pause.set_state("q", "m", "disabled", actor="t")  # loop deactivation hidden by the project
     pause.set_state("p", "l", "paused", until=until, actor="t")
-    capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
+    capsys.readouterr()  # audit lines of the set_state calls
     cli.main(["list"])
     lines = capsys.readouterr().out.splitlines()
-    assert any(
-        line.startswith("● q") and f"⏸ paused (until {proj_until})" in line for line in lines
-    )  # pausiertes Projekt
-    assert any(f"⏸ paused (until {until})" in line for line in lines)  # pausierte Loop mit Wiederaufnahme
+    assert any(line.startswith("● q") and f"⏸ paused (until {proj_until})" in line for line in lines)  # paused project
+    assert any(f"⏸ paused (until {until})" in line for line in lines)  # paused loop with resume time
     m = next(line for line in lines if line.startswith("    - m"))
-    assert "⏸ paused (until " + proj_until + ")" in m  # geerbt vom Projekt
-    assert "(own: disabled)" in m  # eigener Loop-Zustand neben dem geerbten
+    assert "⏸ paused (until " + proj_until + ")" in m  # inherited from the project
+    assert "(own: disabled)" in m  # loop's own state beside the inherited one
 
 
 def test_list_shows_loop_own_until_under_paused_project(proj, projects_dir, tmp_path, capsys):
@@ -181,11 +179,11 @@ def test_list_shows_loop_own_until_under_paused_project(proj, projects_dir, tmp_
     loop_until = _future(h=2)
     pause.set_state("q", None, "paused", until=proj_until, actor="t")
     pause.set_state("q", "m", "paused", until=loop_until, actor="t")
-    capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
+    capsys.readouterr()  # audit lines of the set_state calls
     cli.main(["list"])
     m = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("    - m"))
-    assert f"⏸ paused (until {proj_until})" in m  # effektiv: Projekt schlägt Loop
-    assert f"(own: paused until {loop_until})" in m  # eigener Resume-Zeitpunkt bleibt sichtbar
+    assert f"⏸ paused (until {proj_until})" in m  # effective: project beats loop
+    assert f"(own: paused until {loop_until})" in m  # loop's own resume time stays visible
 
 
 def test_list_json_carries_state(proj, projects_dir, tmp_path, capsys):
@@ -194,22 +192,22 @@ def test_list_json_carries_state(proj, projects_dir, tmp_path, capsys):
     pause.set_state("q", None, "paused", actor="t")
     pause.set_state("q", "m", "disabled", actor="t")
     pause.set_state("p", "l", "paused", until=until, actor="t")
-    capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
+    capsys.readouterr()  # audit lines of the set_state calls
     cli.main(["list", "--json"])
     data = json.loads(capsys.readouterr().out)
     by_name = {p["name"]: p for p in data["projects"]}
     assert by_name["q"]["state"] == "paused"
     qloop = by_name["q"]["loops"][0]
-    assert qloop["state"] == "paused"  # vom Projekt geerbt
-    assert qloop["own_state"] == "disabled" and qloop["own_until"] is None  # eigener Zustand der Loop
+    assert qloop["state"] == "paused"  # inherited from the project
+    assert qloop["own_state"] == "disabled" and qloop["own_until"] is None  # loop's own state
     assert by_name["p"]["state"] == "active"
     loop = by_name["p"]["loops"][0]
     assert loop["state"] == "paused" and loop["until"] == until
-    assert loop["own_state"] == "paused" and loop["own_until"] == until  # kein Projekt-Override: gleich
+    assert loop["own_state"] == "paused" and loop["own_until"] == until  # no project override: same
 
 
 def test_list_json_parseable_despite_retry_cron_warning(proj, projects_dir, tmp_path, capsys, caplog, monkeypatch):
-    """Retry/Cron-Warnung beim Laden der Specs geht via logging (stderr) — stdout von `list --json` bleibt reines JSON."""
+    """Retry/cron warning while loading the specs goes via logging (stderr) — stdout of `list --json` stays pure JSON."""
     (projects_dir / "p.fabrikant.yaml").write_text(
         f"name: p\nroot: {tmp_path / 'root'}\n"
         'retry: {max: 3, backoff: ["25m"]}\n'
@@ -224,26 +222,26 @@ def test_list_json_parseable_despite_retry_cron_warning(proj, projects_dir, tmp_
     with caplog.at_level(logging.WARNING, logger="fabrikant.specs"):
         cli.main(["list", "--json"])
     out = capsys.readouterr().out
-    assert json.loads(out)["projects"][0]["name"] == "p"  # stdout: reines JSON
-    assert any("Ticks werden übersprungen" in r.getMessage() for r in caplog.records)  # Warnung via logging
+    assert json.loads(out)["projects"][0]["name"] == "p"  # stdout: pure JSON
+    assert any("Ticks werden übersprungen" in r.getMessage() for r in caplog.records)  # warning via logging
 
 
 def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, capsys):
-    """Transiente Load-Fehler beim Start: melden, nicht werfen — der Scheduler-Thread muss weiterlaufen."""
+    """Transient load errors at start: report, don't raise — the scheduler thread must keep running."""
 
     def boom():
         raise OSError("transient")
 
     monkeypatch.setattr(scheduler, "load_projects", boom)
-    Scheduler()._log_paused_loops()  # darf nicht werfen
-    assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
+    Scheduler()._log_paused_loops()  # must not raise
+    assert "loop" in capsys.readouterr().out.lower()  # error message (language-independent)
 
 
 def test_scheduler_start_unexpected_scan_error_does_not_raise(proj, monkeypatch, capsys):
     """A broken spec entry (not a mapping) is reported, not raised — the whole scan is guarded."""
     monkeypatch.setattr(scheduler, "load_projects", lambda: {"p": object()})
-    Scheduler()._log_paused_loops()  # darf nicht werfen
-    assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
+    Scheduler()._log_paused_loops()  # must not raise
+    assert "loop" in capsys.readouterr().out.lower()  # error message (language-independent)
 
 
 def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, capsys):
@@ -253,20 +251,20 @@ def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, ca
         raise RecursionError("nested run-states.json")
 
     monkeypatch.setattr(pause, "trigger_blocked", boom)
-    Scheduler()._log_paused_loops()  # darf nicht werfen
-    assert "loop" in capsys.readouterr().out.lower()  # Fehlermeldung (sprachenunabhängig)
+    Scheduler()._log_paused_loops()  # must not raise
+    assert "loop" in capsys.readouterr().out.lower()  # error message (language-independent)
 
 
 def test_scheduler_start_logs_paused_loop(proj, capsys):
     pause.set_state("p", "l", "paused", until=_future(), actor="t")
-    capsys.readouterr()  # Audit-Zeilen
+    capsys.readouterr()  # audit lines
     Scheduler()._log_paused_loops()
     out = capsys.readouterr().out
-    assert "p/l" in out and "paused" in out  # sprachenunabhängig (FABRIKANT_LANG)
+    assert "p/l" in out and "paused" in out  # language-independent (FABRIKANT_LANG)
     pause.set_state("p", "l", "active", actor="t")
     capsys.readouterr()
     Scheduler()._log_paused_loops()
-    assert capsys.readouterr().out == ""  # aktive Loops werden nicht geloggt
+    assert capsys.readouterr().out == ""  # active loops are not logged
 
 
 def test_scheduler_skips_paused(proj, monkeypatch):
@@ -330,7 +328,7 @@ def test_cli_state_and_run_block(proj, capsys):
     assert "deaktiviert" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("until", [123, "kaputt", ["x"]])
+@pytest.mark.parametrize("until", [123, "broken", ["x"]])
 def test_corrupt_until_stays_paused(proj, until):
     pause._states_path().parent.mkdir(parents=True)
     pause._states_path().write_text(json.dumps({"p": {"state": "paused", "until": until}}))

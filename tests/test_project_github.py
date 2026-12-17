@@ -1,4 +1,4 @@
-"""Projekt-eigene Token-Datei (`github_env_file`): Auflösung, Kontext, Subprozess-Env, Validierung."""
+"""Project-owned token file (`github_env_file`): resolution, context, subprocess env, validation."""
 
 import threading
 
@@ -24,7 +24,7 @@ def test_without_override_global_file_is_used(files):
     assert gitops._gh_token_safe("dev") == "global-dev"
     assert gitops.token_env_file() == glob
     assert gitops.subprocess_env() == {}
-    with gitops.project_github({"name": "x"}):  # Spec ohne Feld: unverändert
+    with gitops.project_github({"name": "x"}):  # spec without the field: unchanged
         assert gitops._gh_token_safe("reviewer") == "global-rev"
 
 
@@ -68,7 +68,7 @@ def test_override_is_per_thread(files):
         t.start()
         t.join()
         assert gitops._gh_token_safe("dev") == "proj-dev"
-    assert seen["tok"] == "global-dev"  # neuer Thread erbt den Kontext nicht
+    assert seen["tok"] == "global-dev"  # new thread does not inherit the context
 
 
 def test_github_env_passes_project_file_to_agent(files, monkeypatch):
@@ -90,8 +90,8 @@ def test_shell_step_inherits_project_file(files, tmp_path):
 
 
 def test_subprocess_inherits_override_and_ignores_global_token_env(files, monkeypatch):
-    """Subprozess (z. B. `python -m fabrikant.push` aus einem Shell-Step) ohne Kontext:
-    das geerbte Env markiert die Projekt-Datei, globale Token-Werte zählen nicht."""
+    """Subprocess (e.g. `python -m fabrikant.push` from a shell step) without context:
+    the inherited env marks the project file; global token values do not count."""
     _, proj = files
     with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj), gitops.SPEC_COMMIT_VIA_KEY: "api"}):
         child_env = gitops.subprocess_env()
@@ -105,7 +105,7 @@ def test_subprocess_inherits_override_and_ignores_global_token_env(files, monkey
 def test_process_env_replaces_inherited_tokens_with_project_identity(files):
     _, proj = files
     base = {"PATH": "/bin", "GH_TOKEN": "g", "GITHUB_TOKEN": "g", "GITHUB_REVIEWER_TOKEN": "g-rev"}
-    assert gitops.process_env(base) == base  # ohne Projekt-Datei unverändert
+    assert gitops.process_env(base) == base  # unchanged without a project file
     with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj)}):
         env = gitops.process_env(base)
     assert env["GH_TOKEN"] == env["GITHUB_TOKEN"] == "proj-dev"
@@ -145,7 +145,7 @@ def test_agent_without_identity_gets_project_settings(files):
 
 
 def test_agent_without_identity_overrides_inherited_global_tokens(files, monkeypatch):
-    """Geerbtes GH_TOKEN/GITHUB_TOKEN darf im Agent nicht die globale Identität behalten."""
+    """Inherited GH_TOKEN/GITHUB_TOKEN must not keep the global identity in the agent."""
     from fabrikant.backends.claude_code import ClaudeCodeBackend
     from fabrikant.steps.agent import _apply_github_identity
 
@@ -200,11 +200,11 @@ def test_run_loop_applies_project_token_file(runs_dir, projects_dir, tmp_path):
     )
     rec = fabrikant.run_loop("ptok", "t")
     assert rec["steps"][0]["summary"] == str(tokens)
-    assert gitops.subprocess_env() == {}  # nach dem Run zurückgesetzt
+    assert gitops.subprocess_env() == {}  # reset after the run
 
 
 def test_sandboxed_agent_without_identity_gets_no_token(files, monkeypatch):
-    """Sandbox (ADR 0054): ohne `github_identity` kein (Builder-)Token im Container."""
+    """Sandbox (ADR 0054): without `github_identity` no (builder) token in the container."""
     from fabrikant import sandbox
     from fabrikant.backends.claude_code import ClaudeCodeBackend
     from fabrikant.steps.agent import _apply_github_identity
@@ -219,4 +219,4 @@ def test_sandboxed_agent_without_identity_gets_no_token(files, monkeypatch):
     assert be.extra_env == {"GH_TOKEN": "", "GITHUB_TOKEN": "", "GITHUB_REVIEWER_TOKEN": ""}
     with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj)}):
         assert _apply_github_identity(be, {"github_identity": "dev"}) is None
-    assert be.extra_env["GITHUB_TOKEN"] == "proj-dev"  # explizite Identität bleibt
+    assert be.extra_env["GITHUB_TOKEN"] == "proj-dev"  # explicit identity stays

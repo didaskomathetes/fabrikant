@@ -335,7 +335,7 @@ def _attempt_vars(
     a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
     (:func:`pr_accepts_forks`). Cron triggers have no variables:
     ``({}, False)``."""
-    from .scheduler import issue_vars, pr_vars, unknown_origin_message  # lokal: scheduler importiert engine (Zyklus)
+    from .scheduler import issue_vars, pr_vars, unknown_origin_message  # local: scheduler imports engine (cycle)
 
     m = _GH_KEY_RE.match(trigger_key)
     if not m:
@@ -384,7 +384,7 @@ def _load_item(
     return item, False
 
 
-# ---------------------------------------------------------------- Bestandsabgleich
+# ---------------------------------------------------------------- Backfill / reconciliation
 
 
 @dataclass(slots=True)
@@ -491,7 +491,7 @@ def backfill_chains(
     return summary
 
 
-# ---------------------------------------------------------------- UI-Aktionen
+# ---------------------------------------------------------------- UI actions
 
 
 def dismiss_chain(project: str, loop: str, trigger_key: str, actor: str = "unknown") -> RetryChain | None:

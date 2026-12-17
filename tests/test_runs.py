@@ -1,4 +1,5 @@
-"""runs: claim_run, Vorrang-Warter, runs_dir_for, list_runs, last_run_per_loop, parse_runs, select_pending_approvals, get_run, get_run_log, _valid_run_id."""
+"""runs: claim_run, priority waiter, runs_dir_for, list_runs, last_run_per_loop, parse_runs,
+select_pending_approvals, get_run, get_run_log, _valid_run_id."""
 
 from __future__ import annotations
 
@@ -41,13 +42,13 @@ def test_valid_run_id():
 
 
 def test_claim_run_yields_to_priority_waiter(runs_dir):
-    """Wartende Freigabe hat Vorrang: ein neuer Claim bekommt den FREIEN Slot nicht (ADR 0015)."""
+    """A waiting release has priority: a new claim does not get the FREE slot (ADR 0015)."""
     runs.mark_priority_waiter("acq_pending", +1)
     try:
         assert runs.has_priority_waiter("acq_pending")
         assert runs.claim_run("acq_pending", "l") is None
         other = runs.claim_run("acq_other", "l")
-        assert other is not None, "andere Projekte unbeeinflusst"
+        assert other is not None, "other projects unaffected"
         other.release()
     finally:
         runs.mark_priority_waiter("acq_pending", -1)
@@ -63,7 +64,7 @@ def test_mark_priority_waiter_counts_and_cleans_up():
     assert runs.has_priority_waiter("cnt")
     runs.mark_priority_waiter("cnt", -1)
     assert not runs.has_priority_waiter("cnt")
-    runs.mark_priority_waiter("cnt", -1)  # Unterlauf → kein negativer Zähler
+    runs.mark_priority_waiter("cnt", -1)  # underflow → no negative counter
     assert not runs.has_priority_waiter("cnt")
 
 
@@ -96,8 +97,8 @@ def test_list_runs_limit(runs_dir):
 
 
 def test_last_run_per_loop_sees_runs_beyond_recent_window(runs_dir):
-    """Ein seltener Loop bleibt sichtbar, auch wenn viele neuere Runs anderer
-    Loops folgen (früher: nur die 20 neuesten → "nie gelaufen")."""
+    """A rare loop stays visible even when many newer runs of other
+    loops follow (previously: only the 20 newest → "never run")."""
     old = _write(runs_dir, "p", "r-old", status="fail", loop="rare")
     old["finished"] = "2024-01-01T00:01:00Z"
     put_run("p", old)
@@ -110,7 +111,7 @@ def test_last_run_per_loop_sees_runs_beyond_recent_window(runs_dir):
         "status": "fail",
         "finished": "2024-01-01T00:01:00Z",
         "id": "r-old",
-        "failure_kind": "unknown",  # Altbestand ohne Feld (ADR 0035)
+        "failure_kind": "unknown",  # legacy data without the field (ADR 0035)
         "approval_queued": "",
     }
     assert last["busy"]["id"] == "r-29"
@@ -182,14 +183,14 @@ def test_pending_approvals_sorted_newest_first(runs_dir):
 def test_pending_approvals_empty(runs_dir):
     _write(runs_dir, "p", "r1", status="pass")
     assert runs.pending_approvals("p") == []
-    assert runs.pending_approvals("keiner") == []
+    assert runs.pending_approvals("none") == []
 
 
 # ---------------------------------------------------------------- get_run
 def test_get_run_by_project(runs_dir):
     _write(runs_dir, "p", "r1")
     assert runs.get_run("r1", "p")["id"] == "r1"
-    assert runs.get_run("r1")["id"] == "r1"  # ohne Projekt → Suche
+    assert runs.get_run("r1")["id"] == "r1"  # without project → search
 
 
 def test_get_run_missing(runs_dir):
@@ -208,7 +209,7 @@ def test_get_run_log(runs_dir):
 
 
 def test_get_run_log_missing(runs_dir):
-    _write(runs_dir, "p", "r1")  # kein .log
+    _write(runs_dir, "p", "r1")  # no .log
     assert runs.get_run_log("r1", "p") is None
     assert runs.get_run_log("nope") is None
 
@@ -217,11 +218,11 @@ def test_get_run_log_invalid_id(runs_dir):
     assert runs.get_run_log("..") is None
 
 
-# ---------------------------------------------------------------- List/Get ignorieren .tmp-Rückstände
+# ---------------------------------------------------------------- List/Get ignore .tmp leftovers
 
 
 def test_claim_run_registered_waiter_is_consumed(runs_dir):
-    """registered=True: der synchron eingetragene Vorrang-Warter wird nach dem Claim abgebaut."""
+    """registered=True: the synchronously registered priority waiter is removed after the claim."""
     runs.mark_priority_waiter("reg", +1)
     claim = runs.claim_run("reg", "l", blocking=True, registered=True)
     assert claim is not None
@@ -229,7 +230,7 @@ def test_claim_run_registered_waiter_is_consumed(runs_dir):
     claim.release()
 
 
-# ---------------------------------------------------------------- Projekt-Traversal
+# ---------------------------------------------------------------- Project traversal
 def test_valid_project():
     assert runs._valid_project("p") is True
     for bad in ("", ".", "..", "../x", "a/b", "a\\b", "/etc"):
@@ -241,7 +242,7 @@ def test_project_traversal_rejected(runs_dir):
     outside = runs_dir.parent / "secret"
     outside.mkdir(exist_ok=True)
     (outside / "r1.json").write_text(json.dumps({"id": "r1"}))
-    (outside / "r1.log").write_text("geheim")
+    (outside / "r1.log").write_text("secret")
     for bad in ("../secret", str(outside), "..", "a/b"):
         assert runs.get_run("r1", bad) is None
         assert runs.get_run_log("r1", bad) is None
