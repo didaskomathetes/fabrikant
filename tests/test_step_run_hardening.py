@@ -247,6 +247,28 @@ def test_a_disabled_loop_is_not_woken(project):
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
 
 
+def test_requeue_approved_runs_does_not_respawn_a_decided_run_while_disabled(project, monkeypatch, capsys):
+    """ADR 0099 periodic sweep: a decided (applied) run of a disabled loop must not get a resume worker on every
+    sweep (the worker would discard it, and the decided request staying attached would re-trigger the next sweep);
+    it is left for ``wake_decided_runs`` when the loop resumes."""
+    rec, request_id = _waiting()
+    pause.set_state(PROJECT, None, pause.DISABLED, actor="test")
+    service.respond(request_id, "approve", None, actor=OPERATOR)
+    started: list[str] = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    capsys.readouterr()  # drain the pause announcement
+
+    assert chat.requeue_approved_runs() == []
+    assert chat.requeue_approved_runs() == []
+    assert started == []
+    assert "discarded" not in capsys.readouterr().out
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
+
+    pause.set_state(PROJECT, None, pause.ACTIVE, actor="test")
+    assert chat.wake_decided_runs(PROJECT, "gated") == [rec["id"]]
+    assert get_run(rec["id"], PROJECT)["status"] == "pass"
+
+
 def test_a_wake_while_the_runs_own_worker_holds_it_is_done_when_the_worker_lets_go(project):
     rec, request_id = _waiting()
     req = service.respond(request_id, "approve", None, actor=OPERATOR)
@@ -296,17 +318,19 @@ def test_only_the_source_agent_withdraws_by_name_not_a_user_with_that_name(proje
 
 
 @pytest.mark.parametrize("ending", ["reject", "stale"])
-def test_cli_approve_on_a_run_whose_request_ended_says_it_ended(project, capsys, ending):
+def test_cli_approve_on_a_run_whose_request_ended_says_it_ended(project, capsys, monkeypatch, ending):
     rec, request_id = _waiting()
     if ending == "reject":
         service.respond(request_id, "reject", REASON, actor=OPERATOR)  # recorded, the wake was lost
     else:
         store.decision_store().transition(request_id, S.STALE, expect=[S.PENDING], result="gone")
+    # Nothing was recorded by this call: --wait must not start (ADR 0099 finding 4/6).
+    monkeypatch.setattr(cli, "_wait_for_run", lambda *a, **k: pytest.fail("no wait without a recorded decision"))
 
-    cli.main(["approve", rec["id"], "--project", PROJECT])
+    cli.main(["approve", rec["id"], "--project", PROJECT, "--wait"])
 
     out = capsys.readouterr().out
-    assert "ends rejected" in out and "resuming" not in out
+    assert "ends rejected" in out and "resuming" not in out and "approval recorded" not in out
     assert get_run(rec["id"], PROJECT)["status"] == "rejected"
 
 
@@ -328,4 +352,15 @@ def test_an_approval_that_finds_the_gate_stale_says_the_run_ends(project, monkey
     monkeypatch.setattr("fabrikant.decisions.step_run.StepRun.stale_reason", lambda self, req: "gone")
     reply, resumed = chat.decide_run_gate(PROJECT, rec["id"], True, None, actor=OPERATOR, wake=_wake_sync)
     assert not resumed and "not approved" in reply
+    assert get_run(rec["id"], PROJECT)["status"] == "rejected"
+
+
+def test_cli_approve_on_a_stale_gate_does_not_print_approval_recorded_or_wait(project, monkeypatch, capsys):
+    """ADR 0099 finding 6: ``cli.approve_recorded`` is printed only when the approval was actually recorded."""
+    rec, request_id = _waiting()
+    monkeypatch.setattr("fabrikant.decisions.step_run.StepRun.stale_reason", lambda self, req: "gone")
+    monkeypatch.setattr(cli, "_wait_for_run", lambda *a, **k: pytest.fail("no wait without a recorded decision"))
+    cli.main(["approve", rec["id"], "--project", PROJECT, "--wait"])
+    out = capsys.readouterr().out
+    assert "not approved" in out and "approval recorded" not in out
     assert get_run(rec["id"], PROJECT)["status"] == "rejected"

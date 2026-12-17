@@ -36,6 +36,37 @@ def _dead_pid() -> int:
 
 
 # ---------------------------------------------------------------- lease primitives
+def test_is_held_without_any_lease_is_false(runs_dir):
+    """No file lease and no store row: the owner is gone (ADR 0099 stale sweep relies on this)."""
+    assert run_lease.is_held(PROJECT, "never-claimed") is False
+
+
+def test_is_held_counts_a_fresh_foreign_store_lease(runs_dir):
+    assert STORE.run_lease_claim(PROJECT, "held-foreign", "other-host:1:x", time.time()) is True
+    assert run_lease.is_held(PROJECT, "held-foreign") is True
+
+
+def test_is_held_expired_store_lease_is_false(runs_dir):
+    assert STORE.run_lease_claim(PROJECT, "held-expired", "other-host:1:x", time.time() - 10 * 3600) is True
+    assert run_lease.is_held(PROJECT, "held-expired") is False
+
+
+def test_is_held_counts_own_fresh_file_lease(runs_dir):
+    _foreign_lease("held-file", pid=os.getpid(), heartbeat=time.time())
+    assert run_lease.is_held(PROJECT, "held-file") is True
+
+
+def test_is_held_store_error_fails_closed(runs_dir, monkeypatch):
+    def _boom(*a, **k):
+        raise RunStoreError("down")
+
+    class _BoomStore:
+        run_lease = staticmethod(_boom)
+
+    monkeypatch.setattr(run_lease, "_store", lambda: _BoomStore())
+    assert run_lease.is_held(PROJECT, "whatever") is True
+
+
 def test_anchor_lives_under_state_dir():
     assert run_lease.run_lease_anchor(PROJECT, "r1") == config.STATE_DIR / config.RUN_LEASES_DIRNAME / PROJECT / "r1"
 
@@ -170,6 +201,20 @@ def test_store_lease_expired_or_nonfinite_does_not_protect(runs_dir):
     assert not run_lease.is_held_elsewhere(PROJECT, "stale")
     assert STORE.run_lease_claim(PROJECT, "forever", OTHER, float("inf")) is True
     assert not run_lease.is_held_elsewhere(PROJECT, "forever")  # corrupt heartbeat never protects
+
+
+def test_store_lease_expired_requires_an_expired_store_row(runs_dir):
+    """ADR 0099: only an existing, expired store lease row counts as orphaned — no row is not visible."""
+    assert run_lease.store_lease_expired(PROJECT, "never-claimed") is False
+    _foreign_store_lease("fresh", time.time())
+    assert run_lease.store_lease_expired(PROJECT, "fresh") is False
+    _foreign_store_lease("dead", time.time() - config.WORKTREE_LEASE_TIMEOUT_S - 60)
+    assert run_lease.store_lease_expired(PROJECT, "dead") is True
+
+
+def test_store_lease_expired_fails_closed_on_store_error(runs_dir, monkeypatch):
+    monkeypatch.setattr(run_lease, "_store", lambda: _BrokenStore())
+    assert run_lease.store_lease_expired(PROJECT, "r1") is False
 
 
 def test_reaper_spares_run_with_fresh_store_lease_on_another_host(runs_dir):
