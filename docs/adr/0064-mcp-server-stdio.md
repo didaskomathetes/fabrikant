@@ -32,30 +32,62 @@ same primitives the UI uses — no HTTP, no auth handshake, no scraping.
 
 ## Overview
 
-The stdio server is a thin, long-lived adapter over the existing fabrikant
-primitives; spec changes are proposed, stored persistently, and only applied
-by a human.
+The MCP server is a thin adapter over the existing fabrikant primitives, in two profiles:
+the local stdio server (`fabrikant mcp`, audited as actor `mcp`) and the hosted endpoint
+(`POST /api/mcp`, per-user API tokens, ADR 0030 roles per call, audited as actor `mcp:<user>`).
+A spec change is always a `spec_change` decision request created by asking a human, never a write.
+
+*Note:* diagram updated 2026-12-17 to the amendments of 2026-12-07 and 2026-12-16.
+
+**Local stdio profile**
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant C as MCP client (agent)
     participant M as fabrikant mcp (stdio server)
-    participant P as fabrikant primitives (specs, runs, approvals)
-    participant S as persistent proposal store
-    participant H as Human (CLI)
+    participant P as fabrikant primitives (specs, runs, decisions)
+    participant D as decision requests
+    participant H as Human (UI / `fabrikant requests`)
 
     C->>M: tools/list, tools/call (stdio, long-lived process)
     M->>P: thin adapter (audited, actor `mcp`)
     P-->>M: result
     M-->>C: result / `isError`
-    C->>M: propose_spec_change (patch + base_hash)
-    M->>P: dry-run validation (no write)
-    M->>S: store proposal
-    M-->>C: proposal stored
-    H->>S: `fabrikant proposals list|show|apply|reject`
-    H->>P: apply via regular `save_spec` (atomic, `.bak`)
+    C->>M: create_decision_request (spec_change, behind `--allow-spec-write`)
+    M->>D: validate, store request
+    M-->>C: request id
+    H->>D: approve / reject in UI or `fabrikant requests`
+    H->>P: approval applies via regular `save_spec` (atomic, `.bak`)
 ```
+
+**Hosted profile**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP client
+    participant S as fabrikant server (POST /api/mcp)
+    participant T as token check (api_tokens, user store role)
+    participant R as RBAC gate (ADR 0030 roles)
+    participant P as fabrikant primitives
+    participant H as Human (UI / `fabrikant requests`)
+
+    C->>S: POST /api/mcp with Bearer `fbk_` API token
+    S->>T: refuse Origin header (403), authenticate token (401 if unknown, revoked, expired, outdated)
+    T-->>S: user and current role
+    S->>R: tools/list filtered, every tools/call checked (403 outside role)
+    R->>P: permitted call, audited as actor `mcp:<user>`
+    P-->>R: result
+    R-->>C: masked result / `isError`
+    C->>R: create_decision_request (spec_change allowed for operator)
+    R->>P: decision request, never decided by a client
+    P-->>C: request id
+    H->>P: approve / reject in UI or `fabrikant requests`
+```
+
+Tokens for the hosted profile are managed with `fabrikant token` (local admin) or `/api/tokens`
+(own tokens; an admin anyone's).
 
 ## Decision
 
