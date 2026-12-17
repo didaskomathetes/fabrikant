@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="https://github.com/didaskomathetes/fabrikant#quick-start"><b>Quick start</b></a> ·
   <a href="docs/README.md"><b>Documentation</b></a> ·
   <a href="src/fabrikant/templates/README.md"><b>Templates</b></a> ·
   <a href="docs/architecture.md"><b>Architecture</b></a> ·
@@ -156,7 +156,7 @@ Bundled templates, ready to `use:`. Run `fabrikant template list` to see them al
 |---|---|
 | `develop` | issue → PR → cross-model review → merge; a human only for critical changes |
 | `review-pr` | cross-model review of labeled pull requests |
-| `bugfix-hitm` | failing test → root cause → fix → review → PR, with an engineer gate after every stage |
+| `bugfix-hitm` | failing test → root cause → fix → review → PR, with engineer gates at test, root cause and push |
 | `hotfix` | the fast path onto a release branch, always through a human gate |
 | `docs` | documentation issues → PR |
 | `dogfood` | the minimal on-ramp: issue → agent → test → PR |
