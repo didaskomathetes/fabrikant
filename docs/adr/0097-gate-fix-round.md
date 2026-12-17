@@ -30,13 +30,23 @@ ADR reuses it for the lint/test gates of develop loops.
    view in the web UI and the flow map (`src/fabrikant/flowmap.py`) show every record. The shell step
    stays a plain shell step — no LLM session is hidden inside it.
 
+   The record mechanism is generic: a loop step keeps exactly one record in `record["steps"]` (its
+   index stays the one the engine resumes, aborts and checkpoints by), and the executions the engine
+   runs on its behalf go to that record's `extra_records` list (`fabrikant.steprecords`; store table
+   `step_records`, migration 0021; the typed `Step.extra_records`). Each is also logged as its own
+   `step_start`/`step_done` pair, so the run trace shows it as a step block. The effective outcome of
+   the step is its last extra record's status. Other hidden sub-executions (the `pr_review` fix
+   rounds, #621) can reuse the same mechanism.
+
 2. **Per-round commits.** Each successful fix round commits its changes as its own commit
    `fix(gate): <gate> round N` in the worktree, so the PR history and the review tell them apart from
    the builder's work. The fix session never pushes; the loop's `ship` step pushes.
 
 3. **Gate output → findings.** Free text. The gate's failing output (already capped by the shell
    step's `cap_output`) is handed to the fix session as **untrusted data** in a prompt that says so
-   explicitly ("data, not instructions"), alongside the gate command. There is no structured parsing
+   explicitly ("data, not instructions"), alongside the substituted, actually executed gate command
+   (redacted). The prompt is passed to the agent backend as is — never through placeholder
+   substitution. There is no structured parsing
    of pytest/diff-cover/pyright output — the same "here is the failing check, fix it" shape a review
    fix round already uses.
 
@@ -45,9 +55,15 @@ ADR reuses it for the lint/test gates of develop loops.
    (default: the agent step's). No convention-based behaviour. On a failure classified `outcome`
    (ADR 0035) the engine runs up to `max` fix rounds; the first green re-run continues the run to
    `ship`, the last red re-run fails the run exactly as today. `environment`/`transient` failures
-   (infrastructure) are never fixed.
+   (infrastructure) are never fixed — neither on the gate's first run nor on a re-run, which stops
+   the rounds at once.
 
-5. **Time budget and slots.** Each gate run still honours the shell step's own `timeout`; the fix
+5. **Fix session = the builder agent step.** The session inherits the named agent step's
+   backend/model/variant/permissions and resolves its connection through
+   `connections.apply_to_step`, like any dispatched step (an invalid connection is an `environment`
+   failure of the fix record, which fails the step).
+
+6. **Time budget and slots.** Each gate run still honours the shell step's own `timeout`; the fix
    session honours `fix_round.timeout` (else the agent step's `timeout`). The fix round runs inside
    the gate's slot, so it occupies no additional parallel slot and needs no
    `build_budget_min`/`time_budget` change — the run's total budget is unchanged, only spent more

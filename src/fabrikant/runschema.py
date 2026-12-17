@@ -185,7 +185,6 @@ steps = Table(
     Column("failure_kind", Text),
     Column("retry_after", Text),
     Column("verdict", Text),  # business outcome (migration 0003)
-    Column("fix_rounds", Integer),  # gate-fix rounds used (ADR 0097, migration 0021)
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
@@ -197,20 +196,49 @@ def _step_fk() -> ForeignKeyConstraint:
     return ForeignKeyConstraint(["run_id", "step_idx"], ["steps.run_id", "steps.idx"], ondelete="CASCADE")
 
 
+def _usage_columns() -> list[Column]:
+    """Token/cost columns of one agent session (step usage and extra step records)."""
+    return [
+        Column("model", Text),
+        Column("provider", Text),
+        Column("prompt_tokens", Integer),
+        Column("completion_tokens", Integer),
+        Column("total_tokens", Integer),
+        Column("cost_usd", Float),
+        Column("cache_read_tokens", Integer),
+        Column("cache_write_tokens", Integer),
+        Column("billing", Text),
+    ]
+
+
 step_usage = Table(
     "step_usage",
     metadata,
     Column("run_id", Text, primary_key=True),
     Column("step_idx", Integer, primary_key=True),
-    Column("model", Text),
-    Column("provider", Text),
-    Column("prompt_tokens", Integer),
-    Column("completion_tokens", Integer),
-    Column("total_tokens", Integer),
-    Column("cost_usd", Float),
-    Column("cache_read_tokens", Integer),
-    Column("cache_write_tokens", Integer),
-    Column("billing", Text),
+    *_usage_columns(),
+    _step_fk(),
+)
+
+# Extra visible executions a step produced besides its own record (ADR 0097, migration 0021), e.g. a gate's
+# "test · fix 1" agent session and "test · retry 1" re-run; ordered by ``seq``, usage inline (one session each).
+step_records = Table(
+    "step_records",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("step_idx", Integer, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("type", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("duration_s", Float),
+    Column("summary", Text),
+    Column("output", Text),
+    Column("failure_kind", Text),
+    *_usage_columns(),
+    CheckConstraint(in_enum("status", StepStatus), name="status"),
+    CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
+    CheckConstraint(f"failure_kind IS NULL OR {_FAILED_STEP}", name="failure_kind_only_failed"),
     _step_fk(),
 )
 
@@ -355,6 +383,7 @@ run_checkpoints = Table(
 RECORD_CHILD_TABLES = (
     steps,
     step_usage,
+    step_records,
     review_results,
     review_findings,
     review_acceptance,

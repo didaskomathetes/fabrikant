@@ -77,6 +77,7 @@ from .runmodel import (
     VerifyCheck,
 )
 from .runquery import RunQuery
+from .steprecords import EXTRA_RECORDS_KEY
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -172,11 +173,6 @@ def _int(value: Any, default: int = 0) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else default
 
 
-def _optional_int(value: Any) -> int | None:
-    """An int (not bool), else None (missing field, legacy data)."""
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _num(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
@@ -258,7 +254,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
         retry_after=_text(d.get("retry_after")),
         verdict=_text(d.get("verdict")),
-        fix_rounds=_optional_int(d.get("fix_rounds")),
+        extra_records=tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY))),
     )
 
 

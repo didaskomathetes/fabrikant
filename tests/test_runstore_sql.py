@@ -574,13 +574,40 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     engine.dispose()
 
 
-def test_step_fix_rounds_round_trips_and_migration_keeps_rows(sql, tmp_path):
-    step = {"name": "lint", "type": "shell", "status": "pass", "fix_rounds": 2}
-    sql.create("p", "fr", _rec(id="fr", status="pass", steps=[step]))
+def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
+    """ADR 0097 (migration 0021): a step's extra visible records (fix session, re-run) round-trip in order."""
+    extras = [
+        {
+            "name": "test · fix 1",
+            "type": "agent",
+            "status": "pass",
+            "duration_s": 1.5,
+            "summary": "s",
+            "output": "o",
+            "usage": {"model": "m", "total_tokens": 7},
+        },
+        {
+            "name": "test · retry 1",
+            "type": "shell",
+            "status": "fail",
+            "duration_s": 0.2,
+            "summary": "",
+            "output": "x",
+            "failure_kind": "outcome",
+        },
+    ]
+    step = {"name": "test", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": extras}
+    sql.create("p", "fr", _rec(id="fr", status="fail", steps=[step]))
     stored = runs.get_run("fr", "p")
-    assert stored["steps"][0]["fix_rounds"] == 2
+    assert stored["steps"][0]["extra_records"] == extras
+    with pytest.raises(InvalidRecordError):
+        sql.create(
+            "p", "bad", _rec(id="bad", status="fail", steps=[{**step, "extra_records": [{**extras[0], "x": 1}]}])
+        )
+    with pytest.raises(InvalidRecordError):
+        sql.create("p", "bad2", _rec(id="bad2", status="fail", steps=[{**step, "extra_records": [None]}]))
 
-    # 0020 → 0021 auf einer DB mit Step + Kind-Zeile: ADD COLUMN darf nichts kaskadierend löschen.
+    # 0020 → 0021 on a DB with a step + child row: the new table leaves existing rows alone; downgrade drops it.
     engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
     migrate(engine, "0020")
     with engine.begin() as conn:
@@ -589,14 +616,17 @@ def test_step_fix_rounds_round_trips_and_migration_keeps_rows(sql, tmp_path):
     migrate(engine)
     with engine.begin() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM step_usage").scalar() == 1
-        assert conn.exec_driver_sql("SELECT fix_rounds FROM steps").scalar() is None
-        conn.execute(text("UPDATE steps SET fix_rounds = 1 WHERE run_id = 'r1'"))
-    with engine.begin() as conn:  # downgrade (native DROP COLUMN, keeps rows)
+        conn.execute(
+            text(
+                "INSERT INTO step_records (run_id, step_idx, seq, name, type, status) VALUES ('r1', 0, 0, 'n', 'shell', 'pass')"
+            )
+        )
+    with engine.begin() as conn:
         cfg = alembic_config()
         cfg.attributes["connection"] = conn
         command.downgrade(cfg, "0020")
     with engine.connect() as conn:
-        assert "fix_rounds" not in {c["name"] for c in inspect(conn).get_columns("steps")}
+        assert "step_records" not in inspect(conn).get_table_names()
         assert conn.exec_driver_sql("SELECT count(*) FROM steps").scalar() == 1
     engine.dispose()
 

@@ -64,7 +64,7 @@ from ..excerpt import cap_output, failure_reason
 from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
 from ..execution.runner import run as run_execution
-from ..failures import classify_exit_code, failed, from_result, is_signal_exit, parse_kind
+from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
 from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
 from ..runmodel import (
@@ -77,14 +77,6 @@ from ..runmodel import (
 )
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
-from .gate_fix import (
-    FIX_ROUND_KEY,
-    applies,
-    merge_usage,
-    parse_fix_round,
-    resolve_fix_agent,
-    run_fix_session,
-)
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
@@ -236,15 +228,13 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
         # that can be a green partial result ("851 passed") and is misleading.
         reason = failure_reason(out) or (tail.splitlines()[-1] if tail else "no output")
-        res = failed(
+        return failed(
             f"exit {p.returncode}: {reason}",
             _exit_kind(p.returncode, step),
             exit_code=p.returncode,
             output=cap_output(out),
+            command=_redact(cmd),  # the executed command, for a gate-fix prompt (ADR 0097)
         )
-        if step.get(FIX_ROUND_KEY):
-            return _gate_fix_round(ctx, step, emit, res)
-        return res
     res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
     return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})
 
@@ -256,50 +246,3 @@ def _exit_kind(code: int, step: dict) -> FailureKind:
         return FailureKind.UNKNOWN
     kind = classify_exit_code(code)
     return kind if kind is not FailureKind.UNKNOWN else parse_kind(step.get("failure_kind"))
-
-
-def _gate_fix_round(ctx: dict, step: dict, emit, failing: dict) -> dict:
-    """Bounded gate-fix round (ADR 0097): a failing gate classified ``outcome`` gets up to
-    ``fix_round.max`` repair rounds. Each round runs a builder fix session (the agent step named by
-    ``fix_round.agent``) on the gate's failing output and then re-runs the gate; the first green
-    re-run passes the step, the last red one fails it as today. The step's own timeout applies to
-    each gate run, the fix session uses ``fix_round.timeout``/the agent step's timeout.
-
-    A missing or malformed agent reference is skipped with a warning, never a failure (ADR 0097):
-    the gate's own ``outcome`` result stays the decisive one. The fix sessions' merged usage and
-    the round count are attributed on every outcome (migration 0021)."""
-    fr = parse_fix_round(step)
-    if fr is None or not applies(failing):
-        return failing
-    agent_step = resolve_fix_agent(ctx.get("_loop_steps"), fr.agent)
-    if agent_step is None:
-        emit(f"  ⚠ {t('steps.shell.gate_fix_round_skipped_agent_missing', agent=fr.agent)}")
-        return failing
-    gate_cmd = str(step.get("cmd") or "")
-    output = failing.get("output") or ""
-    usages: list[dict | None] = []
-    for round_i in range(fr.max):
-        emit(f"  {t('steps.shell.gate_fix_round_progress', round=round_i + 1, max=fr.max, agent=fr.agent)}")
-        fix_res = run_fix_session(ctx, agent_step, fr, gate_cmd, output, emit)
-        if fix_res is None:
-            emit(f"  ⚠ {t('steps.shell.gate_fix_round_skipped_no_backend', agent=fr.agent)}")
-            return failing
-        usages.append(fix_res.get("usage"))
-        if not fix_res.get("ok"):
-            return failed(
-                t("steps.shell.gate_fix_round_failed", round=round_i + 1, summary=fix_res.get("summary", "")),
-                from_result(fix_res),
-                output=fix_res.get("output", ""),
-                usage=merge_usage(usages),
-                fix_rounds=round_i + 1,
-            )
-        # Re-run the gate in the (now fixed) worktree. `fix_round` is stripped so the re-run never
-        # re-enters this loop.
-        rerun = {k: v for k, v in step.items() if k != FIX_ROUND_KEY}
-        res = _step_shell(ctx, rerun, emit)
-        if res.get("ok"):
-            return {**res, "fix_rounds": round_i + 1, "usage": merge_usage(usages)}
-        output = res.get("output") or ""
-    # The last failing gate result — the step fails as it would without fix_round, but the fix
-    # sessions' cost and the round count are still attributed.
-    return {**res, "fix_rounds": fr.max, "usage": merge_usage(usages)}

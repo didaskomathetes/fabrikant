@@ -257,7 +257,8 @@ class Step:
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     verdict: str = ""  # domain result of the step (e.g. audit `fail`), independent of the step status
-    fix_rounds: int | None = None  # gate-fix rounds used by a shell gate (ADR 0097), else None
+    # Extra visible executions the step produced (ADR 0097), e.g. a gate's fix session and re-run.
+    extra_records: tuple[Step, ...] = ()
 
 
 # Domain result of a step (verdict), separate from the technical status: a step can

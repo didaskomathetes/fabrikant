@@ -2,16 +2,17 @@
 
 import pytest
 
-from fabrikant import steps
-from fabrikant.steps import shell
+from fabrikant.i18n import t
 from fabrikant.steps.gate_fix import (
+    DEFAULT_FIX_TIMEOUT_S,
     FixRound,
+    RoundHooks,
     applies,
     fix_prompt,
-    merge_usage,
+    fix_session_step,
     parse_fix_round,
     resolve_fix_agent,
-    run_fix_session,
+    run_rounds,
 )
 
 NOOP = lambda m: None  # noqa: E731
@@ -70,190 +71,123 @@ def test_fix_prompt_marks_output_as_untrusted_data():
     assert "UNTRUSTED DATA" in prompt and "commit" in prompt
 
 
-# ---------------------------------------------------------------- run_fix_session
-def test_run_fix_session_uses_agent_step_and_timeout(monkeypatch, tmp_path):
-    seen = {}
+def test_fix_session_step_timeout_precedence():
+    agent = {"name": "changes", "type": "agent", "timeout": 600}
+    assert fix_session_step(agent, FixRound(1, "changes", 120), "t · fix 1") == {
+        **agent,
+        "timeout": 120,
+        "name": "t · fix 1",
+    }
+    assert fix_session_step(agent, FixRound(1, "changes"), "n")["timeout"] == 600
+    assert fix_session_step({"type": "agent"}, FixRound(1, "a"), "n")["timeout"] == DEFAULT_FIX_TIMEOUT_S
 
-    def _agent(ctx, step, emit, backend, prompt):
-        seen.update(step=step, backend=backend, prompt=prompt)
-        return {"ok": True, "summary": "fixed", "usage": {"model": "m"}}
 
-    monkeypatch.setattr("fabrikant.backends.agent_backend_name", lambda step: "opencode")
-    monkeypatch.setattr("fabrikant.steps.agent._step_agent_backend", _agent)
-    agent = {"name": "changes", "backend": "opencode", "model": "m", "timeout": 3600}
-    res = run_fix_session(
-        _ctx(tmp_path), agent, FixRound(max=1, agent="changes", timeout=120), "make test", "boom", NOOP
-    )
+# ---------------------------------------------------------------- run_rounds (engine hooks faked)
+_RED = {"ok": False, "failure_kind": "outcome", "summary": "exit 1", "output": "1 failed", "command": "pytest -q"}
+_GATE = {"name": "test", "type": "shell", "cmd": "pytest -q", "fix_round": {"max": 2, "agent": "changes"}}
+
+
+def _fix(n):
+    return t("gate_fix.fix_name", gate="test", n=n)
+
+
+def _retry(n):
+    return t("gate_fix.retry_name", gate="test", n=n)
+
+
+class _Hooks:
+    """Fake engine hooks: scripted fix/re-run results, the visible records and prompts collected."""
+
+    def __init__(self, fixes, reruns):
+        self.fixes, self.reruns = list(fixes), list(reruns)
+        self.records, self.started, self.prompts, self.reran = [], [], [], []
+
+    def hooks(self):
+        return RoundHooks(
+            start=lambda name, typ: self.started.append((name, typ)),
+            run_fix=lambda step, prompt: self.prompts.append((step, prompt)) or self.fixes.pop(0),
+            rerun=lambda step: self.reran.append(step) or self.reruns.pop(0),
+            record=self.records.append,
+        )
+
+
+@pytest.fixture
+def repo(tmp_path):
+    import subprocess
+
+    for args in (["init", "-q"], ["config", "user.email", "t@e"], ["config", "user.name", "t"]):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
+    (tmp_path / "a").write_text("a")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "init"], check=True)
+    return tmp_path
+
+
+def _log(repo):
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(repo), "log", "--format=%s"], capture_output=True, text=True).stdout
+
+
+def _loop_ctx(repo):
+    return {"workdir": str(repo), "_loop_steps": [{"name": "changes", "type": "agent", "backend": "opencode"}]}
+
+
+def test_run_rounds_not_applicable_returns_none(repo):
+    h = _Hooks([], [])
+    assert run_rounds(_loop_ctx(repo), {"name": "t", "type": "shell"}, _RED, NOOP, h.hooks()) is None
+    assert run_rounds(_loop_ctx(repo), _GATE, {**_RED, "failure_kind": "environment"}, NOOP, h.hooks()) is None
+    warned = []
+    assert run_rounds({"workdir": str(repo)}, _GATE, _RED, warned.append, h.hooks()) is None
+    assert "changes" in warned[0] and not h.records
+
+
+def test_run_rounds_fixed_in_one_round_commits_and_records(repo):
+    def fix(step, prompt):
+        (repo / "fixed").write_text("x")
+        return {"ok": True, "summary": "fixed", "output": "done", "usage": {"total_tokens": 5}}
+
+    h = _Hooks([], [{"ok": True, "summary": "ok"}])
+    hooks = RoundHooks(start=h.hooks().start, run_fix=fix, rerun=h.hooks().rerun, record=h.records.append)
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, hooks)
     assert res["ok"] is True
-    assert seen["backend"] == "opencode"
-    assert seen["step"]["timeout"] == 120
-    assert seen["step"]["name"] == "changes-gate-fix"
-    assert "boom" in seen["prompt"]
+    assert [(r.name, r.type, r.status) for r in h.records] == [(_fix(1), "agent", "pass"), (_retry(1), "shell", "pass")]
+    assert h.started == [(_fix(1), "agent"), (_retry(1), "shell")]
+    fix_rec = h.records[0]
+    assert "fixed" in fix_rec.output and fix_rec.usage == {"total_tokens": 5} and "1" in fix_rec.summary
+    assert _log(repo).splitlines()[0] == "fix(gate): test round 1"
+    assert "fix_round" not in h.reran[0]  # the re-run never re-enters the fix round
 
 
-def test_run_fix_session_defaults_to_agent_timeout(monkeypatch, tmp_path):
-    seen = {}
-
-    def _agent(ctx, step, emit, backend, prompt):
-        seen["step"] = step
-        return {"ok": True}
-
-    monkeypatch.setattr("fabrikant.backends.agent_backend_name", lambda step: "opencode")
-    monkeypatch.setattr("fabrikant.steps.agent._step_agent_backend", _agent)
-    run_fix_session(
-        _ctx(tmp_path), {"name": "c", "backend": "x", "timeout": 77}, FixRound(max=1, agent="c"), "cmd", "o", NOOP
-    )
-    assert seen["step"]["timeout"] == 77
+def test_run_rounds_prompt_carries_executed_command_and_output(repo):
+    h = _Hooks([{"ok": True, "summary": "nothing"}], [{"ok": True}])
+    run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    step, prompt = h.prompts[0]
+    assert "pytest -q" in prompt and "1 failed" in prompt and "UNTRUSTED DATA" in prompt
+    assert step["name"] == _fix(1) and step["backend"] == "opencode"
+    assert t("gate_fix.no_changes") in h.records[0].output  # nothing changed → no commit
+    assert _log(repo).splitlines() == ["init"]
 
 
-def test_run_fix_session_without_backend_returns_none(tmp_path):
-    res = run_fix_session(_ctx(tmp_path), {"name": "c"}, FixRound(max=1, agent="c"), "cmd", "o", NOOP)
-    assert res is None
+def test_run_rounds_second_failure_fails_as_today(repo):
+    red2 = {**_RED, "output": "still red"}
+    h = _Hooks([{"ok": True}, {"ok": True}], [red2, {**_RED, "output": "red 3"}])
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    assert res["ok"] is False and res["output"] == "red 3"
+    assert [r.name for r in h.records] == [_fix(1), _retry(1), _fix(2), _retry(2)]
+    assert h.records[-1].failure_kind == "outcome"
+    assert "still red" in h.prompts[1][1]  # round 2 sees the re-run's output
 
 
-# ---------------------------------------------------------------- merge_usage
-def test_merge_usage_sums_tokens_and_cost_and_keeps_last_text():
-    merged = merge_usage(
-        [
-            {"model": "a", "provider": "p1", "prompt_tokens": 10, "completion_tokens": 3, "cost_usd": 0.1},
-            {"model": "b", "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, "cache_read_tokens": 7},
-            {"billing": "api", "prompt_tokens": 1},
-        ]
-    )
-    assert merged == {
-        "model": "b",
-        "provider": "p1",
-        "prompt_tokens": 31,
-        "completion_tokens": 8,
-        "total_tokens": 25,
-        "cache_read_tokens": 7,
-        "cost_usd": 0.1,
-        "billing": "api",
-    }
+def test_run_rounds_infrastructure_failure_on_rerun_stops_at_once(repo):
+    h = _Hooks([{"ok": True}], [{"ok": False, "failure_kind": "environment", "summary": "no docker"}])
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    assert res["failure_kind"] == "environment"
+    assert len(h.prompts) == 1 and len(h.records) == 2
 
 
-def test_merge_usage_ignores_non_dicts_and_unknown_cost():
-    assert merge_usage([None, {"prompt_tokens": 5}, {"cost_usd": None}]) == {"prompt_tokens": 5}
-    assert merge_usage([None, None]) is None
-
-
-# ---------------------------------------------------------------- the loop (via _step_shell)
-def _fixing_session(tmp_path):
-    def _run(ctx, agent_step, fr, gate_cmd, gate_output, emit):
-        (tmp_path / "fixed").write_text("x")
-        return {"ok": True, "summary": "fixed"}
-
-    return _run
-
-
-def _ctx_with_agent(tmp_path, agent=None, **fix):
-    return {
-        "workdir": str(tmp_path),
-        "_loop_steps": [agent or {"name": "builder", "type": "agent", "backend": "opencode", "model": "m"}],
-        **fix,
-    }
-
-
-def test_gate_fixed_in_one_round_continues(tmp_path, monkeypatch):
-    monkeypatch.setattr(steps.shell, "run_fix_session", _fixing_session(tmp_path))
-    step = {
-        "type": "shell",
-        "cmd": "test -f fixed && echo ok",
-        "failure_kind": "outcome",
-        "fix_round": {"max": 1, "agent": "builder"},
-    }
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
-    assert res["ok"] is True
-    assert res["fix_rounds"] == 1
-    assert "ok" in res["output"]
-
-
-def test_second_failure_fails_the_run_as_today(tmp_path, monkeypatch):
-    calls = []
-
-    def _no_fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
-        calls.append(1)
-        return {"ok": True, "summary": "tried"}
-
-    monkeypatch.setattr(steps.shell, "run_fix_session", _no_fix)
-    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 2, "agent": "builder"}}
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
-    assert res["ok"] is False
-    assert res["failure_kind"] == "outcome"
-    assert len(calls) == 2  # bounded by max
-
-
-def test_non_outcome_failure_skips_fix_round(tmp_path, monkeypatch):
-    monkeypatch.setattr(steps.shell, "run_fix_session", lambda *a, **k: pytest.fail("no fix round"))
-    step = {"type": "shell", "cmd": "exit 127", "failure_kind": "outcome", "fix_round": {"max": 1, "agent": "builder"}}
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
-    assert res["ok"] is False and res["failure_kind"] == "environment"  # 127 → environment, no fix
-
-
-def test_missing_agent_step_skips_and_fails(tmp_path, monkeypatch):
-    monkeypatch.setattr(steps.shell, "run_fix_session", lambda *a, **k: pytest.fail("no fix round"))
-    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 1, "agent": "nope"}}
-    emitted = []
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, emitted.append)
-    assert res["ok"] is False
-    # The warning is i18n'd (en/de); the agent name (repr) is the language-independent marker.
-    assert any("'nope'" in m for m in emitted)
-
-
-def test_gate_fix_no_backend_skips_and_fails_as_today(tmp_path, monkeypatch):
-    """A resolved agent step without a usable backend (legacy `cmd`) is skipped, never a failure."""
-    monkeypatch.setattr(steps.shell, "run_fix_session", lambda *a, **k: None)
-    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 1, "agent": "builder"}}
-    emitted = []
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, emitted.append)
-    assert res["ok"] is False
-    assert res["failure_kind"] == "outcome"  # the gate's own class, not environment
-    assert any("'builder'" in m for m in emitted)
-
-
-def test_gate_fix_attributes_usage_on_success(tmp_path, monkeypatch):
-    def _fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
-        (tmp_path / "fixed").write_text("x")
-        return {"ok": True, "summary": "fixed", "usage": {"model": "m", "prompt_tokens": 7}}
-
-    monkeypatch.setattr(steps.shell, "run_fix_session", _fix)
-    step = {
-        "type": "shell",
-        "cmd": "test -f fixed && echo ok",
-        "failure_kind": "outcome",
-        "fix_round": {"max": 2, "agent": "builder"},
-    }
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
-    assert res["ok"] is True
-    assert res["fix_rounds"] == 1
-    assert res["usage"] == {"model": "m", "prompt_tokens": 7}
-
-
-def test_gate_fix_exhaustion_attributes_usage_and_rounds(tmp_path, monkeypatch):
-    calls = []
-
-    def _fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
-        calls.append(1)
-        return {"ok": True, "summary": "tried", "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
-
-    monkeypatch.setattr(steps.shell, "run_fix_session", _fix)
-    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 2, "agent": "builder"}}
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
-    assert res["ok"] is False
-    assert res["failure_kind"] == "outcome"
-    assert len(calls) == 2
-    assert res["fix_rounds"] == 2
-    assert res["usage"] == {"prompt_tokens": 6, "completion_tokens": 2}
-
-
-def test_gate_fix_session_failure_attributes_usage_and_rounds(tmp_path, monkeypatch):
-    def _fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
-        return {"ok": False, "summary": "boom", "failure_kind": "environment", "usage": {"prompt_tokens": 9}}
-
-    monkeypatch.setattr(steps.shell, "run_fix_session", _fix)
-    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 2, "agent": "builder"}}
-    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
-    assert res["ok"] is False
-    assert res["failure_kind"] == "environment"  # the fix session's own class
-    assert res["fix_rounds"] == 1
-    assert res["usage"] == {"prompt_tokens": 9}
+def test_run_rounds_failed_fix_session_fails_with_its_class(repo):
+    h = _Hooks([{"ok": False, "failure_kind": "environment", "summary": "bad connection", "output": "x"}], [])
+    res = run_rounds(_loop_ctx(repo), _GATE, _RED, NOOP, h.hooks())
+    assert res["ok"] is False and res["failure_kind"] == "environment" and "bad connection" in res["summary"]
+    assert [r.status for r in h.records] == ["fail"] and not h.reran
