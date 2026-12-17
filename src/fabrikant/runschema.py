@@ -185,6 +185,7 @@ steps = Table(
     Column("failure_kind", Text),
     Column("retry_after", Text),
     Column("verdict", Text),  # business outcome (migration 0003)
+    Column("fix_rounds", Integer),  # gate-fix rounds used (ADR 0097, migration 0021)
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),

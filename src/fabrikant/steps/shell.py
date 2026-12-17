@@ -64,7 +64,7 @@ from ..excerpt import cap_output, failure_reason
 from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
 from ..execution.runner import run as run_execution
-from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
+from ..failures import classify_exit_code, failed, from_result, is_signal_exit, parse_kind
 from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
 from ..runmodel import (
@@ -77,6 +77,7 @@ from ..runmodel import (
 )
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
+from .gate_fix import FIX_ROUND_KEY, applies, parse_fix_round, resolve_fix_agent, run_fix_session
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
@@ -228,12 +229,15 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
         # that can be a green partial result ("851 passed") and is misleading.
         reason = failure_reason(out) or (tail.splitlines()[-1] if tail else "no output")
-        return failed(
+        res = failed(
             f"exit {p.returncode}: {reason}",
             _exit_kind(p.returncode, step),
             exit_code=p.returncode,
             output=cap_output(out),
         )
+        if step.get(FIX_ROUND_KEY):
+            return _gate_fix_round(ctx, step, emit, res)
+        return res
     res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
     return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})
 
@@ -245,3 +249,38 @@ def _exit_kind(code: int, step: dict) -> FailureKind:
         return FailureKind.UNKNOWN
     kind = classify_exit_code(code)
     return kind if kind is not FailureKind.UNKNOWN else parse_kind(step.get("failure_kind"))
+
+
+def _gate_fix_round(ctx: dict, step: dict, emit, failing: dict) -> dict:
+    """Bounded gate-fix round (ADR 0097): a failing gate classified ``outcome`` gets up to
+    ``fix_round.max`` repair rounds. Each round runs a builder fix session (the agent step named by
+    ``fix_round.agent``) on the gate's failing output and then re-runs the gate; the first green
+    re-run passes the step, the last red one fails it as today. The step's own timeout applies to
+    each gate run, the fix session uses ``fix_round.timeout``/the agent step's timeout."""
+    fr = parse_fix_round(step)
+    if fr is None or not applies(failing):
+        return failing
+    agent_step = resolve_fix_agent(ctx.get("_loop_steps"), fr.agent)
+    if agent_step is None:
+        emit(f"  ⚠ gate fix round skipped: agent step {fr.agent!r} not found in the loop")
+        return failing
+    gate_cmd = str(step.get("cmd") or "")
+    output = failing.get("output") or ""
+    for round_i in range(fr.max):
+        emit(f"  gate fix round {round_i + 1}/{fr.max} (agent {fr.agent!r})")
+        fix_res = run_fix_session(ctx, agent_step, fr, gate_cmd, output, emit)
+        if not fix_res.get("ok"):
+            return failed(
+                f"gate fix round {round_i + 1} failed: {fix_res.get('summary', '')}",
+                from_result(fix_res),
+                output=fix_res.get("output", ""),
+                usage=fix_res.get("usage"),
+            )
+        # Re-run the gate in the (now fixed) worktree. `fix_round` is stripped so the re-run never
+        # re-enters this loop.
+        rerun = {k: v for k, v in step.items() if k != FIX_ROUND_KEY}
+        res = _step_shell(ctx, rerun, emit)
+        if res.get("ok"):
+            return {**res, "fix_rounds": round_i + 1}
+        output = res.get("output") or ""
+    return res  # the last failing gate result — the step fails as it would without fix_round

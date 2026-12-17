@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0020"
+    assert version == "0021"
 
 
 @sqlite_only
@@ -571,6 +571,33 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM step_usage").scalar() == 1
         assert conn.exec_driver_sql("SELECT verdict FROM steps").scalar() is None
+    engine.dispose()
+
+
+def test_step_fix_rounds_round_trips_and_migration_keeps_rows(sql, tmp_path):
+    step = {"name": "lint", "type": "shell", "status": "pass", "fix_rounds": 2}
+    sql.create("p", "fr", _rec(id="fr", status="pass", steps=[step]))
+    stored = runs.get_run("fr", "p")
+    assert stored["steps"][0]["fix_rounds"] == 2
+
+    # 0020 → 0021 auf einer DB mit Step + Kind-Zeile: ADD COLUMN darf nichts kaskadierend löschen.
+    engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
+    migrate(engine, "0020")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO step_usage (run_id, step_idx, model) VALUES ('r1', 0, 'm')"))
+    migrate(engine)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM step_usage").scalar() == 1
+        assert conn.exec_driver_sql("SELECT fix_rounds FROM steps").scalar() is None
+        conn.execute(text("UPDATE steps SET fix_rounds = 1 WHERE run_id = 'r1'"))
+    with engine.begin() as conn:  # downgrade (native DROP COLUMN, keeps rows)
+        cfg = alembic_config()
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0020")
+    with engine.connect() as conn:
+        assert "fix_rounds" not in {c["name"] for c in inspect(conn).get_columns("steps")}
+        assert conn.exec_driver_sql("SELECT count(*) FROM steps").scalar() == 1
     engine.dispose()
 
 

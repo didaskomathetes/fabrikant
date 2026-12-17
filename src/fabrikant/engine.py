@@ -317,7 +317,7 @@ class _Run:
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
 # blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
-STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
+STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict", "fix_rounds")
 
 # record["status"] on gate abort, per step outcome
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
@@ -631,6 +631,10 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     else:
         ctx["branch"] = "-"
         rn.emit(f"workdir: {base}")
+    # Engine-internal: the loop's steps, for a shell step's `fix_round.agent` name lookup (ADR 0097).
+    # A list is never persisted into the record (_persist_vars keeps scalars only) and wins over any
+    # same-named start variable set above.
+    ctx["_loop_steps"] = (spec.get("loops") or {}).get(loop_name, {}).get("steps") or []
     return ctx
 
 
