@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from fabrikant import observability_live as live
@@ -177,3 +179,38 @@ def test_kill_switch_from_env(value, expected):
     ks = live.kill_switch_from_env({live.KILL_SWITCH_ENV: value})
     assert (ks.switch.policy.consequence.value if ks else None) == expected
     assert live.kill_switch_from_env({}) is None
+
+
+def test_kill_switch_calls_on_trip_outside_the_lock():
+    policy = live.KillSwitchPolicy(trusted_sources=frozenset({"probe"}), trip_after=1)
+    reentered: list[dict] = []
+
+    def on_trip(_consequence):
+        # A callback reading the switch must not deadlock (the lock is already released).
+        done = threading.Event()
+
+        def read():
+            reentered.append({"tripped": ks.tripped, "decisions": ks.decisions()})
+            done.set()
+
+        thread = threading.Thread(target=read)
+        thread.start()
+        thread.join(timeout=2)
+        assert done.is_set(), "callback ran while the switch lock was held"
+
+    ks = live.KillSwitch(policy, on_trip=on_trip)
+    ks.handle(_sample(False))
+    assert reentered and reentered[0]["decisions"][0]["action"] == "pause"
+
+
+def test_kill_switch_audit_is_bounded():
+    policy = live.KillSwitchPolicy(trusted_sources=frozenset({"probe"}), trip_after=1)
+    ks = live.KillSwitch(policy, audit_size=2)
+    for _ in range(5):
+        ks.handle(_sample(False, source="agent"))
+    assert len(ks.audit) == 2
+    assert len(ks.decisions()) == 2
+    default_ks = live.KillSwitch(policy)
+    for _ in range(live.KILL_SWITCH_AUDIT_SIZE + 3):
+        default_ks.handle(_sample(False, source="agent"))
+    assert len(default_ks.audit) == live.KILL_SWITCH_AUDIT_SIZE

@@ -53,6 +53,8 @@ KILL_SWITCH_TRIP_TICKS = 3
 KILL_SWITCH_REARM_TICKS = 30
 #: ``FABRIKANT_KILL_SWITCH`` value that disables the orchestrator kill-switch (the default).
 KILL_SWITCH_OFF = "off"
+#: Bound of the kill-switch audit trail (decisions kept, oldest dropped first).
+KILL_SWITCH_AUDIT_SIZE = 200
 
 
 class MetricsSink:
@@ -164,11 +166,18 @@ class KillSwitch:
     cannot keep the switch armed. ``on_trip`` receives the consequence when the switch trips.
     """
 
-    def __init__(self, policy: KillSwitchPolicy, on_trip: Callable[[Consequence], None] | None = None):
+    def __init__(
+        self,
+        policy: KillSwitchPolicy,
+        on_trip: Callable[[Consequence], None] | None = None,
+        audit_size: int | None = None,
+    ):
         self.policy = policy
         self._on_trip = on_trip
         self.tripped = False
-        self.audit: list[KillSwitchDecision] = []
+        self.audit: deque[KillSwitchDecision] = deque(
+            maxlen=KILL_SWITCH_AUDIT_SIZE if audit_size is None else audit_size
+        )
         self._breaches = 0
         self._healthy = 0
         self._sampled = False
@@ -180,40 +189,63 @@ class KillSwitch:
             return
         signal = str(event.attributes.get("signal", ""))
         source = str(event.attributes.get("source", ""))
+        decision: KillSwitchDecision | None = None
+        consequence: Consequence | None = None
         with self._lock:
             if source not in self.policy.trusted_sources:
-                self._record("ignored", "untrusted source", signal, source)
-                return
-            self._sampled = True
-            self._observe(event.attributes.get("healthy") is True, signal, source)
+                decision = self._record("ignored", "untrusted source", signal, source)
+            else:
+                self._sampled = True
+                decision, consequence = self._observe(event.attributes.get("healthy") is True, signal, source)
+        self._after(decision, consequence)
 
     def tick(self) -> None:
         """Close a sampling interval: no trusted sample since the last tick is a breach."""
+        decision: KillSwitchDecision | None = None
+        consequence: Consequence | None = None
         with self._lock:
             if not self._sampled:
-                self._observe(False, "", "", reason="missing sample")
+                decision, consequence = self._observe(False, "", "", reason="missing sample")
             self._sampled = False
+        self._after(decision, consequence)
 
-    def _observe(self, healthy: bool, signal: str, source: str, reason: str = "unhealthy sample") -> None:
+    def _observe(
+        self, healthy: bool, signal: str, source: str, reason: str = "unhealthy sample"
+    ) -> tuple[KillSwitchDecision | None, Consequence | None]:
         if healthy:
             self._breaches = 0
             self._healthy += 1
             if self.tripped and self._healthy >= self.policy.reset_after:
                 self.tripped = False
-                self._record("rearm", f"{self._healthy} healthy samples", signal, source)
-            return
+                return self._record("rearm", f"{self._healthy} healthy samples", signal, source), None
+            return None, None
         self._healthy = 0
         self._breaches += 1
         if not self.tripped and self._breaches >= self.policy.trip_after:
             self.tripped = True
-            self._record(self.policy.consequence.value, f"{reason} ({self._breaches} breaches)", signal, source)
-            if self._on_trip is not None:
-                self._on_trip(self.policy.consequence)
+            decision = self._record(
+                self.policy.consequence.value, f"{reason} ({self._breaches} breaches)", signal, source
+            )
+            return decision, self.policy.consequence
+        return None, None
 
-    def _record(self, action: str, reason: str, signal: str, source: str) -> None:
+    def _record(self, action: str, reason: str, signal: str, source: str) -> KillSwitchDecision:
         decision = KillSwitchDecision(action=action, reason=reason, signal=signal, source=source)
         self.audit.append(decision)
-        _logger.warning("kill-switch %s: %s (signal=%s, source=%s)", action, reason, signal, source)
+        return decision
+
+    def _after(self, decision: KillSwitchDecision | None, consequence: Consequence | None) -> None:
+        """Log the decision and run the trip callback outside the lock (callbacks may call back in)."""
+        if decision is not None:
+            _logger.warning(
+                "kill-switch %s: %s (signal=%s, source=%s)",
+                decision.action,
+                decision.reason,
+                decision.signal,
+                decision.source,
+            )
+        if consequence is not None and self._on_trip is not None:
+            self._on_trip(consequence)
 
     def decisions(self) -> list[dict[str, str]]:
         """The audit trail as JSON dicts (oldest first)."""
