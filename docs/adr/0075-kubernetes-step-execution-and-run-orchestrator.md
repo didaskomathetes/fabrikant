@@ -323,6 +323,16 @@ Points 1, 2 (for the stage 1 scope) and 5 are preconditions for the first merge 
 ADR 0057 (non-blocking launcher port, stage 3), ADR 0034 (run log in the store, multi-process, stage 2),
 ADR 0035/0036 (cancelled outcome), ADR 0054 (runtime port, image allowlist, isolation policy).
 
+## Amendment proposed (2026-12-17, #141) — run-artifacts port and directory adapter (#655)
+
+Amendment proposed (2026-12-17, #141), pending the maintainer's decision: the run-artifacts port lives in
+`fabrikant.artifacts` (typed `ArtifactRef`, `Artifact`, `AgentState`, `ArtifactKind` = workspace bundle and
+agent state; `put`/`get`/`delete`/`exists`), selected per installation by `FABRIKANT_ARTIFACTS` (default
+`directory`) and `FABRIKANT_ARTIFACTS_DIR` (default `<runs>/artifacts`). Missing artifacts raise the typed
+`ArtifactNotFound`; artifacts are capped at 256 MiB (`ArtifactTooLarge`); the directory adapter writes
+atomically so concurrent writers to the same run cannot expose a partial artifact. The database adapter
+(#141.2) and pause/resume wiring (#141.3) follow behind the same port.
+
 ## Decided by the maintainer (2026-11-30)
 
 1. Isolation: per-step opt-in locally, can be made mandatory per deployment, always on on Kubernetes.
