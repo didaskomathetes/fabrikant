@@ -1700,6 +1700,16 @@ def test_with_issue_refs_for_review(mod):
     assert "→ duplicate of #9 “Nine”: same" in out["body"] and "proposed" not in out["body"]
 
 
+def test_post_review_warns_without_run_id(mod, fake_gh, warnings_seen):
+    """Hardening (#623): an unstamped marker cannot match a stamped review-check — warn about it."""
+    responses, _ = fake_gh
+    _setup_post(responses, author="fabrikant-agent[bot]")
+    responses["--method POST"] = {"html_url": "https://x/r1"}
+    assert mod.post_review(REPO, 124, {"body": _marker("approved")})["posted"] is True
+    (warning,) = warnings_seen()
+    assert "no run id known" in warning and mod.RUN_ID_ENV in warning
+
+
 def test_post_review_drops_invalid_refs_and_still_posts(mod, fake_gh, warnings_seen):
     """Regression: one invalid optional reference sank the whole review."""
     responses, calls = fake_gh
@@ -1708,11 +1718,99 @@ def test_post_review_drops_invalid_refs_and_still_posts(mod, fake_gh, warnings_s
     responses["repos/o/r/issues/42"] = _issue(42)
     responses["--method POST"] = {"html_url": "https://x/r2"}
     payload = {"body": "See #42.\n" + _marker("approved"), "refs": [42, {"issue": 42, "relation": "covered_by"}]}
-    assert mod.post_review(REPO, 124, payload)["posted"] is True
+    assert mod.post_review(REPO, 124, payload, run_id="r")["posted"] is True
     sent = json.loads(calls[-1][1])
     assert "Referenced issues" not in sent["body"] and "See #42." in sent["body"]  # own issue stays linked
     warnings = warnings_seen()
     assert len(warnings) == 2 and "valid issue number" in warnings[0] and "own issue" in warnings[1]
+
+
+def test_review_pr_agent_post_then_shell_posted_check(tmp_path, monkeypatch):
+    """End-to-end review-pr shape (#623): the agent step posts through `pr-status.py post-review`,
+    the shell `posted` check passes for the same run and fails for another run's marker on the same
+    SHA (#608)."""
+    import os
+    import sys
+    import textwrap
+
+    from fabrikant.steps import _step_agent, _step_shell
+    from fabrikant.steps import agent as agent_step
+
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.delenv("FABRIKANT_REVIEWER_LOGIN", raising=False)
+    state = tmp_path / "gh-state.json"
+    state.write_text(json.dumps({"reviews": []}))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            from pathlib import Path
+            state_path = Path({str(state)!r})
+            state = json.loads(state_path.read_text())
+            args = sys.argv[1:]
+            if args[:2] == ["api", "user"]:
+                print(json.dumps({{"login": "owner"}}))
+            elif args[:2] == ["pr", "view"]:
+                print(json.dumps({{"author": {{"login": "builder"}}, "headRefOid": {HEAD!r}, "reviews": state["reviews"]}}))
+            elif args[:2] == ["pr", "diff"]:
+                print("")
+            elif args[:2] == ["api", "graphql"]:
+                print(json.dumps({{"data": {{"repository": {{"pullRequest": {{"closingIssuesReferences": {{"nodes": []}}}}}}}}}}))
+            elif args[:2] == ["api", "--method"] and "POST" in args:
+                review = json.loads(sys.stdin.read())
+                state["reviews"].append({{"author": {{"login": "owner"}}, "body": review["body"], "state": "COMMENTED"}})
+                state_path.write_text(json.dumps(state))
+                print(json.dumps({{"html_url": "https://x/review"}}))
+            else:
+                sys.exit(f"unexpected gh call: {{args}}")
+            """
+        )
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    payload = tmp_path / "review.json"
+    payload.write_text(json.dumps({"body": "Looks good.", "verdict": "approved"}))
+
+    class _PostingCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def _cli(self):
+            return "python3"
+
+        def _build_cmd(self):
+            return [
+                sys.executable,
+                str(SCRIPT),
+                "post-review",
+                "124",
+                "--repo",
+                REPO,
+                "--payload",
+                str(payload),
+                "--sha",
+                HEAD,
+            ]
+
+        def _parse(self, out, err, returncode):
+            return {"status": "done" if returncode == 0 else "failed", "text": out, "err": err}
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _PostingCli())
+    ctx = {"project": "p", "run_id": "run-a", "workdir": str(tmp_path)}
+    step = {"name": "review", "backend": "claude_code", "model": "m", "prompt": "review", "timeout": 30}
+    res = _step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is True, res
+    reviews = json.loads(state.read_text())["reviews"]
+    assert len(reviews) == 1 and "run=run-a -->" in reviews[0]["body"]
+
+    check = {"type": "shell", "cmd": f'python3 "{SCRIPT}" review-check 124 --repo {REPO} --sha {HEAD}'}
+    same = _step_shell(ctx, check, lambda _m: None)
+    assert same["ok"] is True and '"reviewed": true' in same["output"]
+    other = _step_shell({**ctx, "run_id": "run-b"}, check, lambda _m: None)
+    assert other["ok"] is False and '"reviewed": false' in other["output"]
 
 
 def test_issue_candidates_filters_and_shapes(mod):

@@ -585,8 +585,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_RUN_ID",
         _R,
-        "Id of the current run, set by fabrikant in every shell step's env (a step's own `env:` wins); "
-        "`pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608)",
+        "Id of the current run, set by fabrikant in every shell and agent step's env (a step's own `env:` "
+        "wins); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608)",
         internal=True,
     ),
     EnvVar(

@@ -20,8 +20,8 @@ The verdict marker gains an optional run stamp:
 ```
 
 - Both writers stamp it: the `pr_review` step (run id from the run context) and
-  `pr-status.py post-review` (`--run`, default `$FABRIKANT_RUN_ID`; shell steps carry that
-  env var automatically).
+  `pr-status.py post-review` (`--run`, default `$FABRIKANT_RUN_ID`; shell and agent steps
+  carry that env var automatically).
 - Both readers that ask "did *this* run post?" scope by it when a run id is known:
   `review-check` (the `posted` step) and the posting idempotency in `pr_review` /
   `post-review`. Another run's review on the same SHA neither satisfies this run's check nor
@@ -37,3 +37,5 @@ The verdict marker gains an optional run stamp:
 - A retry is a new run and posts again on the same SHA — bounded by the loop's own retry
   policy, and preferable to a lost verdict.
 - No change for single-loop setups beyond the extra marker attribute.
+- Agent steps carry `FABRIKANT_RUN_ID` too (same as shell steps), so helpers an agent calls
+  (`pr-status.py post-review`) stamp their markers with the posting run (#623); status unchanged.

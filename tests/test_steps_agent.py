@@ -1046,6 +1046,50 @@ def test_github_identity_rejected_for_server_backend(monkeypatch):
     assert res["ok"] is False and "nur für CLI-Backends" in res["summary"]
 
 
+@pytest.mark.parametrize("role", ["", "reviewer"])
+def test_agent_env_carries_run_id(monkeypatch, role):
+    """Every agent step carries FABRIKANT_RUN_ID (ADR 0094) so helpers the agent calls
+    (`pr-status.py post-review`) stamp this run's id — with and without a GitHub identity."""
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "qa-token")
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p"}
+    if role:
+        step["github_identity"] = role
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert fake.extra_env[RUN_ID_ENV] == "r-623"
+
+
+def test_agent_env_omits_run_id_when_unknown(monkeypatch):
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p"}
+    res = agent_step._step_agent({"project": "p", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert RUN_ID_ENV not in fake.extra_env
+
+
+def test_agent_env_carries_run_id_in_sandbox_without_identity(monkeypatch):
+    """The sandbox path clears host tokens but keeps this run's id (#623)."""
+    from fabrikant import sandbox
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    monkeypatch.setenv("GH_TOKEN", "host-secret")
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623-sandbox", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert fake.extra_env[RUN_ID_ENV] == "r-623-sandbox"
+    assert fake.extra_env["GH_TOKEN"] == ""
+
+
 # ---------------------------------------------------------------- Failure class (ADR 0035)
 def test_agent_timeout_while_working_is_outcome(monkeypatch):
     """Timeout while the agent was still showing progress → outcome (does not fit the time budget)."""
