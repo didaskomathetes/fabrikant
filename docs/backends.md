@@ -234,8 +234,9 @@ Can be enabled individually; see the ADRs.
   all egress goes through a Tinyproxy with a domain allowlist (`fabrikant egress start`; allowlist: builtins +
   optional `FABRIKANT_EGRESS_ALLOWLIST_FILE`/`FABRIKANT_EGRESS_ALLOWLIST`, validated; see
   `deploy/egress-allowlist.txt`). Denied requests in the proxy log are an injection signal. Known limit: the
-  shared `opencode serve` process runs unsandboxed on the host with full network access and isn't covered by the
-  proxy (only agents in `fabrikant-sandbox`).
+  proxy only covers agents in `fabrikant-sandbox`. Without `FABRIKANT_SANDBOX=1`, the `opencode` backend uses a
+  shared `opencode serve` process that runs unsandboxed on the host with full network access; with the sandbox
+  on, `opencode` runs as a one-shot in the per-run container instead and is covered.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle —
