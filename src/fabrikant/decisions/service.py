@@ -480,6 +480,24 @@ def _short(value: object) -> str:
     return _redact(str(value))[:RESULT_MAX_CHARS]
 
 
+def mark_stale(request_id: str, *, actor_name: str | None = None, reason: str = "") -> DecisionRequest:
+    """Mark an open (or approved, not yet applied) request stale (ADR 0098: its run was cancelled).
+
+    Best-effort idempotent; a request already decided is returned unchanged."""
+    ds = _store.decision_store()
+    req = ds.require(request_id)
+    if req.status not in (S.PENDING, S.APPROVED):
+        return req
+    return ds.transition(
+        req.id,
+        S.STALE,
+        expect=[S.PENDING, S.APPROVED],
+        decided_by=actor_name,
+        decided_at=_store.utc_now(),
+        result=reason or None,
+    )
+
+
 def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason: str = "") -> DecisionRequest:
     """Cancel a pending request: its source may (an agent or the API token whose name is the source, e.g.
     ``run:<id>``, ``api:token``), and a human operator — unless its kind ends a run on withdrawal (``step_run``): a

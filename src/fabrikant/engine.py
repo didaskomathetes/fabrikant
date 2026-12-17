@@ -25,6 +25,7 @@ from typing import Any
 
 from . import (
     agent_state,
+    cancellation,
     checkpoint,
     config,
     connections,
@@ -123,7 +124,7 @@ from .engine_worker import (
     start_priority_run,
     start_run,
 )
-from .excerpt import failure_excerpt
+from .excerpt import cap_output, failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
     WorktreeLease,
@@ -175,7 +176,7 @@ from .steps import (
 )
 from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
-from .steps.extra_context import effective_step, render_extra_context
+from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
 
 __all__ = [
@@ -512,6 +513,14 @@ def _init_record(
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
         }
+        with contextlib.suppress(RunStoreError):
+            previous = STORE.get_record(run_id, project_name)
+            if previous and previous.get("cancel_requested_at"):
+                record["cancel_requested_at"] = previous["cancel_requested_at"]
+                if previous.get("cancel_requested_by"):
+                    record["cancel_requested_by"] = previous["cancel_requested_by"]
+                if previous.get("cancel_requested_note"):
+                    record["cancel_requested_note"] = previous["cancel_requested_note"]
         if initial_vars:
             # The start variables are part of the record from the start (not only at the first
             # persist): a run that dies before it ends — a pod death — still carries its issue
@@ -737,6 +746,18 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         if not ok:
             return "fail"
         return "done" if res.get("done") else "pass"
+    except cancellation.RunCanceled as exc:
+        partial = (exc.output or "").rstrip()
+        if exc.stderr and exc.stderr.strip():
+            partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
+        step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
+        if partial:
+            # Partial output at the cancel point (ADR 0081) stays in the record and the run log.
+            step_record["output"] = cap_output(partial)
+            rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
+        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="canceled")
+        rn.emit(_t("engine.step_canceled", sname=sname))
+        return "canceled"
     except subprocess.TimeoutExpired:
         step_record.update(status="timeout", duration_s=round(time.time() - t0, 2), **Failure().fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout")
@@ -973,7 +994,9 @@ def _gate_fix_rounds(rn: _Run, step: dict, step_record: dict, res: dict, dur: fl
 
     hooks = gate_fix.RoundHooks(
         start=start,
-        run_fix=lambda agent_step, prompt: _run_fix_session(rn.ctx, agent_step, prompt, rn.emit),
+        run_fix=lambda agent_step, prompt: _run_fix_session(
+            rn.ctx, effective_step(rn.spec, agent_step), prompt, rn.emit
+        ),
         rerun=lambda gate_step: _dispatch_step(rn.ctx, gate_step, rn.emit),
         record=record,
     )
@@ -986,15 +1009,53 @@ def _gate_fix_rounds(rn: _Run, step: dict, step_record: dict, res: dict, dur: fl
 def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
     """One gate-fix agent session (ADR 0097): the agent step resolved like any dispatched step
     (named/default connection, image context). The gate-fix prompt (gate output: untrusted data) goes
-    through no placeholder substitution; the builder step's ``extra_context`` is appended."""
+    through no placeholder substitution; the builder step's effective ``extra_context`` and the run's
+    human decisions are appended."""
     agent_step, failure = _with_connection(agent_step)
     if failure is not None:
         return failure
     backend = agent_backend_name(agent_step)
     if not backend:
         return failed(_t("gate_fix.no_backend", agent=agent_step.get("name", "")), FailureKind.ENVIRONMENT)
+    prompt = with_human_decision(prompt + render_extra_context(ctx, agent_step, emit), ctx)
     with sandbox.step_image_context(agent_step):
-        return _step_agent_backend(ctx, agent_step, emit, backend, prompt + render_extra_context(ctx, agent_step, emit))
+        return _step_agent_backend(ctx, agent_step, emit, backend, prompt)
+
+
+def _copy_cancel_request_fields(project: str, run_id: str, record: dict) -> None:
+    """Keep the cancel request audit fields from the stored record (ADR 0098): the running
+    record in memory may not have seen the read-modify-write request of another process."""
+    try:
+        stored = STORE.get_record(run_id, project)
+    except RunStoreError:
+        return
+    if not stored or not stored.get("cancel_requested_at"):
+        return
+    record["cancel_requested_at"] = stored["cancel_requested_at"]
+    if stored.get("cancel_requested_by"):
+        record["cancel_requested_by"] = stored["cancel_requested_by"]
+    if stored.get("cancel_requested_note"):
+        record["cancel_requested_note"] = stored["cancel_requested_note"]
+
+
+def _cancel_requested(rn: _Run) -> bool:
+    """Whether a human asked to cancel this run (ADR 0098): the stored record carries a
+    ``cancel_requested_at`` the orchestrator has not acted on yet. Best effort — a store error
+    must not fail the run, so it is treated as "no request"."""
+    token = cancellation.current(rn.project, rn.run_id)
+    if token is not None and token.check(force=True):
+        _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
+        return True
+    if token is not None:
+        return False
+    try:
+        rec = STORE.get_record(rn.run_id, rn.project)
+    except RunStoreError:
+        return False
+    if rec and rec.get("cancel_requested_at"):
+        _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
+        return True
+    return False
 
 
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
@@ -1005,6 +1066,13 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     for i, step in enumerate(loop["steps"], 1):
         if i <= start_i:
             continue
+        # A cancel request (ADR 0098) is honoured between steps: the orchestrator books the run as
+        # canceled instead of running the next step (never retried, no alert, no failure class).
+        if _cancel_requested(rn):
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         sname = step.get("name", f"step-{i}")
         # On resume the paused step is deliberately executed again — without another gate.
         condition = None if resuming and i == start_i + 1 else _approval_condition(step, rn.ctx)
@@ -1028,6 +1096,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
             outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         finally:
             rn.ctx.pop(DECISION_CTX, None)
+        if outcome == "canceled":
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         if outcome in ("pass", "done", "waiting"):
             # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
             # after every step — a pod death loses at most the in-flight step.
@@ -1214,6 +1287,21 @@ def _run_loop(
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
     :mod:`fabrikant.spec_snapshot`)."""
     run_dir = runs_dir_for(project_name)
+    if run_id:
+        with contextlib.suppress(RunStoreError):
+            existing = STORE.get_record(run_id, project_name)
+            if existing and existing.get("status") == RunStatus.CANCELED.value:
+                return existing
+            if (
+                existing
+                and existing.get("cancel_requested_at")
+                and existing.get("status")
+                in (
+                    RunStatus.QUEUED.value,
+                    RunStatus.NEEDS_APPROVAL.value,
+                )
+            ):
+                return STORE.book_canceled(project_name, run_id)
     record, run_id, start_i = _init_record(
         spec,
         project_name,
@@ -1263,7 +1351,20 @@ def _run_loop(
         # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
         # on resume, whose ctx holds step/LLM/agent outputs.
         target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))
-        with pushtarget.run_context(target):
+        launcher = _get_launcher()
+
+        def _stop_launcher() -> None:
+            launcher.stop(run_id)
+
+        with (
+            cancellation.active(
+                project_name,
+                run_id,
+                on_stop=_stop_launcher,
+                launcher=launcher,
+            ),
+            pushtarget.run_context(target),
+        ):
             paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)

@@ -71,6 +71,7 @@ EXPECTED_ACCESS = {
         "DELETE /api/schedule/onetime",
         "POST /api/approve",
         "POST /api/reject",
+        "POST /api/run/<id>/cancel",
         "POST /api/retry-chains/dismiss",
         "POST /api/retry-chains/retry-now",
         "POST /api/chat",

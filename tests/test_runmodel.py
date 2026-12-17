@@ -24,22 +24,31 @@ MACHINES = [
 
 # Expected transitions, spelled out independently of the tables (ADR 0034 no. 2).
 EXPECTED_RUN = {
-    "queued": {"running", "error"},
-    "running": {"needs_approval", "pass", "fail", "error", "rejected"},  # rejected: a resumed run's gate (ADR 0078)
-    "needs_approval": {"running", "rejected", "error"},
+    "queued": {"running", "error", "canceled"},
+    "running": {
+        "needs_approval",
+        "pass",
+        "fail",
+        "error",
+        "rejected",
+        "canceled",
+    },  # rejected: a resumed run's gate (ADR 0078)
+    "needs_approval": {"running", "rejected", "error", "canceled"},
     "pass": set(),
     "fail": set(),
     "error": set(),
     "rejected": set(),
+    "canceled": set(),
 }
 EXPECTED_STEP = {
-    "running": {"waiting", "pass", "fail", "timeout", "error"},
+    "running": {"waiting", "pass", "fail", "timeout", "error", "canceled"},
     "waiting": {"running"},
     "pass": set(),
     "fail": set(),
     "timeout": set(),
     "error": set(),
     "skipped": set(),
+    "canceled": set(),
 }
 EXPECTED_APPROVAL = {
     "pending": {"queued", "approved", "rejected"},

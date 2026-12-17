@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from helpers import put_run
+from helpers import put_run, stored_run
 
 from fabrikant import auth, config, connections, engine, secrets
 from fabrikant.server import FabrikantHandler
@@ -681,6 +681,45 @@ def test_post_chat_cancel_missing(fabrikant_url):
     assert status == 400
 
 
+def test_post_run_cancel_queued_books_canceled(fabrikant_url):
+    rid = "20260103T000000Z-t-cancel"
+    put_run("uitest", {"id": rid, "project": "uitest", "loop": "t", "status": "queued"})
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/run/{rid}/cancel", "POST", {"project": "uitest", "note": "operator abort"}
+    )
+    assert status == 200
+    data = json.loads(body)
+    assert data["cancel_requested"] is True and data["cancelled"] is True
+    assert data["run_id"] == rid and data["status"] == "canceled"
+    stored = stored_run(rid, "uitest")
+    assert stored["status"] == "canceled"
+    assert stored["cancel_requested_at"] and stored["cancel_requested_by"] == "api:127.0.0.1"
+    assert stored["cancel_requested_note"] == "operator abort"
+
+
+def test_post_run_cancel_running_records_only_request(fabrikant_url):
+    rid = "20260104T000000Z-t-cancel-running"
+    put_run("uitest", {"id": rid, "project": "uitest", "loop": "t", "status": "running"})
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/run/{rid}/cancel", "POST", {"project": "uitest", "note": "operator abort"}
+    )
+    assert status == 200
+    data = json.loads(body)
+    assert data["status"] == "running"
+    assert data["cancel_requested"] is True and data["cancelled"] is False
+    stored = stored_run(rid, "uitest")
+    assert stored["status"] == "running"
+    assert stored["cancel_requested_at"] and stored["cancel_requested_by"] == "api:127.0.0.1"
+    assert stored["cancel_requested_note"] == "operator abort"
+
+
+def test_post_run_cancel_terminal_refused(fabrikant_url):
+    status, body, _ = _req(f"{fabrikant_url}/api/run/{RUN_ID}/cancel", "POST", {"project": "uitest"})
+    assert status == 409
+    err = json.loads(body)["error"].lower()
+    assert "cancel" in err or "abgebrochen" in err
+
+
 def test_post_approve(fabrikant_url, monkeypatch):
     import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
@@ -1296,3 +1335,18 @@ def test_observability_endpoints_read_the_live_sinks(fabrikant_url, monkeypatch)
     live.configure_kill_switch({live.KILL_SWITCH_ENV: "pause"})
     status, body, _ = _get(f"{fabrikant_url}/api/observability/kill-switch")
     assert json.loads(body)["consequence"] == "pause" and json.loads(body)["blocked"] is False
+
+
+def test_post_run_cancel_invalid_json_returns_400(fabrikant_url):
+    status, _ = _post(f"{fabrikant_url}/api/run/20260103T000000Z-t-cancel/cancel", b"{broken")
+    assert status == 400
+
+
+def test_post_run_cancel_unknown_run_returns_404(fabrikant_url):
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/run/20260103T000000Z-missing-cancel/cancel",
+        "POST",
+        {"project": "uitest"},
+    )
+    assert status == 404
+    assert "error" in json.loads(body)
