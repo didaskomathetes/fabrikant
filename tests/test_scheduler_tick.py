@@ -1075,7 +1075,7 @@ def test_tripped_kill_switch_holds_back_the_tick(monkeypatch):
     loaded: list[int] = []
     monkeypatch.setattr("fabrikant.scheduler.load_projects", lambda: loaded.append(1) or {})
     Scheduler(ks).tick()
-    assert loaded == [] and ks.switch.audit == []  # the tick sampled (healthy) and returned early
+    assert loaded == [] and len(ks.switch.audit) == 0  # the tick sampled (healthy) and returned early
     ks.stopped = False
     monkeypatch.setattr("fabrikant.scheduler.retry_chains.start_due_attempts", lambda projects: None)
     Scheduler(ks).tick()
