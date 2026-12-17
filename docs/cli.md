@@ -37,6 +37,9 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `resume <project> [<loop>]` | Resume project/loop |
 | `disable <project> [<loop>] [--until <ISO>]` | Block triggers AND manual runs |
 | `user add\|passwd\|role <name> [viewer\|operator\|admin] [--password-stdin]` | Manage users (FABRIKANT_AUTH=local, ADR 0030) |
+| `token create <user> [--name <NAME>] [--expires-days <DAYS>]` | Create a token for a user; prints its secret once |
+| `token list [<user>]` | List tokens (never their secrets) |
+| `token revoke <id>` | Revoke a token; a client using it is refused from its next call |
 | `chat <message>...` | Send a chat command or question to the copilot |
 | `alert [<test>] [--project <PROJECT>]` | Send a test message to the alert channels |
 | `agent-env` | Print the scrubbed agent env as KEY=VALUE (ADR 0050, for opencode-serve) |
@@ -86,6 +89,9 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `disable` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
 | `user` | `viewer\|operator\|admin` | Role of the user (add: default viewer) |
 | `user` | `--password-stdin` | Read the password from stdin (automation) |
+| `token create` | `--name <NAME>` | Label, e.g. the client or machine it is for |
+| `token create` | `--expires-days <DAYS>` | Expire after this many days (default: never) |
+| `token list` | `<user>` | Only this user's tokens (default: every user's) |
 | `fetch` | `<url>` | URL to fetch (requires auto-approval) |
 | `fetch` | `--approved-domains <APPROVED_DOMAINS>` | Comma-separated domains (auto-approval) |
 | `fetch` | `--approved-urls <APPROVED_URLS>` | Comma-separated exact URLs (auto-approval) |

@@ -18,17 +18,24 @@ the opt-in ``--allow-spec-write``. An MCP client never decides a run gate or any
 decision 5): the former opt-in ``--allow-approvals`` offers nothing any more and only warns.
 
 Run it with ``fabrikant mcp`` or the ``fabrikant-mcp`` console script.
+
+The same tools serve the *hosted profile* (:mod:`fabrikant.mcp_hosted`, ADR 0064): there a call acts for an
+authenticated user (:class:`HostedCaller`, bound with :func:`acting_as`) — audited as ``mcp:<user>`` and allowed
+by the user's ADR 0030 role (:attr:`ToolDef.min_role`) — instead of the local process (``mcp`` / ``mcp:<pid>``).
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import importlib.metadata
 import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -37,7 +44,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, engine, secrets
+from . import auth, config, engine, secrets
 from .chat import wake_waiting_run
 from .decisions import api as decision_api
 from .decisions import memory_change
@@ -74,7 +81,7 @@ READ_ONLY_ENV = "FABRIKANT_MCP_READONLY"  # truthy → mutating tools are hidden
 # accepted (a launch configuration that sets it keeps working), it only warns.
 ALLOW_APPROVALS_ENV = "FABRIKANT_MCP_ALLOW_APPROVALS"
 ALLOW_SPEC_WRITE_ENV = "FABRIKANT_MCP_ALLOW_SPEC_WRITE"  # truthy → spec_change requests may be created (opt-in)
-_TRUTHY = ("1", "true", "yes", "on")
+TRUTHY = ("1", "true", "yes", "on")  # values that switch an env flag on
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 1000
 DEFAULT_LOG_LINES = 2000  # bound for get_run_log when `lines` is omitted
@@ -86,8 +93,14 @@ _logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 
 
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUTHY
+def env_flag(name: str) -> bool:
+    """Whether the environment variable ``name`` is set to a :data:`TRUTHY` value."""
+    return os.environ.get(name, "").strip().lower() in TRUTHY
+
+
+def read_only_env() -> bool:
+    """``FABRIKANT_MCP_READONLY``: the server-wide limit to the read tools (both profiles)."""
+    return env_flag(READ_ONLY_ENV)
 
 
 @dataclass(frozen=True)
@@ -107,11 +120,11 @@ class McpOptions:
     ) -> McpOptions:
         """Options from the environment; a ``True`` argument (CLI flag) switches the option on. ``allow_approvals``
         (``--allow-approvals``, :data:`ALLOW_APPROVALS_ENV`) is accepted and ignored with a warning."""
-        if allow_approvals or _env_flag(ALLOW_APPROVALS_ENV):
+        if allow_approvals or env_flag(ALLOW_APPROVALS_ENV):
             _logger.warning("%s", t("mcp.allow_approvals_removed"))
         return cls(
-            read_only=read_only or _env_flag(READ_ONLY_ENV),
-            allow_spec_write=allow_spec_write or _env_flag(ALLOW_SPEC_WRITE_ENV),
+            read_only=read_only or read_only_env(),
+            allow_spec_write=allow_spec_write or env_flag(ALLOW_SPEC_WRITE_ENV),
         )
 
     def offers(self, gate: Gate) -> bool:
@@ -136,6 +149,51 @@ class Gate(StrEnum):
     READ = "read"
     MUTATING = "mutating"
     SPEC_WRITE = "spec_write"
+
+    @property
+    def min_role(self) -> str:
+        """The ADR 0030 role a hosted caller needs for tools behind this gate: reading is a viewer's, everything
+        else (start a run, ask a human for a decision, a memory or a spec change) an operator's."""
+        return auth.VIEWER if self is Gate.READ else auth.OPERATOR
+
+
+@dataclass(frozen=True)
+class HostedCaller:
+    """The authenticated user a hosted MCP call acts for (ADR 0064, hosted profile): name, ADR 0030 role and the
+    server-wide read-only limit (``FABRIKANT_MCP_READONLY``) that applies on top of the role."""
+
+    user: str
+    role: str
+    read_only: bool = False
+
+    @property
+    def actor(self) -> str:
+        """Audit name: ``mcp:<user>``."""
+        return f"{MCP_ACTOR}:{self.user}"
+
+    def may_use(self, gate: Gate) -> bool:
+        """Whether the role and the server-wide limit allow tools behind ``gate``."""
+        if gate is not Gate.READ and self.read_only:
+            return False
+        return auth.Principal(self.user, self.role).allows(gate.min_role)
+
+
+_caller: ContextVar[HostedCaller | None] = ContextVar("fabrikant_mcp_caller", default=None)
+
+
+@contextlib.contextmanager
+def acting_as(caller: HostedCaller) -> Iterator[None]:
+    """Bind ``caller`` as the principal of the tool calls made in this context (hosted profile)."""
+    reset = _caller.set(caller)
+    try:
+        yield
+    finally:
+        _caller.reset(reset)
+
+
+def current_caller() -> HostedCaller | None:
+    """The hosted caller the running tool call acts for (``None``: the local stdio profile)."""
+    return _caller.get()
 
 
 # --------------------------------------------------------------------------- #
@@ -496,6 +554,7 @@ def start_run(
     vars: Annotated[dict[str, str | int | float | bool] | None, Field(description="Initial variables (K=V)")] = None,
 ) -> StartedRun:
     """Start a loop run (mirrors ``POST /api/runs``); queued if at the parallel limit."""
+    actor = _acting(Gate.MUTATING, "start_run")
     loops = _known_project(project).get("loops", {})
     if loop not in loops:
         raise ToolError(f"unknown loop: {loop!r} (available: {', '.join(sorted(loops)) or 'none'})")
@@ -508,7 +567,7 @@ def start_run(
             run_id=run_id,
             note=note,
             initial_vars={k: str(v) for k, v in (vars or {}).items()} or None,
-            actor=MCP_ACTOR,
+            actor=actor,
         )
     except RuntimeError as e:
         raise ToolError(f"worker start failed: {e}") from e
@@ -530,8 +589,30 @@ _OptStatus = Annotated[
 _OptKind = Annotated[str | None, Field(description="Request kind, e.g. git_push")]
 
 
-def _mcp_agent() -> Actor:
-    return Actor.agent(f"{MCP_ACTOR}:{os.getpid()}")
+def _acting(gate: Gate, tool: str) -> str:
+    """The audit name a tool behind ``gate`` acts as: ``mcp:<user>`` for a hosted caller (whose role and the
+    server-wide limit must allow ``gate`` — checked here too, as the endpoint's check may be bypassed), else the
+    local profile's ``mcp``."""
+    caller = current_caller()
+    if caller is None:
+        return MCP_ACTOR
+    if not caller.may_use(gate):
+        raise ToolError(t("mcp.role_refused", tool=tool, role=gate.min_role))
+    return caller.actor
+
+
+def _mcp_agent(tool: str) -> Actor:
+    """The agent actor of a decision-request tool: ``mcp:<user>`` (hosted) or ``mcp:<pid>`` (local process)."""
+    actor = _acting(Gate.MUTATING, tool)
+    return Actor.agent(f"{MCP_ACTOR}:{os.getpid()}" if current_caller() is None else actor)
+
+
+def _spec_write_allowed() -> bool:
+    """Whether ``spec_change`` requests may be created: for a hosted caller their role decides (an operator may,
+    checked by :func:`_acting`), locally the opt-in ``--allow-spec-write``."""
+    if current_caller() is not None:
+        return True
+    return (_active_options or McpOptions.from_env()).offers(Gate.SPEC_WRITE)
 
 
 def _decisions(produce: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -565,16 +646,18 @@ def create_decision_request(
     ] = None,
 ) -> dict[str, Any]:
     """Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id."""
-    if kind == SPEC_CHANGE_KIND and not (_active_options or McpOptions.from_env()).offers(Gate.SPEC_WRITE):
+    agent = _mcp_agent("create_decision_request")
+    if kind == SPEC_CHANGE_KIND and not _spec_write_allowed():
         # A spec controls what runs: asking for a change stays opt-in for MCP clients (ADR 0064).
         raise ToolError(f"spec_change requests need --allow-spec-write ({ALLOW_SPEC_WRITE_ENV}=1)")
     body = {"kind": kind, "subject": subject, "project": project, "run_id": run_id}
-    return _decisions(lambda: decision_api.create_payload(body, _mcp_agent()))
+    return _decisions(lambda: decision_api.create_payload(body, agent))
 
 
 def withdraw_decision_request(request_id: _RequestId) -> dict[str, Any]:
     """Withdraw a pending request this MCP session created."""
-    return _decisions(lambda: decision_api.withdraw_payload(request_id, {}, _mcp_agent(), wake_waiting_run))
+    agent = _mcp_agent("withdraw_decision_request")
+    return _decisions(lambda: decision_api.withdraw_payload(request_id, {}, agent, wake_waiting_run))
 
 
 # --------------------------------------------------------------------------- #
@@ -616,9 +699,11 @@ def propose_memory(
     until a human approves it in the approvals inbox. Read list_memories first: update a similar memory instead of
     creating a second one. Never put credentials in a memory (refused). Returns the request id."""
 
+    agent = _mcp_agent("propose_memory")
+
     def produce() -> dict[str, Any]:
         req = memory_change.propose(
-            _mcp_agent(),
+            agent,
             op=op,
             memory=memory.to_payload() if memory else None,
             project=project or None,
@@ -647,6 +732,11 @@ class ToolDef:
     gate: Gate
     annotations: ToolAnnotations
     description: str = ""
+
+    @property
+    def min_role(self) -> str:
+        """The ADR 0030 role a hosted caller needs (:attr:`Gate.min_role`)."""
+        return self.gate.min_role
 
 
 def _hints(*, read_only: bool = False, destructive: bool = False, idempotent: bool = False) -> ToolAnnotations:
@@ -689,16 +779,46 @@ TOOLS: tuple[ToolDef, ...] = (
 )
 
 
+def _server_with(tools: list[ToolDef]) -> MCPServer:
+    server = MCPServer(SERVER_NAME, version=SERVER_VERSION)
+    for tool in tools:
+        server.add_tool(tool.fn, name=tool.name, description=tool.description or None, annotations=tool.annotations)
+    return server
+
+
 def build_server(options: McpOptions | None = None) -> MCPServer:
     """MCP server offering the tools ``options`` allow (others are not registered → refused)."""
     global _active_options
     options = options or McpOptions.from_env()
     _active_options = options
-    server = MCPServer(SERVER_NAME, version=SERVER_VERSION)
-    for tool in TOOLS:
-        if options.offers(tool.gate):
-            server.add_tool(tool.fn, name=tool.name, description=tool.description or None, annotations=tool.annotations)
-    return server
+    return _server_with([tool for tool in TOOLS if options.offers(tool.gate)])
+
+
+def _needs_caller(tool: ToolDef) -> ToolDef:
+    """``tool`` refusing to run without a bound caller: on the hosted server a lost context must not fall back to the
+    trusted local profile."""
+
+    @functools.wraps(tool.fn)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        if current_caller() is None:
+            raise ToolError(t("mcp.no_caller", tool=tool.name))
+        return tool.fn(*args, **kwargs)
+
+    return replace(tool, fn=guarded)
+
+
+def build_hosted_server() -> MCPServer:
+    """MCP server with every tool, for the hosted profile: what a caller may call is decided per call by their
+    role (:meth:`HostedCaller.may_use`), not by registration."""
+    return _server_with([_needs_caller(tool) for tool in TOOLS])
+
+
+TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
+
+
+def hosted_tools(caller: HostedCaller) -> frozenset[str]:
+    """The tools ``caller`` may list and call."""
+    return frozenset(tool.name for tool in TOOLS if caller.may_use(tool.gate))
 
 
 # --------------------------------------------------------------------------- #

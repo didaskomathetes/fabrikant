@@ -211,6 +211,16 @@ def test_shell_env_substitution(tmp_path):
     assert "ready to develop" in res["output"]
 
 
+def test_shell_env_carries_run_id(tmp_path):
+    """Every shell step's env carries FABRIKANT_RUN_ID (this run) — `pr-status.py review-check`
+    scopes its posted check by it (#608); a step's own env: entry wins."""
+    res = _step_shell(_ctx(tmp_path, run_id="r-608"), {"type": "shell", "cmd": 'echo "$FABRIKANT_RUN_ID"'}, NOOP)
+    assert res["ok"] is True and "r-608" in res["output"]
+    step = {"type": "shell", "env": {"FABRIKANT_RUN_ID": "own"}, "cmd": 'echo "$FABRIKANT_RUN_ID"'}
+    res = _step_shell(_ctx(tmp_path, run_id="r-608"), step, NOOP)
+    assert res["ok"] is True and "own" in res["output"]
+
+
 def test_shell_env_carries_untrusted_text_safely(tmp_path):
     """Untrusted Text (Newlines, Quotes, Backticks, $-Sequenzen) bleibt über env: intakt.
 

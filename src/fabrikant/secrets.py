@@ -191,6 +191,12 @@ def redact_cached(s: str) -> str:
     return _redact_values(s, _ordered_secrets(_cached_secrets(), list(_source_snapshot)))
 
 
+# Known API-key prefixes (OpenAI/Anthropic sk-, GitHub, Slack, fabrikant's own API tokens fbk_): masked in text and
+# refused in a reviewed subject.
+_API_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|fbk_[A-Za-z0-9_-]{32,})"
+)
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
 # value-based `_redact`. Order matters: private-key blocks first.
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -203,13 +209,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1" + REDACTED),
     # AWS-Access-Key-IDs
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
-    # Known API-key prefixes (OpenAI/Anthropic sk-, GitHub, Slack)
-    (
-        re.compile(
-            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
-        ),
-        REDACTED,
-    ),
+    (_API_KEY_RE, REDACTED),
     # Credentials embedded in URLs: scheme://user:password@host
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(@)", re.I), r"\1" + REDACTED + r"\2"),
     # Generische Assignments: key=…, "token": "…", password: …
@@ -242,12 +242,7 @@ _ALERT_TOKEN_RE = re.compile(
 _SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    (
-        "API token",
-        re.compile(
-            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
-        ),
-    ),
+    ("API token", _API_KEY_RE),
     ("bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
     ("URL credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@$]+:[^\s/@${}]{4,}@", re.I)),
 )

@@ -67,6 +67,12 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/metrics` | GET | — | viewer | Prometheus text format: server metrics, KPIs, per-step durations, agent-backend and egress request metrics (see [metrics](metrics.md)) |
 | `/api/webhook/<project>/<loop>` | POST | — | signature | Start a run from an `on_webhook` trigger ([triggers](triggers.md)) |
 | `/api/alert/<project>/<loop>` | POST | — | signature | Start a triage run from an `on_alert` trigger ([triggers](triggers.md)) |
+| `/api/mcp` | POST | `JSON-RPC` | API token (role per tool) | MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); `Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile)) |
+| `/api/mcp` | GET | — | API token (role per tool) | `405`: no server-initiated stream (stateless) |
+| `/api/mcp` | DELETE | — | API token (role per tool) | `405`: no MCP session (stateless) |
+| `/api/tokens?user=&all=` | GET | — | viewer | The caller's API tokens (never their secrets); an admin may pass `user` or `all=1` |
+| `/api/tokens` | POST | `{"name"?,"expires_days"?,"user"?}` | viewer | Create an API token for the hosted MCP endpoint; the answer holds its `secret`, shown only once. `user` other than the caller: admin |
+| `/api/tokens/<id>` | DELETE | — | viewer | Revoke an API token (own; any as admin) |
 
 <!-- [[[end]]] -->
 

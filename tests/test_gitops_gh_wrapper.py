@@ -21,6 +21,8 @@ def fake_gh(tmp_path, monkeypatch):
     monkeypatch.setattr(gitops, "GH_WRAPPER_DIR", tmp_path / "wrap")
     env_file = tmp_path / "env"
     monkeypatch.setenv("FABRIKANT_ENV_FILE", str(env_file))
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
     return env_file
 
 
