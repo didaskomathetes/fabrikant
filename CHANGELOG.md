@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Run history and run view show who started a run and through which channel (`started_by`, ADR 0030): "by dom
+  via MCP", "by alice via CLI", "by dom" for the web UI; the run overview also lists the note, the run it retries
+  or replays, and who approved or rejected it. The history search matches `started_by` too, and its rows carry it.
 - Hosted MCP profile (ADR 0064, #589): with `FABRIKANT_MCP_HTTP=1` and authentication on, `fabrikant serve`
   serves the MCP tools over streamable HTTP at `/api/mcp` for any MCP client with a personal API token
   (`fabrikant token create|list|revoke`, `/api/tokens`): hashed at rest, optional expiry, revocable from the next

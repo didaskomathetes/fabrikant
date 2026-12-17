@@ -832,6 +832,64 @@ def test_history_shows_and_filters_failure_kind(page, fabrikant_home):
     assert page.locator("#runlog .runstep .badge.kind.environment").count() == 1
 
 
+def test_history_and_run_overview_show_who_started_a_run(page, fabrikant_home):
+    """Audit fields (ADR 0030): who started a run and through which channel (UI, CLI, MCP), what it retries, who
+    approved it — in the history row and the run overview; a run a trigger started shows none of it."""
+    mcp_id, ui_id, trig_id = "20260105T000000Z-uitest-mcp", "20260106T000000Z-uitest-ui", "20260107T000000Z-uitest-trig"
+    base = {"project": "uitest", "loop": "lint", "status": "pass", "steps": []}
+    put_run(
+        "uitest",
+        {
+            **base,
+            "id": mcp_id,
+            "trigger": "mcp",
+            "started": "2026-01-05T00:00:00Z",
+            "started_by": "mcp:dom",
+            "note": "review of #1734",
+            "retry_of": RUN_ID,
+            "approved_by": "sameer",
+        },
+    )
+    put_run(
+        "uitest", {**base, "id": ui_id, "trigger": "manual", "started": "2026-01-06T00:00:00Z", "started_by": "dom"}
+    )
+    put_run("uitest", {**base, "id": trig_id, "trigger": "cron", "started": "2026-01-07T00:00:00Z"})
+    _open_history(page)
+    page.wait_for_selector(f"#h-list .histrow[data-run='{mcp_id}']")
+    assert page.inner_text(f"#h-list .histrow[data-run='{mcp_id}'] .histby") == "von dom über MCP"
+    assert page.inner_text(f"#h-list .histrow[data-run='{ui_id}'] .histby") == "von dom"
+    assert page.locator(f"#h-list .histrow[data-run='{trig_id}'] .histby").count() == 0
+    _open_run(page, mcp_id)
+    page.wait_for_selector("#runlog .runorigin")
+    labels = page.locator("#runlog .runorigin .appr-k").all_inner_texts()
+    assert labels == ["gestartet von", "Notiz", "Retry von", "freigegeben von"]
+    origin = page.inner_text("#runlog .runorigin")
+    for value in ("dom über MCP", "review of #1734", RUN_ID, "sameer"):
+        assert value in origin
+    page.click("#runclose")
+    _open_run(page, trig_id)
+    page.wait_for_selector("#runlog .runmeta")
+    assert page.locator("#runlog .runorigin").count() == 0
+
+
+def test_run_actor_parses_channels(page):
+    """runActor: known channel prefixes split off, anything else (incl. a colon in a bare name) is the user."""
+    got = page.evaluate(
+        """() => ["mcp:dom", "cli:alice", "chat:bob", "mcp:4242", "dom", "x:y", "", null]
+            .map((s) => runActor(s))"""
+    )
+    assert got == [
+        {"who": "dom", "via": "mcp"},
+        {"who": "alice", "via": "cli"},
+        {"who": "bob", "via": "chat"},
+        {"who": "4242", "via": "mcp"},
+        {"who": "dom", "via": ""},
+        {"who": "x:y", "via": ""},
+        None,
+        None,
+    ]
+
+
 # ---- XSS regression (issue #268): no inline handlers, names in data-* ----
 
 # No `name:` field → project name = filename stem (spec_sources.default_name),

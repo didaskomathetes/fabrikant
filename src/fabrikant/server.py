@@ -335,7 +335,7 @@ ROUTES: tuple[Route, ...] = (
         "/api/runs",
         _H._runs_response,
         "Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or "
-        "`cursor`, the history search: free text (run ID, loop, trigger, status, note, step summaries; not the "
+        "`cursor`, the history search: free text (run ID, loop, trigger, status, note, who started it, step summaries; not the "
         "log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` "
         "(ADR 0034, 0035)",
         query="project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=",
