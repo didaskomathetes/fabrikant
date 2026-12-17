@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # CLI reference
 
 `fabrikant` is the console script from `pyproject.toml`. From a source checkout use `uv run fabrikant ...` or

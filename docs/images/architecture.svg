@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" viewBox="0 0 960 476" width="960" height="476" role="img" aria-label="fabrikant architecture: triggers, UI and specs feed the scheduler and the deterministic conductor; the run launcher starts a runner in a git worktree; agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; results go to the code host as a branch and pull request; runs are recorded in the run store">
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#7d8899"/></marker>
+<marker id="ahs" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#7d8899"/></marker>
+<pattern id="adots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#262c35"/></pattern>
+</defs>
+<rect width="960" height="476" rx="16" fill="#0d0f12"/>
+<rect width="960" height="476" rx="16" fill="url(#adots)" opacity="0.6"/>
+<rect x="0.5" y="0.5" width="959" height="475" rx="15.5" fill="none" stroke="#262c35"/>
+<rect x="20" y="40" width="200" height="320" rx="12" fill="#15181d" stroke="#262c35" opacity="0.85"/>
+<text x="36" y="66" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" letter-spacing="2" fill="#7d8899">INPUTS</text>
+<rect x="260" y="40" width="200" height="320" rx="12" fill="#15181d" stroke="#262c35" opacity="0.85"/>
+<text x="276" y="66" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" letter-spacing="2" fill="#7d8899">ENGINE</text>
+<rect x="500" y="40" width="200" height="320" rx="12" fill="#15181d" stroke="#262c35" opacity="0.85"/>
+<text x="516" y="66" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" letter-spacing="2" fill="#7d8899">EXECUTION</text>
+<rect x="740" y="40" width="200" height="320" rx="12" fill="#15181d" stroke="#262c35" opacity="0.85"/>
+<text x="756" y="66" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" letter-spacing="2" fill="#7d8899">OUTSIDE</text>
+<path d="M204,113 L274,113" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M204,113 L274,113" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M360,142 L360,172" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M360,142 L360,172" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M206,195 L274,195" fill="none" stroke="#7d8899" stroke-width="1.5" marker-start="url(#ahs)" marker-end="url(#ah)"/>
+<path d="M276,213 L206,213" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#ah)"/>
+<path d="M204,293 L228,293 L228,246 L306,246 L306,234" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M380,232 L380,262" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M380,232 L380,262" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M444,293 L514,293" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M444,293 L514,293" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M600,264 L600,234" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M600,264 L600,234" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M600,174 L600,142" fill="none" stroke="#7d8899" stroke-width="1.5"/>
+<path d="M684,113 L754,113" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M684,113 L754,113" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M840,142 L840,172" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M840,142 L840,172" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M684,293 L754,293" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/><path d="M684,293 L754,293" fill="none" stroke="#ffb454" stroke-width="1.5" stroke-dasharray="3 12" opacity="0.8"><animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.4s" repeatCount="indefinite"/></path>
+<path d="M570,322 L570,394" fill="none" stroke="#7d8899" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M444,203 L480,203 L480,394" fill="none" stroke="#7d8899" stroke-width="1.5" marker-start="url(#ahs)" marker-end="url(#ah)"/>
+<text x="240" y="229" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10" fill="#ffb454">approval</text>
+<rect x="36" y="84" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="120" y="109" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Triggers</text>
+<text x="120" y="127" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">cron · issue/PR · webhook · Slack</text>
+<rect x="36" y="174" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="120" y="199" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Web UI · CLI</text>
+<text x="120" y="217" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">chat · MCP · HTTP API</text>
+<rect x="36" y="264" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="120" y="289" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Specs</text>
+<text x="120" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">YAML + plugins</text>
+<rect x="276" y="84" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="360" y="109" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Scheduler</text>
+<text x="360" y="127" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">polls · cron · webhooks</text>
+<rect x="276" y="174" width="168" height="58" rx="9" fill="#1b1f26" stroke="#ffb454" stroke-width="1.6"/>
+<text x="360" y="199" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#ffb454">Conductor</text>
+<text x="360" y="217" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">deterministic · gates</text>
+<rect x="276" y="264" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="360" y="289" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Run launcher</text>
+<text x="360" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">port</text>
+<rect x="516" y="84" width="168" height="58" rx="9" fill="#1b1f26" stroke="#56b6c2" stroke-width="1.6"/>
+<text x="600" y="109" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#56b6c2">Sandbox</text>
+<text x="600" y="127" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">per-run container</text>
+<rect x="516" y="174" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="600" y="199" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Agent backend</text>
+<text x="600" y="217" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">claude · codex · copilot · opencode</text>
+<rect x="516" y="264" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="600" y="289" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Runner</text>
+<text x="600" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">steps · git worktree</text>
+<rect x="756" y="84" width="168" height="58" rx="9" fill="#1b1f26" stroke="#56b6c2" stroke-width="1.6"/>
+<text x="840" y="109" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#56b6c2">Egress proxy</text>
+<text x="840" y="127" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">default-deny allowlist</text>
+<rect x="756" y="174" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="840" y="199" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Internet</text>
+<text x="840" y="217" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">LLM APIs</text>
+<rect x="756" y="264" width="168" height="58" rx="9" fill="#1b1f26" stroke="#262c35" stroke-width="1.2"/>
+<text x="840" y="289" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#d8dee7">Code host</text>
+<text x="840" y="307" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">GitHub · GitLab</text>
+<rect x="300" y="396" width="360" height="58" rx="9" fill="#1b1f26" stroke="#7ec699" stroke-width="1.6"/>
+<text x="480" y="421" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#7ec699">Run store</text>
+<text x="480" y="439" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11" fill="#7d8899">SQLite or PostgreSQL · records · session log</text>
+</svg>

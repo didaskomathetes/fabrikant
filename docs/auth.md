@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Secure it](README.md#-secure-it)</sub>
+
 # Authentication and roles (ADR 0030)
 
 `FABRIKANT_AUTH=none` (default): loopback bind only. `FABRIKANT_AUTH=local`: login with local users

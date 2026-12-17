@@ -1,6 +1,6 @@
 # ADR 0099: `fabrikant approve|reject` records the decision; the server resumes the run
 
-Status: Proposed (2026-12-17)
+Status: Accepted (2026-12-17: implemented in #612; proposed 2026-12-17)
 
 ## Context
 

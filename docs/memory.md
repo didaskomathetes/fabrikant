@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Agents](README.md#-agents)</sub>
+
 # Project memory
 
 Project memory (ADR 0079) holds what runs should know but that is neither in the repository nor in the issue: an

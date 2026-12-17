@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Step types
 
 Built-in types are listed in `config.STEP_TYPES`; third-party types register through the `fabrikant.steps`

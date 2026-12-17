@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Configuration
 
 Field-level reference of the spec: [spec-reference.md](spec-reference.md) (generated from

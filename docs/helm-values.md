@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Operate it](README.md#-operate-it)</sub>
+
 # Helm values
 
 Generated from the commented `values.yaml` and the `values.schema.json` of each chart by `scripts/docgen.py` (do not edit the tables; run
