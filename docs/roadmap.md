@@ -123,6 +123,8 @@ its mechanics one by one, mostly on the homelab profile.
 | Usage: cached-token split + billing mode (beyond draft) | shipped | [backends.md](backends.md) |
 | CI quality gates: coverage gate, Biome JS lint, `pip-audit` (beyond draft) | shipped; plus the `breaking-change` job on the public contract | [ci.md](ci.md), [CONTRIBUTING](../CONTRIBUTING.md#commit-messages-and-versioning) |
 | Cancel a run (beyond draft) | shipped | ADR 0098, #627 |
+| A bounded gate-fix round for lint/test failures in `develop` loops (beyond draft) | shipped | ADR 0097, #617 |
+| `fabrikant approve`/`reject` records the decision; the server resumes the run (beyond draft) | shipped | ADR 0099, #612 |
 | Durable run checkpoints: a failed or killed run's worktree state survives for the next run (beyond draft) | shipped: `directory` and `database` stores; `codehost` and `s3` stores open; reply-pr runs not covered yet | ADR 0082, #448; #495, #492, #590 |
 | Run log port: run log in the database (default on Kubernetes) (beyond draft) | shipped | ADR 0083 |
 | Sandbox-run observability: partial output on timeout, byte-level liveness, pod status (beyond draft) | shipped | ADR 0081, #466 |
@@ -163,7 +165,7 @@ Features the draft did not plan, shipped or decided since. Engine mechanics are 
 | Agent results are data; the engine performs side effects (`pr_review`, `schema` for `agent` steps) | shipped | ADR 0071 |
 | Generated reference docs (CLI, API, MCP, steps, triggers, templates, Helm values, spec reference) | shipped | ADR 0072 |
 | Project memory: approved entries, scopes with expiry, recall, `memory_change` requests | shipped (stage 1) | ADR 0079, #382, [memory.md](memory.md) |
-| Agents read project memory during a run and propose changes | in-flight | proposed ADR and server side in PR #629 |
+| Agents read project memory during a run and propose changes for after it | shipped (server side) | ADR 0095, #629 |
 | Memory sealing (pseudonymisation, four-eyes unseal) | open (accepted) | ADR 0089 |
 | Flow map: how issues and PRs travel between a project's loops | shipped | ADR 0092, #562, [flow-map.md](flow-map.md) |
 | Agent-ready project setup (`detect`, `init` plan/apply, `project_change`, `bootstrap` loop) | open (accepted); `fabrikant project add` exists | ADR 0090 |
@@ -173,9 +175,8 @@ Features the draft did not plan, shipped or decided since. Engine mechanics are 
 Open pull requests that change behaviour (besides the ones in the tables above):
 
 - Who started a run and through which channel, in the UI (#631)
-- A gate-fix round for lint/test failures in `develop` loops (#617)
-- `fabrikant approve` resumes the run in the CLI process (#612)
 - No session restart after a rejected result when the agent acts on GitHub (#598)
+- A writable home for the bundled CLIs in the sandbox images, and an image smoke test (#637)
 
 ## Backlog highlights
 
