@@ -8,13 +8,18 @@ whole group and re-raises :class:`subprocess.TimeoutExpired` with the output rea
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 
 from ..i18n import t
 from .port import EX_UNAVAILABLE, ExecutionRequest, SandboxRuntime
 
 
 def run(
-    runtime: SandboxRuntime, request: ExecutionRequest, timeout: float, stdin: int | None = None
+    runtime: SandboxRuntime,
+    request: ExecutionRequest,
+    timeout: float,
+    stdin: int | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``request`` on ``runtime`` and return the command's exit code and output.
 
@@ -31,7 +36,14 @@ def run(
 
     execution = runtime.start(request)
     try:
-        proc = run_group(execution.argv, timeout=timeout, env=execution.env, cwd=execution.cwd, stdin=stdin)
+        proc = run_group(
+            execution.argv,
+            timeout=timeout,
+            env=execution.env,
+            cwd=execution.cwd,
+            stdin=stdin,
+            cancel=cancel,
+        )
     except BaseException:
         execution.discard()
         raise

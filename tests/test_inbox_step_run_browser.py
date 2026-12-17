@@ -138,10 +138,10 @@ def test_no_surface_offers_a_one_click_approve_or_reject(page, fabrikant_url, ga
     assert row.locator("button").count() == 0
     assert row.locator("a[data-act=decide]").get_attribute("href") == f"#/requests/{request_id}?project={PROJECT}"
 
-    # Run modal: the waiting state and the link, no buttons.
+    # Run modal: the waiting state and the link, no one-click approve/reject (only cancel, ADR 0098).
     row.locator(".histmain").click()
     page.wait_for_selector("#runpanel:not(.hidden) #runactions a")
-    assert page.locator("#runactions button").count() == 0
+    assert page.locator("#runactions button:not([data-act=run-cancel])").count() == 0
     assert (
         page.locator("#runactions a[data-act=run-to-inbox]")
         .get_attribute("href")
@@ -199,7 +199,7 @@ def test_resume_wakes_a_run_whose_approved_request_was_not_woken(page, fabrikant
     page.wait_for_selector("#projects .project")
     page.evaluate(f"openRun('{rec['id']}', '{PROJECT}')")
     page.wait_for_selector("#runactions button[data-act=run-resume]")
-    assert page.inner_text("#runactions button") == page.evaluate("t('run.resume')")
+    assert page.inner_text("#runactions button[data-act=run-resume]") == page.evaluate("t('run.resume')")
     page.click("#runclose") if page.locator("#runclose").count() else page.keyboard.press("Escape")
     page.wait_for_selector("#runpanel", state="hidden")
 

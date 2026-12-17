@@ -60,7 +60,7 @@ from __future__ import annotations
 import subprocess
 import uuid
 
-from .. import hosting, pushpolicy, sandbox
+from .. import cancellation, hosting, pushpolicy, sandbox
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..excerpt import cap_output, failure_reason
@@ -127,14 +127,27 @@ def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, s
     return {**process_env(), **hosting.subprocess_env(), **policy, **(identity_env or {}), **step_vals}
 
 
-def _execute(cmd: str, workdir: str, env: dict[str, str], timeout: int, sandboxed: bool, helpers: list[str]):
+def _execute(
+    cmd: str,
+    workdir: str,
+    env: dict[str, str],
+    timeout: int,
+    sandboxed: bool,
+    helpers: list[str],
+    cancel=None,
+):
     """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
-    (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors and timeouts propagate."""
+    (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors, timeouts and cancellation
+    propagate."""
     session_id = f"shell-{uuid.uuid4().hex[:12]}"
     if sandboxed:
-        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
+        if cancel is None:
+            return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
+        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), cancel=cancel)
     request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
-    return run_execution(runtime_for(isolated=False), request, timeout)
+    if cancel is None:
+        return run_execution(runtime_for(isolated=False), request, timeout)
+    return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
 def _step_shell(ctx: dict, step: dict, emit) -> dict:
@@ -202,8 +215,10 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # Log the template (with {placeholders}), NOT the substituted command:
     # substituted values can contain secrets/untrusted text.
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
+    project, run_id = ctx.get("project"), ctx.get("run_id")
+    cancel = (lambda: cancellation.requested(str(project), str(run_id))) if project and run_id else None
     try:
-        p = _execute(cmd, workdir, env, timeout, sandboxed, helpers)
+        p = _execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel)
     except sandbox.SandboxError as e:
         msg = t("steps.shell.sandbox_failed", error=e)
         emit(f"  ERROR: {msg}")

@@ -419,6 +419,79 @@ def test_reap_missing_run(store):
         store.reap("p", "r1", error="stale")
 
 
+def test_request_cancel_records_request(store):
+    store.create("p", "r1", _rec(id="r1", status="running"))
+    rec = store.request_cancel("p", "r1", actor="ann", note="wrong deploy")
+    on_disk = _stored(store)
+    assert on_disk["cancel_requested_at"] and on_disk["cancel_requested_by"] == "ann"
+    assert on_disk["cancel_requested_note"] == "wrong deploy"
+    assert on_disk["status"] == "running"  # nur die Anfrage, kein Statuswechsel
+    assert rec["cancel_requested_by"] == "ann"
+
+
+def test_request_cancel_is_idempotent(store):
+    store.create("p", "r1", _rec(id="r1", status="queued"))
+    store.request_cancel("p", "r1", actor="ann")
+    rec = store.request_cancel("p", "r1", actor="bob")
+    assert rec["cancel_requested_by"] == "bob"  # letzter Akteur gewinnt
+
+
+def test_request_cancel_works_for_queued_and_needs_approval(store):
+    store.create("p", "r1", _rec(id="r1", status="queued"))
+    assert store.request_cancel("p", "r1", actor="ann")["cancel_requested_at"]
+    store.create("p", "r2", _rec(id="r2", status="needs_approval"))
+    assert store.request_cancel("p", "r2", actor="ann")["cancel_requested_at"]
+
+
+def test_request_cancel_refuses_terminal_run(store):
+    store.create("p", "r1", _rec(id="r1", status="pass"))
+    with pytest.raises(PreconditionError, match="kann nicht abgebrochen werden"):
+        store.request_cancel("p", "r1", actor="ann")
+    on_disk = _stored(store)
+    assert "cancel_requested_at" not in on_disk
+
+
+def test_request_cancel_missing_run(store):
+    with pytest.raises(PreconditionError, match="existiert nicht"):
+        store.request_cancel("p", "r1", actor="ann")
+
+
+def test_book_canceled_ends_run(store):
+    store.create("p", "r1", _rec(id="r1", status="running"))
+    store.request_cancel("p", "r1", actor="ann")
+    rec = store.book_canceled("p", "r1")
+    on_disk = _stored(store)
+    assert on_disk["status"] == "canceled" and on_disk["finished"]
+    assert on_disk["cancel_requested_by"] == "ann"  # Audit bleibt
+    assert "failure_kind" not in on_disk  # kein Fehler, kein Alert
+    assert rec["status"] == "canceled"
+
+
+def test_book_canceled_from_queued_and_needs_approval(store):
+    store.create("p", "r1", _rec(id="r1", status="queued"))
+    assert store.book_canceled("p", "r1")["status"] == "canceled"
+    store.create("p", "r2", _rec(id="r2", status="needs_approval", approval_queued="2026-01-01T00:00:00"))
+    rec = store.book_canceled("p", "r2")
+    assert rec["status"] == "canceled" and "approval_queued" not in rec
+
+
+def test_book_canceled_refuses_terminal_run(store):
+    store.create("p", "r1", _rec(id="r1", status="pass"))
+    with pytest.raises(PreconditionError, match="kann nicht abgebrochen werden"):
+        store.book_canceled("p", "r1")
+
+
+def test_parse_run_cancel_fields(store):
+    store.create("p", "r1", _rec(id="r1", status="running"))
+    store.request_cancel("p", "r1", actor="ann", note="wrong deploy")
+    store.book_canceled("p", "r1")
+    run = store.get("r1", "p")
+    assert run.status is RunStatus.CANCELED
+    assert run.cancel_requested_by == "ann" and run.cancel_requested_at
+    assert run.cancel_requested_note == "wrong deploy"
+    assert run.failure_kind is None
+
+
 def test_update_fields_is_read_modify_write(store):
     """update_fields sets only the fields passed in; intervening changes are preserved."""
     store.create("p", "r1", _needs_approval(approved_by="ann", approval_queued="2026-01-01T00:00:00"))

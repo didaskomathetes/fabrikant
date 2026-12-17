@@ -40,12 +40,14 @@ PASSED = "passed"
 FAILED = "failed"
 ERRORED = "error"
 REJECTED = "rejected"
+CANCELED = "canceled"
 OPEN = "open"
 _STATUS_GROUPS = {
     RunStatus.PASS: PASSED,
     RunStatus.FAIL: FAILED,
     RunStatus.ERROR: ERRORED,
     RunStatus.REJECTED: REJECTED,
+    RunStatus.CANCELED: CANCELED,
 }
 
 
@@ -77,6 +79,7 @@ class Bucket:
     failed: int = 0
     error: int = 0
     rejected: int = 0
+    canceled: int = 0
     open: int = 0
     shipped_commits: int = 0
     cost: CostTotals = field(default_factory=CostTotals)
@@ -96,6 +99,7 @@ class Bucket:
             FAILED: self.failed,
             ERRORED: self.error,
             REJECTED: self.rejected,
+            CANCELED: self.canceled,
             OPEN: self.open,
             "shipped_commits": self.shipped_commits,
             "cost": self.cost.as_dict(),
@@ -191,7 +195,9 @@ def dashboard_data(runs: list[Run], requests: list[DecisionRequest], date_from: 
         if kpis.is_failed(run):
             kind = str(run.failure_kind or "unknown")
             failure_kinds[kind] = failure_kinds.get(kind, 0) + 1
-    statuses = {group: sum(getattr(b, group) for b in buckets) for group in (PASSED, FAILED, ERRORED, REJECTED, OPEN)}
+    statuses = {
+        group: sum(getattr(b, group) for b in buckets) for group in (PASSED, FAILED, ERRORED, REJECTED, CANCELED, OPEN)
+    }
     pushed_requests = sum(r.kind == GIT_PUSH_KIND and r.status is DecisionStatus.APPLIED for r in requests)
     loop_commits: dict[tuple[str, str], int] = {}
     for run in runs:

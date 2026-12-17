@@ -71,7 +71,7 @@ server (ADR 0075).
 - A session reads only what the model asks for; the prompt names the tools. A pushed block (ADR 0079 stage 3) can be
   added on the same recorded set.
 - Three tables (`run_memory_refs` already existed): `run_memory_gaps`, `run_memory_proposals`, `run_memory_tokens`
-  (migration 0022). Sealing (ADR 0089) is not built yet; until then only deleted versions become gaps.
+  (migration 0023). Sealing (ADR 0089) is not built yet; until then only deleted versions become gaps.
 
 ## Alternatives considered
 
