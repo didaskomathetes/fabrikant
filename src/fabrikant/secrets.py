@@ -129,11 +129,33 @@ def _secrets() -> list[str]:
 REDACTED = "[REDACTED]"
 
 
+def _replace_one(s: str, value: str) -> str:
+    """``s`` with every non-overlapping occurrence of ``value`` replaced by :data:`REDACTED`."""
+    if not value or value not in s:
+        return s
+    parts: list[str] = []
+    start = 0
+    i = 0
+    step = len(value)
+    while i + step <= len(s):
+        if s.startswith(value, i):
+            parts.append(s[start:i])
+            parts.append(REDACTED)
+            i += step
+            start = i
+        else:
+            i += 1
+    parts.append(s[start:])
+    return "".join(parts)
+
+
 def _replace_secrets(s: str, secrets: list[str]) -> str:
-    """``s`` with every occurrence of each of ``secrets`` replaced by :data:`REDACTED`."""
+    """``s`` with every occurrence of each of ``secrets`` replaced by :data:`REDACTED`.
+
+    This is the sanitizer boundary: the result is rebuilt from slices of ``s`` and the mask
+    constant, so the secret values only drive the matching and never flow into the output."""
     for secret in secrets:
-        if secret in s:
-            s = s.replace(secret, REDACTED)
+        s = _replace_one(s, secret)
     return s
 
 
