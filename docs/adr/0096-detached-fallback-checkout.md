@@ -18,14 +18,18 @@ When a `git` step's `branch` checkout would collide with another worktree, the s
 start point it would have checked out, instead of failing:
 
 - The target branch is remembered on the run context (`detached_push_branch`, persisted like every run
-  variable, so a resume still finds it; a normal branch checkout clears it).
+  variable, so a resume still finds it; a normal branch checkout and a read-only `detach: true` checkout
+  clear it). A detached `HEAD` with no remembered target — a run worktree's initial state, a `detach: true`
+  checkout — is refused as before: only a recorded fallback target may be pushed to.
 - A later `push` sends `HEAD:<branch>`. The push entry points (`push_branch`, `pushpolicy.authorize`/
   `plan_push`, the API pusher, `gitops._git_push`) gain an optional source ref: the *target* branch is
   still what the policy binds (the run's bound branch) and protects; only the head is read from the
   detached HEAD.
 - The other worktree and the shared local branch ref are never touched: no `worktree add --force`, no
   reset, no ref move. A squash moves this worktree's HEAD by compare-and-set; an API push aligns only
-  this worktree's HEAD to the signed commit. The paused run, once approved, merges the pushed head
+  this worktree's HEAD to the signed commit; a `git_push` decision push does the same for a detached `HEAD`
+  still at the planned head (the request context carries the source ref and worktree) and leaves a moved
+  `HEAD` untouched. The paused run, once approved, merges the pushed head
   through the code host — the remote head, not its stale local state.
 
 The fallback is automatic: it only triggers where the checkout previously hard-failed, and the start

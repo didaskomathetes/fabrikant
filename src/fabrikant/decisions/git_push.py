@@ -20,8 +20,9 @@ Effect of an approval (:meth:`GitPush.apply`): the patch is applied on ``base_sh
 project repository, the resulting tree is compared with the run's own commit where it is available (mismatch →
 failed), and ONE commit is created through the code host as the push identity (:class:`~fabrikant.hosting.SignedPush`,
 signed by the host), fast-forward only, never forced. The commit carries the trailer ``Fabrikant-Decision: <id>``
-(:data:`DECISION_TRAILER`), its idempotency key. Then the run's local branch is moved to the pushed commit.
-Stale: the remote branch moved (or a new branch appeared), or the patch no longer applies.
+(:data:`DECISION_TRAILER`), its idempotency key. Then the run's local branch is moved to the pushed commit — for a
+detached fallback push (issue #611) only that worktree's detached ``HEAD`` (still at the planned head), never the
+branch another worktree holds. Stale: the remote branch moved (or a new branch appeared), or the patch no longer applies.
 
 After a restart (:meth:`GitPush.find_applied`): a commit with the request's trailer and ``base_sha`` as parent on
 the remote branch means the effect happened; otherwise it is applied again, which is safe because the push only
@@ -383,7 +384,14 @@ def subject_from_plan(needs: PushNeedsDecision) -> tuple[dict[str, Any], dict[st
     }
     if plan.merged:
         subject["merged"] = list(plan.merged)
-    context = {"head_sha": plan.head, "protected_paths": list(needs.paths), "commits": len(plan.commits)}
+    context: dict[str, Any] = {
+        "head_sha": plan.head,
+        "protected_paths": list(needs.paths),
+        "commits": len(plan.commits),
+    }
+    if plan.head_ref:  # a detached/named source (issue #611): the effect aligns that ref, never the held branch
+        context["head_ref"] = plan.head_ref
+        context["head_workdir"] = str(plan.root)
     return subject, context
 
 
@@ -584,7 +592,15 @@ class GitPush(Kind):
             create=bool(s["new_branch"]),
             credential=credential,
         )
-        self._align_local(proj, str(s["branch"]), sha, tree)
+        self._align_local(
+            proj,
+            str(s["branch"]),
+            sha,
+            tree,
+            head_ref=str(req.context.get("head_ref") or ""),
+            head_sha=head,
+            head_workdir=str(req.context.get("head_workdir") or ""),
+        )
         return t("git_push.pushed", sha=sha, branch=s["branch"], identity=proj.policy.identity)
 
     def find_applied(self, req: DecisionRequest) -> str | None:
@@ -609,7 +625,15 @@ class GitPush(Kind):
             sha, *parents = shas.split()
             if parents == [base, *merged_of(s)] and req.id in {v.strip() for v in trailers.split(",")}:
                 tree = git(proj.top, "rev-parse", f"{sha}^{{tree}}").strip()
-                self._align_local(proj, branch, sha, tree)
+                self._align_local(
+                    proj,
+                    branch,
+                    sha,
+                    tree,
+                    head_ref=str(req.context.get("head_ref") or ""),
+                    head_sha=str(req.context.get("head_sha") or ""),
+                    head_workdir=str(req.context.get("head_workdir") or ""),
+                )
                 return t("git_push.pushed_found", sha=sha, branch=branch)
         return None
 
@@ -630,13 +654,42 @@ class GitPush(Kind):
         return git(proj.top, "commit-tree", tree, *parents, stdin=message, env=LOCAL_IDENTITY).strip()
 
     @staticmethod
-    def _align_local(proj: Project, branch: str, sha: str, tree: str) -> None:
+    def _align_local(
+        proj: Project,
+        branch: str,
+        sha: str,
+        tree: str,
+        *,
+        head_ref: str = "",
+        head_sha: str = "",
+        head_workdir: str = "",
+    ) -> None:
         """Move the run's local branch to the pushed commit (later runs check out the remote state anyway).
 
         Where the branch is checked out, only if its tree is the pushed one (a soft reset then keeps index and
-        working tree consistent); elsewhere the ref is moved. Best effort: the push already happened."""
+        working tree consistent); elsewhere the ref is moved. Best effort: the push already happened.
+
+        A detached/named source (``head_ref``, issue #611): align only that source — a detached ``HEAD`` in
+        ``head_workdir``, only while it still points at the planned ``head_sha`` (a soft reset: index and
+        working tree stay, same tree) — never the target branch another worktree holds. A named ref is moved
+        by compare-and-set from ``head_sha``. Without a recorded source the held branch stays untouched."""
         with contextlib.suppress(GitError), gitops.repo_lock(proj.top):
             gitops._git_fetch(proj.top, branch)
+        if head_ref == "HEAD":
+            if head_workdir and head_sha:
+                worktree = Path(head_workdir)
+                with contextlib.suppress(GitError):
+                    if (
+                        worktree.is_dir()
+                        and git(worktree, "rev-parse", "--abbrev-ref", "HEAD").strip() == "HEAD"
+                        and git(worktree, "rev-parse", "HEAD").strip() == head_sha
+                    ):
+                        git(worktree, "reset", "--soft", sha)
+            return
+        if head_ref:
+            with contextlib.suppress(GitError):
+                git(proj.top, "update-ref", head_ref, sha, *([head_sha] if head_sha else []))
+            return
         try:
             git(proj.top, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
         except GitError:

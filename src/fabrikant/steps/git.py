@@ -47,7 +47,6 @@ from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
 from ..pushpolicy import PushNeedsDecision, PushRefused, checkout_dir
-from ..pushtarget import bound_branch
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -64,7 +63,7 @@ CHECKPOINT_DISCARDED_SUMMARY = "checkpoint discarded (conflicts with the base)"
 CHECKPOINT_UNCOMMITTED_SUMMARY = "uncommitted changes restored"
 #: Ctx variable naming the branch a detached checkout (branch held by another worktree, issue #611) pushes to.
 #: A plain string var: the engine persists it like every run variable, so the push step still finds the target
-#: after a resume; a normal branch checkout clears it.
+#: after a resume; a normal branch checkout and a read-only `detach: true` checkout clear it.
 DETACHED_PUSH_BRANCH_VAR = "detached_push_branch"
 
 
@@ -282,6 +281,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
             # read under the fetch's lock, the ref may have moved since.
             if not origin_sha:
                 raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
+            ctx.pop(DETACHED_PUSH_BRANCH_VAR, None)  # read-only: no stale fallback target may survive (issue #611)
             _git(ctx, base, "checkout", "--detach", origin_sha)
             summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
         else:
@@ -337,9 +337,10 @@ def _step_git(ctx: dict, step: dict) -> dict:
     if step.get("push"):
         cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
         # Detached checkout because another worktree holds the branch (issue #611): push `HEAD:<branch>` — the
-        # target is the branch the checkout step remembered, else the run's bound branch; the push policy binds
-        # and protects that target, never the detached HEAD.
-        target = str(ctx.get(DETACHED_PUSH_BRANCH_VAR) or bound_branch() or "") if cur == DETACHED else ""
+        # target is only the branch the fallback checkout remembered; a detached HEAD with no recorded target
+        # (a run worktree's initial state, a `detach: true` checkout) is refused as before. The push policy
+        # binds and protects that target, never the detached HEAD.
+        target = str(ctx.get(DETACHED_PUSH_BRANCH_VAR) or "") if cur == DETACHED else ""
         if target:
             validate_branch_name(target)
         elif cur != DETACHED:

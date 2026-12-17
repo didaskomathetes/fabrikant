@@ -244,6 +244,66 @@ def test_squash_of_a_detached_head_moves_only_the_head(repo):
     assert _git(repo, "status", "--porcelain") == ""
 
 
+def _detached_run(repo: Path) -> tuple[Path, str]:
+    """A second worktree detached at `feature` with one own workflow commit on top (issue #611)."""
+    run_wt = repo.parent / "run"
+    _git(repo, "worktree", "add", "-q", "--detach", str(run_wt), "feature")
+    planned = _commit(run_wt, "own workflow change", **{".github__workflows__ci.yml": "on: [push]\n"})
+    return run_wt, planned
+
+
+def _commit_tree(repo: Path, tree: str, parent: str, message: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", tree, "-p", parent],
+        input=message,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_a_detached_decide_plan_carries_source_ref_and_worktree(repo):
+    """Review (low, issue #611): the request context names the detached source, so the effect can align
+    that worktree's HEAD instead of the branch another worktree holds."""
+    run_wt, planned = _detached_run(repo)
+
+    with pytest.raises(pushpolicy.PushNeedsDecision) as caught:
+        pushpolicy.authorize(run_wt, "feature", context=_context("decide"), head_ref="HEAD")
+
+    _subject, context = git_push.subject_from_plan(caught.value)
+
+    assert context["head_ref"] == "HEAD"
+    assert context["head_workdir"] == str(run_wt)
+    assert context["head_sha"] == planned
+
+
+def test_git_push_aligns_only_a_detached_head_still_at_the_planned_head(repo):
+    """Review (low, issue #611): after the signed decision push, this worktree's detached HEAD (still at the
+    planned head) moves to the signed commit; the held local branch and its worktree stay untouched, and a
+    HEAD that moved on since is left alone."""
+    run_wt, planned = _detached_run(repo)
+    feature_before = _git(repo, "rev-parse", "refs/heads/feature")
+    tree = _git(run_wt, "rev-parse", "HEAD^{tree}")
+    signed = _commit_tree(repo, tree, _git(repo, "rev-parse", "origin/feature"), "signed\n")
+    proj = git_push.Project(name="p", spec={}, top=repo, remote="", policy=PushPolicy())
+
+    git_push.GitPush._align_local(
+        proj, "feature", signed, tree, head_ref="HEAD", head_sha=planned, head_workdir=str(run_wt)
+    )
+
+    assert _git(run_wt, "rev-parse", "HEAD") == signed  # aligned to the signed commit
+    assert _git(run_wt, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # still detached
+    assert _git(run_wt, "status", "--porcelain") == ""
+    assert _git(repo, "rev-parse", "refs/heads/feature") == feature_before  # the held branch did not move
+    assert _git(repo, "rev-parse", "HEAD") == feature_before  # its holder worktree neither
+
+    moved = _commit(run_wt, "later", src__later="x\n")  # HEAD moved on since the plan
+    git_push.GitPush._align_local(
+        proj, "feature", signed, tree, head_ref="HEAD", head_sha=planned, head_workdir=str(run_wt)
+    )
+    assert _git(run_wt, "rev-parse", "HEAD") == moved  # stale alignment is a no-op
+
+
 # ── L4: the squashed message ─────────────────────────────────────────────────
 
 

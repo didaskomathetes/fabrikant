@@ -99,6 +99,7 @@ from dataclasses import dataclass
 
 from .. import pushtarget
 from ..apicommit import push_branch
+from ..branchprotection import DETACHED
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
@@ -111,7 +112,7 @@ from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
 from .extra_context import render_extra_context, with_human_decision
-from .git import STAGE_ALL, _git, request_push_decision
+from .git import DETACHED_PUSH_BRANCH_VAR, STAGE_ALL, _git, request_push_decision
 from .pr_merge import VERIFIED_HEAD_CTX
 from .review import (
     _REVIEW_TEMPLATE,
@@ -754,13 +755,18 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     _git(ctx, base, "add", STAGE_ALL)
     _git(ctx, base, "commit", "-m", _substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx))
     branch = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
+    # Detached fallback (issue #611): HEAD is no branch to name — push `HEAD:<remembered branch>`; the policy
+    # still binds/protects that target. Without a remembered target the detached HEAD is refused as before.
+    remembered = str(ctx.get(DETACHED_PUSH_BRANCH_VAR) or "") if branch == DETACHED else ""
+    target = remembered or branch
     try:
-        pushed = push_branch(base, branch)  # the push policy: the run's branch, never a protected one
+        # the push policy: the run's branch, never a protected one
+        pushed = push_branch(base, target, head_ref=DETACHED) if target != branch else push_branch(base, branch)
     except PushRefused as e:
-        return failed(t("steps.pr_review.pr_review_blocked_fix_push", branch=branch, reason=e), FailureKind.ENVIRONMENT)
+        return failed(t("steps.pr_review.pr_review_blocked_fix_push", branch=target, reason=e), FailureKind.ENVIRONMENT)
     except PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
         return request_push_decision(ctx, needs, wait=False)
-    sha = _git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit
+    sha = _git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit (HEAD, detached or not)
     return {"ok": True, "sha": sha, "summary": f"Fix round: commit + {pushed}"}
 
 

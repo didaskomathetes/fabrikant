@@ -143,6 +143,70 @@ def test_fix_round_then_approve(monkeypatch, tmp_path):
     assert ("push", "origin", "dev") in calls["git"]
 
 
+def test_fix_round_pushes_a_detached_head_to_the_remembered_branch(monkeypatch, tmp_path):
+    """Review (medium, issue #611): after a held-branch fallback the worktree is detached at the fix commit;
+    the fix round pushes `HEAD:<remembered branch>` instead of refusing the detached HEAD as a branch."""
+    from fabrikant.steps.git import DETACHED_PUSH_BRANCH_VAR
+
+    seen = {}
+
+    def push_branch(base, branch, **kwargs):
+        seen.update(base=base, branch=branch, kwargs=kwargs)
+        return f"push {branch}"
+
+    monkeypatch.setattr(pr_review, "push_branch", push_branch)
+    monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *a: {"ok": True})
+    monkeypatch.setattr(pr_review, "_run_fix_checks", lambda *a: None)
+    monkeypatch.setattr(pr_review, "_fix_step", lambda ctx, step: {"backend": "x"})
+
+    def _git(ctx, base, *args):
+        if args == ("status", "--porcelain"):
+            return " M f.txt"
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return "HEAD"
+        if args == ("rev-parse", "HEAD"):
+            return PUSHED_SHA
+        return ""
+
+    monkeypatch.setattr(pr_review, "_git", _git)
+    ctx = {**_ctx(tmp_path), DETACHED_PUSH_BRANCH_VAR: "fabrik/7"}
+
+    res = pr_review._fix_round([], "", ctx, {}, lambda m: None)
+
+    assert res == {"ok": True, "sha": PUSHED_SHA, "summary": "Fix round: commit + push fabrik/7"}
+    assert seen == {"base": str(tmp_path), "branch": "fabrik/7", "kwargs": {"head_ref": "HEAD"}}
+
+
+def test_fix_round_without_a_remembered_target_pushes_the_detached_head_as_before(monkeypatch, tmp_path):
+    """Without a fallback target a detached HEAD keeps the old path (`push_branch(base, "HEAD")`, refused by
+    the policy) — never an empty branch name."""
+    seen = {}
+
+    def push_branch(base, branch, **kwargs):
+        seen.update(base=base, branch=branch, kwargs=kwargs)
+        return "push HEAD"
+
+    monkeypatch.setattr(pr_review, "push_branch", push_branch)
+    monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *a: {"ok": True})
+    monkeypatch.setattr(pr_review, "_run_fix_checks", lambda *a: None)
+    monkeypatch.setattr(pr_review, "_fix_step", lambda ctx, step: {"backend": "x"})
+
+    def _git(ctx, base, *args):
+        if args == ("status", "--porcelain"):
+            return " M f.txt"
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return "HEAD"
+        if args == ("rev-parse", "HEAD"):
+            return PUSHED_SHA
+        return ""
+
+    monkeypatch.setattr(pr_review, "_git", _git)
+
+    res = pr_review._fix_round([], "", _ctx(tmp_path), {}, lambda m: None)
+
+    assert res["ok"] is True and seen == {"base": str(tmp_path), "branch": "HEAD", "kwargs": {}}
+
+
 @pytest.mark.parametrize(
     ("pr_number", "head", "pushed", "recorded"),
     [

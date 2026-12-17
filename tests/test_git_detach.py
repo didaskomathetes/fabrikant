@@ -203,3 +203,40 @@ def test_detached_push_without_a_target_is_refused(tmp_path):
     _sh(repo, "checkout", "-q", "--detach")
     res = git._step_git(_ctx(repo), {"push": True})
     assert not res["ok"]
+
+
+def test_detached_push_without_a_recorded_target_is_refused_even_if_bound(tmp_path, monkeypatch):
+    """Review (high): a run worktree starts detached at `origin/<repo.branch>`; a push step with no held-branch
+    fallback must not fall back to the run's bound branch — only a target the fallback checkout recorded counts."""
+    repo = _make_repo(tmp_path)
+    _sh(repo, "checkout", "-q", "-b", "feat")
+    _commit(repo, "feat")
+    _sh(repo, "push", "-q", "origin", "feat")
+    origin_before = _sh(repo, "ls-remote", "origin", "refs/heads/feat").split()[0]
+    _sh(repo, "checkout", "-q", "--detach", "feat")  # like ensure_worktree's initial state
+    _commit(repo, "detached")
+    monkeypatch.setattr(git, "bound_branch", lambda: "feat", raising=False)  # pre-fix the fallback; now unused
+
+    res = git._step_git(_ctx(repo), {"push": True})
+
+    assert not res["ok"]
+    assert _sh(repo, "ls-remote", "origin", "refs/heads/feat").split()[0] == origin_before
+
+
+def test_detach_true_clears_a_remembered_fallback_target(held_branch):
+    """Review (medium): a read-only `detach: true` checkout clears a stale fallback target, so a later push
+    cannot send this detached HEAD to the earlier branch."""
+    _repo, run_wt, pushed_sha = held_branch
+    ctx = _ctx(run_wt)
+    ctx[git.DETACHED_PUSH_BRANCH_VAR] = "fabrik/7"
+
+    res = git._step_git(ctx, {"branch": "fabrik/7", "detach": True})
+    assert res["ok"]
+    assert git.DETACHED_PUSH_BRANCH_VAR not in ctx
+    assert _sh(run_wt, "rev-parse", "HEAD") == pushed_sha
+
+    (run_wt / "fix.txt").write_text("fix\n")
+    _sh(run_wt, "add", "fix.txt")
+    _sh(run_wt, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "fix")
+    res = git._step_git(ctx, {"push": True})
+    assert not res["ok"]

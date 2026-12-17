@@ -87,12 +87,26 @@ def pushing_steps(loop: Mapping[str, object]) -> list[tuple[str, str]]:
     return out
 
 
+def _walk_steps(steps: object, prefix: str = "") -> Iterator[tuple[str, Mapping[str, object]]]:
+    """``(name, step)`` of every mapping step in execution order, recursing into ``verify.checks`` (nested)."""
+    if not isinstance(steps, list):
+        return
+    for i, step in enumerate(steps):
+        if not isinstance(step, Mapping):
+            continue
+        name = f"{prefix}{step.get('name') or f'step-{i}'}"
+        yield name, step
+        if step.get("type") == "verify":
+            yield from _walk_steps(step.get("checks"), prefix=f"{name}/")
+
+
 def _detached_pushes(loop: Mapping[str, object]) -> list[tuple[str, str]]:
     """``(pushing step, detach step)`` for every pushing step after a ``git`` ``detach: true`` checkout with no
-    checkout of a branch in between: it would push the detached HEAD, which has no branch."""
+    checkout of a branch in between: it would push the detached HEAD, which has no branch. ``verify.checks``
+    run in place, so a detach (or a push) inside one counts at its position in the loop."""
     out: list[tuple[str, str]] = []
     detached: str | None = None
-    for name, step in _steps(loop):
+    for name, step in _walk_steps(loop.get("steps")):
         if step.get("type") == "git" and step.get("branch"):
             detached = name if step.get("detach") else None
         if detached and _pushes(step) and name != detached:

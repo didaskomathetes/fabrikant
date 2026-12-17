@@ -565,6 +565,43 @@ def test_a_detached_checkout_without_a_later_push_validates(steps):
     assert pushtarget.validate_loop("l", _loop(*steps)) == []
 
 
+def _verify(name: str, *checks: dict) -> dict:
+    return {"name": name, "type": "verify", "checks": list(checks)}
+
+
+@pytest.mark.parametrize(
+    ("steps", "pushing", "detach"),
+    [
+        # a detach inside verify, a push after it
+        ([_verify("v", DETACH), {"name": "ship", "type": "git", "push": True}], "ship", "v/checkout"),
+        # a detach before verify, a push inside it
+        ([DETACH, _verify("v", {"name": "ship", "type": "git", "push": True})], "v/ship", "checkout"),
+        # detach and push in the same verify, in order
+        ([_verify("v", DETACH, {"name": "ship", "type": "git", "push": True})], "v/ship", "v/checkout"),
+        # nested verify
+        (
+            [_verify("v", _verify("w", DETACH)), {"name": "review", "type": "pr_review"}],
+            "review",
+            "v/w/checkout",
+        ),
+    ],
+    ids=["detach-in-verify-then-push", "push-in-verify-after-detach", "both-in-verify", "nested-verify"],
+)
+def test_a_push_after_a_detached_checkout_inside_verify_fails_validation(steps, pushing, detach):
+    """Review (medium): `verify.checks` run in place — the detached-push scan must recurse into them."""
+    errors = pushtarget.validate_loop("l", _loop(*steps))
+    assert any(pushing in e and detach in e for e in errors), errors
+
+
+def test_a_branch_checkout_after_a_detached_verify_check_clears_it():
+    steps = [
+        _verify("v", DETACH),
+        {"name": "co", "type": "git", "branch": "{pr_head_ref}"},
+        {"name": "ship", "type": "git", "push": True},
+    ]
+    assert pushtarget.validate_loop("l", _loop(*steps)) == []
+
+
 def test_spec_load_refuses_a_fix_round_after_a_detached_checkout(projects_dir, tmp_path):
     (projects_dir / "dl.fabrikant.yaml").write_text(
         f"name: dl\nroot: {tmp_path}\nloops:\n  r:\n    steps:\n"
