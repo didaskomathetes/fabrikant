@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
+  The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
+
 - Hosted MCP profile (ADR 0064, #589): with `FABRIKANT_MCP_HTTP=1` and authentication on, `fabrikant serve`
   serves the MCP tools over streamable HTTP at `/api/mcp` for any MCP client with a personal API token
   (`fabrikant token create|list|revoke`, `/api/tokens`): hashed at rest, optional expiry, revocable from the next
