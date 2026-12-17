@@ -30,6 +30,7 @@ def mod():
 def _no_reviewer_login_override(mod, monkeypatch):
     """A local fabrikant.env (loaded by config.py) must not override the tests' reviewer login."""
     monkeypatch.delenv(mod.REVIEWER_LOGIN_ENV, raising=False)
+    monkeypatch.delenv(mod.RUN_ID_ENV, raising=False)
 
 
 @pytest.fixture
@@ -46,8 +47,9 @@ def warnings_seen(mod, capsys, monkeypatch):
     return seen
 
 
-def _marker(verdict: str, sha: str = HEAD) -> str:
-    return f"Summary …\n<!-- fabrikant-review verdict={verdict} sha={sha} -->"
+def _marker(verdict: str, sha: str = HEAD, run: str | None = None) -> str:
+    stamp = f" run={run}" if run else ""
+    return f"Summary …\n<!-- fabrikant-review verdict={verdict} sha={sha}{stamp} -->"
 
 
 def _nested_marker() -> str:
@@ -281,6 +283,27 @@ def test_review_check_head_moved_is_ok(mod):
     assert res["reviewed"] is True and "head moved" in res["reason"]
 
 
+def test_review_check_other_runs_review_does_not_count(mod):
+    """Regression (#608): two review loops on the same PR/SHA — the other run's review must not
+    pass this run's `posted` check; each run needs its own review on the head SHA."""
+    pr = {"headRefOid": HEAD, "reviews": [_review(_marker("approved", run="other-run"))]}
+    assert mod.review_check(pr, REVIEWER, HEAD, "my-run")["reviewed"] is False
+    # A pre-`run=` marker does not count for a known run either (strict when the run is known).
+    pr["reviews"] = [_review(_marker("approved"))]
+    assert mod.review_check(pr, REVIEWER, HEAD, "my-run")["reviewed"] is False
+    # This run's own stamped review passes; without a run id the legacy any-marker check applies.
+    pr["reviews"] = [_review(_marker("approved", run="my-run"))]
+    assert mod.review_check(pr, REVIEWER, HEAD, "my-run")["reviewed"] is True
+    assert mod.review_check(pr, REVIEWER, HEAD)["reviewed"] is True
+
+
+def test_already_reviewed_scoped_by_run(mod):
+    other = [_review(_marker("approved", run="other-run"))]
+    assert not mod.already_reviewed(other, REVIEWER, HEAD, "my-run")
+    assert mod.already_reviewed(other, REVIEWER, HEAD)  # legacy: no run known → any marker
+    assert mod.already_reviewed([_review(_marker("approved", run="my-run"))], REVIEWER, HEAD, "my-run")
+
+
 def test_cli_review_check_exit_code(mod, fake_gh, monkeypatch, capsys):
     responses, _ = fake_gh
     monkeypatch.setenv("FABRIKANT_REVIEWER_LOGIN", REVIEWER)
@@ -289,6 +312,21 @@ def test_cli_review_check_exit_code(mod, fake_gh, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["reviewed"] is False
     responses["pr view"] = {"headRefOid": HEAD, "reviews": [_review(_marker("approved"))]}
     assert mod.main(["review-check", "7", "--repo", "o/r", "--sha", HEAD]) == 0
+
+
+def test_cli_review_check_run_scoping(mod, fake_gh, monkeypatch, capsys):
+    """`--run` (and `$FABRIKANT_RUN_ID`) scope review-check to this run's own review (#608)."""
+    responses, _ = fake_gh
+    monkeypatch.setenv("FABRIKANT_REVIEWER_LOGIN", REVIEWER)
+    responses["pr view"] = {"headRefOid": HEAD, "reviews": [_review(_marker("approved", run="other-run"))]}
+    assert mod.main(["review-check", "7", "--repo", "o/r", "--run", "my-run"]) == 1
+    assert json.loads(capsys.readouterr().out)["reviewed"] is False
+    monkeypatch.setenv(mod.RUN_ID_ENV, "my-run")  # a shell step carries the run id in the env
+    assert mod.main(["review-check", "7", "--repo", "o/r"]) == 1
+    capsys.readouterr()
+    responses["pr view"] = {"headRefOid": HEAD, "reviews": [_review(_marker("approved", run="my-run"))]}
+    assert mod.main(["review-check", "7", "--repo", "o/r"]) == 0
+    assert json.loads(capsys.readouterr().out)["reviewed"] is True
 
 
 # ── Threads ──
@@ -647,6 +685,54 @@ def test_with_verdict_marker_strips_nested_marker(mod):
     out = mod.with_verdict_marker({"body": f"ok {_nested_marker()}", "verdict": "approved"}, HEAD)["body"]
     assert out.count("fabrikant-review") == 1  # only the host's own marker
     assert out.endswith(f"verdict=approved sha={HEAD} -->")
+
+
+def test_with_verdict_marker_stamps_run(mod, monkeypatch):
+    """The host-built marker carries the run id; a body marker is stamped with this run
+    (verdict/SHA stay the body's), unless it already carries this run — or no run is known."""
+    out = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD, "r1")["body"]
+    assert out.endswith(f"<!-- fabrikant-review verdict=approved sha={HEAD} run=r1 -->")
+    stamped = mod.with_verdict_marker({"body": _marker("changes_requested", run="other")}, HEAD, "r1")["body"]
+    assert f"verdict=changes_requested sha={HEAD} run=r1 -->" in stamped and "run=other" not in stamped
+    unstamped = mod.with_verdict_marker({"body": _marker("approved")}, HEAD, "r1")["body"]
+    assert unstamped.endswith(f"sha={HEAD} run=r1 -->")
+    own = {"body": _marker("approved", run="r1")}
+    assert mod.with_verdict_marker(own, HEAD, "r1") == own  # already this run's marker
+    monkeypatch.setenv(mod.RUN_ID_ENV, "r-env")  # no argument → env (shell steps carry it)
+    out = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD)["body"]
+    assert out.endswith("run=r-env -->")
+
+
+def test_post_review_other_runs_review_does_not_block(mod, fake_gh):
+    """Regression (#608): another run's review on the same head SHA must not make post-review
+    skip this run's own review; this run's stamped review posts with its run id."""
+    responses, calls = fake_gh
+    _setup_post(responses, author="fabrikant-agent[bot]", reviews=[_review(_marker("approved", run="other"))])
+    responses["--method POST"] = {"html_url": "https://x/r9"}
+    out = mod.post_review(REPO, 124, {"body": _marker("approved")}, run_id="mine")
+    assert out["posted"] is True
+    sent = json.loads(calls[-1][1])
+    assert sent["body"].endswith(f"<!-- fabrikant-review verdict=approved sha={HEAD} run=mine -->")
+
+
+def test_post_review_same_run_review_is_idempotent(mod, fake_gh):
+    responses, calls = fake_gh
+    _setup_post(responses, reviews=[_review(_marker("approved", run="mine"))])
+    out = mod.post_review(REPO, 124, {"body": _marker("approved", run="mine")}, run_id="mine")
+    assert out["posted"] is False
+    assert not any("POST" in args for args, _ in calls)
+
+
+def test_cli_post_review_run_flag_stamps_marker(mod, fake_gh, tmp_path):
+    responses, calls = fake_gh
+    _setup_post(responses, author="fabrikant-builder[bot]")
+    responses["--method POST"] = {"html_url": "https://x/r6"}
+    payload = tmp_path / "review.json"
+    payload.write_text(json.dumps({"body": "Looks good.", "verdict": "approved"}))
+    args = ["post-review", "124", "--repo", REPO, "--payload", str(payload), "--sha", HEAD, "--run", "r9"]
+    assert mod.main(args) == 0
+    sent = json.loads(calls[-1][1])
+    assert sent["body"].endswith(f"<!-- fabrikant-review verdict=approved sha={HEAD} run=r9 -->")
 
 
 def test_cli_post_review_comment_only(mod, fake_gh, tmp_path):
@@ -1849,6 +1935,10 @@ def test_review_marker_is_defined_identically_in_script_and_step(mod):
     written = mod.with_verdict_marker({"body": "x", "verdict": "approved"}, HEAD)["body"]
     assert pr_review.REVIEW_MARKER_RE.search(written)
     assert mod.REVIEW_MARKER_RE.search(pr_review._review_marker("approved", HEAD))
+    # The run-stamped form (#608) parses in both directions, legacy unstamped markers still parse.
+    stamped = pr_review._review_marker("approved", HEAD, "r1")
+    assert mod.REVIEW_MARKER_RE.search(stamped).group(3) == "r1"
+    assert pr_review.REVIEW_MARKER_RE.search(written).group(3) is None
 
 
 def test_quality_marker_is_defined_identically_in_script_and_sonar_report(mod):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -1208,7 +1209,7 @@ def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monk
     assert stopped == ["sid"] and not gh_dir.exists()
 
 
-def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, capsys):
+def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, caplog):
     """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
     from fabrikant import gitops
     from fabrikant.execution import docker
@@ -1218,14 +1219,15 @@ def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_p
     gh_dir = tmp_path / "gh"
     gh_dir.mkdir()
     ref = docker.TokenRefresher(gh_dir, source, gitops.GH_TOKEN_ENV["dev"], interval=0.01)
-    ref.start()
-    try:
-        assert not (gh_dir / "token").exists()
-        assert "UnicodeDecodeError" in capsys.readouterr().err
-        source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\n")
-        deadline = time.monotonic() + 5.0
-        while not (gh_dir / "token").exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert (gh_dir / "token").read_text() == "tok-1"
-    finally:
-        ref.stop()
+    with caplog.at_level(logging.WARNING):
+        ref.start()
+        try:
+            assert not (gh_dir / "token").exists()
+            assert "UnicodeDecodeError" in caplog.text
+            source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-1\n")
+            deadline = time.monotonic() + 5.0
+            while not (gh_dir / "token").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (gh_dir / "token").read_text() == "tok-1"
+        finally:
+            ref.stop()

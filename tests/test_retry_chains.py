@@ -861,7 +861,7 @@ def test_on_run_finished_safe_swallows_store_errors(store, monkeypatch):
     assert on_run_finished_safe(spec, "p", "l", _fail_record()) == {"in_chain": False}
 
 
-def test_on_run_finished_corrupt_store_is_reported(store, monkeypatch, capsys):
+def test_on_run_finished_corrupt_store_is_reported(store, monkeypatch, logs):
     """A corrupt chain store is not a conflict: on_run_finished propagates it, _safe reports it."""
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     store.root.write_text("{not json")
@@ -869,7 +869,7 @@ def test_on_run_finished_corrupt_store_is_reported(store, monkeypatch, capsys):
     with pytest.raises(retry_chains.ChainStoreCorrupt):
         retry_chains.on_run_finished(spec, "p", "l", _fail_record())
     assert on_run_finished_safe(spec, "p", "l", _fail_record()) == {"in_chain": False}
-    assert "nicht gebucht" in capsys.readouterr().out
+    assert "nicht gebucht" in logs()
 
 
 def test_record_run_end_uses_given_projects(store, monkeypatch):

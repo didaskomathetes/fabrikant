@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Hosted MCP profile (ADR 0064, #589): with `FABRIKANT_MCP_HTTP=1` and authentication on, `fabrikant serve`
+  serves the MCP tools over streamable HTTP at `/api/mcp` for any MCP client with a personal API token
+  (`fabrikant token create|list|revoke`, `/api/tokens`): hashed at rest, optional expiry, revocable from the next
+  call. A token is void after a password change or re-creation of its user; with an OIDC login
+  only admins manage tokens. Each call is checked against the token user's ADR 0030 role and audited as `mcp:<user>`
+  ([docs/mcp.md](docs/mcp.md#hosted-profile)).
 - Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
   checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
   The agreed test is pinned: the run fails if the fix changes it. It never merges.
@@ -31,6 +37,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
+  `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
+  `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
+  each loop needs — and posts — its own review instead of passing on the other loop's (#608). Shell
+  steps carry `FABRIKANT_RUN_ID`; unstamped markers stay parseable.
 - `pr_merge` waits for the required checks of the head it merges — also when a required check has not
   started yet (right after `update_branch` the new head may have no check runs at all while GitHub reports
   a non-blocking state; `RequiredChecks.missing`, filled from the base branch's protection/rulesets) and

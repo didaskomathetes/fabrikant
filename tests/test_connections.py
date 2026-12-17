@@ -521,6 +521,15 @@ def test_connection_secrets_are_redacted_in_logs():
     assert secrets._redact("token=pw-secret-123 ok") == "token=[REDACTED] ok"
 
 
+def test_connection_changes_refresh_the_process_log_snapshot(monkeypatch):
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    connections.save_connection(_agent(secret="fresh-secret-456"))
+    assert "fresh-secret-456" in secrets._source_snapshot
+    assert secrets.redact_cached("x fresh-secret-456") == "x [REDACTED]"
+    assert connections.delete_connection("oc") is True
+    assert "fresh-secret-456" not in secrets._source_snapshot
+
+
 def test_secret_values_negative_cache_on_db_failure(monkeypatch):
     calls = []
 

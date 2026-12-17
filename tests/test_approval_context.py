@@ -577,3 +577,17 @@ def test_resume_old_two_step_pause_against_new_gated_merge_step(runs_dir, projec
     assert rec2["status"] == "pass"
     assert (root / "merged").read_text() == "m\n"  # merge exactly once, no second pause
     assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("approve", "pass"), ("merge", "pass")]
+
+
+def test_step_failure_reaches_the_alert_tail_and_live_view(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """A failed step is a warning event of the run's stream (ADR 0091): the alert tail and live view see it."""
+    from fabrikant import observability_live as live
+
+    tail, view = live.AlertTailSink(), live.LiveRunView()
+    monkeypatch.setattr(live, "ALERT_TAIL", tail)
+    monkeypatch.setattr(live, "LIVE_RUN_VIEW", view)
+    _write_spec(projects_dir, tmp_path, "fail_alert", steps_yaml="- name: boom\n  type: shell\n  cmd: 'exit 1'\n")
+    rec = run_loop("fail_alert", "s")
+    alerts = [a for a in tail.tail() if a["run_id"] == rec["id"]]
+    assert any("boom" in a["message"] and a["level"] == "warning" for a in alerts)
+    assert any("boom" in e["message"] for e in view.events(rec["id"]))

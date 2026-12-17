@@ -32,6 +32,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/run/<id>/log?project=&lines=` | GET | — | viewer | Raw run log as plain text (tail via `lines`) |
 | `/api/run/<id>/stream?project=&offset=` | GET | — | viewer | Live log + status changes as server-sent events (`log`/`status`/`end`); reconnect via `Last-Event-ID` (byte offset); secrets redacted (ADR 0038) |
 | `/api/run/<id>/transcript?project=&after=&limit=` | GET | — | viewer | Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038) |
+| `/api/run/<id>/live` | GET | — | viewer | Live run view: the recent pipeline events of a run in this process (bounded, redacted, oldest first; empty for a run not seen since the server started) (ADR 0091) |
 | `/api/run/<id>/events?project=` | GET | — | viewer | Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON string) from the run-store database. Backs the web UI trace view |
 | `/api/approvals?project=&kind=&status=&limit=&cursor=` | GET | — | viewer | Approvals inbox (ADR proposal 0078): open decision requests and run gates across projects, longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`), each item has `kind`, `project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result` |
 | `/api/schedule` | GET | — | viewer | Schedule view: all cron loops with next fire times (`next`, `next_due`), last cron fire of this server process (`last_fire`: `at`, `due`, `late_s`), last run, state + scheduled one-time overrides; `queue` = the actual queue (running/waiting/approvals, worker pool, slot context; `queue.loops` = loops with their own `max_parallel`: limit, running, waiting). `queue.approval` = runs awaiting a human decision; `queue.queued_resumes` = approved runs waiting for a slot (`waits_for` loop/project/run, `limit`, `running`, `position`, `waiting`, `approved_by`, `approved_at`) |
@@ -61,9 +62,17 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/kpis?project=&from=&to=` | GET | — | viewer | Factory KPIs ([roadmap](roadmap.md#factory-kpis-draft-5-the-definitions-fabrikant-aims-to-compute)) per project/loop + total: cycle time (start → accept, successful runs: avg/median/max), judge veto rate (runs with a review and `changes_requested`), defect escape (proxy: an outcome failure after an earlier successful run of the same loop = escaped; runs with a red `verify`/veto/outcome failure otherwise = caught). Also per group: `failed` (status `fail`/`error`), `runtime_s` (count/sum/mean/max over all finished runs) and `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`). Rates are `null` without data |
 | `/api/kpis/costs?project=&from=&to=` | GET | — | viewer | Cost rollup per project (runs, tokens, `cost_usd`, per backend) over the period (`from`/`to` as in the history, `to` as a date = the whole day) + total; the run list carries `cost` per row |
 | `/api/kpis/dashboard?project=&from=&to=` | GET | — | viewer | Chart data of the dashboard view over the period: `total` (as in `/api/kpis`), `statuses`, `failure_kinds`, `series` (per UTC `day` or `month`, see `granularity`), `loops`, `shipped_commits` and `approvals` (approved/rejected/pending/rate) |
+| `/api/observability/alerts?limit=` | GET | — | viewer | Alert tail: the newest warning/error events of this process (run-log lines and process log), redacted, oldest first; `limit` caps the count (ADR 0091) |
+| `/api/observability/kill-switch` | GET | — | viewer | Orchestrator kill-switch (`FABRIKANT_KILL_SWITCH`): `enabled`, `consequence`, `tripped`, `blocked` and the audited `decisions` (ADR 0091) |
 | `/api/metrics` | GET | — | viewer | Prometheus text format: server metrics, KPIs, per-step durations, agent-backend and egress request metrics (see [metrics](metrics.md)) |
 | `/api/webhook/<project>/<loop>` | POST | — | signature | Start a run from an `on_webhook` trigger ([triggers](triggers.md)) |
 | `/api/alert/<project>/<loop>` | POST | — | signature | Start a triage run from an `on_alert` trigger ([triggers](triggers.md)) |
+| `/api/mcp` | POST | `JSON-RPC` | API token (role per tool) | MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); `Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile)) |
+| `/api/mcp` | GET | — | API token (role per tool) | `405`: no server-initiated stream (stateless) |
+| `/api/mcp` | DELETE | — | API token (role per tool) | `405`: no MCP session (stateless) |
+| `/api/tokens?user=&all=` | GET | — | viewer | The caller's API tokens (never their secrets); an admin may pass `user` or `all=1` |
+| `/api/tokens` | POST | `{"name"?,"expires_days"?,"user"?}` | viewer | Create an API token for the hosted MCP endpoint; the answer holds its `secret`, shown only once. `user` other than the caller: admin |
+| `/api/tokens/<id>` | DELETE | — | viewer | Revoke an API token (own; any as admin) |
 
 <!-- [[[end]]] -->
 

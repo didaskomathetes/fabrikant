@@ -247,9 +247,9 @@ def poll(
         try:
             fetched[channel] = client.history(channel, oldest, latest=latest, max_pages=pages)
         except SlackError as e:  # Slack error code, never request details
-            print(f"[fabrikant] on_slack poll {channel} failed: {e}")
+            log.warning("on_slack poll %s failed: %s", channel, e)
         except Exception as e:
-            print(f"[fabrikant] on_slack poll {channel} failed: {type(e).__name__}")
+            log.warning("on_slack poll %s failed: %s", channel, type(e).__name__)
     rules = _MatchRules(pattern=trig.get("pattern"), max_chars=max_alert_chars(trig), defer_seen=defer_seen)
     alerts: list[Alert] = []
     with _state_lock:

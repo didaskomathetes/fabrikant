@@ -43,6 +43,10 @@ the legacy file is imported once by :mod:`fabrikant.branches`.
 Active LLM (ADR 0052, in the store since the remaining-state migration): ``active_llm`` holds at most one row
 (``id = 1``: provider + model picked in the UI). Replaces ``state/active_llm``; the legacy file is imported once
 by :mod:`fabrikant.llm`.
+
+Per-user API tokens (ADR 0064, hosted profile): ``api_tokens`` holds one row per token, owned by
+:mod:`fabrikant.api_tokens` — only the SHA-256 of the secret, never the secret itself; revoked and expired tokens
+stay as rows (the list shows them). No foreign key to a user table: users live in the user store (ADR 0030).
 """
 
 from __future__ import annotations
@@ -630,3 +634,26 @@ run_log_chunks = Table(
     CheckConstraint("start_offset >= 0", name="start_offset_non_negative"),
 )
 Index("ix_run_log_heads_project", run_log_heads.c.project)
+
+# Per-user API tokens (ADR 0064, hosted profile; fabrikant.api_tokens): the bearer credential of a hosted MCP
+# client. ``token_hash`` is the SHA-256 of the secret (the secret is shown once and never stored). Timestamps are
+# ISO 8601 UTC text, like the other tables; ``expires_at``/``revoked_at`` empty = never expires / not revoked.
+api_tokens = Table(
+    "api_tokens",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("username", Text, nullable=False),
+    Column("name", Text, nullable=False, server_default=""),
+    Column("token_hash", Text, nullable=False, unique=True),
+    Column("user_stamp", Text, nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("created_by", Text, nullable=False),
+    Column("expires_at", Text, nullable=True),
+    Column("last_used_at", Text, nullable=True),
+    Column("revoked_at", Text, nullable=True),
+    Column("revoked_by", Text, nullable=True),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("username <> ''", name="username_not_empty"),
+    CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
+)
+Index("ix_api_tokens_username", api_tokens.c.username)

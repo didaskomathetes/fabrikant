@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import glob as globmod
+import logging
 import os
 import re
 import threading
 import time
-import traceback
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -29,12 +29,15 @@ from .hosting.base import HostingRefused
 from .hosting.compat import as_provider
 from .i18n import t as _t
 from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
+from .observability_live import OrchestratorKillSwitch
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
 from .steps import _notify, escalation
 from .steps.notify import alert_summary
+
+_logger = logging.getLogger(__name__)
 
 #: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2) and the stale check
 #: of the other pending decision requests (#378).
@@ -137,7 +140,7 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
     try:
         chain = retry_chains.ChainStore().get(project, loop, tkey)
     except (OSError, ValueError) as e:
-        print(_t("scheduler.fabrikant_retry_chain_unreadable", project=project, loop=loop, e=e))
+        _logger.warning(_t("scheduler.fabrikant_retry_chain_unreadable", project=project, loop=loop, e=e))
         return False
     return chain is not None and chain.state is retry_chains.ChainState.PENDING
 
@@ -272,7 +275,9 @@ def _log_blocked(st: dict, repo: str, blocked: dict[int, list[str]] | None) -> N
     prev = st.get("blocked") or {}
     for num, blockers in blocked.items():
         if prev.get(num) != blockers:
-            print(_t("scheduler.fabrikant_issue_waiting_for_blocker", repo=repo, num=num, v3=", ".join(blockers)))
+            _logger.info(
+                _t("scheduler.fabrikant_issue_waiting_for_blocker", repo=repo, num=num, v3=", ".join(blockers))
+            )
     st["blocked"] = blocked
 
 
@@ -289,16 +294,16 @@ def _log_skipped_prs(st: dict, repo: str, provider: Provider, skipped: list[Pull
             continue
         logged.add(pr.number)
         if pr.from_fork is None:
-            print(unknown_origin_message(provider, repo, pr.number))
+            _logger.info(unknown_origin_message(provider, repo, pr.number))
         else:
-            print(_t("scheduler.fork_pr_skipped", repo=repo, num=pr.number))
+            _logger.info(_t("scheduler.fork_pr_skipped", repo=repo, num=pr.number))
 
 
 def _log_missing_updated_at(st: dict, provider: Provider, found: list[PullRequest]) -> None:
     """Say once per trigger that only new commits count as a change."""
     if not st.get("updated_at_logged") and any(not pr.updated_at for pr in found):
         st["updated_at_logged"] = True
-        print(_t("scheduler.pr_updated_at_missing", provider=provider.adapter_name))
+        _logger.warning(_t("scheduler.pr_updated_at_missing", provider=provider.adapter_name))
 
 
 def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
@@ -418,8 +423,9 @@ def _pr_fire_kind(
 class Scheduler(threading.Thread):
     """Ticks every 2 s; fires cron and on_file triggers."""
 
-    def __init__(self):
+    def __init__(self, kill_switch: OrchestratorKillSwitch | None = None):
         super().__init__(daemon=True, name="fabrikant-scheduler")
+        self._kill_switch = kill_switch  # ADR 0091 decision 5: while tripped, the tick starts no runs
         self._last_cron: dict[tuple, datetime] = {}  # (proj, loop) -> cron minute that last fired
         self._cron_evaluated: dict[tuple, datetime] = {}  # (proj, loop, cron) -> local minute last evaluated
         self._poll_resume: tuple | None = None  # _PollJob.key the next poll phase starts at (budget cut)
@@ -441,7 +447,7 @@ class Scheduler(threading.Thread):
             try:
                 self.tick()
             except Exception:
-                traceback.print_exc()
+                _logger.exception("scheduler tick failed")  # redacted, and an error event of the alert tail
             time.sleep(2)
 
     def _log_paused_loops(self) -> None:
@@ -453,7 +459,7 @@ class Scheduler(threading.Thread):
         try:
             self._scan_paused_loops()
         except Exception as e:
-            print(_t("scheduler.loop_trigger_scan_failed", e=e))
+            _logger.warning(_t("scheduler.loop_trigger_scan_failed", e=e))
 
     def _scan_paused_loops(self) -> None:
         """Logs paused/disabled loops; a per-loop state error does not stop the scan."""
@@ -466,9 +472,11 @@ class Scheduler(threading.Thread):
                         continue
                     det = pause.effective_state_detail(name, lname)
                     until = f" (until {det['until']})" if det.get("until") else ""
-                    print(_t("scheduler.loop_trigger_skipped", name=name, lname=lname, state=det["state"], until=until))
+                    _logger.info(
+                        _t("scheduler.loop_trigger_skipped", name=name, lname=lname, state=det["state"], until=until)
+                    )
                 except Exception as e:
-                    print(_t("scheduler.loop_trigger_scan_failed", e=e))
+                    _logger.warning(_t("scheduler.loop_trigger_scan_failed", e=e))
 
     @staticmethod
     def _wake_decided(key: str) -> None:
@@ -479,7 +487,7 @@ class Scheduler(threading.Thread):
         try:
             wake_decided_runs(project, loop or None)
         except Exception as e:  # noqa: BLE001 — the scheduler goes on; "Resume" or a restart wakes them
-            print(_t("scheduler.wake_decided_failed", key=key, e=e))
+            _logger.warning(_t("scheduler.wake_decided_failed", key=key, e=e))
 
     def tick(self):
         """One scheduler pass: one-time runs, then the cron triggers of all projects, then the (slow) polls.
@@ -491,6 +499,10 @@ class Scheduler(threading.Thread):
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
+        if self._kill_switch is not None:
+            self._kill_switch.tick()
+            if self._kill_switch.blocked:
+                return  # the consequence: no run starts (crons, polls, one-time, retries, wakes) this tick
         for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
             self._wake_decided(key)
         local = datetime.now()
@@ -498,7 +510,7 @@ class Scheduler(threading.Thread):
         try:
             self._fire_onetimes(local)
         except (OSError, ValueError, TypeError, KeyError) as e:
-            print(_t("scheduler.fabrikant_one_time_runs_not", e=e))
+            _logger.warning(_t("scheduler.fabrikant_one_time_runs_not", e=e))
         projects = load_projects()
         jobs: list[_PollJob] = []
         for name, spec in projects.items():
@@ -526,7 +538,7 @@ class Scheduler(threading.Thread):
         try:
             retry_chains.start_due_attempts(projects)
         except (OSError, ValueError) as e:  # e.g. a broken chain store: triggers keep running
-            print(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
+            _logger.warning(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
         self._first_tick = False
         self._warn_slow_tick(time.monotonic() - started)
 
@@ -545,7 +557,9 @@ class Scheduler(threading.Thread):
         """Warn when a tick took longer than ``SLOW_TICK_S`` (#389): crons are late, polls delayed."""
         if took > SLOW_TICK_S:
             slowest_s, slowest = self._slowest
-            print(_t("scheduler.slow_tick", took=round(took), slowest=slowest or "-", slowest_s=round(slowest_s)))
+            _logger.warning(
+                _t("scheduler.slow_tick", took=round(took), slowest=slowest or "-", slowest_s=round(slowest_s))
+            )
 
     def _reconcile_human_input(self, projects: dict) -> None:
         """fabrikant's open escalations (ADR 0078 stage 2): a label a human removed withdraws the request, a closed
@@ -553,7 +567,7 @@ class Scheduler(threading.Thread):
         try:
             escalation.reconcile_open_requests(projects)
         except Exception as e:  # noqa: BLE001 — the triggers keep running
-            print(_t("scheduler.human_input_reconcile_failed", e=e))
+            _logger.warning(_t("scheduler.human_input_reconcile_failed", e=e))
 
     @staticmethod
     def _reconcile_stale_requests() -> None:
@@ -565,7 +579,7 @@ class Scheduler(threading.Thread):
         try:
             staleness.reconcile_pending(wake=wake_waiting_run)
         except Exception as e:  # noqa: BLE001 — the triggers keep running
-            print(_t("scheduler.stale_reconcile_failed", e=e))
+            _logger.warning(_t("scheduler.stale_reconcile_failed", e=e))
 
     def _mirror_spec_changes(self, projects: dict) -> None:
         """Target-repository ``spec_change`` requests (ADR 0078 stage 3): a merged pull request applies the request,
@@ -573,7 +587,7 @@ class Scheduler(threading.Thread):
         try:
             spec_change.mirror_pull_requests(projects)
         except Exception as e:  # noqa: BLE001 — the triggers keep running
-            print(_t("scheduler.spec_change_mirror_failed", e=e))
+            _logger.warning(_t("scheduler.spec_change_mirror_failed", e=e))
 
     def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, local: datetime) -> None:
         """Cron trigger: at most one fire per tick and cron minute, with catch-up (#389).
@@ -597,11 +611,13 @@ class Scheduler(threading.Thread):
         # Pending retry chain: skip the tick — the chain
         # plans the next attempt (ADR 0036, decision 2).
         if _cron_chain_pending(name, lname, spec):
-            print(_t("scheduler.fabrikant_cron_tick_skipped_retry", name=name, lname=lname))
+            _logger.info(_t("scheduler.fabrikant_cron_tick_skipped_retry", name=name, lname=lname))
             return
         fire = schedule.CronFire(at=local, due=due or cur)
         if fire.late_s >= _MINUTE.total_seconds():
-            print(_t("scheduler.cron_fired_late", name=name, lname=lname, late=fire.late_s, due=f"{fire.due:%H:%M}"))
+            _logger.warning(
+                _t("scheduler.cron_fired_late", name=name, lname=lname, late=fire.late_s, due=f"{fire.due:%H:%M}")
+            )
         schedule.record_cron_fire(name, lname, fire)
         if not on_start:
             _safe_run(name, lname, "cron")
@@ -640,7 +656,7 @@ class Scheduler(threading.Thread):
             if done.is_set():
                 continue
             if now >= deadline:
-                print(_t("scheduler.fabrikant_on_start_run_not", name=name, v2=START_GATE_MAX_S))
+                _logger.warning(_t("scheduler.fabrikant_on_start_run_not", name=name, v2=START_GATE_MAX_S))
                 continue
             pending.append((done, deadline))
         self._start_gates[name] = pending
@@ -656,7 +672,7 @@ class Scheduler(threading.Thread):
         for entry in schedule.pop_due(local):
             name, lname = entry["project"], entry["loop"]
             if pause.effective_state(name, lname) == pause.DISABLED:
-                print(f"[fabrikant] One-time {name}/{lname} discarded: disabled")
+                _logger.warning("One-time %s/%s discarded: disabled", name, lname)
                 continue
             run_id = config.now_id() + "-" + lname
             try:
@@ -668,11 +684,13 @@ class Scheduler(threading.Thread):
                     note=f"one-time (scheduled {entry['at']})" + (f": {entry['note']}" if entry.get("note") else ""),
                     actor="scheduler",
                 )
-                print(_t("scheduler.fabrikant_one_time_started", name=name, lname=lname, run_id=run_id))
+                _logger.info(_t("scheduler.fabrikant_one_time_started", name=name, lname=lname, run_id=run_id))
             except Exception as e:
                 retry = schedule.requeue_failed(entry, local)
                 outcome = f"new attempt {retry['at']}" if retry else "discarded"
-                print(_t("scheduler.fabrikant_one_time_not_started", name=name, lname=lname, outcome=outcome, e=e))
+                _logger.warning(
+                    _t("scheduler.fabrikant_one_time_not_started", name=name, lname=lname, outcome=outcome, e=e)
+                )
 
     def _active_loops(self, name: str, spec: dict) -> list[tuple[str, list[dict]]]:
         """The project's loops whose triggers run: paused/disabled loops get no trigger and no poll (ADR 0019).
@@ -719,7 +737,7 @@ class Scheduler(threading.Thread):
         for i, job in enumerate(ordered):
             if time.monotonic() - started >= POLL_BUDGET_S:
                 self._poll_resume = job.key
-                print(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=POLL_BUDGET_S))
+                _logger.warning(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=POLL_BUDGET_S))
                 return
             with project_github(job.spec), self._timed(job.label):  # Polls with the project's tokens
                 self._poll(job, local)
@@ -773,12 +791,12 @@ class Scheduler(threading.Thread):
         returns ``False`` on every further failed poll)."""
         status = trigger_health.auth_status(error)
         if status is None:
-            print(f"[fabrikant] {trigger} poll {repo} failed: {error}")
+            _logger.warning("%s poll %s failed: %s", trigger, repo, error)
             return
         new_outage = trigger_health.record_failure(name, lname, trigger, repo, status)
-        print(f"[fabrikant] {trigger} poll {repo} failed: HTTP {status} (Trigger {trigger}, Repo {repo})")
+        _logger.warning("%s poll %s failed: HTTP %s", trigger, repo, status)
         if new_outage:
-            print(f"[fabrikant] {name} degraded: {trigger} rejected {repo} with HTTP {status}")
+            _logger.warning("%s degraded: %s rejected %s with HTTP %s", name, trigger, repo, status)
             self._notify_outage(spec, name, lname, trigger, repo, status)
 
     def _credentials_missing(self, name: str, lname: str, trigger: str, repo: str, spec: dict) -> None:
@@ -809,10 +827,10 @@ class Scheduler(threading.Thread):
         try:
             sent = _notify(spec, record)
         except Exception as e:  # an alert must not kill the scheduler thread
-            print(f"[fabrikant] trigger outage alert for {name} failed: {e}")
+            _logger.warning("trigger outage alert for %s failed: %s", name, e)
             return
         if sent:
-            print(f"[fabrikant] {alert_summary(sent)}")
+            _logger.info("%s", alert_summary(sent))
 
     def _check_issue(self, name: str, lname: str, spec: dict, trig: dict):
         """Polls GitHub issues (optionally label-filtered, AND); new issue → loop start.
@@ -874,7 +892,7 @@ class Scheduler(threading.Thread):
             self._poll_failed(name, lname, "on_issue", repo, spec, e)
             return
         for it in todo:
-            print(f"[fabrikant] new issue {repo}#{it.number}: {it.title}")
+            _logger.info("new issue %s#%s: %s", repo, it.number, it.title)
             # Issue content as variable (untrusted! — only marked in LLM prompts,
             # triage → deterministic mapping, no free LLM action)
             _safe_run(name, lname, f"on_issue:#{it.number}", initial_vars=issue_vars(it))
@@ -899,7 +917,7 @@ class Scheduler(threading.Thread):
         try:
             alerts = slack.poll(client, trig, path, f"{time.time():.6f}", include_pending=True, defer_seen=True)
         except Exception as e:
-            print(f"[fabrikant] on_slack poll {name}/{lname} failed: {type(e).__name__}")
+            _logger.warning("on_slack poll %s/%s failed: %s", name, lname, type(e).__name__)
             return
         for alert in alerts:
             self._start_slack_run(name, lname, path, alert)
@@ -909,7 +927,7 @@ class Scheduler(threading.Thread):
         pending_key = (name, lname, alert.trigger)
         if pending_key in self._slack_pending:
             return
-        print(f"[fabrikant] new Slack alert {alert.channel}@{alert.ts}")
+        _logger.info("new Slack alert %s@%s", alert.channel, alert.ts)
         self._slack_pending.add(pending_key)
 
         def claimed() -> None:
@@ -1032,7 +1050,7 @@ class Scheduler(threading.Thread):
             kind = _pr_fire_kind(prev, state, upd, num, floor, reconcile, per_head, head_sha, done, per_update)
             if kind is None:
                 continue
-            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.title}")
+            _logger.info("PR %s#%s (%s): %s", repo, num, kind, pr.title)
             trigger = _pr_run_trigger(num, head_sha, upd, per_head=per_head, per_update=per_update)
             _safe_run(name, lname, trigger, initial_vars=pr_vars(pr))
 
@@ -1055,11 +1073,11 @@ class Scheduler(threading.Thread):
             except (RunStoreError, OSError):
                 continue
             metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="stale")
-            print(f"[fabrikant] STALE RUN {r['id']} ({age_h:.1f}h) → error")
+            _logger.warning("STALE RUN %s (%.1fh) → error", r["id"], age_h)
             if projects is None:
                 projects = load_projects()
             spec = projects.get(r["project"], {})
             chain_info = retry_chains.on_run_finished_safe(spec, r["project"], r.get("loop", ""), r)
             sent = _notify(spec, r, retry_state=chain_info.get("state"))
             if sent:
-                print(f"[fabrikant] {alert_summary(sent)}")
+                _logger.info("%s", alert_summary(sent))

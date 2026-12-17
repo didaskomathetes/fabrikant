@@ -104,12 +104,12 @@ def test_only_whitelisted_channels_are_read(state):
     assert set(c.asked) == {"C1"}
 
 
-def test_channel_error_does_not_block_others(state, capsys):
+def test_channel_error_does_not_block_others(state, logs):
     trig = _trig(channels=["CBAD", "C1"])
     c = FakeSlack({"C1": [_msg("200.0")]})
     slack.poll(c, trig, state, "100.0")
     assert [a.channel for a in slack.poll(c, trig, state, "300.0")] == ["C1"]
-    assert "channel_not_found" in capsys.readouterr().out
+    assert "channel_not_found" in logs()
 
 
 def test_corrupt_state_is_reset(state):
@@ -285,11 +285,11 @@ def test_scheduler_poll_interval_and_missing_token(monkeypatch):
     assert built == []
 
 
-def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, capsys):
+def test_scheduler_poll_failure_is_logged_without_details(monkeypatch, logs):
     monkeypatch.setattr(scheduler, "_safe_run", lambda *a, **k: pytest.fail("no run"))
     monkeypatch.setattr(slack, "poll", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("xoxb-secret")))
     _Sched().check(_trig(poll=0), FakeSlack({}))
-    out = capsys.readouterr().out
+    out = logs()
     assert "failed" in out and "xoxb-secret" not in out
 
 

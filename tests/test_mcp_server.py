@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 from helpers import put_run
@@ -121,12 +122,13 @@ def test_env_flags_and_cli_flags_are_or_ed(monkeypatch):
     assert opts == mcp.McpOptions(allow_spec_write=True)
 
 
-def test_allow_approvals_is_accepted_but_offers_nothing(monkeypatch, capsys):
+def test_allow_approvals_is_accepted_but_offers_nothing(monkeypatch, caplog):
     """The former opt-in (ADR 0064) keeps old launch configurations working; agents never decide (ADR 0078)."""
     monkeypatch.setenv(mcp.ALLOW_APPROVALS_ENV, "1")
-    opts = mcp.McpOptions.from_env(allow_approvals=True)
+    with caplog.at_level(logging.WARNING):
+        opts = mcp.McpOptions.from_env(allow_approvals=True)
     assert opts == mcp.McpOptions()
-    assert "ALLOW_APPROVALS" in capsys.readouterr().err
+    assert "ALLOW_APPROVALS" in caplog.text
     assert {t.name for t in list_tools(opts)} == DEFAULT_TOOLS
 
 

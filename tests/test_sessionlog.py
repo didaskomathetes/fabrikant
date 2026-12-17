@@ -80,6 +80,9 @@ def test_serve_reaps_before_scheduler(monkeypatch):
             raise KeyboardInterrupt
 
     class FakeSched:
+        def __init__(self, *_args):
+            pass
+
         def start(self):
             order.append("scheduler")
 

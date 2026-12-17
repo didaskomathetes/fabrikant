@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -59,6 +59,7 @@ DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detach
 ORIGIN = "origin"  # the remote every worktree fetches from and pushes to
 # `ls-remote --exit-code`: 0 = ref found, 2 = no matching ref (anything else is a failure)
 LS_REMOTE_OK_CODES = (0, 2)
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -143,7 +144,7 @@ def token_overrides() -> dict[str, str]:
     if dev:
         overrides[GH_CLI_TOKEN_VAR] = overrides[GH_TOKEN_ENV["dev"]] = dev
     else:
-        print(t("gitops.fabrikant_warning_missing_in", v1=GH_TOKEN_ENV["dev"], v2=token_env_file()), file=sys.stderr)
+        _logger.warning("%s", t("gitops.fabrikant_warning_missing_in", v1=GH_TOKEN_ENV["dev"], v2=token_env_file()))
     return overrides
 
 

@@ -22,23 +22,23 @@ class _Runtime:
         return self.orphans
 
 
-def test_problem_and_orphans_are_reported(monkeypatch, capsys):
+def test_problem_and_orphans_are_reported(monkeypatch, logs):
     monkeypatch.setattr(server, "create_runtime", lambda: _Runtime("no cli", orphans=2))
     server._check_sandbox_runtime()
-    out = capsys.readouterr().out
+    out = logs()
     assert "fake" in out and "no cli" in out and "removed 2 orphaned sandbox executions" in out
 
 
-def test_healthy_runtime_prints_nothing(monkeypatch, capsys):
+def test_healthy_runtime_logs_nothing(monkeypatch, logs):
     monkeypatch.setattr(server, "create_runtime", lambda: _Runtime())
     server._check_sandbox_runtime()
-    assert capsys.readouterr().out == ""
+    assert logs() == ""
 
 
-def test_unloadable_runtime_does_not_fail_the_start(monkeypatch, capsys):
+def test_unloadable_runtime_does_not_fail_the_start(monkeypatch, logs):
     monkeypatch.setenv(registry.RUNTIME_VAR, "nope")
     server._check_sandbox_runtime()
-    assert "nope" in capsys.readouterr().out
+    assert "nope" in logs()
 
 
 @pytest.mark.parametrize("on_path", [True, False])

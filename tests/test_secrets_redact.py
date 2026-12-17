@@ -248,3 +248,76 @@ def test_token_counts_map_is_not_a_secret_key(value, kept):
     """Bare ``tokens`` holding only numbers is per-call usage (step_finish), anything else stays masked."""
     out = secrets.redact_secret_keys({"tokens": value})["tokens"]
     assert (out == value) is kept
+
+
+def test_redact_values_preserves_order_and_non_overlapping_matches():
+    """The sanitizer matches left to right per value, in list order, like repeated str.replace."""
+    assert secrets._redact_values("x-ab-b-y", ["ab", "b"]) == f"x-{secrets.REDACTED}-{secrets.REDACTED}-y"
+    assert secrets._redact_values("ab-ab-ab", ["ab"]) == f"{secrets.REDACTED}-{secrets.REDACTED}-{secrets.REDACTED}"
+    assert secrets._redact_values("abab", ["ab"]) == f"{secrets.REDACTED}{secrets.REDACTED}"
+    assert secrets._redact_values("aaa", ["aa"]) == f"{secrets.REDACTED}a"
+    assert secrets._redact_values("plain", ["missing", ""]) == "plain"
+
+
+def test_redact_cached_masks_env_and_runtime_secrets_without_sources(secret_env, monkeypatch):
+    """The store-free redaction (process logging) masks env and spec-env values, never consults sources."""
+
+    def store_lookup():
+        raise AssertionError("store queried")
+
+    monkeypatch.setattr(secrets, "_sources", [store_lookup])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["postgres://u:runtime-pass-123@h/db"])
+    out = secrets.redact_cached(f"a {SECRET} b runtime-pass-123 c")
+    assert out == f"a {secrets.REDACTED} b {secrets.REDACTED} c"
+
+
+def test_redact_cached_masks_token_shapes(monkeypatch):
+    """The store-free redaction also masks token shapes, not only known secret values."""
+    monkeypatch.setattr(secrets, "_cached_secrets", lambda: [])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    token = "fbk_" + "1234567890abcdefghijklmnopqrstuvwxyzABCDEFG"
+    assert secrets.redact_cached(f"Authorization: {token}") == f"Authorization: {secrets.REDACTED}"
+
+
+def test_redact_includes_source_values_and_their_url_passwords(monkeypatch):
+    monkeypatch.setattr(secrets, "_sources", [lambda: ["https://u:source-pass-456@h"]])
+    monkeypatch.setattr(secrets, "_runtime_secrets", [])
+    assert secrets._redact("x source-pass-456 y") == f"x {secrets.REDACTED} y"
+
+
+def test_redact_event_uses_the_given_redaction():
+    event = observability.Event(kind="k", message="m1", attributes={"a": ["m1"]}, state={"s": "m1"})
+    out = observability.redact_event(event, lambda s: s.replace("m1", "*"))
+    assert (out.message, out.attributes, out.state) == ("*", {"a": ["*"]}, {"s": "*"})
+
+
+def test_redact_cached_masks_the_last_source_snapshot_without_querying(monkeypatch):
+    """Process logs mask the registered sources' values as last seen, never querying them while formatting."""
+    calls: list[int] = []
+
+    def source():
+        calls.append(1)
+        return ["store-secret-789"]
+
+    monkeypatch.setattr(secrets, "_sources", [source])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    assert secrets.redact_cached("x store-secret-789") == "x store-secret-789"  # not seen yet
+    secrets._redact("prime")
+    assert calls == [1]
+    assert secrets.redact_cached("x store-secret-789") == f"x {secrets.REDACTED}"
+    assert calls == [1]
+
+
+def test_runtime_url_password_does_not_split_a_longer_source_secret(monkeypatch):
+    """Regression: whole values (runtime, source) are masked before any derived URL password."""
+    password = "sourcepass123"
+    source_secret = f"prefix-{password}-suffix"
+    monkeypatch.setattr(secrets, "_runtime_secrets", [f"postgres://u:{password}@h/db"])
+    monkeypatch.setattr(secrets, "_sources", [lambda: [source_secret]])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    line = f"log {source_secret}"
+    assert secrets._redact(line) == f"log {secrets.REDACTED}"
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    secrets.refresh_source_snapshot()
+    assert secrets.redact_cached(line) == f"log {secrets.REDACTED}"
+    assert secrets.redact_cached(f"password {password}") == f"password {secrets.REDACTED}"

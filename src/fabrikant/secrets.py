@@ -84,8 +84,9 @@ def refresh_env_secrets() -> None:
         _env_secrets = snapshot
 
 
-def _secrets() -> list[str]:
-    """Secret values for log/record masking (env snapshot + env files + spec env, cached).
+def _cached_secrets() -> list[str]:
+    """Whole secret values known without store I/O: env snapshot, env files (read once), spec env.
+    Never consults the registered sources (which may query a store).
 
     Deliberately does NOT iterate os.environ (segfault hazard with parallel setenv, issue #13).
     """
@@ -102,23 +103,101 @@ def _secrets() -> list[str]:
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
-    registered = list(_runtime_secrets)
-    for source in _sources:
-        registered.extend(source())
-    vals.extend(registered)
-    # Spec env and runtime values are masked whole; a URL among them also hides its password on its own.
-    vals.extend(password for value in registered for password in _secret_values("", value))
+    vals.extend(_runtime_secrets)
     return vals
 
 
-def _redact(s: str) -> str:
-    for secret in _secrets():
-        if secret in s:
-            s = s.replace(secret, "[REDACTED]")
-    return s
+def _url_passwords(values: list[str]) -> list[str]:
+    """Passwords inside URL values, masked on their own besides the whole value."""
+    return [password for value in values for password in _secret_values("", value)]
+
+
+#: The values of the registered sources as last queried: the store-free :func:`redact_cached`
+#: masks them too. The composition root primes the snapshot once at startup
+#: (:func:`refresh_source_snapshot`), and connection changes refresh it; a value added by another
+#: process between two refreshes is only masked after the next refresh or full :func:`_redact`.
+#: Log formatting itself never queries the sources.
+_source_snapshot: list[str] = []
+
+
+def refresh_source_snapshot() -> list[str]:
+    """Query the registered sources and replace the snapshot used by :func:`redact_cached`.
+
+    Call at the composition root (server/scheduler start) and on connection changes — never on the
+    log-formatting path, since a store may log while it opens or migrates."""
+    global _source_snapshot
+    registered = [value for source in _sources for value in source()]
+    with _env_lock:
+        _source_snapshot = registered
+    return registered
+
+
+def _ordered_secrets(cached: list[str], source_values: list[str]) -> list[str]:
+    """All whole values first (cached env/extra/runtime, then sources), then derived URL passwords.
+
+    Whole values win over a password that is a substring of a longer secret (e.g. a runtime URL
+    password inside a longer source connection secret)."""
+    return cached + source_values + _url_passwords(list(_runtime_secrets) + source_values)
+
+
+def _secrets() -> list[str]:
+    """Secret values for log/record masking: :func:`_cached_secrets` plus the registered sources
+    (whose values are kept as the snapshot for :func:`redact_cached`)."""
+    return _ordered_secrets(_cached_secrets(), refresh_source_snapshot())
 
 
 REDACTED = "[REDACTED]"
+
+
+def _replace_one(s: str, value: str) -> str:
+    """``s`` with every non-overlapping occurrence of ``value`` replaced by :data:`REDACTED`."""
+    if not value or value not in s:
+        return s
+    parts: list[str] = []
+    start = 0
+    i = 0
+    step = len(value)
+    while i + step <= len(s):
+        if s.startswith(value, i):
+            parts.append(s[start:i])
+            parts.append(REDACTED)
+            i += step
+            start = i
+        else:
+            i += 1
+    parts.append(s[start:])
+    return "".join(parts)
+
+
+def _redact_values(s: str, values: list[str]) -> str:
+    """``s`` with every occurrence of each of ``values`` replaced by :data:`REDACTED`.
+
+    This is the sanitizer boundary: the result is rebuilt from slices of ``s`` and the mask
+    constant, so the matched values only drive the matching and never flow into the output."""
+    for value in values:
+        s = _replace_one(s, value)
+    return s
+
+
+def _redact(s: str) -> str:
+    """``s`` with every known secret value (all sources) redacted."""
+    return _redact_values(s, _secrets())
+
+
+def redact_cached(s: str) -> str:
+    """``s`` with every known secret value redacted — :func:`_cached_secrets` plus the last snapshot
+    of the registered sources — and known token shapes (:func:`redact_text`) masked, without querying
+    the sources. No store I/O, so it is safe inside a logging handler (a store may log mid-migration;
+    ADR 0091 decision 6)."""
+    return redact_text(_redact_values(s, _ordered_secrets(_cached_secrets(), list(_source_snapshot))))
+
+
+# Known API-key prefixes (OpenAI/Anthropic sk-, GitHub, Slack, fabrikant's own API tokens fbk_): masked in text and
+# refused in a reviewed subject.
+_API_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|fbk_[A-Za-z0-9_-]{32,})"
+)
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
 # value-based `_redact`. Order matters: private-key blocks first.
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -131,13 +210,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1" + REDACTED),
     # AWS-Access-Key-IDs
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
-    # Known API-key prefixes (OpenAI/Anthropic sk-, GitHub, Slack)
-    (
-        re.compile(
-            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
-        ),
-        REDACTED,
-    ),
+    (_API_KEY_RE, REDACTED),
     # Credentials embedded in URLs: scheme://user:password@host
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(@)", re.I), r"\1" + REDACTED + r"\2"),
     # Generic assignments: key=…, "token": "…", password: …
@@ -170,12 +243,7 @@ _ALERT_TOKEN_RE = re.compile(
 _SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    (
-        "API token",
-        re.compile(
-            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
-        ),
-    ),
+    ("API token", _API_KEY_RE),
     ("bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
     ("URL credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@$]+:[^\s/@${}]{4,}@", re.I)),
 )
