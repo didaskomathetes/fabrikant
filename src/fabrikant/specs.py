@@ -48,6 +48,7 @@ from .backends import agent_backend_name, known_backends
 from .backends._oneshot import csv_arg
 from .backends.registry import BACKEND_ENV_VAR
 from .failures import SPEC_FAILURE_KINDS
+from .fetch import profiles as access_profiles
 from .gitauth import origin_url
 from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from .hosting import registered_providers
@@ -950,6 +951,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
     errs += branchprotection.validate(spec)
+    errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))

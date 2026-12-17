@@ -134,6 +134,8 @@ from .gitops import (
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
+from .memory import gateway as memory_gateway
+from .memory import run_proposals as memory_proposals
 from .observability import Level
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
@@ -1003,6 +1005,33 @@ def _abort_unwritten(rn: _Run, cause: RunStoreError) -> None:
         rn.emit(_t("engine.run_record_not_written", e=e))
 
 
+def _file_memory_proposals(rn: _Run) -> None:
+    """After the run: file its agents' memory proposals as ``memory_change`` requests (ADR 0095), as the synthetic
+    step ``memory-proposals`` — deterministic, never an agent. A replay or golden eval files nothing; a failure here
+    is recorded on the step and never changes the run's outcome."""
+    if rn.record.get("replay_of"):
+        return
+    try:
+        outcome = memory_proposals.file_run_proposals(rn.project, rn.run_id, rn.emit)
+    except Exception as e:  # noqa: BLE001 — the run is over; its outcome stands
+        rn.emit(_t("memory_runtime.filing_failed", error=e), Level.WARNING)
+        summary, lines = _t("memory_runtime.filing_failed", error=e), []
+    else:
+        if not outcome.any:
+            return
+        summary = _t("memory_runtime.filing_summary", filed=len(outcome.filed), refused=len(outcome.refused))
+        lines = [*outcome.filed, *outcome.refused]
+    rn.record["steps"].append(
+        {
+            "name": memory_proposals.FILING_STEP,
+            "type": memory_proposals.FILING_STEP_TYPE,
+            "status": StepStatus.PASS.value,
+            "summary": summary,
+            "output": "\n".join(lines),
+        }
+    )
+
+
 def _classify_run(rn: _Run) -> None:
     """Failure class of the failed run into the record (ADR 0035): abort outside the steps,
     otherwise aborting or first failed step. Successful runs get no field."""
@@ -1196,7 +1225,7 @@ def _run_loop(
         # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
         # on resume, whose ctx holds step/LLM/agent outputs.
         target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))
-        with pushtarget.run_context(target):
+        with pushtarget.run_context(target), memory_gateway.loop_policy(loop):
             paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)
@@ -1209,6 +1238,7 @@ def _run_loop(
         emit(_t("engine.run_aborted", e=e), Level.ERROR)
         emit(traceback.format_exc(limit=3), Level.ERROR)
 
+    _file_memory_proposals(rn)
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.

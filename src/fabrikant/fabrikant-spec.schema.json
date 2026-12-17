@@ -316,6 +316,13 @@
           "description": "Risk tier as spec data (1 = lowest, 4 = highest); mapped to gates/approvals by a single mapping function."
         },
         "retry": { "$ref": "#/$defs/retry" },
+        "access": {
+          "description": "Access profiles of the loop (ADR 0060 §4, §4a): a list of granted profile names, or a mapping profile → granted | forbidden. Built-in profiles need no definition and are granted by default; `memory-read` lets the loop's agent sessions read project memory through the memory gateway (ADR 0095) — `memory-read: forbidden` turns that off.",
+          "oneOf": [
+            { "type": "array", "items": { "type": "string" } },
+            { "type": "object", "additionalProperties": { "type": "string", "enum": ["granted", "forbidden", "ask"] } }
+          ]
+        },
         "lane": {
           "type": "string",
           "enum": ["default", "system"],
@@ -513,6 +520,7 @@
           "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; shell, edit, web, subagent, skill and outside-workdir permissions denied)."
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
+        "memory": { "x-types": ["agent"], "type": "boolean", "description": "agent: project memory exchange of the session (ADR 0095, default true): read through the memory gateway (unless the loop sets `access: {memory-read: forbidden}`) and propose changes in `.fabrikant-session/memory/requests.json`, scanned, shared with the run as unapproved notes and filed as `memory_change` requests after the run. `false` turns both off for this step." },
         "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
         "text": { "x-types": ["report"], "type": "string", "description": "report: report text (template allowed); logged, or written with write:." },
         "write": { "x-types": ["report"], "type": "string", "description": "report: file path (inside the project root) to write the report to." },

@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -42,6 +41,7 @@ from ..memory.model import (
     content_hash,
     new_memory_id,
     new_version_id,
+    significant_words,
     valid_memory_id,
 )
 from ..memory.store import MemoryStore, memory_store
@@ -62,12 +62,12 @@ RUN_ID_MAX_CHARS = 200
 #: Similar entries a review shows at most, and the shared words that make an entry similar.
 SIMILAR_MAX = 5
 SIMILAR_MIN_SHARED = 2
-#: Words shorter than this do not count for similarity ("the", "and", "API" do not make two entries alike).
-SIMILAR_MIN_WORD = 4
 DIFF_CONTEXT_LINES = 3
+#: Server-set context of a request filed from a run's proposal (ADR 0095): the injection scan's verdict and findings,
+#: shown in the review. Only fabrikant sets it: a creator's own value is dropped.
+SCAN_CONTEXT = "proposal_scan"
 #: Characters of a failed similarity match's error shown in a review (masked).
 SIMILAR_ERROR_MAX_CHARS = 300
-_WORD_RE = re.compile(r"[\w-]+", re.UNICODE)
 
 
 def _reason(subject: Mapping[str, Any]) -> str:
@@ -182,22 +182,18 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: st
 # --------------------------------------------------------------------------- the review
 
 
-def _words(text: str) -> set[str]:
-    return {w for w in (m.group(0).lower() for m in _WORD_RE.finditer(text)) if len(w) >= SIMILAR_MIN_WORD}
-
-
 def similar_entries(req: DecisionRequest, store: MemoryStore | None = None) -> list[dict[str, Any]]:
     """Active memories of the request's project that share words with the proposed (or expired) entry, most shared
     first — a plain word match; stage 2 ranks with full text (FTS5 / ``tsvector``)."""
     shown = req.subject.get("new") or req.subject.get("base") or {}
-    words = _words(f"{shown.get('title', '')} {shown.get('body', '')}")
+    words = significant_words(f"{shown.get('title', '')} {shown.get('body', '')}")
     if not words:
         return []
     scored = []
     for cand in (store or memory_store()).active(req.subject.get("project")):
         if cand.memory_id == req.subject.get("memory_id"):
             continue
-        shared = words & _words(f"{cand.content.title} {cand.content.body}")
+        shared = words & significant_words(f"{cand.content.title} {cand.content.body}")
         if len(shared) >= SIMILAR_MIN_SHARED:
             scored.append((len(shared), cand.created_at, cand, sorted(shared)))
     scored.sort(key=lambda entry: (-entry[0], entry[1]))
@@ -239,6 +235,7 @@ class MemoryChange(Kind):
     blocks = False
     effect = EffectClass.INTERNAL
     reconcile_stale = True  # a memory that moved on or was deleted: no pending request stays in the inbox (#378)
+    server_context = frozenset({SCAN_CONTEXT})
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         return build_subject(subject, project=project, run_id=run_id)
@@ -274,6 +271,7 @@ class MemoryChange(Kind):
             "source_run_id": s.get("source_run_id"),
             "similar": similar,
             "similar_error": similar_error,
+            "scan": req.context.get(SCAN_CONTEXT),
         }
 
     def stale_reason(self, req: DecisionRequest) -> str:
@@ -354,10 +352,12 @@ def propose(
     base_hash: str | None = None,
     reason: str = "",
     run_id: str | None = None,
+    server_context: Mapping[str, Any] | None = None,
 ) -> DecisionRequest:
     """Create a ``memory_change`` request as ``actor`` (an MCP session or the chat copilot): the one write the agent
     tools offer. An update or expiry without ``project`` takes the memory's own project; the kind still refuses a
-    project that is not the memory's."""
+    project that is not the memory's. ``server_context`` is fabrikant's own (the scan of a run's proposal), never a
+    client's."""
     from . import service
 
     if project is None and memory_id and op != OP_CREATE and valid_memory_id(memory_id):
@@ -369,7 +369,9 @@ def propose(
     for key, value in (("memory_id", memory_id), ("base_version", base_version), ("base_hash", base_hash)):
         if value is not None:
             subject[key] = value
-    return service.create(KIND, subject, actor=actor, project=project or None, run_id=run_id or None)
+    return service.create(
+        KIND, subject, actor=actor, project=project or None, run_id=run_id or None, server_context=server_context
+    )
 
 
 register_kind(MemoryChange())

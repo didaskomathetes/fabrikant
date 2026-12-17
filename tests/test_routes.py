@@ -87,7 +87,7 @@ EXPECTED_ACCESS = {
         "POST /api/connections/<name>/test",
     ],
     SIGNED: ["POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
-    BEARER: ["POST /api/mcp", "GET /api/mcp", "DELETE /api/mcp"],
+    BEARER: ["POST /api/mcp", "GET /api/mcp", "DELETE /api/mcp", "POST /api/memory-gateway"],
 }
 
 

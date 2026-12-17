@@ -46,6 +46,7 @@ from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .logsetup import configure_logging
+from .memory import gateway as memory_gateway
 from .routes import Route, find_route
 from .runs import (
     reap_orphaned_runs,
@@ -642,6 +643,15 @@ ROUTES: tuple[Route, ...] = (
         "MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); "
         "`Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile))",
         body="JSON-RPC",
+        bearer=True,
+    ),
+    Route(
+        "POST",
+        memory_gateway.PATH,
+        _H._post_memory_gateway,
+        "One memory read of an agent session, made by the memory gateway (ADR 0095): "
+        "`Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset",
+        body="JSON",
         bearer=True,
     ),
     Route("GET", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no server-initiated stream (stateless)", bearer=True),
