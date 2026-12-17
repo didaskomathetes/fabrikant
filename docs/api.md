@@ -69,7 +69,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/webhook/<project>/<loop>` | POST | — | signature | Start a run from an `on_webhook` trigger ([triggers](triggers.md)) |
 | `/api/alert/<project>/<loop>` | POST | — | signature | Start a triage run from an `on_alert` trigger ([triggers](triggers.md)) |
 | `/api/mcp` | POST | `JSON-RPC` | API token (role per tool) | MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); `Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile)) |
-| `/api/memory-gateway` | POST | `JSON` | API token (role per tool) | One memory read of an agent session, made by the memory gateway (ADR 0095): `Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset |
+| `/api/memory-gateway` | POST | `JSON` | gateway credential + run token | One memory read of an agent session, made by the memory gateway (ADR 0095): `Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset |
 | `/api/mcp` | GET | — | API token (role per tool) | `405`: no server-initiated stream (stateless) |
 | `/api/mcp` | DELETE | — | API token (role per tool) | `405`: no MCP session (stateless) |
 | `/api/tokens?user=&all=` | GET | — | viewer | The caller's API tokens (never their secrets); an admin may pass `user` or `all=1` |

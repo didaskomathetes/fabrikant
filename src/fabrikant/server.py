@@ -662,6 +662,7 @@ ROUTES: tuple[Route, ...] = (
         "`Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset",
         body="JSON",
         bearer=True,
+        docs_auth="gateway credential + run token",
     ),
     Route("GET", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no server-initiated stream (stateless)", bearer=True),
     Route("DELETE", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no MCP session (stateless)", bearer=True),
