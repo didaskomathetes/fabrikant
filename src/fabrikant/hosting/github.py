@@ -22,7 +22,8 @@ import urllib.parse
 from typing import Any, NoReturn
 
 from .. import gitops
-from ..failures import is_auth_rejection
+from ..failures import classify_http, is_auth_rejection
+from ..runmodel import FailureKind
 from .base import (
     Comment,
     CompareResult,
@@ -546,7 +547,11 @@ class GitHubProvider(Provider, SignedPush):
 
         Cached per (repo, branch) on this provider instance: a step builds one provider and polls
         :meth:`required_checks` every few seconds, but the configured contexts do not change during a step —
-        the rollup is re-read each poll, only these two config reads are spared."""
+        the rollup is re-read each poll, only these two config reads are spared. A read that fails transiently
+        (a hosting error other than a credential rejection, an HTTP 429/5xx, or a rate-limited answer) leaves
+        the union incomplete, so its result is returned but not cached: the next poll retries the reads instead
+        of pinning a possibly empty ``missing`` set for the whole wait. Permanent answers — a credential
+        rejection (401/403, :class:`HostingRefused`) or e.g. 404 "no protection" — are cached as before."""
         if not branch:
             return frozenset()
         cache = self._configured_required_cache
@@ -555,12 +560,23 @@ class GitHubProvider(Provider, SignedPush):
             return cache[key]
         quoted = urllib.parse.quote(branch, safe="")
         names: set[str] = set()
-        with contextlib.suppress(HostingError, urllib.error.HTTPError):
-            names |= _required_names_from_rules(self._branch_rules(ref, branch))
-        with contextlib.suppress(HostingError, urllib.error.HTTPError):
-            names |= _required_names_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection"))
+        cacheable = True
+        loads = (
+            lambda: _required_names_from_rules(self._branch_rules(ref, branch)),
+            lambda: _required_names_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
+        )
+        for load in loads:
+            try:
+                names |= load()
+            except HostingError as e:
+                cacheable = cacheable and isinstance(e, HostingRefused)
+            except urllib.error.HTTPError as e:
+                cacheable = cacheable and not (
+                    e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT
+                )
         result = frozenset(names)
-        cache[key] = result
+        if cacheable:
+            cache[key] = result
         return result
 
     def _branch_rules(self, ref: str, branch: str) -> list[Any]:
