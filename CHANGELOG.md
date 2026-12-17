@@ -31,7 +31,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
-- The review verdict marker now carries the posting run's id (`run=`, ADR 0093 amending ADR 0024):
+- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
   `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
   `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
   each loop needs — and posts — its own review instead of passing on the other loop's (#608). Shell

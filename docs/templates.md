@@ -42,7 +42,7 @@ non-gating, so look for it in the run log if PRs are never escalated.
 
 The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0071 s.2): the agent holds no host
 token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict
-marker stamped with the run id, own PRs → `COMMENT`, inline findings). The run stamp (ADR 0093) means a second
+marker stamped with the run id, own PRs → `COMMENT`, inline findings). The run stamp (ADR 0094, proposed) means a second
 review loop on the same PR/SHA posts its own review instead of being satisfied by the first loop's. A posted `changes_requested` is a successful run; a review that
 could not be posted is a failure. A custom `prompt_file` replaces the built-in review template and must contain
 the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses. The agent has no token, so it cannot load the linked issue or the quality report; the review does not check acceptance criteria until the engine passes them in.
