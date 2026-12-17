@@ -1,7 +1,7 @@
 # ADR 0093: The review marker carries the posting run's id
 
-**Status:** Proposed (2026-12-17)
-**Deciders:** Human (approval pending)
+**Status:** Accepted (2026-12-17; amends ADR 0024, ADR 0071 §2; fixes #608)
+**Deciders:** Human
 **Amends:** ADR 0024 (verdict marker), ADR 0071 §2 (`pr_review` posting)
 
 ## Context

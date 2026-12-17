@@ -1,6 +1,6 @@
 # ADR 0071: Agent results are data; the engine performs side effects
 
-**Status:** Accepted (2026-11-30)
+**Status:** Accepted (2026-11-30; §2 amended 2026-12-17 by ADR 0093 (accepted: idempotency per run and SHA))
 **Affects:** ADR 0003 (`review` verdict contract), ADR 0010 (`pr_review`, dual identity),
 ADR 0024 (review marker, `pr-reply`), ADR 0035 (failure classes), ADR 0054 (sandbox).
 
@@ -44,6 +44,8 @@ and posts with the reviewer token.
   is posted. Today the step posts without it, so a push during the review can receive an approval for
   code nobody reviewed.
 - **Marker and idempotency** (ADR 0024): verdict marker built by the host, at most one review per SHA.
+  *(Amended 2026-12-17 by ADR 0093 (accepted): at most one review per run and SHA — the marker
+  is stamped with the posting run's id and idempotency scopes by it when known.)*
 - **Inline comments:** the verdict contract's `findings[]` gains optional `path`, `line` and
   `suggestion`. Lines outside the diff move into the summary.
 - **Own PRs:** `COMMENT` instead of `APPROVE`/`REQUEST_CHANGES`.

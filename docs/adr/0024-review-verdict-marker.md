@@ -1,6 +1,6 @@
 # ADR 0024: Review as a GitHub review with verdict marker, inline threads, reply lock
 
-**Status:** Accepted (2026-10-19; proposed 2026-10-19); references fixed 2026-12-02
+**Status:** Accepted (2026-10-19; proposed 2026-10-19); references fixed 2026-12-02; amended 2026-12-17 by ADR 0093 (accepted: the marker carries the posting run's id — one review per run and head SHA)
 **Deciders:** Human (approval pending)
 **Context:** A PR was stuck in a review loop. The PR was created by the
 personal account — the same account that `review-pr` reviews with. GitHub forbids
@@ -58,6 +58,9 @@ sequenceDiagram
   `REQUEST_CHANGES` from the marker; `commit_id` = marker SHA; idempotent per SHA
   (retry protection); if GitHub rejects inline lines (HTTP 422), the review is
   posted without inline comments and the remarks move into the summary.
+  *(Amended 2026-12-17 by ADR 0093 (accepted): the marker is stamped with the posting
+  run's id (`run=`); idempotency and `review-check` scope by run when one is known —
+  one review per run and head SHA. Unstamped markers stay parseable.)*
 - `merge-check`: approval = the latest marker of the reviewer account
   (`gh api user`) is `approved` **for the current head SHA**, otherwise a GitHub
   review `APPROVED` without marker (human, `pr_review` step). Blocked by
