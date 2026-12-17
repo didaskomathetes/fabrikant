@@ -32,7 +32,7 @@ from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
 from ..validation import validate_branch_name
 from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
-from .shell import _step_shell, run_id_env
+from .shell import RUN_ID_ENV, _step_shell, run_id_env
 
 # Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
 # trim their `text` to the last ~300 characters (see `_FAILURE_TEXT_MAX`, opencode CLI).
@@ -64,8 +64,8 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     """Agent step: pluggable backend (e.g. opencode) or legacy CLI (cmd).
 
     One-shot CLI backends and the legacy CLI path (a shell step) carry `FABRIKANT_RUN_ID`
-    (ADR 0094) so helpers the agent calls stamp this run's id; `opencode serve` is a shared
-    foreign process whose env cannot be set per step.
+    (ADR 0094) so helpers the agent calls stamp this run's id; for the shared `opencode serve`
+    backend (whose env cannot be set per step) the prompt names the run id to pass via `--run`.
     Backend choice: step['backend'] > FABRIKANT_AGENT_BACKEND.
     opencode: endpoint/model from step or FABRIKANT_AGENT_ENDPOINT / FABRIKANT_AGENT_MODEL.
     Prompt: step['prompt'] (inline) or step['prompt_file'] (file, relative to the spec,
@@ -431,15 +431,32 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
 RESULT_BRANCHES_KEY = sandbox.RESULT_BRANCHES_KEY
 
 
-def _apply_run_id(be: AgentBackend, ctx: dict) -> None:
-    """Carry this run's id into the agent env (ADR 0094) — like shell steps (`run_id_env`).
+# Prompt note for agent backends that cannot set per-step env (the shared `opencode serve`
+# process): the agent gets the run id to pass to fabrikant helpers explicitly (#623).
+_RUN_ID_PROMPT_NOTE = (
+    "\n\n---\n"
+    "Fabrikant run id: {run_id}. This backend cannot set per-step environment variables, so "
+    "`$FABRIKANT_RUN_ID` is not set. When you call a fabrikant helper (e.g. `pr-status.py "
+    "post-review`), pass `--run {run_id}` (or prefix the command with `FABRIKANT_RUN_ID={run_id}`) "
+    "so it uses this run's id."
+)
 
-    Helpers the agent calls (`pr-status.py post-review`) read `$FABRIKANT_RUN_ID` and stamp their
-    markers with it, so the shell `posted` check matches this run. Not a secret (config.py's env
-    list). One-shot CLI backends get it in both the host and the sandbox/step-pod runtimes (same
-    `extra_env`); `opencode serve` is a shared foreign process whose env the step cannot set."""
+
+def _apply_run_id(be: AgentBackend, ctx: dict) -> str:
+    """Carry this run's id into the agent step (ADR 0094).
+
+    Helpers the agent calls (`pr-status.py post-review`) stamp their markers with it, so the shell
+    `posted` check matches this run. Not a secret (config.py's env list). One-shot CLI backends get
+    it in the env on the host and in the sandbox/step-pod runtimes (same `extra_env`), like shell
+    steps (`run_id_env`). The shared `opencode serve` backend cannot set per-step env, so it returns
+    a prompt note naming the run id to pass via `--run`; otherwise returns ""."""
+    env = run_id_env(ctx)
+    if not env:
+        return ""
     if isinstance(be, OneShotCliBackend):
-        be.extra_env.update(run_id_env(ctx))
+        be.extra_env.update(env)
+        return ""
+    return _RUN_ID_PROMPT_NOTE.format(run_id=env[RUN_ID_ENV])
 
 
 def _apply_result_anchors(be: AgentBackend, ctx: dict, step: dict) -> str | None:
@@ -571,7 +588,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         )
     be: AgentBackend = create_backend(backend_name, step, endpoint, model, stale_after)
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
-    _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`
+    prompt += _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`
     # Billing mode: spec `billing:` takes precedence over detection from the auth (backends without detection: unknown).
     billing = billing_for_step(step, _detected_billing(be))
     if identity_err:

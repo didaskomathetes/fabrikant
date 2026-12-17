@@ -960,7 +960,7 @@ def test_agent_prompt_is_capped_in_log(monkeypatch):
     }
     agent_step._step_agent(ctx, step, emits.append)
     joined = "\n".join(emits)
-    assert "agent prompt (5000 characters):" in joined
+    assert "agent prompt (" in joined and "characters):" in joined
     assert "truncated" in joined
     # The full prompt (5000 x) must not appear completely in the log.
     assert "x" * 2500 not in joined
@@ -1088,6 +1088,52 @@ def test_agent_env_carries_run_id_in_sandbox_without_identity(monkeypatch):
     assert res["summary"] == "stop"
     assert fake.extra_env[RUN_ID_ENV] == "r-623-sandbox"
     assert fake.extra_env["GH_TOKEN"] == ""
+
+
+def test_agent_env_carries_run_id_in_sandbox_with_identity(monkeypatch):
+    """A sandboxed agent with `github_identity` keeps this run's id next to the role token (#623)."""
+    from fabrikant import sandbox
+    from fabrikant.steps.shell import RUN_ID_ENV
+
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "qa-token")
+    step = {"name": "a", "backend": "claude_code", "model": "m", "prompt": "p", "github_identity": "reviewer"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623-sandbox-id", "workdir": "/tmp"}, step, print)
+    assert res["summary"] == "stop"
+    assert fake.extra_env[RUN_ID_ENV] == "r-623-sandbox-id"
+    assert fake.extra_env["GH_TOKEN"] == fake.extra_env["GITHUB_TOKEN"] == "qa-token"
+
+
+def test_agent_prompt_carries_run_id_for_server_backend(monkeypatch):
+    """The shared `opencode serve` process cannot set per-step env: the prompt names the run id
+    and tells the agent to pass `--run <id>` to helpers (#623)."""
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    prompts = []
+    fake = _FakeBackend([done])
+    fake.send_prompt = lambda sid, prompt, workdir: prompts.append(prompt)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)
+    step = {"name": "a", "backend": "opencode", "prompt": "do it", "endpoint": "http://e", "model": "m"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r-623", "workdir": "/tmp"}, step, print)
+    assert res["ok"] is True
+    assert "do it" in prompts[0]
+    assert "r-623" in prompts[0] and "--run r-623" in prompts[0]
+
+
+def test_agent_prompt_omits_run_id_note_when_unknown(monkeypatch):
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    prompts = []
+    fake = _FakeBackend([done])
+    fake.send_prompt = lambda sid, prompt, workdir: prompts.append(prompt)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)
+    step = {"name": "a", "backend": "opencode", "prompt": "do it", "endpoint": "http://e", "model": "m"}
+    agent_step._step_agent({"project": "p", "run_id": "", "workdir": "/tmp"}, step, print)
+    assert prompts[0] == "do it"
 
 
 # ---------------------------------------------------------------- Failure class (ADR 0035)
