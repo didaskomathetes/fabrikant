@@ -72,12 +72,14 @@ loop:
       sandboxed: true  # runs repo code (ADR 0054)
       timeout: 300
       failure_kind: outcome  # red = genuine outcome (ADR 0035); exit 126/127/75/78 take precedence
+      fix_round: {max: 2, agent: changes, timeout: "{fix_timeout}"}  # ADR 0097: bounded gate-fix round
     - name: test
       type: shell
       cmd: "{test_cmd}"
       sandboxed: true  # runs repo code (ADR 0054)
       timeout: "{test_timeout}"
       failure_kind: outcome
+      fix_round: {max: 2, agent: changes, timeout: "{fix_timeout}"}  # ADR 0097: bounded gate-fix round
     - name: ship
       type: git
       commit:

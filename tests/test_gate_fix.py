@@ -8,6 +8,7 @@ from fabrikant.steps.gate_fix import (
     FixRound,
     applies,
     fix_prompt,
+    merge_usage,
     parse_fix_round,
     resolve_fix_agent,
     run_fix_session,
@@ -38,6 +39,8 @@ def test_parse_fix_round_absent_and_malformed():
     assert parse_fix_round({"fix_round": {"max": 1, "agent": ""}}) is None
     assert parse_fix_round({"fix_round": {"max": "x", "agent": "b"}}) is None
     assert parse_fix_round({"fix_round": {"max": 1, "agent": "b", "timeout": "x"}}) is None
+    assert parse_fix_round({"fix_round": {"max": 1, "agent": "b", "timeout": 0}}) is None
+    assert parse_fix_round({"fix_round": {"max": 1, "agent": "b", "timeout": -5}}) is None
 
 
 # ---------------------------------------------------------------- resolve_fix_agent
@@ -46,6 +49,12 @@ def test_resolve_fix_agent_by_name():
     assert resolve_fix_agent(steps_, "changes") == {"name": "changes", "type": "agent"}
     assert resolve_fix_agent(steps_, "missing") is None
     assert resolve_fix_agent(None, "changes") is None
+
+
+def test_resolve_fix_agent_requires_agent_type():
+    """A shell/git step that shares the name is not a usable fix agent (ADR 0097)."""
+    steps_ = [{"name": "lint", "type": "shell", "cmd": "make lint"}]
+    assert resolve_fix_agent(steps_, "lint") is None
 
 
 # ---------------------------------------------------------------- applies / prompt
@@ -97,9 +106,35 @@ def test_run_fix_session_defaults_to_agent_timeout(monkeypatch, tmp_path):
     assert seen["step"]["timeout"] == 77
 
 
-def test_run_fix_session_without_backend_fails_environment(tmp_path):
+def test_run_fix_session_without_backend_returns_none(tmp_path):
     res = run_fix_session(_ctx(tmp_path), {"name": "c"}, FixRound(max=1, agent="c"), "cmd", "o", NOOP)
-    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert res is None
+
+
+# ---------------------------------------------------------------- merge_usage
+def test_merge_usage_sums_tokens_and_cost_and_keeps_last_text():
+    merged = merge_usage(
+        [
+            {"model": "a", "provider": "p1", "prompt_tokens": 10, "completion_tokens": 3, "cost_usd": 0.1},
+            {"model": "b", "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, "cache_read_tokens": 7},
+            {"billing": "api", "prompt_tokens": 1},
+        ]
+    )
+    assert merged == {
+        "model": "b",
+        "provider": "p1",
+        "prompt_tokens": 31,
+        "completion_tokens": 8,
+        "total_tokens": 25,
+        "cache_read_tokens": 7,
+        "cost_usd": 0.1,
+        "billing": "api",
+    }
+
+
+def test_merge_usage_ignores_non_dicts_and_unknown_cost():
+    assert merge_usage([None, {"prompt_tokens": 5}, {"cost_usd": None}]) == {"prompt_tokens": 5}
+    assert merge_usage([None, None]) is None
 
 
 # ---------------------------------------------------------------- the loop (via _step_shell)
@@ -162,3 +197,62 @@ def test_missing_agent_step_skips_and_fails(tmp_path, monkeypatch):
     res = shell._step_shell(_ctx_with_agent(tmp_path), step, emitted.append)
     assert res["ok"] is False
     assert any("not found" in m for m in emitted)
+
+
+def test_gate_fix_no_backend_skips_and_fails_as_today(tmp_path, monkeypatch):
+    """A resolved agent step without a usable backend (legacy `cmd`) is skipped, never a failure."""
+    monkeypatch.setattr(steps.shell, "run_fix_session", lambda *a, **k: None)
+    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 1, "agent": "builder"}}
+    emitted = []
+    res = shell._step_shell(_ctx_with_agent(tmp_path), step, emitted.append)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"  # the gate's own class, not environment
+    assert any("no usable backend" in m for m in emitted)
+
+
+def test_gate_fix_attributes_usage_on_success(tmp_path, monkeypatch):
+    def _fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
+        (tmp_path / "fixed").write_text("x")
+        return {"ok": True, "summary": "fixed", "usage": {"model": "m", "prompt_tokens": 7}}
+
+    monkeypatch.setattr(steps.shell, "run_fix_session", _fix)
+    step = {
+        "type": "shell",
+        "cmd": "test -f fixed && echo ok",
+        "failure_kind": "outcome",
+        "fix_round": {"max": 2, "agent": "builder"},
+    }
+    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
+    assert res["ok"] is True
+    assert res["fix_rounds"] == 1
+    assert res["usage"] == {"model": "m", "prompt_tokens": 7}
+
+
+def test_gate_fix_exhaustion_attributes_usage_and_rounds(tmp_path, monkeypatch):
+    calls = []
+
+    def _fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
+        calls.append(1)
+        return {"ok": True, "summary": "tried", "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+    monkeypatch.setattr(steps.shell, "run_fix_session", _fix)
+    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 2, "agent": "builder"}}
+    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert len(calls) == 2
+    assert res["fix_rounds"] == 2
+    assert res["usage"] == {"prompt_tokens": 6, "completion_tokens": 2}
+
+
+def test_gate_fix_session_failure_attributes_usage_and_rounds(tmp_path, monkeypatch):
+    def _fix(ctx, agent_step, fr, gate_cmd, gate_output, emit):
+        return {"ok": False, "summary": "boom", "failure_kind": "environment", "usage": {"prompt_tokens": 9}}
+
+    monkeypatch.setattr(steps.shell, "run_fix_session", _fix)
+    step = {"type": "shell", "cmd": "exit 1", "failure_kind": "outcome", "fix_round": {"max": 2, "agent": "builder"}}
+    res = shell._step_shell(_ctx_with_agent(tmp_path), step, NOOP)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"  # the fix session's own class
+    assert res["fix_rounds"] == 1
+    assert res["usage"] == {"prompt_tokens": 9}

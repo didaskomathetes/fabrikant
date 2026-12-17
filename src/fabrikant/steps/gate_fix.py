@@ -14,9 +14,10 @@ variant and uses ``fix_round.timeout``, else the agent step's ``timeout``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from ..context import _cap
-from ..failures import FailureKind, failed, from_result
+from ..failures import FailureKind, from_result
 
 FIX_ROUND_KEY = "fix_round"  # shell step key (dict): opt-in gate-fix round (ADR 0097)
 DEFAULT_FIX_TIMEOUT_S = 1800  # fallback when neither fix_round.timeout nor the agent step name one
@@ -61,13 +62,18 @@ def parse_fix_round(step: dict) -> FixRound | None:
             timeout = int(raw["timeout"])
         except (TypeError, ValueError, KeyError):
             return None
+        if timeout < 1:
+            return None
     return FixRound(max=max_rounds, agent=agent, timeout=timeout)
 
 
 def resolve_fix_agent(loop_steps: list | None, name: str) -> dict | None:
-    """The agent step named ``name`` in the loop's steps, or None (→ no fix round)."""
+    """The agent step named ``name`` in the loop's steps, or None (→ no fix round).
+
+    Only a step of type ``agent`` can run a fix session (ADR 0097): a shell/git step that happens
+    to share the name has no agent backend, so it is never a usable fix agent."""
     for s in loop_steps or []:
-        if isinstance(s, dict) and s.get("name") == name:
+        if isinstance(s, dict) and s.get("name") == name and s.get("type") == "agent":
             return s
     return None
 
@@ -77,12 +83,47 @@ def fix_prompt(gate_cmd: str, gate_output: str) -> str:
     return _GATE_FIX_TEMPLATE.format(gate_cmd=gate_cmd, gate_output=_cap(gate_output))
 
 
-def run_fix_session(ctx: dict, agent_step: dict, fr: FixRound, gate_cmd: str, gate_output: str, emit) -> dict:
+_USAGE_TOKEN_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+)
+_USAGE_TEXT_FIELDS = ("model", "provider", "billing")
+
+
+def merge_usage(usages: list[dict | None]) -> dict | None:
+    """Sum the token/cost fields of several fix-session usages; text fields from the last reporter.
+
+    Returns None when no session reported usage (nothing to attribute). ``cost_usd`` is only summed
+    across sessions that report it (a session with an unknown cost neither contributes nor resets)."""
+    merged: dict[str, Any] = {}
+    found = False
+    for usage in usages:
+        if not isinstance(usage, dict):
+            continue
+        found = True
+        for field in _USAGE_TOKEN_FIELDS:
+            value = usage.get(field)
+            if isinstance(value, int) and not isinstance(value, bool):
+                merged[field] = merged.get(field, 0) + value
+        cost = usage.get("cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            merged["cost_usd"] = (merged.get("cost_usd") or 0) + cost
+        for field in _USAGE_TEXT_FIELDS:
+            if usage.get(field):
+                merged[field] = usage[field]
+    return merged if found else None
+
+
+def run_fix_session(ctx: dict, agent_step: dict, fr: FixRound, gate_cmd: str, gate_output: str, emit) -> dict | None:
     """One fix session: the builder agent (``agent_step``) fixes the failing gate in the worktree.
 
     The session inherits the agent step's backend/model/variant and permissions; only the prompt is
     the gate-fix prompt and the timeout is ``fix_round.timeout`` (else the agent step's, else the
-    default). Returns the agent step result (``ok`` + ``usage``/``output`` on failure)."""
+    default). Returns the agent step result (``ok`` + ``usage``/``output`` on failure), or None when
+    the agent step has no usable backend (a legacy ``cmd`` agent) — the caller skips the round then."""
     from ..backends import agent_backend_name
     from .agent import _step_agent_backend
 
@@ -91,7 +132,7 @@ def run_fix_session(ctx: dict, agent_step: dict, fr: FixRound, gate_cmd: str, ga
     step = {**agent_step, "timeout": timeout, "name": f"{agent_step.get('name', 'agent')}-gate-fix"}
     backend = agent_backend_name(step)
     if not backend:
-        return failed("gate fix round: no agent backend", FailureKind.ENVIRONMENT)
+        return None
     return _step_agent_backend(ctx, step, emit, backend, fix_prompt(gate_cmd, gate_output))
 
 

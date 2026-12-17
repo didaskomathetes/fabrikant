@@ -117,6 +117,22 @@ def test_steps_usage_review_verify():
     assert parse_run(_rec(steps=[{"status": "pass", "review": {"pr": "x"}}])).steps[0].review.pr is None
 
 
+def test_step_fix_rounds_parsed():
+    """ADR 0097 (migration 0021): the typed model carries `fix_rounds`; missing/non-int → None."""
+    run = parse_run(
+        _rec(
+            steps=[
+                {"name": "lint", "type": "shell", "status": "pass", "fix_rounds": 2},
+                {"name": "t", "type": "shell", "status": "pass", "fix_rounds": "x"},
+                {"name": "u", "type": "shell", "status": "pass"},
+            ]
+        )
+    )
+    assert run.steps[0].fix_rounds == 2
+    assert run.steps[1].fix_rounds is None  # non-int → None
+    assert run.steps[2].fix_rounds is None  # missing → None
+
+
 @pytest.mark.parametrize(
     ("status", "extra", "expected"),
     [
