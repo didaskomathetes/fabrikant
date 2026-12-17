@@ -146,9 +146,9 @@ def test_missing_updated_at_is_reported_once(provider, started, logs):
     assert started == ["on_pr:#7@abc123"]
 
 
-def test_retry_does_not_trust_unknown_origin_and_says_why(provider, capsys):
+def test_retry_does_not_trust_unknown_origin_and_says_why(provider, logs):
     assert retry_chains._attempt_vars("pr:o/r#7", SPEC) == (None, False)
-    out = capsys.readouterr().out
+    out = logs()
     assert "OldProvider" in out and "PullRequest.from_fork" in out
 
 

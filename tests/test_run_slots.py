@@ -535,7 +535,7 @@ def test_is_once_trigger(trigger, once):
     assert engine._is_once_trigger(trigger) is once
 
 
-def test_safe_run_callback_error_does_not_stop_run(monkeypatch, limit, capsys):
+def test_safe_run_callback_error_does_not_stop_run(monkeypatch, limit, logs):
     done = threading.Event()
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: done.set())
 
@@ -544,7 +544,7 @@ def test_safe_run_callback_error_does_not_stop_run(monkeypatch, limit, capsys):
 
     engine._safe_run("cbproj4", "a", "cron", on_claimed=boom)
     assert done.wait(5)
-    out = capsys.readouterr().out
+    out = logs()
     assert "RuntimeError" in out and "geheim" not in out
 
 
