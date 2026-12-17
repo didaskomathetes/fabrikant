@@ -782,6 +782,7 @@ def cmd_token(args):
                 args.user, name=args.name or "", expires_days=args.expires_days, created_by=_cli_actor()
             )
             print(t("cli.token_created", id=created.token.id, user=args.user))
+            # codeql[py/clear-text-logging-sensitive-data] - intentional one-time output of the new secret
             print(created.secret)
             print(t("cli.token_shown_once"), file=sys.stderr)
         elif args.token_cmd == "list":
