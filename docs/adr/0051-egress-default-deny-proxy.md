@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02; amended 2026-12-10: one allowlist value per installation
+**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02; amended 2026-12-10: one allowlist value per installation; amended 2026-12-17: the shared `opencode serve` residual risk applies only without the sandbox
 **Affects:** security (prompt injection data exfiltration, OWASP ASI01/ASI05), agent containers, deployment.
 
 ## Context
@@ -88,10 +88,15 @@ flowchart LR
 
 ## Residual risk
 
-- **The shared `opencode serve` process is not protected:** it runs unsandboxed on the
-  host with full network access and is the primary agent backend. The proxy only limits
-  agents in `fabrikant-sandbox` (one-shot backends in the per-run sandbox, ADR 0054); the
-  egress of `opencode serve` stays open without a deployment change.
+- **Without the sandbox, a shared `opencode serve` process is not protected:** the proxy only
+  limits agents in `fabrikant-sandbox` (one-shot backends in the per-run sandbox, ADR 0054).
+  With `FABRIKANT_SANDBOX` off, the `opencode` backend talks to a shared `opencode serve`
+  process that the operator runs on the host, unsandboxed and with full network access; its
+  egress stays open. With `FABRIKANT_SANDBOX=1` the registry swaps in the one-shot
+  `opencode` adapter, which runs in the per-run container behind the proxy, and no shared
+  `opencode serve` is used. The sandbox is opt-in (ADR 0054), so this risk remains for
+  deployments that do not enable it. *(Amended 2026-12-17: this item used to call the shared
+  process "the primary agent backend" without naming the sandbox variant.)*
 - **Allowed domains are channels:** `github.com` including its subdomains (gist, API, uploads) permits,
   with the step's token, write access within that token's scope; the provider APIs
   (`api.anthropic.com`, `api.openai.com`) accept arbitrary text. The allowlist
