@@ -44,7 +44,7 @@ critical wait for a human. **Autonomy with gates.**
     <td width="33%" valign="top">
       <h3>🚦 Autonomy with gates</h3>
       Loops run on their own. Steps marked <code>approval: true</code> and tier&nbsp;2+ loops pause until a human
-      approves, from the web UI, the CLI or a chat.
+      approves, in the web UI or with <code>fabrikant approve</code>.
     </td>
     <td width="33%" valign="top">
       <h3>🤖 Bring your own agent</h3>

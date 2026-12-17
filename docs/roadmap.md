@@ -96,7 +96,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Worktree per run instead of project lock (`max_parallel`, shared agent state) | shipped | ADR 0028 |
 | Worktree-free loops with own lock and scratch workdir | shipped (beyond draft) | ADR 0020 |
 | Typified run model + relational storage (SQLite / Postgres) | shipped for SQLite and PostgreSQL (`postgres` extra); moving existing SQLite installations open | ADR 0034, issue #85 |
-| Remaining state (pause, users, agent state) into the run store | open | issue #86 |
+| Remaining state (pause, users, agent state) into the run store | partial: pause/loop states and branch overrides moved (PR #531, ADR 0084) | issue #86 |
 | Queue semantics: priority, max-retry, DLQ | partial: retry with backoff + storage of exhausted jobs; full queue/DLQ open | ADR 0036 |
 | Failure classification (`FailureKind`) | shipped | ADR 0035 |
 | Concurrency coordination: reconcile dedup, queued triggers, paused runs | shipped | ADR 0043 |
@@ -104,7 +104,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Budget service (cost caps, circuit breaker) | open | issue #75 |
 | Admission control (per-repo/provider caps, 429-aware retry) | open | issue #268 |
 | Idempotency (`safe_to_rerun`, idempotency keys) | open | issue #267 |
-| Sandbox per run (Docker) — the draft's "real jump" | partial | ADR 0054 (in revision); Docker and Kubernetes runtimes shipped, also for `sandboxed: true` shell steps (ADR 0075); isolation policy open: issue #139 |
+| Sandbox per run (Docker) — the draft's "real jump" | partial | ADR 0054 (in revision); Docker and Kubernetes runtimes shipped, also for `sandboxed: true` shell steps (ADR 0075); isolation policy: issue #139, closed with ADR 0075 stage 1 |
 | `on_webhook` with auth | shipped early | ADR 0027; replay protection shipped (ADR 0058) |
 | `on_slack` trigger (beyond draft) | shipped | ADR 0040 |
 | `on_datadog` trigger (beyond draft) | open | issue #266 (Datadog as an `on_alert` source) |
@@ -140,7 +140,7 @@ Open items beyond the phase tables (numbers are issues in the
 [issue tracker](https://github.com/didaskomathetes/fabrikant/issues)):
 
 - **Sandbox hardening:** fail-closed without Docker, sandbox by
-  default (isolation policy: #139); token/cost usage across all backends shipped
+  default (the isolation policy, #139, closed with ADR 0075 stage 1); token/cost usage across all backends shipped
 - **Spec & tooling:** provider abstraction / IssueTracker + CodeHost ports
   (ADR 0076; the CodeHost side shipped as the hosting provider port), IssueTracker port and Jira adapter (#81),
   deterministic loops with native issue/sonarqube steps, project and instance settings in the web UI (#127)

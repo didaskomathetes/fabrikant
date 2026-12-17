@@ -45,7 +45,7 @@ Architecture decisions are recorded in the [ADRs](adr/README.md).
 | [Chat](chat.md) | Chat commands, LLM providers, named connections. |
 | [Flow map](flow-map.md) | How issues and PRs travel between a project's loops (ADR 0092), the flow view, memories on the map. |
 | [HTTP API](api.md) | HTTP API routes. |
-| [MCP server](mcp.md) | MCP server on stdio (ADR 0064): client config, opt-in tools, spec changes as decision requests. |
+| [MCP server](mcp.md) | MCP server on stdio or, hosted, over streamable HTTP (ADR 0064): client config, API tokens, opt-in tools, spec changes as decision requests. |
 
 ## 🛡️ Secure it
 
