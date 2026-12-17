@@ -208,3 +208,59 @@ def test_bridge_failure_never_prints_the_raw_record(monkeypatch, capsys):
         logger.propagate = True
     err = capsys.readouterr().err
     assert "hunter2" not in err and logsetup.BRIDGE_ERROR_DIAGNOSTIC in err
+
+
+def test_configure_logging_honors_explicit_default_level(root_restore):
+    buf = io.StringIO()
+    logsetup.configure_logging({}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
+    assert root_restore.level == logging.WARNING
+    logging.getLogger("fabrikant.quiet").info("hidden")
+    logging.getLogger("fabrikant.quiet").warning("shown")
+    assert "hidden" not in buf.getvalue() and "shown" in buf.getvalue()
+    logsetup.configure_logging({logsetup.LOG_LEVEL_ENV: "DEBUG"}, stream=buf, default_level=logsetup.CLI_DEFAULT_LEVEL)
+    assert root_restore.level == logging.DEBUG
+
+
+def test_cli_defaults_to_warning_and_primes_the_snapshot(monkeypatch, root_restore):
+    from fabrikant import cli, secrets
+
+    calls: list[int] = []
+    monkeypatch.delenv(logsetup.LOG_LEVEL_ENV, raising=False)
+    monkeypatch.setattr(secrets, "refresh_source_snapshot", lambda: calls.append(1) or [])
+    monkeypatch.setattr(cli, "cmd_list", lambda _args: None)
+    cli.main(["list"])
+    assert root_restore.level == logging.WARNING
+    assert calls == [1]
+
+
+def test_cli_init_does_not_touch_the_run_store(monkeypatch, root_restore, tmp_path):
+    from fabrikant import cli, secrets
+
+    def store_io():
+        raise AssertionError("store I/O before the fabrikant home exists")
+
+    monkeypatch.setattr(secrets, "refresh_source_snapshot", store_io)
+    cli.main(["init", str(tmp_path / "factory")])
+
+
+def test_mcp_serve_stdio_configures_logging_redacts_and_primes_snapshot(monkeypatch, root_restore):
+    from fabrikant import mcp_server, secrets
+
+    buf = io.StringIO()
+    monkeypatch.delenv(logsetup.LOG_LEVEL_ENV, raising=False)
+    monkeypatch.setattr(mcp_server, "configure_logging", lambda: logsetup.configure_logging({}, stream=buf))
+    monkeypatch.setattr(secrets, "_sources", [lambda: ["mcp-secret-123456"]])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    monkeypatch.setattr(mcp_server, "reap_orphaned_runs", lambda: ["run-mcp-secret-123456"])
+
+    class FakeServer:
+        def run(self, transport):
+            pass
+
+    monkeypatch.setattr(mcp_server, "build_server", lambda options: FakeServer())
+    monkeypatch.setattr(mcp_server, "_drain_workers", lambda baseline: None)
+    mcp_server.serve_stdio(mcp_server.McpOptions())
+    assert root_restore.level == logging.INFO
+    assert secrets._source_snapshot == ["mcp-secret-123456"]
+    out = buf.getvalue()
+    assert "mcp-secret-123456" not in out and "run-[REDACTED]" in out

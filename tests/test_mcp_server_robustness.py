@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import io
+import logging
 import threading
 import time
 
@@ -29,20 +29,18 @@ def test_drain_gives_up_after_the_timeout():
     assert time.monotonic() - started < 5
 
 
-def test_startup_recovery_failure_is_contained(monkeypatch):
+def test_startup_recovery_failure_is_contained(monkeypatch, caplog):
     monkeypatch.setattr(mcp, "reap_orphaned_runs", lambda: (_ for _ in ()).throw(RuntimeError("db locked")))
-    err = io.StringIO()
-    monkeypatch.setattr(mcp.sys, "stderr", err)
-    mcp._startup_recovery()  # must not raise
-    assert "db locked" in err.getvalue()
+    with caplog.at_level(logging.WARNING, logger=mcp.__name__):
+        mcp._startup_recovery()  # must not raise
+    assert "db locked" in caplog.text
 
 
-def test_startup_recovery_reports_reaped_runs(monkeypatch):
+def test_startup_recovery_reports_reaped_runs(monkeypatch, caplog):
     monkeypatch.setattr(mcp, "reap_orphaned_runs", lambda: ["r1", "r2"])
-    err = io.StringIO()
-    monkeypatch.setattr(mcp.sys, "stderr", err)
-    mcp._startup_recovery()
-    assert "reaped orphaned run r1" in err.getvalue() and "r2" in err.getvalue()
+    with caplog.at_level(logging.INFO, logger=mcp.__name__):
+        mcp._startup_recovery()
+    assert "reaped orphaned run r1" in caplog.text and "r2" in caplog.text
 
 
 def test_serve_stdio_recovers_serves_then_drains(monkeypatch):
@@ -52,11 +50,13 @@ def test_serve_stdio_recovers_serves_then_drains(monkeypatch):
         def run(self, transport):
             order.append(f"run:{transport}")
 
+    monkeypatch.setattr(mcp, "configure_logging", lambda: order.append("logging"))
+    monkeypatch.setattr(mcp.secrets, "refresh_source_snapshot", lambda: order.append("snapshot"))
     monkeypatch.setattr(mcp, "_startup_recovery", lambda: order.append("recover"))
     monkeypatch.setattr(mcp, "build_server", lambda options: FakeServer())
     monkeypatch.setattr(mcp, "_drain_workers", lambda baseline: order.append("drain"))
     mcp.serve_stdio(mcp.McpOptions())
-    assert order == ["recover", "run:stdio", "drain"]
+    assert order == ["logging", "snapshot", "recover", "run:stdio", "drain"]
 
 
 def test_main_serves_with_env_options(monkeypatch):

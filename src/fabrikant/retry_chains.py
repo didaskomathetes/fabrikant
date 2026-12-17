@@ -475,7 +475,13 @@ def backfill_chains(
                         name, lname, key, next_attempt_at=max(due, now), last_run_id=str(last.get("id") or ""), now=now
                     )
                     summary.pending += 1
-                    print(f"[fabrikant] Reconciliation {name}/{lname} {key}: chain pending (class {kind.value})")
+                    log.info(
+                        "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
+                        name,
+                        lname,
+                        key,
+                        kind.value,
+                    )
                 else:
                     store.create(
                         name,
@@ -487,9 +493,12 @@ def backfill_chains(
                         state=ChainState.EXHAUSTED,
                     )
                     summary.exhausted += 1
-                    print(
-                        f"[fabrikant] Backfill {name}/{lname} {key}: chain exhausted "
-                        f"(class {kind.value if kind else 'none'})"
+                    log.info(
+                        "[fabrikant] Backfill %s/%s %s: chain exhausted (class %s)",
+                        name,
+                        lname,
+                        key,
+                        kind.value if kind else "none",
                     )
     return summary
 
