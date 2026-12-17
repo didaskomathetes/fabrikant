@@ -36,7 +36,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0013](0013-issue-closing-ac-verification.md) | Issue closing + verification of acceptance criteria | Accepted (stages 0–2; stage 3 optional); references fixed 2026-11-26; personal name replaced by GitHub handle 2026-11-26 |
 | [0014](0014-on-issue-reconcile.md) | Reconcile mode for the `on_issue` trigger | Accepted; amendment 2026-10-28: auto-retry via ADR 0036; references fixed 2026-12-02 |
 | [0015](0015-queued-approval.md) | Queue approvals while the project lock is held | Accepted; references fixed 2026-11-26 and 2026-12-02 |
-| [0017](0017-refine-conditional-gate.md) | Refine loop — human gate only for `needs approval` / `close` | Accepted; references fixed 2026-11-26 and 2026-12-02; personal name replaced by GitHub handle 2026-11-26 |
+| [0017](0017-refine-conditional-gate.md) | Refine loop — human gate only for `needs approval` / `close` | Accepted; references fixed 2026-11-26 and 2026-12-02; personal name replaced by GitHub handle 2026-11-26; 2026-12-16: wording aligned with the English headings |
 | [0018](0018-issue-step.md) | Native `issue` step | Accepted; references fixed 2026-12-02 |
 | [0019](0019-pause-resume-disable.md) | Pause/resume/disable per project and loop | Accepted (changed 2026-10-23); amended 2026-12-14: pause state and audit trail in the run store (`loop_states`/`loop_state_changes`, migration 0018); references fixed 2026-12-02 |
 | [0020](0020-worktree-free-loops.md) | Worktree-free loops with their own lock and scratch workdir | Accepted; references fixed 2026-12-02 |

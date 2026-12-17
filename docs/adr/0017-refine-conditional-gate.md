@@ -1,6 +1,6 @@
 # ADR 0017: Refine loop — human gate only for `needs approval` / `close`
 
-**Status:** Accepted (2026-10-19); change of 2026-10-21 accepted (2026-10-21); references fixed 2026-11-26 and 2026-12-02; personal name replaced by GitHub handle 2026-11-26
+**Status:** Accepted (2026-10-19); change of 2026-10-21 accepted (2026-10-21); references fixed 2026-11-26 and 2026-12-02; personal name replaced by GitHub handle 2026-11-26; 2026-12-16: wording aligned with the English headings
 **Deciders:** didaskomathetes
 **Change 2026-10-21:** close as a proposal with the label `close proposed`,
 criteria for `needs approval` (see §"Change 2026-10-21").
@@ -69,7 +69,7 @@ architecture impact / contradiction with ADRs (`needs approval`) or a close:
 |---|---|---|---|
 | `ready for development` | label immediately, **no pause** → `develop` starts | — | — |
 | `needs approval` | label `needs approval` immediately (visible on GitHub) | `needs approval` → `ready for development` (develop starts) | label stays, run ends; human decides manually |
-| `close proposed` | label `close proposed` + section "Close-Vorschlag" (close proposal) in the body immediately | reasoning comment + close | label stays, run ends; human decides manually |
+| `close proposed` | label `close proposed` + section "Close proposal" in the body immediately | reasoning comment + close | label stays, run ends; human decides manually |
 
 **Engine: conditional gate `approval_when`** (step field, `engine._approval_condition`):
 

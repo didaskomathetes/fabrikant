@@ -61,7 +61,7 @@ You work with the same model as the develop loop (builder model).
              → then `git push --force-with-lease origin <headRefName>`
         2. Implement the change minimally (in the style of the existing code, respect AGENTS.md)
         3. `uv run ruff format src/ tests/ scripts/ && bash scripts/lint.sh`
-        4. `uv run pytest -m "not browser"`
+        4. `uv run pytest` (the default `-m` in `addopts` skips the browser and perf tiers)
         5. `git add -A && git commit -m "fabrikant: address review comment (PR #<num>)" && git push origin <headRefName>`
          5b. **Rebase stacked ADR PRs** (ADR 0011, merge conflict prevention):
              After the push, ADR PRs with base = `<headRefName>` may be in
@@ -148,8 +148,11 @@ You work with the same model as the develop loop (builder model).
 
 **Important:**
 - NEVER push to `main`/`master` — only to the PR branch (`headRefName`).
-- Lint or tests red after the change? Revert the change
-  (`git reset --hard HEAD~1`) and reply with what does not work instead.
+- Lint or tests red after the change? Discard your uncommitted edits
+  (`git restore --staged --worktree .`, then `git clean -fd` for new files) and reply with what does not work
+  instead. Never `git reset --hard HEAD~1` here: nothing is committed before step 5, so it would drop the
+  previous (already pushed) commit of the PR branch. If you already committed, `git reset --hard HEAD~1`
+  is only correct for that one commit and only before pushing.
 - Replies in English, factual, short (max. ~10 lines).
 - Use `#<number>` only for real issue/PR references — GitHub links it automatically
   (e.g. "Nit #1" → PR #1, a foreign project). Write enumerations as "Nit 1"/"Point 1"/"1)";

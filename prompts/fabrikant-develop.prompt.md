@@ -27,7 +27,7 @@ Body:
 - Implement the issue. Scope: the issue only — no feature creep, no side projects.
 - Plan briefly (a few sentences at most), then implement: long deliberation costs time.
   Start editing early and verify step by step with targeted tests.
-- Only change files in this directory (the repo's `fabrikant/` package).
+- Only change files inside this repository checkout (your working directory).
 - Tests: new/changed logic gets pytest tests in `tests/`. Run only the affected
   test files (`uv run pytest tests/test_x.py`); the whole suite runs afterwards in its own
   `test` step — do not run it yourself.

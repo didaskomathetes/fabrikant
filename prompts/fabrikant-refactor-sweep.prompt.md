@@ -23,7 +23,7 @@ You are searching for refactoring candidates in the `fabrikant` project (repo `{
        "$SONAR_HOST_URL/api/measures/component_tree?component=fabrikant:fabrikant&metricKeys=coverage"`
    - If SonarQube is unreachable: continue with step 4 without Sonar data and note this in
      the result.
-4. Analyze the codebase as a supplement (this directory = the `fabrikant/` package):
+4. Analyze the codebase as a supplement (this directory = the repository checkout):
    - Complexity: long functions (> ~60 lines), nested if blocks, long modules
    - Duplication: similar code paths in different files
    - Dead code: unused functions/imports/parameters
