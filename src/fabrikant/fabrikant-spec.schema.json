@@ -428,6 +428,12 @@
           "type": "boolean",
           "description": "shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps."
         },
+        "helpers": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused."
+        },
         "extra_context": {
           "x-types": ["llm", "agent", "review", "pr_review", "human_gate"],
           "type": "array",

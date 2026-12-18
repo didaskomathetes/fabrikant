@@ -27,7 +27,9 @@ because it holds a copy of the plugin JAR.
 | `SONAR_PR=auto bash scripts/sonar-scan.sh` | PR of the current branch |
 
 `SONAR_REPORT_FILE=<path>` additionally writes the result (gate, metrics, open issues) as JSON, even when the gate
-is red.
+is red. A sandboxed shell step running `scripts/sonar-scan.sh` lists its companions in `helpers:`
+(`scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`, `scripts/sonar-pr-report.py`,
+`scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
 
 **Analyzer reports:** before the scan, `scripts/lint.sh --reports .fabrikant/sonar/lint` writes the findings of
 Ruff, Bandit (SAST) and Pyright; Sonar shows them as external issues (they count as new issues for the quality
