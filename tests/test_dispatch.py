@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 from helpers import put_run, stored_run
 
-from fabrikant import config, dispatch, runs
+from fabrikant import config, dispatch, run_lease, runs
 from fabrikant.launcher import RunHandle, RunOutcome
 
 
@@ -264,16 +264,22 @@ def test_wait_exception_books_failure_and_failure_booking_is_best_effort(runs_di
     dispatcher.stop()
     assert "wait failed" in stored_run("q1", "p")["error"]
 
-    _queued(run_id="q2")
+    put_run("p", {"id": "q2", "project": "p", "loop": "l", "status": "running"})
     dispatcher2 = dispatch.Dispatcher(_Launcher(), poll_interval=0.01)
+    lease = run_lease.acquire("p", "q2")
 
     def bad_abort(*_a, **_k):
         from fabrikant.runstore import RunStoreError
 
         raise RunStoreError("write down")
 
-    monkeypatch.setattr(dispatcher2.store, "abort", bad_abort)
-    dispatcher2._book_failure("p", "q2", RuntimeError("x"))
+    # Patch the concrete backend, not the lazy STORE proxy: restoring the proxy's bound method would leak
+    # this test's store into later tests.
+    monkeypatch.setattr(cast(Any, dispatcher2.store).backend(), "abort", bad_abort)
+    try:
+        dispatcher2._book_failure("p", "q2", RuntimeError("x"), lease)
+    finally:
+        lease.release()
 
 
 def test_cmd_dispatch_runs_loop_installs_and_restores_signals(monkeypatch):
@@ -337,3 +343,182 @@ def test_cmd_dispatch_reports_init_and_loop_errors(monkeypatch, capsys):
     assert exc.value.code == 1
     assert "store down" in capsys.readouterr().out
     assert stopped == [True]
+
+
+def test_dispatcher_fails_paused_trigger_queued_record_at_start(runs_dir):
+    from fabrikant import run_lease
+    from fabrikant.runstore import STORE
+
+    STORE.loop_state_put("p", "l", "paused", None)
+    _queued(trigger="cron")
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    assert dispatcher.run_once() == 0
+    rec = stored_run("q1", "p")
+    assert rec["status"] == "error"
+    assert rec["trigger"] == ""
+    assert rec["error"] == "paused"
+    assert launcher.requests == []
+    assert not run_lease.is_held("p", "q1")
+
+
+def test_dispatcher_manual_queued_record_starts_while_paused(runs_dir):
+    from fabrikant.runstore import STORE
+
+    STORE.loop_state_put("p", "l", "paused", None)
+    _queued()
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    try:
+        assert dispatcher.run_once() == 1
+    finally:
+        dispatcher.stop()
+    assert len(launcher.requests) == 1
+
+
+def test_dispatcher_fails_disabled_manual_queued_record_at_start(runs_dir):
+    from fabrikant.runstore import STORE
+
+    STORE.loop_state_put("p", "l", "disabled", None)
+    _queued()
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    assert dispatcher.run_once() == 0
+    rec = stored_run("q1", "p")
+    assert rec["status"] == "error"
+    assert rec["trigger"] == "manual"
+    assert rec["error"]
+    assert launcher.requests == []
+
+
+def test_dispatcher_acquires_run_lease_before_running_claim(runs_dir, monkeypatch):
+    from fabrikant import run_lease
+
+    _queued()
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    seen = []
+    original = dispatcher._claim_record
+
+    def checking(record):
+        seen.append((run_lease.is_held("p", "q1"), stored_run("q1", "p")["status"]))
+        return original(record)
+
+    monkeypatch.setattr(dispatcher, "_claim_record", checking)
+    try:
+        assert dispatcher.run_once() == 1
+    finally:
+        dispatcher.stop()
+    assert seen == [(True, "queued")]
+    assert launcher.requests[0].lease_token
+    assert not run_lease.is_held("p", "q1")
+
+
+def test_dispatcher_releases_slot_and_lease_if_claim_record_raises(runs_dir, monkeypatch):
+    from fabrikant import run_lease
+
+    _queued()
+    dispatcher = dispatch.Dispatcher(_Launcher(), poll_interval=0.01)
+
+    def boom(_record):
+        raise RuntimeError("store write failed")
+
+    monkeypatch.setattr(dispatcher, "_claim_record", boom)
+    with pytest.raises(RuntimeError, match="store write failed"):
+        dispatcher.run_once()
+    assert not dispatcher._active
+    free = runs.claim_run("p", "l", {"issue_number": "7"})
+    assert free is not None
+    free.release()
+    assert not run_lease.is_held("p", "q1")
+    lease = run_lease.acquire("p", "q1")
+    lease.release()
+    assert stored_run("q1", "p")["status"] == "queued"
+
+
+def test_book_failure_requires_live_lease_ownership(runs_dir):
+    from fabrikant import run_lease
+
+    put_run("p", {"id": "q1", "project": "p", "loop": "l", "status": "running", "trigger": "manual"})
+    dispatcher = dispatch.Dispatcher(_Launcher(), poll_interval=0.01)
+
+    lost = run_lease.acquire("p", "q1")
+    lost.release()
+    dispatcher._book_failure("p", "q1", RuntimeError("stale watcher"), lost)
+    assert stored_run("q1", "p")["status"] == "running"
+    dispatcher._book_failure("p", "q1", RuntimeError("no lease"))
+    assert stored_run("q1", "p")["status"] == "running"
+
+    lease = run_lease.acquire("p", "q1")
+    try:
+        dispatcher._book_failure("p", "q1", RuntimeError("owner failed"), lease)
+    finally:
+        lease.release()
+    rec = stored_run("q1", "p")
+    assert rec["status"] == "error"
+    assert rec["error"] == "owner failed"
+
+
+@pytest.mark.parametrize(
+    ("record", "expected_error"),
+    [(None, "q1"), ({"id": "q1", "error": "boom"}, "boom")],
+    ids=["no-record", "partial-record"],
+)
+def test_watch_books_failure_for_error_outcome_without_full_record(runs_dir, record, expected_error):
+    _queued()
+    outcome = RunOutcome("q1", "p", "error", record)
+    launcher = _Launcher(outcome=outcome)
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    assert dispatcher.run_once() == 1
+    dispatcher.stop()
+    rec = stored_run("q1", "p")
+    assert rec["status"] == "error"
+    assert expected_error in rec["error"]
+
+
+def test_dispatcher_hands_lease_to_in_process_engine(runs_dir, projects_dir, tmp_path):
+    from fabrikant import engine
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - name: w\n        type: shell\n        cmd: 'true'\n"
+    )
+    _queued(loop="l")
+
+    class _EngineLauncher:
+        name = "engine"
+
+        def __init__(self):
+            self.requests = []
+
+        def start(self, request):
+            self.requests.append(request)
+            return RunHandle(request.run_id, request.project, self.name)
+
+        def wait(self, handle, timeout=None):
+            req = self.requests[-1]
+            engine._enter_launcher_runner()
+            try:
+                rec = engine.run_loop(
+                    req.project,
+                    req.loop,
+                    trigger=req.trigger,
+                    note=req.note,
+                    initial_vars=req.initial_vars,
+                    run_id=req.run_id,
+                    actor=req.actor,
+                    held_scope=req.held_scope or None,
+                    lease_token=req.lease_token,
+                )
+            finally:
+                engine._leave_launcher_runner()
+            return RunOutcome(handle.run_id, handle.project, rec["status"], rec)
+
+    launcher = _EngineLauncher()
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01)
+    assert dispatcher.run_once() == 1
+    dispatcher.stop()
+    rec = stored_run("q1", "p")
+    assert rec["status"] == "pass"
+    assert launcher.requests[0].lease_token

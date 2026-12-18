@@ -9,13 +9,16 @@ claim (:func:`fabrikant.runs.claim_run`) and the run liveness lease held by the 
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, runs
+from . import config, run_lease, runs
+from .engine_worker import _is_trigger_origin, _start_block_reason
 from .failures import Failure, classify_exception
+from .gitops import LeaseHeldError
 from .i18n import t
 from .launcher.port import RunHandle, RunLauncher
 from .runmodel import RunStatus
@@ -37,6 +40,7 @@ def _default_launcher() -> RunLauncher:
 class _Active:
     handle: RunHandle
     claim: RunClaim
+    lease: run_lease.RunLease | None = None
     thread: threading.Thread | None = field(default=None)
 
 
@@ -73,7 +77,7 @@ class Dispatcher:
         """Ask the loop to stop after the current tick (graceful; waits for started runs in :meth:`stop`)."""
         self._stop.set()
 
-    def _request_for(self, record: dict[str, Any], claim: RunClaim) -> RunRequest:
+    def _request_for(self, record: dict[str, Any], claim: RunClaim, lease_token: str = "") -> RunRequest:
         """Serializable run request built from a claimed queued record."""
         variables = record.get("queued_vars") or record.get("vars") or {}
         if not isinstance(variables, dict):
@@ -87,6 +91,7 @@ class Dispatcher:
             note=str(record.get("note") or ""),
             actor=record.get("started_by") or None,
             held_scope=claim.scope,
+            lease_token=lease_token,
         )
 
     def _claim_record(self, record: dict[str, Any]) -> dict[str, Any] | None:
@@ -99,8 +104,19 @@ class Dispatcher:
         except PreconditionError:
             return None
 
-    def _book_failure(self, project: str, run_id: str, error: BaseException | str) -> None:
-        """Fail a run that never reached its own engine booking (still ``running`` from our claim)."""
+    def _book_failure(
+        self,
+        project: str,
+        run_id: str,
+        error: BaseException | str,
+        lease: run_lease.RunLease | None = None,
+    ) -> None:
+        """Fail a run that never reached its own engine booking (still ``running`` from our claim).
+
+        Only the live owner of the run lease may book the failure: a dispatcher that lost
+        ownership (or watched a run another dispatcher now owns) must not abort the winner."""
+        if lease is None or not lease.is_owned():
+            return
         failure = classify_exception(error) if isinstance(error, BaseException) else Failure()
         message = str(error)
         try:
@@ -110,8 +126,8 @@ class Dispatcher:
         except (RunStoreError, OSError) as e:  # best effort: a store failure must not kill the dispatcher
             _log.warning("%s", t("dispatch.book_failure_failed", run_id=run_id, error=e))
 
-    def _watch(self, handle: RunHandle, claim: RunClaim) -> None:
-        """Wait for a dispatched run, book an unbooked failure, and release its slot claim."""
+    def _watch(self, handle: RunHandle, claim: RunClaim, lease: run_lease.RunLease) -> None:
+        """Wait for a dispatched run, book an unbooked failure, and release its slot claim and lease."""
         key = (handle.project, handle.run_id)
         try:
             error: BaseException | None = None
@@ -124,49 +140,98 @@ class Dispatcher:
                     error = RuntimeError(t("dispatch.run_outcome_missing", run_id=handle.run_id))
                 elif outcome.exception is not None:
                     error = outcome.exception
-                elif (
-                    outcome.status == RunStatus.ERROR.value
-                    and outcome.record is not None
-                    and set(outcome.record) == {"id", "error"}
-                ):
-                    error = RuntimeError(str(outcome.record["error"]))
+                elif outcome.status == RunStatus.ERROR.value:
+                    raw_error = outcome.record.get("error") if outcome.record is not None else None
+                    if raw_error:
+                        error = RuntimeError(str(raw_error))
+                    else:
+                        error = RuntimeError(t("dispatch.run_failed_no_record", run_id=handle.run_id))
             if error is not None:
-                self._book_failure(handle.project, handle.run_id, error)
+                self._book_failure(handle.project, handle.run_id, error, lease)
         finally:
-            claim.release()
-            with self._lock:
-                self._active.pop(key, None)
+            try:
+                claim.release()
+            finally:
+                try:
+                    lease.release()
+                finally:
+                    with self._lock:
+                        self._active.pop(key, None)
+
+    def _fail_blocked_record(self, record: dict[str, Any], reason: str, *, trigger_origin: bool) -> None:
+        """Book a queued record that may not start at execution time (paused/disabled) as ``error``."""
+        project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
+        failed = dict(record)
+        failed["status"] = RunStatus.ERROR.value
+        failed["error"] = reason
+        if trigger_origin:
+            failed["trigger"] = ""
+        failed.update(Failure().fields())
+        with contextlib.suppress(PreconditionError):
+            self.store.write(project, run_id, failed, expect=RunStatus.QUEUED)
 
     def _start(self, record: dict[str, Any]) -> bool:
         """Try to claim and start one queued record; True if started."""
         project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
+        trigger = str(record.get("trigger") or "manual")
+        trigger_origin = _is_trigger_origin(trigger)
+        loop = str(record.get("loop") or "")
+        blocked = _start_block_reason(project, loop, trigger_origin=trigger_origin)
+        if blocked:
+            _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=blocked))
+            self._fail_blocked_record(record, blocked, trigger_origin=trigger_origin)
+            return False
         variables = record.get("queued_vars") or None
         if not isinstance(variables, dict):
             variables = None
-        loop = str(record.get("loop") or "")
         claim = runs.claim_run(project, loop, variables)
         if claim is None:
             return False
-        claimed_record = self._claim_record(record)
-        if claimed_record is None:
-            claim.release()
-            return False
+        lease: run_lease.RunLease | None = None
+        started = False
         try:
-            request = self._request_for(claimed_record, claim)
-            handle = self.launcher.start(request)
-        except Exception as e:  # noqa: BLE001 - one bad run must not stop the dispatcher
-            _log.error("%s", t("dispatch.start_failed", run_id=run_id, error=e))
-            self._book_failure(project, run_id, e)
-            claim.release()
-            return False
-        key = (handle.project, handle.run_id)
-        thread = threading.Thread(
-            target=self._watch, args=(handle, claim), daemon=True, name=f"fabrikant-dispatch-{handle.run_id}"
-        )
-        with self._lock:
-            self._active[key] = _Active(handle=handle, claim=claim, thread=thread)
-        thread.start()
-        return True
+            try:
+                # The run lease exists before the record says `running`: a starting server
+                # then never reaps this run as an orphan while it is alive.
+                lease = run_lease.acquire(project, run_id)
+            except LeaseHeldError:
+                return False
+            claimed_record = self._claim_record(record)
+            if claimed_record is None:
+                return False
+            try:
+                request = self._request_for(claimed_record, claim, lease.token)
+                handle = self.launcher.start(request)
+            except Exception as e:  # noqa: BLE001 - one bad run must not stop the dispatcher
+                _log.error("%s", t("dispatch.start_failed", run_id=run_id, error=e))
+                self._book_failure(project, run_id, e, lease)
+                return False
+            key = (handle.project, handle.run_id)
+            thread = threading.Thread(
+                target=self._watch,
+                args=(handle, claim, lease),
+                daemon=True,
+                name=f"fabrikant-dispatch-{handle.run_id}",
+            )
+            with self._lock:
+                self._active[key] = _Active(handle=handle, claim=claim, lease=lease, thread=thread)
+            try:
+                thread.start()
+            except Exception as e:  # noqa: BLE001 - one bad run must not stop the dispatcher
+                with self._lock:
+                    self._active.pop(key, None)
+                _log.error("%s", t("dispatch.start_failed", run_id=run_id, error=e))
+                self._book_failure(project, run_id, e, lease)
+                return False
+            started = True
+            return True
+        finally:
+            if not started:
+                try:
+                    claim.release()
+                finally:
+                    if lease is not None:
+                        lease.release()
 
     def run_once(self) -> int:
         """Claim and start every currently queued run that fits the run-slot limits; returns how many started."""
