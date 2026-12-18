@@ -193,14 +193,64 @@ def test_next_counts_open_prs_but_not_own_branch_or_other_dirs(mod, repo, open_p
     assert capsys.readouterr().out.strip() == "0006"
 
 
-def test_next_without_gh_falls_back_to_base(mod, repo, monkeypatch, capsys):
+def _fail_gh(monkeypatch, mod, exc: Exception) -> None:
+    """Make the open-PR lookup raise `exc` (overrides the default empty-PR fixture)."""
+
     def boom(repo):
-        raise subprocess.CalledProcessError(1, ["gh"])
+        raise exc
 
     monkeypatch.setattr(mod, "_gh_open_prs", boom)
-    mod.main(["next"])
+
+
+def test_next_fails_when_pr_lookup_fails(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, subprocess.CalledProcessError(1, ["gh"], stderr="ghp_secrettoken"))
+    assert mod.main(["next"]) == 2
     out = capsys.readouterr()
-    assert out.out.strip() == "0006" and "Warning" in out.err
+    assert out.out == ""
+    assert "exit" in out.err and "ghp_secrettoken" not in out.err
+
+
+def test_next_fails_when_gh_missing(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, FileNotFoundError(2, "No such file or directory", "gh"))
+    assert mod.main(["next"]) == 2
+    assert "not found" in capsys.readouterr().err
+
+
+def test_next_fails_when_gh_cannot_run(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, PermissionError(13, "Permission denied"))
+    assert mod.main(["next"]) == 2
+    assert "could not run gh" in capsys.readouterr().err
+
+
+def test_fix_fails_when_pr_lookup_times_out(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, subprocess.TimeoutExpired(["gh", "pr", "list"], 30))
+    _add(repo, "0005-new.md")
+    assert mod.main(["fix"]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "timed out" in out.err
+    assert (repo / "docs/adr/0005-new.md").exists()  # nothing renamed
+
+
+def test_fix_fails_on_bad_gh_json(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, json.JSONDecodeError("Expecting value", "{oops", 0))
+    assert mod.main(["fix"]) == 2
+    assert "JSON" in capsys.readouterr().err
+
+
+def test_no_prs_bypasses_failing_lookup(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, subprocess.CalledProcessError(1, ["gh"]))
+    _add(repo, "0005-new.md")
+    assert mod.main(["next", "--no-prs"]) == 0
+    assert capsys.readouterr().out.strip() == "0006"
+    assert mod.main(["fix", "--no-prs"]) == 0
+    assert (repo / "docs/adr/0006-new.md").exists()
+
+
+def test_check_unaffected_by_pr_lookup_failure(mod, repo, monkeypatch, capsys):
+    _fail_gh(monkeypatch, mod, subprocess.CalledProcessError(1, ["gh"]))
+    _add(repo, "0005-new.md")
+    assert mod.main(["check"]) == 1
+    assert "Warning" not in capsys.readouterr().err
 
 
 def test_fix_skips_numbers_reserved_by_open_prs(mod, repo, open_prs):
@@ -259,7 +309,7 @@ def test_subprocess_timeout_env_override(mod, monkeypatch):
     assert mod.subprocess_timeout() == mod.DEFAULT_SUBPROCESS_TIMEOUT_S
 
 
-def test_pr_numbers_timeout_degrades_with_warning(mod, monkeypatch, capsys):
+def test_pr_numbers_raises_on_timeout(mod, monkeypatch):
     monkeypatch.undo()
     monkeypatch.delenv(mod.SUBPROCESS_TIMEOUT_ENV, raising=False)
 
@@ -267,6 +317,58 @@ def test_pr_numbers_timeout_degrades_with_warning(mod, monkeypatch, capsys):
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    assert mod.pr_numbers("o/r") == set()
-    out = capsys.readouterr()
-    assert "Warning" in out.err and "timed out" in out.err
+    with pytest.raises(mod.PrLookupError, match="timed out"):
+        mod.pr_numbers("o/r")
+
+
+def test_fix_skips_undecodable_file_under_adr_dir(mod, repo):
+    """A binary file under docs/adr/ must not break `fix` (read_text raises)."""
+    _add(repo, "0005-new.md")
+    (repo / "docs/adr/0003-bin.md").write_bytes(b"\xff\xfe\x00binary")
+    assert mod.fix("origin/main") == [("docs/adr/0005-new.md", "docs/adr/0006-new.md")]
+    assert (repo / "docs/adr/0003-bin.md").exists()
+
+
+# ---------------------------------------------------------------- merge in progress (issue #707)
+def test_fix_refuses_while_merge_in_progress(mod, repo, capsys):
+    """`fix` must not renumber while the working tree mixes both sides of a merge."""
+    _add(repo, "0005-new.md")
+    merge_head = repo.parent / ".git" / "MERGE_HEAD"
+    merge_head.write_text("0" * 40)
+    try:
+        assert mod.main(["fix"]) == 2
+        assert "merge" in capsys.readouterr().err
+        with pytest.raises(mod.MergeInProgressError):
+            mod.fix("origin/main")
+        assert (repo / "docs/adr/0005-new.md").exists()  # nothing renamed
+    finally:
+        merge_head.unlink()
+    assert mod.main(["fix"]) == 0
+    assert (repo / "docs/adr/0006-new.md").exists()
+
+
+# ---------------------------------------------------------------- plain references everywhere (issue #707)
+def test_fix_renumbers_hyphenated_and_parenthesized_references(mod, repo):
+    _add(repo, "0005-new.md", "# ADR 0005: new\nSee ADR-0005 and (0005-new.md).\n")
+    mod.fix("origin/main")
+    assert (repo / "docs/adr/0006-new.md").read_text() == "# ADR 0006: new\nSee ADR-0006 and (0006-new.md).\n"
+
+
+def test_fix_updates_amendment_notes_in_existing_adrs(mod, repo):
+    """References in untouched ADRs (amendment notes) are updated for the renumbered ADR;
+    an ADR's own title/number is never rewritten."""
+    _git(repo, "checkout", "main")
+    (repo / "docs/adr/0002-beta.md").write_text("# ADR 0002: beta\n\nAmended by ADR 0005 and ADR-0005 (0005-new.md).\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "amendment note")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    _git(repo, "checkout", "feat")
+    _git(repo, "rebase", "main")  # feat carries the amendment note from base
+    _add(repo, "0005-new.md", "# ADR 0005: new\n")
+
+    mod.fix("origin/main")
+
+    assert (repo / "docs/adr/0002-beta.md").read_text() == (
+        "# ADR 0002: beta\n\nAmended by ADR 0006 and ADR-0006 (0006-new.md).\n"
+    )
+    assert (repo / "docs/adr/0005-gamma.md").read_text() == "# ADR 0005: gamma\n"  # own number kept
