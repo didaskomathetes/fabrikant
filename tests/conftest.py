@@ -18,7 +18,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, auth, config, connections, procs, sandbox, schedule
+from fabrikant import agentenv, auth, config, connections, engine, procs, runs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -203,6 +203,24 @@ def _isolated_proc_registry(monkeypatch):
 def _isolated_cron_fires(monkeypatch):
     """Fresh in-memory cron fire registry per test (the schedule outlook's `last_fire`, #389)."""
     monkeypatch.setattr(schedule, "_cron_fires", {})
+
+
+@pytest.fixture(autouse=True)
+def _isolated_run_state(monkeypatch):
+    """Fresh process-global slot and queued-trigger registries per test.
+
+    A test can shut down its own worker pool while trigger work is still queued (e.g. the
+    paused-while-queued run-slot test): the dropped work never runs, so without this its key
+    would remain in ``_queued_triggers`` and a later test's ``/api/schedule`` queue snapshot
+    (same xdist worker) would count the foreign project. Fresh slot state likewise keeps a
+    previous test's active claims and waiters out of the next schedule view."""
+    monkeypatch.setattr(runs, "_slots_used", {})
+    monkeypatch.setattr(runs, "_active_keys", set())
+    monkeypatch.setattr(runs, "_priority_waiters", {})
+    monkeypatch.setattr(runs, "_loop_waiters", {})
+    monkeypatch.setattr(engine, "_queued_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_waiters", {})
 
 
 @pytest.fixture(autouse=True)
