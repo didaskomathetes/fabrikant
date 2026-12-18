@@ -30,6 +30,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
+| `memory-gateway serve` | Start the memory gateway service (configured by environment variables) |
 | `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
 | `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
 | `approve <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait] [--timeout <SECONDS>]` | Approve the gate of a needs_approval run (records the decision; the server resumes it) |

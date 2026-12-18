@@ -669,6 +669,23 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "session; unset: agents cannot read memory during a run",
         secret=True,
     ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_SERVER_URL",
+        _L,
+        "Memory gateway service: base URL of the fabrikant server it forwards reads to",
+        "`FABRIKANT_URL`",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_LISTEN",
+        _L,
+        "Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_URL",
+        _L,
+        "Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token "
+        "(#632)",
+    ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
         "FABRIKANT_SANDBOX_RUNTIME",
