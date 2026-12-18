@@ -909,6 +909,7 @@ def test_two_process_server_enqueues_and_dispatcher_survives_server_exit(tmp_pat
     env.update(
         {
             "FABRIKANT_HOME": str(config.STATE_DIR.parent),
+            "FABRIKANT_DB_URL": config.db_url(),
             "FABRIKANT_EXECUTION": "dispatcher",
             "FABRIKANT_NO_ENV_FILE": "1",
             "FABRIKANT_LANG": "en",
