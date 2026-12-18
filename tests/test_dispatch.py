@@ -458,6 +458,12 @@ def test_book_failure_requires_live_lease_ownership(runs_dir):
     assert rec["status"] == "error"
     assert rec["error"] == "owner failed"
 
+    put_run("p", {"id": "q2", "project": "p", "loop": "l", "status": "running", "trigger": "manual"})
+    handed = run_lease.acquire("p", "q2")
+    assert run_lease.release_handoff("p", "q2", handed.token)
+    dispatcher._book_failure("p", "q2", RuntimeError("job failed"), handed)
+    assert stored_run("q2", "p")["status"] == "error"
+
 
 @pytest.mark.parametrize(
     ("record", "expected_error"),

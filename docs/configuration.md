@@ -62,7 +62,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
-| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs: `inprocess` or `k8s-job` |
+| `FABRIKANT_EXECUTION` | `inprocess` | Where runs execute: `inprocess` (the server executes them) or `dispatcher` (the server only enqueues them into the run store; `fabrikant dispatch` claims and executes them) |
 | `FABRIKANT_DISPATCH_POLL_INTERVAL` | `5` | Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval) |
 | `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
 | `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
@@ -198,6 +199,14 @@ credentials. If a GitHub `git fetch` or `git push` fails (no `gh` credential hel
 it once with the developer token as an HTTP Basic header (`x-access-token`), passed through git's environment
 configuration: the token appears neither in the remote URL nor in the process list.
 
+## Execution mode (ADR 0102)
+
+`FABRIKANT_EXECUTION=inprocess` (the default) keeps execution in the server process. Set
+`FABRIKANT_EXECUTION=dispatcher` to make the server only enqueue run requests (manual runs, triggers,
+approved resumes and retries) as `queued` records in the run store; run `fabrikant dispatch` in a separate
+process to claim and execute them. The UI and API keep reading run state from the database, and stopping the
+server does not stop a dispatcher-executed run.
+
 ## GitLab
 
 fabrikant talks to GitHub or to a GitLab (gitlab.com or self-managed) through its hosting provider (ADR 0062). For
@@ -315,14 +324,17 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
 step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
-resolver leaves that spelling alone).
+resolver leaves that spelling alone). A sandboxed shell step lists companion helpers of its `cmd` scripts
+under the step key `helpers:` (extra script paths, resolved by the same rules; entries are literal, so
+substituted values never add mounts, and absolute or `..` paths are refused).
 
 **Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
 job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
 stores a version id and hashes), when the `spec_snapshots` table is removed. When a run starts, fabrikant
 stores a snapshot with the run in the run store. It holds only: the expanded spec, every `prompt_file` the
 spec references, the helper scripts a step's `cmd` names literally (`scripts/name.sh`, the same rule as the
-sandbox helper mounts — substituted values never add files, a path with `..` is never resolved) and the
+sandbox helper mounts — substituted values never add files, a path with `..` is never resolved), the explicit
+`helpers:` paths of sandboxed shell steps and the
 files the spec lists under the optional top-level key `snapshot_files` (paths relative to the spec directory,
 for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
 a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from

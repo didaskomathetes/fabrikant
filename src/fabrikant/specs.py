@@ -442,6 +442,16 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
     return []
 
 
+def _validate_helpers(st: dict, where: str) -> list[str]:
+    """`helpers`: extra script paths mounted next to `cmd` references, sandboxed shell steps only."""
+    if st.get("type") != "shell" or st.get("sandboxed") is not True:
+        return [_t("specs.helpers_only_for_sandboxed_shell", where=where, v2=st.get("type"))]
+    helpers = st["helpers"]
+    if not isinstance(helpers, list) or not all(isinstance(h, str) and h.strip() for h in helpers):
+        return [_t("specs.helpers_must_be_a", where=where, helpers=helpers)]
+    return []
+
+
 def _fix_round_int(value: object) -> int | None:
     """Integer >= 1 from an int or an integer string (``vars:`` substitution); otherwise None."""
     if isinstance(value, bool):
@@ -729,6 +739,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.result_branches_only_for_agent", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
+    if "helpers" in st:
+        errs += _validate_helpers(st, where)
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:

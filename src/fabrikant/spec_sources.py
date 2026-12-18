@@ -202,3 +202,51 @@ def resolve_script_paths(
     return resolve_script_references(
         command, spec_path, workdir=workdir, prefer_worktree=workdir is not None, mounts=mounts
     ).command
+
+
+def helper_rel_candidates(raw: str) -> list[str]:
+    """Relative paths an explicit ``helpers:`` entry may name, in resolution order.
+
+    ``scripts/x.py`` is used as written, a bare filename (``x.py``) names the spec's
+    ``scripts/x.py`` companion like a ``scripts/...`` command reference; only an explicit
+    relative root path (``./x.py``) resolves at the spec root. Absolute paths and paths with
+    ``..`` have no candidates: they can never select a mount.
+    """
+    text = str(raw)
+    explicit_root = text.startswith("./")
+    rel = text.removeprefix("./")
+    if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+        return []
+    if rel == "scripts" or "/" in rel:
+        return [rel]
+    if explicit_root:
+        return [rel]
+    return [f"scripts/{rel}"]
+
+
+def resolve_helper_paths(
+    helpers: list[str] | tuple[str, ...],
+    spec_path: str | Path | None,
+    *,
+    workdir: str | Path | None = None,
+    prefer_worktree: bool = False,
+) -> list[str]:
+    """Mounted host paths for a sandboxed step's explicit ``helpers:`` entries.
+
+    Same trust rules as script references in ``cmd``: the spec directory's copies are mounted
+    when a ``cmd`` script runs from the spec copy. ``prefer_worktree`` marks a worktree-first
+    step whose ``cmd`` scripts all run from the worktree clone (none was rewritten to the spec
+    copy): the clone already carries worktree files and a spec helper would not sit next to a
+    worktree-running script, so nothing is mounted. Missing, absolute and ``..`` paths are
+    skipped silently (the runtime reports the missing script as before).
+    """
+    if prefer_worktree:
+        return []
+    resolved_paths: list[str] = []
+    for raw in helpers:
+        for rel in helper_rel_candidates(str(raw)):
+            path = resolve_relative(rel, spec_path)
+            if path.is_file():
+                resolved_paths.append(str(path))
+                break
+    return resolved_paths

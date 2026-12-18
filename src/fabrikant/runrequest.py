@@ -38,6 +38,7 @@ _FIELDS = (
     "chain_key",
     "held_scope",
     "lease_token",
+    "record_claimed",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
 
@@ -64,6 +65,10 @@ class RunRequest:
     # Optional handoff of a run lease a dispatcher already acquired in this process. Empty for
     # normal requests and omitted from the serialized form, so existing manifests stay unchanged.
     lease_token: str = ""
+    # A dispatcher already claimed the queued record as `running`; a remote orchestrator
+    # (whose own lease it acquired) must replace that record rather than a `queued` one.
+    # Omitted from the serialized form when false.
+    record_claimed: bool = False
 
     def __post_init__(self) -> None:
         for name in ("project", "loop", "trigger", "run_id"):
@@ -91,6 +96,8 @@ class RunRequest:
             value = getattr(self, name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
+        if not isinstance(self.record_claimed, bool):
+            raise ValueError(t("runrequest.invalid_field", field="record_claimed"))
         if self.resume_id and not self.dispatch_id:
             object.__setattr__(self, "dispatch_id", uuid.uuid4().hex)
         object.__setattr__(self, "initial_vars", dict(variables))
@@ -117,6 +124,8 @@ class RunRequest:
         }
         if self.lease_token:
             data["lease_token"] = self.lease_token
+        if self.record_claimed:
+            data["record_claimed"] = True
         return data
 
     def to_json(self) -> str:
@@ -158,4 +167,5 @@ class RunRequest:
             chain_key=data.get("chain_key", ""),
             held_scope=data.get("held_scope", ""),
             lease_token=data.get("lease_token", ""),
+            record_claimed=data.get("record_claimed", False),
         )

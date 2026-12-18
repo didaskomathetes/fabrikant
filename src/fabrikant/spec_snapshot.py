@@ -61,7 +61,7 @@ from typing import Any
 
 from . import config
 from .i18n import t
-from .spec_sources import _SCRIPT_PATH_RE, resolve_relative
+from .spec_sources import _SCRIPT_PATH_RE, helper_rel_candidates, resolve_relative
 
 SNAPSHOT_VERSION = 1
 #: Name of the spec file a restored snapshot is written as (JSON — valid YAML for ``load_spec``).
@@ -72,6 +72,7 @@ MAX_FILES = 500
 
 _PROMPT_FILE_KEYS = ("prompt_file",)
 _CMD_KEYS = ("cmd",)
+_HELPER_KEYS = ("helpers",)
 
 
 def _walk_strings(node: Any, keys: tuple[str, ...], step: str | None = None) -> Iterator[tuple[str | None, str]]:
@@ -88,6 +89,23 @@ def _walk_strings(node: Any, keys: tuple[str, ...], step: str | None = None) -> 
     elif isinstance(node, list):
         for item in node:
             yield from _walk_strings(item, keys, step)
+
+
+def _walk_string_lists(node: Any, keys: tuple[str, ...], step: str | None = None) -> Iterator[tuple[str | None, str]]:
+    """``(step name, item)`` for every string item of every list value under one of ``keys``."""
+    if isinstance(node, dict):
+        name = node.get("name")
+        if isinstance(name, str):
+            step = name
+        for key, value in node.items():
+            if key in keys and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str):
+                        yield step, item
+            yield from _walk_string_lists(value, keys, step)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_string_lists(item, keys, step)
 
 
 def _under(path: Path, root: Path) -> Path | None:
@@ -241,6 +259,21 @@ class _Collector:
                     key = self._classify(rel, resolved, kind="script")
                     if key is not None:
                         self._add(resolved, key)
+            for self._step, raw in _walk_string_lists(node, _HELPER_KEYS):
+                rels = helper_rel_candidates(raw)
+                if not rels:
+                    if ".." in Path(raw).parts:
+                        self._fail(t("spec_snapshot.dotdot_refused", raw=raw))
+                    elif Path(raw.removeprefix("./")).is_absolute():
+                        self._fail(t("spec_snapshot.prompt_file_outside", raw=raw))
+                    continue
+                for rel in rels:
+                    resolved = resolve_relative(rel, self.spec_path)
+                    if resolved.is_file():
+                        key = self._classify(rel, resolved, kind="script")
+                        if key is not None:
+                            self._add(resolved, key)
+                        break
 
     def _snapshot_files(self) -> None:
         """The author's explicit ``snapshot_files`` (relative to the spec directory) — nothing is walked."""

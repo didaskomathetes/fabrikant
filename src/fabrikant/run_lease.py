@@ -110,6 +110,9 @@ class RunLease:
         self.token = uuid.uuid4().hex
         self.adopted = False  # set when the engine took over a dispatcher's handoff lease
         self.handoff_pending = False  # acquire() registered it for a dispatcher handoff (not yet adopted)
+        # Released for a remote orchestrator (another process) to acquire its own lease; the
+        # dispatcher's watcher may still book an unbooked failure of that Job.
+        self.handed_off = False
         self._file = HeartbeatLease(run_lease_anchor(project, run_id))
         self._heartbeat: _StoreHeartbeat | None = None
         self._held = False
@@ -153,6 +156,14 @@ class RunLease:
             finally:
                 _unregister(self)
 
+    def can_book_failure(self) -> bool:
+        """Whether a dispatcher watching this lease may book an unbooked failure.
+
+        True while this handle owns the live lease, or after :func:`release_handoff` released it
+        so a remote orchestrator process could acquire its own lease — the dispatcher still watches
+        that run's Job. A lease that simply lost ownership may not book."""
+        return self.handed_off or self.is_owned()
+
     def is_owned(self) -> bool:
         """True while this handle still holds the run's live lease (not released or taken over)."""
         with self._release_lock:
@@ -193,6 +204,26 @@ def acquire(project: str, run_id: str) -> RunLease:
         lease.handoff_pending = True
         _active_leases[key] = lease
         return lease
+
+
+def release_handoff(project: str, run_id: str, lease_token: str) -> bool:
+    """Release a dispatcher's pending in-process lease before a remote orchestrator starts.
+
+    A remote orchestrator (a Kubernetes Job pod) is another process and can only acquire its own
+    lease if the dispatcher's file and store lease are released first. The lease handle stays
+    marked as handed off so the dispatcher's watcher may still book an unbooked Job failure.
+    Returns whether a matching pending lease was released."""
+    if not lease_token:
+        return False
+    key = (project, run_id)
+    with _active_guard:
+        lease = _active_leases.get(key)
+        if lease is None or lease.token != lease_token or lease.adopted or not lease.handoff_pending:
+            return False
+        lease.handoff_pending = False
+        lease.handed_off = True
+    lease.release()
+    return True
 
 
 @contextmanager
