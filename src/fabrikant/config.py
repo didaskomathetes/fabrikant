@@ -409,6 +409,32 @@ def configured_launcher() -> str:
     return os.environ.get(LAUNCHER_ENV, "").strip() or DEFAULT_LAUNCHER
 
 
+EXECUTION_ENV = "FABRIKANT_EXECUTION"
+EXECUTION_INPROCESS = "inprocess"  # server executes runs in its own process (default, unchanged)
+EXECUTION_DISPATCHER = "dispatcher"  # server only enqueues runs; `fabrikant dispatch` executes them
+DEFAULT_EXECUTION = EXECUTION_INPROCESS
+EXECUTION_MODES = frozenset({EXECUTION_INPROCESS, EXECUTION_DISPATCHER})
+
+
+def configured_execution(environ: Mapping[str, str] | None = None) -> str:
+    """Where runs execute (FABRIKANT_EXECUTION, default :data:`DEFAULT_EXECUTION`).
+
+    ``inprocess``: the server executes runs itself (unchanged behaviour). ``dispatcher``: the server only
+    enqueues run requests into the run store; a separate ``fabrikant dispatch`` process claims and executes them.
+    Empty/unset counts as the default; any other value raises :class:`ValueError`."""
+    raw = (os.environ if environ is None else environ).get(EXECUTION_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_EXECUTION
+    if raw not in EXECUTION_MODES:
+        raise ValueError(t("config.execution_invalid", env=EXECUTION_ENV, value=raw))
+    return raw
+
+
+def execution_is_dispatcher() -> bool:
+    """True when the server only enqueues runs and a dispatcher process executes them."""
+    return configured_execution() == EXECUTION_DISPATCHER
+
+
 DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
 DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
 
@@ -577,6 +603,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`2`",
     ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs: `inprocess` or `k8s-job`", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_EXECUTION",
+        _R,
+        "Where runs execute: `inprocess` (the server executes them) or `dispatcher` (the server only enqueues "
+        "them into the run store; `fabrikant dispatch` claims and executes them)",
+        "`inprocess`",
+    ),
     EnvVar(
         "FABRIKANT_DISPATCH_POLL_INTERVAL",
         _R,
@@ -915,6 +948,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _H,
         "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
         "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GH_WRAPPER_ACTIVE",
+        _H,
+        "Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127",
         internal=True,
     ),
     EnvVar(

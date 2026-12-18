@@ -508,11 +508,15 @@ def _init_record(
     ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
     record in the same store transaction, so the run never exists as ``running`` without it."""
     start_i = 0
+    expected_status = RunStatus.NEEDS_APPROVAL
     if resume_id:
         record = get_run(resume_id, project_name)
         if not record:
             raise RuntimeError(_t("engine.resume_run_not_found", resume_id=resume_id))
-        if record["status"] != "needs_approval":
+        if record_claimed and record["status"] == RunStatus.RUNNING.value:
+            # Dispatcher handoff: it already moved the approved resume to `running` and holds the lease.
+            expected_status = RunStatus.RUNNING
+        elif record["status"] != "needs_approval":
             raise RuntimeError(_t("engine.resume_run_is_not_needs", v1=record["id"], v2=record["status"]))
         run_id = record["id"]
         record.setdefault("started_by", None)
@@ -520,6 +524,8 @@ def _init_record(
         record.setdefault("rejected_by", None)
         record["status"] = "running"
         record["resumed"] = True
+        # The queued-approval marker belonged to this resume only; `approved_by` stays as audit.
+        record.pop("approval_queued", None)
         start_i = _resume_point(record["steps"])
         if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
@@ -569,7 +575,7 @@ def _init_record(
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
     # wins, a concurrent reject rules it out).
     if resume_id:
-        STORE.write(project_name, run_id, record, expect=RunStatus.NEEDS_APPROVAL)
+        STORE.write(project_name, run_id, record, expect=expected_status)
     elif record_claimed:
         # Dispatcher handoff: it acquired the run lease and claimed the queued record
         # (`queued → running`); this process runs under that lease and completes the record.
