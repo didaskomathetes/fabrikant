@@ -781,6 +781,124 @@ def test_gitlab_http_error_carries_the_response_body(monkeypatch, body, message)
     assert exc.value.read() == body  # still readable by callers
 
 
+# --------------------------------------------------------------------------- GitLab create_pr: the branch-push race
+
+# GitLab processes a push asynchronously: right after the push, the MR POST is rejected with this 400.
+_RACE_BODY = b'{"message":{"source_branch":["does not exist"]}}'
+
+
+class _PushRaceTransport:
+    """Fake transport for the MR POST: rejects the first ``rejects`` calls with GitLab's async-push 400
+    (``body``), then answers with the created merge request. Tests patch the retry waits to 0."""
+
+    def __init__(self, body: bytes, rejects: int = 1):
+        self.body = body
+        self.rejects = rejects
+        self.calls = 0
+
+    def __call__(self, req, timeout):
+        import http.client
+        import io
+        import json
+        import urllib.error
+
+        self.calls += 1
+        if self.calls <= self.rejects:
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", http.client.HTTPMessage(), io.BytesIO(self.body)
+            )
+        mr = json.dumps(
+            {
+                "iid": 7,
+                "title": "t",
+                "description": "",
+                "state": "opened",
+                "source_branch": "h",
+                "target_branch": "main",
+                "web_url": "https://gl.example/o/n/-/merge_requests/7",
+            }
+        ).encode()
+        return io.BytesIO(mr)  # context manager whose .read() is the body, like a real response
+
+
+class TestGitLabCreatePrPushRace:
+    """``ship`` pushes the branch and ``pr`` creates the merge request right after; only the 400 saying
+    the source branch "does not exist" is retried (the rejected POST created nothing)."""
+
+    def test_first_400_then_success_creates_one_mr(self, monkeypatch):
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "t")
+        monkeypatch.setattr(gitlab_mod, "_CREATE_PR_BRANCH_WAITS_S", (0.001,))  # ~0: exercises the backoff path
+        transport = _PushRaceTransport(_RACE_BODY, rejects=1)
+        monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", transport)
+        pr = GitLabProvider().create_pr("o/n", title="t", head="h", base="main")
+        assert (pr.number, pr.head_ref, pr.base_ref) == (7, "h", "main")
+        assert transport.calls == 2  # the race resolved on the retry — exactly one MR
+
+    def test_race_outliving_the_budget_raises_the_rejection(self, monkeypatch):
+        import urllib.error
+
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "t")
+        monkeypatch.setattr(gitlab_mod, "_CREATE_PR_BRANCH_WAITS_S", (0.0, 0.0))
+        transport = _PushRaceTransport(_RACE_BODY, rejects=99)
+        monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", transport)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            GitLabProvider().create_pr("o/n", title="t", head="h", base="main")
+        assert exc.value.code == 400
+        assert "does not exist" in exc.value.read().decode()  # the original error, still readable
+        assert transport.calls == 3  # one attempt plus the two budgeted retries
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b'{"message":{"target_branch":["does not exist"]}}',  # another field: not the push race
+            b'{"message":{"source_branch":["has already been taken"]}}',  # same field, other reason
+            b'{"message":"source_branch does not exist"}',  # free text, not the structured message
+            b'["does not exist"]',  # no message object
+            b"not json",  # unparseable body
+            b"",  # empty body
+        ],
+    )
+    def test_other_400_raises_at_once(self, monkeypatch, body):
+        import urllib.error
+
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "t")
+        # Budgeted retries would show up as extra calls if any of these were retried.
+        monkeypatch.setattr(gitlab_mod, "_CREATE_PR_BRANCH_WAITS_S", (0.0, 0.0))
+        transport = _PushRaceTransport(body, rejects=99)
+        monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", transport)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            GitLabProvider().create_pr("o/n", title="t", head="h", base="main")
+        assert exc.value.code == 400
+        assert transport.calls == 1  # a different 400 is never retried
+
+
+class TestMissingSourceBranchPredicate:
+    """The retry predicate parses the JSON body strictly — free log text never triggers a retry."""
+
+    def _err(self, body: bytes, code: int = 400):
+        import http.client
+        import io
+        import urllib.error
+
+        return urllib.error.HTTPError("u", code, "Bad Request", http.client.HTTPMessage(), io.BytesIO(body))
+
+    def test_recognizes_the_push_race(self):
+        assert gitlab_mod._is_missing_source_branch(self._err(_RACE_BODY))
+        # GitLab sends a list; a bare string names the same problem.
+        bare = b'{"message":{"source_branch":"does not exist"}}'
+        assert gitlab_mod._is_missing_source_branch(self._err(bare))
+
+    def test_rejects_everything_else(self):
+        assert not gitlab_mod._is_missing_source_branch(self._err(b'{"message":{"source_branch":[123]}}'))
+        assert not gitlab_mod._is_missing_source_branch(self._err(_RACE_BODY, code=409))
+        assert not gitlab_mod._is_missing_source_branch(self._err(b"{}"))
+
+    def test_keeps_the_body_readable_for_the_raised_error(self):
+        error = self._err(_RACE_BODY)
+        assert gitlab_mod._is_missing_source_branch(error)
+        assert error.read() == _RACE_BODY  # the predicate consumed and restored the stream
+
+
 # --------------------------------------------------------------------------- credential rejection is a port error
 
 

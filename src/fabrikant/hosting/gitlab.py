@@ -89,6 +89,11 @@ _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's voca
 _DIFF_POLL_TIMEOUT_S = 10.0
 _DIFF_POLL_INTERVAL_S = 1.0
 
+# ``ship`` pushes the branch and ``pr`` creates the merge request right after; GitLab processes the push
+# asynchronously, so for a short time it rejects the MR with 400 ``source_branch does not exist``. Only
+# that response is retried (the rejected POST created nothing), with a bounded backoff — ~7 s in total.
+_CREATE_PR_BRANCH_WAITS_S = (1.0, 2.0, 4.0)
+
 # Git over HTTP takes the token as the password of any non-empty user name; GitLab recommends this one.
 _GIT_USER = "oauth2"
 _GIT_SCHEMES = ("https", "http")
@@ -280,6 +285,30 @@ def _with_detail(error: urllib.error.HTTPError) -> urllib.error.HTTPError:
     detail = body.decode(errors="replace").strip()[:ERROR_DETAIL_CHARS]
     message = f"{error.reason}: {detail}" if detail else str(error.reason)
     return urllib.error.HTTPError(error.filename, error.code, message, error.headers, io.BytesIO(body))
+
+
+def _is_missing_source_branch(error: urllib.error.HTTPError) -> bool:
+    """True only for the 400 that says the MR's source branch is unknown — GitLab's async push handling.
+
+    The response body is parsed as JSON (``{"message": {"source_branch": ["does not exist"]}}``), never
+    matched as free text. The stream position is restored so the error stays readable when it is raised.
+    """
+    if error.code != 400:
+        return False
+    body = error.read()
+    fp = getattr(error, "fp", None)
+    if fp is not None:
+        fp.seek(0)  # keep the body readable for the caller when the error is raised
+    try:
+        payload = json.loads(body)
+    except ValueError:  # not JSON (empty body, html error page, ...) → not the push race
+        return False
+    message = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(message, dict):
+        return False
+    branch = message.get("source_branch")
+    details = branch if isinstance(branch, list) else (branch,)
+    return any(isinstance(d, str) and "does not exist" in d for d in details)
 
 
 class GitLabProvider(Provider):
@@ -512,8 +541,25 @@ class GitLabProvider(Provider):
 
     # -- pull / merge requests -----------------------------------------------
     def create_pr(self, ref, *, title, head, base, body=""):
+        """Create a merge request.
+
+        Retries only the 400 that says the source branch "does not exist" (GitLab processes the branch
+        push asynchronously, so the ``pr`` step right after ``ship`` can race it; the rejected POST
+        created nothing, so retrying is safe). Every other 400 — and any other error — fails at once.
+        """
         payload = {"title": title, "source_branch": head, "target_branch": base, "description": body}
-        return _pr_from(self._request("POST", f"/projects/{self._pid(ref)}/merge_requests", payload))
+        path = f"/projects/{self._pid(ref)}/merge_requests"
+        waits = (0.0, *_CREATE_PR_BRANCH_WAITS_S)
+        for attempt, wait in enumerate(waits):
+            if wait:
+                time.sleep(wait)
+            try:
+                return _pr_from(self._request("POST", path, payload))
+            except urllib.error.HTTPError as e:
+                if not _is_missing_source_branch(e):
+                    raise
+                if attempt == len(waits) - 1:
+                    raise  # the branch never appeared within the budget → report the rejection
 
     def get_pr(self, ref, number):
         return _pr_from(self._request("GET", f"/projects/{self._pid(ref)}/merge_requests/{number}"))
