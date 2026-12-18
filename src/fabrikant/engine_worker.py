@@ -313,6 +313,7 @@ def run_request(
     chain_key: str = "",
     replay_of: str = "",
     lease_token: str = "",
+    record_claimed: bool = False,
 ) -> dict:
     """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
 
@@ -334,6 +335,7 @@ def run_request(
         chain_key=chain_key,
         held_scope=held_scope or "",
         lease_token=lease_token,
+        record_claimed=record_claimed,
     )
     launcher = _eng()._get_launcher()
     if not (hasattr(launcher, "start") and hasattr(launcher, "wait")):
@@ -357,6 +359,7 @@ def run_request(
                 chain_key=chain_key,
                 replay_of=replay_of,
                 lease_token=lease_token,
+                record_claimed=record_claimed,
             )
         finally:
             eng._leave_launcher_runner()

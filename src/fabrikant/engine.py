@@ -502,9 +502,10 @@ def _init_record(
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
 
-    ``record_claimed``: the dispatcher already moved the queued record to ``running`` and
-    holds its run lease (handed to this process via the request's lease token), so the fresh
-    record write is expected to replace exactly that claimed ``running`` record.
+    ``record_claimed``: the dispatcher already moved the queued record to ``running`` (and
+    either handed its run lease to this process via the request's lease token or marked the
+    request as claimed for a remote orchestrator), so the fresh record write is expected to
+    replace exactly that claimed ``running`` record.
 
     ``attempt``/``retry_of``/``trigger_key`` (ADR 0036) are set only on new
     records; a resume already carries the values of the original run.
@@ -1343,6 +1344,7 @@ def run_loop(
     chain_key: str = "",
     replay_of: str = "",
     lease_token: str = "",
+    record_claimed: bool = False,
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -1363,6 +1365,8 @@ def run_loop(
     "" = no replay.
     lease_token: token of a run lease a dispatcher already acquired in this process
     (handoff: this run adopts that lease instead of releasing it itself).
+    record_claimed: the dispatcher already moved the queued record to ``running`` (also
+    true for a remote orchestrator that acquired its own lease).
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
@@ -1384,6 +1388,7 @@ def run_loop(
             chain_key=chain_key,
             replay_of=replay_of,
             lease_token=lease_token,
+            record_claimed=record_claimed,
         )
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
@@ -1448,7 +1453,7 @@ def run_loop(
             chain_key,
             replay_of,
             snapshot=snapshot,
-            record_claimed=lease.adopted,
+            record_claimed=lease.adopted or record_claimed,
         )
 
 

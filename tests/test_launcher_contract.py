@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace as NS
+from typing import Any, cast
 
 import pytest
 
 from fabrikant import engine, runstore
+from fabrikant.k8s.job_launcher import K8sJobLauncher
+from fabrikant.k8s.settings import K8sSettings
 from fabrikant.launcher import InProcessLauncher, RunHandle, RunOutcome
-from fabrikant.runrequest import RunRequest
+from fabrikant.launcher.inprocess import run_request as run_loop_request
+from fabrikant.runrequest import RUN_REQUEST_ENV, RunRequest
 from fabrikant.runstore import STORE, RunStoreError
 
 
@@ -35,20 +40,53 @@ def _wait(predicate, timeout=5.0):
     return False
 
 
-@pytest.fixture(params=["inprocess"])
+class _FakeJobApi:
+    """Fake Kubernetes Job API: creating a Job executes its serialized run request like the orchestrator."""
+
+    def __init__(self):
+        self.jobs = {}
+
+    def create_job(self, manifest):
+        name = manifest["metadata"]["name"]
+        env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+        raw = next(item["value"] for item in env if item["name"] == RUN_REQUEST_ENV)
+        run_loop_request(RunRequest.from_json(raw.replace("$$", "$")))
+        job = NS(metadata=NS(name=name, resource_version="2"), status=NS(succeeded=1, failed=0, conditions=[]))
+        self.jobs[name] = job
+        return job
+
+    def read_job(self, name):
+        return self.jobs[name]
+
+    def watch_job(self, name, version, remaining):
+        yield self.jobs[name]
+
+
+@pytest.fixture(params=["inprocess", "k8s-job"])
 def launcher_factory(request):
     created = []
+    if request.param == "k8s-job":
+        settings = K8sSettings(namespace="ns", installation="inst", run_job_image="img@sha256:1")
 
-    def make():
-        pool = engine._WorkerPool(2)
-        launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
-        created.append((launcher, pool))
-        return launcher
+        def make_k8s():
+            launcher = K8sJobLauncher(settings, cast(Any, _FakeJobApi()))
+            created.append((launcher, None))
+            return launcher
 
-    yield make
+        yield make_k8s
+    else:
+
+        def make():
+            pool = engine._WorkerPool(2)
+            launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
+            created.append((launcher, pool))
+            return launcher
+
+        yield make
     for launcher, pool in created:
         launcher.shutdown(timeout=0.1)
-        pool.shutdown()
+        if pool is not None:
+            pool.shutdown()
 
 
 def _request(project: str, *, run_id: str) -> RunRequest:
@@ -88,6 +126,8 @@ def test_cancel_running_run_books_canceled_once(launcher_factory, projects_dir, 
         f"- name: long\n  type: shell\n  timeout: 20\n  cmd: touch {started}; sleep 30\n",
     )
     launcher = launcher_factory()
+    if launcher.name != "inprocess":
+        pytest.skip("cancel is #652 (out of scope for k8s-job)")
     handle = launcher.start(_request("contract_cancel", run_id="r-cancel"))
     assert _wait(started.exists), "shell step did not start"
 
@@ -114,6 +154,8 @@ def test_adopt_after_simulated_restart(launcher_factory, projects_dir, tmp_path)
         f"- name: wait\n  type: shell\n  timeout: 20\n  cmd: touch {started}; sleep 30\n",
     )
     first = launcher_factory()
+    if first.name != "inprocess":
+        pytest.skip("adopt is #652 (out of scope for k8s-job)")
     first.start(_request("contract_adopt", run_id="r-adopt"))
     assert _wait(started.exists), "shell step did not start"
 
@@ -291,6 +333,8 @@ def test_wait_timeout_returns_none(launcher_factory, projects_dir, tmp_path):
         "- name: slow\n  type: shell\n  timeout: 20\n  cmd: sleep 30\n",
     )
     launcher = launcher_factory()
+    if launcher.name != "inprocess":
+        pytest.skip("timeout wait needs a run that keeps running (cancel is #652)")
     handle = launcher.start(_request("contract_timeout", run_id="r-timeout"))
     assert launcher.wait(handle, 0.05) is None
     launcher.cancel(handle)

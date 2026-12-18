@@ -78,6 +78,7 @@ def test_defaults_and_optional_fields_omitted_in_input():
         (lambda d: d.update(retry_of=1), "invalid field 'retry_of'"),
         (lambda d: d.update(actor=1), "invalid field 'actor'"),
         (lambda d: d.update(dispatch_id=1), "invalid field 'dispatch_id'"),
+        (lambda d: d.update(record_claimed=1), "invalid field 'record_claimed'"),
     ],
 )
 def test_rejects_invalid_serialized_requests(mutate, match):
@@ -118,6 +119,7 @@ def test_rejects_non_dict_initial_vars_at_construction():
         ({"actor": 1}, "invalid field 'actor'"),
         ({"resume_id": 1}, "invalid field 'resume_id'"),
         ({"dispatch_id": 1}, "invalid field 'dispatch_id'"),
+        ({"record_claimed": 1}, "invalid field 'record_claimed'"),
     ],
 )
 def test_rejects_invalid_request_at_construction(overrides, match):
@@ -140,3 +142,11 @@ def test_lease_token_round_trips_and_is_omitted_when_empty():
     assert RunRequest.from_json(request.to_json()).lease_token == "lease-1"
     assert "lease_token" not in _request().to_dict()
     assert RunRequest.from_json(_request().to_json()) == _request()
+
+
+def test_record_claimed_round_trips_and_is_omitted_when_false():
+    request = _request(record_claimed=True)
+    assert RunRequest.from_json(request.to_json()) == request
+    assert RunRequest.from_json(request.to_json()).record_claimed is True
+    assert "record_claimed" not in _request().to_dict()
+    assert RunRequest.from_json(_request().to_json()).record_claimed is False
