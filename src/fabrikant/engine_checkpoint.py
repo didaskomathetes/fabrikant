@@ -154,24 +154,49 @@ def _owns_workspace(rn: _Run) -> bool:
     return not getattr(rn, "worktree", True) or bool((getattr(rn, "spec", None) or {}).get("repo"))
 
 
+def _record_pause_fields(rn: _Run, store: runartifacts.ArtifactStore, fields: dict[str, str]) -> bool:
+    """Record the pause artifact store/digests on the run's record (best effort; logged)."""
+    if not fields:
+        return True
+    fields.setdefault(pauseartifacts.STORE_FIELD, store.name.value)
+    try:
+        STORE.update_fields(rn.project, rn.run_id, fields)
+        rn.record.update(fields)
+    except Exception as e:  # noqa: BLE001 - best effort: recording must never fail the run
+        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        return False
+    return True
+
+
 def _save_pause_artifacts(rn: _Run) -> bool:
     """Store the paused run's workspace and agent state in the run-artifact store (ADR 0075, #141); best effort."""
     if rn.base is None:
         return False
     try:
         store = runartifacts.configured_store()
-        return pauseartifacts.save_pause_artifacts(
+    except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
+        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        return False
+    fields: dict[str, str] = {}
+    try:
+        saved = pauseartifacts.save_pause_artifacts(
             rn.project,
             rn.run_id,
             rn.base if _owns_workspace(rn) else None,
             store,
-            agent_state=runartifacts.AgentState(session_ids=tuple(getattr(rn, "agent_sessions", ()))),
+            agent_state=runartifacts.AgentState(
+                session_ids=tuple(getattr(rn, "agent_sessions", ())),
+                checkpoints=pauseartifacts.checkpoint_strings(getattr(rn, "ctx", None) or {}),
+            ),
             emit=rn.emit,
             messages=(_t("engine.pause_artifacts_saved"), _t("engine.pause_artifacts_failed")),
+            fields=fields,
         )
     except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
         rn.emit(_t("engine.pause_artifacts_failed", error=e))
         return False
+    recorded = _record_pause_fields(rn, store, fields)
+    return saved and recorded
 
 
 def _restore_pause_artifacts(rn: _Run) -> bool:
@@ -179,24 +204,31 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     effort."""
     if rn.base is None:
         return False
+    record = getattr(rn, "record", None) or {}
     try:
-        store = runartifacts.configured_store()
+        recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
+        store = runartifacts.store_for(recorded) if recorded else runartifacts.configured_store()
     except Exception as e:  # noqa: BLE001 - best effort: restore problems never fail the resume
         rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
         return False
+    workspace_digest = str(record.get(pauseartifacts.DIGEST_FIELD) or "")
+    agent_digest = str(record.get(pauseartifacts.AGENT_DIGEST_FIELD) or "")
     restored = False
     if _owns_workspace(rn):
         try:
-            restored = pauseartifacts.restore_workspace(rn.project, rn.run_id, rn.base, store)
+            restored = pauseartifacts.restore_workspace(
+                rn.project, rn.run_id, rn.base, store, expected_digest=workspace_digest
+            )
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
             rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
     state = None
     try:
-        state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store)
+        state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store, expected_digest=agent_digest)
     except Exception as e:  # noqa: BLE001 - best effort: agent state restore never fails the resume
         rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
     if state is not None:
         rn.agent_sessions = list(state.session_ids)
+        rn.restored_checkpoints = pauseartifacts.checkpoint_vars(state.checkpoints)
     if restored or state is not None:
         rn.emit(_t("engine.pause_artifacts_restored", run_id=rn.run_id))
     return restored

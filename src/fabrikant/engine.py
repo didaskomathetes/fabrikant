@@ -362,6 +362,7 @@ class _Run:
     checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
     checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
     agent_sessions: list[str] = field(default_factory=list)  # agent session ids across a pause (ADR 0075, #141)
+    restored_checkpoints: dict[str, str] = field(default_factory=dict)  # checkpoint ctx vars restored on resume
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -696,6 +697,10 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
             }
         )
+    if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
+        # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the
+        # record (engine-only), consumed by the next git step like a freshly recovered checkpoint.
+        ctx.update(restored_checkpoints)
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
     if recovered is not None:

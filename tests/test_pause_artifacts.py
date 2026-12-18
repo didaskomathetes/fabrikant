@@ -3,18 +3,22 @@ process restores both before continuing after the gate."""
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
+import tarfile
 from types import SimpleNamespace
 
 import pytest
-from helpers import approve_gate
+from helpers import approve_gate, stored_run
 from test_engine_worktree import _setup
 
-from fabrikant import agent_state, config, engine, pauseartifacts, runartifacts
+from fabrikant import agent_state, checkpoint, config, engine, pauseartifacts, runartifacts
 from fabrikant.engine import run_loop
 from fabrikant.i18n import t
 from fabrikant.runartifacts import (
@@ -176,7 +180,8 @@ def test_corrupt_workspace_artifact_is_logged_and_existing_worktree_kept(
     resumed = run_loop(name, "s", resume_id=paused["id"])
 
     assert resumed["status"] == "pass", _log(runs_dir, name, resumed)
-    assert "invalid workspace bundle" in _log(runs_dir, name, resumed)
+    expected = t("engine.pause_artifacts_restore_failed", error=t("pauseartifacts.workspace_digest_mismatch"))
+    assert expected in _log(runs_dir, name, resumed)
 
 
 def test_pause_artifact_store_failure_is_logged_and_pause_succeeds(
@@ -281,6 +286,7 @@ def test_workspace_bundle_roundtrip_and_invalid_payloads(tmp_path, monkeypatch):
     [
         b"short",
         struct.pack(">I", 100) + b"x",
+        struct.pack(">I", 100) + b"12345",
         struct.pack(">I", 4) + b"{bad" + struct.pack(">I", 0),
         struct.pack(">I", 4) + b"null" + struct.pack(">I", 0),
         struct.pack(">I", 2) + b"{}" + struct.pack(">I", 5) + b"ab",
@@ -313,3 +319,279 @@ def test_restore_helper_logs_agent_state_error(tmp_path, monkeypatch, store):
 
     assert engine._restore_pause_artifacts(rn) is False  # type: ignore[arg-type]
     assert any("state boom" in msg for msg in msgs)
+
+
+def test_workspace_bundle_does_not_snapshot_enclosing_source_checkout(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    (checkout / "source.txt").write_text("source")
+    scratch = checkout / "scratch" / "run-1"
+    scratch.mkdir(parents=True)
+    (scratch / "only.txt").write_text("only")
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", scratch))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    assert pauseartifacts.restore_workspace("proj", "run-1", dest, store) is True
+    assert (dest / "only.txt").read_text() == "only"
+    assert not (dest / "source.txt").exists()
+    assert not (dest / ".git").exists()
+
+
+def test_restore_corrupt_archive_keeps_worktree_and_branch(tmp_path):
+    base = tmp_path / "worktree"
+    base.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(base)], check=True)
+    subprocess.run(["git", "-C", str(base), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(base), "config", "user.name", "t"], check=True)
+    (base / "keep.txt").write_text("keep")
+    subprocess.run(["git", "-C", str(base), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(base), "commit", "-qm", "base"], check=True)
+    subprocess.run(["git", "-C", str(base), "checkout", "-q", "-b", "work"], check=True)
+    (base / "pre.txt").write_text("pre")
+    subprocess.run(["git", "-C", str(base), "add", "pre.txt"], check=True)
+    subprocess.run(["git", "-C", str(base), "commit", "-qm", "work"], check=True)
+    (base / "untracked.txt").write_text("local")
+
+    def git_out(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(base), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    head = git_out("rev-parse", "HEAD")
+    meta = json.dumps({"head": head, "branch": "work"}).encode()
+    raw = struct.pack(">I", len(meta)) + meta + struct.pack(">I", 0) + b"not a gzip tar"
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", WORKSPACE, raw)
+
+    with pytest.raises(ArtifactStoreError) as exc:
+        pauseartifacts.restore_workspace("proj", "run-1", base, store)
+    assert str(exc.value).startswith(t("pauseartifacts.workspace_invalid_detail", error="").strip())
+
+    assert git_out("rev-parse", "--abbrev-ref", "HEAD") == "work"
+    assert git_out("rev-parse", "HEAD") == head
+    assert (base / "pre.txt").read_text() == "pre"
+    assert (base / "untracked.txt").read_text() == "local"
+
+
+def test_workspace_bundle_roundtrips_symlinked_directory(tmp_path):
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "inner.txt").write_text("inner")
+    os.symlink("real", src / "linked")
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", src))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    assert pauseartifacts.restore_workspace("proj", "run-1", dest, store) is True
+    assert (dest / "linked").is_symlink()
+    assert os.readlink(dest / "linked") == "real"
+    assert (dest / "linked" / "inner.txt").read_text() == "inner"
+
+
+def test_pause_and_resume_preserve_checkpoint_ctx_vars(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    steps = "- {name: w, type: shell, cmd: 'true'}\n- {name: gate, type: shell, cmd: 'true', approval: true}"
+    name = _setup(projects_dir, tmp_path, monkeypatch, steps, name="checkpoint_vars")
+    wanted = {"checkpoint": "c" * 40, "checkpoint_onto": "b" * 40, "checkpoint_source": "s" * 40}
+    real_dispatch = engine._dispatch_step
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def dispatch(ctx, step, emit):
+        if step.get("name") == "w":
+            ctx.update(wanted)
+        seen.append((str(step.get("name")), {k: str(v) for k, v in ctx.items() if k in checkpoint.ENGINE_ONLY_VARS}))
+        return real_dispatch(ctx, step, emit)
+
+    monkeypatch.setattr(engine, "_dispatch_step", dispatch)
+    paused = run_loop(name, "s")
+    assert paused["status"] == "needs_approval"
+    assert not (set(wanted) & set(paused.get("vars") or {}))
+    state = pauseartifacts.load_agent_state(name, paused["id"], store)
+    assert state is not None
+    assert pauseartifacts.checkpoint_vars(state.checkpoints) == wanted
+
+    approve_gate(name, paused["id"])
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+
+    assert resumed["status"] == "pass", _log(runs_dir, name, resumed)
+    gate_ctx = [ctx for step, ctx in seen if step == "gate"]
+    assert gate_ctx == [wanted]
+
+
+def test_pause_record_names_store_and_digests_and_rejects_tampering(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    name = _setup(
+        projects_dir,
+        tmp_path,
+        monkeypatch,
+        "- {name: w, type: shell, cmd: 'echo pre > pre.txt'}\n"
+        "- {name: gate, type: shell, approval: true, cmd: 'test -f pre.txt'}",
+        name="pause_record",
+    )
+    paused = run_loop(name, "s")
+    assert paused["status"] == "needs_approval"
+    workspace = store.get(name, paused["id"], WORKSPACE)
+    agent = store.get(name, paused["id"], AGENT_STATE)
+    assert paused["pause_store"] == store.name.value
+    assert paused["pause_digest"] == hashlib.sha256(workspace).hexdigest()
+    assert paused["agent_state_digest"] == hashlib.sha256(agent).hexdigest()
+    stored = stored_run(paused["id"], name)
+    assert stored["pause_store"] == store.name.value
+    assert stored["pause_digest"] == paused["pause_digest"]
+    assert stored["agent_state_digest"] == paused["agent_state_digest"]
+
+    store.put(name, paused["id"], WORKSPACE, b"tampered")
+    approve_gate(name, paused["id"])
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+
+    assert resumed["status"] == "pass", _log(runs_dir, name, resumed)
+    log = _log(runs_dir, name, resumed)
+    expected = t("engine.pause_artifacts_restore_failed", error=t("pauseartifacts.workspace_digest_mismatch"))
+    assert expected in log
+
+
+def test_restore_helper_uses_recorded_store_and_restored_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setenv(runartifacts.STORE_ENV, StoreName.DIRECTORY.value)
+    monkeypatch.setenv(runartifacts.DIR_ENV, str(tmp_path / "artifacts"))
+    store = runartifacts.configured_store()
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "note.txt").write_text("saved")
+    fields: dict[str, str] = {}
+    assert pauseartifacts.save_pause_artifacts(
+        "proj",
+        "run-1",
+        src,
+        store,
+        agent_state=AgentState(("ses-1",), ("checkpoint=abc", "unknown=x")),
+        fields=fields,
+    )
+    assert fields[pauseartifacts.STORE_FIELD] == store.name.value
+    monkeypatch.setattr(
+        runartifacts, "configured_store", lambda *a, **k: (_ for _ in ()).throw(ArtifactStoreError("configured"))
+    )
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    rn = SimpleNamespace(
+        project="proj",
+        run_id="run-1",
+        base=dest,
+        record=dict(fields),
+        emit=lambda *_: None,
+        agent_sessions=[],
+        worktree=False,
+    )
+
+    assert engine._restore_pause_artifacts(rn) is True  # type: ignore[arg-type]
+    assert (dest / "note.txt").read_text() == "saved"
+    assert rn.agent_sessions == ["ses-1"]
+    assert rn.restored_checkpoints == {"checkpoint": "abc"}
+
+
+def test_artifact_digest_mismatch_is_refused(tmp_path):
+    store = DirectoryStore(tmp_path / "artifacts")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("a")
+    fields: dict[str, str] = {}
+    assert pauseartifacts.save_pause_artifacts(
+        "proj", "run-1", src, store, agent_state=AgentState(("ses-1",)), fields=fields
+    )
+    store.put("proj", "run-1", AGENT_STATE, b"not json")
+    with pytest.raises(ArtifactStoreError, match=re.escape(t("pauseartifacts.agent_state_digest_mismatch"))):
+        pauseartifacts.load_agent_state(
+            "proj", "run-1", store, expected_digest=fields[pauseartifacts.AGENT_DIGEST_FIELD]
+        )
+    store.put("proj", "run-1", WORKSPACE, b"tampered")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(ArtifactStoreError, match=re.escape(t("pauseartifacts.workspace_digest_mismatch"))):
+        pauseartifacts.restore_workspace(
+            "proj", "run-1", dest, store, expected_digest=fields[pauseartifacts.DIGEST_FIELD]
+        )
+    assert not list(dest.iterdir())
+
+
+def _tar_bundle(members: list[tarfile.TarInfo], files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for info in members:
+            tar.addfile(info, io.BytesIO(files[info.name]) if info.name in files else None)
+    meta = json.dumps({"head": "", "branch": ""}).encode()
+    return struct.pack(">I", len(meta)) + meta + struct.pack(">I", 0) + buf.getvalue()
+
+
+def test_workspace_bundle_omits_git_directory(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "tracked.txt").write_text("x")
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    assert pauseartifacts.restore_workspace("proj", "run-1", dest, store) is True
+    assert (dest / "tracked.txt").read_text() == "x"
+    assert not (dest / ".git").exists()
+
+
+def test_restore_skips_dangerous_archive_members(tmp_path):
+    ok = b"ok"
+    members = [
+        tarfile.TarInfo(".git/config"),
+        tarfile.TarInfo("../evil"),
+        tarfile.TarInfo("ok.txt"),
+    ]
+    members[-1].size = len(ok)
+    raw = _tar_bundle(members, {"ok.txt": ok})
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", WORKSPACE, raw)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    assert pauseartifacts.restore_workspace("proj", "run-1", dest, store) is True
+    assert (dest / "ok.txt").read_text() == "ok"
+    assert not (dest / ".git").exists()
+    assert not (tmp_path / "evil").exists()
+
+
+def test_restore_rejects_archive_member_escaping_through_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    data = b"evil"
+    link = tarfile.TarInfo("link")
+    link.type = tarfile.SYMTYPE
+    link.linkname = str(outside)
+    evil = tarfile.TarInfo("link/evil.txt")
+    evil.size = len(data)
+    raw = _tar_bundle([link, evil], {"link/evil.txt": data})
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", WORKSPACE, raw)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    with pytest.raises(ArtifactStoreError, match=re.escape(t("pauseartifacts.workspace_path_escape"))):
+        pauseartifacts.restore_workspace("proj", "run-1", dest, store)
+    assert not (outside / "evil.txt").exists()
+
+
+def test_record_pause_fields_handles_empty_and_store_errors(tmp_path, monkeypatch):
+    from fabrikant import engine_checkpoint
+
+    messages: list[str] = []
+    rn = SimpleNamespace(project="proj", run_id="run-1", record={}, emit=messages.append)
+    store = DirectoryStore(tmp_path / "artifacts")
+    assert engine_checkpoint._record_pause_fields(rn, store, {}) is True  # type: ignore[arg-type]
+
+    def boom(*_a, **_k):
+        raise RuntimeError("record down")
+
+    monkeypatch.setattr(engine_checkpoint, "STORE", SimpleNamespace(update_fields=boom))
+    assert engine_checkpoint._record_pause_fields(rn, store, {pauseartifacts.STORE_FIELD: "directory"}) is False  # type: ignore[arg-type]
+    assert messages == [t("engine.pause_artifacts_failed", error="record down")]
+    assert rn.record == {}
