@@ -13,7 +13,7 @@ import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1195,6 +1195,29 @@ def load_project(name: str) -> dict | None:
         _log_identity_warnings({name: spec})
         return branches.apply_overrides({name: spec})[name]
     return None
+
+
+def spec_var_keys(project: str) -> set[str]:
+    """Top-level ``vars:`` keys of a project's spec — the names fixed when the spec loads, so a run
+    can never override them (:func:`run_var_conflict`).
+
+    Empty set for an unknown or broken project, or a spec without ``vars``."""
+    spec = load_project(project)
+    if not spec:
+        return set()
+    spec_vars = spec.get("vars")
+    return set(spec_vars) if isinstance(spec_vars, dict) else set()
+
+
+def run_var_conflict(project: str, run_vars: Mapping[str, str]) -> str | None:
+    """Name of the first run variable that is also a spec ``vars:`` key, else ``None``.
+
+    ``expand_spec`` substitutes spec vars into every loop when the spec loads, so a run var with
+    the same name would be silently ignored — callers refuse the run instead (no ``--force``)."""
+    if not run_vars:
+        return None
+    spec_vars = spec_var_keys(project)
+    return next((k for k in run_vars if k in spec_vars), None)
 
 
 def load_projects() -> dict[str, dict]:

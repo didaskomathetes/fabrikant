@@ -67,7 +67,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import egress, token_refresh
+from . import egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -136,7 +136,6 @@ DOCKER_GH_TOKEN_FILE = f"{DOCKER_GH_DIR}/token"
 DOCKER_GH_BIN_DIR = f"{DOCKER_GH_DIR}/bin"
 DOCKER_GH_WRAPPER = f"{DOCKER_GH_BIN_DIR}/gh"
 DOCKER_GH_DIR_NAME = "gh"  # under Exchange.tmpdir on the host
-DOCKER_GH_WRAPPER_SCRIPT = token_refresh.gh_wrapper_script(DOCKER_GH_TOKEN_FILE, DOCKER_GH_BIN_DIR)
 # Helper scripts (relative to FABRIKANT_HOME) that specs call by host path, e.g.
 # `{fabrikant_home}/scripts/ci-matrix-pytest.py`; see `SandboxConfig.helper_scripts`.
 HELPER_SCRIPTS_DIR = "scripts"

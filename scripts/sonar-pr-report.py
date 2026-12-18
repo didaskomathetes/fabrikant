@@ -7,7 +7,8 @@ plugin) succeeded: the scan uploads under the main project key tagged with
 `api/issues/search?pullRequest=<n>` returns the issues on the PR's lines only:
 
     sonar-pr-report.py --pr 12 --project-key fabrikant:fabrikant \
-        [--base main] [--coverage coverage.xml] [--lint-dir DIR] [--repo owner/name] [--post]
+        [--base main] [--coverage coverage.xml] [--lint-dir DIR] [--repo owner/name] [--post] \
+        [--no-coverage] [--no-lint]
 
 - The PR's open findings on the changed lines (`api/issues/search` + `pullRequest`):
   total, per severity, the most severe findings, and the most affected areas — each area
@@ -26,7 +27,14 @@ Output: Markdown to stdout, last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates the report as exactly one PR comment or updates the existing one: the
 token's own marker comment, never a foreign one quoting the marker (lookup shared with
 `scripts/sonar-pr-fetch.py`: `scripts/quality_comment.py`; gh CLI, auth as in `scripts/pr-status.py`).
-Env: `SONAR_HOST_URL` (Default http://127.0.0.1:9000), `SONAR_TOKEN`.
+`--no-coverage`/`--no-lint` tell the report that the scan ran no tests / no analyzer stage
+(set by `scripts/sonar-scan.sh` from its own state — never inferred here from files or log
+text): the coverage rows then say "not measured (no test run in this scan)" instead of 0,
+the analyzer line says "not run" instead of 0.
+Env: `SONAR_HOST_URL` (Default http://127.0.0.1:9000) — the API host the scanner and the
+API calls use; `SONAR_PUBLIC_URL` — base of every link in the posted report (a cluster's
+`SONAR_HOST_URL` is a service DNS name no PR reader can open); unset = links from
+`SONAR_HOST_URL` (as before), set to the empty string = no links at all; `SONAR_TOKEN`.
 """
 
 from __future__ import annotations
@@ -67,6 +75,12 @@ MAX_LISTED_ISSUES = 50
 MAX_LISTED_FINDINGS = 10  # truncate the listed findings (areas + the deep link cover the rest)
 MAX_LISTED_AREAS = 10  # most-affected files shown in the areas summary
 MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under the deep link)
+# Shown instead of a number when the scan supplied no coverage report / ran no analyzer stage
+# (sonar-scan.sh passes --no-coverage / --no-lint; a 0 would read as a measured result).
+COVERAGE_NOT_MEASURED = "not measured (no test run in this scan)"
+LINT_NOT_RUN = "not run"
+# Metrics that are coverage readings: 0.0 without a coverage report is an analysis default, not a result.
+COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -156,22 +170,35 @@ class QualityReport:
     findings: FindingsSummary | None = None  # the PR's open findings on the diff (None: not fetched)
     diff_coverage: float | None = None  # percent of the changed, measurable lines
     uncovered: dict[str, list[int]] = field(default_factory=dict)
+    coverage_measured: bool = True  # False: the scan ran no tests → coverage rows say "not measured"
+    lint_run: bool = True  # False: the analyzer stage was off → the analyzer line says "not run"
 
     def render(self) -> str:
         lines = [f"## Quality report PR #{self.pr} (`{self.sha[:7]}`, SonarQube + diff-cover, advisory)", ""]
-        cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
+        if not self.coverage_measured:
+            cov = COVERAGE_NOT_MEASURED
+        else:
+            cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
         lines.append(f"- Coverage of changed lines: **{cov}**")
         for path, nums in sorted(self.uncovered.items()):
             lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
         lines += ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
-        rows = [(METRIC_LABELS.get(m, m), self.measures[m]) for m in METRICS if m in self.measures]
+        rows = [
+            (
+                METRIC_LABELS.get(m, m),
+                # A coverage metric without a coverage report is 0.0 by analysis default — never a result.
+                COVERAGE_NOT_MEASURED if m in COVERAGE_METRICS and not self.coverage_measured else self.measures[m],
+            )
+            for m in METRICS
+            if m in self.measures
+        ]
         lines += [f"| {label} | {value} |" for label, value in rows] or ["| – | – |"]
         if self.findings is not None:
             found = self.findings
             lines += ["", f"### SonarQube findings (PR #{self.pr}, changed lines)", ""]
-            lines.append(
-                f"- Open issues on the diff: **{found.total}** — [issues browser]({found.url}) (project-wide — filter to the PR)"
-            )
+            # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
+            link = f" — [issues browser]({found.url})" if found.url else ""
+            lines.append(f"- Open issues on the diff: **{found.total}**{link} (project-wide — filter to the PR)")
             severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
             if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
                 lines.append(f"- By severity: {severity_line}")
@@ -196,11 +223,14 @@ class QualityReport:
         # The Sonar findings on the diff are the `findings` section above (same data, richer);
         # only the lint/external findings (not in Sonar for unindexed files) get a flat list.
         lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
-        lines.append(f"- {lint_title} on changed lines: **{len(self.lint_issues)}**")
-        for issue in self.lint_issues[:MAX_LISTED_ISSUES]:
-            lines.append(issue.list_item("  "))
-        if len(self.lint_issues) > MAX_LISTED_ISSUES:
-            lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
+        if self.lint_run:
+            lines.append(f"- {lint_title} on changed lines: **{len(self.lint_issues)}**")
+            for issue in self.lint_issues[:MAX_LISTED_ISSUES]:
+                lines.append(issue.list_item("  "))
+            if len(self.lint_issues) > MAX_LISTED_ISSUES:
+                lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
+        else:
+            lines.append(f"- {lint_title} on changed lines: **{LINT_NOT_RUN}**")
         lines += ["", f"{MARKER_PREFIX} sha={self.sha} -->"]
         return "\n".join(lines)
 
@@ -493,7 +523,11 @@ def _git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
-def build_report(args: argparse.Namespace, host: str, token: str) -> QualityReport:
+def build_report(args: argparse.Namespace, host: str, token: str, link_base: str | None = None) -> QualityReport:
+    """QualityReport of the PR. `link_base` is the base of every link in the report
+    (`SONAR_PUBLIC_URL`; None = `host`, an empty string = no links at all). The API calls
+    always use `host`. `--no-coverage`/`--no-lint` (set by sonar-scan.sh from its own state)
+    mark coverage/analyzer results as not measured / not run instead of 0."""
     compare_ref = f"origin/{args.base}"
     changed = parse_changed_lines(_git("diff", "-U0", f"{compare_ref}...HEAD"))
     # diff-cover diffs the workdir against the ref (two-dot); the merge base makes
@@ -505,13 +539,18 @@ def build_report(args: argparse.Namespace, host: str, token: str) -> QualityRepo
     pr_issues = issues_on_changed_lines(
         fetch_issues(host, token, args.project_key, pull_request=args.pr), args.project_key, prefix, changed
     )
+    base = host if link_base is None else link_base
     report.findings = summarize_findings(
-        pr_issues, f"{host.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}"
+        pr_issues,
+        f"{base.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}" if base else "",
     )
-    report.lint_issues = sorted(
-        lint_issues(changed, prefix) + external_issues(args.lint_dir, changed, prefix), key=Issue.sort_key
-    )
-    if args.coverage.is_file():
+    report.lint_run = not getattr(args, "no_lint", False)
+    if report.lint_run:
+        report.lint_issues = sorted(
+            lint_issues(changed, prefix) + external_issues(args.lint_dir, changed, prefix), key=Issue.sort_key
+        )
+    report.coverage_measured = not getattr(args, "no_coverage", False)
+    if report.coverage_measured and args.coverage.is_file():
         report.diff_coverage, report.uncovered = diff_coverage(args.coverage, merge_base)
     return report
 
@@ -531,8 +570,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--repo", default="", help="owner/name (default: gh repo view)")
     ap.add_argument("--post", action="store_true", help="create/update the report as a PR comment")
+    ap.add_argument(
+        "--no-coverage",
+        action="store_true",
+        help="the scan ran no tests (no coverage report) — coverage rows say 'not measured' instead of 0",
+    )
+    ap.add_argument(
+        "--no-lint",
+        action="store_true",
+        help="the analyzer stage did not run — the analyzer line says 'not run' instead of 0",
+    )
     args = ap.parse_args(argv)
-    report = build_report(args, os.environ.get("SONAR_HOST_URL", DEFAULT_HOST), os.environ.get("SONAR_TOKEN", ""))
+    # SONAR_PUBLIC_URL: base of the report's links (unset → the API host, empty → no links at all).
+    public_url = os.environ.get("SONAR_PUBLIC_URL")
+    report = build_report(
+        args,
+        os.environ.get("SONAR_HOST_URL", DEFAULT_HOST),
+        os.environ.get("SONAR_TOKEN", ""),
+        link_base=public_url,
+    )
     body = report.render()
     print(body)
     if args.post:

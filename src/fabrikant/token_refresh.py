@@ -8,12 +8,14 @@ refresher loop. Runtimes subclass :class:`TokenRefresher` and pass the delivery 
 
 from __future__ import annotations
 
+import shlex
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
 TOKEN_REFRESH_S = 60.0  # how often the source token file is checked for a rotated token (only a change is delivered)
 _REFRESH_ERRORS: tuple[type[BaseException], ...] = (OSError, UnicodeError)
+_GH_WRAPPER_GUARD = "FABRIKANT_GH_WRAPPER_ACTIVE"  # env marker: a re-entered wrapper exits 127 instead of looping
 
 
 def describe_error(error: BaseException) -> str:
@@ -24,15 +26,56 @@ def describe_error(error: BaseException) -> str:
 def gh_wrapper_script(token_file: str, bin_dir: str) -> str:
     """The ``gh`` shell wrapper that reads the refreshed token file on every call.
 
-    The runtime puts ``bin_dir`` first in ``PATH``; the wrapper strips it before executing the real
-    ``gh`` and leaves the process environment untouched while the token file does not exist yet."""
+    The wrapper runs inside the sandbox image and resolves the real ``gh`` at runtime: it removes every
+    ``PATH`` entry equal to ``bin_dir`` (so ``command -v gh`` cannot resolve the wrapper itself, even when
+    another directory precedes ``bin_dir``), then execs the result with that stripped ``PATH``. Empty
+    ``PATH`` entries are preserved and globbing is disabled while parsing it. It leaves the token environment
+    untouched while the token file does not exist yet, and an environment marker makes a re-entered wrapper
+    exit 127 with a clear message instead of looping.
+    """
+    token = shlex.quote(token_file)
+    strip_dir = shlex.quote(bin_dir)
+    guard = _GH_WRAPPER_GUARD
+    missing = shlex.quote(f"fabrikant: gh wrapper: no executable gh found in PATH outside {bin_dir}")
     return f"""#!/bin/sh
 # fabrikant: gh with the identity token refreshed in {token_file} (1h installation token).
-tok=$(cat {token_file} 2>/dev/null)
+if [ "${{{guard}:-}}" = "1" ]; then
+  echo "fabrikant: gh wrapper recursion detected ({guard} is already set)" >&2
+  exit 127
+fi
+tok=
+if [ -r {token} ]; then
+  IFS= read -r tok < {token} || :
+fi
 if [ -n "$tok" ]; then GH_TOKEN=$tok; GITHUB_TOKEN=$tok; export GH_TOKEN GITHUB_TOKEN; fi
-PATH=${{PATH#{bin_dir}:}}
+_new_path=
+_sep=
+_rest=$PATH
+_last=
+_noglob=
+case $- in *f*) _noglob=1 ;; esac
+set -f
+while :; do
+  case "$_rest" in
+    *:*) _dir=${{_rest%%:*}}; _rest=${{_rest#*:}} ;;
+    *) _dir=$_rest; _last=1 ;;
+  esac
+  if [ "$_dir" != {strip_dir} ]; then
+    _new_path="${{_new_path}}${{_sep}}$_dir"
+    _sep=:
+  fi
+  if [ -n "$_last" ]; then break; fi
+done
+if [ -z "$_noglob" ]; then set +f; fi
+PATH=$_new_path
 export PATH
-exec gh "$@"
+if ! _gh=$(command -v gh); then
+  echo {missing} >&2
+  exit 127
+fi
+{guard}=1
+export {guard}
+exec "$_gh" "$@"
 """
 
 
