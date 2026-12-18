@@ -1,4 +1,4 @@
-# ADR 0100: Execution mode — the server only enqueues runs when `FABRIKANT_EXECUTION=dispatcher`
+# ADR 0102: Execution mode — the server only enqueues runs when `FABRIKANT_EXECUTION=dispatcher`
 
 Status: Proposed
 

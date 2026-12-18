@@ -198,7 +198,7 @@ credentials. If a GitHub `git fetch` or `git push` fails (no `gh` credential hel
 it once with the developer token as an HTTP Basic header (`x-access-token`), passed through git's environment
 configuration: the token appears neither in the remote URL nor in the process list.
 
-## Execution mode (ADR 0100)
+## Execution mode (ADR 0102)
 
 `FABRIKANT_EXECUTION=inprocess` (the default) keeps execution in the server process. Set
 `FABRIKANT_EXECUTION=dispatcher` to make the server only enqueue run requests (manual runs, triggers,
