@@ -37,6 +37,12 @@ app.kubernetes.io/component: dispatcher
 {{- default (printf "%s-dispatcher" (include "fabrikant.fullname" .)) .Values.dispatcher.serviceAccount.name }}
 {{- end }}
 
+{{/* The run Job's ServiceAccount (#653): the run Job pods run under it and create the execution pods in
+the step namespace (the fabrikant-steps chart binds it there via `executor.serviceAccounts`). */}}
+{{- define "fabrikant.runJobServiceAccountName" -}}
+{{- default (printf "%s-run-job" (include "fabrikant.fullname" .)) .Values.dispatcher.runJobServiceAccount.name }}
+{{- end }}
+
 {{- define "fabrikant.labels" -}}
 {{ include "fabrikant.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}

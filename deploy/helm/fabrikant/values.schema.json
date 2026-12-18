@@ -57,6 +57,10 @@
         "serviceAccount": {
           "type": "object",
           "properties": {"create": {"type": "boolean"}, "name": {"type": "string"}, "annotations": {"type": "object"}}
+        },
+        "runJobServiceAccount": {
+          "type": "object",
+          "properties": {"create": {"type": "boolean"}, "name": {"type": "string"}, "annotations": {"type": "object"}}
         }
       }
     },

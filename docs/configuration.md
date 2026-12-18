@@ -136,6 +136,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT` | `1Gi` | Kubernetes run job: memory limit |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` | — | Kubernetes run job: comma-separated Secret names for `imagePullSecrets` (references only) |
 | `FABRIKANT_K8S_RUN_JOB_SECRET_ENV` | — | Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values) |
+| `FABRIKANT_K8S_RUN_JOB_NAMESPACE` | — | Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`) |
+| `FABRIKANT_K8S_RUN_JOB_ENV` | — | Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod |
+| `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |

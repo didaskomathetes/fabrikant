@@ -495,6 +495,21 @@ def test_default_cluster_comes_from_runtime_api(monkeypatch):
     assert launcher._cluster is fake and seen == [_settings()]
 
 
+def test_default_cluster_uses_the_run_jobs_namespace(monkeypatch):
+    """The run Jobs are created in their own namespace (the run namespace, where the chart's Role lives),
+    which may differ from the step namespace of the execution pods (ADR 0075 §4)."""
+    from fabrikant.k8s import runtime
+
+    fake = FakeCluster()
+    seen = []
+    monkeypatch.setattr(runtime, "runtime_api", lambda settings: seen.append(settings) or cast(Any, fake))
+    launcher = K8sJobLauncher(_settings(run_job_namespace="run-ns"))
+    assert launcher._cluster is fake
+    assert seen == [
+        K8sSettings(namespace="run-ns", installation="inst", run_job_image="img@sha256:1", run_job_namespace="run-ns")
+    ]
+
+
 def test_store_errors_and_foreign_handle_fallback(monkeypatch):
     class _Boom:
         def get_record(self, *args, **kwargs):
