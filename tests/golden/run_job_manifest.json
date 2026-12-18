@@ -1,0 +1,98 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "labels": {
+      "fabrikant.dev/component": "run-orchestrator",
+      "fabrikant.dev/installation": "inst",
+      "fabrikant.dev/run-id": "2026-12-18-l"
+    },
+    "name": "fabrikant-run-2026-12-18-l-46684d59f0"
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "template": {
+      "metadata": {
+        "labels": {
+          "fabrikant.dev/component": "run-orchestrator",
+          "fabrikant.dev/installation": "inst",
+          "fabrikant.dev/run-id": "2026-12-18-l"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "args": [
+              "run-job"
+            ],
+            "command": [
+              "fabrikant"
+            ],
+            "env": [
+              {
+                "name": "FABRIKANT_RUN_REQUEST",
+                "value": "{\"actor\":null,\"attempt\":1,\"chain_key\":\"\",\"dispatch_id\":\"\",\"initial_vars\":{\"issue\":7},\"loop\":\"l\",\"note\":\"\",\"project\":\"p\",\"replay_of\":\"\",\"resume_id\":null,\"retry_of\":\"r0\",\"run_id\":\"2026-12-18-l\",\"spec_snapshot\":\"\",\"trigger\":\"manual\",\"version\":1}"
+              },
+              {
+                "name": "FABRIKANT_DB_URL",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "key": "url",
+                    "name": "db-secret"
+                  }
+                }
+              },
+              {
+                "name": "GITHUB_TOKEN",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "key": "token",
+                    "name": "hosting-secret"
+                  }
+                }
+              }
+            ],
+            "image": "ghcr.io/didaskomathetes/fabrikant@sha256:abc",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "orchestrator",
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "memory": "2Gi"
+              },
+              "requests": {
+                "cpu": "250m",
+                "memory": "512Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              }
+            }
+          }
+        ],
+        "imagePullSecrets": [
+          {
+            "name": "registry-pull"
+          }
+        ],
+        "restartPolicy": "Never",
+        "securityContext": {
+          "fsGroup": 10001,
+          "runAsGroup": 10001,
+          "runAsNonRoot": true,
+          "runAsUser": 10001,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "serviceAccountName": "fabrikant-orchestrator"
+      }
+    },
+    "ttlSecondsAfterFinished": 3600
+  }
+}

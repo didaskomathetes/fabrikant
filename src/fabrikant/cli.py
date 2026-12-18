@@ -57,10 +57,12 @@ from .golden import (
     save_golden,
 )
 from .i18n import t
+from .launcher.inprocess import run_request
 from .logsetup import CLI_DEFAULT_LEVEL, configure_logging
 from .memory import api as memory_api
 from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
+from .runrequest import RUN_REQUEST_ENV, RunRequest
 from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
@@ -309,6 +311,25 @@ def cmd_run(args):
     if rec["status"] == "needs_approval":
         print(_approval_detail(rec.get("approval") or {}))
     sys.exit(0 if rec["status"] == "pass" else 1)
+
+
+def cmd_run_job(_args):
+    """Orchestrator container entrypoint: read the run request from the environment and run it."""
+    raw = os.environ.get(RUN_REQUEST_ENV, "").strip()
+    if not raw:
+        print(t("cli.run_job.missing_request", var=RUN_REQUEST_ENV))
+        sys.exit(1)
+    try:
+        request = RunRequest.from_json(raw)
+    except ValueError as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    try:
+        rec = run_request(request)
+    except Exception as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    print(f"{rec['status'].upper()}  {rec['project']}/{rec['loop']}  ({rec['id']})")
 
 
 def _print_steps(rec: dict) -> None:
@@ -1056,6 +1077,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", default="")
     p.add_argument("--var", action="append", default=[], metavar="K=V", help=t("cli.help.run_var"))
     p.set_defaults(func=cmd_run)
+
+    sub.add_parser("run-job", help=t("cli.help.run_job")).set_defaults(func=cmd_run_job)
 
     p = sub.add_parser("replay", help=t("cli.help.replay"))
     p.add_argument("run_id")
