@@ -60,6 +60,7 @@ from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module 
     STEP_IMAGE_KEY,
 )
 from .spec_expand import expand_spec
+from .spec_yaml import load_yaml
 from .steps import extra_context
 from .steps import registry as step_registry
 from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
@@ -165,7 +166,7 @@ def load_spec_raw(path: Path) -> dict:
     ``insert:`` loops stay un-inlined, and all loop keys (``worktree``,
     ``retry``, ``tier``, …) are preserved."""
     text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(text) if yaml else json.loads(text)
+    data = load_yaml(text) if yaml else json.loads(text)
     if not isinstance(data, dict):
         raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
     return data
@@ -324,7 +325,7 @@ def load_spec(path: Path, *, check_root: bool = True) -> dict:
     ``check_root=False`` skips the host-dependent check whether ``root`` exists
     (CI validates specs whose project folder does not exist there)."""
     text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(text) if yaml else json.loads(text)
+    data = load_yaml(text) if yaml else json.loads(text)
     if not isinstance(data, dict):
         raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
     data = expand_spec(data, path)

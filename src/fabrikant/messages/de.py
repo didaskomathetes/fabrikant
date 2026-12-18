@@ -642,6 +642,7 @@ MESSAGES: dict[str, str] = {
     "spec_expand.insert_after_is_not_a": "{where}: insert.after {v2!r} ist kein Step des Templates",
     "spec_expand.spec_invalid": "Spec ungültig:\n  ",
     "spec_expand.vars_is_a_reserved_runtime": "vars: {k!r} ist eine reservierte Laufzeit-Variable",
+    "spec_yaml.duplicate_key": "Doppelter YAML-Schlüssel {key!r}: zuerst in Zeile {first}, wiederholt in Zeile {line} — der frühere Wert würde stillschweigend verworfen",
     "spec_sources.no_spec_found": "Keine Spec gefunden: {spec}",
     "specs.unknown_available": "{where}: {label} '{value}' unbekannt (verfügbar: {v4})",
     "specs.spec_must_be_a_mapping": "Spec muss ein Mapping sein: {path}",

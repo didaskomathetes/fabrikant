@@ -296,6 +296,9 @@ loops:
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).
 
+Duplicate mapping keys are rejected when a spec, loop template or project file is loaded: the error names the key
+and both line numbers, so a repeated loop name cannot silently drop the earlier definition (with all its steps).
+
 ## Spec sources, `vars` and loop templates (ADR 0047)
 
 **Where specs live** (first hit wins; the same `name:` in two sources is reported as an error by
