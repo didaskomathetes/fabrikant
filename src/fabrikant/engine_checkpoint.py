@@ -146,6 +146,14 @@ def _end_checkpoint(rn: _Run, status: str) -> None:
         _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
 
 
+def _owns_workspace(rn: _Run) -> bool:
+    """Whether the run's workdir belongs to it (its scratch dir or its own worktree).
+
+    A project without ``repo:`` runs directly in its shared root: pausing must not bundle or restore that
+    directory (it is not run-owned and may be large or modified by other work while the run waits)."""
+    return not getattr(rn, "worktree", True) or bool((getattr(rn, "spec", None) or {}).get("repo"))
+
+
 def _save_pause_artifacts(rn: _Run) -> bool:
     """Store the paused run's workspace and agent state in the run-artifact store (ADR 0075, #141); best effort."""
     if rn.base is None:
@@ -155,7 +163,7 @@ def _save_pause_artifacts(rn: _Run) -> bool:
         return pauseartifacts.save_pause_artifacts(
             rn.project,
             rn.run_id,
-            rn.base,
+            rn.base if _owns_workspace(rn) else None,
             store,
             agent_state=runartifacts.AgentState(session_ids=tuple(getattr(rn, "agent_sessions", ()))),
             emit=rn.emit,
@@ -177,10 +185,11 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
         rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
         return False
     restored = False
-    try:
-        restored = pauseartifacts.restore_workspace(rn.project, rn.run_id, rn.base, store)
-    except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
-        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+    if _owns_workspace(rn):
+        try:
+            restored = pauseartifacts.restore_workspace(rn.project, rn.run_id, rn.base, store)
+        except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
+            rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
     state = None
     try:
         state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store)
