@@ -9,6 +9,7 @@ via `monkeypatch.setattr(fabrikant.config, "RUNS_DIR", …)`.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import threading
@@ -408,6 +409,27 @@ def configured_launcher() -> str:
     return os.environ.get(LAUNCHER_ENV, "").strip() or DEFAULT_LAUNCHER
 
 
+DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
+DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
+
+
+def configured_dispatch_poll_interval(environ: Mapping[str, str] | None = None) -> float:
+    """Poll interval in seconds of ``fabrikant dispatch`` (FABRIKANT_DISPATCH_POLL_INTERVAL).
+
+    Empty/unset → :data:`DEFAULT_DISPATCH_POLL_INTERVAL_S`. Anything but a finite positive number raises
+    :class:`ValueError` instead of spinning or silently falling back."""
+    raw = (os.environ if environ is None else environ).get(DISPATCH_POLL_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_DISPATCH_POLL_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(t("config.dispatch_poll_interval_invalid", env=DISPATCH_POLL_INTERVAL_ENV, value=raw))
+    return value
+
+
 # Variables that bind a run to an issue/PR (dedup: one active run per loop + reference).
 DEDUPE_VARS = ("issue_number", "pr_number")
 
@@ -555,6 +577,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`2`",
     ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_DISPATCH_POLL_INTERVAL",
+        _R,
+        "Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval)",
+        "`5`",
+    ),
     EnvVar(
         "FABRIKANT_CHECKPOINT_STORE",
         _R,
