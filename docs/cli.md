@@ -20,6 +20,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `template list` | List all templates (bundled + user dir) with required parameters |
 | `template create <name> [--project <PROJECT>] [--out <OUT>] [--force]` | Scaffold a new spec from a template |
 | `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
+| `run-job` | Run one serialized run request from FABRIKANT_RUN_REQUEST (orchestrator container) |
 | `replay <run_id> [--project <PROJECT>] [--yes]` | Re-execute a finished run with pinned inputs (ADR 0061) |
 | `golden capture <project> <loop> <run_id> [--name <NAME>] [--force]` | Pin a golden from a finished run |
 | `golden show <project> [<name>]` | Show goldens |

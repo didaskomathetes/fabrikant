@@ -15,8 +15,12 @@ from .settings import check_profile
 
 _NAME_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 _NAME_PREFIX = "fab-exec-"
-_NAME_SLUG_MAX = 40  # leaves room for the prefix and the hash within the 63-character limit
+_RUN_JOB_PREFIX = "fabrikant-run-"
+_DNS_NAME_MAX = 63
 _NAME_HASH_LEN = 10
+_LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
+_RUN_LABEL_PREFIX = "run-"
+_RUN_LABEL_HASH_LEN = 16
 _TUPLE_FIELDS = ("cmd", "env_keys", "helper_paths")
 
 
@@ -64,8 +68,27 @@ def session_label(session_id: str) -> str:
     return hashlib.sha256(session_id.encode()).hexdigest()[:32]
 
 
+def _dns_name(prefix: str, value: str) -> str:
+    """DNS-1123 name: readable slug of ``value`` plus a hash, within the 63-character limit."""
+    # Leave room for the prefix, the separator and the hash within the DNS-1123 label limit.
+    slug_max = _DNS_NAME_MAX - len(prefix) - 1 - _NAME_HASH_LEN
+    slug = _NAME_UNSAFE_RE.sub("-", value.lower()).strip("-")[:slug_max].strip("-")
+    digest = hashlib.sha256(value.encode()).hexdigest()[:_NAME_HASH_LEN]
+    return f"{prefix}{slug}-{digest}" if slug else f"{prefix}{digest}"
+
+
 def pod_name(session_id: str) -> str:
     """DNS-1123 pod name, unique per session: readable slug plus a hash."""
-    slug = _NAME_UNSAFE_RE.sub("-", session_id.lower()).strip("-")[:_NAME_SLUG_MAX].strip("-")
-    digest = session_label(session_id)[:_NAME_HASH_LEN]
-    return f"{_NAME_PREFIX}{slug}-{digest}" if slug else f"{_NAME_PREFIX}{digest}"
+    return _dns_name(_NAME_PREFIX, session_id)
+
+
+def job_name(run_id: str) -> str:
+    """DNS-1123 Job name, unique per run."""
+    return _dns_name(_RUN_JOB_PREFIX, run_id)
+
+
+def run_label(run_id: str) -> str:
+    """Label value carrying the run id; unsafe or overlong ids become a stable hash."""
+    if _LABEL_VALUE_RE.match(run_id):
+        return run_id
+    return _RUN_LABEL_PREFIX + hashlib.sha256(run_id.encode()).hexdigest()[:_RUN_LABEL_HASH_LEN]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -27,6 +28,15 @@ GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
 #: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
 CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
+RUN_JOB_IMAGE_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE"
+RUN_JOB_SERVICE_ACCOUNT_VAR = "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT"
+RUN_JOB_TTL_VAR = "FABRIKANT_K8S_RUN_JOB_TTL_SECONDS"
+RUN_JOB_CPU_REQUEST_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_REQUEST"
+RUN_JOB_MEMORY_REQUEST_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_REQUEST"
+RUN_JOB_CPU_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_LIMIT"
+RUN_JOB_MEMORY_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT"
+RUN_JOB_IMAGE_PULL_SECRETS_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS"
+RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -37,6 +47,12 @@ EXECUTION_ENV_PREFIX = "FABRIKANT_EXECUTION_ENV_"
 DEFAULT_STARTUP_TIMEOUT_S = 300  # image pull + scheduling; separate from the step timeout
 DEFAULT_MAX_SECONDS = 6 * 3600  # activeDeadlineSeconds: upper bound if nobody deletes the pod
 DEFAULT_PULL_POLICY = "IfNotPresent"
+DEFAULT_RUN_JOB_SERVICE_ACCOUNT = "default"
+DEFAULT_RUN_JOB_TTL_SECONDS = 24 * 3600
+DEFAULT_RUN_JOB_CPU_REQUEST = "100m"
+DEFAULT_RUN_JOB_MEMORY_REQUEST = "256Mi"
+DEFAULT_RUN_JOB_CPU_LIMIT = "1"
+DEFAULT_RUN_JOB_MEMORY_LIMIT = "1Gi"
 PULL_POLICIES = ("Always", "IfNotPresent", "Never")
 ISOLATION_REQUIRED = "required"
 ISOLATION_OFF = "off"
@@ -61,9 +77,18 @@ def check_profile(profile: str) -> str:
     return profile
 
 
+@dataclass(frozen=True, slots=True)
+class SecretEnvRef:
+    """Reference to one Secret key, mounted as environment variable ``name`` (never a value)."""
+
+    name: str
+    secret: str
+    key: str
+
+
 @dataclass(frozen=True)
 class K8sSettings:
-    """Where and how execution pods are created."""
+    """Where and how execution pods and run Jobs are created."""
 
     namespace: str
     context: str = ""  # kubeconfig context; empty: in-cluster config, else the current context
@@ -77,6 +102,16 @@ class K8sSettings:
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
+    # Run orchestrator Jobs (ADR 0075 stage 3): rendered from configuration, never secret values.
+    run_job_image: str = ""
+    run_job_service_account: str = DEFAULT_RUN_JOB_SERVICE_ACCOUNT
+    run_job_ttl_seconds: int = DEFAULT_RUN_JOB_TTL_SECONDS
+    run_job_cpu_request: str = DEFAULT_RUN_JOB_CPU_REQUEST
+    run_job_memory_request: str = DEFAULT_RUN_JOB_MEMORY_REQUEST
+    run_job_cpu_limit: str = DEFAULT_RUN_JOB_CPU_LIMIT
+    run_job_memory_limit: str = DEFAULT_RUN_JOB_MEMORY_LIMIT
+    run_job_image_pull_secrets: tuple[str, ...] = ()
+    run_job_secret_env: tuple[SecretEnvRef, ...] = ()
 
     @property
     def isolated(self) -> bool:
@@ -110,9 +145,22 @@ class K8sSettings:
         chat_proxy_url = env.get(CHAT_PROXY_URL_VAR, "").strip()
         if chat_proxy_url:
             proxy_address(chat_proxy_url, CHAT_PROXY_URL_VAR)
+        pull_secrets = tuple(
+            item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
+        )
+        secret_env = _secret_env_refs(env.get(RUN_JOB_SECRET_ENV_VAR, "").strip())
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
+            run_job_image=env.get(RUN_JOB_IMAGE_VAR, "").strip(),
+            run_job_service_account=env.get(RUN_JOB_SERVICE_ACCOUNT_VAR, "").strip() or DEFAULT_RUN_JOB_SERVICE_ACCOUNT,
+            run_job_ttl_seconds=_non_negative_int(env, RUN_JOB_TTL_VAR, DEFAULT_RUN_JOB_TTL_SECONDS),
+            run_job_cpu_request=env.get(RUN_JOB_CPU_REQUEST_VAR, "").strip() or DEFAULT_RUN_JOB_CPU_REQUEST,
+            run_job_memory_request=env.get(RUN_JOB_MEMORY_REQUEST_VAR, "").strip() or DEFAULT_RUN_JOB_MEMORY_REQUEST,
+            run_job_cpu_limit=env.get(RUN_JOB_CPU_LIMIT_VAR, "").strip() or DEFAULT_RUN_JOB_CPU_LIMIT,
+            run_job_memory_limit=env.get(RUN_JOB_MEMORY_LIMIT_VAR, "").strip() or DEFAULT_RUN_JOB_MEMORY_LIMIT,
+            run_job_image_pull_secrets=pull_secrets,
+            run_job_secret_env=secret_env,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             proxy_url=proxy_url,
@@ -165,6 +213,14 @@ def _with_ip(url: str) -> str:
 
 
 def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
+    return _int_setting(env, var, default, minimum=1)
+
+
+def _non_negative_int(env: Mapping[str, str], var: str, default: int) -> int:
+    return _int_setting(env, var, default, minimum=0)
+
+
+def _int_setting(env: Mapping[str, str], var: str, default: int, *, minimum: int) -> int:
     raw = env.get(var, "").strip()
     if not raw:
         return default
@@ -172,9 +228,31 @@ def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
         value = int(raw)
     except ValueError:
         raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw)) from None
-    if value <= 0:
+    if value < minimum:
         raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw))
     return value
+
+
+def _secret_env_refs(raw: str) -> tuple[SecretEnvRef, ...]:
+    """Parse ``RUN_JOB_SECRET_ENV_VAR``: JSON list of ``{name, secret, key}`` references."""
+    if not raw:
+        return ()
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_SECRET_ENV_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, list):
+        raise invalid
+    refs: list[SecretEnvRef] = []
+    for item in data:
+        if not isinstance(item, dict) or set(item) != {"name", "secret", "key"}:
+            raise invalid
+        values = (item["name"], item["secret"], item["key"])
+        if not all(isinstance(value, str) and value for value in values):
+            raise invalid
+        refs.append(SecretEnvRef(*values))
+    return tuple(refs)
 
 
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:

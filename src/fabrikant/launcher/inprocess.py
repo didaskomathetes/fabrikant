@@ -179,7 +179,7 @@ class InProcessLauncher:
         # runner: executes a parsed RunRequest and returns the run record (default: engine.run_loop).
         self._pool_factory = pool_factory
         self._pool_or_none = pool_or_none
-        self._runner = runner or _default_runner
+        self._runner = runner or run_request
         self._beside = 0  # priority work running in its own thread (status)
         self._beside_lock = threading.Lock()
         self._system: SystemLane | None = None  # created with the first system-lane submission
@@ -377,7 +377,7 @@ class InProcessLauncher:
         return lane.shutdown(timeout) if lane is not None else True
 
 
-def _default_runner(request: RunRequest) -> dict[str, Any]:
+def run_request(request: RunRequest) -> dict[str, Any]:
     """Execute a serialized run request through the core ``engine.run_loop``.
 
     ``request.spec_snapshot`` is ignored here: the engine builds its own snapshot

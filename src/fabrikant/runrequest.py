@@ -17,6 +17,8 @@ from typing import Any
 from .i18n import t
 
 SCHEMA_VERSION = 1
+#: Environment variable carrying one serialized request to ``fabrikant run-job``.
+RUN_REQUEST_ENV = "FABRIKANT_RUN_REQUEST"
 _REQUIRED = ("version", "project", "loop", "trigger", "run_id", "initial_vars", "attempt")
 _FIELDS = (
     "project",
