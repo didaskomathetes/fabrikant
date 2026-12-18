@@ -473,6 +473,10 @@ def _git_output(root: Path, *args: str) -> str | None:
 
 def worktree_head(root: Path) -> str | None:
     """The worktree's ``HEAD`` commit, or ``None`` outside a git worktree (or on an unborn branch)."""
+    # A path without a `.git` marker (directory or linked-worktree file) in itself or an ancestor is outside
+    # git: skip spawning git, e.g. for scratch workdirs and fake subprocesses in tests.
+    if not any((p / ".git").exists() for p in (root, *root.parents)):
+        return None
     head = _git_output(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     if head is None:
         return None
