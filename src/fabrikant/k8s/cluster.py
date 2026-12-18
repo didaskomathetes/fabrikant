@@ -428,6 +428,17 @@ class Cluster:
         with self._mapped("create job"):
             return self.batch.create_namespaced_job(self.namespace, cast(Any, manifest), _request_timeout=API_TIMEOUT_S)
 
+    def list_jobs(self, label_selector: str) -> list[Any]:
+        """The Job objects matching ``label_selector``.
+
+        Raises:
+            ClusterError: the API refused or failed the request."""
+        with self._mapped("list jobs"):
+            response = self.batch.list_namespaced_job(
+                self.namespace, label_selector=label_selector, _request_timeout=API_TIMEOUT_S
+            )
+        return list(getattr(response, "items", None) or [])
+
     def read_job(self, name: str) -> Any:
         """The Job object ``name``.
 
