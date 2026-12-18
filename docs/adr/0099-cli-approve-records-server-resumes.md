@@ -1,6 +1,6 @@
 # ADR 0099: `fabrikant approve|reject` records the decision; the server resumes the run
 
-Status: Accepted (2026-12-17: implemented in #612; proposed 2026-12-17)
+Status: Accepted (2026-12-17: implemented in #612; proposed 2026-12-17); amendment proposed 2026-12-18 by ADR 0102 (pending the maintainer's decision: in `dispatcher` execution mode the dispatcher, not the server's resume worker, executes approved resumes)
 
 ## Context
 
@@ -60,3 +60,9 @@ Approving a gate is a decision, not a place to execute the run:
   CLI's waker ends rejected gates in place and defers resume wakes to the server's
   periodic requeue (2). The rejection rule of ADR 0078 is unchanged: a rejected gate
   ends the run `rejected` at once, in every process.
+
+*Amendment proposed 2026-12-18 by ADR 0102, pending the maintainer's decision:* in
+`FABRIKANT_EXECUTION=dispatcher` mode the server only marks the approved resume
+(`approval_queued`) and the dispatcher, not the server's resume worker, claims and
+executes it; the server's resume worker executes runs only in the default `inprocess`
+mode. The rest of this ADR is unchanged.

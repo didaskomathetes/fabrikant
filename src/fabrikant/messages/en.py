@@ -971,6 +971,7 @@ MESSAGES: dict[str, str] = {
     "server.sandbox_runtime_problem": "[fabrikant] sandbox runtime {name}: {problem}",
     "launcher.registry.unknown_substrate": "run launcher: unknown substrate '{name}' (available: {available})",
     "config.dispatch_poll_interval_invalid": "Invalid {env}={value!r}: expected a finite positive number of seconds",
+    "config.execution_invalid": "Invalid {env}={value!r}: expected `inprocess` or `dispatcher`",
     "dispatch.book_failure_failed": "dispatcher: could not book the failure of {run_id}: {error}",
     "dispatch.run_failed_no_record": "dispatcher: run {run_id} failed without an error record",
     "dispatch.run_outcome_missing": "dispatcher: run {run_id} returned no outcome",

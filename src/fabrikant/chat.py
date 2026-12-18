@@ -202,6 +202,19 @@ def _start_resume_worker(project: str, run: dict) -> bool:
     if a worker for the run already exists or the thread start
     fails."""
     run_id = run["id"]
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: only mark the approval as queued in the store; `fabrikant dispatch` resumes it.
+        current = get_run(run_id, project)
+        if not current or current.get("status") != "needs_approval":
+            return False
+        if not current.get("approval_queued"):
+            current = STORE.mark_approval_queued(
+                project, run_id, current, run.get("approved_by") or current.get("approved_by")
+            )
+        run["approval_queued"] = current.get("approval_queued")
+        if current.get("approved_by") is not None:
+            run["approved_by"] = current.get("approved_by")
+        return True
     with _resume_guard:
         if run_id in _resume_workers:
             return False
