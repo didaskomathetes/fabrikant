@@ -76,7 +76,7 @@ class LlmCliError(StepFailure, RuntimeError):
 
 
 #: Environment variable that carries the chat token into the container (never an argument).
-MCP_TOKEN_ENV = "FABRIKANT_CHAT_MCP_TOKEN"  # nosec B105 # subcommand name, not a password
+MCP_TOKEN_ENV = "FABRIKANT_CHAT_MCP_TOKEN"  # nosec B105 # env-var name that carries the token, not a secret
 #: The MCP server's name in the CLIs' configuration (claude's tool names become ``mcp__fabrikant__<tool>``).
 MCP_SERVER_NAME = "fabrikant"
 #: Where the configuration is written in the container: its HOME, a tmpfs (``sandbox.SANDBOX_ENV_OVERRIDES``).
