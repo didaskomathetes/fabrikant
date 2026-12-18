@@ -156,7 +156,7 @@ class AsgiBridge:
                 "query_string": b"",
                 "root_path": "",
                 "headers": headers,
-                "client": ("127.0.0.1", 0),
+                "client": ("127.0.0.1", 0),  # NOSONAR # synthetic loopback client address
                 "server": ("fabrikant", 0),
             }
             await self.app(asgi_scope, receive, send)

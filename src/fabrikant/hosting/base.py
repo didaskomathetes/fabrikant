@@ -298,7 +298,7 @@ def repo_host(ref: str | None) -> str | None:
     if not ref:
         return None
     ref = ref.strip()
-    if ref.startswith(("http://", "https://")):
+    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
         return urlsplit(ref).netloc.lower() or None
     if ref.startswith("git@"):
         return ref.partition("@")[2].partition(":")[0].lower() or None

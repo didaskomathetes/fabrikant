@@ -278,7 +278,7 @@ class EgressConfig:
 
 def proxy_url(profile: ProxyProfile) -> str:
     """`HTTP(S)_PROXY` for the containers of ``profile``: its proxy container in its sandbox network."""
-    return f"http://{profile.container}:{PROXY_PORT_IN_CONTAINER}"
+    return f"http://{profile.container}:{PROXY_PORT_IN_CONTAINER}"  # NOSONAR # sandbox-local proxy URL, not clear-text internet traffic
 
 
 def agent_proxy_url() -> str:
@@ -636,7 +636,7 @@ def start(cfg: EgressConfig) -> str:
         cfg.profile.egress_net,
         *hosts,
         "-p",
-        f"127.0.0.1:{cfg.port}:{PROXY_PORT_IN_CONTAINER}",
+        f"127.0.0.1:{cfg.port}:{PROXY_PORT_IN_CONTAINER}",  # NOSONAR # publishes proxy port on loopback
         "-v",
         f"{conf}:{CONF_PATH}:ro",
         "-v",
@@ -658,7 +658,7 @@ def start(cfg: EgressConfig) -> str:
 
 def _port_open(port: int) -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1):
+        with socket.create_connection(("127.0.0.1", port), timeout=1):  # NOSONAR # loopback readiness probe
             return True
     except OSError:
         return False

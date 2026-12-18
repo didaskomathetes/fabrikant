@@ -913,6 +913,12 @@ def test_stale_runs_does_not_reap_young_run_without_a_store_lease_row(runs_dir):
     assert stored_run("r1", "p")["status"] == "running"
 
 
+def test_stale_runs_skips_malformed_started_timestamp(runs_dir):
+    put_run("p", {"id": "bad", "project": "p", "loop": "l", "status": "running", "started": "not-a-timestamp"})
+    _FakeSched()._check_stale_runs()
+    assert stored_run("bad", "p")["status"] == "running"
+
+
 def test_stale_runs_does_not_reap_live_foreign_run(runs_dir):
     """ADR 0099: a fresh shared store lease held by another owner keeps the young run alive."""
     started = datetime.now(UTC).isoformat()

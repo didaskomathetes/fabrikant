@@ -116,6 +116,11 @@ projectName = "Fabrikant"
 projectVersion = "0.3.0"
 sources = "src,scripts,deploy,.github,Dockerfile,compose.yaml"
 test = "tests"
+# SonarQube issue exclusion (issue #757): python:S5332 (clear-text http://) does not apply to the Kubernetes
+# runtime package — its proxy/service URLs are in-cluster HTTP endpoints (the pods have no DNS/TLS for them).
+"issue.ignore.multicriteria" = "inClusterHttp"
+"issue.ignore.multicriteria.inClusterHttp.ruleKey" = "python:S5332"
+"issue.ignore.multicriteria.inClusterHttp.resourceKey" = "src/fabrikant/k8s/**"
 
 # Coverage: the test run measures the package only (--cov=src). Files the tests do not
 # measure (helper scripts, charts, workflows) would count as 0 % — keep them out.

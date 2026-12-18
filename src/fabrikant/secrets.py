@@ -100,7 +100,7 @@ def _cached_secrets() -> list[str]:
                     m = re.match(r'^\s*([A-Z0-9_]+)=["\']?([^"\']+)', line)
                     if m:
                         _extra_secrets_cache.extend(_secret_values(m.group(1), m.group(2).strip()))
-            except Exception:
+            except Exception:  # nosec B110 # best-effort: optional failure ignored
                 pass
     vals.extend(_extra_secrets_cache)
     vals.extend(_runtime_secrets)
@@ -390,7 +390,7 @@ def is_secret_key(key: object) -> bool:
 
 
 #: The one container key of token counts (``tokens: {input, output, cache_read, ...}``, per model call).
-_TOKEN_COUNTS_KEY = "tokens"
+_TOKEN_COUNTS_KEY = "tokens"  # nosec B105 # dict key, not a secret
 
 
 def _is_token_counts(key: object, value: Any) -> bool:

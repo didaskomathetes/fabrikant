@@ -43,7 +43,8 @@ TRAIL_ARCHIVE_PLANNED = ("s3",)
 
 def fabrikant_url() -> str:
     """Base URL of the running fabrikant API (the dispatcher starts runs via it)."""
-    return os.environ.get(FABRIKANT_URL_ENV, f"http://127.0.0.1:{config.DEFAULT_PORT}").rstrip("/")
+    default_url = f"http://127.0.0.1:{config.DEFAULT_PORT}"  # NOSONAR # loopback default server URL
+    return os.environ.get(FABRIKANT_URL_ENV, default_url).rstrip("/")
 
 
 @dataclass(frozen=True)
@@ -213,7 +214,7 @@ def _agent(name: str, role: AgentRole, identity: str, prompt: str, timeout: int)
         "type": "agent",
         **role.step_fields(),
         "github_identity": identity,
-        "allow_agent_token": True,  # 0.3.0: the agent step is the GitHub-calling step; cannot be split
+        "allow_agent_token": True,  # 0.3.0: the agent step is the GitHub-calling step; cannot be split  # nosec B105 # spec field name, not a secret
         "prompt_file": prompt,
         "timeout": timeout,
         "gate": False,
