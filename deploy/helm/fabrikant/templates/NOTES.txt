@@ -21,6 +21,10 @@ Database: the external PostgreSQL from Secret {{ .Values.database.existingSecret
 Dispatcher: deploy/{{ include "fabrikant.fullname" . }}-dispatcher claims queued runs and starts them (the server
 only enqueues them). It has no Service and no inbound traffic; its Role in this namespace lets it create, watch and
 delete the run Jobs and read pods, nothing else (#653).
+{{- if .Values.sandbox.kubernetes.enabled }}
+With the Kubernetes sandbox runtime the runs start as run Jobs (FABRIKANT_LAUNCHER=k8s-job) in this namespace, under
+the run Job account — bind it in the step namespace below.
+{{- end }}
 {{- end }}
 {{ if .Values.sandbox.kubernetes.enabled }}
 Agents and sandboxed shell steps run in pods in namespace {{ .Values.sandbox.kubernetes.namespace }}. Install the step

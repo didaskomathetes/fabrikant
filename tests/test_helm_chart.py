@@ -481,8 +481,77 @@ def test_run_job_secret_env_references_the_external_database(needs_helm):
     ]
 
 
+def test_run_jobs_are_created_in_the_release_namespace(needs_helm):
+    """#653 review: the dispatcher's Role — and so the run Jobs — live in the release namespace, whatever
+    the step namespace of the execution pods is (FABRIKANT_K8S_RUN_JOB_NAMESPACE)."""
+    objects = _render_all("--namespace", "run-ns", "--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_NAMESPACE"] == "run-ns"
+
+
+def test_dispatcher_launches_runs_as_jobs_with_the_kubernetes_runtime(needs_helm):
+    """#653 review: with the Kubernetes sandbox runtime the dispatcher starts the runs as run Jobs
+    (FABRIKANT_LAUNCHER=k8s-job) — the run Job pods create the execution pods under their own
+    ServiceAccount, which the step namespace binds; the dispatcher's account may not."""
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert "FABRIKANT_LAUNCHER" not in _env_of(container)  # no sandbox runtime: the runs run in the dispatcher
+    objects = _render_all("--set", "dispatcher.enabled=true," + K8S)
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_LAUNCHER"] == "k8s-job"
+
+
+def test_run_job_image_defaults_to_the_chart_image(needs_helm):
+    """The orchestrator is `fabrikant run-job`: the run Jobs run the chart's own image, unless the operator
+    names another one via `env.FABRIKANT_K8S_RUN_JOB_IMAGE`."""
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_IMAGE"] == container["image"]
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true",
+        "--set-string",
+        "env.FABRIKANT_K8S_RUN_JOB_IMAGE=registry.example/runner@sha256:9",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_IMAGE"] == "registry.example/runner@sha256:9"
+
+
+@pytest.mark.parametrize(("ca", "ca_env"), [("", None), ("db-ca", {"secret": "db-ca", "key": "ca.crt"})])
+def test_run_job_pods_verify_an_external_database(needs_helm, ca: str, ca_env):
+    """The run Job pods reach the same external database as the dispatcher: the chart hands them the TLS
+    settings it gives the dispatcher (FABRIKANT_K8S_RUN_JOB_ENV), and the CA Secret's reference
+    (FABRIKANT_K8S_RUN_JOB_CA) when there is one — the manifest mounts it into the pod."""
+    objects = _render_all(
+        "--set",
+        f"dispatcher.enabled=true,postgresql.enabled=false,database.existingSecret=db,database.tls.caSecret={ca}",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [
+        {"name": "PGSSLMODE", "value": "verify-full"},
+        {"name": "PGSSLROOTCERT", "value": "/etc/fabrikant/db-ca/ca.crt" if ca else "system"},
+    ]
+    assert json.loads(env.get("FABRIKANT_K8S_RUN_JOB_CA", "null")) == ca_env
+
+
+def test_run_job_ca_follows_the_configured_key(needs_helm):
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true,postgresql.enabled=false,database.existingSecret=db,"
+        "database.tls.caSecret=db-ca,database.tls.caKey=server-ca.pem",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_CA"]) == {"secret": "db-ca", "key": "server-ca.pem"}
+
+
 def test_run_job_settings_are_set_by_the_chart(needs_helm):
-    for name in ("FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT", "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"):
+    for name in (
+        "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT",
+        "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
+        "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+    ):
         result = _helm(
             "template", "fabrikant", str(CHART), "--set", "dispatcher.enabled=true", "--set-string", f"env.{name}=x"
         )

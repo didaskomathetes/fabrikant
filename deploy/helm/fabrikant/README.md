@@ -173,10 +173,16 @@ runtime settings (`sandbox.kubernetes.*`) go to the dispatcher instead, so the r
 sandboxed. The dispatcher has its own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no
 container ports**, and a NetworkPolicy that denies all ingress — nothing connects to it. Its RBAC (#653) is a
 namespace Role in the run namespace — create, get, watch and delete the run Jobs, read pods, nothing else:
-no ClusterRole and no Secrets (the run Job pods carry the database URL as a pod `secretKeyRef`). The run Job
-pods run under their own ServiceAccount (`dispatcher.runJobServiceAccount.*`) and create the execution pods
-in the step namespace — bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. The data
-volume is ReadWriteOnce, so the server and dispatcher pods must land on one node.
+no ClusterRole and no Secrets (the run Job pods carry the database URL as a pod `secretKeyRef`). With the
+Kubernetes sandbox runtime the dispatcher starts the runs as run Jobs (`FABRIKANT_LAUNCHER=k8s-job`): the run
+Jobs are created in the release namespace (where the Role lives) and run the chart's own image — override it
+with `env.FABRIKANT_K8S_RUN_JOB_IMAGE` if you keep the orchestrator elsewhere, and name the pull Secrets of
+a private registry with `env.FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` (the run Job pods do not inherit the
+chart's `imagePullSecrets`). Their pods run under their own
+ServiceAccount (`dispatcher.runJobServiceAccount.*`) and create the execution pods in the step namespace —
+bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
+verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
+data volume is ReadWriteOnce, so the server and dispatcher pods must land on one node.
 
 ## Local k3d cluster
 
