@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -38,6 +39,8 @@ ADR_DIR = "docs/adr"
 DEFAULT_BASE = "origin/main"
 DEFAULT_REPO = "didaskomathetes/fabrikant"
 PR_LIMIT = 200  # open PRs whose files are read
+DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
+SUBPROCESS_TIMEOUT_ENV = "CHECK_ADR_NUMBERS_TIMEOUT_S"
 # Runtime data/environments: `fix` never writes there (run transcripts remain history).
 SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", "runs", "state"})
 ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
@@ -45,8 +48,24 @@ HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 NUMBER_WIDTH = 4
 
 
+def subprocess_timeout() -> float:
+    """Subprocess timeout in seconds, overridable via `SUBPROCESS_TIMEOUT_ENV`.
+
+    Invalid or non-positive values fall back to `DEFAULT_SUBPROCESS_TIMEOUT_S`."""
+    raw = os.getenv(SUBPROCESS_TIMEOUT_ENV)
+    if raw is None:
+        return DEFAULT_SUBPROCESS_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SUBPROCESS_TIMEOUT_S
+    return value if value > 0 else DEFAULT_SUBPROCESS_TIMEOUT_S
+
+
 def _git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True, timeout=subprocess_timeout()
+    ).stdout
 
 
 def adr_number(path: str) -> int | None:
@@ -123,7 +142,9 @@ def _gh_open_prs(repo: str) -> list[dict]:
         "--json",
         "headRefName,files",
     ]
-    return json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)
+    return json.loads(
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=subprocess_timeout()).stdout
+    )
 
 
 def pr_numbers(repo: str) -> set[int]:
@@ -133,7 +154,7 @@ def pr_numbers(repo: str) -> set[int]:
     Without `gh`/network: warning on stderr, empty set (then only the base counts)."""
     try:
         prs = _gh_open_prs(repo)
-    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as e:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         print(f"Warning: open PRs not readable ({e}) — only the base counts", file=sys.stderr)
         return set()
     adr_dir = _git("rev-parse", "--show-prefix").strip() + ADR_DIR
