@@ -399,13 +399,13 @@ class GatewayService:
         def memory_proposed_in_run() -> dict[str, Any]:
             return run(_UNTRUSTED_TOOL, {})
 
-        for fn, name, key in (
-            (memory_list, "memory_list", "tool_list"),
-            (memory_get, "memory_get", "tool_get"),
-            (memory_search, "memory_search", "tool_search"),
-            (memory_proposed_in_run, _UNTRUSTED_TOOL, "tool_proposed"),
+        for fn, name, description in (
+            (memory_list, "memory_list", t("memory_gateway_service.tool_list")),
+            (memory_get, "memory_get", t("memory_gateway_service.tool_get")),
+            (memory_search, "memory_search", t("memory_gateway_service.tool_search")),
+            (memory_proposed_in_run, _UNTRUSTED_TOOL, t("memory_gateway_service.tool_proposed")),
         ):
-            server.add_tool(fn, name=name, description=t(f"memory_gateway_service.{key}"))
+            server.add_tool(fn, name=name, description=description)
         return server
 
 
