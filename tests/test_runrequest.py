@@ -29,6 +29,7 @@ def _request(**overrides) -> RunRequest:
         "note": "n",
         "actor": "ann",
         "resume_id": "r0",
+        "dispatch_id": "d1",
         "chain_key": "k",
     }
     data.update(overrides)
@@ -76,6 +77,7 @@ def test_defaults_and_optional_fields_omitted_in_input():
         (lambda d: d.update(initial_vars=[]), "invalid field 'initial_vars'"),
         (lambda d: d.update(retry_of=1), "invalid field 'retry_of'"),
         (lambda d: d.update(actor=1), "invalid field 'actor'"),
+        (lambda d: d.update(dispatch_id=1), "invalid field 'dispatch_id'"),
     ],
 )
 def test_rejects_invalid_serialized_requests(mutate, match):
@@ -115,8 +117,18 @@ def test_rejects_non_dict_initial_vars_at_construction():
         ({"chain_key": 1}, "invalid field 'chain_key'"),
         ({"actor": 1}, "invalid field 'actor'"),
         ({"resume_id": 1}, "invalid field 'resume_id'"),
+        ({"dispatch_id": 1}, "invalid field 'dispatch_id'"),
     ],
 )
 def test_rejects_invalid_request_at_construction(overrides, match):
     with pytest.raises(ValueError, match=match):
         _request(**overrides)
+
+
+def test_resume_without_dispatch_id_gets_a_unique_token():
+    first = _request(dispatch_id="")
+    second = _request(dispatch_id="")
+    assert first.dispatch_id
+    assert second.dispatch_id
+    assert first.dispatch_id != second.dispatch_id
+    assert RunRequest.from_json(first.to_json()) == first
