@@ -62,7 +62,7 @@ class AgentBackend(Protocol):
         ...
 
     def poll(self, session_id: str, directory: str) -> dict:
-        """→ {status, text, tokens, cost, tools} (idempotent, tick-orientiert)."""
+        """→ {status, text, tokens, cost, tools} (idempotent, tick-oriented)."""
         ...
 
     def transcript(self, session_id: str, directory: str) -> list[dict]:

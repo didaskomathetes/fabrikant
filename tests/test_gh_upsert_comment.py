@@ -1,4 +1,4 @@
-"""scripts/gh-upsert-comment.sh: ein Kommentar pro Marker (Update statt Spam), Token der richtigen App."""
+"""scripts/gh-upsert-comment.sh: one comment per marker (update instead of spam), token of the right app."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ def _run(
     args: list[str] | None = None,
     user_login: str = "",
 ):
-    """`gh`-Stub: protokolliert Aufrufe + GH_TOKEN; die Kommentar-Liste liefert `existing_id`,
-    `api user` den Login (leer = App-Token, /user verboten)."""
+    """`gh` stub: logs calls + GH_TOKEN; the comment list yields `existing_id`,
+    `api user` the login (empty = app token, /user forbidden)."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
     log = tmp_path / "gh.log"
@@ -53,10 +53,10 @@ def _run(
 def test_creates_comment_as_reviewer_when_none_exists(tmp_path):
     p, log = _run(tmp_path)
     assert p.returncode == 0, p.stderr
-    # Reviewer-App, nicht das Builder-Token; neuer Kommentar statt Update.
+    # Reviewer app, not the builder token; new comment instead of an update.
     assert "token=reviewer args=api repos/o/r/issues/7/comments -f body=" in log
     assert "PATCH" not in log
-    assert f"body={MARKER}\n### Gate" in log  # Marker vorangestellt
+    assert f"body={MARKER}\n### Gate" in log  # marker prepended
 
 
 def test_updates_existing_bot_comment(tmp_path):
@@ -68,9 +68,9 @@ def test_updates_existing_bot_comment(tmp_path):
 @pytest.mark.parametrize(
     ("env_file", "args"),
     [
-        ("/nonexistent/github.env", None),  # Token-Datei fehlt
-        (None, ["o/r", "abc", MARKER, "/dev/null"]),  # keine PR-Nummer
-        (None, ["o/r", "7"]),  # Aufruf unvollständig
+        ("/nonexistent/github.env", None),  # token file missing
+        (None, ["o/r", "abc", MARKER, "/dev/null"]),  # no PR number
+        (None, ["o/r", "7"]),  # incomplete call
     ],
 )
 def test_config_errors_exit_78_without_api_calls(tmp_path, env_file, args):
@@ -82,12 +82,12 @@ def test_config_errors_exit_78_without_api_calls(tmp_path, env_file, args):
 @pytest.mark.parametrize(
     ("user_login", "expected_filter"),
     [
-        ("octocat", '.user.login == "octocat"'),  # PAT: nur eigene Kommentare, auch ohne Bot-Typ
+        ("octocat", '.user.login == "octocat"'),  # PAT: only own comments, also without bot type
         # App login given as `<name>`, `<name>[bot]` or `app/<name>`: REST reports `<name>[bot]`.
         ("fabrikant-reviewer", '.user.login == "fabrikant-reviewer[bot]"'),
         ("fabrikant-reviewer[bot]", '.user.login == "fabrikant-reviewer[bot]"'),
         ("app/fabrikant-reviewer", '.user.login == "fabrikant-reviewer[bot]"'),
-        ("", '.user.type == "Bot"'),  # App-Token: /user verboten → Bot-Kommentare
+        ("", '.user.type == "Bot"'),  # app token: /user forbidden → bot comments
     ],
 )
 def test_only_own_comments_are_updated(tmp_path, user_login, expected_filter):

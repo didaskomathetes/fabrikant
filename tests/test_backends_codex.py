@@ -1,8 +1,8 @@
-"""Backends: codex (OpenAI Codex CLI, One-Shot `codex exec`).
+"""Backends: codex (OpenAI Codex CLI, one-shot `codex exec`).
 
-Die One-Shot-Mechanik (Popen/poll/cancel) lebt in `fabrikant.backends._oneshot`
-— die Fakes patchen daher `subprocess.Popen` / `os.killpg` dort. Buffers sind
-Bytes (die Base schreibt `prompt.encode()` und dekodiert stdout/stderr).
+The one-shot mechanics (Popen/poll/cancel) live in `fabrikant.backends._oneshot`
+— the fakes therefore patch `subprocess.Popen` / `os.killpg` there. Buffers are
+bytes (the base writes `prompt.encode()` and decodes stdout/stderr).
 """
 
 import io
@@ -18,9 +18,9 @@ _FAKE_EXIT_TIMEOUT_S = 2.0
 
 
 class FakeStdin:
-    """Bytes-Buffer; close() markiert closed, flush() nach close → ValueError.
+    """Bytes buffer; close() marks closed, flush() after close → ValueError.
 
-    Modelliert `subprocess.Popen.communicate()` (flush des stdin-Streams)."""
+    Models `subprocess.Popen.communicate()` (flush of the stdin stream)."""
 
     def __init__(self):
         self.buf = io.BytesIO()
@@ -51,7 +51,7 @@ class FakePopen:
         self.stdout_buf = io.BytesIO(b"done-output")
         self.stderr_buf = io.BytesIO(b"")
         self.stdin = FakeStdin()
-        self.stdin_buf = self.stdin  # stabiler Zugriff, auch nach send_prompt (stdin→None)
+        self.stdin_buf = self.stdin  # stable access, even after send_prompt (stdin→None)
 
     def poll(self):
         return self.returncode
@@ -60,8 +60,8 @@ class FakePopen:
         if self.stdin is not None:
             self.stdin.flush()
             self.stdin.close()
-        # Wie echtes Popen: blockiert bis Prozessende (EOF) — der Drain-Thread
-        # der Base ruft communicate() schon beim Spawn.
+        # Like real Popen: blocks until the process ends (EOF) — the base's drain
+        # thread already calls communicate() at spawn.
         deadline = time.monotonic() + _FAKE_EXIT_TIMEOUT_S
         while self.returncode is None and time.monotonic() < deadline:
             time.sleep(0.005)
@@ -69,7 +69,7 @@ class FakePopen:
 
 
 def _mk(tmp_path, monkeypatch):
-    """codex-CLI-Stub auf PATH + FakePopen (via _oneshot); → (backend, popen-calls)."""
+    """codex CLI stub on PATH + FakePopen (via _oneshot); → (backend, popen calls)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     exe = bin_dir / "codex"
@@ -102,7 +102,7 @@ def test_send_prompt_flags_and_stdin(tmp_path, monkeypatch):
     assert p.cmd[:5] == ["codex", "exec", "--json", "--sandbox", "workspace-write"]
     assert "--model" not in p.cmd
     assert p.stdin_buf.getvalue() == b"do the thing"
-    assert p.stdin is None  # send_prompt schließt stdin und setzt es auf None
+    assert p.stdin is None  # send_prompt closes stdin and sets it to None
     assert p.kw.get("cwd") == "/wd"
     assert p.kw.get("start_new_session") is True
 
@@ -148,7 +148,7 @@ def test_poll_failed_captures_stderr(tmp_path, monkeypatch):
     be, calls = _mk(tmp_path, monkeypatch)
     sid = be.create_task("/wd", "t")
     be.send_prompt(sid, "p", "/wd")
-    calls[0].stderr_buf = io.BytesIO(b"boom: auth required")  # Output vor Exit (wie real)
+    calls[0].stderr_buf = io.BytesIO(b"boom: auth required")  # output before exit (like the real thing)
     calls[0].returncode = 1
     r = be.poll(sid, "/wd")
     assert r["status"] == "failed"
@@ -205,14 +205,17 @@ def test_cancel_after_exit_is_noop(tmp_path, monkeypatch):
 
 def test_cancel_unknown_session_is_noop(tmp_path, monkeypatch):
     be, _ = _mk(tmp_path, monkeypatch)
-    be.cancel("codex-unknown", "/wd")  # kein Raise
+    be.cancel("codex-unknown", "/wd")  # no raise
 
 
 def test_dispatch_agent_step_codex(tmp_path, monkeypatch):
+    from fabrikant.steps import agent as agent_step
     from fabrikant.steps.agent import _step_agent
 
     _mk(tmp_path, monkeypatch)
-    monkeypatch.setattr(FakePopen, "initial_returncode", 0)  # Prozess ist sofort fertig
+    # Popen is faked for the backend; the memory exchange's git call (ADR 0095) is not what this test drives.
+    monkeypatch.setattr(agent_step, "_memory_offered", lambda ctx, step: False)
+    monkeypatch.setattr(FakePopen, "initial_returncode", 0)  # process is finished immediately
     ctx = {"project": "p", "run_id": "r1", "workdir": str(tmp_path)}
     step = {"name": "a", "prompt": "p", "backend": "codex"}
     res = _step_agent(ctx, step, lambda _m: None)
@@ -237,7 +240,7 @@ _JSONL = "\n".join(
 
 
 def test_parse_takes_cumulative_usage_of_last_turn_and_last_agent_message():
-    """turn.completed trägt die Thread-Summe — Addieren würde frühere Turns doppelt zählen."""
+    """turn.completed carries the thread total — adding would double-count earlier turns."""
     r = CodexBackend()._parse(_JSONL, "", 0)
     assert r["status"] == "done" and r["text"] == "final answer"
     assert r["tokens"] == {"input": 150, "output": 10, "cache_read": 40, "cache_write": 20}

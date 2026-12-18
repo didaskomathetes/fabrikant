@@ -131,3 +131,7 @@ not of runs.
    automatically. To be clarified, together with the cancel function (which does not exist today): a separate
    run status `canceled` in the state machine (ADR 0034) with the consequences: no
    `run_failed` alert, no auto-retry, counted as "had a run" for reconcile (ADR 0014).
+
+   *Amendment proposed by ADR 0098 (pending the maintainer's decision):* a new terminal run
+   status `canceled` (ADR 0034) answers this point — a human abort is no failure, carries no
+   failure class, never alerts and is never retried.

@@ -89,7 +89,7 @@ def parse_changed_lines(diff: str) -> dict[str, set[int]]:
     return changed
 
 
-# ---------------------------------------------------------------- Modell
+# ---------------------------------------------------------------- Model
 @dataclass(frozen=True)
 class Issue:
     """Sonar issue on a changed line (path relative to the repo root)."""

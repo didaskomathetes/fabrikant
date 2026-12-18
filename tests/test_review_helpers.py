@@ -1,4 +1,4 @@
-"""Gemeinsame Helfer der Review-Steps ``review`` und ``pr_review`` (Issue #218)."""
+"""Shared helpers of the ``review`` and ``pr_review`` steps (issue #218)."""
 
 from __future__ import annotations
 
@@ -80,48 +80,48 @@ def test_review_field_without_summary():
 
 
 def test_review_field_carries_acceptance():
-    """ADR 0013: AC-Verifikation (auch `unverifiable`) landet im Run-Record."""
+    """ADR 0013: AC verification (including `unverifiable`) lands in the run record."""
     verdict = {
         "verdict": "approved",
         "findings": [],
         "summary": "ok",
-        "acceptance": [{"criterion": "AC", "status": "unverifiable", "evidence": "nur im Betrieb"}],
+        "acceptance": [{"criterion": "AC", "status": "unverifiable", "evidence": "only in production"}],
     }
     assert review._review_field(verdict, "m")["acceptance"] == [
-        {"criterion": "AC", "status": "unverifiable", "evidence": "nur im Betrieb"}
+        {"criterion": "AC", "status": "unverifiable", "evidence": "only in production"}
     ]
 
 
-# ---------------------------------------------------------------- acceptance (ADR 0013 Stufe 2)
+# ---------------------------------------------------------------- acceptance (ADR 0013 stage 2)
 def test_validate_acceptance_missing_is_empty():
     assert review._validate_acceptance(None) == []
 
 
 def test_validate_acceptance_valid():
     raw = [
-        {"criterion": "Tests grün", "status": "met", "evidence": "pytest"},
-        {"criterion": "Runtime-Verhalten", "status": "unverifiable"},  # evidence optional
+        {"criterion": "Tests green", "status": "met", "evidence": "pytest"},
+        {"criterion": "Runtime behavior", "status": "unverifiable"},  # evidence optional
     ]
     assert review._validate_acceptance(raw) == [
-        {"criterion": "Tests grün", "status": "met", "evidence": "pytest"},
-        {"criterion": "Runtime-Verhalten", "status": "unverifiable", "evidence": ""},
+        {"criterion": "Tests green", "status": "met", "evidence": "pytest"},
+        {"criterion": "Runtime behavior", "status": "unverifiable", "evidence": ""},
     ]
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        "met",  # kein List
-        ["string"],  # Eintrag kein Dict
-        [{"status": "met"}],  # Kriterium fehlt
-        [{"criterion": "  ", "status": "met"}],  # leeres Kriterium
-        [{"criterion": "x"}],  # Status fehlt
-        [{"criterion": "x", "status": "maybe"}],  # unbekannter Status
-        [{"criterion": "x", "status": "MET"}],  # Status ist case-sensitiv
+        "met",  # not a list
+        ["string"],  # entry not a dict
+        [{"status": "met"}],  # criterion missing
+        [{"criterion": "  ", "status": "met"}],  # empty criterion
+        [{"criterion": "x"}],  # status missing
+        [{"criterion": "x", "status": "maybe"}],  # unknown status
+        [{"criterion": "x", "status": "MET"}],  # status is case-sensitive
     ],
 )
 def test_validate_acceptance_invalid_rejected(raw):
-    """Ungültige Struktur wird abgelehnt (None), nicht still ignoriert."""
+    """Invalid structure is rejected (None), not silently ignored."""
     assert review._validate_acceptance(raw) is None
 
 
@@ -147,7 +147,7 @@ def test_parse_verdict_acceptance_missing_defaults_empty():
     ],
 )
 def test_parse_verdict_rejects_invalid_acceptance(acceptance):
-    """Ungültiges acceptance-JSON → kein Verdict (Step failt, kein Silent-Pass)."""
+    """Invalid acceptance JSON → no verdict (step fails, no silent pass)."""
     text = json.dumps({"verdict": "approved", "findings": [], "summary": "ok", "acceptance": acceptance})
     assert _parse_verdict(text) is None
 

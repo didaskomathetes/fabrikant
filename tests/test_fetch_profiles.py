@@ -1,4 +1,4 @@
-"""Tests für Zugriffsprofile + einmalige Grants (ADR 0060, Stufen 3–4)."""
+"""Tests for access profiles + one-time grants (ADR 0060, stages 3–4)."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def test_fetch_profile_from_dict():
     assert fp is not None
     assert fp.approved_domains == ("a.org",)
     assert fp.fetches_per_session == 10
-    assert fp.queries_per_session == 15  # Default
+    assert fp.queries_per_session == 15  # default
     assert fp.has_classifier is False
 
 
@@ -64,7 +64,7 @@ def test_fetch_profile_defaults_and_bad():
     assert fp is not None
     assert fp.approved_domains == ()
     assert fp.fetches_per_session == 40
-    # bool statt int → Default
+    # bool instead of int → default
     assert FetchProfile.from_dict({"limits": {"fetches_per_session": True}}).fetches_per_session == 40
 
 
@@ -85,7 +85,7 @@ def test_access_profile_full():
 
 
 def test_access_profile_requires_name():
-    assert AccessProfile.from_dict({"egress": ["x"]}) is None  # kein name
+    assert AccessProfile.from_dict({"egress": ["x"]}) is None  # no name
     assert AccessProfile.from_dict(None) is None
     assert AccessProfile.from_dict({"name": "  "}) is None
 
@@ -97,21 +97,21 @@ def test_carries_write_credentials():
     assert wr is not None and wr.carries_write_credentials() is True
 
 
-# --- Credential-Heuristik ------------------------------------------------------
+# --- Credential heuristic -------------------------------------------------------
 def test_credential_heuristics():
     assert is_readonly_credential("LANGFUSE_RO")
     assert is_readonly_credential("CI_RO_KEY")
     assert not is_readonly_credential("LANGFUSE_SECRET_KEY")
-    # Secret + nicht-RO → write
+    # secret + non-RO → write
     assert is_write_credential("DEPLOY_TOKEN")
     assert is_write_credential("CI_DEPLOY_TOKEN")
-    # Secret + RO → kein write
+    # secret + RO → not write
     assert not is_write_credential("LANGFUSE_RO")
-    # kein Secret → kein write
+    # no secret → not write
     assert not is_write_credential("LOG_LEVEL")
 
 
-# --- Spec-Parsing & Resolution -------------------------------------------------
+# --- Spec parsing & resolution --------------------------------------------------
 def test_parse_access_spec():
     profs = parse_access_spec(SPEC)
     assert set(profs) == {"research-web", "langfuse-ro", "dangerous-write"}
@@ -124,7 +124,7 @@ def test_parse_access_spec():
 
 def test_profile_names_for_loop():
     assert profile_names_for_loop(SPEC, "develop") == ["langfuse-ro"]
-    assert profile_names_for_loop(SPEC, "relay") == ["research-web"]  # Sonderfall
+    assert profile_names_for_loop(SPEC, "relay") == ["research-web"]  # special case
     assert profile_names_for_loop(SPEC, "ghost") == []
     assert profile_names_for_loop(None, "develop") == []
 
@@ -132,18 +132,18 @@ def test_profile_names_for_loop():
 def test_resolve_profiles_skips_undefined():
     spec = {"access": {"a": {"fetch": {"approved_domains": ["x"]}}}, "loops": {"L": {"access": ["a", "ghost"]}}}
     got = resolve_profiles(spec, "L")
-    assert [p.name for p in got] == ["a"]  # ghost wird weggelassen
+    assert [p.name for p in got] == ["a"]  # ghost is omitted
 
 
-# --- Validierung (egress + fetch mit Write-Creds) ------------------------------
+# --- Validation (egress + fetch with write credentials) ------------------------
 def test_validate_no_conflict_on_ro_creds():
-    # develop: nur langfuse-ro (RO) → kein fetch + kein write → sauber
+    # develop: only langfuse-ro (RO) → no fetch + no write → clean
     spec = {"access": SPEC["access"], "loops": {"develop": {"access": ["langfuse-ro"]}}}
     assert validate_access_spec(spec) == []
 
 
 def test_validate_conflict_on_write_creds():
-    # conflicted: research-web (fetch) + dangerous-write (egress + write) → Konflikt
+    # conflicted: research-web (fetch) + dangerous-write (egress + write) → conflict
     problems = validate_access_spec(SPEC)
     assert len(problems) == 1
     assert "conflicted" in problems[0]
@@ -151,7 +151,7 @@ def test_validate_conflict_on_write_creds():
 
 
 def test_validate_ignores_ro_egress_with_fetch():
-    # fetch + egress, aber egress nur RO-Creds → KEIN Konflikt
+    # fetch + egress, but the egress carries only RO credentials → NO conflict
     spec = {
         "access": {
             "web": {"fetch": {"approved_domains": ["a"]}},
@@ -162,7 +162,21 @@ def test_validate_ignores_ro_egress_with_fetch():
     assert validate_access_spec(spec) == []
 
 
-# --- Fetcher-Anbindung ---------------------------------------------------------
+def test_validate_conflict_on_mapping_form_access():
+    # The mapping form (ADR 0060 §4a) names granted/forbidden per profile: granted still conflicts.
+    spec = {
+        "access": SPEC["access"],
+        "loops": {
+            "L": {"access": {"research-web": "granted", "dangerous-write": "granted"}},
+            "forbidden": {"access": {"research-web": "granted", "dangerous-write": "forbidden"}},
+        },
+    }
+    problems = validate_access_spec(spec)
+    assert len(problems) == 1
+    assert "L" in problems[0] and "fetch profile" in problems[0]
+
+
+# --- Fetcher wiring -------------------------------------------------------------
 def test_fetcher_config_union_and_min():
     spec = {
         "access": {
@@ -194,7 +208,7 @@ def test_grant_session_expiry():
     assert g.is_active(NOW)
     g.record_use()
     g.record_use()
-    assert not g.is_active(NOW)  # 2/2 verbraucht
+    assert not g.is_active(NOW)  # 2/2 used up
 
 
 def test_grant_roundtrip():
@@ -210,8 +224,8 @@ def test_grant_roundtrip():
     assert back is not None
     assert back.profile_name == "p" and back.max_sessions == 3 and back.used_sessions == 1
     assert back.expires_at == g.expires_at
-    assert Grant.from_dict({"profile_name": "p"}) is None  # kein item
-    assert Grant.from_dict({"item": "x"}) is None  # kein profile_name
+    assert Grant.from_dict({"profile_name": "p"}) is None  # no item
+    assert Grant.from_dict({"item": "x"}) is None  # no profile_name
     assert Grant.from_dict("x") is None
 
 
@@ -221,10 +235,10 @@ def test_grant_store_lifecycle():
     assert store.active_profile_names(NOW) == set()
     store.grant("research-web", "PR #123", now=NOW, ttl_hours=24)
     assert store.active_profile_names(NOW) == {"research-web"}
-    # develop hat research-web NICHT statisch, aber via Grant:
+    # develop does not statically have research-web, but via a grant:
     eff = [p.name for p in store.effective_profiles(SPEC, "develop", NOW)]
     assert eff == ["langfuse-ro", "research-web"]
-    # Ablauf:
+    # expiry:
     assert "research-web" not in store.active_profile_names(NOW + timedelta(hours=25))
 
 
@@ -232,9 +246,9 @@ def test_grant_store_record_usage():
     store = GrantStore()
     store.grant("p", "PR #1", now=NOW, max_sessions=1)
     assert store.record_usage("p", "PR #1", NOW) is True
-    # max_sessions=1 → nach 1 Nutzung inaktiv
-    assert store.record_usage("p", "PR #1", NOW) is False  # kein aktiver Grant mehr
-    # falsches Item → False
+    # max_sessions=1 → inactive after 1 use
+    assert store.record_usage("p", "PR #1", NOW) is False  # no active grant anymore
+    # wrong item → False
     store2 = GrantStore()
     store2.grant("p", "PR #9", now=NOW, max_sessions=5)
     assert store2.record_usage("p", "PR #1", NOW) is False
@@ -249,11 +263,11 @@ def test_grant_store_roundtrip():
     assert back.grants[0].profile_name == "research-web"
     assert back.grants[0].max_sessions == 3
     assert GrantStore.from_dict(None) is None
-    assert GrantStore.from_dict({}) is None  # kein grants
+    assert GrantStore.from_dict({}) is None  # no grants
 
 
 def test_grant_requires_a_bound():
-    # M12: Grants sind zeitlich begrenzt — eine Bound ist Pflicht.
+    # M12: grants are time-limited — a bound is required.
     store = GrantStore()
     with pytest.raises(ValueError):
         store.grant("p", "PR #1", now=NOW)
@@ -264,19 +278,81 @@ def test_grant_requires_a_bound():
 
 
 def test_grant_naive_datetime_is_utc():
-    # M1: naive Datetimes werden als UTC interpretiert — Aware/Naive-Vergleich crash-t nie.
+    # M1: naive datetimes are interpreted as UTC — an aware/naive comparison never crashes.
     g = Grant.from_dict(
         {"profile_name": "p", "item": "PR #1", "granted_at": "2026-11-22T10:00:00", "expires_at": "2026-11-23T10:00:00"}
     )
     assert g is not None
     assert g.expires_at is not None and g.expires_at.tzinfo is not None
-    assert g.is_active(datetime(2026, 11, 22, 12, 0, tzinfo=UTC))  # kein TypeError
+    assert g.is_active(datetime(2026, 11, 22, 12, 0, tzinfo=UTC))  # no TypeError
     assert not g.is_active(datetime(2026, 11, 24, 12, 0, tzinfo=UTC))
 
 
 def test_public_key_is_not_write_credential():
-    # M9: Public-Marker → kein Schreib-Credential, auch wenn „key" vorkommt.
+    # M9: public marker → not a write credential, even if "key" occurs in it.
     assert not is_write_credential("PUBLIC_KEY")
     assert not is_write_credential("GITHUB_READ_ONLY_TOKEN")
-    # Echte Secrets bleiben Write-Credentials.
+    # real secrets remain write credentials.
     assert is_write_credential("DEPLOY_TOKEN")
+
+
+# ---------------------------------------------------------------- loop access as a mapping (§4a, ADR 0095)
+from fabrikant.fetch.profiles import (  # noqa: E402
+    BUILTIN_PROFILES,
+    FORBIDDEN,
+    GRANTED,
+    MEMORY_READ,
+    access_state,
+    loop_access,
+    validate_loop_access,
+)
+
+_MAPPED = {
+    "access": {"web": {"fetch": {"approved_domains": ["a.org"]}}, "ro": {"egress": ["x.internal"]}},
+    "loops": {
+        "listed": {"access": ["web"]},
+        "mapped": {"access": {"web": "granted", "ro": "forbidden", MEMORY_READ: "forbidden"}},
+        "plain": {},
+    },
+    "relay": {"access": {"web": "Granted"}},
+}
+
+
+def test_the_list_form_grants_and_the_mapping_form_names_a_state():
+    assert loop_access(["web", "ro"]) == {"web": GRANTED, "ro": GRANTED}
+    assert loop_access({"web": "Granted ", "ro": "forbidden"}) == {"web": GRANTED, "ro": FORBIDDEN}
+    assert loop_access(None) == {} and loop_access(42) == {}
+    assert profile_names_for_loop(_MAPPED, "listed") == ["web"]
+    assert profile_names_for_loop(_MAPPED, "mapped") == ["web"]
+    assert profile_names_for_loop(_MAPPED, "relay") == ["web"]
+
+
+def test_built_in_profiles_are_granted_unless_forbidden():
+    assert BUILTIN_PROFILES[MEMORY_READ] == GRANTED
+    loops = _MAPPED["loops"]
+    assert access_state(loops["plain"], MEMORY_READ) == GRANTED
+    assert access_state(loops["listed"], MEMORY_READ) == GRANTED
+    assert access_state(loops["mapped"], MEMORY_READ) == FORBIDDEN
+    assert access_state(loops["plain"], "web") == FORBIDDEN  # a project profile is never granted by default
+    assert access_state("not a loop", MEMORY_READ) == GRANTED
+
+
+def test_loop_access_validation(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    assert validate_loop_access(_MAPPED) == []
+    bad = {
+        "access": {MEMORY_READ: {"egress": ["x"]}},
+        "loops": {
+            "a": {"access": {"web": "ask"}},
+            "b": {"access": {MEMORY_READ: "maybe"}},
+            "c": {"access": ["nowhere"]},
+            "d": "not a loop",
+        },
+    }
+    problems = validate_loop_access(bad)
+    assert len(problems) == 4
+    assert any("built-in profile" in p for p in problems)
+    assert any("loops.a.access.web" in p and "reserved" in p for p in problems)
+    assert any("loops.b.access.memory-read" in p and "'maybe'" in p for p in problems)
+    assert any("loops.c.access.nowhere" in p for p in problems)
+    assert validate_loop_access("x") == []

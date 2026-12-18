@@ -11,10 +11,11 @@ from pathlib import Path
 
 import yaml
 
-from . import branches, pause
+from . import branches, flowmap, pause
 from .chat import wake_decided_runs
 from .i18n import t
 from .i18n import t as _t
+from .memory.store import memory_store
 from .server_handler_base import HandlerBase
 from .spec_expand import _load_template
 from .specs import SpecConflict, SpecUpdate, load_projects, load_spec_raw, save_spec, spec_hash, spec_path
@@ -65,6 +66,18 @@ class ProjectEndpointsMixin(HandlerBase):
             expanded = dict(specs[name])
             expanded["_hash"] = spec_hash(p)
             self._json(expanded)
+
+    def _get_flow(self, name: str) -> None:
+        """GET /api/projects/<name>/flow: the flow map of the expanded spec, with the project's memories (ADR 0092)."""
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        fmap = flowmap.build_flow_map(spec)
+        loops = [n.loop for n in fmap.nodes.values() if n.kind is flowmap.NodeKind.LOOP]
+        repo = str(spec.get("github") or "").lower()
+        memories = flowmap.attach_memories(memory_store().active(name), loops, repo)
+        self._json({**fmap.to_dict(), "memories": memories.to_dict()})
 
     def _get_branches(self, name: str) -> None:
         """GET /api/projects/<name>/branches"""

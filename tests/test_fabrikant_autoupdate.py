@@ -1,6 +1,6 @@
-"""scripts/fabrikant-autoupdate.py — ff-only-Pull, Neustart-Entscheidung
-(serve-commit vs. HEAD), Vertagen bei aktiven Runs, uv sync bei Dependency-Änderung.
-Gegen echte Git-Repos (tmp); systemctl/uv gemockt."""
+"""scripts/fabrikant-autoupdate.py — ff-only pull, restart decision
+(serve-commit vs. HEAD), deferring while runs are active, uv sync on dependency change.
+Against real git repos (tmp); systemctl/uv mocked."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def _commit(repo: Path, rel: str, text: str) -> str:
 
 @pytest.fixture
 def repos(tmp_path, mod, monkeypatch):
-    """upstream (bare) + Arbeitskopie `work` (Checkout, fabrikant/ = FABRIKANT_HOME) + `dev` (pusht Merges)."""
+    """upstream (bare) + working copy `work` (checkout, fabrikant/ = FABRIKANT_HOME) + `dev` (pushes merges)."""
     upstream = tmp_path / "upstream.git"
     _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(upstream))
     dev = tmp_path / "dev"
@@ -53,7 +53,7 @@ def repos(tmp_path, mod, monkeypatch):
 
 @pytest.fixture
 def calls(mod, monkeypatch):
-    """Zeichnet systemctl-/uv-Aufrufe auf, statt sie auszuführen; git läuft echt."""
+    """Records systemctl/uv calls instead of executing them; git runs for real."""
     seen: list[tuple[str, ...]] = []
     real = mod.run
 
@@ -112,7 +112,7 @@ def test_missing_serve_commit_restarts(mod, repos, calls):
 def test_busy_run_defers_restart_then_restarts(mod, repos, calls):
     _, _, home = repos
     _write_run(home, "r1", "running")
-    _write_run(home, "r2", "needs_approval")  # blockiert nicht
+    _write_run(home, "r2", "needs_approval")  # does not block
     assert mod.main() == 0
     assert calls == []
     _write_run(home, "r1", "pass")

@@ -9,14 +9,16 @@ The port (:class:`RunLauncher`) separates the core's scheduling policy
 from __future__ import annotations
 
 from .inprocess import InProcessLauncher
-from .port import LauncherStatus, RunLauncher
+from .port import LauncherStatus, RunHandle, RunLauncher, RunOutcome
 from .registry import ADAPTERS, create_launcher, known_launchers
 
 __all__ = [
     "ADAPTERS",
     "InProcessLauncher",
     "LauncherStatus",
+    "RunHandle",
     "RunLauncher",
+    "RunOutcome",
     "create_launcher",
     "known_launchers",
 ]

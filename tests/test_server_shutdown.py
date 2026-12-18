@@ -1,4 +1,4 @@
-"""serve(): Ende per Ctrl+C/SIGTERM/SIGHUP beendet die Step-Prozessgruppen (procs)."""
+"""serve(): ending via Ctrl+C/SIGTERM/SIGHUP terminates the step process groups (procs)."""
 
 from __future__ import annotations
 
@@ -28,8 +28,22 @@ class _InterruptedServer:
 
 
 class _IdleScheduler:
+    def __init__(self, *_args):
+        pass
+
     def start(self):
         pass
+
+
+def test_serve_primes_the_secret_snapshot(monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(server, "ThreadingHTTPServer", _InterruptedServer)
+    monkeypatch.setattr(server, "Scheduler", _IdleScheduler)
+    monkeypatch.setattr(server, "_exit_on_signals", lambda: None)
+    monkeypatch.setattr(procs, "kill_all", lambda: 0)
+    monkeypatch.setattr(server.secrets, "refresh_source_snapshot", lambda: calls.append(1) or [])
+    server.serve(port=0, host="127.0.0.1")
+    assert calls == [1]
 
 
 def test_serve_kills_process_groups_on_exit(monkeypatch):

@@ -22,7 +22,8 @@ import urllib.parse
 from typing import Any, NoReturn
 
 from .. import gitops
-from ..failures import is_auth_rejection
+from ..failures import classify_http, is_auth_rejection
+from ..runmodel import FailureKind
 from .base import (
     Comment,
     CompareResult,
@@ -223,6 +224,7 @@ _REQUIRED_CHECKS_QUERY = f"""
 query($owner: String!, $name: String!, $number: Int!) {{
   repository(owner: $owner, name: $name) {{
     pullRequest(number: $number) {{
+      baseRefName
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
         ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
@@ -249,28 +251,75 @@ def _check_state(node: dict) -> tuple[str, bool, bool]:
     return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
 
 
-def _required_checks_from(pr: dict) -> RequiredChecks:
+def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
-    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red."""
+    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red.
+    ``required_names`` are the required contexts the base branch's protection/rulesets name: those with no
+    context on the head at all (not started yet, e.g. right after an update-branch) are ``missing``."""
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
     failed: set[str] = set()
     pending: set[str] = set()
+    present: set[str] = set()
     for node in contexts:
-        if not isinstance(node, dict) or node.get("isRequired") is not True:
+        if not isinstance(node, dict):
             continue
         name, is_failed, is_pending = _check_state(node)
+        if name:
+            present.add(name)
+        if node.get("isRequired") is not True:
+            continue
         if is_failed:
             failed.add(name)
         if is_pending:
             pending.add(name)
+    missing = {str(name) for name in required_names or () if name} - present
     return RequiredChecks(
         head_sha=str(commit.get("oid") or ""),
         failed=tuple(sorted(failed - pending)),
         pending=tuple(sorted(pending)),
+        missing=tuple(sorted(missing)),
     )
+
+
+def _required_names_from_rules(rules: Any) -> set[str]:
+    """Required status-check contexts of a ruleset ``required_status_checks`` rule list (branch rules API)."""
+    names: set[str] = set()
+    if not isinstance(rules, list):
+        return names
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("type") not in ("required_status_checks", "status_checks"):
+            continue
+        params = rule.get("parameters")
+        entries = []
+        if isinstance(params, dict):
+            entries = params.get("required_status_checks") or params.get("checks") or []
+        elif isinstance(params, list):
+            entries = params
+        if not entries:
+            entries = rule.get("required_status_checks") or []
+        for entry in entries or []:
+            name = entry.get("context") if isinstance(entry, dict) else entry
+            if isinstance(name, str) and name:
+                names.add(name)
+    return names
+
+
+def _required_names_from_protection(payload: Any) -> set[str]:
+    """Required status-check contexts of classic branch protection (``required_status_checks`` of the payload)."""
+    names: set[str] = set()
+    required = payload.get("required_status_checks") if isinstance(payload, dict) else None
+    if not isinstance(required, dict):
+        return names
+    for name in required.get("contexts") or []:
+        if isinstance(name, str) and name:
+            names.add(name)
+    for check in required.get("checks") or []:
+        if isinstance(check, dict) and isinstance(check.get("context"), str) and check["context"]:
+            names.add(check["context"])
+    return names
 
 
 def _graphql_errors(res: Any) -> str:
@@ -348,6 +397,9 @@ class GitHubProvider(Provider, SignedPush):
 
     def __init__(self, role: str = "dev"):
         self._role = role
+        # Configured required contexts per (repo, base branch): a step holds one provider and polls
+        # `required_checks` for up to its checks timeout, but the names rarely change during one step.
+        self._configured_required_cache: dict[tuple[str, str], frozenset[str]] = {}
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -483,7 +535,55 @@ class GitHubProvider(Provider, SignedPush):
         return _entry_from(payload.get("mergeQueueEntry")) or MergeQueueEntry(state="QUEUED")
 
     def required_checks(self, ref, number):
-        return _required_checks_from(self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY))
+        pr = self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY)
+        required_names = self._configured_required_checks(ref, str(pr.get("baseRefName") or ""))
+        return _required_checks_from(pr, required_names)
+
+    def _configured_required_checks(self, ref: str, branch: str) -> frozenset[str]:
+        """The required check contexts the base ``branch`` names — from its rulesets (branch rules API) and
+        its classic branch protection, unioned. Best effort per source: a source the token cannot read (classic
+        protection needs administration rights; no protection at all answers 404) contributes nothing, so the
+        caller falls back to the rollup plus ``mergeable_state``.
+
+        Cached per (repo, branch) on this provider instance: a step builds one provider and polls
+        :meth:`required_checks` every few seconds, but the configured contexts do not change during a step —
+        the rollup is re-read each poll, only these two config reads are spared. A read that fails transiently
+        (a hosting error other than a credential rejection, an HTTP 429/5xx, or a rate-limited answer) leaves
+        the union incomplete, so its result is returned but not cached: the next poll retries the reads instead
+        of pinning a possibly empty ``missing`` set for the whole wait. Permanent answers — a credential
+        rejection (401/403, :class:`HostingRefused`) or e.g. 404 "no protection" — are cached as before."""
+        if not branch:
+            return frozenset()
+        cache = self._configured_required_cache
+        key = (ref, branch)
+        if key in cache:
+            return cache[key]
+        quoted = urllib.parse.quote(branch, safe="")
+        names: set[str] = set()
+        cacheable = True
+        loads = (
+            lambda: _required_names_from_rules(self._branch_rules(ref, branch)),
+            lambda: _required_names_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
+        )
+        for load in loads:
+            try:
+                names |= load()
+            except HostingError as e:
+                cacheable = cacheable and isinstance(e, HostingRefused)
+            except urllib.error.HTTPError as e:
+                cacheable = cacheable and not (
+                    e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT
+                )
+        result = frozenset(names)
+        if cacheable:
+            cache[key] = result
+        return result
+
+    def _branch_rules(self, ref: str, branch: str) -> list[Any]:
+        """The raw entries of ``GET /repos/{ref}/rules/branches/{branch}`` (``[]`` for a non-list answer);
+        shared by :meth:`branch_rules` and the configured-required-checks read."""
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return list(rules) if isinstance(rules, list) else []
 
     def _repo_vars(self, ref: str) -> dict[str, Any]:
         r = self.parse_repo(ref)
@@ -536,8 +636,9 @@ class GitHubProvider(Provider, SignedPush):
     def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
         # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
         # `administration: read`, which the builder app does not have).
-        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
-        return frozenset(str(r.get("type")) for r in rules or [] if isinstance(r, dict) and r.get("type"))
+        return frozenset(
+            str(r.get("type")) for r in self._branch_rules(ref, branch) if isinstance(r, dict) and r.get("type")
+        )
 
     def compare(self, ref, base, head):
         res = self._api(

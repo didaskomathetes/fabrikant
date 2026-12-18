@@ -1,6 +1,6 @@
-"""Eskalation an einen Menschen (ADR 0059): escalation-Step (Pause, Fortsetzen, schon erledigt),
-`exclude_labels` am on_pr-/on_issue-Trigger, Spec-Validierung, ApprovalRequest.kind und der
-Gleichstand der Konstanten zwischen Paket und Host-Skript `fabrikant/scripts/pr-status.py`."""
+"""Escalation to a human (ADR 0059): escalation step (pause, resume, already done),
+`exclude_labels` on the on_pr/on_issue trigger, spec validation, ApprovalRequest.kind and the
+parity of the constants between the package and the host script `fabrikant/scripts/pr-status.py`."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _comment(body: str, n: int = 1) -> dict:
 
 
 def _fake_github(monkeypatch, item: dict, comments: list[dict], *, delete_status: int | None = None) -> list:
-    """GitHub-REST des Steps faken; liefert die Aufrufliste (method, url)."""
+    """Fake the step's GitHub REST; return the call list (method, url)."""
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": "tok")
@@ -54,14 +54,14 @@ def _fake_github(monkeypatch, item: dict, comments: list[dict], *, delete_status
 
 def test_latest_marker_wins_and_text_is_cleaned():
     comments = [
-        _comment("alt\n<!-- fabrikant-escalate kind=stalled -->", 1),
-        _comment("Fremder Kommentar", 2),
+        _comment("old\n<!-- fabrikant-escalate kind=stalled -->", 1),
+        _comment("Foreign comment", 2),
         _comment(
-            "Braucht MAS-PR.\n\n<!-- fabrikant-reply re=7-1 -->\n<!-- fabrikant-escalate kind=blocked re=7-1 -->", 3
+            "Needs MAS-PR.\n\n<!-- fabrikant-reply re=7-1 -->\n<!-- fabrikant-escalate kind=blocked re=7-1 -->", 3
         ),
     ]
     esc = escalation.Escalation.from_comments(comments)
-    assert esc == escalation.Escalation("blocked", "Braucht MAS-PR.", f"{PR_URL}#issuecomment-3")
+    assert esc == escalation.Escalation("blocked", "Needs MAS-PR.", f"{PR_URL}#issuecomment-3")
 
 
 def test_pre_rename_marker_is_read():
@@ -72,7 +72,7 @@ def test_pre_rename_marker_is_read():
 
 def test_unknown_kind_and_missing_marker_fall_back_to_blocked(monkeypatch):
     assert escalation.Escalation.from_comments([_comment("<!-- fabrikant-escalate kind=panic -->")]).kind == "blocked"
-    manual = escalation.Escalation.from_comments([_comment("nur Text")])
+    manual = escalation.Escalation.from_comments([_comment("only text")])
     assert manual.kind == "blocked" and "set by hand" in manual.why
     monkeypatch.setattr(escalation, "MAX_WHY_CHARS", 5)
     assert escalation.Escalation.from_comments([_comment("abcdefgh <!-- fabrikant-escalate kind=scope -->")]).why == (
@@ -100,12 +100,12 @@ def test_step_resume_propagates_other_http_errors(monkeypatch):
 
 
 def test_step_resume_grants_fresh_round_budget(monkeypatch):
-    """ADR 0059: Freigabe gewährt ein frisches Runden-Budget (nicht erschöpft gelassen)."""
+    """ADR 0059: approval grants a fresh round budget (not left exhausted)."""
     _fake_github(monkeypatch, {}, [])
     ctx = _ctx(**{escalation.RESUME_FLAG: "true"})
     escalation._step_escalation(ctx, {"repo": "o/r"}, lambda _: None)
     assert ctx[escalation.GRANT_ROUNDS_CTX] == escalation.DEFAULT_GRANT_ROUNDS
-    assert ctx[escalation.GRANT_ROUNDS_CTX] > 0  # frisches Budget, nicht erschöpft
+    assert ctx[escalation.GRANT_ROUNDS_CTX] > 0  # fresh budget, not exhausted
 
 
 def test_step_resume_grant_rounds_overridable(monkeypatch):
@@ -124,7 +124,7 @@ def test_step_on_issue_asks_a_request_about_the_issue(monkeypatch, projects_dir,
         "      - {name: wait, type: escalation, repo: o/r}\n"
     )
     item = {"labels": [LABEL], "html_url": "https://github.com/o/r/issues/9", "title": "Bug Y"}
-    _fake_github(monkeypatch, item, [_comment("Stillstand.\n<!-- fabrikant-escalate kind=stalled -->")])
+    _fake_github(monkeypatch, item, [_comment("Standstill.\n<!-- fabrikant-escalate kind=stalled -->")])
     monkeypatch.setattr(escalation, "_post", lambda *args, **kwargs: None)
     ctx = {"project": "p", "loop": "escalation", "run_id": "r1", "issue_number": "9"}
     res = escalation._step_escalation(ctx, {"repo": "o/r"}, lambda _: None)
@@ -133,7 +133,7 @@ def test_step_on_issue_asks_a_request_about_the_issue(monkeypatch, projects_dir,
     assert approval.issue.endswith("/issues/9") and not approval.pr
     req = service.get(res["approval"]["decision_request"])
     assert req.subject["item"]["type"] == "issue" and req.subject["item"]["number"] == 9
-    assert (req.subject["kind"], req.subject["why"]) == ("stalled", "Stillstand.")
+    assert (req.subject["kind"], req.subject["why"]) == ("stalled", "Standstill.")
 
 
 def test_step_without_label_is_done(monkeypatch):
@@ -170,9 +170,9 @@ def test_comments_are_paginated(monkeypatch):
 
 
 def test_approval_kind_round_trip_and_lines():
-    req = ApprovalRequest.from_dict({"reason": "escalation", "kind": "scope", "why": "zu groß"})
-    assert req.to_dict() == {"reason": "escalation", "kind": "scope", "why": "zu groß"}
-    assert req.lines()[:2] == ["art: scope", "warum: zu groß"]
+    req = ApprovalRequest.from_dict({"reason": "escalation", "kind": "scope", "why": "too large"})
+    assert req.to_dict() == {"reason": "escalation", "kind": "scope", "why": "too large"}
+    assert req.lines()[:2] == ["art: scope", "warum: too large"]
     assert "kind" not in ApprovalRequest(reason="step").to_dict()
 
 
@@ -221,7 +221,7 @@ def test_validate_exclude_labels(trig, ok):
     assert (not errs) is ok, errs
 
 
-# ── Gleichstand Paket ↔ fabrikant/scripts/pr-status.py ──
+# ── parity package ↔ fabrikant/scripts/pr-status.py ──
 
 
 def test_constants_match_pr_status_script():

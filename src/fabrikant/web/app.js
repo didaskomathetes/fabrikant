@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, flowOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
 // Last loaded run record of the open panel — basis for the log toggle
 // (formatted view ↔ raw log) and for the refresh after approve/reject.
 let runPanelRec = null;
@@ -244,7 +244,7 @@ function onDetailClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "toggle-spec": void toggleSpec(d.name); break;
-    case "toggle-graph": toggleGraph(d.name); break;
+    case "view-mode": setViewMode(d.name, d.mode); break;
     case "toggle-loop-spec": toggleLoopSpec(d.name, d.loop); break;
     case "start-run": void startRun(d.name, d.loop); break;
     case "set-state": void setRunState(d.name, d.loop || null, d.to); break;
@@ -258,6 +258,7 @@ function onDetailClick(e) {
     case "card-remove-step": graphCardRemoveStep(); break;
     case "step-move": graphCardMoveStepInLoop(parseInt(d.idx, 10), parseInt(d.dir, 10)); break;
     case "step-remove": graphCardRemoveStepInLoop(parseInt(d.idx, 10)); break;
+    case "step-toggle": graphCardToggleStep(parseInt(d.idx, 10)); break;
     case "trigger-remove": graphCardRemoveTriggerInLoop(parseInt(d.idx, 10)); break;
   }
 }
@@ -363,7 +364,9 @@ async function refresh(opts = {}) {
   // run history lies outside the re-rendered part and is always
   // updated in place (loaded pages + scroll position are preserved).
   if (!state.selected) return;
-  if (opts.force || (!state.openLoop && !state.graphOpen)) renderDetail(state.selected);
+  // Flow mode keeps its canvas too, but a flow URL opened before the projects were loaded has no page yet.
+  const flowPending = state.flowOpen && !$("#flowhost");
+  if (opts.force || flowPending || (!state.openLoop && !state.graphOpen && !state.flowOpen)) renderDetail(state.selected);
   void loadHistory(state.selected, "refresh");
 }
 
@@ -466,3 +469,19 @@ function diffHtml(lines) {
   }).join("") + `</pre>`;
 }
 
+
+// Project page view mode: "list", "graph" (spec graph editor) or "flow" (flow map, its own URL so it can be linked).
+function setViewMode(name, mode) {
+  if (mode === "flow") {
+    location.hash = flowHash({ project: name });
+    return;
+  }
+  const leavingFlow = state.flowOpen === name;
+  if (leavingFlow) {
+    state.flowOpen = null;
+    closeFlow();
+    history.replaceState(null, "", "#/");
+  }
+  if ((mode === "graph") !== (state.graphOpen === name)) toggleGraph(name);
+  else if (leavingFlow) renderDetail(name);
+}

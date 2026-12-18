@@ -27,7 +27,7 @@ def log(request, runs_dir, monkeypatch) -> runlog.RunLogStore:
 
 def test_append_and_read_from_offset(log):
     assert log.append(PROJECT, RID, b"one\n") == 4
-    assert log.append_text(PROJECT, RID, "twö\n") == 9  # ö is two UTF-8 bytes
+    assert log.append_text(PROJECT, RID, "twö\n") == 9  # the accented char is two UTF-8 bytes
     assert log.read_from(PROJECT, RID) == "one\ntwö\n".encode()
     assert log.read_from(PROJECT, RID, offset=4) == "twö\n".encode()
     assert log.read_from(PROJECT, RID, offset=4, limit=2) == b"tw"

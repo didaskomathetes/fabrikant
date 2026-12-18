@@ -8,9 +8,22 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Run history and run view show who started a run and through which channel (`started_by`, ADR 0030): "by dom
+  via MCP", "by alice via CLI", "by dom" for the web UI; the run overview also lists the note, the run it retries
+  or replays, and who approved or rejected it. The history search matches `started_by` too, and its rows carry it.
+- Hosted MCP profile (ADR 0064, #589): with `FABRIKANT_MCP_HTTP=1` and authentication on, `fabrikant serve`
+  serves the MCP tools over streamable HTTP at `/api/mcp` for any MCP client with a personal API token
+  (`fabrikant token create|list|revoke`, `/api/tokens`): hashed at rest, optional expiry, revocable from the next
+  call. A token is void after a password change or re-creation of its user; with an OIDC login
+  only admins manage tokens. Each call is checked against the token user's ADR 0030 role and audited as `mcp:<user>`
+  ([docs/mcp.md](docs/mcp.md#hosted-profile)).
 - Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
   checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
   The agreed test is pinned: the run fails if the fix changes it. It never merges.
+- Flow map (`#/flow/<project>`): the project's loops as a graph — triggers, hand-offs between them, external
+  entries and exits, the memory attached to each loop — from the step specs alone, with certainty per edge
+  (solid = certain, dashed = possible) and a per-loop step drill-down (ADR 0092, #562). New endpoint
+  `GET /api/projects/<name>/flow`.
 - `/api/metrics` exports per-step durations, agent-backend sessions, attempts, tokens, tool calls and time to
   first token, and egress requests and denials per host (#284, [docs/metrics.md](docs/metrics.md)). Egress bytes
   per host are not exported yet.
@@ -27,17 +40,26 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
-- An agent step with a `github_identity` no longer restarts its session when the sandbox rejects the result
-  ("does not descend from the base commit"): its agent may already have pushed or replied on GitHub, and a
-  fresh session repeated that. The step fails as an `outcome` instead (#595). Steps without an identity
-  still restart, as before.
-- `fabrikant validate` warns about an agent step whose prompt checks out a branch (`git checkout <x>`,
-  `git switch <x>`) but that names no `result_branches`: in the sandbox such a result is rejected (#595).
+- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
+  `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
+  `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
+  each loop needs — and posts — its own review instead of passing on the other loop's (#608). Shell
+  steps carry `FABRIKANT_RUN_ID`; unstamped markers stay parseable.
+- `pr_merge` waits for the required checks of the head it merges — also when a required check has not
+  started yet (right after `update_branch` the new head may have no check runs at all while GitHub reports
+  a non-blocking state; `RequiredChecks.missing`, filled from the base branch's protection/rulesets) and
+  also without `update_branch` (bounded by `update_branch_checks_timeout`); a merge refused with HTTP 405
+  because required checks are in progress waits and retries inside the timeout instead of failing (#606).
 - A sandboxed agent result may now also descend from host refs the execution names explicitly
   (`ExecutionRequest.result_refs`, pinned at exchange start), not only from the sandbox base. This is groundwork
   for steps that check out the PR branch inside the container (#581). If no ref is named, the result must still
-  descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried
-  (not for a step with a `github_identity`, see above).
+  descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried.
+- An agent step with a `github_identity` no longer restarts its session when the sandbox rejects the result
+  ("does not descend from the base commit"): its agent may already have pushed or replied on GitHub, and a
+  fresh session repeated that. The step fails as an `outcome` instead; steps without an identity still restart (#595).
+- Flow map (ADR 0092): a placeholder in `remove_labels` (`"{label}"`) now downgrades the hand-off to possible
+  like one in the added labels — the issue handler substitutes both lists, so it may take a required label
+  away (#562).
 - The `scripts/pr-status.py` shim runs again with any `python3`, as it promises: started with a Python older than
   the package's 3.11 (e.g. macOS's system Python 3.9, which specs calling `python3 {fabrikant_home}/scripts/…` get
   on a Mac host), it re-executes the packaged script with the checkout's `.venv` interpreter, or exits 78 with a

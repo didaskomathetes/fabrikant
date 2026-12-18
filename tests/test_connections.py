@@ -1,4 +1,4 @@
-"""Benannte Verbindungen (ADR 0052): Persistenz, Verschlüsselung, Env-Merge, Step-Auflösung."""
+"""Named connections (ADR 0052): persistence, encryption, env merge, step resolution."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _no_agent_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
-# ---------------------------------------------------------------- Validierung
+# ---------------------------------------------------------------- Validation
 @pytest.mark.parametrize(
     "conn",
     [
@@ -41,7 +41,7 @@ def _no_agent_env(monkeypatch):
         _llm(driver="nope"),
         _llm(endpoint=""),
         _llm(driver="claude", model=""),
-        _llm(driver="opencode", endpoint="", model=""),  # built-in opencode: model fehlt
+        _llm(driver="opencode", endpoint="", model=""),  # built-in opencode: model missing
     ],
 )
 def test_validate_rejects(conn):
@@ -52,7 +52,7 @@ def test_validate_rejects(conn):
 def test_validate_accepts_cli_and_oneshot_backend():
     _llm(name="c", driver="claude", endpoint="", secret="").validate()
     _agent(name="cc", driver="claude_code", endpoint="", model="m").validate()
-    # built-in opencode-Provider: kein Endpoint nötig, nur model
+    # built-in opencode provider: no endpoint needed, only a model
     _llm(name="oc", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="").validate()
 
 
@@ -91,7 +91,7 @@ def test_public_never_contains_secret():
     assert "pw-secret-123" not in str(pub) and "secret" not in {k for k in pub if k != "secret_set"}
 
 
-# ---------------------------------------------------------------- Persistenz + Verschlüsselung
+# ---------------------------------------------------------------- Persistence + encryption
 def test_save_and_read_roundtrip_encrypts_at_rest():
     connections.save_connection(_agent())
     assert connections.get_connection("oc", AGENT).secret == "pw-secret-123"
@@ -143,7 +143,7 @@ def test_decrypt_raises_on_foreign_token():
 
 
 def test_key_file_creation_survives_concurrent_winner(monkeypatch):
-    """Ein anderer Prozess legt das Key-File zwischen exists() und link() an → dessen Schlüssel gilt."""
+    """Another process creates the key file between exists() and link() → its key wins."""
     key_file = config.STATE_DIR / connections.SECRET_KEY_FILE
     real_link = connections.os.link
 
@@ -381,7 +381,7 @@ def test_llm_cli_connection_provider_shape():
     }
 
 
-# ---------------------------------------------------------------- Step-Auflösung
+# ---------------------------------------------------------------- Step resolution
 def test_apply_ignores_non_agent_steps():
     step = {"type": "shell", "cmd": "true", "connection": "ignored"}
     assert connections.apply_to_step(step) is step
@@ -521,6 +521,15 @@ def test_connection_secrets_are_redacted_in_logs():
     assert secrets._redact("token=pw-secret-123 ok") == "token=[REDACTED] ok"
 
 
+def test_connection_changes_refresh_the_process_log_snapshot(monkeypatch):
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    connections.save_connection(_agent(secret="fresh-secret-456"))
+    assert "fresh-secret-456" in secrets._source_snapshot
+    assert secrets.redact_cached("x fresh-secret-456") == "x [REDACTED]"
+    assert connections.delete_connection("oc") is True
+    assert "fresh-secret-456" not in secrets._source_snapshot
+
+
 def test_secret_values_negative_cache_on_db_failure(monkeypatch):
     calls = []
 
@@ -531,8 +540,8 @@ def test_secret_values_negative_cache_on_db_failure(monkeypatch):
     connections._invalidate()
     monkeypatch.setattr(connections, "db_connections", boom)
     assert connections.secret_values() == [] and connections.secret_values() == []
-    assert len(calls) == 1  # zweiter Aufruf trifft die DB nicht erneut
-    # Fenster abgelaufen
+    assert len(calls) == 1  # a second call does not hit the DB again
+    # window expired
     connections._secret_cache_failed_at = not_none(connections._secret_cache_failed_at) - connections.SECRET_RETRY_S - 1
     connections.secret_values()
     assert len(calls) == 2
@@ -545,16 +554,16 @@ def test_save_invalidates_failed_secret_cache():
 
 
 def test_secret_cache_expires_after_ttl(monkeypatch):
-    """Änderungen anderer Prozesse werden nach der TTL sichtbar (Masking-Cache)."""
+    """Changes by other processes become visible after the TTL (masking cache)."""
     connections._invalidate()
     connections.save_connection(_agent(secret="first-secret-1"))
     assert connections.secret_values() == ["first-secret-1"]
-    # Anderer Prozess schreibt direkt in die DB, ohne unseren Cache zu invalidieren:
+    # Another process writes directly to the DB without invalidating our cache:
     with connections._store().write_tx() as db:
         db.execute(
             connections.update(connections.connections_table).values(secret=connections.encrypt("second-secret-2"))
         )
-    assert connections.secret_values() == ["first-secret-1"]  # noch gecacht
+    assert connections.secret_values() == ["first-secret-1"]  # still cached
     monkeypatch.setattr(
         connections, "_secret_cache_at", connections._secret_cache_at - connections.SECRET_CACHE_TTL_S - 1
     )
@@ -565,7 +574,7 @@ def test_apply_without_secret_skips_decrypt(monkeypatch):
     connections.save_connection(_agent())
 
     def no_decrypt(token):
-        raise AssertionError("decrypt darf für die Anzeige nicht laufen")
+        raise AssertionError("decrypt must not run for display")
 
     monkeypatch.setattr(connections, "decrypt", no_decrypt)
     out = connections.apply_to_step({"type": "agent", "connection": "oc"}, with_secret=False)
@@ -579,25 +588,25 @@ def _spec(*steps: dict) -> dict:
 
 def test_unknown_references_lists_only_missing_agent_connections(monkeypatch):
     connections.save_connection(_agent())
-    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "claude_code")  # Env-Verbindung `env` zählt als bekannt
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "claude_code")  # the env connection `env` counts as known
     spec = _spec(
         {"type": "agent", "name": "ok", "connection": "oc"},
         {"type": "review", "name": "envref", "connection": "env"},
         {"type": "pr_review", "name": "typo", "connection": "ocx"},
-        {"type": "agent", "name": "var", "connection": "{conn}"},  # erst zur Laufzeit aufgelöst
-        {"type": "shell", "name": "sh", "connection": "nope"},  # kein Agent-Step
+        {"type": "agent", "name": "var", "connection": "{conn}"},  # resolved only at runtime
+        {"type": "shell", "name": "sh", "connection": "nope"},  # not an agent step
         {"type": "agent", "name": "plain"},
     )
     assert connections.unknown_references(spec) == ["dev/typo: Agent-Verbindung 'ocx' unbekannt"]
 
 
 def test_unknown_references_without_refs_needs_no_db(monkeypatch):
-    monkeypatch.setattr(connections, "list_connections", lambda *a, **k: pytest.fail("DB-Zugriff ohne Referenz"))
+    monkeypatch.setattr(connections, "list_connections", lambda *a, **k: pytest.fail("DB access without a reference"))
     assert connections.unknown_references(_spec({"type": "agent", "name": "a"})) == []
 
 
 def test_min_masked_secret_len_matches_masking():
-    """Die UI warnt ab derselben Grenze, ab der das Masking greift."""
+    """The UI warns from the same threshold at which masking kicks in."""
     short = "x" * (secrets.MIN_SECRET_LEN - 1)
     connections.save_connection(_agent(secret=short))
     assert short not in connections.secret_values()

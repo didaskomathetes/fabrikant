@@ -63,7 +63,7 @@ def _step_verify(ctx: dict, step: dict, emit) -> dict:
     if red:
         detail = "; ".join(f"{r['name']}: {str(r['output'])[:200]}" for r in red)
         return failed(
-            f"verify FAILED ({len(red)}/{len(results)} rot): {detail}", _verify_failure(kinds), verify=results
+            f"verify FAILED ({len(red)}/{len(results)} red): {detail}", _verify_failure(kinds), verify=results
         )
     return {
         "ok": True,

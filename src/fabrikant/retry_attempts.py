@@ -11,6 +11,7 @@ tick starts due attempts (:func:`start_due_attempts`), a restart releases stale 
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import ModuleType
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 # API error) is postponed by this time — otherwise every
 # scheduler tick (2 s) would claim it again and query GitHub each time.
 ATTEMPT_START_DEFER = timedelta(minutes=1)
+_logger = logging.getLogger(__name__)
 
 
 def _rc() -> ModuleType:
@@ -86,7 +88,9 @@ class _Attempt:
 
         No-op on the chain if the claim no longer belongs to us."""
         c = self.chain
-        print(_t("retry_chains.fabrikant_retry_attempt_not_started", v1=self.run_id, v2=c.key, reason=reason))
+        _logger.info(
+            "%s", _t("retry_chains.fabrikant_retry_attempt_not_started", v1=self.run_id, v2=c.key, reason=reason)
+        )
         now = config.utcnow()
         store = _rc().ChainStore()
         if self.manual:
@@ -111,7 +115,7 @@ class _Attempt:
             to=ChainState.DISMISSED,
             next_attempt_at=None,
         )
-        print(_t("retry_chains.fabrikant_retry_chain_trigger_no", v1=c.key))
+        _logger.info("%s", _t("retry_chains.fabrikant_retry_chain_trigger_no", v1=c.key))
         if self.manual:
             self._record_not_started(_t("retry_chains.trigger_no_longer_exists"))
 
@@ -151,7 +155,7 @@ class _Attempt:
         try:
             STORE.create(c.project, self.run_id, record)
         except (OSError, RunStoreError) as e:
-            print(_t("retry_chains.fabrikant_retry_attempt_record_not", v1=self.run_id, e=e))
+            _logger.warning("%s", _t("retry_chains.fabrikant_retry_attempt_record_not", v1=self.run_id, e=e))
 
     def _prepare(self) -> dict | None:
         """Check gates, load trigger variables, re-check claim ownership.
@@ -203,9 +207,9 @@ class _Attempt:
                 chain_key=c.trigger_key,
             )
         except Exception as e:
-            print(f"[fabrikant] Retry-Versuch {self.run_id} fehlgeschlagen: {e}")
+            _logger.warning("[fabrikant] Retry attempt %s failed: %s", self.run_id, e)
             if not self._finish_crashed(e):
-                self.abort(f"Start fehlgeschlagen: {e}")
+                self.abort(f"Start failed: {e}")
 
     def _finish_crashed(self, exc: Exception) -> bool:
         """``run_loop`` aborted after the record was created (e.g.
@@ -229,7 +233,7 @@ class _Attempt:
             try:
                 STORE.write(c.project, self.run_id, record, expect=RunStatus.RUNNING)
             except (OSError, RunStoreError) as e:
-                print(_t("retry_chains.fabrikant_retry_attempt_record_not", v1=self.run_id, e=e))
+                _logger.warning("%s", _t("retry_chains.fabrikant_retry_attempt_record_not", v1=self.run_id, e=e))
         _rc().record_run_end(c.project, record)
         return True
 
@@ -274,12 +278,12 @@ def _spawn_manual(attempt: _Attempt) -> None:
 
 
 def _end_chain(store: ChainStore, chain: RetryChain, to: ChainState, now: datetime, why: str) -> None:
-    """Unclaimed Kette beenden (parallel weiterentwickelt → nichts tun)."""
+    """End an unclaimed chain (developed further in parallel → do nothing)."""
     with contextlib.suppress(InvalidTransition):
         store.transition(
             chain.project, chain.loop, chain.trigger_key, to=to, now=now, next_attempt_at=None, expect_claim=""
         )
-        print(f"[fabrikant] Retry chain {chain.key}: {why} → {to}")
+        _logger.info("[fabrikant] Retry chain %s: %s → %s", chain.key, why, to)
 
 
 def start_due_attempts(projects: dict[str, dict] | None = None) -> list[str]:
@@ -318,7 +322,9 @@ def start_due_attempts(projects: dict[str, dict] | None = None) -> list[str]:
         if not store.claim(chain.project, chain.loop, chain.trigger_key, run_id, now):
             continue  # another starter got the attempt
         started.append(run_id)
-        print(_t("retry_chains.fabrikant_retry_attempt_for_run", attempt=attempt, v2=chain.key, run_id=run_id))
+        _logger.info(
+            "%s", _t("retry_chains.fabrikant_retry_attempt_for_run", attempt=attempt, v2=chain.key, run_id=run_id)
+        )
         _submit(
             _Attempt(
                 chain,
@@ -350,7 +356,12 @@ def release_stale_claims() -> int:
         status = run.get("status") if run is not None else None
         if status in (RunStatus.RUNNING, RunStatus.NEEDS_APPROVAL):
             continue  # attempt still running
-        if run is not None and status in (*FAILED_RUN_STATUSES, RunStatus.PASS, RunStatus.REJECTED):
+        if run is not None and status in (
+            *FAILED_RUN_STATUSES,
+            RunStatus.PASS,
+            RunStatus.REJECTED,
+            RunStatus.CANCELED,
+        ):
             _rc().record_run_end(chain.project, run)
         if chain.next_attempt_at == "":
             # Forced claim (retry now): the attempt never wrote a
@@ -369,5 +380,7 @@ def release_stale_claims() -> int:
         else:
             store.release_claim(chain.project, chain.loop, chain.trigger_key, chain.claimed_run_id, now)
         freed += 1
-        print(_t("retry_chains.fabrikant_retry_chain_claim_released", v1=chain.key, v2=chain.claimed_run_id))
+        _logger.info(
+            "%s", _t("retry_chains.fabrikant_retry_chain_claim_released", v1=chain.key, v2=chain.claimed_run_id)
+        )
     return freed

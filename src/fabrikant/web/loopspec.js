@@ -132,6 +132,52 @@ function formatRunMeta(meta) {
   return rows.length ? `<div class="runmetabox">${rows.join("")}</div>` : "";
 }
 
+// Channels an audit name can carry (ADR 0030, 0064): `cli:<os user>` (CLI), `mcp:<user>` (hosted MCP), or the bare
+// channel name `mcp` (local MCP profile, no user). Any other bare name is a logged-in user of the web UI/API or the
+// chat (chat-started runs store the bare user name).
+const ACTOR_CHANNELS = ["cli", "mcp"];
+
+// `{who, via}` of a run's `started_by`: via "" = web UI/API session or chat, who "" = channel without a user (local
+// MCP); null for runs a trigger started.
+function runActor(startedBy) {
+  if (!startedBy) return null;
+  if (ACTOR_CHANNELS.includes(startedBy)) return { who: "", via: startedBy };
+  const i = startedBy.indexOf(":");
+  const via = i > 0 ? startedBy.slice(0, i) : "";
+  return ACTOR_CHANNELS.includes(via) ? { who: startedBy.slice(i + 1), via } : { who: startedBy, via: "" };
+}
+
+// "dom via MCP" / "via MCP" / "dom": who started a run and through which channel; "" for trigger runs.
+function fmtRunActor(startedBy) {
+  const a = runActor(startedBy);
+  if (!a) return "";
+  if (!a.via) return a.who;
+  const via = t(`run.origin.channel.${a.via}`);
+  return a.who ? t("run.origin.via", { who: a.who, via }) : t("run.origin.viaOnly", { via });
+}
+
+// "by dom via MCP" / "via MCP" for a list row or trace line; "" for trigger runs.
+function fmtRunBy(startedBy) {
+  const a = runActor(startedBy);
+  if (!a) return "";
+  return a.who ? t("run.origin.by", { who: fmtRunActor(startedBy) }) : fmtRunActor(startedBy);
+}
+
+// Who and what started a run, and who decided it (audit fields of the record): rows only for what is set.
+function formatRunOrigin(rec) {
+  const rows = [
+    ["startedBy", fmtRunActor(rec.started_by)],
+    ["note", rec.note],
+    ["retryOf", rec.retry_of],
+    ["replayOf", rec.replay_of],
+    ["approvedBy", rec.approved_by],
+    ["rejectedBy", rec.rejected_by],
+  ].filter(([, v]) => v);
+  return rows.length
+    ? `<div class="runmetabox runorigin">${rows.map(([k, v]) => `<div class="appr-row"><span class="appr-k">${esc(t(`run.origin.${k}`))}</span><span class="appr-v">${esc(v)}</span></div>`).join("")}</div>`
+    : "";
+}
+
 // Token count compact: 950, 12.3k, 1.30M.
 function fmtTokens(n) {
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
@@ -189,6 +235,7 @@ function formatRun(rec) {
           : t("run.retryOther", { st });
     out += `<div class="runretry">${esc(label)}</div>`;
   }
+  out += formatRunOrigin(rec);
   out += formatRunMeta(rec.meta);
   out += formatRunCost(rec.cost);
   if (rec.status === "queued") out += `<div class="runapproval"><div class="appr-title">${esc(t("run.queued"))}</div></div>`;
@@ -199,7 +246,8 @@ function formatRun(rec) {
     // else its run gate.
     out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
-  for (const s of rec.steps || []) {
+  // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
+  for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
     out += `<div class="runstep ${esc(s.status)}">
       <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
       <span class="rsname">${esc(s.name)}</span>

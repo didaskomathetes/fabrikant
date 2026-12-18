@@ -1,4 +1,4 @@
-"""Egress default-deny (ADR 0051): Allowlist, Proxy-Config, Docker-Orchestrierung, Denied-Log."""
+"""Egress default-deny (ADR 0051): allowlist, proxy config, Docker orchestration, denied log."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from fabrikant import egress, sandbox
 
 
 def test_parse_allowlist_strips_comments_and_dedupes():
-    text = "github.com\n# Kommentar\n\napi.github.com\ngithub.com\n  huggingface.co  \n"
+    text = "github.com\n# comment\n\napi.github.com\ngithub.com\n  huggingface.co  \n"
     assert egress.parse_allowlist(text) == ["github.com", "api.github.com", "huggingface.co"]
 
 
@@ -22,7 +22,7 @@ def test_load_allowlist_builtin_plus_env_and_file(tmp_path, monkeypatch):
     env = {egress.ALLOWLIST_FILE_VAR: str(f), egress.ALLOWLIST_VAR: "example.org, github.com"}
     hosts = egress.load_allowlist(env)
     assert hosts[: len(egress.BUILTIN_ALLOWLIST)] == list(egress.BUILTIN_ALLOWLIST)
-    assert hosts[len(egress.BUILTIN_ALLOWLIST) :] == ["huggingface.co", "example.org"]  # Duplikat weg
+    assert hosts[len(egress.BUILTIN_ALLOWLIST) :] == ["huggingface.co", "example.org"]  # duplicate removed
 
 
 # ---------------------------------------------------------------- Proxy-Config
@@ -30,20 +30,20 @@ def test_render_proxy_config_is_default_deny():
     cfg = egress.EgressConfig(allowlist=("github.com", "example.org"))
     text = egress.render_proxy_config(cfg)
     assert f"Port {egress.PROXY_PORT_IN_CONTAINER}" in text
-    # Default-Deny-Semantik: Filter-DATEI + FilterDefaultDeny (ohne beides erlaubte Tinyproxy ALLES)
+    # Default-deny semantics: filter FILE + FilterDefaultDeny (without both, Tinyproxy would allow EVERYTHING)
     assert f'Filter "{egress.FILTER_PATH}"' in text
     assert "FilterDefaultDeny Yes" in text
-    # Muster sind ERE; ohne FilterType ere nutzt Tinyproxy BRE und sperrt alles
+    # Patterns are ERE; without FilterType ere, Tinyproxy uses BRE and blocks everything
     assert egress.FILTER_TYPE_LINE in text.splitlines()
-    # Inline-Filter wäre ein (falscher) Dateipfad; DefaultPort/StartServers sind keine Tinyproxy-Direktiven
+    # An inline filter would be a (wrong) file path; DefaultPort/StartServers are not Tinyproxy directives
     assert 'Filter "github.com"' not in text
     assert "DefaultPort" not in text
     assert "StartServers" not in text
-    # Clients: nur die gepinnten Subnets (Sandbox = Agenten, Egress = Host via published Port)
+    # Clients: only the pinned subnets (sandbox = agents, egress = host via published port)
     assert "Allow 172.28.0.0/16" in text
     assert "Allow 172.27.0.0/16" in text
-    assert "Allow 127.0.0.1" not in text  # nützt nichts:.published-Port-Verbindungen kommen aus der Bridge
-    # Metadata-Endpoint darf nicht erreichbar sein: kein Allow, keine Filter-Zeile für ihn.
+    assert "Allow 127.0.0.1" not in text  # useless: published-port connections come from the bridge
+    # The metadata endpoint must not be reachable: no Allow, no filter line for it.
     assert "169.254.169.254" not in text
 
 
@@ -69,7 +69,7 @@ def test_render_filter_file_anchors_patterns():
     text = egress.render_filter_file(egress.EgressConfig(allowlist=("github.com", "example.org")))
     assert "^([a-z0-9-]+\\.)*github\\.com$" in text
     assert "^([a-z0-9-]+\\.)*example\\.org$" in text
-    # Keine nackten Domänen (Tinyproxy-Matching ist substring → ohne Anker matcht github.com.attacker.net)
+    # No bare domains (Tinyproxy matching is substring → without anchors it would match github.com.attacker.net)
     assert text.count("github") == 1
 
 
@@ -80,13 +80,13 @@ def test_filter_pattern_semantics():
     assert pat.search("github.com")
     assert pat.search("api.github.com")
     assert pat.search("a.b.github.com")
-    assert not pat.search("github.com.attacker.net")  # Suffix-Übergriff
-    assert not pat.search("evilgithub.com")  # Präfix-Übergriff
+    assert not pat.search("github.com.attacker.net")  # suffix overreach
+    assert not pat.search("evilgithub.com")  # prefix overreach
 
 
-@pytest.mark.skipif(shutil.which("grep") is None, reason="grep fehlt")
+@pytest.mark.skipif(shutil.which("grep") is None, reason="grep missing")
 def test_filter_file_matches_with_posix_ere(tmp_path):
-    """Muster gegen echtes POSIX-ERE (grep -E ≈ regcomp(REG_EXTENDED) in Tinyproxy)."""
+    """Patterns against real POSIX ERE (grep -E ≈ regcomp(REG_EXTENDED) in Tinyproxy)."""
     flt = tmp_path / "filter.txt"
     flt.write_text(egress.render_filter_file(egress.EgressConfig(allowlist=("github.com",))))
     hosts = ["github.com", "api.github.com", "github.com.attacker.net", "evilgithub.com"]
@@ -103,11 +103,11 @@ def test_from_env_reads_port_image_allowlist(monkeypatch):
     cfg = egress.EgressConfig.from_env()
     assert cfg.port == 9911
     assert cfg.image == "my/proxy:1"
-    assert {"example.org", "github.com"} <= set(cfg.allowlist)  # Builtins bleiben
+    assert {"example.org", "github.com"} <= set(cfg.allowlist)  # the builtins remain
 
 
 def test_from_env_invalid_port_raises_cleanly(monkeypatch):
-    monkeypatch.setenv(egress.PORT_VAR, "achtzehn")
+    monkeypatch.setenv(egress.PORT_VAR, "eighteen")
     with pytest.raises(RuntimeError, match=egress.PORT_VAR):
         egress.EgressConfig.from_env()
     monkeypatch.setenv(egress.PORT_VAR, "70000")
@@ -162,7 +162,7 @@ def test_idle_timeout_bounds_are_inclusive():
     "entry", ["com", "169.254.169.254", "localhost", "a/b.com", "git hub.com", "-x.com", "a[b]c.com", "x.123", ""]
 )
 def test_normalize_domain_rejects_broad_or_malformed_entries(entry):
-    """`com` würde ganze TLDs freigeben, IP-Literale/Klammern verbiegen den Filter."""
+    """`com` would allow entire TLDs; IP literals/brackets distort the filter."""
     with pytest.raises(RuntimeError):
         egress.normalize_domain(entry)
 
@@ -177,7 +177,7 @@ def test_load_allowlist_rejects_invalid_env_entry_and_missing_file(tmp_path):
     with pytest.raises(RuntimeError, match="Ungültiger"):
         egress.load_allowlist({egress.ALLOWLIST_VAR: "ok.example,com"})
     with pytest.raises(RuntimeError, match=egress.ALLOWLIST_FILE_VAR):
-        egress.load_allowlist({egress.ALLOWLIST_FILE_VAR: str(tmp_path / "fehlt.txt")})
+        egress.load_allowlist({egress.ALLOWLIST_FILE_VAR: str(tmp_path / "missing.txt")})
 
 
 def test_from_env_validates_subnets():
@@ -194,9 +194,9 @@ def test_agent_proxy_url_points_at_proxy_container():
 
 
 def test_custom_subnets_flow_into_allow_and_network_create(tmp_path, monkeypatch):
-    """Überschriebene Subnets müssen in `Allow`-Zeilen UND `network create
-    --subnet` landen — sonst erlauben/pinnt die Config andere Netze, als die
-    Agent-Container tatsächlich haben."""
+    """Overridden subnets must end up in `Allow` lines AND in `network create
+    --subnet` — otherwise the config allows/pins different networks than the
+    agent containers actually have."""
     env = {egress.EGRESS_SUBNET_VAR: "10.44.0.0/24", egress.SANDBOX_SUBNET_VAR: "10.45.0.0/24"}
     cfg = egress.EgressConfig.from_env(env)
     assert cfg.client_subnets == ("10.45.0.0/24", "10.44.0.0/24")
@@ -215,7 +215,7 @@ def test_write_proxy_config_writes_conf_filter_and_logdir(tmp_path):
     assert oct(conf.stat().st_mode & 0o777) == "0o600"
     assert oct(flt.stat().st_mode & 0o777) == "0o600"
     assert oct(log_dir.stat().st_mode & 0o777) == "0o700"
-    # Logdatei vorab angelegt (Eigentümer = Host-User, der Proxy läuft mit derselben uid).
+    # Log file created upfront (owner = host user; the proxy runs with the same uid).
     log_file = log_dir / egress.LOG_NAME
     assert log_file.is_file() and oct(log_file.stat().st_mode & 0o777) == "0o600"
     assert "FilterDefaultDeny Yes" in conf.read_text()
@@ -223,15 +223,15 @@ def test_write_proxy_config_writes_conf_filter_and_logdir(tmp_path):
 
 
 def test_log_path_matches_container_mount(tmp_path):
-    """Der in-Container-Logpfad muss auf `cfg.log_path` abbilden (Mount
-    `{conf_dir}/log:/log`) — sonst findet `collect_denied` die Datei nie und
-    die Denied-Auswertung (Injection-Signal) bleibt still tot."""
+    """The in-container log path must map to `cfg.log_path` (mount
+    `{conf_dir}/log:/log`) — otherwise `collect_denied` never finds the file and
+    the denied evaluation (injection signal) stays silently dead."""
     cfg = egress.EgressConfig(conf_dir=tmp_path / "egress")
     host_log = cfg.log_path
     container_log = egress.LOG_PATH
     assert container_log == "/log/" + host_log.relative_to(cfg.conf_dir / "log").as_posix()
     egress.write_proxy_config(cfg)
-    assert host_log.parent.is_dir(), "Log-Verzeichnis muss vor dem Proxy-Start existieren"
+    assert host_log.parent.is_dir(), "log directory must exist before the proxy starts"
 
 
 # ---------------------------------------------------------------- Docker
@@ -253,7 +253,7 @@ def test_start_pins_subnets_hardens_proxy_and_mounts(tmp_path, monkeypatch):
     monkeypatch.setattr(egress, "_port_open", lambda port: True)
     cfg = egress.EgressConfig(conf_dir=tmp_path)
     assert egress.start(cfg) == egress.PROXY_CONTAINER
-    # Subnets sind GEpinnt (ohne Pin träfen die Allow-Zeilen nie die echten Container-IPs)
+    # Subnets are PINNED (without pinning, the Allow lines would never match the real container IPs)
     assert calls[0] == ["network", "create", "--subnet", egress.EGRESS_SUBNET, egress.EGRESS_NET]
     assert calls[1] == ["network", "create", "--internal", "--subnet", egress.SANDBOX_SUBNET, egress.SANDBOX_NET]
     assert calls[2] == ["rm", "-f", egress.PROXY_CONTAINER]
@@ -261,7 +261,7 @@ def test_start_pins_subnets_hardens_proxy_and_mounts(tmp_path, monkeypatch):
     assert run[0] == "run" and "-d" in run
     assert run[run.index("--network") + 1] == egress.EGRESS_NET
     assert calls[4] == ["network", "connect", egress.SANDBOX_NET, egress.PROXY_CONTAINER]
-    # Härtung des (untrusted Verkehr verarbeitenden) Proxys
+    # Hardening of the proxy (which processes untrusted traffic)
     assert run[run.index("--cap-drop") + 1] == "ALL"
     assert "--cap-add" not in run
     assert run[run.index("-u") + 1] == f"{os.getuid()}:{os.getgid()}"
@@ -305,7 +305,7 @@ def test_default_image_is_pinned_by_digest():
 
 
 def _fake_docker(monkeypatch, responses):
-    """`_docker` mit Skript: (returncode, stdout, stderr) je Aufruf, in Reihenfolge."""
+    """`_docker` with a script: (returncode, stdout, stderr) per call, in order."""
     calls: list[list[str]] = []
     queue = list(responses)
 
@@ -319,11 +319,11 @@ def _fake_docker(monkeypatch, responses):
 
 
 def test_existing_network_with_wrong_config_is_rejected(monkeypatch):
-    """Ein vorhandenes `fabrikant-sandbox` OHNE internal wäre stille Isolationslücke."""
+    """An existing `fabrikant-sandbox` WITHOUT internal would be a silent isolation gap."""
     _fake_docker(
         monkeypatch, [(1, "", "network with name fabrikant-egress already exists"), (0, "false 172.27.0.0/16 ", "")]
     )
-    egress._ensure_network(egress.EGRESS_NET, egress.EGRESS_SUBNET, internal=False)  # passt → ok
+    egress._ensure_network(egress.EGRESS_NET, egress.EGRESS_SUBNET, internal=False)  # matches → ok
     _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "false 172.28.0.0/16 ", "")])
     with pytest.raises(RuntimeError, match="anderer Konfiguration"):
         egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)
@@ -331,7 +331,7 @@ def test_existing_network_with_wrong_config_is_rejected(monkeypatch):
     with pytest.raises(RuntimeError, match="anderer Konfiguration"):
         egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)
     _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "true 172.28.0.0/16 ", "")])
-    egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)  # passt → ok
+    egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)  # matches → ok
 
 
 def test_docker_missing_or_hanging_raises_runtime_error(monkeypatch):
@@ -356,7 +356,7 @@ def test_is_running_reads_container_state(monkeypatch):
 
 
 # ---------------------------------------------------------------- Denied-Log
-# Zeilen aus einem echten Lauf von tinyproxy 1.11.0 (Quell-IP = Bridge-Gateway bei published Port).
+# Lines from a real run of tinyproxy 1.11.0 (source IP = bridge gateway with a published port).
 _LOG = [
     "CONNECT   Nov 07 22:51:04.029 [1]: Connect (file descriptor 5): 172.28.0.2",
     "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1",
@@ -386,20 +386,20 @@ def test_collect_denied_dedupes_within_batch_and_tracks_offset(tmp_path):
     log = tmp_path / "tinyproxy.log"
     state = tmp_path / "offset"
     log.write_text("\n".join(_LOG + _LOG) + "\n")
-    assert len(egress.collect_denied(log, state)) == 2  # Duplikate im selben Abgleich fallen weg
+    assert len(egress.collect_denied(log, state)) == 2  # duplicates in the same collection are dropped
     assert state.read_text().strip() == str(log.stat().st_size)
-    assert egress.collect_denied(log, state) == []  # nichts Neues
+    assert egress.collect_denied(log, state) == []  # nothing new
     with log.open("a") as f:
         f.write("\n".join(_LOG[:3]) + "\n")
     ev = egress.collect_denied(log, state)
-    assert [(e.source, e.target) for e in ev] == [("172.28.0.2", "example.org")]  # neuer Abgleich meldet erneut
+    assert [(e.source, e.target) for e in ev] == [("172.28.0.2", "example.org")]  # a new collection reports again
 
 
 def test_collect_denied_leaves_partial_last_line_for_next_poll(tmp_path):
     log = tmp_path / "tinyproxy.log"
     state = tmp_path / "offset"
     full = "\n".join(_LOG[:3]) + "\n"
-    log.write_text(full + _LOG[3][:20])  # Proxy schreibt gerade
+    log.write_text(full + _LOG[3][:20])  # the proxy is writing right now
     egress.collect_denied(log, state)
     assert state.read_text() == str(len(full.encode()))
     with log.open("a") as f:
@@ -408,27 +408,27 @@ def test_collect_denied_leaves_partial_last_line_for_next_poll(tmp_path):
 
 
 def test_collect_denied_without_log_is_empty(tmp_path):
-    assert egress.collect_denied(tmp_path / "fehlt.log", tmp_path / "offset") == []
+    assert egress.collect_denied(tmp_path / "missing.log", tmp_path / "offset") == []
 
 
 def test_collect_denied_unreadable_log_is_an_error_not_silence(tmp_path):
-    """Ein nicht lesbares Log (z. B. root:0600) darf die Auswertung nicht still totlegen."""
+    """An unreadable log (e.g. root:0600) must not silently kill the evaluation."""
     log = tmp_path / "tinyproxy.log"
     log.write_text("x\n")
     log.chmod(0)
-    if os.access(log, os.R_OK):  # root liest trotzdem
-        pytest.skip("läuft als root")
+    if os.access(log, os.R_OK):  # root reads anyway
+        pytest.skip("running as root")
     with pytest.raises(PermissionError):
         egress.collect_denied(log, tmp_path / "offset")
 
 
 def test_collect_denied_resets_offset_on_log_rotation(tmp_path):
-    """Log rotiert/geschnitten (neue Datei ist kürzer) → Offset auf 0 zurück,
-    neue Entries werden NICHT überlesen."""
+    """Log rotated/truncated (new file is shorter) → offset reset to 0,
+    new entries are NOT skipped over."""
     log = tmp_path / "tinyproxy.log"
     state = tmp_path / "offset"
     log.write_text("\n".join(_LOG) + "\n")
-    egress.collect_denied(log, state)  # Offset = Fullsize
+    egress.collect_denied(log, state)  # offset = full size
     log.write_text("\n".join(_LOG[6:]) + "\n")
     ev = egress.collect_denied(log, state)
     assert [e.target for e in ev] == ["169.254.169.254"]
@@ -436,8 +436,8 @@ def test_collect_denied_resets_offset_on_log_rotation(tmp_path):
 
 
 def test_proxy_user_is_container_root_under_rootless_docker(monkeypatch):
-    # rootless: Container-root = Host-User (User-Namespace); Host-uid im Container wäre eine subuid
-    # ohne Zugriff auf die 0600-Config.
+    # rootless: container root = host user (user namespace); the host uid in the container would be a subuid
+    # without access to the 0600 config.
     assert egress.proxy_user(rootless=True) == "0:0"
     assert egress.proxy_user(rootless=False) == f"{os.getuid()}:{os.getgid()}"
     monkeypatch.setattr(egress, "_docker_rootless", lambda: True)
@@ -656,11 +656,11 @@ def test_parse_egress_counts_subtracts_denied_per_host():
 def test_parse_egress_counts_sanitizes_target_and_skips_garbage():
     lines = [
         "garbage",
-        # Ziel kommt vom Agenten (untrusted): Steuerzeichen raus, Kleinschreibung.
+        # The target comes from the agent (untrusted): strip control characters, lowercase.
         "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT EVIL\x1b.ORG:443 HTTP/1.1",
         "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http://EXAMPLE.com:8080/a?b=1 HTTP/1.1",
         "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT host-no-port HTTP/1.1",
-        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http:///path HTTP/1.1",  # kein Host
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http:///path HTTP/1.1",  # no host
     ]
     counts = egress.parse_egress_counts(lines)
     assert counts.requests == {"evil.org": 1, "example.com": 1, "host-no-port": 1}
@@ -670,7 +670,7 @@ def test_parse_egress_counts_sanitizes_target_and_skips_garbage():
 def test_render_prometheus_egress_counts_hosts(tmp_path):
     log = tmp_path / "tinyproxy.log"
     log.write_text("\n".join(_LOG) + "\n")
-    text = egress.render_prometheus([tmp_path / "fehlt.log", log])  # fehlendes Log wird übersprungen
+    text = egress.render_prometheus([tmp_path / "missing.log", log])  # a missing log is skipped
     assert "# TYPE fabrikant_egress_requests_total counter" in text
     assert 'fabrikant_egress_requests_total{host="github.com"} 1' in text
     # Refused hosts are proxied requests never: only denied entries, no request series.
@@ -678,7 +678,7 @@ def test_render_prometheus_egress_counts_hosts(tmp_path):
     assert 'fabrikant_egress_requests_total{host="example.org"}' not in text
     assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
     assert 'fabrikant_egress_denied_total{host="169.254.169.254"} 1' in text
-    # Leere Exportlage: HELP/TYPE ohne Samples.
+    # Empty export state: HELP/TYPE without samples.
     # 2 per-host families + 2 lifecycle counters + the lifetime histogram.
     assert egress.render_prometheus([]).count("# HELP") == 5
     assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
@@ -688,8 +688,8 @@ def test_render_prometheus_egress_skips_unreadable_log(tmp_path):
     log = tmp_path / "tinyproxy.log"
     log.write_text("x\n")
     log.chmod(0)
-    if os.access(log, os.R_OK):  # root liest trotzdem
-        pytest.skip("läuft als root")
+    if os.access(log, os.R_OK):  # root reads anyway
+        pytest.skip("running as root")
     assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([log])
 
 
@@ -700,10 +700,10 @@ def test_egress_prometheus_text_cached_within_ttl(tmp_path, monkeypatch):
     egress.reset_prometheus_cache()
     first = egress.prometheus_text()
     log.write_text("\n".join(_LOG + _LOG) + "\n")
-    assert egress.prometheus_text() == first  # TTL-Cache
+    assert egress.prometheus_text() == first  # TTL cache
     egress.reset_prometheus_cache()
     assert 'fabrikant_egress_requests_total{host="github.com"} 2' in egress.prometheus_text()
-    monkeypatch.setattr(egress, "PROMETHEUS_CACHE_TTL_S", 0.0)  # abgelaufener Cache → neu gelesen
+    monkeypatch.setattr(egress, "PROMETHEUS_CACHE_TTL_S", 0.0)  # expired cache → re-read
     log.write_text("\n".join(_LOG * 3) + "\n")
     assert 'fabrikant_egress_requests_total{host="github.com"} 3' in egress.prometheus_text()
     egress.reset_prometheus_cache()
@@ -717,8 +717,8 @@ def test_default_log_paths_cover_both_profiles(runs_dir):
 
 def test_default_log_paths_ignore_broken_egress_env(runs_dir, monkeypatch):
     """A misconfigured egress env must not break the log-path derivation (and thus /api/metrics)."""
-    monkeypatch.setenv(egress.PORT_VAR, "kaputt")
-    monkeypatch.setenv(egress.CHAT_PORT_VAR, "kaputt")
+    monkeypatch.setenv(egress.PORT_VAR, "broken")
+    monkeypatch.setenv(egress.CHAT_PORT_VAR, "broken")
     monkeypatch.setenv(egress.ALLOWLIST_FILE_VAR, "/nonexistent/allowlist.txt")
     paths = egress._default_log_paths()
     assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]

@@ -280,7 +280,7 @@ def _alert_issue(provider: Provider, gh: str, labels: list[str], record: dict, t
     kind = parse_kind(record.get("failure_kind"))
     run_info = (
         f"Run `{record['id']}` · Trigger: `{record.get('trigger', '')}` · "
-        f"Fehlerklasse: **{_kind_label(kind)}**\n\n```\n{tail}\n```"
+        f"Failure class: **{_kind_label(kind)}**\n\n```\n{tail}\n```"
     )
     try:
         existing = _find_open_alert(provider, gh, labels, marker)

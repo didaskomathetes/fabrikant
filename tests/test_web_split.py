@@ -1,13 +1,13 @@
-"""Das Web-Frontend ist entlang der ehemaligen app.js-Sektionen gesplittet (Plain Scripts, kein Build).
+"""The web frontend is split along the former app.js sections (plain scripts, no build).
 
-Geprüft wird statisch (kein Browser):
-- index.html lädt die Split-Dateien in der Abhängigkeits-Reihenfolge
-- jede geladene Datei existiert und bleibt überschaubar groß
-- kein ``sort()`` ohne Komparator (javascript:S2871) und keine freischwebenden
-  Async-Aufrufe ohne ``void``/``await`` (javascript:S9383) an allen async
-  deklarierten Funktionen der Split-Dateien — auch nicht als nackte
-  Callback-Referenz an ``addEventListener``/``setInterval``/``setTimeout``
-- ``biome.json`` deckt alle Split-Dateien ab (nicht nur ``app.js``)
+Checked statically (no browser):
+- index.html loads the split files in dependency order
+- every loaded file exists and stays a reviewable size
+- no ``sort()`` without a comparator (javascript:S2871) and no floating async
+  calls without ``void``/``await`` (javascript:S9383) on all async-declared
+  functions of the split files — not even as a bare callback reference to
+  ``addEventListener``/``setInterval``/``setTimeout``
+- ``biome.json`` covers all split files (not only ``app.js``)
 """
 
 import fnmatch
@@ -18,16 +18,19 @@ from fabrikant import config
 
 WEB_DIR = config.WEB_DIR
 
-# Lade-Reihenfolge wie in index.html: dashboard (eigenständig) zuerst, danach die
-# app.js-Sektionen in ihrer ursprünglichen Reihenfolge (panels.js enthält den Boot).
+# Load order as in index.html: dashboard (standalone) first, then the
+# app.js sections in their original order (panels.js contains the boot).
 EXPECTED_SCRIPTS = [
     "dashboard.js",
+    "cardstyle.js",
+    "flowmap.js",
     "app.js",
     "inbox.js",
     "memory.js",
     "history.js",
     "graph.js",
     "editor.js",
+    "editor-forms.js",
     "loopspec.js",
     "runview.js",
     "panels.js",
@@ -35,14 +38,13 @@ EXPECTED_SCRIPTS = [
 
 
 def _async_function_names() -> set[str]:
-    """Alle Namen, die in den Split-Dateien als ``async function`` deklariert sind.
+    """All names declared as ``async function`` in the split files.
 
-    Geprüft werden alle deklariert async Loader/Handler (javascript:S9383) —
-    auch neue, ohne dass eine Liste gepflegt werden muss. ``api`` ist
-    eingeschlossen: Seine wenigen komponierten Aufrufe (mehrzeiliges
-    ``await Promise.all([...])``, mehrzeilige ``.catch``-Ketten, Rückgabe
-    durch ``postJson``) erkennt ``test_no_floating_async_calls`` über
-    Kontext-Fenster um den Aufruf.
+    Checks all declared async loaders/handlers (javascript:S9383) — also new
+    ones, without maintaining a list. ``api`` is included: its few composed
+    calls (multi-line ``await Promise.all([...])``, multi-line ``.catch``
+    chains, return via ``postJson``) are detected by
+    ``test_no_floating_async_calls`` via context windows around the call.
     """
     names: set[str] = set()
     for name in EXPECTED_SCRIPTS:
@@ -65,16 +67,16 @@ def test_index_loads_split_scripts_in_dependency_order():
 
 def test_every_loaded_script_exists():
     for name in EXPECTED_SCRIPTS:
-        assert (WEB_DIR / name).is_file(), f"{name} in index.html geladen, aber nicht vorhanden"
+        assert (WEB_DIR / name).is_file(), f"{name} loaded in index.html but does not exist"
 
 
 def test_each_split_file_stays_reviewable():
     for name in EXPECTED_SCRIPTS:
-        assert len(_js(name).splitlines()) < 1000, f"{name} ist wieder zu einem Monolithen gewachsen"
+        assert len(_js(name).splitlines()) < 1000, f"{name} has grown back into a monolith"
 
 
 def test_bytext_is_defined_before_the_memory_sort_uses_it():
-    """byText steht in inbox.js; memory.js (später geladen) nutzt ihn als sort-Komparator."""
+    """byText is in inbox.js; memory.js (loaded later) uses it as a sort comparator."""
     assert "const byText" in _js("inbox.js")
     assert "[...names].sort(byText)" in _js("memory.js")
     assert EXPECTED_SCRIPTS.index("inbox.js") < EXPECTED_SCRIPTS.index("memory.js")
@@ -86,15 +88,15 @@ def test_no_sort_without_comparator():
         for i, line in enumerate(_js(name).splitlines(), 1):
             if re.search(r"\.sort\(\s*\)", line):
                 offenders.append(f"{name}:{i}: {line.strip()}")
-    assert not offenders, "sort() ohne Komparator (S2871):\n" + "\n".join(offenders)
+    assert not offenders, "sort() without a comparator (S2871):\n" + "\n".join(offenders)
 
 
 def test_no_floating_async_calls():
     async_names = _async_function_names()
-    assert async_names, "keine async-Funktionen gefunden — S9383-Guard prüft nichts"
-    # Die im Review beanstandeten S9383-Stellen müssen vom Guard erfasst sein:
-    # der Guard leitet die Namen aus den ``async function``-Deklarationen ab
-    # (keine gepflegte Allowlist), diese Namen dürfen also nie fehlen.
+    assert async_names, "no async functions found — the S9383 guard checks nothing"
+    # The S9383 spots flagged in review must be covered by the guard:
+    # the guard derives the names from the ``async function`` declarations
+    # (no maintained allowlist), so these names must never be missing.
     assert {
         "loadTranscript",
         "openLoopSpec",
@@ -113,7 +115,7 @@ def test_no_floating_async_calls():
         for i, code in enumerate(codes):
             for m in call.finditer(code):
                 if re.search(rf"async function {m.group(1)}\b", code):
-                    continue  # die Deklaration selbst
+                    continue  # the declaration itself
                 prefix = code[: m.start()]
                 # ``return`` counts as handled only via the caller: a sync
                 # caller that ignores the result drops the promise silently.
@@ -137,14 +139,14 @@ def test_no_floating_async_calls():
                     continue
                 offenders.append(f"{name}:{i + 1}: {lines[i].strip()}")
                 break
-    assert not offenders, "Freischwebende Async-Aufrufe ohne void/await (S9383):\n" + "\n".join(offenders)
+    assert not offenders, "Floating async calls without void/await (S9383):\n" + "\n".join(offenders)
 
 
 def test_no_bare_async_callbacks():
-    """Eine async-Funktion als nackte Callback-Referenz (``addEventListener("click", openSettings)``,
-    ``setInterval(refreshSchedule, …)``) erzeugt eine freischwebende Promise, die der
-    Aufruf-Guard oben nicht sieht — sie gehört in einen ``() => void …()``-Wrapper."""
-    async_names = _async_function_names() - {"api"}  # "api" taucht in Pfadstrings auf
+    """An async function as a bare callback reference (``addEventListener("click", openSettings)``,
+    ``setInterval(refreshSchedule, …)``) creates a floating promise that the call guard
+    above does not see — it belongs in a ``() => void …()`` wrapper."""
+    async_names = _async_function_names() - {"api"}  # "api" appears in path strings
     offenders = []
     for name in EXPECTED_SCRIPTS:
         lines = _js(name).splitlines()
@@ -156,16 +158,16 @@ def test_no_bare_async_callbacks():
                 if m.group(1) in async_names:
                     offenders.append(f"{name}:{i + 1}: {lines[i].strip()}")
                     break
-    assert not offenders, "Async-Funktionen nackt als Callback übergeben (S9383):\n" + "\n".join(offenders)
+    assert not offenders, "Async functions passed bare as callbacks (S9383):\n" + "\n".join(offenders)
 
 
 def test_biome_covers_all_split_scripts():
-    """biome.json muss alle Split-Dateien linten, nicht nur app.js/dashboard.js."""
+    """biome.json must lint all split files, not only app.js/dashboard.js."""
     biome = json.loads((WEB_DIR.parent.parent.parent / "biome.json").read_text(encoding="utf-8"))
     includes = biome.get("files", {}).get("includes", [])
     for name in EXPECTED_SCRIPTS:
         target = f"src/fabrikant/web/{name}"
-        # ``**/`` meint in Biome "null oder mehr Verzeichnisse" — fnmatch kennt das nicht.
+        # ``**/`` means "zero or more directories" in Biome — fnmatch knows no such thing.
         variants = [
             v
             for pat in includes
@@ -173,11 +175,11 @@ def test_biome_covers_all_split_scripts():
             for v in {pat, pat.replace("/**/", "/"), pat.replace("**/", "")}
         ]
         assert any(fnmatch.fnmatch(target, pat) for pat in variants), (
-            f"{name} nicht in biome.json files.includes: {includes}"
+            f"{name} not in biome.json files.includes: {includes}"
         )
 
 
 def test_boot_sequence_stays_in_the_last_script():
     assert "void i18nReady.then(initSession).catch" in _js(EXPECTED_SCRIPTS[-1])
     for name in EXPECTED_SCRIPTS[:-1]:
-        assert "i18nReady.then(initSession)" not in _js(name), f"Boot-Sequenz gehört in {EXPECTED_SCRIPTS[-1]}"
+        assert "i18nReady.then(initSession)" not in _js(name), f"the boot sequence belongs in {EXPECTED_SCRIPTS[-1]}"

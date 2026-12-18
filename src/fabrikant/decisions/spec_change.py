@@ -441,7 +441,7 @@ class SpecChange(Kind):
 
     def agent_subject(self, req: DecisionRequest) -> dict[str, Any]:
         """Without ``base`` and ``content``: the spec texts hold secrets under keys that masking for agents does not
-        see inside a text (``DB_PASSWORT: …``), and both together are three times a spec. The review has the diff
+        see inside a text (``DB_PASSWORD: …``), and both together are three times a spec. The review has the diff
         and the new spec masked line by line."""
         return {k: v for k, v in req.subject.items() if k not in AGENT_HIDDEN_SUBJECT}
 

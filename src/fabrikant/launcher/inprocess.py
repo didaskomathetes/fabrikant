@@ -15,15 +15,58 @@ as callables when building the launcher (``engine._get_launcher``).
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
-import traceback
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from .. import config
-from .port import LauncherStatus
+from ..runmodel import TERMINAL_RUN_STATUSES, RunStatus
+from .port import LauncherStatus, RunHandle, RunOutcome
+
+if TYPE_CHECKING:
+    from ..runrequest import RunRequest
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class _Active:
+    """Local state of a run started by one launcher instance."""
+
+    event: threading.Event = field(default_factory=threading.Event)
+    outcome: RunOutcome | None = None
+    started: bool = False
+
+
+_TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
+#: Polling interval of :meth:`InProcessLauncher.wait` while it watches the store (seconds).
+_WAIT_POLL_S = 0.05
+#: Retry interval of :meth:`InProcessLauncher.cancel` while a just-started run writes its record (seconds).
+_CANCEL_POLL_S = 0.02
+#: How long :meth:`InProcessLauncher.cancel` waits for a just-started run to write its record (seconds).
+_CANCEL_RECORD_WAIT_S = 30.0
+
+
+def _load_record(run_id: str, project: str | None = None) -> dict[str, Any] | None:
+    from ..runstore import STORE, RunStoreError
+
+    try:
+        return STORE.get_record(run_id, project) if project else STORE.get_record(run_id)
+    except (RunStoreError, OSError):
+        return None
+
+
+def _record_outcome(record: dict[str, Any]) -> RunOutcome:
+    return RunOutcome(
+        run_id=str(record.get("id") or ""),
+        project=str(record.get("project") or ""),
+        status=str(record.get("status") or ""),
+        record=record,
+    )
 
 
 class SystemLane:
@@ -66,7 +109,7 @@ class SystemLane:
             try:
                 work()
             except Exception:
-                traceback.print_exc()
+                log.exception("system lane work item failed")
             finally:
                 with self._lock:
                     self._busy -= 1
@@ -106,7 +149,7 @@ class SystemLane:
         if first:
             dropped = self._drop_queued()
             if dropped:
-                print(f"[fabrikant] system lane closed: {dropped} queued run(s) dropped, not started")
+                log.warning("system lane closed: %s queued run(s) dropped, not started", dropped)
             for _ in threads:
                 self._queue.put(None)  # the workers finish their running item, then stop
         deadline = time.monotonic() + max(0.0, timeout)
@@ -116,21 +159,146 @@ class SystemLane:
 
 
 class InProcessLauncher:
-    """Run launcher that executes work in this process (port: :class:`RunLauncher`)."""
+    """Run launcher that executes work in this process (port: :class:`RunLauncher`).
+
+    The in-process adapter ignores ``RunRequest.spec_snapshot``: the reference is
+    for remote orchestrators (the engine builds its own snapshot); see #648.
+    """
 
     name = "inprocess"
 
-    def __init__(self, pool_factory: Callable[[], Any], pool_or_none: Callable[[], Any | None]):
+    def __init__(
+        self,
+        pool_factory: Callable[[], Any],
+        pool_or_none: Callable[[], Any | None],
+        runner: Callable[[RunRequest], object] | None = None,
+    ):
         # pool_factory: returns the (possibly newly created) pool — for submit.
         # pool_or_none: returns the current pool or None — for status/shutdown
         # (deliberately creates no pool if None).
+        # runner: executes a parsed RunRequest and returns the run record (default: engine.run_loop).
         self._pool_factory = pool_factory
         self._pool_or_none = pool_or_none
+        self._runner = runner or _default_runner
         self._beside = 0  # priority work running in its own thread (status)
         self._beside_lock = threading.Lock()
         self._system: SystemLane | None = None  # created with the first system-lane submission
         self._system_guard = threading.Lock()
         self._system_closed = False
+        self._runs: dict[str, Callable[[], None]] = {}
+        self._runs_guard = threading.Lock()
+        self._active: dict[tuple[str, str], _Active] = {}
+        self._active_guard = threading.Lock()
+
+    def start(self, request: RunRequest) -> RunHandle:
+        """Start a run request asynchronously on the pool after a JSON round trip."""
+        from ..runrequest import RunRequest
+
+        parsed = RunRequest.from_json(request.to_json())
+        handle = RunHandle(parsed.run_id, parsed.project, self.name)
+        entry = _Active()
+        key = (parsed.project, parsed.run_id)
+        with self._active_guard:
+            self._active[key] = entry
+
+        def work() -> None:
+            with self._active_guard:
+                if entry.event.is_set():  # shutdown already gave up on this queued item
+                    return
+                entry.started = True
+            outcome: RunOutcome | None = None
+            try:
+                record = self._runner(parsed)
+                outcome = (
+                    _record_outcome(record)
+                    if isinstance(record, dict)
+                    else RunOutcome(parsed.run_id, parsed.project, str(getattr(record, "status", "")))
+                )
+            except Exception as e:  # noqa: BLE001 - reported through wait(), core books errors
+                log.exception("run %s failed in-process", parsed.run_id)
+                outcome = RunOutcome(
+                    parsed.run_id, parsed.project, RunStatus.ERROR.value, {"id": parsed.run_id, "error": str(e)}
+                )
+            finally:
+                with self._active_guard:
+                    entry.outcome = outcome
+                    entry.event.set()
+
+        try:
+            self._pool_factory().submit(work)
+        except Exception:
+            with self._active_guard:
+                if self._active.get(key) is entry:
+                    self._active.pop(key, None)
+            raise
+        return handle
+
+    def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:
+        """Wait for a local run or poll the store for an adopted foreign run."""
+        key = (handle.project, handle.run_id)
+        entry: _Active | None = None
+        if handle.launcher == self.name:
+            with self._active_guard:
+                entry = self._active.get(key)
+        if entry is not None:
+            if not entry.event.wait(timeout):
+                return None
+            with self._active_guard:
+                outcome = entry.outcome
+                if self._active.get(key) is entry:
+                    self._active.pop(key, None)
+            return outcome
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            record = _load_record(handle.run_id, handle.project)
+            if record is not None and str(record.get("status") or "") in _TERMINAL:
+                return _record_outcome(record)
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            time.sleep(_WAIT_POLL_S)
+
+    def cancel(self, handle: RunHandle) -> bool:
+        """Use the core cancel path (ADR 0098): record request, stop local token.
+
+        A run that was just started may not have written its record yet. While its
+        active entry is alive, retry recording the request until the record exists
+        (or the run finished) so an early cancel is not lost. A terminal or unknown
+        run makes ``request_cancel`` fail and returns False."""
+        from .. import cancellation
+        from ..runstore import RunStoreError
+
+        local = handle.launcher == self.name
+        entry: _Active | None = None
+        if local:
+            with self._active_guard:
+                entry = self._active.get((handle.project, handle.run_id))
+        deadline = time.monotonic() + _CANCEL_RECORD_WAIT_S
+        while True:
+            try:
+                cancellation.request_cancel(handle.project, handle.run_id, actor="launcher")
+                break
+            except (RunStoreError, ValueError):
+                if entry is None or entry.event.is_set() or time.monotonic() >= deadline:
+                    return False
+                entry.event.wait(_CANCEL_POLL_S)
+        if local:
+            token = cancellation.current(handle.project, handle.run_id)
+            if token is not None:
+                token.stop()
+            self.stop(handle.run_id)
+        return True
+
+    def adopt(self, run_id: str) -> RunHandle | None:
+        """Re-attach to a running run whose lease is still live (ADR 0075 stage 2)."""
+        from .. import run_lease
+
+        record = _load_record(run_id)
+        if record is None or str(record.get("status") or "") != "running":
+            return None
+        project = str(record.get("project") or "")
+        if not project or not run_lease.is_held(project, run_id):
+            return None
+        return RunHandle(run_id, project, self.name)
 
     def submit(self, work: Callable[[], None]) -> None:
         self._pool_factory().submit(work)
@@ -163,6 +331,22 @@ class InProcessLauncher:
                 self._beside -= 1
             raise
 
+    def register_run(self, run_id: str, stop: Callable[[], None]) -> None:
+        with self._runs_guard:
+            self._runs[run_id] = stop
+
+    def unregister_run(self, run_id: str) -> None:
+        with self._runs_guard:
+            self._runs.pop(run_id, None)
+
+    def stop(self, run_id: str) -> bool:
+        with self._runs_guard:
+            stop = self._runs.get(run_id)
+        if stop is None:
+            return False
+        stop()
+        return True
+
     def status(self) -> LauncherStatus:
         # Pool/lane not yet created: report the configured size (not 0).
         pool = self._pool_or_none()
@@ -181,7 +365,36 @@ class InProcessLauncher:
         pool = self._pool_or_none()
         if pool is not None:
             pool.shutdown()
+        with self._active_guard:
+            for (project, run_id), entry in self._active.items():
+                if not entry.started and not entry.event.is_set():
+                    # The pool dropped queued work: never let wait(handle, None) block forever.
+                    entry.outcome = RunOutcome(run_id, project, RunStatus.ERROR.value)
+                    entry.event.set()
         with self._system_guard:
             self._system_closed = True  # a lane not yet created is never created
             lane = self._system
         return lane.shutdown(timeout) if lane is not None else True
+
+
+def _default_runner(request: RunRequest) -> dict[str, Any]:
+    """Execute a serialized run request through the core ``engine.run_loop``.
+
+    ``request.spec_snapshot`` is ignored here: the engine builds its own snapshot
+    (the reference is for remote orchestrators, see #648)."""
+    from .. import engine
+
+    return engine.run_loop(
+        request.project,
+        request.loop,
+        trigger=request.trigger,
+        note=request.note,
+        resume_id=request.resume_id,
+        initial_vars=request.initial_vars,
+        run_id=request.run_id,
+        actor=request.actor,
+        attempt=request.attempt,
+        retry_of=request.retry_of,
+        chain_key=request.chain_key,
+        replay_of=request.replay_of,
+    )

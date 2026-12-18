@@ -43,6 +43,10 @@ the legacy file is imported once by :mod:`fabrikant.branches`.
 Active LLM (ADR 0052, in the store since the remaining-state migration): ``active_llm`` holds at most one row
 (``id = 1``: provider + model picked in the UI). Replaces ``state/active_llm``; the legacy file is imported once
 by :mod:`fabrikant.llm`.
+
+Per-user API tokens (ADR 0064, hosted profile): ``api_tokens`` holds one row per token, owned by
+:mod:`fabrikant.api_tokens` — only the SHA-256 of the secret, never the secret itself; revoked and expired tokens
+stay as rows (the list shows them). No foreign key to a user table: users live in the user store (ADR 0030).
 """
 
 from __future__ import annotations
@@ -157,6 +161,10 @@ runs = Table(
     Column("worktree_cleanup_error", Text),
     Column("scratch_cleanup_error", Text),
     Column("state_merge_error", Text),
+    # Cancel request (ADR 0098): recorded when a human asks to cancel, acted on by the orchestrator.
+    Column("cancel_requested_at", Text),
+    Column("cancel_requested_by", Text),
+    Column("cancel_requested_note", Text),
     CheckConstraint("id <> ''", name="id_not_empty"),
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint(in_enum("status", RunStatus), name="status"),
@@ -184,7 +192,7 @@ steps = Table(
     Column("output", Text),
     Column("failure_kind", Text),
     Column("retry_after", Text),
-    Column("verdict", Text),  # fachliches Ergebnis (Migration 0003)
+    Column("verdict", Text),  # business outcome (migration 0003)
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
@@ -196,20 +204,49 @@ def _step_fk() -> ForeignKeyConstraint:
     return ForeignKeyConstraint(["run_id", "step_idx"], ["steps.run_id", "steps.idx"], ondelete="CASCADE")
 
 
+def _usage_columns() -> list[Column]:
+    """Token/cost columns of one agent session (step usage and extra step records)."""
+    return [
+        Column("model", Text),
+        Column("provider", Text),
+        Column("prompt_tokens", Integer),
+        Column("completion_tokens", Integer),
+        Column("total_tokens", Integer),
+        Column("cost_usd", Float),
+        Column("cache_read_tokens", Integer),
+        Column("cache_write_tokens", Integer),
+        Column("billing", Text),
+    ]
+
+
 step_usage = Table(
     "step_usage",
     metadata,
     Column("run_id", Text, primary_key=True),
     Column("step_idx", Integer, primary_key=True),
-    Column("model", Text),
-    Column("provider", Text),
-    Column("prompt_tokens", Integer),
-    Column("completion_tokens", Integer),
-    Column("total_tokens", Integer),
-    Column("cost_usd", Float),
-    Column("cache_read_tokens", Integer),
-    Column("cache_write_tokens", Integer),
-    Column("billing", Text),
+    *_usage_columns(),
+    _step_fk(),
+)
+
+# Extra visible executions a step produced besides its own record (ADR 0097, migration 0023), e.g. a gate's
+# "test · fix 1" agent session and "test · retry 1" re-run; ordered by ``seq``, usage inline (one session each).
+step_records = Table(
+    "step_records",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("step_idx", Integer, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("type", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("duration_s", Float),
+    Column("summary", Text),
+    Column("output", Text),
+    Column("failure_kind", Text),
+    *_usage_columns(),
+    CheckConstraint(in_enum("status", StepStatus), name="status"),
+    CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
+    CheckConstraint(f"failure_kind IS NULL OR {_FAILED_STEP}", name="failure_kind_only_failed"),
     _step_fk(),
 )
 
@@ -310,7 +347,7 @@ run_vars = Table(
     CheckConstraint(in_enum("type", VarType), name="type"),
 )
 
-# ---------------------------------------------------------------- Session-Log (ADR 0002 → ADR 0034 Nr. 7)
+# ---------------------------------------------------------------- Session-Log (ADR 0002 → ADR 0034 no. 7)
 run_events = Table(
     "run_events",
     metadata,
@@ -322,7 +359,7 @@ run_events = Table(
     Column("step_name", Text, nullable=False, server_default=""),
     Column("step_type", Text, nullable=False, server_default=""),
     Column("status", Text, nullable=False, server_default=""),
-    # Opake Fremd-Payload (redigierter JSON-Text), siehe Moduldoku.
+    # Opaque external payload (redacted JSON text), see the module doc.
     Column("data", Text, nullable=False, server_default="{}"),
     CheckConstraint("kind <> ''", name="kind_not_empty"),
 )
@@ -354,6 +391,7 @@ run_checkpoints = Table(
 RECORD_CHILD_TABLES = (
     steps,
     step_usage,
+    step_records,
     review_results,
     review_findings,
     review_acceptance,
@@ -502,6 +540,49 @@ run_memory_refs = Table(
 )
 Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)
 
+# Memory gaps of a run (ADR 0095): a version a replay or golden eval should get from its frozen set but cannot (deleted,
+# or sealed — sealing wins over replay). A run with a gap is not a faithful replay.
+run_memory_gaps = Table(
+    "run_memory_gaps",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("memory_id", Text, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("noted_at", Text, nullable=False),
+)
+
+# Memory proposals of a run's agent sessions (ADR 0095): taken and scanned when the session ends, shared with later
+# sessions of the run and its retry chain as unapproved data, filed as ``memory_change`` requests after the run.
+run_memory_proposals = Table(
+    "run_memory_proposals",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("step", Text, nullable=False),
+    Column("proposal", Text, nullable=False),  # JSON: the agent's proposal as taken (shape-checked)
+    Column("scan_verdict", Text, nullable=False),  # clean | suspicious (quarantined ones are never stored)
+    Column("scan_findings", Text, nullable=False),  # JSON list of {rule, severity, snippet}
+    Column("created_at", Text, nullable=False),
+    Column("request_id", Text),  # the memory_change request it was filed as
+    Column("filing_error", Text),  # why filing it was refused
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+)
+
+# Run tokens of the memory gateway (ADR 0095): one per agent session, only the SHA-256 of the secret is stored. Valid
+# until it expires or is revoked, and only while its run is running.
+run_memory_tokens = Table(
+    "run_memory_tokens",
+    metadata,
+    Column("token_hash", Text, primary_key=True),
+    Column("run_id", Text, _run_fk(), nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("expires_at", Text, nullable=False),
+    Column("revoked_at", Text),
+    CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
+)
+Index("ix_run_memory_tokens_run", run_memory_tokens.c.run_id)
+
 # Run liveness lease in the store (ADR 0075 stage 2, #51): one row per live run, claimed before
 # the run record exists (hence no FK to ``runs``), renewed by the orchestrator's heartbeat
 # (``heartbeat`` = epoch seconds of the last renewal, owner = opaque per-process token).
@@ -630,3 +711,26 @@ run_log_chunks = Table(
     CheckConstraint("start_offset >= 0", name="start_offset_non_negative"),
 )
 Index("ix_run_log_heads_project", run_log_heads.c.project)
+
+# Per-user API tokens (ADR 0064, hosted profile; fabrikant.api_tokens): the bearer credential of a hosted MCP
+# client. ``token_hash`` is the SHA-256 of the secret (the secret is shown once and never stored). Timestamps are
+# ISO 8601 UTC text, like the other tables; ``expires_at``/``revoked_at`` empty = never expires / not revoked.
+api_tokens = Table(
+    "api_tokens",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("username", Text, nullable=False),
+    Column("name", Text, nullable=False, server_default=""),
+    Column("token_hash", Text, nullable=False, unique=True),
+    Column("user_stamp", Text, nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("created_by", Text, nullable=False),
+    Column("expires_at", Text, nullable=True),
+    Column("last_used_at", Text, nullable=True),
+    Column("revoked_at", Text, nullable=True),
+    Column("revoked_by", Text, nullable=True),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("username <> ''", name="username_not_empty"),
+    CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
+)
+Index("ix_api_tokens_username", api_tokens.c.username)

@@ -27,10 +27,11 @@ let graphCtxClose = null;  // document listener that closes the menu
 let graphSel = null;     // { kind, id, loop?, index? } — node with an open card
 
 // Trigger type → edge color (literal hex: Cytoscape does not resolve CSS var()).
-// Keys = config.TRIGGER_TYPES (manual, cron, on_file, on_issue, on_pr, on_webhook).
+// Keys = config.TRIGGER_TYPES (manual, cron, on_file, on_issue, on_pr, on_webhook, on_alert, on_slack).
 const TRIGGER_EDGE_COLORS = {
   manual: "#7d8899", cron: "#d9a441", on_file: "#50b867",
   on_issue: "#9b59b6", on_pr: "#56b6c2", on_webhook: "#e05561",
+  on_alert: "#8d6e00", on_slack: "#611f69",
 };
 const EDGE_DEFAULT_COLOR = "#56b6c2";
 // Display name of a trigger type (i18n `trig.<type>`); unknown → raw type.
@@ -273,29 +274,98 @@ function graphElements(name, g) {
   return { nodes, edges };
 }
 
-// Cytoscape stylesheet: literal hex (Cytoscape does not resolve CSS var()).
+// Cytoscape stylesheet: the shared card look (cardstyle.js) with the editor's kinds on top. Literal hex: Cytoscape
+// does not resolve CSS var().
+const GC = CARD_COLORS;
 const GRAPH_STYLE = [
-  { selector: "node", style: { "label": "data(label)", "color": "#d8dee7", "font-size": 11, "text-valign": "bottom", "text-halign": "center", "text-margin-y": 4, "text-background-color": "#15181d", "text-background-opacity": 0.85, "text-background-padding": 3, "text-wrap": "ellipsis", "text-max-width": "140px" } },
-  { selector: 'node[kind="project"]', style: { "background-color": "#4a90d9", "shape": "ellipse", "width": 46, "height": 46, "font-size": 13, "font-weight": "bold" } },
-  { selector: 'node[kind="loop"]', style: { "background-color": "#50b867", "shape": "round-rectangle", "width": 36, "height": 36 } },
-  // Generated loops (e.g. from `relay:`): read-only, faded + dashed.
-  { selector: 'node[kind="gloop"]', style: { "background-color": "#50b867", "background-opacity": 0.35, "border-color": "#50b867", "border-width": 1.5, "border-style": "dashed", "shape": "round-rectangle", "width": 36, "height": 36 } },
-  { selector: 'node[kind="step"]', style: { "background-color": "#e0a030", "shape": "rectangle", "width": 28, "height": 28, "font-size": 10 } },
-  { selector: 'node[kind="trigger"]', style: { "background-color": "#9b59b6", "shape": "diamond", "width": 20, "height": 20, "font-size": 9 } },
-  { selector: 'node[kind="template"]', style: { "background-color": "#e05561", "shape": "hexagon", "width": 30, "height": 30 } },
-  // Steps inherited from the template (read-only): faded + dashed.
-  { selector: 'node[kind="tstep"]', style: { "background-color": "#e0a030", "background-opacity": 0.35, "border-color": "#e0a030", "border-width": 1.5, "border-style": "dashed", "shape": "rectangle", "width": 28, "height": 28, "font-size": 10, "color": "#7d8899" } },
-  { selector: 'node[kind="ghost"]', style: { "background-opacity": 0, "border-color": "#5a6472", "border-width": 1.5, "border-style": "dashed", "color": "#7d8899", "shape": "round-rectangle", "width": 40, "height": 30, "font-size": 10, "cursor": "pointer" } },
-  { selector: "node:selected", style: { "border-color": "#ffb454", "border-width": 2.5 } },
-  { selector: "edge", style: { "width": 1.5, "line-color": "#3a4250", "curve-style": "straight", "label": "data(label)", "font-size": 9, "color": "#7d8899", "text-background-color": "#15181d", "text-background-opacity": 0.85, "text-background-padding": 2 } },
-  { selector: 'edge[kind="has_loop"]', style: { "width": 2 } },
-  // Step chain (has_step = entry at the loop, next_step = chain): both
-  // with arrows so the execution direction is visible (loop → s1 → s2 → …).
-  { selector: 'edge[kind="has_step"]', style: { "line-color": "#e0a030", "target-arrow-shape": "triangle", "target-arrow-color": "#e0a030", "arrow-scale": 0.7 } },
-  { selector: 'edge[kind="next_step"]', style: { "line-color": "#e0a030", "target-arrow-shape": "triangle", "target-arrow-color": "#e0a030", "arrow-scale": 0.7 } },
-  { selector: 'edge[kind="uses_template"]', style: { "line-color": "#e05561", "line-style": "dashed" } },
-  { selector: 'edge[kind="ghost_edge"]', style: { "line-color": "#5a6472", "line-style": "dashed", "width": 1 } },
+  ...CARD_BASE_STYLE,
+  { selector: 'node[kind="project"]', style: cardKind(GC.blue, GC.blueFill, { "border-width": 2, "font-size": 12, "font-weight": 700, "corner-radius": 15 }) },
+  { selector: 'node[kind="loop"]', style: cardKind(GC.green, GC.greenFill, { "border-width": 2 }) },
+  // Generated loops (e.g. from `relay:`): read-only, dashed and dimmed.
+  { selector: 'node[kind="gloop"]', style: cardKind(GC.green, GC.card, { "border-style": "dashed", "color": GC.dim }) },
+  { selector: 'node[kind="step"]', style: cardKind(GC.amber, GC.amberFill, { "font-size": 11 }) },
+  { selector: 'node[kind="trigger"]', style: cardKind(GC.purple, GC.purpleFill, { "corner-radius": 15, "font-size": 10 }) },
+  { selector: 'node[kind="template"]', style: cardKind(GC.red, GC.redFill, { "font-size": 10 }) },
+  // Steps inherited from the template (read-only): dashed and dimmed.
+  { selector: 'node[kind="tstep"]', style: cardKind(GC.amber, GC.card, { "border-style": "dashed", "color": GC.dim, "font-size": 11 }) },
+  { selector: 'node[kind="ghost"]', style: { "background-opacity": 0, "border-color": "#5a6472", "border-style": "dashed", "color": GC.grey, "font-size": 10, "cursor": "pointer" } },
+  // The trigger types are on the loop cards; on the shared run the edge labels would crowd (data label kept).
+  { selector: 'edge[kind="has_loop"]', style: { "width": 2, "text-opacity": 0, "text-background-opacity": 0, "text-border-opacity": 0 } },
+  // Step chain (has_step = entry at the loop, next_step = chain): arrows show the execution order (loop → s1 → s2 …).
+  { selector: 'edge[kind="has_step"], edge[kind="next_step"]', style: { "line-color": GC.amber, "target-arrow-color": GC.amber, "width": 1.3, "arrow-scale": 0.7 } },
+  // Positions decide the routing: cards on one row are joined straight (the chain left to right), an edge into a
+  // lower row drops down (the chain wrapping, a template, the overview's loops).
+  { selector: "edge[?sameRow]", style: { "curve-style": "straight" } },
+  { selector: "edge[!sameRow]", style: { "curve-style": "round-taxi", "taxi-direction": "vertical" } },
+  // Overview: every line from the project turns right below it, so drops to a lower row run between the (offset)
+  // cards of the rows above instead of through them.
+  { selector: 'edge[kind="has_loop"][!sameRow], edge[kind="ghost_edge"][!sameRow]', style: { "taxi-turn": "28px", "taxi-turn-min-distance": "8px" } },
+  { selector: 'edge[kind="uses_template"]', style: { "line-color": GC.red, "target-arrow-color": GC.red, "line-style": "dashed" } },
+  { selector: 'edge[kind="ghost_edge"]', style: { "line-color": "#5a6472", "line-style": "dashed", "width": 1, "target-arrow-shape": "none" } },
 ];
+
+// Second line of a graph card: a loop's trigger types, a step's type.
+function graphCardSub(n) {
+  if (isLoopKind(n.kind)) return (n.triggers || []).map(trigLabel).join(", ");
+  if (n.kind === "step" || n.kind === "tstep") return n.type && n.type !== n.label ? n.type : "";
+  return "";
+}
+
+// ---- layout (preset): rows that read at normal zoom instead of breadthfirst's one wide or tall line
+
+const GRAPH_LAYOUT = { gapX: 44, gapY: 70, rowGapY: 96, maxRowFactor: 1 / VIEW_ZOOM.min };
+
+// Drill-down: project → loop → steps left to right, wrapping into further rows; templates above the loop, where
+// their edge crosses no row.
+function graphDrillPositions(nodes, edges, width) {
+  const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const next = {};
+  for (const e of edges) {
+    if (e.kind === "has_step" || e.kind === "next_step" || e.kind === "ghost_edge" || e.kind === "has_loop") next[e.source] = e.target;
+  }
+  const proj = nodes.find((n) => n.kind === "project");
+  const chain = [];
+  for (let id = proj?.id; id && byId[id] && !chain.includes(id); id = next[id]) chain.push(id);
+  const pos = {};
+  const maxRow = Math.max(width * GRAPH_LAYOUT.maxRowFactor, 400);
+  let x = 0;
+  let y = 0;
+  for (const id of chain) {
+    const w = byId[id].w;
+    if (x > 0 && x + w > maxRow) {
+      x = 0;
+      y += GRAPH_LAYOUT.rowGapY;
+    }
+    pos[id] = { x: x + w / 2, y };
+    x += w + GRAPH_LAYOUT.gapX;
+  }
+  const loopNode = nodes.find((n) => isLoopKind(n.kind));
+  let tx = loopNode && pos[loopNode.id] ? pos[loopNode.id].x : 0;
+  for (const n of nodes) {
+    if (pos[n.id]) continue;
+    pos[n.id] = { x: tx, y: -GRAPH_LAYOUT.rowGapY }; // templates and anything off the chain
+    tx += n.w + GRAPH_LAYOUT.gapX;
+  }
+  return pos;
+}
+
+// Top level: the project above rows of loop cards, as many per row as fit the canvas at normal zoom; every other
+// row is offset by half a column, so the lines from the project pass between the cards above.
+function graphTopPositions(nodes, width) {
+  const proj = nodes.find((n) => n.kind === "project");
+  const cards = nodes.filter((n) => n !== proj);
+  const colW = Math.max(...cards.map((n) => n.w), 80) + GRAPH_LAYOUT.gapX;
+  const perRow = Math.max(1, Math.min(cards.length, Math.floor((width * GRAPH_LAYOUT.maxRowFactor) / colW)));
+  const pos = {};
+  cards.forEach((n, i) => {
+    const row = Math.floor(i / perRow);
+    const inRow = Math.min(perRow, cards.length - row * perRow);
+    const offset = (row % 2 ? colW / 2 : 0) - ((inRow - 1) * colW) / 2;
+    pos[n.id] = { x: offset + (i % perRow) * colW, y: GRAPH_LAYOUT.rowGapY + row * GRAPH_LAYOUT.gapY + row * 20 };
+  });
+  if (proj) pos[proj.id] = { x: 0, y: 0 };
+  return pos;
+}
 
 function renderGraph(name) {
   const el = $("#graphcanvas");
@@ -308,24 +378,35 @@ function renderGraph(name) {
   const g = draftGraph(name, draft);
   const { nodes, edges } = graphElements(name, g);
   if (!nodes.length) { el.innerHTML = `<div class="graphmsg">${esc(t("graph.empty"))}</div>`; return; }
+  // Loops name their triggers on the card's second line (the trigger edges no longer draw their label).
+  const cards = nodes.map((n) => ({ id: n.id, kind: n.kind, type: n.type || null, ghost: n.ghost || null, ...cardData(String(n.label ?? ""), graphCardSub(n)) }));
+  const width = el.clientWidth || 1000;
+  const positions = graphDrill && graphDrill.project === name ? graphDrillPositions(cards, edges, width) : graphTopPositions(cards, width);
   const els = [
-    ...nodes.map((n) => ({
-      data: { id: n.id, label: n.label, kind: n.kind, type: n.type || null, ghost: n.ghost || null },
-    })),
+    ...cards.map((data) => ({ data, position: positions[data.id] })),
     ...edges.map((e) => ({
-      data: { id: `${e.source}→${e.target}:${e.kind}`, source: e.source, target: e.target, kind: e.kind, label: e.label || "" },
+      data: {
+        id: `${e.source}→${e.target}:${e.kind}`, source: e.source, target: e.target, kind: e.kind, label: e.label || "",
+        sameRow: positions[e.source]?.y === positions[e.target]?.y,
+      },
       // Color the has_loop edge after the loop's (first) trigger type (raw type as key).
-      style: e.kind === "has_loop" ? { "line-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR } : undefined,
+      style: e.kind === "has_loop"
+        ? { "line-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR, "target-arrow-color": TRIGGER_EDGE_COLORS[e.colorKey] || EDGE_DEFAULT_COLOR }
+        : undefined,
     })),
   ];
   const cy = cytoscape({
     container: el,
     elements: els,
     style: GRAPH_STYLE,
-    layout: { name: "breadthfirst", directed: true, padding: 16, spacingFactor: 1.15 },
+    layout: { name: "preset", fit: false },
     minZoom: 0.2,
+    wheelSensitivity: 0.3,
   });
   el._cy = cy;
+  cardInitialView(cy);
+  cardHover(cy);
+  cardLabelsFollowLayout(cy, false);
   wireGraphEvents(cy, name);
   updateGraphDirtyBadge(name);
   // Re-position the open card after the (re-)render.

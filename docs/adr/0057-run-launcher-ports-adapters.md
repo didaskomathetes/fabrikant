@@ -69,6 +69,19 @@ classDiagram
    no drain path. It must not be understood as a working shutdown
    routine.
 
+## Amendment (proposed 2026-12-17, #165)
+
+> **Status: amendment proposed (2026-12-17, #165), pending the maintainer's decision.**
+
+The launcher port gains the run-level contract of ADR 0075 stage 3: `start(request)` takes a
+serializable :class:`fabrikant.runrequest.RunRequest` and returns a handle; `wait(handle, timeout)`
+returns the outcome (`None` on timeout); `cancel(handle)` reuses the RunStore cancel request and
+stops the execution (ADR 0098); `adopt(run_id)` re-attaches to a live run after a restart using
+run leases, or returns `None` for unknown/finished runs. Booking stays in the core after the
+outcome; adapters never book a run. The in-process adapter passes every request through its
+serialized JSON form, and `submit`/`submit_system`/`submit_priority` remain for scheduling
+closures.
+
 ## Consequences
 
 - (+) New substrates (k8s, ECS) are registered without changing the engine.

@@ -1,4 +1,4 @@
-"""Tests: Kosten-Rollup (`costs`, Issue #126) — Aggregation, leere Runs, fehlende Usage, Zeitraum, Store-Backends."""
+"""Tests: cost rollup (`costs`, issue #126) — aggregation, empty runs, missing usage, period, store backends."""
 
 import pytest
 from helpers import put_run
@@ -43,7 +43,7 @@ def test_sums_per_step_and_backend():
     u2 = Usage(model="m2", provider="opencode", prompt_tokens=4, completion_tokens=1, cost_usd=0.0)
     u3 = Usage(model="m1", provider="claude_code", prompt_tokens=1, completion_tokens=1, total_tokens=2, cost_usd=0.5)
     d = costs.run_cost(_run([_step("a", u1), _step("b", u2), _step("c", u3), _step("sh")])).as_dict()
-    assert d["total_tokens"] == 15 + 5 + 2  # u2: total_tokens fehlt → prompt+completion
+    assert d["total_tokens"] == 15 + 5 + 2  # u2: total_tokens missing → prompt+completion
     assert d["cost_usd"] == 0.75
     assert [s["step"] for s in d["steps"]] == ["a", "b", "c"]
     assert d["by_backend"]["claude_code"]["cost_usd"] == 0.75

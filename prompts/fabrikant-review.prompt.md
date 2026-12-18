@@ -18,7 +18,9 @@ Your assessment follows the project rules:
 - Change specs/ADRs only with explicit confirmation
 - Code quality: no smells, duplication (DRY) or unnecessary complexity
 - Boy-scout rule: leave the codebase cleaner than you found it
-- Critical/architectural decisions need an ADR (`docs/adr/`)
+- Language: English for code, comments and docs in the diff
+- Critical/architectural decisions need an ADR (`docs/adr/`); the change must not contradict an existing
+  ADR (check the ADR index if it is part of the context) — a contradiction is a high-severity finding
 - No hard-coded constants — use configuration/constants
 - Type structured data: dicts with known keys that get passed around belong in
   a dataclass/small class (typed fields, defaults, associated behavior) — no

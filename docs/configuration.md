@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Configuration
 
 Field-level reference of the spec: [spec-reference.md](spec-reference.md) (generated from
@@ -27,6 +29,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_WORKTREES` | `$XDG_STATE_HOME/fabrikant/worktrees/<installation>` | Root of the run worktrees |
 | `FABRIKANT_LANG` | `en` | Language of CLI and server messages: `en` or `de` |
 | `FABRIKANT_PROFILE` | `homelab` | Deployment profile: `homelab` or `cloud` (`--profile` wins) |
+| `FABRIKANT_LOG_LEVEL` | `INFO` | Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
+| `FABRIKANT_KILL_SWITCH` | `off` | Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back until it re-arms) or `stop` (held back until restart) |
 
 ### Server, authentication and API
 
@@ -47,6 +52,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_OIDC_SCOPES` | `openid profile email` | Requested OIDC scopes |
 | `FABRIKANT_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
 | `FABRIKANT_WEBHOOK_ORIGIN` | — | Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off |
+| `FABRIKANT_MCP_HTTP` | — | Truthy: `fabrikant serve` also serves the hosted MCP endpoint `/api/mcp` (per-user API tokens, ADR 0064); refused with `FABRIKANT_AUTH=none` |
 
 ### Runs and run store
 
@@ -57,12 +63,12 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
-| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
-| `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
+| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
+| `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_RUN_LOG_STORE` | `database` on Kubernetes, else `file` | Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run store); an installation setting, never a spec's |
 | `FABRIKANT_RUN_LOG_DIR` | the runs directory | Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
-| `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
+| `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools (the hosted endpoint: to no caller, whatever their role) |
 | `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
 | `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
 | `FABRIKANT_REDACT_PATTERNS` | — | Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains) |
@@ -97,6 +103,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
 | `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
 | `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
+| `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
 
 ### Agent sandbox and egress proxy
 
@@ -155,6 +162,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_RUN_ID` | Id of the current run, set by fabrikant in every shell step's env and every one-shot CLI agent step's env on the host and in the sandbox/step pod (a step's own `env:` wins; the shared `opencode serve` backend gets it in the prompt instead); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608, #623) |
 | `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |

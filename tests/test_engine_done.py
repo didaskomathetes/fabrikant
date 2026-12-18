@@ -1,8 +1,8 @@
-"""Engine: vorzeitiges, erfolgreiches Run-Ende (`done: True` im Step-Result).
+"""Engine: early, successful end of a run (`done: True` in the step result).
 
-Ein Step meldet "nichts mehr zu tun" (z. B. `pr` ohne Commits): der Run endet
-als `pass`, die restlichen Steps werden nicht ausgeführt, sondern als
-`skipped` protokolliert. Das Tier-Gate gilt weiterhin.
+A step reports "nothing more to do" (e.g. `pr` without commits): the run ends
+as `pass`, the remaining steps are not executed but logged as
+`skipped`. The tier gate still applies.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ def _write_spec(projects_dir, tmp_path, name, steps_yaml, tier=None):
 
 
 def _steps(marker_dir):
-    """before → stop (meldet done) → after1 → after2; after* hinterlassen Marker-Dateien."""
+    """before → stop (reports done) → after1 → after2; after* leave marker files."""
     return (
         "- name: before\n  type: shell\n  cmd: echo before\n"
         "- name: stop\n  type: shell\n  cmd: echo stop\n"
@@ -40,13 +40,13 @@ def _steps(marker_dir):
 
 @pytest.fixture
 def done_on(monkeypatch):
-    """Lässt den Step mit dem gegebenen Namen `done: True` melden."""
+    """Makes the step with the given name report `done: True`."""
     names: set[str] = set()
     orig = engine._dispatch_step
 
     def _fake(ctx, step, emit):
         if step.get("name") in names:
-            return {"ok": True, "done": True, "summary": "nichts zu tun"}
+            return {"ok": True, "done": True, "summary": "nothing to do"}
         return orig(ctx, step, emit)
 
     monkeypatch.setattr(engine, "_dispatch_step", _fake)
@@ -69,7 +69,7 @@ def test_done_skips_remaining_steps(runs_dir, projects_dir, tmp_path, done_on):
     assert not (tmp_path / "after2").exists()
     log = (runs_dir / "done_skip" / f"{rec['id']}.log").read_text()
     assert "2 Step(s) übersprungen" in log
-    # Skipped-Steps erhalten wie ausgeführte Steps ein step_done-Event (Session-Log).
+    # Skipped steps receive a step_done event like executed steps (session log).
     skipped = [
         e["step_name"]
         for e in sessionlog.session_log_dump(rec["id"])["events"]
@@ -89,12 +89,12 @@ def test_done_on_last_step_skips_nothing(runs_dir, projects_dir, tmp_path, done_
 
 
 def test_done_with_failed_ok_is_still_a_failure(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """`done` zählt nur bei ok=True — ein fehlgeschlagener Step bleibt `fail`."""
+    """`done` only counts with ok=True — a failed step stays `fail`."""
     orig = engine._dispatch_step
 
     def _fake(ctx, step, emit):
         if step.get("name") == "stop":
-            return {"ok": False, "done": True, "summary": "kaputt"}
+            return {"ok": False, "done": True, "summary": "broken"}
         return orig(ctx, step, emit)
 
     monkeypatch.setattr(engine, "_dispatch_step", _fake)
@@ -105,7 +105,7 @@ def test_done_with_failed_ok_is_still_a_failure(runs_dir, projects_dir, tmp_path
 
 
 def test_done_keeps_tier_gate_and_resume_skips_rest(runs_dir, projects_dir, tmp_path, done_on):
-    """T2: vorzeitiges Ende pausiert am Tier-Gate; Resume führt keine skipped Steps aus."""
+    """T2: early end pauses at the tier gate; resume does not execute skipped steps."""
     done_on.add("stop")
     _write_spec(projects_dir, tmp_path, "done_tier", _steps(tmp_path), tier=2)
     rec = run_loop("done_tier", "s")

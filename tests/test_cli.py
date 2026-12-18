@@ -18,7 +18,7 @@ from fabrikant.messages import en as messages_en
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
-    """Minimale gültige Spec schreiben."""
+    """Write a minimal valid spec."""
     root = root or projects_dir.parent / "proj"
     root.mkdir(parents=True, exist_ok=True)
     loops = loops or {"l": {"steps": [{"type": "shell", "cmd": "true"}]}}
@@ -55,7 +55,7 @@ def test_cmd_list_with_error(projects_dir, capsys):
 
 # ---------------------------------------------------------------- validate
 def _validate_args(specs=None, offline=False):
-    """argparse-Namespace wie `fabrikant validate` (main() setzt beide Attribute)."""
+    """argparse namespace like `fabrikant validate` (main() sets both attributes)."""
     return argparse.Namespace(specs=specs or [], offline=offline)
 
 
@@ -76,7 +76,7 @@ def test_cmd_validate_error(projects_dir, capsys):
 
 
 def test_cmd_validate_files_offline(tmp_path, capsys):
-    """CI-Modus: nur die übergebenen Specs, root muss nicht existieren."""
+    """CI mode: only the specs passed in, root need not exist."""
     spec = tmp_path / "ci.fabrikant.yaml"
     spec.write_text("name: ci\nroot: /nonexistent-xyz\nloops:\n  l:\n    steps:\n      - {type: shell, cmd: 'true'}\n")
     with pytest.raises(SystemExit) as e:
@@ -104,7 +104,7 @@ def _agent_spec(tmp_path, connection: str):
 
 
 def test_cmd_validate_warns_on_unknown_connection(tmp_path, capsys):
-    """Unbekannte `connection:` ist Host-Zustand → Warnung, kein Fehler-Exit (ADR 0052)."""
+    """An unknown `connection:` is host state → warning, no error exit (ADR 0052)."""
     with pytest.raises(SystemExit) as e:
         cli.main(["validate", str(_agent_spec(tmp_path, "ocx"))])
     assert e.value.code == 0
@@ -124,7 +124,7 @@ def test_cmd_validate_warns_on_unknown_keys(tmp_path, capsys):
 def test_cmd_validate_offline_skips_connection_check(tmp_path, capsys, monkeypatch):
     from fabrikant import connections
 
-    monkeypatch.setattr(connections, "unknown_references", lambda spec: pytest.fail("offline: keine Host-Prüfung"))
+    monkeypatch.setattr(connections, "unknown_references", lambda spec: pytest.fail("offline: no host check"))
     with pytest.raises(SystemExit) as e:
         cli.main(["validate", "--offline", str(_agent_spec(tmp_path, "ocx"))])
     assert e.value.code == 0
@@ -169,13 +169,13 @@ def test_cmd_run_pass(projects_dir, tmp_path, monkeypatch, capsys):
     assert "PASS" in capsys.readouterr().out
     assert calls[0][1]["held_scope"] == "p"
     free = cli.claim_run("p", "other")
-    assert free is not None, "Claim muss nach dem Run freigegeben sein"
+    assert free is not None, "claim must be released after the run"
     free.release()
 
 
 def test_cmd_run_rejects_busy_lock(projects_dir, tmp_path, monkeypatch, capsys):
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
-    lock = cli.claim_run("p", "other")  # repo-lose Spec → max_parallel 1 (ADR 0028)
+    lock = cli.claim_run("p", "other")  # spec without a repo → max_parallel 1 (ADR 0028)
     assert lock is not None
     try:
         with pytest.raises(SystemExit) as e:
@@ -199,7 +199,7 @@ def test_cmd_run_needs_approval(projects_dir, tmp_path, monkeypatch, capsys):
             "loop": "l",
             "id": "r1",
             "steps": [],
-            "approval": {"what": "was"},
+            "approval": {"what": "task"},
         },
     )
     with pytest.raises(SystemExit) as e:
@@ -220,13 +220,13 @@ def test_cmd_run_exception(projects_dir, tmp_path, monkeypatch, capsys):
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
 
     def _boom(*a, **k):
-        raise RuntimeError("kaputt")
+        raise RuntimeError("broken")
 
     monkeypatch.setattr(cli, "run_loop", _boom)
     with pytest.raises(SystemExit) as e:
         cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
     assert e.value.code == 1
-    assert "kaputt" in capsys.readouterr().out
+    assert "broken" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- runs
@@ -237,62 +237,67 @@ def test_cmd_runs(runs_dir, capsys):
     out = capsys.readouterr().out
     assert "r1" in out
     assert "r2" in out
-    # Fehlerklasse nur an gescheiterten Runs; Altbestand ohne Feld = unknown (ADR 0035)
+    # Error class only on failed runs; existing records without the field = unknown (ADR 0035)
     lines = {line.split()[0]: line for line in out.splitlines()}
     assert lines["r2"].endswith("[unknown]")
     assert "[" not in lines["r1"]
 
 
 # ---------------------------------------------------------------- resume / approve / reject
-def test_resume_sync_not_found(runs_dir, capsys):
-    assert "nicht gefunden" in cli._resume_sync("p", "nope", True)
+def test_record_decision_not_found(runs_dir, capsys):
+    assert "nicht gefunden" in cli._record_decision("p", "nope", True)
 
 
-def test_resume_sync_wrong_status(runs_dir, capsys):
+def test_record_decision_wrong_status(runs_dir, capsys):
     _write_run(runs_dir, "p", "r1", "pass")
-    assert "nicht needs_approval" in cli._resume_sync("p", "r1", True)
+    assert "nicht needs_approval" in cli._record_decision("p", "r1", True)
 
 
-def test_resume_sync_reject(runs_dir, capsys):
+def test_record_decision_reject(runs_dir, capsys):
     _write_run(runs_dir, "p", "r1", "needs_approval")
-    out = cli._resume_sync("p", "r1", False)
+    out = cli._record_decision("p", "r1", False)
     assert "abgelehnt" in out
     assert stored_run("r1", "p")["status"] == "rejected"
 
 
-def test_resume_sync_reject_updates_retry_chain(runs_dir, monkeypatch, capsys):
+def test_record_decision_reject_updates_retry_chain(runs_dir, monkeypatch, capsys):
     _write_run(runs_dir, "p", "r1", "needs_approval")
     ended = []
     monkeypatch.setattr(retry_chains, "record_run_end", lambda project, run: ended.append((project, run["status"])))
-    cli._resume_sync("p", "r1", False)
+    cli._record_decision("p", "r1", False)
     assert ended == [("p", "rejected")]
 
 
-def test_resume_sync_approve(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+def test_record_decision_approve(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+    """ADR 0099 (#605): an approval is only recorded (``approval_queued``) — the CLI never executes the run."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
-    monkeypatch.setattr(
-        cli,
-        "run_loop",
-        lambda *a, **k: {
-            "status": "pass",
-            "loop": "l",
-            "steps": [{"name": "s", "type": "shell", "status": "pass", "summary": "ok"}],
-        },
-    )
-    out = cli._resume_sync("p", "r1", True)
-    assert "PASS" in out
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI must not execute the resumed run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    out = cli._record_decision("p", "r1", True)
+    assert "gespeichert" in out
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "needs_approval"  # not resumed here: the server's worker picks it up
+    assert rec.get("approval_queued") and rec.get("approved_by")
 
 
-def test_resume_sync_approve_with_pr_vars(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    """Der fortgesetzte Run blockiert seinen eigenen Claim nicht (ADR 0043)."""
+def test_record_decision_approve_with_pr_vars(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+    """Approval with PR vars is recorded queued (ADR 0099) — no claim, no execution in the CLI."""
     _write_spec(
         projects_dir, "p", root=tmp_path / "proj", loops={"approval": {"steps": [{"type": "shell", "cmd": "true"}]}}
     )
     put_run("p", {"id": "r1", "project": "p", "loop": "approval", "status": "needs_approval", "vars": {"pr_number": 5}})
-    monkeypatch.setattr(cli, "run_loop", lambda *a, **k: {"status": "pass", "loop": "approval", "steps": []})
-    out = cli._resume_sync("p", "r1", True)
-    assert "PASS" in out
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI must not execute the resumed run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    out = cli._record_decision("p", "r1", True)
+    assert "gespeichert" in out
+    assert stored_run("r1", "p").get("approval_queued")
 
 
 def test_cmd_approve_not_found(runs_dir, capsys):
@@ -310,20 +315,115 @@ def test_cmd_reject_not_found(runs_dir, capsys):
 def test_cmd_approve_found(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     _write_run(runs_dir, "p", "r1", "needs_approval")
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI must not execute the resumed run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p", "note": None, "wait": False})())
+    out = capsys.readouterr().out
+    assert "PASS" not in out and "gespeichert" in out
+    assert stored_run("r1", "p").get("approval_queued")
+
+
+def test_cmd_reject_never_executes(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+    """``fabrikant reject`` (ADR 0099): records the rejection only — the step executor is never called."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    _write_run(runs_dir, "p", "r1", "needs_approval")
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI must not execute the run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+    cli.cmd_reject(type("A", (), {"run_id": "r1", "project": "p", "note": "no", "wait": False})())
+    out = capsys.readouterr().out
+    assert "abgelehnt" in out and "gespeichert" not in out
+    assert stored_run("r1", "p")["status"] == "rejected"
+
+
+def test_cmd_approve_wait_follows_run_to_terminal(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+    """--wait only follows: the server (here: the flipped record) finishes the run, the CLI prints it."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
+
+    def _boom(*a, **k):
+        raise AssertionError("the CLI must not execute the resumed run")
+
+    monkeypatch.setattr(cli, "run_loop", _boom)
+
+    def _server_finishes(_seconds):
+        put_run(
+            "p",
+            {
+                "id": "r1",
+                "project": "p",
+                "loop": "l",
+                "status": "pass",
+                "started": "2024-01-01T00:00:00Z",
+                "steps": [{"name": "s", "type": "shell", "status": "pass", "summary": "ok"}],
+            },
+        )
+
+    monkeypatch.setattr(cli.time, "sleep", _server_finishes)
+    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p", "note": None, "wait": True})())
+    out = capsys.readouterr().out
+    assert "gespeichert" in out and "PASS" in out
+
+
+def test_wait_for_run_vanished(runs_dir, monkeypatch, capsys):
+    _write_run(runs_dir, "p", "r1", "running", loop="l")
     monkeypatch.setattr(
-        cli,
-        "run_loop",
-        lambda *a, **k: {"status": "pass", "loop": "l", "steps": []},
+        cli.time, "sleep", lambda _s: put_run("p", {"id": "rX", "project": "p", "loop": "l", "status": "pass"})
     )
-    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p", "note": None})())
-    assert "PASS" in capsys.readouterr().out
+    # get_run("r1") keeps finding r1 until the record is replaced below; simulate the vanish directly:
+    seen = iter([{"id": "r1", "project": "p", "loop": "l", "status": "running"}, None])
+    monkeypatch.setattr(cli, "get_run", lambda run_id, project=None: next(seen))
+    assert cli._wait_for_run("p", "r1") is None
+    assert "nicht gefunden" in capsys.readouterr().out
+
+
+def test_cmd_approve_wait_reports_still_waiting_and_times_out(runs_dir, monkeypatch, capsys):
+    """ADR 0099 finding 4: without a server ``approve --wait`` says it is still waiting and gives up at
+    ``--timeout``; the record stays queued for the server to pick up later."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
+
+    class _Clock:
+        now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    monkeypatch.setattr(cli, "time", _Clock())
+    monkeypatch.setattr(cli, "WAIT_NOTICE_S", 2.0)
+    cli.main(["approve", "r1", "--project", "p", "--wait", "--timeout", "5"])
+
+    out = capsys.readouterr().out
+    assert "approval recorded" in out
+    assert "after 2s" in out and "after 4s" in out  # periodic "still waiting" notices
+    assert "after 5s" in out and "Giving up (timeout)" in out
+    assert "PASS" not in out
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "needs_approval" and rec.get("approval_queued")
+
+
+def test_cmd_approve_wait_skips_when_nothing_was_recorded(runs_dir, monkeypatch, capsys):
+    """ADR 0099 finding 4: no wait starts when the call recorded no decision (e.g. the run is not at a gate)."""
+    _write_run(runs_dir, "p", "r1", "pass", loop="l")
+    monkeypatch.setattr(cli, "_wait_for_run", lambda *a, **k: pytest.fail("must not wait: nothing recorded"))
+    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p", "note": None, "wait": True})())
+    out = capsys.readouterr().out
+    assert "needs_approval" in out and "gespeichert" not in out
 
 
 # ---------------------------------------------------------------- chat / alert / import
 def test_cmd_chat(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_chat", lambda msg, who=None: f"echo: {msg}")
-    cli.cmd_chat(type("A", (), {"message": ["hallo", "welt"]})())
-    assert "echo: hallo welt" in capsys.readouterr().out
+    cli.cmd_chat(type("A", (), {"message": ["hello", "world"]})())
+    assert "echo: hello world" in capsys.readouterr().out
 
 
 def test_cmd_alert(monkeypatch, capsys):
@@ -333,7 +433,7 @@ def test_cmd_alert(monkeypatch, capsys):
 
 
 def test_cmd_agent_env_scrubs_secrets(monkeypatch, capsys):
-    """ADR 0050: `fabrikant agent-env` druckt nur die Allowlist — keine Secrets."""
+    """ADR 0050: `fabrikant agent-env` prints only the allowlist — no secrets."""
     monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret")
     monkeypatch.setenv("PATH", "/usr/bin")
     monkeypatch.delenv("FABRIKANT_AGENT_ENV_EXTRA", raising=False)
@@ -416,7 +516,7 @@ def test_cmd_state_records_fallback_actor_without_a_username(no_username, monkey
 
 
 def test_main_chat_passes_cli_actor(monkeypatch, capsys):
-    """Chat-Befehle aus der CLI tragen den Aufrufer (cli:<os-user>) ins Audit (ADR 0030)."""
+    """Chat commands from the CLI carry the caller (cli:<os-user>) into the audit (ADR 0030)."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
     monkeypatch.setattr(cli, "_chat", lambda msg, who=None: seen.update(who=who) or "ok")
@@ -426,14 +526,14 @@ def test_main_chat_passes_cli_actor(monkeypatch, capsys):
 
 
 def test_main_chat_run_records_cli_actor(monkeypatch, capsys):
-    """Integration: `chat lauf` reicht den CLI-Actor bis zum Run-Start durch."""
+    """Integration: `chat run` passes the CLI actor through to the run start."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
     monkeypatch.setattr(
-        "fabrikant.chat._chat_start_run", lambda *a, actor=None, **k: seen.update(actor=actor) or "gestartet"
+        "fabrikant.chat._chat_start_run", lambda *a, actor=None, **k: seen.update(actor=actor) or "started"
     )
     monkeypatch.setattr("fabrikant.chat.load_projects", lambda: {"p": {"loops": {"l": {}}}})
-    cli.main(["chat", "lauf", "p", "l"])
+    cli.main(["chat", "run", "p", "l"])
     assert seen["actor"] == "cli:anna"
 
 
@@ -452,24 +552,24 @@ def test_print_steps_marks(capsys):
     assert lines == ["  ✔ a [shell] ok", "  – b [pr] ", "  ⏸ c [approval] ", "  ? d [shell] "]
 
 
-def test_resume_sync_failed_resume_stays_decidable(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    """Resume scheitert vor dem Start (z. B. Spec defekt): Freigabe zurückgenommen, der Run
-    lässt sich erneut freigeben oder ablehnen."""
+def test_recorded_approval_stays_rejectable(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+    """ADR 0099: after a recorded (queued) approval the run is still decidable — a reject wins over the queued
+    resume (the server worker re-checks the status before resuming)."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     _write_run(runs_dir, "p", "r1", "needs_approval", loop="l")
 
     def _boom(*a, **k):
-        raise RuntimeError("Projekt unbekannt")
+        raise AssertionError("the CLI must not execute the run")
 
     monkeypatch.setattr(cli, "run_loop", _boom)
-    assert "Resume fehlgeschlagen" in cli._resume_sync("p", "r1", True)
-    rec = stored_run("r1", "p")
-    assert rec["status"] == "needs_approval" and rec.get("approved_by") is None
-    assert "abgelehnt" in cli._resume_sync("p", "r1", False)
+    assert "gespeichert" in cli._record_decision("p", "r1", True)
+    assert stored_run("r1", "p").get("approval_queued")
+    assert "abgelehnt" in cli._record_decision("p", "r1", False, note="changed my mind")
+    assert stored_run("r1", "p")["status"] == "rejected"
 
 
 def test_cmd_agent_env_skips_values_with_newlines(monkeypatch, capsys):
-    """Ein Zeilenumbruch im Wert würde EnvironmentFile/--env-file-Zeilen einschleusen."""
+    """A newline in the value would smuggle in EnvironmentFile/--env-file lines."""
     monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", "BAD,GOOD")
     monkeypatch.setenv("BAD", "x\nINJECTED=1")
     monkeypatch.setenv("GOOD", "ok")

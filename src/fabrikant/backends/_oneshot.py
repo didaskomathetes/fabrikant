@@ -381,7 +381,7 @@ class OneShotCliBackend:
         Adapters whose API host is not on the built-in allowlist override it."""
         return ""
 
-    # ------------------------------------------------------------- Mechanik
+    # ------------------------------------------------------------- Mechanics
     def health(self) -> bool:
         return self._cli_problem() is None
 

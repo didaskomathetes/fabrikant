@@ -135,7 +135,7 @@ def test_escalation_check_exhausted_reads_fix_commit_times_across_zones(mod, git
 def test_escalate_on_gitlab_is_idempotent_and_keeps_the_kind_rules(mod, gitlab):
     assert mod.escalate(REPO, 7, "blocked", "stuck", builder=True)["escalated"] is True
     assert mod.escalate(REPO, 7, "blocked", "again")["escalated"] is False
-    with pytest.raises(ValueError, match="unbekannte Eskalationsart"):
+    with pytest.raises(ValueError, match="unknown escalation kind"):
         mod.escalate(REPO, 7, "stalled", "x", builder=True)
     assert gitlab.labels == ["needs human"]
 

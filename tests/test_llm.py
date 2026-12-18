@@ -1,4 +1,4 @@
-"""LLM-Provider-Registry: Env-Parsing, aktiver Provider, Persistenz, Step-Auflösung."""
+"""LLM provider registry: env parsing, active provider, persistence, step resolution."""
 
 import http.server
 import os
@@ -13,7 +13,7 @@ from fabrikant import llm
 
 @pytest.fixture
 def clean_llm_env(monkeypatch, tmp_path):
-    """Isoliert alle FABRIKANT_LLM_*-Env-Vars + die Persistenz-Datei pro Test."""
+    """Isolates all FABRIKANT_LLM_* env vars + the persistence file per test."""
     for k in list(os.environ):
         if k.startswith("FABRIKANT_LLM"):
             monkeypatch.delenv(k, raising=False)
@@ -33,7 +33,7 @@ def test_list_providers_named(clean_llm_env, monkeypatch):
     monkeypatch.setenv("FABRIKANT_LLM_LLAMA_CPP_MODEL", "m2")
     names = [p["name"] for p in llm.list_providers()]
     assert names == ["ollama", "llama-cpp"]
-    # Bindestrich im Namen → Unterstrich im Env-Präfix
+    # Hyphen in the name → underscore in the env prefix
     assert llm.get_provider("llama-cpp")["url"] == "http://l/v1"
 
 
@@ -46,7 +46,7 @@ def test_list_providers_legacy_default(clean_llm_env, monkeypatch):
 
 
 def test_list_providers_named_wins_over_legacy(clean_llm_env, monkeypatch):
-    # 'default' als Named-Provider + Legacy → nur ein Eintrag
+    # 'default' as a named provider + legacy → only one entry
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "default")
     monkeypatch.setenv("FABRIKANT_LLM_DEFAULT_URL", "http://n/v1")
     monkeypatch.setenv("FABRIKANT_LLM_DEFAULT_MODEL", "named")
@@ -58,10 +58,10 @@ def test_list_providers_named_wins_over_legacy(clean_llm_env, monkeypatch):
 
 
 def test_list_providers_incomplete_skipped(clean_llm_env, monkeypatch):
-    # Provider ohne URL oder ohne Modell wird nicht gelistet
+    # Provider without a URL or without a model is not listed
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a,b")
-    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a/v1")  # kein Modell
-    monkeypatch.setenv("FABRIKANT_LLM_B_MODEL", "m")  # keine URL
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a/v1")  # no model
+    monkeypatch.setenv("FABRIKANT_LLM_B_MODEL", "m")  # no URL
     assert llm.list_providers() == []
 
 
@@ -69,8 +69,8 @@ def test_list_providers_key_included(clean_llm_env, monkeypatch):
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "k")
     monkeypatch.setenv("FABRIKANT_LLM_K_URL", "http://k/v1")
     monkeypatch.setenv("FABRIKANT_LLM_K_MODEL", "m")
-    monkeypatch.setenv("FABRIKANT_LLM_K_KEY", "sekret123")
-    assert llm.get_provider("k")["key"] == "sekret123"
+    monkeypatch.setenv("FABRIKANT_LLM_K_KEY", "secret123")
+    assert llm.get_provider("k")["key"] == "secret123"
 
 
 def test_list_providers_includes_builtin_opencode_as_cli(clean_llm_env, monkeypatch):
@@ -122,7 +122,7 @@ def test_set_active_persists(clean_llm_env, monkeypatch):
     monkeypatch.setenv("FABRIKANT_LLM_B_MODEL", "m")
     llm.set_active("b")
     assert llm.active_name() == "b"
-    # Persistenz überlebt Cache-Reset (simulierter Neustart)
+    # Persistence survives a cache reset (simulated restart)
     llm.reset_cache()
     assert llm.active_name() == "b"
 
@@ -177,7 +177,7 @@ def test_set_active_unknown_raises(clean_llm_env, monkeypatch):
 
 
 def test_active_falls_back_to_default(clean_llm_env, monkeypatch):
-    # Persistierte Datei zeigt auf nicht mehr existierenden Provider → Default
+    # Persisted file points to a no-longer-existing provider → default
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
     monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
     monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
@@ -259,7 +259,7 @@ def test_step_pins_provider(clean_llm_env, monkeypatch):
     monkeypatch.setenv("FABRIKANT_LLM_B_URL", "http://b")
     monkeypatch.setenv("FABRIKANT_LLM_B_MODEL", "mb")
     llm.set_active("a")
-    # Step pinnt 'b' → gewinnt über aktiven 'a'
+    # Step pins 'b' → wins over the active 'a'
     assert llm.get_provider("b")["model"] == "mb"
 
 
@@ -274,8 +274,8 @@ def test_step_model_override(clean_llm_env, monkeypatch):
 
 @pytest.fixture
 def chat_endpoint():
-    """Echter lokaler HTTP-Endpunkt (kein Patchen von urllib): ``serve(body)`` → URL;
-    ``seen["headers"]`` hält die Request-Header des letzten Calls."""
+    """Real local HTTP endpoint (no patching of urllib): ``serve(body)`` → URL;
+    ``seen["headers"]`` holds the request headers of the last call."""
     seen: dict = {}
     servers = []
 
@@ -314,11 +314,11 @@ def _hdr(headers: dict, name: str) -> str | None:
 
 
 def test_complete_sets_bearer_header(chat_endpoint):
-    """Regression: Authorization-Header trägt den echten Key (kein Literal-Platzhalter)."""
+    """Regression: the Authorization header carries the real key (no literal placeholder)."""
     url = chat_endpoint(_HI)
-    out = llm.complete({"url": url, "model": "m", "key": "sekret123"}, "sys", "user")
+    out = llm.complete({"url": url, "model": "m", "key": "secret123"}, "sys", "user")
     assert out["text"] == "hi"
-    assert chat_endpoint.seen["headers"]["Authorization"] == "Bearer sekret123"
+    assert chat_endpoint.seen["headers"]["Authorization"] == "Bearer secret123"
 
 
 def test_complete_without_key_sends_no_authorization(chat_endpoint):
@@ -391,7 +391,7 @@ def test_is_opencode_matches_host_only(url, expected):
 
 
 def test_complete_tolerates_overflowing_usage(chat_endpoint):
-    """`1e999` parst zu inf → int() wirft OverflowError; der Call bleibt erfolgreich."""
+    """`1e999` parses to inf → int() raises OverflowError; the call stays successful."""
     url = chat_endpoint(b'{"choices": [{"message": {"content": "hi"}}], "usage": {"total_tokens": 1e999}}')
     out = llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
     assert out["text"] == "hi"
@@ -420,7 +420,7 @@ def test_usage_valid():
 
 
 def test_usage_truncates_fractions_regardless_of_type():
-    """Zahl und String zählen gleich — die Serialisierung des Anbieters ist egal."""
+    """Number and string count the same — the provider's serialization does not matter."""
     assert llm._usage({"prompt_tokens": 5.5, "total_tokens": "5.5"}) == {
         "prompt_tokens": 5,
         "completion_tokens": 0,
@@ -442,7 +442,7 @@ def test_usage_keeps_valid_fields_when_one_is_malformed():
 
 
 def test_usage_reports_cached_prompt_tokens():
-    """OpenAI: gecachte Tokens stehen in prompt_tokens_details und sind Teil von prompt_tokens."""
+    """OpenAI: cached tokens are in prompt_tokens_details and part of prompt_tokens."""
     raw = {
         "prompt_tokens": 120,
         "completion_tokens": 30,
@@ -450,7 +450,7 @@ def test_usage_reports_cached_prompt_tokens():
         "prompt_tokens_details": {"cached_tokens": 100},
     }
     assert llm._usage(raw)["cache_read_tokens"] == 100
-    assert llm._usage({**raw, "prompt_tokens_details": "kaputt"})["cache_read_tokens"] == 0
+    assert llm._usage({**raw, "prompt_tokens_details": "broken"})["cache_read_tokens"] == 0
 
 
 def test_usage_reports_cache_writes_where_the_provider_does():

@@ -39,7 +39,7 @@ def _pr(state: str = "closed", merged: bool = False) -> dict:
 
 
 def _gh_states(mod, states: dict[int, object], monkeypatch) -> None:
-    """`gh api repos/<repo>/pulls/<n>` mocken: PR-Dict oder Exception pro Nummer."""
+    """Mock `gh api repos/<repo>/pulls/<n>`: PR dict or exception per number."""
 
     def fake(*args: str):
         assert args[0] == "api"
@@ -59,7 +59,7 @@ def _sonar_handler(projects: list[str], *, delete_status: int = 200, search_stat
     state: dict = {"requests": []}
 
     class Handler(BaseHTTPRequestHandler):
-        state: dict  # Klassen-Attribut (Request-Log), wird nach der Klassendefinition gesetzt
+        state: dict  # Class attribute (request log), set after the class definition
 
         def _reply(self, status: int, body: bytes = b"{}") -> None:
             self.send_response(status)
@@ -117,12 +117,12 @@ def _serve(handler) -> Iterator[tuple[str, dict]]:
     [
         (f"{BASE}:pr-7", 7),
         (f"{BASE}:pr-123456", 123456),
-        (BASE, None),  # main-Projekt
+        (BASE, None),  # main project
         (f"{BASE}:pr-x", None),
         (f"{BASE}:pr-", None),
         (f"{BASE}:pr", None),
         (f"{BASE}:pr-7:extra", None),
-        ("other:pr-7", None),  # fremdes Projekt
+        ("other:pr-7", None),  # foreign project
         (f"{BASE}:pr-7 ", None),
     ],
 )
@@ -130,7 +130,7 @@ def test_pr_number_matching(mod, key, expected):
     assert mod.pr_number(key, mod.pr_key_pattern(BASE)) == expected
 
 
-# ── Auflistung (Paginierung) ──
+# ── Listing (pagination) ──
 
 
 def test_list_project_keys_paginates(mod, monkeypatch):
@@ -146,11 +146,11 @@ def test_list_project_keys_paginates(mod, monkeypatch):
 
     monkeypatch.setattr(mod, "_http_json", fake)
     assert mod.list_project_keys("http://x", "tok") == ["a", "b", "c"]
-    assert len(calls) == 2  # Seite 2, dann Stopp (3 >= total)
+    assert len(calls) == 2  # page 2, then stop (3 >= total)
 
 
 def test_list_project_keys_stops_on_empty_page(mod, monkeypatch):
-    """Defensive: leere Seite ohne total → kein Endlos-Loop."""
+    """Defensive: an empty page without total → no endless loop."""
     pages = iter([{"projects": [{"key": "a"}], "p": {"total": 0}}, {"projects": [], "p": {"total": 0}}])
 
     monkeypatch.setattr(mod, "_http_json", lambda url, token, method="GET": next(pages))
@@ -164,9 +164,9 @@ def test_list_project_keys_stops_on_empty_page(mod, monkeypatch):
     ("pr", "expected"),
     [
         (_pr("open"), True),
-        (_pr("closed", merged=True), False),  # gemergt
-        (_pr("closed"), False),  # geschlossen ohne Merge
-        (_pr("weird"), None),  # unbekannter State → fail-safe
+        (_pr("closed", merged=True), False),  # merged
+        (_pr("closed"), False),  # closed without merge
+        (_pr("weird"), None),  # unknown state → fail-safe
         ({}, None),
     ],
 )
@@ -192,7 +192,7 @@ def test_cleanup_deletes_only_closed_prs(mod, monkeypatch):
     with _serve(_sonar_handler(projects)) as (url, state):
         stats = mod.cleanup(url, "tok", REPO, BASE)
     deleted = [p for m, p in state["requests"] if m == "DELETE"]
-    # urllib normalisiert die Request-URL: `:` im Query wird percent-encoded
+    # urllib normalizes the request URL: `:` in the query is percent-encoded
     assert sorted(deleted) == [
         f"/api/projects/delete?projectKey={urllib.parse.quote(f'{BASE}:pr-2')}",
         f"/api/projects/delete?projectKey={urllib.parse.quote(f'{BASE}:pr-3')}",
@@ -201,9 +201,9 @@ def test_cleanup_deletes_only_closed_prs(mod, monkeypatch):
 
 
 def test_cleanup_unknown_status_is_kept(mod, monkeypatch, capsys):
-    """Fail-safe: PR-Status nicht ermittelbar (gh 404/Fehler) → Projekt bleibt."""
+    """Fail-safe: PR status undeterminable (gh 404/error) → project stays."""
     projects = [f"{BASE}:pr-1", f"{BASE}:pr-2"]
-    _gh_states(mod, {1: _pr("open")}, monkeypatch)  # PR 2: gh-Fehler
+    _gh_states(mod, {1: _pr("open")}, monkeypatch)  # PR 2: gh error
     with _serve(_sonar_handler(projects)) as (url, state):
         stats = mod.cleanup(url, "tok", REPO, BASE)
     assert not [p for m, p in state["requests"] if m == "DELETE"]

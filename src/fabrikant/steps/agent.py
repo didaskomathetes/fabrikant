@@ -1,4 +1,4 @@
-"""Step: agent (pluggables Backend, z. B. opencode; Legacy-CLI via cmd)."""
+"""Step: agent (pluggable backend, e.g. opencode; legacy CLI via cmd)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 
-from .. import config, metrics, pushpolicy, sandbox
+from .. import cancellation, config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -26,13 +26,15 @@ from ..failures import (
 )
 from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
-from ..runmodel import FailureKind
+from ..memory import gateway as memory_gateway
+from ..memory import run_proposals as memory_proposals
+from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
 from ..spec_sources import read_prompt_file
 from ..tokens import TokenCounts
 from ..validation import validate_branch_name
 from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
-from .shell import _step_shell
+from .shell import RUN_ID_ENV, _step_shell, run_id_env
 
 # Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
 # trim their `text` to the last ~300 characters (see `_FAILURE_TEXT_MAX`, opencode CLI).
@@ -63,6 +65,9 @@ def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
 def _step_agent(ctx: dict, step: dict, emit) -> dict:
     """Agent step: pluggable backend (e.g. opencode) or legacy CLI (cmd).
 
+    One-shot CLI backends and the legacy CLI path (a shell step) carry `FABRIKANT_RUN_ID`
+    (ADR 0094) so helpers the agent calls stamp this run's id; for the shared `opencode serve`
+    backend (whose env cannot be set per step) the prompt names the run id to pass via `--run`.
     Backend choice: step['backend'] > FABRIKANT_AGENT_BACKEND.
     opencode: endpoint/model from step or FABRIKANT_AGENT_ENDPOINT / FABRIKANT_AGENT_MODEL.
     Prompt: step['prompt'] (inline) or step['prompt_file'] (file, relative to the spec,
@@ -79,10 +84,30 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     if missing := unresolved_issue_vars_failure(prompt, ctx, step):
         return missing
     prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
+    workdir = step_workdir(ctx, step)
+    with_memory = _memory_offered(ctx, step)
+    if with_memory:
+        prompt += memory_proposals.prepare(workdir)
+    with memory_gateway.session(str(ctx.get("run_id") or "") if with_memory else ""):
+        res = _run_agent(ctx, step, emit, prompt)
+    if with_memory:
+        memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
+    return res
+
+
+def _memory_offered(ctx: dict, step: dict) -> bool:
+    """Whether the session takes part in the memory exchange (ADR 0095): on unless the step says ``memory: false``;
+    only in a run (reads are recorded and proposals kept per run). Reading also needs the loop's consent and a
+    configured gateway (:func:`fabrikant.memory.gateway.read_allowed`)."""
+    return step.get("memory", True) is not False and bool(ctx.get("run_id")) and bool(ctx.get("project"))
+
+
+def _run_agent(ctx: dict, step: dict, emit, prompt: str) -> dict:
+    """Run the session with the finished prompt: a backend, or the legacy agent CLI via ``cmd``."""
     backend_name = agent_backend_name(step)
     if backend_name:
         return _step_agent_backend(ctx, step, emit, backend_name, prompt)
-    # Legacy: Agent-CLI via cmd (z.B. claude -p {prompt_file})
+    # Legacy: agent CLI via cmd (e.g. claude -p {prompt_file})
     cmd = (step.get("cmd") or "").strip()
     if not cmd:
         emit(_t("steps.agent.agent_step_without_cmd_backend"))
@@ -117,7 +142,7 @@ def _emit_agent_message(emit, m: dict) -> None:
             txt = (part.get("text") or "").strip()
             if txt:
                 cap = config.AGENT_LOG_TEXT_CAP
-                emit(f"  agent sagt: {txt[:cap]}{'…' if len(txt) > cap else ''}")
+                emit(_t("steps.agent.agent_says", text=f"{txt[:cap]}{'…' if len(txt) > cap else ''}"))
         elif t == "tool":
             name = "tool"
             with contextlib.suppress(Exception):
@@ -432,6 +457,34 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
 RESULT_BRANCHES_KEY = sandbox.RESULT_BRANCHES_KEY
 
 
+# Prompt note for agent backends that cannot set per-step env (the shared `opencode serve`
+# process): the agent gets the run id to pass to fabrikant helpers explicitly (#623).
+_RUN_ID_PROMPT_NOTE = (
+    "\n\n---\n"
+    "Fabrikant run id: {run_id}. This backend cannot set per-step environment variables, so "
+    "`$FABRIKANT_RUN_ID` is not set. When you call a fabrikant helper (e.g. `pr-status.py "
+    "post-review`), pass `--run {run_id}` (or prefix the command with `FABRIKANT_RUN_ID={run_id}`) "
+    "so it uses this run's id."
+)
+
+
+def _apply_run_id(be: AgentBackend, ctx: dict) -> str:
+    """Carry this run's id into the agent step (ADR 0094).
+
+    Helpers the agent calls (`pr-status.py post-review`) stamp their markers with it, so the shell
+    `posted` check matches this run. Not a secret (config.py's env list). One-shot CLI backends get
+    it in the env on the host and in the sandbox/step-pod runtimes (same `extra_env`), like shell
+    steps (`run_id_env`). The shared `opencode serve` backend cannot set per-step env, so it returns
+    a prompt note naming the run id to pass via `--run`; otherwise returns ""."""
+    env = run_id_env(ctx)
+    if not env:
+        return ""
+    if isinstance(be, OneShotCliBackend):
+        be.extra_env.update(env)
+        return ""
+    return _RUN_ID_PROMPT_NOTE.format(run_id=env[RUN_ID_ENV])
+
+
 def _apply_result_anchors(be: AgentBackend, ctx: dict, step: dict) -> str | None:
     """`result_branches: [...]` → the isolated result may descend from these branches' heads (#581).
 
@@ -561,6 +614,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         )
     be: AgentBackend = create_backend(backend_name, step, endpoint, model, stale_after)
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
+    prompt += _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`
     # Billing mode: spec `billing:` takes precedence over detection from the auth (backends without detection: unknown).
     billing = billing_for_step(step, _detected_billing(be))
     if identity_err:
@@ -603,7 +657,26 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             err_streak = 0  # consecutive poll errors (for backoff)
             progress = _Progress(started=t0)
             poll_interval = _POLL_INTERVAL_MIN_S
+            c_project, c_run = ctx.get("project"), ctx.get("run_id")
+            cancel_requested = (
+                (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
+                if c_project and c_run
+                else None
+            )
             while time.time() < t0 + timeout:
+                if cancel_requested is not None and cancel_requested():
+                    with contextlib.suppress(Exception):
+                        be.cancel(sid, workdir)
+                    with contextlib.suppress(Exception):
+                        messages = be.transcript(sid, workdir)
+                        _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+                        if lg is not None:
+                            _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+                    with contextlib.suppress(Exception):
+                        partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
+                        if isinstance(partial, dict) and partial:
+                            _emit_failure_evidence(emit, {**last, **partial})
+                    raise cancellation.RunCanceled()
                 try:
                     last = be.poll(sid, workdir)
                     # Stream the conversation to the run log (newly completed messages).
@@ -733,6 +806,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     return failed(
                         _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
                         FailureKind.TRANSIENT,
+                        status=StepStatus.TIMEOUT.value,
                         **err_extra,
                     )
                 last_txt = (last.get("text") or "").strip()
@@ -772,6 +846,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
                     kind,
+                    status=StepStatus.TIMEOUT.value,
                     **result_extra,
                 )
             if last["status"] != "done":

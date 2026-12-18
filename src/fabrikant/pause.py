@@ -18,6 +18,7 @@ then renamed aside (``.migrated``) — no dual write.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ ACTIVE, PAUSED, DISABLED = "active", "paused", "disabled"
 STATES = (ACTIVE, PAUSED, DISABLED)
 
 _lock = threading.Lock()
+log = logging.getLogger(__name__)
 _imported: set[Path] = set()  # legacy files already imported by this process
 
 
@@ -144,8 +146,13 @@ def _expired(entry: LoopState, now: datetime) -> bool:
 
 def _announce(project: str, loop: str | None, old: str, new: str, until: str | None, actor: str) -> None:
     scope = _key(project, loop)
-    print(
-        f"[fabrikant] State {scope}: {old} → {new}" + (f" until {until}" if until else "") + t("pause.by", actor=actor)
+    log.info(
+        "[fabrikant] State %s: %s → %s%s%s",
+        scope,
+        old,
+        new,
+        f" until {until}" if until else "",
+        t("pause.by", actor=actor),
     )
 
 

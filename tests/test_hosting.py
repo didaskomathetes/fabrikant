@@ -1349,9 +1349,12 @@ def test_port_default_has_no_delete_branch():
 # --------------------------------------------------------------------------- required checks (pr_merge, #451)
 
 
-def _rollup_answer(*contexts, oid="abc"):
+def _rollup_answer(*contexts, oid="abc", base=None):
     commit = {"oid": oid, "statusCheckRollup": {"contexts": {"nodes": list(contexts)}}}
-    return {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": commit}]}}}}}
+    pr = {"commits": {"nodes": [{"commit": commit}]}}
+    if base is not None:
+        pr["baseRefName"] = base
+    return {"data": {"repository": {"pullRequest": pr}}}
 
 
 def _check_run(name, status="COMPLETED", conclusion: str | None = "SUCCESS", required=True):
@@ -1407,6 +1410,195 @@ class TestGitHubRequiredChecks:
     def test_no_checks_yet(self, monkeypatch):
         checks, _ = self._ask(monkeypatch, {"data": {"repository": {"pullRequest": {"commits": {"nodes": []}}}}})
         assert checks == RequiredChecks(head_sha="")
+
+    def test_missing_is_what_protection_requires_but_the_head_lacks(self, monkeypatch):
+        """Right after an update-branch the head has no runs at all (or only some): the required contexts of
+        the base branch (rulesets + classic protection) with no context on the head are `missing`."""
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append((method, url))
+            if url.endswith("/graphql"):
+                return _rollup_answer(
+                    _check_run("lint"),
+                    _check_run("e2e", status="IN_PROGRESS", conclusion=None),
+                    "junk-node",
+                    {"__typename": "CheckRun", "name": "", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    base="main",
+                )
+            if "/rules/branches/" in url:
+                return [
+                    {
+                        "type": "required_status_checks",
+                        "parameters": {"required_status_checks": [{"context": "test"}, {"context": "lint"}]},
+                    },
+                    {"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
+                    "not-a-rule",
+                    {"type": "status_checks", "parameters": {"checks": [{"context": "build"}]}},
+                    {"type": "required_status_checks", "parameters": [{"context": "e2e"}]},
+                    {"type": "required_status_checks", "required_status_checks": ["docs", 42, ""]},
+                ]
+            if url.endswith("/branches/main/protection"):
+                return {
+                    "required_status_checks": {
+                        "strict": True,
+                        "contexts": ["test", ""],
+                        "checks": [{"context": "deploy"}, {"context": ""}, "junk"],
+                    }
+                }
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        checks = GitHubProvider().required_checks("o/r", 7)
+        assert checks == RequiredChecks(head_sha="abc", pending=("e2e",), missing=("build", "deploy", "docs", "test"))
+        assert [url for _, url in seen] == [
+            "https://api.github.com/graphql",
+            "https://api.github.com/repos/o/r/rules/branches/main",
+            "https://api.github.com/repos/o/r/branches/main/protection",
+        ]
+
+    def test_configured_required_checks_are_cached_for_the_provider(self, monkeypatch):
+        """Polling `required_checks` (a checks wait reads it every few seconds) re-reads the rollup,
+        but the base branch's configured contexts — rules and classic protection — only once per
+        provider (a step builds one provider): no two extra REST requests per poll."""
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append(url)
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                return [
+                    {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}
+                ]
+            if url.endswith("/branches/main/protection"):
+                return {"required_status_checks": {"strict": True, "contexts": ["deploy"], "checks": []}}
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        provider = GitHubProvider()
+        first = provider.required_checks("o/r", 7)
+        second = provider.required_checks("o/r", 7)
+        assert first == second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert seen.count("https://api.github.com/graphql") == 2  # the rollup is re-read every poll
+        assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
+        assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
+
+    @pytest.mark.parametrize("status", [429, 500])
+    def test_transient_config_failure_is_not_cached(self, monkeypatch, status):
+        """A transient HTTP status (429/5xx) on a config read contributes nothing that poll, but must
+        not pin the incomplete set for the whole wait: the next poll re-reads the config and picks
+        up the resolved names."""
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append(url)
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                if seen.count(url) == 1:
+                    raise _http_error(status)
+                return [
+                    {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}
+                ]
+            if url.endswith("/branches/main/protection"):
+                return {"required_status_checks": {"strict": True, "contexts": ["deploy"], "checks": []}}
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        provider = GitHubProvider()
+        first = provider.required_checks("o/r", 7)
+        second = provider.required_checks("o/r", 7)
+        assert first == RequiredChecks(head_sha="abc", missing=("deploy",))  # rules read failed transiently
+        assert second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 2  # re-read, not pinned
+
+    def test_hosting_error_config_failure_is_not_cached(self, monkeypatch):
+        """A :class:`HostingError` on a config read is likewise transient for caching purposes:
+        the incomplete union is returned that poll but the next poll retries the reads."""
+
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append(url)
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                return [
+                    {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}
+                ]
+            if url.endswith("/branches/main/protection"):
+                if seen.count(url) == 1:
+                    raise HostingError("boom")
+                return {"required_status_checks": {"strict": True, "contexts": ["deploy"], "checks": []}}
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        provider = GitHubProvider()
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", missing=("test",))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+
+    def test_permanent_config_failure_is_cached(self, monkeypatch):
+        """A credential rejection (403) and "no protection" (404) are permanent for the step:
+        they contribute nothing and are cached, so polling does not re-issue the config reads."""
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append(url)
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                raise _http_error(403)
+            if url.endswith("/branches/main/protection"):
+                raise _http_error(404)
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        provider = GitHubProvider()
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert seen.count("https://api.github.com/graphql") == 2
+        assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
+        assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
+
+    def test_missing_survives_unreadable_config_sources(self, monkeypatch):
+        """Classic protection 404 (none configured) and an unreadable rules list contribute nothing;
+        the rollup still reads, with `missing` empty (the caller falls back to `mergeable_state`)."""
+
+        def api(method, url, token, payload=None, accept=None):
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                raise _http_error(403)
+            if url.endswith("/branches/main/protection"):
+                raise _http_error(404)
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+
+    def test_missing_from_malformed_config_payloads(self, monkeypatch):
+        """A shape-changed config answer (error dict instead of a list, no required_status_checks) yields
+        no names instead of crashing the rollup read."""
+
+        def api(method, url, token, payload=None, accept=None):
+            if url.endswith("/graphql"):
+                return _rollup_answer(_check_run("lint"), base="main")
+            if "/rules/branches/" in url:
+                return {"message": "unexpected"}
+            if url.endswith("/branches/main/protection"):
+                return {"required_status_checks": None}
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
 
     def test_graphql_error_is_a_host_error(self, monkeypatch):
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")

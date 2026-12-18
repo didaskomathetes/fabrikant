@@ -1,5 +1,5 @@
-"""runstore: Record → Modell (Defaults, Fehlergründe), typisierte Funktionen in runs,
-Write-Operationen mit Vorbedingung über den SQL-Store (ADR 0034; das JSON-Backend ist weg, #62)."""
+"""runstore: record → model (defaults, failure reasons), typed functions in runs,
+write operations with preconditions via the SQL store (ADR 0034; the JSON backend is gone, #62)."""
 
 import json
 import threading
@@ -9,7 +9,7 @@ import pytest
 from helpers import put_run
 
 from fabrikant import runs
-from fabrikant.runmodel import ApprovalReason, ApprovalStatus, RunStatus, StepStatus
+from fabrikant.runmodel import ApprovalReason, RunStatus, StepStatus
 from fabrikant.runstore import (
     PreconditionError,
     RecordError,
@@ -62,15 +62,15 @@ def test_wrongly_typed_fields_fall_back_to_defaults():
 
 
 def test_run_vars_is_read_only():
-    """Run ist frozen; vars ist schreibgeschützt (MappingProxyType) — keine shallow-Mutation."""
+    """Run is frozen; vars is write-protected (MappingProxyType) — no shallow mutation."""
     run = parse_run(_rec(vars={"a": 1}))
     assert run.vars["a"] == 1
-    # cast: der Test prüft gerade, dass die (als Mapping typisierte) Sicht zur Laufzeit nicht mutierbar ist.
+    # cast: the test checks precisely that the (typed-as-Mapping) view is not mutable at runtime.
     with pytest.raises(TypeError):
         cast(dict, run.vars)["x"] = 1
     with pytest.raises(TypeError):
         del cast(dict, run.vars)["a"]
-    # Default (kein vars-Feld) ist ebenfalls schreibgeschützt.
+    # Default (no vars field) is likewise write-protected.
     empty = parse_run(_rec())
     with pytest.raises(TypeError):
         cast(dict, empty.vars)["x"] = 1
@@ -80,7 +80,7 @@ def test_steps_usage_review_verify():
     run = parse_run(
         _rec(
             steps=[
-                "kaputt",
+                "broken",
                 {
                     "name": "a",
                     "type": "agent",
@@ -117,20 +117,25 @@ def test_steps_usage_review_verify():
     assert parse_run(_rec(steps=[{"status": "pass", "review": {"pr": "x"}}])).steps[0].review.pr is None
 
 
-@pytest.mark.parametrize(
-    ("status", "extra", "expected"),
-    [
-        ("needs_approval", {}, ApprovalStatus.PENDING),
-        ("needs_approval", {"approval_queued": "2026-01-01T00:00:00"}, ApprovalStatus.QUEUED),
-        ("rejected", {}, ApprovalStatus.REJECTED),
-        ("pass", {"resumed": True}, ApprovalStatus.APPROVED),
-        ("running", {"approved_by": "ann"}, ApprovalStatus.APPROVED),
-        ("error", {}, ApprovalStatus.PENDING),
-    ],
-)
-def test_approval_status_is_derived(status, extra, expected):
-    run = parse_run(_rec(status=status, approval={"reason": "step", "step": "s", "what": "w"}, **extra))
-    assert run.approval and run.approval.status is expected
+def test_step_extra_records_parsed():
+    """ADR 0097: the typed model carries a step's extra visible records as nested steps."""
+    run = parse_run(
+        _rec(
+            steps=[
+                {
+                    "name": "test",
+                    "type": "shell",
+                    "status": "fail",
+                    "failure_kind": "outcome",
+                    "extra_records": [{"name": "test · retry 1", "type": "shell", "status": "pass", "duration_s": 1}],
+                },
+                {"name": "u", "type": "shell", "status": "pass"},
+            ]
+        )
+    )
+    assert [e.name for e in run.steps[0].extra_records] == ["test · retry 1"]
+    assert run.steps[0].extra_records[0].duration_s == 1.0
+    assert run.steps[1].extra_records == ()
 
 
 def test_approval_fields_and_reason_fallback():
@@ -177,8 +182,8 @@ def test_attempt_of_missing_record_is_zero():
     assert attempt_of({}) == 0
 
 
-# ---------------------------------------------------------------- Write-Operationen (ADR 0034, Schritt 2)
-# Läuft gegen den SQL-Store (Fixture `store`); geprüft wird über die Store-API (`get_record`).
+# ---------------------------------------------------------------- Write operations (ADR 0034, step 2)
+# Runs against the SQL store (fixture `store`); checked via the store API (`get_record`).
 def _needs_approval(**kw):
     return {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval", **kw}
 
@@ -200,14 +205,14 @@ def test_create_fails_if_record_exists(store):
 
 
 def test_write_allows_legal_transition(store):
-    # Der Übergang wird laut RUN_TRANSITIONS geprüft: running → needs_approval ist erlaubt.
+    # The transition is checked per RUN_TRANSITIONS: running → needs_approval is allowed.
     store.create("p", "r1", _rec(id="r1", status="running"))
     store.write("p", "r1", _rec(id="r1", status="needs_approval"))
     assert _stored(store)["status"] == "needs_approval"
 
 
 def test_write_allows_same_status_checkpoint(store):
-    # Checkpoint-Updates schreiben denselben Status (running → running).
+    # Checkpoint updates write the same status (running → running).
     store.create("p", "r1", _rec(id="r1", status="running"))
     store.write("p", "r1", _rec(id="r1", status="running", note="checkpoint"))
     assert _stored(store)["note"] == "checkpoint"
@@ -216,45 +221,45 @@ def test_write_allows_same_status_checkpoint(store):
 @pytest.mark.parametrize(
     ("on_disk", "target"),
     [
-        ("pass", "running"),  # Terminal-Status: kein Ausgang
+        ("pass", "running"),  # terminal status: no exit
         ("fail", "running"),
         ("error", "running"),
         ("rejected", "running"),
-        ("running", "queued"),  # kein Rückwärts-Übergang
-        ("needs_approval", "pass"),  # nur über running
+        ("running", "queued"),  # no backward transition
+        ("needs_approval", "pass"),  # only via running
     ],
 )
 def test_write_rejects_illegal_transition(store, on_disk, target):
     store.create("p", "r1", _rec(id="r1", status=on_disk))
     with pytest.raises(PreconditionError, match="unerlaubter Übergang"):
         store.write("p", "r1", _rec(id="r1", status=target))
-    # Record bleibt unverändert.
+    # Record stays unchanged.
     assert _stored(store)["status"] == on_disk
 
 
 def test_write_missing_record_allowed_with_flag(store):
-    # allow_missing=True: Neuanlage (z. B. queued-Platzhalter, den run_loop überschreibt).
+    # allow_missing=True: new creation (e.g. queued placeholder that run_loop overwrites).
     store.write("p", "r1", _rec(id="r1", status="queued"), allow_missing=True)
     assert _stored(store)["status"] == "queued"
 
 
 def test_write_fails_for_missing_record(store):
-    # `write` erwartet einen bestehenden Record; eine Neuanlage ist `create`.
+    # `write` expects an existing record; a new creation is `create`.
     with pytest.raises(PreconditionError, match="existiert nicht"):
         store.write("p", "r1", _rec(id="r1", status="running"))
 
 
 def test_write_redacts_in_place(store, monkeypatch):
-    # Redaction erfolgt in-place: der In-Memory-Record verliert seine Secrets ebenfalls.
+    # Redaction happens in place: the in-memory record loses its secrets too.
     store.create("p", "r1", _rec(id="r1", status="running"))
 
     def _fake_redact(r):
-        r["note"] = "***"  # in-place, wie der echte `redact_run_record`
+        r["note"] = "***"  # in place, like the real `redact_run_record`
 
     monkeypatch.setattr(f"{type(store).__module__}.redact_run_record", _fake_redact)
     rec = {"id": "r1", "loop": "l", "status": "running", "note": "secret"}
     result = store.write("p", "r1", rec)
-    assert result["note"] == "***"  # In-Memory-Record ist redigiert
+    assert result["note"] == "***"  # in-memory record is redacted
     assert _stored(store)["note"] == "***"
 
 
@@ -281,8 +286,8 @@ def test_reject_sets_status_and_actor(store):
 
 
 def test_reject_after_approval_that_did_not_resume(store):
-    """approved_by ist Audit, keine Sperre: eine (wartende oder gescheiterte) Freigabe lässt sich
-    noch ablehnen, solange der Run needs_approval ist; der Queue-Marker verschwindet."""
+    """approved_by is audit, not a lock: a (waiting or failed) approval can still be
+    rejected as long as the run is needs_approval; the queue marker disappears."""
     store.create("p", "r1", _needs_approval(approved_by="ann", approval_queued="2026-01-01T00:00:00"))
     rec = store.reject("p", "r1", _needs_approval(approved_by="ann", approval_queued="x"), actor="bob")
     on_disk = _stored(store)
@@ -297,7 +302,7 @@ def test_reject_fails_after_resume(store):
 
 
 def _resume(store, actor: str) -> None:
-    """Resume-Write wie `engine._init_record`: needs_approval → running mit Compare-and-Set."""
+    """Resume write like `engine._init_record`: needs_approval → running with compare-and-set."""
     rec = _needs_approval(status="running", resumed=True, approved_by=actor)
     store.write("p", "r1", rec, expect=RunStatus.NEEDS_APPROVAL)
 
@@ -310,7 +315,7 @@ def _resume(store, actor: str) -> None:
     ],
 )
 def test_concurrent_resume_is_exclusive(store, ops):
-    """Gleichzeitiger Resume + Reject bzw. zwei Resumes desselben Runs: genau einer gewinnt."""
+    """Concurrent resume + reject, or two resumes of the same run: exactly one wins."""
     store.create("p", "r1", _needs_approval())
     results: list[tuple[str, str]] = []
     barrier = threading.Barrier(len(ops))
@@ -341,7 +346,7 @@ def test_concurrent_resume_is_exclusive(store, ops):
 
 
 def test_write_expect_mismatch_leaves_record(store):
-    """`expect`: queued → error überschreibt keinen inzwischen laufenden Run."""
+    """`expect`: queued → error does not overwrite a run that has since started."""
     store.create("p", "r1", _rec(id="r1", status="running", note="live"))
     with pytest.raises(PreconditionError, match="erwartet 'queued'"):
         store.write("p", "r1", _rec(id="r1", status="error"), expect=RunStatus.QUEUED)
@@ -350,8 +355,8 @@ def test_write_expect_mismatch_leaves_record(store):
 
 @pytest.mark.parametrize("status", ["pass", "fail", "error", "rejected"])
 def test_terminal_record_is_not_rewritten(store, status):
-    """Gleicher Status ist für Terminal-Status kein Übergang: z. B. überschreibt die Engine nach
-    einem Reaper (running → error) dessen Record nicht mit error → error."""
+    """Same status is no transition for terminal statuses: e.g. after a reaper
+    (running → error) the engine does not overwrite its record with error → error."""
     store.create("p", "r1", _rec(id="r1", status=status, note="first"))
     with pytest.raises(PreconditionError, match="unerlaubter Übergang"):
         store.write("p", "r1", _rec(id="r1", status=status, note="second"))
@@ -396,7 +401,7 @@ def test_reap_running_run_sets_error(store):
 
 
 def test_reap_preserves_concurrent_checkpoint(store):
-    """Reap ist Read-Modify-Write: ein zwischenzeitlicher Engine-Checkpoint geht nicht verloren."""
+    """Reap is read-modify-write: an intervening engine checkpoint is not lost."""
     steps = [{"name": "a", "type": "shell", "status": "pass"}]
     store.create("p", "r1", _rec(id="r1", status="running", note="checkpoint", steps=steps))
     rec = store.reap("p", "r1", error="stale")
@@ -406,7 +411,7 @@ def test_reap_preserves_concurrent_checkpoint(store):
 
 
 def test_reap_does_not_overwrite_finished_run(store):
-    """Reaper darf einen Run nicht überschreiben, den die Engine bereits beendet hat."""
+    """The reaper must not overwrite a run the engine has already finished."""
     store.create("p", "r1", _rec(id="r1", status="pass", finished="2026-01-01T00:00:00"))
     with pytest.raises(PreconditionError):
         store.reap("p", "r1", error="stale")
@@ -419,12 +424,85 @@ def test_reap_missing_run(store):
         store.reap("p", "r1", error="stale")
 
 
+def test_request_cancel_records_request(store):
+    store.create("p", "r1", _rec(id="r1", status="running"))
+    rec = store.request_cancel("p", "r1", actor="ann", note="wrong deploy")
+    on_disk = _stored(store)
+    assert on_disk["cancel_requested_at"] and on_disk["cancel_requested_by"] == "ann"
+    assert on_disk["cancel_requested_note"] == "wrong deploy"
+    assert on_disk["status"] == "running"  # nur die Anfrage, kein Statuswechsel
+    assert rec["cancel_requested_by"] == "ann"
+
+
+def test_request_cancel_is_idempotent(store):
+    store.create("p", "r1", _rec(id="r1", status="queued"))
+    store.request_cancel("p", "r1", actor="ann")
+    rec = store.request_cancel("p", "r1", actor="bob")
+    assert rec["cancel_requested_by"] == "bob"  # letzter Akteur gewinnt
+
+
+def test_request_cancel_works_for_queued_and_needs_approval(store):
+    store.create("p", "r1", _rec(id="r1", status="queued"))
+    assert store.request_cancel("p", "r1", actor="ann")["cancel_requested_at"]
+    store.create("p", "r2", _rec(id="r2", status="needs_approval"))
+    assert store.request_cancel("p", "r2", actor="ann")["cancel_requested_at"]
+
+
+def test_request_cancel_refuses_terminal_run(store):
+    store.create("p", "r1", _rec(id="r1", status="pass"))
+    with pytest.raises(PreconditionError, match="kann nicht abgebrochen werden"):
+        store.request_cancel("p", "r1", actor="ann")
+    on_disk = _stored(store)
+    assert "cancel_requested_at" not in on_disk
+
+
+def test_request_cancel_missing_run(store):
+    with pytest.raises(PreconditionError, match="existiert nicht"):
+        store.request_cancel("p", "r1", actor="ann")
+
+
+def test_book_canceled_ends_run(store):
+    store.create("p", "r1", _rec(id="r1", status="running"))
+    store.request_cancel("p", "r1", actor="ann")
+    rec = store.book_canceled("p", "r1")
+    on_disk = _stored(store)
+    assert on_disk["status"] == "canceled" and on_disk["finished"]
+    assert on_disk["cancel_requested_by"] == "ann"  # Audit bleibt
+    assert "failure_kind" not in on_disk  # kein Fehler, kein Alert
+    assert rec["status"] == "canceled"
+
+
+def test_book_canceled_from_queued_and_needs_approval(store):
+    store.create("p", "r1", _rec(id="r1", status="queued"))
+    assert store.book_canceled("p", "r1")["status"] == "canceled"
+    store.create("p", "r2", _rec(id="r2", status="needs_approval", approval_queued="2026-01-01T00:00:00"))
+    rec = store.book_canceled("p", "r2")
+    assert rec["status"] == "canceled" and "approval_queued" not in rec
+
+
+def test_book_canceled_refuses_terminal_run(store):
+    store.create("p", "r1", _rec(id="r1", status="pass"))
+    with pytest.raises(PreconditionError, match="kann nicht abgebrochen werden"):
+        store.book_canceled("p", "r1")
+
+
+def test_parse_run_cancel_fields(store):
+    store.create("p", "r1", _rec(id="r1", status="running"))
+    store.request_cancel("p", "r1", actor="ann", note="wrong deploy")
+    store.book_canceled("p", "r1")
+    run = store.get("r1", "p")
+    assert run.status is RunStatus.CANCELED
+    assert run.cancel_requested_by == "ann" and run.cancel_requested_at
+    assert run.cancel_requested_note == "wrong deploy"
+    assert run.failure_kind is None
+
+
 def test_update_fields_is_read_modify_write(store):
-    """update_fields setzt nur die übergebenen Felder; zwischenzeitliche Änderungen bleiben erhalten."""
+    """update_fields sets only the fields passed in; intervening changes are preserved."""
     store.create("p", "r1", _needs_approval(approved_by="ann", approval_queued="2026-01-01T00:00:00"))
     rec = store.update_fields("p", "r1", {"state_merge_error": "boom"})
     assert rec["state_merge_error"] == "boom"
-    assert rec["approved_by"] == "ann" and rec["approval_queued"]  # nicht überschrieben
+    assert rec["approved_by"] == "ann" and rec["approval_queued"]  # not overwritten
     on_disk = _stored(store)
     assert on_disk["state_merge_error"] == "boom" and on_disk["approved_by"] == "ann"
 
@@ -435,8 +513,8 @@ def test_update_fields_missing_run(store):
 
 
 def test_approve_again_after_resume_did_not_start(store):
-    """Scheiterte der Resume nach einem Approve (Run noch needs_approval), darf erneut
-    freigegeben werden — approved_by ist Audit der letzten Freigabe, keine Sperre."""
+    """If the resume after an approval failed (run still needs_approval), it may be
+    approved again — approved_by is audit of the last approval, not a lock."""
     store.create("p", "r1", _needs_approval(approved_by="ann"))
     store.approve("p", "r1", _needs_approval(approved_by="ann"), actor="bob")
     on_disk = _stored(store)
@@ -451,7 +529,7 @@ def test_write_ops_reject_invalid_ids(store):
 
 
 def test_store_readers(store):
-    """get/get_record/load_records/load_all/loop_triggers/load_report des SQL-Stores."""
+    """get/get_record/load_records/load_all/loop_triggers/load_report of the SQL store."""
     store.create("p", "a", _rec(id="a", status="running", trigger="on_issue:#1", started="2026-01-01T00:00:00"))
     store.create("p", "b", _rec(id="b", status="pass", trigger="on_issue:#2"))
     store.create("q", "c", _rec(id="c", status="running", loop="other"))
@@ -469,8 +547,8 @@ def test_store_readers(store):
 
 
 def test_full_record_round_trip(store):
-    """Alle Felder, die die Engine schreibt, kommen unverändert zurück (Steps, Usage, Review, Verify,
-    Approval, Variablen)."""
+    """All fields the engine writes come back unchanged (steps, usage, review, verify,
+    approval, variables)."""
     rec = {
         "id": "r1",
         "project": "p",
@@ -532,7 +610,7 @@ def test_full_record_round_trip(store):
                 "status": "pass",
                 "verify": [{"name": "c1", "ok": True, "output": "ok"}, {"name": "c2", "ok": False}],
             },
-            {"name": "z", "type": "shell", "status": "skipped", "summary": "übersprungen"},
+            {"name": "z", "type": "shell", "status": "skipped", "summary": "skipped"},
         ],
         "approval": {"reason": "criticality", "what": "w", "permissions": ["edit", "bash"], "tier": 2, "pr": "u"},
         "vars": {"s": "x", "i": 3, "f": 1.25, "b": False},

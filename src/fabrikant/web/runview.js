@@ -280,7 +280,7 @@ function traceAgentEvent(e) {
 
 function traceBlock(b, verdicts = {}) {
   if (b.type === "run_start")
-    return `<div class="trace-entry trace-runstart"><span class="trace-icon">▶</span> ${esc(t("run.trace.started"))} · ${esc(t("run.trace.loop"))}: ${esc(b.loop || "")} · ${esc(t("run.trace.trigger"))}: ${esc(b.trigger || "")}</div>`;
+    return `<div class="trace-entry trace-runstart"><span class="trace-icon">▶</span> ${esc(t("run.trace.started"))} · ${esc(t("run.trace.loop"))}: ${esc(b.loop || "")} · ${esc(t("run.trace.trigger"))}: ${esc(b.trigger || "")}${runPanelRec?.started_by ? ` · ${esc(fmtRunBy(runPanelRec.started_by))}` : ""}</div>`;
   if (b.type === "run_end")
     return `<div class="trace-entry trace-runend"><span class="trace-icon">■</span> ${esc(t("run.trace.ended"))} · ${badge(statusLabel(b.status), b.status)}</div>`;
   if (b.type === "approval")
@@ -364,10 +364,15 @@ function openRunPanel(title, status) {
 function renderRunActions(status) {
   const rec = runPanelRec;
   const decided = rec?.decision && rec.decision.status === "applied"; // decided, but the run still waits on it
-  $("#runactions").innerHTML = status !== RUN_PENDING || !awaitsHuman(rec) ? ""
+  const cancelable = ["queued", "running", "needs_approval"].includes(status);
+  const cancelBtn = cancelable && rec && canDecideApprovals()
+    ? `<button class="ghost" data-act="run-cancel" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}">${esc(t("run.cancel"))}</button>`
+    : "";
+  const pendingAct = status !== RUN_PENDING || !awaitsHuman(rec) ? ""
     : decided && canDecideApprovals()
       ? `<button class="run" data-act="run-resume" data-decision="${esc(rec.id)}" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
       : `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>`;
+  $("#runactions").innerHTML = pendingAct + cancelBtn;
   applyDecisionBusy();
 }
 

@@ -131,7 +131,7 @@ class Workspace:
         p = self._run_git(*args, env=env)
         if check and p.returncode != 0:
             output = _redact((p.stderr or p.stdout).strip())
-            raise GitError(f"git {args[0]}: {output}", output)  # Netz → transient, Auth → environment
+            raise GitError(f"git {args[0]}: {output}", output)  # network → transient, auth → environment
         return p.stdout
 
     def current_branch(self) -> str:
@@ -297,7 +297,7 @@ class Workspace:
         if restore:
             self.git("checkout", target, "--", *restore)
 
-    # ── Dateien ──────────────────────────────────────────────────────────────
+    # ── Files ──────────────────────────────────────────────────────────────
     def prepare(self) -> None:
         self.session.mkdir(parents=True, exist_ok=True)
         self.private.mkdir(parents=True, exist_ok=True)

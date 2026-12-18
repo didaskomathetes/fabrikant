@@ -11,6 +11,9 @@ with authentication, a token per chat request bound to the logged-in user, and t
 Amendment 2026-12-07 (ADR 0078, "Stage 3: `spec_change`"): the spec-write proposals
 (`propose_spec_change`, `list_spec_proposals`, `fabrikant proposals`, the JSON store) are replaced by `spec_change`
 decision requests; `--allow-spec-write` gates creating them with `create_decision_request`.
+Amendment 2026-12-16 (#589): the general hosted profile — `/api/mcp` on the main server (`FABRIKANT_MCP_HTTP=1`,
+refused without authentication), per-user API tokens (hashed, optional expiry, revocable), audit actor
+`mcp:<user>`, ADR 0030 roles per call with operators also allowed `spec_change` requests (see *Profiles*).
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
@@ -29,30 +32,62 @@ same primitives the UI uses — no HTTP, no auth handshake, no scraping.
 
 ## Overview
 
-The stdio server is a thin, long-lived adapter over the existing fabrikant
-primitives; spec changes are proposed, stored persistently, and only applied
-by a human.
+The MCP server is a thin adapter over the existing fabrikant primitives, in two profiles:
+the local stdio server (`fabrikant mcp`, audited as actor `mcp`) and the hosted endpoint
+(`POST /api/mcp`, per-user API tokens, ADR 0030 roles per call, audited as actor `mcp:<user>`).
+A spec change is always a `spec_change` decision request created by asking a human, never a write.
+
+*Note:* diagram updated 2026-12-17 to the amendments of 2026-12-07 and 2026-12-16.
+
+**Local stdio profile**
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant C as MCP client (agent)
     participant M as fabrikant mcp (stdio server)
-    participant P as fabrikant primitives (specs, runs, approvals)
-    participant S as persistent proposal store
-    participant H as Human (CLI)
+    participant P as fabrikant primitives (specs, runs, decisions)
+    participant D as decision requests
+    participant H as Human (UI / `fabrikant requests`)
 
     C->>M: tools/list, tools/call (stdio, long-lived process)
     M->>P: thin adapter (audited, actor `mcp`)
     P-->>M: result
     M-->>C: result / `isError`
-    C->>M: propose_spec_change (patch + base_hash)
-    M->>P: dry-run validation (no write)
-    M->>S: store proposal
-    M-->>C: proposal stored
-    H->>S: `fabrikant proposals list|show|apply|reject`
-    H->>P: apply via regular `save_spec` (atomic, `.bak`)
+    C->>M: create_decision_request (spec_change, behind `--allow-spec-write`)
+    M->>D: validate, store request
+    M-->>C: request id
+    H->>D: approve / reject in UI or `fabrikant requests`
+    H->>P: approval applies via regular `save_spec` (atomic, `.bak`)
 ```
+
+**Hosted profile**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP client
+    participant S as fabrikant server (POST /api/mcp)
+    participant T as token check (api_tokens, user store role)
+    participant R as RBAC gate (ADR 0030 roles)
+    participant P as fabrikant primitives
+    participant H as Human (UI / `fabrikant requests`)
+
+    C->>S: POST /api/mcp with Bearer `fbk_` API token
+    S->>T: refuse Origin header (403), authenticate token (401 if unknown, revoked, expired, outdated)
+    T-->>S: user and current role
+    S->>R: tools/list filtered, every tools/call checked (403 outside role)
+    R->>P: permitted call, audited as actor `mcp:<user>`
+    P-->>R: result
+    R-->>C: masked result / `isError`
+    C->>R: create_decision_request (spec_change allowed for operator)
+    R->>P: decision request, never decided by a client
+    P-->>C: request id
+    H->>P: approve / reject in UI or `fabrikant requests`
+```
+
+Tokens for the hosted profile are managed with `fabrikant token` (local admin) or `/api/tokens`
+(own tokens; an admin anyone's).
 
 ## Decision
 
@@ -98,6 +133,37 @@ tools. It follows the rules above: it refuses to run without authentication (the
 and the tools follow the ADR 0030 roles (read tools `viewer`, writes `operator`), checked on every call. Its
 credential is not a client login but a token per chat request, minted for a logged-in user's session and valid only
 on the endpoint's own listener. A general hosted profile (any MCP client, its own login) is still open.
+
+*Amendment 2026-12-16 (#589, "Hosted profile"):* the general hosted profile exists. Any MCP client reaches the
+tools of this server over the SDK's streamable-HTTP app in stateless JSON mode, at `/api/mcp`:
+
+- **Placement:** a path of the main HTTP server, not a listener of its own. A client reaches it where users reach
+  the UI — the same bind address, reverse proxy and TLS termination — so a server installation needs no second
+  port or ingress. (The chat endpoint keeps its own listener because sandbox containers must not reach the API;
+  the alternative "a `/mcp` route" rejected below was about the *local* profile and its unauthenticated stdio
+  trust.) The route checks its own bearer credential instead of the session gate; the webhook tunnel host never
+  reaches it. Opt-in with `FABRIKANT_MCP_HTTP=1`; with `FABRIKANT_AUTH=none` the server refuses to start, as
+  `auth.check_bind` does. A request with an `Origin` header is `403` (the transport's DNS-rebinding rule): MCP
+  clients send none, and a comparison with `Host` would not stop a rebinding page.
+- **Credential:** per-user API tokens (deferred "for later" in ADR 0030), table `api_tokens` in the store: a
+  `fbk_` prefix plus 256 random bits, shown once, stored only as its SHA-256 (a high-entropy secret needs no slow
+  KDF); optional expiry in days; revocation is a timestamp. Every request is authenticated (stateless), so a
+  revoked or expired token — or one of a deleted user — gets `401` on the client's next call. A token belongs to
+  a user of the local user store; the role is read from there on every call. Managed with
+  `fabrikant token create|list|revoke` (a local admin) and `/api/tokens` (own tokens; an admin anyone's; an OIDC
+  session only as admin, since its name is not tied to the local account). A token is bound to the account's salted
+  password hash (column `user_stamp`): a new password or a re-created user makes it `outdated`. The
+  shared `FABRIKANT_TOKEN` is not accepted: it names no user. OAuth 2.1 via the SDK stays a later step.
+- **RBAC on every call:** `viewer` the read tools; `operator` also `start_run`, decision requests — **including
+  `spec_change`**, which the local profile keeps behind `--allow-spec-write` — and memory proposals; `admin`
+  everything (no tool is admin-only). This changes "operator start/approve/reject, admin the rest" above:
+  approving is gone (ADR 0078), and asking a human for a spec change is an operator's act as in the chat
+  (ADR 0078 "Chat copilot"), since a human still decides it. A `tools/call` outside the role is `403` before the
+  tool runs, `tools/list` names only permitted tools, and the writing tools check the role again themselves.
+  `FABRIKANT_MCP_READONLY` limits every caller to the read tools.
+- **Audit and masking:** the actor is `mcp:<user>` (run `started_by`, request `requested_by`); results are masked
+  exactly as in the local profile, and a leaked `fbk_` token is masked in text. The stdio local profile is
+  unchanged (`mcp` / `mcp:<pid>`).
 
 ### Protocol handling
 

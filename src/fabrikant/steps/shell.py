@@ -46,6 +46,9 @@ class for them via `failure_kind` (e.g. `outcome` for a test step), otherwise `u
 Identity (ADR 0010): `github_identity: dev|reviewer` makes `gh` (and `git` with `gh` as credential helper)
 run as that role, like the agent step. Without it the step keeps the project env.
 
+Every shell step's env carries `FABRIKANT_RUN_ID` (this run's id, unless the step's own `env:`
+sets it) — e.g. `pr-status.py review-check` matches the review marker of this run against it.
+
 Sandbox (ADR 0054): `sandboxed: true` runs the command in the agent container when `FABRIKANT_SANDBOX`
 is on — for steps that execute repo code (lint, tests). The container gets the scrubbed agent env
 (ADR 0050) plus the step's `env:` and, with `github_identity`, only that role's token; file changes
@@ -57,7 +60,7 @@ from __future__ import annotations
 import subprocess
 import uuid
 
-from .. import hosting, pushpolicy, sandbox
+from .. import cancellation, hosting, pushpolicy, sandbox
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..excerpt import cap_output, failure_reason
@@ -79,6 +82,7 @@ from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
+RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
 
 
@@ -105,23 +109,45 @@ def _mask_tokens(identity_env: dict[str, str] | None) -> None:
         register_secret((identity_env or {}).get(name, ""))
 
 
+def run_id_env(ctx: dict) -> dict[str, str]:
+    """`{RUN_ID_ENV: run_id}` for this run, or empty when no run id is known (ADR 0094).
+
+    Shell steps and agent steps both carry it, so helpers they call (`pr-status.py post-review`)
+    stamp their markers with this run's id — `review-check` matches by it."""
+    run_id = str(ctx.get("run_id") or "").strip()
+    return {RUN_ID_ENV: run_id} if run_id else {}
+
+
 def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, sandboxed: bool) -> dict[str, str]:
     """Build the host or sandbox environment with the selected GitHub identity."""
-    step_vals = {str(k): _substitute(str(v), ctx) for k, v in env_step.items()}
+    step_vals = {**run_id_env(ctx), **{str(k): _substitute(str(v), ctx) for k, v in env_step.items()}}
     if sandboxed:
         return container_env(identity_env, step_vals)
     policy = pushpolicy.subprocess_env()  # `python -m fabrikant.push` enforces it (ADR proposal 0078)
     return {**process_env(), **hosting.subprocess_env(), **policy, **(identity_env or {}), **step_vals}
 
 
-def _execute(cmd: str, workdir: str, env: dict[str, str], timeout: int, sandboxed: bool, helpers: list[str]):
+def _execute(
+    cmd: str,
+    workdir: str,
+    env: dict[str, str],
+    timeout: int,
+    sandboxed: bool,
+    helpers: list[str],
+    cancel=None,
+):
     """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
-    (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors and timeouts propagate."""
+    (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors, timeouts and cancellation
+    propagate."""
     session_id = f"shell-{uuid.uuid4().hex[:12]}"
     if sandboxed:
-        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
+        if cancel is None:
+            return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
+        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), cancel=cancel)
     request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
-    return run_execution(runtime_for(isolated=False), request, timeout)
+    if cancel is None:
+        return run_execution(runtime_for(isolated=False), request, timeout)
+    return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
 def _step_shell(ctx: dict, step: dict, emit) -> dict:
@@ -189,8 +215,10 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # Log the template (with {placeholders}), NOT the substituted command:
     # substituted values can contain secrets/untrusted text.
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
+    project, run_id = ctx.get("project"), ctx.get("run_id")
+    cancel = (lambda: cancellation.requested(str(project), str(run_id))) if project and run_id else None
     try:
-        p = _execute(cmd, workdir, env, timeout, sandboxed, helpers)
+        p = _execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel)
     except sandbox.SandboxError as e:
         msg = t("steps.shell.sandbox_failed", error=e)
         emit(f"  ERROR: {msg}")
@@ -225,7 +253,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     tail_src = stdout.strip() or stderr.strip() or "\n".join(f"WARNING: {w}" for w in warnings)
     tail = _redact("\n".join(tail_src.splitlines()[-8:]))
     if p.returncode != 0:
-        # Last failure marker (e.g. `rot: <package>`, `1 failed`) instead of blindly the last stdout line:
+        # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
         # that can be a green partial result ("851 passed") and is misleading.
         reason = failure_reason(out) or (tail.splitlines()[-1] if tail else "no output")
         return failed(
@@ -233,6 +261,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
             _exit_kind(p.returncode, step),
             exit_code=p.returncode,
             output=cap_output(out),
+            command=_redact(cmd),  # the executed command, for a gate-fix prompt (ADR 0097)
         )
     res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
     return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})

@@ -24,7 +24,7 @@ from . import config
 from .i18n import t
 
 VIEWER, OPERATOR, ADMIN = "viewer", "operator", "admin"
-ROLES = (VIEWER, OPERATOR, ADMIN)  # aufsteigende Rechte
+ROLES = (VIEWER, OPERATOR, ADMIN)  # ascending privileges
 MODE_NONE, MODE_LOCAL, MODE_OIDC = "none", "local", "oidc"
 MODES = (MODE_NONE, MODE_LOCAL, MODE_OIDC)
 
@@ -41,6 +41,9 @@ TOKEN_USER = "token"  # Principal name for FABRIKANT_TOKEN callers  # nosec B105
 PUBLIC_API = ("/api/health", "/api/login", "/api/session", "/api/login/oidc", "/api/oidc/callback")
 PUBLIC_API_PREFIXES = ("/api/webhook/",)
 CONNECTIONS_PREFIX = "/api/connections"  # writes (PUT/DELETE) admin only (ADR 0052)
+# Per-user API tokens (ADR 0064 hosted profile): every user manages their own, so every method is viewer; the
+# endpoints check ownership (another user's tokens: admin).
+TOKENS_PATH = "/api/tokens"
 _ROLE_OVERRIDES = {"/api/logout": VIEWER}  # POST routes below operator
 
 _users_lock = threading.Lock()
@@ -58,12 +61,13 @@ class Principal:
     name: str
     role: str
     csrf: str | None = None  # only with session auth; token callers are CSRF-immune
+    external: bool = False  # OIDC session: the name is the IdP's and says nothing about a local account
 
     def allows(self, required: str) -> bool:
         return ROLES.index(self.role) >= ROLES.index(required)
 
 
-# ---------------------------------------------------------------- Konfiguration
+# ---------------------------------------------------------------- Configuration
 def mode() -> str:
     """Active auth mode from ``FABRIKANT_AUTH`` (default ``none``)."""
     value = os.environ.get("FABRIKANT_AUTH", MODE_NONE).strip().lower() or MODE_NONE
@@ -73,7 +77,7 @@ def mode() -> str:
 
 
 def session_ttl() -> int:
-    """Session-Lebensdauer in Sekunden (``FABRIKANT_SESSION_TTL``)."""
+    """Session lifetime in seconds (``FABRIKANT_SESSION_TTL``)."""
     try:
         return max(60, int(os.environ.get("FABRIKANT_SESSION_TTL", DEFAULT_SESSION_TTL_S)))
     except ValueError:
@@ -98,7 +102,7 @@ def check_bind(host: str) -> None:
 
 # ---------------------------------------------------------------- passwords
 def hash_password(password: str) -> str:
-    """scrypt-Hash im Format ``scrypt$n$r$p$salt$hash`` (hex)."""
+    """scrypt hash in the format ``scrypt$n$r$p$salt$hash`` (hex)."""
     salt = secrets.token_bytes(SCRYPT_SALT_BYTES)
     digest = _scrypt(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)
     return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt.hex()}${digest.hex()}"
@@ -123,7 +127,7 @@ def verify_password(password: str, stored: str) -> bool:
 _DUMMY_HASH = hash_password(secrets.token_hex(8))  # same compute time for an unknown user
 
 
-# ---------------------------------------------------------------- Benutzer-Store
+# ---------------------------------------------------------------- User store
 class UserEntry(TypedDict):
     """Persisted user entry; a missing ``role`` counts as ``viewer``."""
 
@@ -245,7 +249,7 @@ def create_session(name: str, role: str, *, stored: bool = False) -> tuple[str, 
         for key in [k for k, s in _sessions.items() if s.expires <= now]:
             del _sessions[key]
         _sessions[sid] = _Session(name, csrf, now + session_ttl(), None if stored else role)
-    return sid, Principal(name, role, csrf)
+    return sid, Principal(name, role, csrf, external=not stored)
 
 
 def session_principal(sid: str | None) -> Principal | None:
@@ -258,7 +262,7 @@ def session_principal(sid: str | None) -> Principal | None:
             del _sessions[sid]
             sess = None
     if sess and sess.role is not None:
-        return Principal(sess.user, sess.role, sess.csrf)
+        return Principal(sess.user, sess.role, sess.csrf, external=True)
     user = load_users().get(sess.user) if sess else None
     if not (sess and user):
         return None
@@ -266,7 +270,7 @@ def session_principal(sid: str | None) -> Principal | None:
 
 
 def logout(sid: str | None) -> None:
-    """Session beenden (idempotent)."""
+    """End the session (idempotent)."""
     with _sessions_lock, contextlib.suppress(KeyError):
         del _sessions[sid or ""]
 
@@ -278,17 +282,20 @@ def drop_user_sessions(name: str) -> None:
             del _sessions[key]
 
 
-# ---------------------------------------------------------------- Autorisierung
+# ---------------------------------------------------------------- Authorization
 def required_role(method: str, path: str) -> str | None:
     """Minimum role for a route; ``None`` = public.
 
-    GET → viewer; write routes → operator; settings (LLM provider, branch, connections) → admin."""
+    GET → viewer; write routes → operator (own API tokens: viewer); settings (LLM provider, branch,
+    connections) → admin."""
     if not path.startswith("/api/") or path in PUBLIC_API or path.startswith(PUBLIC_API_PREFIXES):
         return None
     if method in ("GET", "HEAD"):
         return VIEWER
     if path in _ROLE_OVERRIDES:
         return _ROLE_OVERRIDES[path]
+    if path == TOKENS_PATH or path.startswith(TOKENS_PATH + "/"):
+        return VIEWER
     if path == "/api/llm" or path.endswith("/branch") or path.startswith(CONNECTIONS_PREFIX):
         return ADMIN
     return OPERATOR
@@ -325,5 +332,5 @@ def cookie_header(name: str, value: str, max_age: int, *, same_site: str = "Stri
 
 
 def set_cookie_header(sid: str, *, clear: bool = False) -> str:
-    """Session-``Set-Cookie`` (SameSite=Strict, Laufzeit ``session_ttl()``)."""
+    """Session ``Set-Cookie`` (SameSite=Strict, lifetime ``session_ttl()``)."""
     return cookie_header(COOKIE_NAME, "" if clear else sid, 0 if clear else session_ttl())

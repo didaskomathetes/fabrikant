@@ -45,7 +45,14 @@ from pathlib import Path
 from . import gitops, run_lease
 from .failures import GitError
 from .pushpolicy import DETERMINISTIC_IDENTITY, DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushPolicy, git
-from .runartifacts import ArtifactKind, ArtifactStore, ArtifactStoreError, ArtifactTooLarge, store_for
+from .runartifacts import (
+    ArtifactKind,
+    ArtifactNotFound,
+    ArtifactStore,
+    ArtifactStoreError,
+    ArtifactTooLarge,
+    store_for,
+)
 from .secrets import secret_shapes
 
 #: Ref family of the run checkpoints (the result-bundle namespace).
@@ -309,10 +316,10 @@ def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy 
     Raises :class:`Discarded` with the reason; see :func:`_recover_fetched` for the checks after the fetch."""
     try:
         data = store_for(found.store).get(project, found.run_id, ArtifactKind.CHECKPOINT)
+    except ArtifactNotFound:
+        raise Discarded(Discard.MISSING, found.store) from None
     except (ArtifactStoreError, OSError) as e:
         raise Discarded(Discard.ERROR, str(e)) from e
-    if data is None:
-        raise Discarded(Discard.MISSING, found.store)
     ref = run_ref(found.run_id)
     with tempfile.TemporaryDirectory(prefix="fabrikant-checkpoint-") as tmp:
         path = Path(tmp) / "checkpoint.bundle"

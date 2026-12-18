@@ -1,4 +1,4 @@
-"""Steps: state (persistenter State über Runs hinweg)."""
+"""Steps: state (persistent state across runs)."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def test_add_numeric_accumulates(tmp_path):
 
 
 def test_add_accumulates_over_set_string(tmp_path):
-    """`set` speichert einen String; `add` muss ihn numerisch coerzen (3 + 4 = 7)."""
+    """`set` stores a string; `add` must coerce it numerically (3 + 4 = 7)."""
     ctx = _ctx(tmp_path)
     _step_state(ctx, {"type": "state", "action": "set", "key": "n", "value": "3"}, lambda _m: None)
     res = _step_state(ctx, {"type": "state", "action": "add", "key": "n", "value": "4"}, lambda _m: None)
@@ -74,7 +74,7 @@ def test_add_non_numeric_appends_list(tmp_path):
     _step_state(ctx, {"type": "state", "action": "add", "key": "seen", "value": "a"}, lambda _m: None)
     res = _step_state(ctx, {"type": "state", "action": "add", "key": "seen", "value": "b"}, lambda _m: None)
     assert json.loads(_default_file(tmp_path).read_text()) == {"seen": ["a", "b"]}
-    # state_value ist die serialisierte Liste
+    # state_value is the serialized list
     assert json.loads(res["state_value"]) == ["a", "b"]
 
 
@@ -98,7 +98,7 @@ def test_custom_file(tmp_path):
 
 
 def test_no_partial_file_on_crash(tmp_path, monkeypatch):
-    """Atomic-Write: ein Fehler beim Dump hinterlässt keine .tmp-Datei (Step re-raise, Engine fängt)."""
+    """Atomic write: an error during the dump leaves no .tmp file (step re-raises, engine catches)."""
     import fabrikant.steps.state as st
 
     ctx = _ctx(tmp_path)
@@ -109,7 +109,7 @@ def test_no_partial_file_on_crash(tmp_path, monkeypatch):
     monkeypatch.setattr(st.json, "dump", _boom)
     with pytest.raises(ValueError):
         _step_state(ctx, {"type": "state", "action": "set", "key": "x", "value": "v"}, lambda _m: None)
-    # keine .tmp-Rückstände in state/
+    # no .tmp leftovers in state/
     leftovers = [p for p in (tmp_path / "state").glob(".state-*.tmp")] if (tmp_path / "state").exists() else []
     assert leftovers == []
 

@@ -1,5 +1,5 @@
-# ruff: noqa: F811  (Fixtures aus test_server_api werden importiert und als Argumente genutzt)
-"""Auth (ADR 0030): Passwörter, Benutzer-Store, Sessions, Rollenmatrix, CSRF, Bind-Check, CLI, Audit."""
+# ruff: noqa: F811  (Fixtures from test_server_api are imported and used as arguments)
+"""Auth (ADR 0030): passwords, user store, sessions, role matrix, CSRF, bind check, CLI, audit."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def _login(url, user):
     return {"Cookie": cookie, auth.CSRF_HEADER: json.loads(body)["csrf"]}
 
 
-# ---------------------------------------------------------------- Passwörter / Store
+# ---------------------------------------------------------------- passwords / store
 def test_password_hash_roundtrip():
     h = auth.hash_password(PASSWORD)
     assert h.startswith("scrypt$") and PASSWORD not in h
@@ -94,7 +94,7 @@ def test_load_users_tolerates_broken_file(auth_state):
 
 def test_load_users_drops_invalid_entries(auth_state):
     auth.add_user("ok", "pw-long-enough-1", auth.OPERATOR)
-    # Absichtlich ungültige Einträge: Roh-JSON, nicht der UserEntry-Typ.
+    # Intentionally invalid entries: raw JSON, not the UserEntry type.
     users: dict[str, object] = {
         **auth.load_users(),
         "nohash": {"role": auth.ADMIN},
@@ -117,9 +117,9 @@ def test_set_password_and_role_take_effect(auth_state):
     auth.add_user("anna", PASSWORD, "viewer")
     sid, _ = not_none(auth.login("anna", PASSWORD))
     auth.set_role("anna", "admin")
-    assert auth.session_principal(sid).role == "admin"  # Rolle pro Request nachgeschlagen
+    assert auth.session_principal(sid).role == "admin"  # role looked up per request
     auth.set_password("anna", "another-pass")
-    assert auth.session_principal(sid) is None  # alte Sessions beendet
+    assert auth.session_principal(sid) is None  # old sessions ended
     assert auth.login("anna", PASSWORD) is None
     assert auth.login("anna", "another-pass")
 
@@ -188,7 +188,7 @@ def test_cookie_helpers(monkeypatch):
     assert "Max-Age=0" in auth.set_cookie_header("", clear=True)
 
 
-# ---------------------------------------------------------------- Modus / Bind
+# ---------------------------------------------------------------- mode / bind
 def test_mode_default_and_invalid(monkeypatch):
     monkeypatch.delenv("FABRIKANT_AUTH", raising=False)
     assert auth.mode() == "none"
@@ -236,7 +236,7 @@ def test_cli_serve_reports_bind_refusal(monkeypatch, capsys):
     assert e.value.code == 1 and "verweigert" in capsys.readouterr().out
 
 
-# ---------------------------------------------------------------- Modus none: rückwärtskompatibel
+# ---------------------------------------------------------------- mode none: backwards compatible
 def test_none_mode_open_get_and_post(fabrikant_url, monkeypatch):
     monkeypatch.delenv("FABRIKANT_AUTH", raising=False)
     assert _req(f"{fabrikant_url}/api/runs")[0] == 200
@@ -247,14 +247,14 @@ def test_none_mode_open_get_and_post(fabrikant_url, monkeypatch):
 
 
 def test_none_mode_token_still_gates_posts_only(fabrikant_url, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
+    monkeypatch.setenv("FABRIKANT_TOKEN", "secret")
     assert _req(f"{fabrikant_url}/api/runs")[0] == 200
     assert _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "active"})[0] == 403
 
 
-# ---------------------------------------------------------------- Rollenmatrix (Modus local)
+# ---------------------------------------------------------------- role matrix (local mode)
 VIEW, OPER, ADM = auth.ROLES
-ROUTES = [  # (Methode, Pfad, Body, Mindestrolle)
+ROUTES = [  # (method, path, body, minimum role)
     ("GET", "/api/projects", None, VIEW),
     ("GET", "/api/runs", None, VIEW),
     ("GET", f"/api/run/{RUN_ID}", None, VIEW),
@@ -270,6 +270,7 @@ ROUTES = [  # (Methode, Pfad, Body, Mindestrolle)
     ("POST", "/api/chat/cancel", {}, OPER),
     ("POST", "/api/approve", {}, OPER),
     ("POST", "/api/reject", {}, OPER),
+    ("POST", f"/api/run/{RUN_ID}/cancel", {}, OPER),
     ("POST", "/api/projects/uitest/state", {"state": "active"}, OPER),
     ("POST", "/api/llm", {}, ADM),
     ("POST", "/api/projects/uitest/branch", {}, ADM),
@@ -294,7 +295,7 @@ def test_anonymous_gets_401(local_url, method, path, body, _needed):
 
 def test_public_routes_without_login(local_url):
     assert _req(local_url + "/api/health")[0] == 200
-    assert _req(local_url + "/")[0] == 200  # UI-Shell (Login-Maske)
+    assert _req(local_url + "/")[0] == 200  # UI shell (login mask)
     status, body, _ = _req(local_url + "/api/session")
     assert status == 200 and json.loads(body)["user"] is None
 
@@ -344,17 +345,17 @@ def test_cross_origin_post_rejected_even_with_session(local_url):
 
 
 def test_api_token_is_admin_without_csrf(local_url, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
-    bearer = {"Authorization": "Bearer sekret"}
+    monkeypatch.setenv("FABRIKANT_TOKEN", "secret")
+    bearer = {"Authorization": "Bearer secret"}
     assert _req(local_url + "/api/runs", headers=bearer)[0] == 200
     assert _req(local_url + "/api/projects/uitest/state", "POST", {"state": "active"}, bearer)[0] == 200
-    assert _req(local_url + "/api/llm", "POST", {}, bearer)[0] == 400  # admin, nur Body fehlt
+    assert _req(local_url + "/api/llm", "POST", {}, bearer)[0] == 400  # admin, only the body is missing
     assert _req(local_url + "/api/runs", headers={"Authorization": "Bearer nope"})[0] == 401
 
 
 def test_api_token_skips_origin_check(local_url, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
-    headers = {"Authorization": "Bearer sekret", "Origin": "http://automation.example"}
+    monkeypatch.setenv("FABRIKANT_TOKEN", "secret")
+    headers = {"Authorization": "Bearer secret", "Origin": "http://automation.example"}
     assert _req(local_url + "/api/projects/uitest/state", "POST", {"state": "active"}, headers)[0] == 200
 
 
@@ -448,9 +449,9 @@ def test_cli_user_errors(auth_state, monkeypatch, capsys):
         cli.main(["user", "add", "carl"])
     assert "stimmen nicht überein" in capsys.readouterr().out
     with pytest.raises(SystemExit):
-        cli.main(["user", "role", "carl"])  # Rolle fehlt
+        cli.main(["user", "role", "carl"])  # role missing
     with pytest.raises(SystemExit):
-        cli.main(["user", "role", "ghost", "admin"])  # unbekannter Benutzer
+        cli.main(["user", "role", "ghost", "admin"])  # unknown user
 
 
 def test_handler_class_exposes_actor_none_by_default():

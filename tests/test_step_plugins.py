@@ -39,6 +39,9 @@ def test_register_rejects_bad_or_builtin_names(name):
 def test_register_rejects_non_callable_and_duplicates():
     with pytest.raises(StepRegistryError, match="not callable"):
         register_step("x", "nope")  # type: ignore[arg-type]
+    with pytest.raises(StepRegistryError, match="intent.*not callable"):
+        register_step("x", _hello, intent="nope")  # type: ignore[arg-type]
+    assert registry.get_step("x") is None  # rejected registration leaves nothing behind
     register_step("x", _hello)
     with pytest.raises(StepRegistryError, match="already"):
         register_step("x", _hello)
@@ -53,8 +56,13 @@ def test_dispatch_runs_plugin_and_builtins_still_win(monkeypatch):
     assert engine._dispatch_step({}, {"type": "report", "text": "t"}, lines.append)["summary"] == "t"
 
 
-def test_dispatch_unknown_type_raises():
-    with pytest.raises(ValueError, match="nope"):
+@pytest.mark.parametrize(
+    ("lang", "message"),
+    [("en", "unknown step type: nope"), ("de", "Unbekannter Step-Typ: nope")],
+)
+def test_dispatch_unknown_type_raises(monkeypatch, lang, message):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    with pytest.raises(ValueError, match=message):
         engine._dispatch_step({}, {"type": "nope"}, lambda _m: None)
 
 

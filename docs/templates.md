@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Template Library
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template
@@ -42,7 +44,8 @@ non-gating, so look for it in the run log if PRs are never escalated.
 
 The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0071 s.2): the agent holds no host
 token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict
-marker, own PRs → `COMMENT`, inline findings). A posted `changes_requested` is a successful run; a review that
+marker stamped with the run id, own PRs → `COMMENT`, inline findings). The run stamp (ADR 0094, proposed) means a second
+review loop on the same PR/SHA posts its own review instead of being satisfied by the first loop's. A posted `changes_requested` is a successful run; a review that
 could not be posted is a failure. A custom `prompt_file` replaces the built-in review template and must contain
 the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses. The agent has no token, so it cannot load the linked issue or the quality report; the review does not check acceptance criteria until the engine passes them in.
 
@@ -249,7 +252,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `pr_label` | `"fabrikant"` | manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010) |
 | `poll` | `300` | seconds between two polls of the trigger |
 | `timeout` | `1800` | timeout of the review agent session, in seconds |
-| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" quality-report {pr_number} --repo \"{repo}\""}]` | extra_context of the review step: linked issue + quality report (untrusted) |
+| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" quality-report {pr_number} --repo \"{repo}\""}, {"name": "adr_index", "file": "docs/adr/README.md"}]` | extra_context of the review step: linked issue + quality report + ADR index (untrusted) |
 | `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 

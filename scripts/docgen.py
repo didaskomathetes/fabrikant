@@ -165,7 +165,14 @@ def render_api() -> str:
 
     rows = []
     for route in server.ROUTES:
-        role = "signature" if route.signed else auth.required_role(route.method, route.path) or "public"
+        if route.signed:
+            role = "signature"
+        elif route.docs_auth:
+            role = route.docs_auth
+        elif route.bearer:
+            role = "API token (role per tool)"
+        else:
+            role = auth.required_role(route.method, route.path) or "public"
         path = f"{route.path}?{route.query}" if route.query else route.path
         body = f"`{_cell(route.body)}`" if route.body else EMPTY
         rows.append((f"`{_cell(path)}`", route.method, body, role, _cell(route.summary)))
@@ -187,8 +194,8 @@ def render_mcp() -> str:
     for tool in mcp_server.TOOLS:
         description = tool.description or inspect.getdoc(tool.fn) or ""
         first_paragraph = description.strip().split("\n\n")[0].replace("``", "`")
-        rows.append((f"`{tool.name}`", offered[tool.gate], _cell(first_paragraph)))
-    return _table(("Tool", "Offered", "What it does"), rows)
+        rows.append((f"`{tool.name}`", offered[tool.gate], f"`{tool.min_role}`", _cell(first_paragraph)))
+    return _table(("Tool", "Offered (local)", "Role (hosted)", "What it does"), rows)
 
 
 # --- Templates -------------------------------------------------------------------------------------

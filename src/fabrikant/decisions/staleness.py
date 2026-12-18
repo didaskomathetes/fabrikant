@@ -131,7 +131,7 @@ def mark_stale(req: DecisionRequest, reason: str, *, wake: Waker | None = None) 
         )
     except DecisionError:
         return None
-    print(t("decisions.went_stale", id=req.id, kind=req.kind, reason=reason))
+    log.info(t("decisions.went_stale", id=req.id, kind=req.kind, reason=reason))
     if wake is not None and done.run_id and done.blocks:
         try:
             wake(done)
@@ -181,7 +181,7 @@ def reconcile_pending(*, wake: Waker | None = None, limit: int = RECONCILE_MAX_R
         for req in _pending(limit):
             found = check(req)
             if found.unknown:
-                print(t("decisions.stale_check_unknown", id=req.id, error=found.error))
+                log.warning(t("decisions.stale_check_unknown", id=req.id, error=found.error))
             elif found.stale and mark_stale(req, found.reason, wake=wake) is not None:
                 went.append(req.id)
     return went

@@ -1,7 +1,7 @@
-"""Secret-Masking: redact_run_record deckt auch nested verify-Output ab.
+"""Secret masking: redact_run_record also covers nested verify output.
 
-Regressionstest für das Review-Finding: verify[].output war ein ungefilterter
-Datapfad in die Run-JSON (per /api/run/{id} im UI lesbar — darf kein Token tragen).
+Regression test for the review finding: verify[].output was an unfiltered
+data path into the run JSON (readable in the UI via /api/run/{id} — must not carry a token).
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def test_verify_output_is_redacted(secret_env):
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["steps"][0]["verify"][1]["output"]
     assert "[REDACTED]" in out["steps"][0]["summary"]
-    # saubere Checks bleiben unangetastet
+    # clean checks stay untouched
     assert out["steps"][0]["verify"][0]["output"] == "hello"
 
 
@@ -52,7 +52,7 @@ def test_verify_without_key_is_noop(secret_env):
 
 
 def test_usage_key_survives_redaction(secret_env):
-    """usage (Tokens/Model/Provider) trägt kein Secret-Material — bleibt intakt."""
+    """usage (tokens/model/provider) carries no secret material — stays intact."""
     rec = {
         "steps": [
             {
@@ -67,13 +67,13 @@ def test_usage_key_survives_redaction(secret_env):
 
 
 def test_approval_context_is_redacted(secret_env):
-    """Approval-Kontext (was/Rechte) ist ein eigener Datapfad in die UI-lesbare JSON."""
+    """Approval context (what/permissions) is its own data path into the UI-readable JSON."""
     rec = {
         "id": "t",
         "approval": {
             "reason": "step",
             "step": "deploy",
-            "what": f"Shell-Befehl: deploy --token {SECRET}",
+            "what": f"Shell command: deploy --token {SECRET}",
             "permissions": ["bash * → allow", f"env {SECRET}"],
             "issue": "https://github.com/o/r/issues/1",
             "tier": 2,
@@ -83,14 +83,14 @@ def test_approval_context_is_redacted(secret_env):
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["approval"]["what"]
     assert "[REDACTED]" in out["approval"]["permissions"][1]
-    # saubere Werte bleiben unangetastet
+    # clean values stay untouched
     assert out["approval"]["permissions"][0] == "bash * → allow"
     assert out["approval"]["issue"] == "https://github.com/o/r/issues/1"
     assert out["approval"]["tier"] == 2
 
 
 def test_run_vars_are_redacted(secret_env):
-    """Run-Variablen (record['vars']) sind ein eigener Datapfad in die UI-lesbare JSON."""
+    """Run variables (record['vars']) are their own data path into the UI-readable JSON."""
     rec = {
         "id": "t",
         "vars": {
@@ -102,7 +102,7 @@ def test_run_vars_are_redacted(secret_env):
     out = observability.redact_run_record(rec)
     assert SECRET not in str(out)
     assert "[REDACTED]" in out["vars"]["token"]
-    # saubere Werte bleiben unangetastet
+    # clean values stay untouched
     assert out["vars"]["issue_number"] == "42"
     assert out["vars"]["label"] == "ready to develop"
 
@@ -116,7 +116,7 @@ def test_queued_vars_are_redacted(secret_env):
         "queued_vars": {
             "issue_number": "42",
             "issue_body": f"body with {SECRET} inside",
-            "alert_text": f"hilfe {SECRET}",
+            "alert_text": f"help {SECRET}",
         },
     }
     out = observability.redact_run_record(rec)
@@ -127,10 +127,10 @@ def test_queued_vars_are_redacted(secret_env):
 
 
 def test_secrets_does_not_iterate_environ(monkeypatch):
-    """Hotpath darf os.environ nicht iterieren (Issue #13: Segfault-Hazard)."""
+    """The hot path must not iterate os.environ (issue #13: segfault hazard)."""
 
     def boom(*_a, **_k):
-        raise AssertionError("os.environ iteriert")
+        raise AssertionError("os.environ iterated")
 
     monkeypatch.setattr(secrets.os.environ.__class__, "items", boom)
     monkeypatch.setattr(secrets, "_env_secrets", [SECRET])
@@ -156,7 +156,7 @@ def test_refresh_ignores_short_and_non_secret_names(monkeypatch):
 
 
 def test_concurrent_redact_and_env_mutation(monkeypatch):
-    """Redaction parallel zu setenv-Schreibern: kein Crash, Ergebnis stabil."""
+    """Redaction in parallel with setenv writers: no crash, stable result."""
     import threading
 
     monkeypatch.setattr(secrets, "_env_secrets", [SECRET])
@@ -248,3 +248,76 @@ def test_token_counts_map_is_not_a_secret_key(value, kept):
     """Bare ``tokens`` holding only numbers is per-call usage (step_finish), anything else stays masked."""
     out = secrets.redact_secret_keys({"tokens": value})["tokens"]
     assert (out == value) is kept
+
+
+def test_redact_values_preserves_order_and_non_overlapping_matches():
+    """The sanitizer matches left to right per value, in list order, like repeated str.replace."""
+    assert secrets._redact_values("x-ab-b-y", ["ab", "b"]) == f"x-{secrets.REDACTED}-{secrets.REDACTED}-y"
+    assert secrets._redact_values("ab-ab-ab", ["ab"]) == f"{secrets.REDACTED}-{secrets.REDACTED}-{secrets.REDACTED}"
+    assert secrets._redact_values("abab", ["ab"]) == f"{secrets.REDACTED}{secrets.REDACTED}"
+    assert secrets._redact_values("aaa", ["aa"]) == f"{secrets.REDACTED}a"
+    assert secrets._redact_values("plain", ["missing", ""]) == "plain"
+
+
+def test_redact_cached_masks_env_and_runtime_secrets_without_sources(secret_env, monkeypatch):
+    """The store-free redaction (process logging) masks env and spec-env values, never consults sources."""
+
+    def store_lookup():
+        raise AssertionError("store queried")
+
+    monkeypatch.setattr(secrets, "_sources", [store_lookup])
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["postgres://u:runtime-pass-123@h/db"])
+    out = secrets.redact_cached(f"a {SECRET} b runtime-pass-123 c")
+    assert out == f"a {secrets.REDACTED} b {secrets.REDACTED} c"
+
+
+def test_redact_cached_masks_token_shapes(monkeypatch):
+    """The store-free redaction also masks token shapes, not only known secret values."""
+    monkeypatch.setattr(secrets, "_cached_secrets", lambda: [])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    token = "fbk_" + "1234567890abcdefghijklmnopqrstuvwxyzABCDEFG"
+    assert secrets.redact_cached(f"Authorization: {token}") == f"Authorization: {secrets.REDACTED}"
+
+
+def test_redact_includes_source_values_and_their_url_passwords(monkeypatch):
+    monkeypatch.setattr(secrets, "_sources", [lambda: ["https://u:source-pass-456@h"]])
+    monkeypatch.setattr(secrets, "_runtime_secrets", [])
+    assert secrets._redact("x source-pass-456 y") == f"x {secrets.REDACTED} y"
+
+
+def test_redact_event_uses_the_given_redaction():
+    event = observability.Event(kind="k", message="m1", attributes={"a": ["m1"]}, state={"s": "m1"})
+    out = observability.redact_event(event, lambda s: s.replace("m1", "*"))
+    assert (out.message, out.attributes, out.state) == ("*", {"a": ["*"]}, {"s": "*"})
+
+
+def test_redact_cached_masks_the_last_source_snapshot_without_querying(monkeypatch):
+    """Process logs mask the registered sources' values as last seen, never querying them while formatting."""
+    calls: list[int] = []
+
+    def source():
+        calls.append(1)
+        return ["store-secret-789"]
+
+    monkeypatch.setattr(secrets, "_sources", [source])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    assert secrets.redact_cached("x store-secret-789") == "x store-secret-789"  # not seen yet
+    secrets._redact("prime")
+    assert calls == [1]
+    assert secrets.redact_cached("x store-secret-789") == f"x {secrets.REDACTED}"
+    assert calls == [1]
+
+
+def test_runtime_url_password_does_not_split_a_longer_source_secret(monkeypatch):
+    """Regression: whole values (runtime, source) are masked before any derived URL password."""
+    password = "sourcepass123"
+    source_secret = f"prefix-{password}-suffix"
+    monkeypatch.setattr(secrets, "_runtime_secrets", [f"postgres://u:{password}@h/db"])
+    monkeypatch.setattr(secrets, "_sources", [lambda: [source_secret]])
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    line = f"log {source_secret}"
+    assert secrets._redact(line) == f"log {secrets.REDACTED}"
+    monkeypatch.setattr(secrets, "_source_snapshot", [])
+    secrets.refresh_source_snapshot()
+    assert secrets.redact_cached(line) == f"log {secrets.REDACTED}"
+    assert secrets.redact_cached(f"password {password}") == f"password {secrets.REDACTED}"

@@ -98,6 +98,7 @@ from .runschema import (
     run_vars,
     runs,
     spec_snapshots,
+    step_records,
     step_usage,
     steps,
     verify_checks,
@@ -120,6 +121,7 @@ from .runstore import (
     valid_project,
     valid_run_id,
 )
+from .steprecords import EXTRA_RECORDS_KEY
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _WRITE_OPTION = "fabrikant_write"  # execution option: begin the transaction as a write transaction
@@ -174,6 +176,9 @@ _RUN_FIELDS: Mapping[str, str] = {
     "worktree_cleanup_error": _TEXT,
     "scratch_cleanup_error": _TEXT,
     "state_merge_error": _TEXT,
+    "cancel_requested_at": _TEXT,
+    "cancel_requested_by": _OPT_TEXT,
+    "cancel_requested_note": _OPT_TEXT,
 }
 _RUN_NESTED = ("steps", "approval", *VarScope)
 _RUN_IGNORED = frozenset({"id", "project", "steps_output"})
@@ -190,7 +195,11 @@ _STEP_FIELDS: Mapping[str, str] = {
     "retry_after": _TEXT,
     "verdict": _TEXT,
 }
-_STEP_NESTED = ("usage", "review", "verify")
+_STEP_NESTED = ("usage", "review", "verify", EXTRA_RECORDS_KEY)
+# Columns of an extra step record (ADR 0097): its own scalar fields; usage is stored inline in the same row.
+_EXTRA_RECORD_FIELDS: Mapping[str, str] = {
+    k: _STEP_FIELDS[k] for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind")
+}
 
 _USAGE_FIELDS: Mapping[str, str] = {
     "model": _TEXT,
@@ -340,6 +349,25 @@ def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
         rows.children[verify_checks].append(
             {**key, "seq": seq, "name": c.get("name"), "ok": bool(c.get("ok")), "output": output and str(output)}
         )
+    for seq, extra in enumerate(_as_list(data.get(EXTRA_RECORDS_KEY), f"{where}.{EXTRA_RECORDS_KEY}")):
+        _encode_extra_record(rows, {**key, "seq": seq}, extra, f"{where}.{EXTRA_RECORDS_KEY}[{seq}]")
+
+
+def _encode_extra_record(rows: RecordRows, key: Mapping[str, Any], extra: Any, where: str) -> None:
+    """An extra visible step record (ADR 0097) → one ``step_records`` row, its usage inline."""
+    data = _as_mapping(extra, where)
+    if data is None:
+        raise InvalidRecordError(_t("runstore_sql.object_expected_is_none", where=where))
+    _reject_unknown(data, (*_EXTRA_RECORD_FIELDS, "usage"), where)
+    usage = _as_mapping(data.get("usage"), f"{where}.usage") or {}
+    _reject_unknown(usage, tuple(_USAGE_FIELDS), f"{where}.usage")
+    rows.children[step_records].append(
+        {
+            **key,
+            **_scalar_columns(data, _EXTRA_RECORD_FIELDS, where),
+            **_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage"),
+        }
+    )
 
 
 def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> RecordRows:
@@ -387,6 +415,15 @@ def _run_status(record: Mapping[str, Any]) -> RunStatus:
 
 
 # ---------------------------------------------------------------- Rows → record
+def _decode_extra_record(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A ``step_records`` row → extra step record dict (ADR 0097); ``usage`` only when a session reported one."""
+    out = {"name": row["name"], "type": row["type"], "status": row["status"]}
+    out |= _present(row, ("duration_s", "summary", "output", "failure_kind"))
+    if usage := _present(row, tuple(_USAGE_FIELDS)):
+        out["usage"] = usage
+    return out
+
+
 def _present(row: Mapping[str, Any], names: Sequence[str]) -> dict[str, Any]:
     return {n: row[n] for n in names if row[n] is not None}
 
@@ -401,6 +438,7 @@ class _Children:
     findings: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
     acceptance: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
     checks: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
+    extras: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
     approvals: dict[str, Mapping] = field(default_factory=dict)
     permissions: dict[str, list[str]] = field(default_factory=dict)
     vars: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
@@ -425,6 +463,8 @@ class _Children:
             c.acceptance.setdefault((r["run_id"], r["step_idx"]), []).append(r)
         for r in rows(verify_checks, verify_checks.c.seq):
             c.checks.setdefault((r["run_id"], r["step_idx"]), []).append(r)
+        for r in rows(step_records, step_records.c.seq):
+            c.extras.setdefault((r["run_id"], r["step_idx"]), []).append(r)
         for r in rows(approvals):
             c.approvals[r["run_id"]] = r
         for r in rows(approval_permissions, approval_permissions.c.seq):
@@ -449,6 +489,8 @@ class _Children:
             out["verify"] = [
                 {"name": c["name"], "ok": bool(c["ok"])} | _present(c, ("output",)) for c in self.checks[key]
             ]
+        if key in self.extras:
+            out[EXTRA_RECORDS_KEY] = [_decode_extra_record(r) for r in self.extras[key]]
         return out
 
     def record(self, row: Mapping) -> dict[str, Any]:
@@ -630,7 +672,7 @@ class SqlRunStore(BaseRunStore):
             if table_rows:
                 conn.execute(insert(table), table_rows)
 
-    # ------------------------------------------------------------ Lesen
+    # ------------------------------------------------------------ Read
     def get_record(self, run_id: str, project: str | None = None) -> dict | None:
         if not valid_run_id(run_id) or (project and not valid_project(project)):
             return None
@@ -1005,10 +1047,25 @@ class SqlRunStore(BaseRunStore):
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.
+    @staticmethod
+    def _lock_artifact_writer(conn: Connection, run_id: str, kind: str) -> None:
+        """Serialise writers of one ``(run_id, kind)`` artifact on PostgreSQL (no-op on SQLite).
+
+        On READ COMMITTED, two transactions can both delete the old chunks and then both insert the
+        new ones, violating the primary key. The transaction-scoped advisory lock is held until
+        commit, so the second writer sees the first one's rows; SQLite's ``BEGIN IMMEDIATE`` already
+        serialises writers. A hash collision only causes harmless extra serialisation."""
+        if conn.dialect.name == "postgresql":
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:run_id), hashtext(:kind))"),
+                {"run_id": run_id, "kind": kind},
+            )
+
     def artifact_put(self, run_id: str, kind: str, chunks: Sequence[bytes]) -> None:
         """Replace the run's artifact ``kind`` with ``chunks`` (one transaction: readers see the old or the new one)."""
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
+            self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
             rows = [{"run_id": run_id, "kind": kind, "seq": seq, "data": chunk} for seq, chunk in enumerate(chunks)]
             conn.execute(insert(run_artifact_chunks), rows)
@@ -1027,6 +1084,7 @@ class SqlRunStore(BaseRunStore):
         """Delete the run's artifact ``kind`` (a missing one is no error)."""
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
+            self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
@@ -1172,8 +1230,8 @@ class SqlRunStore(BaseRunStore):
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:
-    """Word as substring (case-insensitive) in id, loop, trigger, status, note or a step summary."""
-    cols = (runs.c.id, runs.c.loop, runs.c.trigger, runs.c.status, runs.c.note)
+    """Word as substring (case-insensitive) in id, loop, trigger, status, note, started_by or a step summary."""
+    cols = (runs.c.id, runs.c.loop, runs.c.trigger, runs.c.status, runs.c.note, runs.c.started_by)
     in_run = [func.lower(c).contains(word, autoescape=True) for c in cols]
     in_steps = exists().where(steps.c.run_id == runs.c.id, func.lower(steps.c.summary).contains(word, autoescape=True))
     return or_(*in_run, in_steps)
