@@ -895,7 +895,7 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
 
 
 def _validate_step_pr_merge(st: dict, where: str, spec: dict) -> list[str]:
-    # update_branch_checks_timeout: seconds, 0 = merge the updated head without waiting for its checks.
+    # update_branch_checks_timeout: seconds to wait for checks/review blockers; 0 = merge at once.
     return _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
 
 
