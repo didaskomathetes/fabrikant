@@ -47,6 +47,13 @@ script therefore fetches `origin/<base>` and makes the scanner look that up firs
 scanner process only); the local branch is never moved. If the fetch fails it warns and the scanner keeps its
 default lookup.
 
+**Infrastructure code** (`[tool.sonar]` in pyproject.toml, issue #756): `sources` covers `src`, `scripts`,
+`deploy` (the Helm charts), `.github` and the root `Dockerfile`/`compose.yaml` — the Kubernetes/Docker/YAML rules
+report on the charts and Dockerfiles, and the shellcheck/hadolint/actionlint findings of `lint.sh --reports` land
+as external issues (Sonar drops external issues for files outside `sources`). The test run measures the package
+only (`--cov=src`), so everything the tests do not measure is in `sonar.coverage.exclusions` — files without
+coverage data would otherwise count as 0 %.
+
 **Sandbox / Kubernetes runner:** starting SonarQube via `docker compose up -d` is a host-only fallback. The per-run
 sandbox pod has no docker (ADR 0075); there an unreachable SonarQube without a docker CLI (`SONAR_DOCKER`, default
 `docker`) (with `SONAR_HOST_URL` unset) ends with exit 78 and a hint instead of `docker: command not found`. Point the scan at a reachable
@@ -118,13 +125,13 @@ calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no
 (the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
 it turns the backlog into refactoring issues),
 analyzer findings on the changed lines for files Sonar does not index (`scripts/`, Dockerfiles, workflows — read
-from the lint reports, Sonar discards them there; only analyzers that ran and apply to the changed files are
-named, each with its finding count), coverage of the changed lines (`diff-cover`), PR key figures (without
-coverage rows when coverage was not measured); a scan without a coverage report (e.g. `SONAR_TEST_CMD=true`)
-or without an analyzer stage (`SONAR_LINT_CMD=`) gets `--no-coverage` / `--no-lint` from `sonar-scan.sh`
-(its own state, never inferred from files or log text): without measured coverage there is one note that the PR
-scan does not measure coverage (no coverage rows), and the analyzer line says "not run"; last line
-`<!-- fabrikant-quality sha=<head> -->`.
+from the lint reports, the only source for the tools Sonar has no analyzer for: shell, GitHub Actions; Sonar
+discards them there; only analyzers that ran and apply to the changed files are named, each with its finding
+count), coverage of the changed lines (`diff-cover`), PR key figures (without coverage rows when coverage was not
+measured); a scan without a coverage report (e.g. `SONAR_TEST_CMD=true`) or without an analyzer stage
+(`SONAR_LINT_CMD=`) gets `--no-coverage` / `--no-lint` from `sonar-scan.sh` (its own state, never inferred from
+files or log text): without measured coverage there is one note that the PR scan does not measure coverage (no
+coverage rows), and the analyzer line says "not run"; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
 comment. Logs go to stderr.
