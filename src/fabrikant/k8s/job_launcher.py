@@ -5,7 +5,10 @@ and watches it through the Kubernetes watch API until it ends. The Job status on
 the run outcome itself is read from the run store, where the orchestrator books it. Watch expiry, HTTP
 410 Gone and a broken connection re-read the Job and resume watching instead of losing the outcome.
 
-Cancel and adoption are out of scope here (#652); the methods are present for the port contract only.
+``cancel`` records the ADR 0098 cancel request and deletes the Job if it does not end within
+:data:`_CANCEL_GRACE_S`; ``adopt`` re-attaches to a running Job of a run by its ``run-id`` label.
+A Job that ends without a terminal run record (pod killed, node lost) books its still-running run
+as ``interrupted`` (with an ADR 0098 cancel request: ``canceled``) and asks ADR 0036 about a retry.
 """
 
 from __future__ import annotations
@@ -14,15 +17,15 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from .. import config, run_lease
+from .. import cancellation, config, retry_chains, run_lease
 from ..i18n import t
 from ..launcher.port import LauncherStatus, RunHandle, RunOutcome
-from ..runmodel import TERMINAL_RUN_STATUSES, RunStatus
+from ..runmodel import TERMINAL_RUN_STATUSES, FailureKind, RunStatus
 from ..runstore import STORE, RunStoreError
 from . import cluster, manifests
 from .settings import K8sSettings
@@ -35,6 +38,9 @@ log = logging.getLogger(__name__)
 _TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 _WATCH_BACKOFF_S = 0.5  # initial pause after an empty watch or a failed read/watch
 _WATCH_BACKOFF_MAX_S = 30.0  # cap of the exponential backoff
+_CANCEL_POLL_S = 0.02  # retry interval while a just-started Job has not written its run record yet
+_CANCEL_RECORD_WAIT_S = 30.0  # how long cancel waits for a just-started run to write its record
+_CANCEL_GRACE_S = 30.0  # wait for the Job to end on its own after a cancel request before deleting it
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -66,7 +72,7 @@ def job_ended(job: Any) -> bool:
     return False
 
 
-def _load_record(run_id: str, project: str) -> dict[str, Any] | None:
+def _load_record(run_id: str, project: str | None = None) -> dict[str, Any] | None:
     try:
         return STORE.get_record(run_id, project) if project else STORE.get_record(run_id)
     except (RunStoreError, OSError):
@@ -91,10 +97,12 @@ def _record_outcome(record: dict[str, Any]) -> RunOutcome:
 
 @dataclass
 class _Job:
-    """State of one Job started by this launcher instance."""
+    """State of one Job started or adopted by this launcher instance."""
 
     name: str
     version: str = ""
+    finished: threading.Event = field(default_factory=threading.Event)
+    cancel_cleanup: bool = False
 
 
 class K8sJobLauncher:
@@ -102,7 +110,7 @@ class K8sJobLauncher:
 
     ``start`` renders :func:`fabrikant.k8s.manifests.run_job` and creates the Job; ``wait`` watches the
     Job (resuming from the last resourceVersion after expiry/reconnect) and returns the outcome booked
-    in the run store. ``cancel``/``adopt`` belong to #652.
+    in the run store. ``cancel`` requests cancellation; ``adopt`` re-attaches by the ``run-id`` label.
     """
 
     name = "k8s-job"
@@ -126,6 +134,8 @@ class K8sJobLauncher:
             target = runtime_api(replace(self._settings, namespace=self._settings.run_jobs_namespace))
         self._cluster = target
         self._active: dict[tuple[str, str], _Job] = {}
+        self._runs: dict[str, Callable[[], None]] = {}
+        self._runs_guard = threading.Lock()
         self._submit_threads: set[threading.Thread] = set()
         self._active_guard = threading.Lock()
         self._closed = False
@@ -174,6 +184,7 @@ class K8sJobLauncher:
         if handle.launcher == self.name:
             with self._active_guard:
                 entry = self._active.get(key)
+        owned = entry is not None
         if entry is None:
             record = _terminal_record(handle.run_id, handle.project)
             if record is not None:
@@ -210,10 +221,12 @@ class K8sJobLauncher:
                 pause(backoff)
                 grow()
                 continue
-            except cluster.ClusterError:
-                # The Job is gone (404/deleted); a terminal store record still holds the outcome.
-                record = _terminal_record(handle.run_id, handle.project)
-                if record is not None:
+            except cluster.ClusterNotFound:
+                # The Job is gone (404/deleted); a terminal store record still holds the outcome,
+                # and an active Job whose run is still running is booked interrupted/canceled.
+                if _terminal_record(handle.run_id, handle.project) is not None or (
+                    owned and self._running_record(handle.run_id, handle.project)
+                ):
                     return self._finish(handle, entry, job_name, key)
                 raise
             if job_ended(job):
@@ -243,43 +256,164 @@ class K8sJobLauncher:
                 pause(backoff)
                 grow()
                 continue
-            except cluster.ClusterError:
-                record = _terminal_record(handle.run_id, handle.project)
-                if record is not None:
+            except cluster.ClusterNotFound:
+                if _terminal_record(handle.run_id, handle.project) is not None or (
+                    owned and self._running_record(handle.run_id, handle.project)
+                ):
                     return self._finish(handle, entry, job_name, key)
                 raise
             if not yielded:
                 backoff = initial_backoff
                 pause(initial_backoff)
 
+    def _running_record(self, run_id: str, project: str) -> dict[str, Any] | None:
+        """The stored run record if it exists and is still ``running``."""
+        record = _load_record(run_id, project)
+        if record is not None and str(record.get("status") or "") == RunStatus.RUNNING.value:
+            return record
+        return None
+
+    def _book_unbooked(self, handle: RunHandle, current: dict[str, Any], job_name: str) -> dict[str, Any] | None:
+        """Book a still-running record whose Job ended without booking (canceled or interrupted)."""
+        try:
+            if current.get("cancel_requested_at"):
+                record = STORE.book_canceled(handle.project, handle.run_id)
+            else:
+                record = STORE.reap(
+                    handle.project,
+                    handle.run_id,
+                    error=t("k8s.launcher.job_interrupted", name=job_name),
+                )
+        except (RunStoreError, OSError):
+            # Another process may have booked it meanwhile; only a terminal record is a usable outcome.
+            return _terminal_record(handle.run_id, handle.project)
+        run_lease.forget(handle.project, handle.run_id)  # the dead owner's store lease row goes with the run
+        if str(record.get("status") or "") in _TERMINAL:
+            try:
+                retry_chains.record_run_end(handle.project, record)
+            except (RunStoreError, OSError, ValueError) as e:
+                log.warning(
+                    "%s",
+                    t(
+                        "retry_chains.fabrikant_retry_chain_run_end",
+                        project=handle.project,
+                        loop_name=str(record.get("loop") or ""),
+                        e=e,
+                    ),
+                )
+        return record
+
     def _finish(self, handle: RunHandle, entry: _Job, job_name: str, key: tuple[str, str]) -> RunOutcome:
-        """Read the booked outcome after the Job ended, or report an error if it booked none."""
-        record = _terminal_record(handle.run_id, handle.project)
-        if record is not None:
-            outcome = _record_outcome(record)
-        else:
-            outcome = RunOutcome(
-                handle.run_id,
-                handle.project,
-                RunStatus.ERROR.value,
-                {
-                    "id": handle.run_id,
-                    "project": handle.project,
-                    "error": t("k8s.launcher.job_failed", name=job_name),
-                },
-            )
-        with self._active_guard:
-            if self._active.get(key) is entry:
-                self._active.pop(key, None)
+        """Read the booked outcome after the Job ended, booking an unbooked running run first."""
+        try:
+            record = _terminal_record(handle.run_id, handle.project)
+            if record is None:
+                current = self._running_record(handle.run_id, handle.project)
+                if current is not None:
+                    record = self._book_unbooked(handle, current, job_name)
+                    if record is not None and str(record.get("status") or "") not in _TERMINAL:
+                        record = None
+            if record is not None:
+                outcome = _record_outcome(record)
+            else:
+                outcome = RunOutcome(
+                    handle.run_id,
+                    handle.project,
+                    RunStatus.ERROR.value,
+                    {
+                        "id": handle.run_id,
+                        "project": handle.project,
+                        "error": t("k8s.launcher.job_failed", name=job_name),
+                        "failure_kind": FailureKind.INTERRUPTED.value,
+                    },
+                )
+        finally:
+            entry.finished.set()
+            with self._active_guard:
+                if self._active.get(key) is entry:
+                    self._active.pop(key, None)
         return outcome
 
+    def _schedule_cancel_delete(self, handle: RunHandle, entry: _Job, key: tuple[str, str]) -> None:
+        """Delete the Job if it is still alive after :data:`_CANCEL_GRACE_S` (best effort)."""
+        with self._active_guard:
+            if entry.cancel_cleanup or entry.finished.is_set() or self._active.get(key) is not entry:
+                return
+            entry.cancel_cleanup = True
+
+        def cleanup() -> None:
+            if entry.finished.wait(max(0.0, _CANCEL_GRACE_S)):
+                return  # the orchestrator ended on its own after the cancel request
+            try:
+                job = self._cluster.read_job(entry.name)
+                if job_ended(job):
+                    return
+            except (cluster.ClusterUnavailable, Urllib3Error, OSError):
+                pass  # cannot read it: delete best effort
+            except cluster.ClusterError:
+                return  # already gone
+            delete = getattr(self._cluster, "delete_job", None)
+            if delete is None:
+                return
+            try:
+                delete(entry.name)
+            except Exception as e:  # noqa: BLE001 - best effort cancel cleanup
+                log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=entry.name, error=e))
+
+        threading.Thread(target=cleanup, daemon=True, name=f"fabrikant-k8s-cancel-{handle.run_id}").start()
+
     def cancel(self, handle: RunHandle) -> bool:
-        """Not implemented until #652; the Job is left running (returns False)."""
-        return False
+        """Record the ADR 0098 cancel request; delete the Job if it does not end within the grace period.
+
+        A run that was just started may not have written its record yet: while its active entry is
+        alive the request is retried until the record exists or the run ended. Returns whether the
+        request was recorded (a terminal or unknown run returns ``False``)."""
+        local = handle.launcher == self.name
+        key = (handle.project, handle.run_id)
+        entry: _Job | None = None
+        if local:
+            with self._active_guard:
+                entry = self._active.get(key)
+        deadline = time.monotonic() + max(0.0, _CANCEL_RECORD_WAIT_S)
+        while True:
+            try:
+                cancellation.request_cancel(handle.project, handle.run_id, actor="launcher")
+                break
+            except (RunStoreError, ValueError):
+                if entry is None or entry.finished.is_set() or time.monotonic() >= deadline:
+                    return False
+                entry.finished.wait(min(_CANCEL_POLL_S, max(0.0, deadline - time.monotonic())))
+                if entry.finished.is_set():
+                    return False
+        if entry is not None:
+            self._schedule_cancel_delete(handle, entry, key)
+        return True
 
     def adopt(self, run_id: str) -> RunHandle | None:
-        """Not implemented until #652; returns ``None``."""
-        return None
+        """Re-attach to a live Job of the running run ``run_id`` by its ``run-id`` label."""
+        record = _load_record(run_id)
+        if record is None or str(record.get("status") or "") != RunStatus.RUNNING.value:
+            return None
+        project = str(record.get("project") or "")
+        if not project:
+            return None
+        selector = manifests.run_job_selector(self._settings, run_id)
+        try:
+            lister = getattr(self._cluster, "list_jobs", None)
+            jobs = lister(selector) if lister is not None else [self._cluster.read_job(manifests.job_name(run_id))]
+        except (cluster.ClusterError, Urllib3Error, OSError):
+            return None
+        live = next((job for job in jobs if not job_ended(job)), None)
+        if live is None:
+            return None
+        name = str(_field(_metadata(live), "name") or manifests.job_name(run_id))
+        key = (project, run_id)
+        entry = _Job(name, _resource_version(live))
+        with self._active_guard:
+            if key in self._active:
+                return RunHandle(run_id, project, self.name)
+            self._active[key] = entry
+        return RunHandle(run_id, project, self.name)
 
     def _spawn(self, work: Callable[[], None]) -> None:
         with self._active_guard:
@@ -333,14 +467,35 @@ class K8sJobLauncher:
         }
 
     def register_run(self, run_id: str, stop: Callable[[], None]) -> None:
-        """Ignored until #652 (cancel stops the Job by run id)."""
+        """Remember the stop callback of an active in-process run (ADR 0098)."""
+        with self._runs_guard:
+            self._runs[run_id] = stop
 
     def unregister_run(self, run_id: str) -> None:
-        """Ignored until #652."""
+        """Forget the stop callback of a run that ended."""
+        with self._runs_guard:
+            self._runs.pop(run_id, None)
 
     def stop(self, run_id: str) -> bool:
-        """Not implemented until #652; returns ``False``."""
-        return False
+        """Stop a run (ADR 0098): invoke its registered stop callback, or delete its active Job."""
+        with self._runs_guard:
+            stop = self._runs.get(run_id)
+        if stop is not None:
+            stop()
+            return True
+        with self._active_guard:
+            entries = [entry for (_, rid), entry in self._active.items() if rid == run_id]
+        delete = getattr(self._cluster, "delete_job", None)
+        if not entries or delete is None:
+            return False
+        stopped = False
+        for entry in entries:
+            try:
+                delete(entry.name)
+                stopped = True
+            except Exception as e:  # noqa: BLE001 - best effort stop by run id
+                log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=entry.name, error=e))
+        return stopped
 
     def shutdown(self, timeout: float = config.SYSTEM_LANE_DRAIN_S) -> bool:
         """Refuse new starts/submissions and wait up to ``timeout`` s for submitted work; True if idle.

@@ -41,25 +41,63 @@ def _wait(predicate, timeout=5.0):
 
 
 class _FakeJobApi:
-    """Fake Kubernetes Job API: creating a Job executes its serialized run request like the orchestrator."""
+    """Fake Kubernetes Job API: creating a Job runs its serialized request like the orchestrator pod."""
 
     def __init__(self):
         self.jobs = {}
+        self.threads = {}
+        self.lock = threading.Lock()
+
+    def _set(self, name, job):
+        with self.lock:
+            if name in self.jobs:
+                self.jobs[name] = job
 
     def create_job(self, manifest):
         name = manifest["metadata"]["name"]
         env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
         raw = next(item["value"] for item in env if item["name"] == RUN_REQUEST_ENV)
-        run_loop_request(RunRequest.from_json(raw.replace("$$", "$")))
-        job = NS(metadata=NS(name=name, resource_version="2"), status=NS(succeeded=1, failed=0, conditions=[]))
-        self.jobs[name] = job
+        request = RunRequest.from_json(raw.replace("$$", "$"))
+        job = NS(metadata=NS(name=name, resource_version="1"), status=NS(succeeded=0, failed=0, conditions=[]))
+        with self.lock:
+            self.jobs[name] = job
+
+        def run():
+            try:
+                run_loop_request(request)
+            except Exception:  # noqa: BLE001 - fake pod ended; the Job status still reaches the watcher
+                pass
+            finally:
+                self._set(
+                    name,
+                    NS(metadata=NS(name=name, resource_version="2"), status=NS(succeeded=1, failed=0, conditions=[])),
+                )
+
+        thread = threading.Thread(target=run, daemon=True, name=f"fake-k8s-job-{name}")
+        self.threads[name] = thread
+        thread.start()
         return job
 
     def read_job(self, name):
-        return self.jobs[name]
+        with self.lock:
+            if name not in self.jobs:
+                from fabrikant.k8s import cluster
+
+                raise cluster.ClusterNotFound("job not found")
+            return self.jobs[name]
 
     def watch_job(self, name, version, remaining):
-        yield self.jobs[name]
+        deadline = time.monotonic() + remaining
+        while True:
+            job = self.read_job(name)
+            if job.status.succeeded or job.status.failed or time.monotonic() >= deadline:
+                yield job
+                return
+            time.sleep(0.02)
+
+    def delete_job(self, name):
+        with self.lock:
+            self.jobs.pop(name, None)
 
 
 @pytest.fixture(params=["inprocess", "k8s-job"])
@@ -67,9 +105,10 @@ def launcher_factory(request):
     created = []
     if request.param == "k8s-job":
         settings = K8sSettings(namespace="ns", installation="inst", run_job_image="img@sha256:1")
+        api = _FakeJobApi()
 
         def make_k8s():
-            launcher = K8sJobLauncher(settings, cast(Any, _FakeJobApi()))
+            launcher = K8sJobLauncher(settings, cast(Any, api))
             created.append((launcher, None))
             return launcher
 
@@ -126,8 +165,6 @@ def test_cancel_running_run_books_canceled_once(launcher_factory, projects_dir, 
         f"- name: long\n  type: shell\n  timeout: 20\n  cmd: touch {started}; sleep 30\n",
     )
     launcher = launcher_factory()
-    if launcher.name != "inprocess":
-        pytest.skip("cancel is #652 (out of scope for k8s-job)")
     handle = launcher.start(_request("contract_cancel", run_id="r-cancel"))
     assert _wait(started.exists), "shell step did not start"
 
@@ -154,8 +191,6 @@ def test_adopt_after_simulated_restart(launcher_factory, projects_dir, tmp_path)
         f"- name: wait\n  type: shell\n  timeout: 20\n  cmd: touch {started}; sleep 30\n",
     )
     first = launcher_factory()
-    if first.name != "inprocess":
-        pytest.skip("adopt is #652 (out of scope for k8s-job)")
     first.start(_request("contract_adopt", run_id="r-adopt"))
     assert _wait(started.exists), "shell step did not start"
 
@@ -163,7 +198,7 @@ def test_adopt_after_simulated_restart(launcher_factory, projects_dir, tmp_path)
     assert not restarted._active  # a fresh process has no in-memory entry
     adopted = restarted.adopt("r-adopt")
     assert adopted is not None and adopted.run_id == "r-adopt"
-    assert adopted.launcher == "inprocess"
+    assert adopted.launcher == restarted.name
     assert restarted.cancel(adopted) is True
     outcome = restarted.wait(adopted, 10)
     assert outcome is not None and outcome.status == "canceled"
@@ -333,8 +368,6 @@ def test_wait_timeout_returns_none(launcher_factory, projects_dir, tmp_path):
         "- name: slow\n  type: shell\n  timeout: 20\n  cmd: sleep 30\n",
     )
     launcher = launcher_factory()
-    if launcher.name != "inprocess":
-        pytest.skip("timeout wait needs a run that keeps running (cancel is #652)")
     handle = launcher.start(_request("contract_timeout", run_id="r-timeout"))
     assert launcher.wait(handle, 0.05) is None
     launcher.cancel(handle)

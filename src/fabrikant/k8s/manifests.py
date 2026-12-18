@@ -256,6 +256,11 @@ def run_job_labels(settings: K8sSettings, run_id: str, dispatch_id: str = "") ->
     return labels
 
 
+def run_job_selector(settings: K8sSettings, run_id: str) -> str:
+    """Label selector of the run orchestrator Jobs of one run (every dispatch/resume of it)."""
+    return ",".join(f"{key}={value}" for key, value in run_job_labels(settings, run_id).items())
+
+
 def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
     requests = {
         key: value
