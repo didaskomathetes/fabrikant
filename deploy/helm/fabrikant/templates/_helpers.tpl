@@ -19,6 +19,22 @@ app.kubernetes.io/name: {{ include "fabrikant.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
+{{/* Pod labels of the server: the chart's labels plus the component, so no dispatcher object ever selects
+a server pod (and vice versa). */}}
+{{- define "fabrikant.serverSelectorLabels" -}}
+{{ include "fabrikant.selectorLabels" . }}
+app.kubernetes.io/component: server
+{{- end }}
+
+{{- define "fabrikant.dispatcherSelectorLabels" -}}
+{{ include "fabrikant.selectorLabels" . }}
+app.kubernetes.io/component: dispatcher
+{{- end }}
+
+{{- define "fabrikant.dispatcherServiceAccountName" -}}
+{{- default (printf "%s-dispatcher" (include "fabrikant.fullname" .)) .Values.dispatcher.serviceAccount.name }}
+{{- end }}
+
 {{- define "fabrikant.labels" -}}
 {{ include "fabrikant.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}

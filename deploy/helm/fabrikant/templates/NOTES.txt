@@ -17,6 +17,10 @@ kept on `helm uninstall`; delete them yourself to drop the data.
 {{- else }}
 Database: the external PostgreSQL from Secret {{ .Values.database.existingSecret }} (certificate verified).
 {{- end }}
+{{- if .Values.dispatcher.enabled }}
+Dispatcher: deploy/{{ include "fabrikant.fullname" . }}-dispatcher claims queued runs and starts them (the server
+only enqueues them). It has no Service and no inbound traffic; its Job launcher RBAC is a slice of its own (#653).
+{{- end }}
 {{ if .Values.sandbox.kubernetes.enabled }}
 Agents and sandboxed shell steps run in pods in namespace {{ .Values.sandbox.kubernetes.namespace }}. Install the step
 namespace chart there and bind this server's account:
