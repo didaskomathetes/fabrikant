@@ -588,6 +588,7 @@ MESSAGES: dict[str, str] = {
     "sandbox.result_rejected_result_bundle_too": "Ergebnis abgewiesen: result.bundle zu groß ({v1} > {v2} Bytes)",
     "sandbox.result_rejected_patch_too_large": "Ergebnis abgewiesen: Patch zu groß ({v1} > {v2} Bytes)",
     "sandbox.result_rejected_path_touches_git": "Ergebnis abgewiesen: Pfad {path!r} berührt .git",
+    "backends._oneshot.result_rejected_not_restarted": "nicht neu gestartet: der Step hat eine github_identity, sein Agent hat womöglich schon auf GitHub gepusht oder geantwortet",
     "sandbox.result_rejected_does_not_descend": "Ergebnis abgewiesen: stammt nicht vom Basis-Commit ab",
     "sandbox.sandbox_sweep_skipped_s": "Sandbox-Sweep übersprungen: %s",
     "sandbox.must_be_an_integer_is": "{v1} muss eine Ganzzahl sein (ist {pids_raw!r})",

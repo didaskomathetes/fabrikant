@@ -54,6 +54,9 @@ All notable changes to fabrikant are documented here. The format follows
   (`ExecutionRequest.result_refs`, pinned at exchange start), not only from the sandbox base. This is groundwork
   for steps that check out the PR branch inside the container (#581). If no ref is named, the result must still
   descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried.
+- An agent step with a `github_identity` no longer restarts its session when the sandbox rejects the result
+  ("does not descend from the base commit"): its agent may already have pushed or replied on GitHub, and a
+  fresh session repeated that. The step fails as an `outcome` instead; steps without an identity still restart (#595).
 - Flow map (ADR 0092): a placeholder in `remove_labels` (`"{label}"`) now downgrades the hand-off to possible
   like one in the added labels — the issue handler substitutes both lists, so it may take a required label
   away (#562).

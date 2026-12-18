@@ -588,6 +588,7 @@ MESSAGES: dict[str, str] = {
     "sandbox.result_rejected_result_bundle_too": "Result rejected: result.bundle too large ({v1} > {v2} bytes)",
     "sandbox.result_rejected_patch_too_large": "Result rejected: patch too large ({v1} > {v2} bytes)",
     "sandbox.result_rejected_path_touches_git": "Result rejected: path {path!r} touches .git",
+    "backends._oneshot.result_rejected_not_restarted": "not restarted: the step has a github_identity, so its agent may already have pushed or replied on GitHub",
     "sandbox.result_rejected_does_not_descend": "Result rejected: does not descend from the base commit",
     "sandbox.sandbox_sweep_skipped_s": "Sandbox sweep skipped: %s",
     "sandbox.must_be_an_integer_is": "{v1} must be an integer (is {pids_raw!r})",
