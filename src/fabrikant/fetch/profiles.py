@@ -22,6 +22,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+# --- Loop access states and built-in profiles (ADR 0060 §4a, amendment 2026-12-17) --------------
+GRANTED = "granted"
+FORBIDDEN = "forbidden"
+#: Reserved for a profile a run gets only through a one-off grant (§5); refused by validation until built.
+ASK = "ask"
+ACCESS_STATES = (GRANTED, FORBIDDEN)
+#: Built-in profile: the loop's agent sessions may read project memory through the memory gateway (ADR 0095).
+MEMORY_READ = "memory-read"
+#: fabrikant's own profiles (no definition under ``access:``) and their default state.
+BUILTIN_PROFILES: dict[str, str] = {MEMORY_READ: GRANTED}
+
 # --- Defaults (ADR 0060 §4: research-web example) --------------------------
 DEFAULT_FETCHES_PER_SESSION = 40
 DEFAULT_QUERIES_PER_SESSION = 15
@@ -182,17 +193,63 @@ def parse_access_spec(spec: object) -> dict[str, AccessProfile]:
     return out
 
 
-def profile_names_for_loop(spec: object, loop_name: str) -> list[str]:
-    """Which profiles a loop has (``loops.<loop>.access``; relay is a special case)."""
+def _loop_access_raw(spec: object, loop_name: str) -> object:
+    """The raw ``access`` of a loop (``loops.<loop>.access``; relay is a special case)."""
     if not isinstance(spec, dict) or not _s(loop_name):
-        return []
-    raw: object = None
+        return None
     loops = spec.get("loops")
     if isinstance(loops, dict) and isinstance(loops.get(loop_name), dict):
-        raw = loops[loop_name].get("access")
-    elif loop_name.lower() == "relay" and isinstance(spec.get("relay"), dict):
-        raw = spec["relay"].get("access")
-    return list(_to_tuple_str(raw))
+        return loops[loop_name].get("access")
+    if loop_name.lower() == "relay" and isinstance(spec.get("relay"), dict):
+        return spec["relay"].get("access")
+    return None
+
+
+def loop_access(raw: object) -> dict[str, str]:
+    """A loop's ``access`` as ``{profile: state}``: the list form grants every name in it, the mapping form names a
+    state per profile (§4a). Defensive: ``{}`` on bad input; states are checked by :func:`validate_loop_access`."""
+    if isinstance(raw, dict):
+        return {name: _s(state).lower() for name, state in raw.items() if _s(name)}
+    return dict.fromkeys(_to_tuple_str(raw), GRANTED)
+
+
+def access_state(loop: object, profile: str) -> str:
+    """The state of ``profile`` for a loop body: what its ``access`` says, else a built-in profile's default, else
+    not granted (``forbidden``)."""
+    stated = loop_access(loop.get("access") if isinstance(loop, dict) else None).get(profile)
+    return stated or BUILTIN_PROFILES.get(profile, FORBIDDEN)
+
+
+def profile_names_for_loop(spec: object, loop_name: str) -> list[str]:
+    """The project profiles a loop is granted (``loops.<loop>.access``; relay is a special case)."""
+    return [name for name, state in loop_access(_loop_access_raw(spec, loop_name)).items() if state == GRANTED]
+
+
+def validate_loop_access(spec: object) -> list[str]:
+    """Spec errors of the loops' ``access`` (§4a): an unknown state (``ask`` is reserved), a name that is neither
+    a built-in profile nor defined in the project, a project profile named like a built-in one."""
+    if not isinstance(spec, dict):
+        return []
+    from ..i18n import t
+
+    defined = set(parse_access_spec(spec))
+    problems = [t("access.builtin_redefined", profile=name) for name in sorted(defined & set(BUILTIN_PROFILES))]
+    raw_loops = spec.get("loops")
+    loops: dict = raw_loops if isinstance(raw_loops, dict) else {}
+    bodies = [(f"loops.{name}", body) for name, body in loops.items() if isinstance(body, dict)]
+    if isinstance(spec.get("relay"), dict):
+        bodies.append(("relay", spec["relay"]))
+    for where, body in bodies:
+        for profile, state in loop_access(body.get("access")).items():
+            if state == ASK:
+                problems.append(t("access.ask_reserved", where=where, profile=profile))
+            elif state not in ACCESS_STATES:
+                problems.append(
+                    t("access.bad_state", where=where, profile=profile, state=state, known=", ".join(ACCESS_STATES))
+                )
+            elif profile not in defined and profile not in BUILTIN_PROFILES:
+                problems.append(t("access.unknown_profile", where=where, profile=profile))
+    return problems
 
 
 def resolve_profiles(spec: object, loop_name: str) -> list[AccessProfile]:
@@ -218,9 +275,9 @@ def validate_access_spec(spec: object) -> list[str]:
     if isinstance(loops, dict):
         for ln, lb in loops.items():
             if isinstance(lb, dict):
-                loop_map[_s(ln)] = list(_to_tuple_str(lb.get("access")))
+                loop_map[_s(ln)] = [n for n, state in loop_access(lb.get("access")).items() if state == GRANTED]
     if isinstance(spec.get("relay"), dict):
-        loop_map["relay"] = list(_to_tuple_str(spec["relay"].get("access")))
+        loop_map["relay"] = [n for n, state in loop_access(spec["relay"].get("access")).items() if state == GRANTED]
     for loop_name, names in sorted(loop_map.items()):
         fetch_profs = [n for n in names if profiles.get(n) and profiles[n].fetch is not None]
         write_egress = [

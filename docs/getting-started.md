@@ -1,6 +1,8 @@
+<sub>📚 [Docs](README.md) › [Start here](README.md#-start-here)</sub>
+
 # Getting started
 
-Install and run the hello example as in the [README](../README.md#getting-started). Then decide which of the opt-ins
+Install and run the hello example as in the [README](../README.md#quick-start). Then decide which of the opt-ins
 below your project needs.
 
 ## Recommended opt-ins

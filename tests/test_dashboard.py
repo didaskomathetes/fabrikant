@@ -120,7 +120,7 @@ def test_data_has_statuses_failure_classes_and_loop_rows():
         _run("d", RunStatus.REJECTED, project="q"),
     ]
     data = dashboard.dashboard_data(runs, [_request(DecisionStatus.APPLIED, kind="git_push")])
-    assert data["statuses"] == {"passed": 1, "failed": 1, "error": 1, "rejected": 1, "open": 0}
+    assert data["statuses"] == {"passed": 1, "failed": 1, "error": 1, "rejected": 1, "canceled": 0, "open": 0}
     assert data["failure_kinds"] == {"outcome": 1, "unknown": 1}
     assert data["shipped_commits"] == 2  # one git step and one applied push request
     assert [(r["project"], r["loop"], r["runs"], r["shipped_commits"]) for r in data["loops"]] == [

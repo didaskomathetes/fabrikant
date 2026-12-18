@@ -48,6 +48,7 @@ from .backends import agent_backend_name, known_backends
 from .backends._oneshot import csv_arg
 from .backends.registry import BACKEND_ENV_VAR
 from .failures import SPEC_FAILURE_KINDS
+from .fetch import profiles as access_profiles
 from .gitauth import origin_url
 from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from .hosting import registered_providers
@@ -446,6 +447,36 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
     if not isinstance(st["done_marker"], bool):
         return [_t("specs.done_marker_must_be_bool", where=where, value=st["done_marker"])]
     return []
+
+
+def _fix_round_int(value: object) -> int | None:
+    """Integer >= 1 from an int or an integer string (``vars:`` substitution); otherwise None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed >= 1 else None
+    return None
+
+
+def _validate_fix_round(st: dict, where: str) -> list[str]:
+    """`fix_round` (ADR 0097): shell steps only; `agent` a non-empty string; `max`/`timeout`
+    integers (or integer strings from `vars:`) >= 1."""
+    if st.get("type") != "shell":
+        return [_t("specs.fix_round_only_applies_to", where=where, v2=st.get("type"))]
+    fr = st.get("fix_round")
+    if not isinstance(fr, dict):
+        return []  # the schema reports a non-object; nothing further to check here
+    errs: list[str] = []
+    agent = fr.get("agent")
+    if not isinstance(agent, str) or not agent.strip():
+        errs.append(_t("specs.fix_round_agent_must_be_a", where=where, value=agent))
+    for key in ("max", "timeout"):
+        if key in fr and _fix_round_int(fr.get(key)) is None:
+            errs.append(_t("specs.fix_round_must_be_int", where=where, key=key, value=fr.get(key)))
+    return errs
 
 
 def _validate_backend(st: dict, key: str, where: str, label: str) -> list[str]:
@@ -950,6 +981,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
     errs += branchprotection.validate(spec)
+    errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
@@ -1002,6 +1034,8 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                         errs += _validate_failure_kind(st, where)
                     if "done_marker" in st:
                         errs += _validate_done_marker(st, where)
+                    if "fix_round" in st:
+                        errs += _validate_fix_round(st, where)
                     stype = st.get("type")
                     errs += _validate_step_type(stype, where)
                     errs += _validate_step_common(st, where)

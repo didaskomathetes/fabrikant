@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # HTTP API
 
 Served by `fabrikant serve` (default `127.0.0.1:8321`). The table is generated from the server's route table
@@ -40,6 +42,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/schedule/onetime` | DELETE | `{"project","loop"}` | operator | Remove a scheduled one-time run |
 | `/api/approve` | POST | `{"project","run_id","note"?}` | operator | Pass a run gate: approves the `step_run` decision request the run waits on (ADR 0078); human principals only (`403` for `FABRIKANT_TOKEN`), `409` if the run waits on a request of another kind; the response contains `resumed` (bool) |
 | `/api/reject` | POST | `{"project","run_id","note"}` | operator | Reject a run gate: rejects the run's `step_run` decision request, which ends the run; `note` (why) is required (`400` without), human principals only (`403`); the response contains `resumed` (bool) |
+| `/api/run/<id>/cancel` | POST | `{"project"?,"note"?}` | operator | Record a cancel request for a run (ADR 0098); the orchestrator stops the execution and books the run as `canceled` (operator role). Only records the request — the response contains `status`, `cancel_requested` (always true) and `cancelled` (true once the run is booked `canceled`) |
 | `/api/retry-chains?project=&state=` | GET | — | viewer | Retry chains (ADR 0036), e.g. the shelved ones |
 | `/api/retry-chains/dismiss` | POST | `{"project","loop","trigger_key"}` | operator | Dismiss a retry chain |
 | `/api/retry-chains/retry-now` | POST | `{"project","loop","trigger_key"}` | operator | Start an exhausted retry chain again with a full budget |
@@ -68,6 +71,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/webhook/<project>/<loop>` | POST | — | signature | Start a run from an `on_webhook` trigger ([triggers](triggers.md)) |
 | `/api/alert/<project>/<loop>` | POST | — | signature | Start a triage run from an `on_alert` trigger ([triggers](triggers.md)) |
 | `/api/mcp` | POST | `JSON-RPC` | API token (role per tool) | MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); `Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile)) |
+| `/api/memory-gateway` | POST | `JSON` | gateway credential + run token | One memory read of an agent session, made by the memory gateway (ADR 0095): `Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset |
 | `/api/mcp` | GET | — | API token (role per tool) | `405`: no server-initiated stream (stateless) |
 | `/api/mcp` | DELETE | — | API token (role per tool) | `405`: no MCP session (stateless) |
 | `/api/tokens?user=&all=` | GET | — | viewer | The caller's API tokens (never their secrets); an admin may pass `user` or `all=1` |

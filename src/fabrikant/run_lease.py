@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
-from .gitops import HeartbeatLease, LeaseHeldError, lease_held_by_other
+from .gitops import HeartbeatLease, LeaseHeldError, lease_held_by_other, read_lease
 from .runstore import RunStoreError
 
 _logger = logging.getLogger(__name__)
@@ -121,6 +121,24 @@ def held(project: str, run_id: str) -> Iterator[None]:
         lease.release()
 
 
+def store_lease_expired(project: str, run_id: str, now: float | None = None) -> bool:
+    """True only when the shared store holds a run-lease row for the run and its heartbeat expired.
+
+    No row is ``False`` (not reaped early): in file-lease-only/degraded mode a live run in another
+    process/container has no row this server can see, so its liveness is not visible here. A store
+    error also fails closed (``False``); the stale-age limit still catches the run later."""
+    now = time.time() if now is None else now
+    try:
+        row = _store().run_lease(project, run_id)
+    except (RunStoreError, OSError) as e:
+        _logger.warning("run lease unreadable for %s (%s) — not reaped as orphaned", run_id, e)
+        return False
+    if row is None:
+        return False
+    _owner, heartbeat = row
+    return not _lease_fresh(heartbeat, now)
+
+
 def is_held_elsewhere(project: str, run_id: str, now: float | None = None) -> bool:
     """True while another live foreign process renews the run's lease (file or store).
 
@@ -138,6 +156,28 @@ def is_held_elsewhere(project: str, run_id: str, now: float | None = None) -> bo
         return False
     owner, heartbeat = row
     return owner != _OWNER and _lease_fresh(heartbeat, time.time() if now is None else now)
+
+
+def is_held(project: str, run_id: str, now: float | None = None) -> bool:
+    """True while any live process (this one included) holds the run's lease (file or store).
+
+    Unlike :func:`is_held_elsewhere` this also counts this process's own lease, so a periodic
+    sweep inside a running server does not reap its own live runs. A store error fails closed
+    (True), as there. ``False`` means the lease definitively expired or never stood: the owner
+    process is gone and the run is orphaned."""
+    now = time.time() if now is None else now
+    lease = read_lease(run_lease_anchor(project, run_id))
+    if lease is not None and lease.is_fresh(now):
+        return True
+    try:
+        row = _store().run_lease(project, run_id)
+    except (RunStoreError, OSError) as e:
+        _logger.warning("run lease unreadable for %s (%s) — treated as held", run_id, e)
+        return True
+    if row is None:
+        return False
+    _owner, heartbeat = row
+    return _lease_fresh(heartbeat, now)
 
 
 def forget(project: str, run_id: str) -> None:

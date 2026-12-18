@@ -246,7 +246,8 @@ function formatRun(rec) {
     // else its run gate.
     out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
-  for (const s of rec.steps || []) {
+  // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
+  for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
     out += `<div class="runstep ${esc(s.status)}">
       <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
       <span class="rsname">${esc(s.name)}</span>

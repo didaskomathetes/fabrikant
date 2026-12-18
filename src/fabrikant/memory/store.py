@@ -17,7 +17,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import ColumnElement, and_, exists, insert, or_, select, update
+from sqlalchemy import ColumnElement, and_, exists, insert, or_, select, tuple_, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from .. import config
@@ -188,6 +188,16 @@ class MemoryStore:
                 select(memories).where(where).order_by(memories.c.created_at.desc()).limit(limit)
             ).mappings()
             return _decode(conn, rows)
+
+    def versions(self, refs: Collection[tuple[str, int]]) -> dict[tuple[str, int], MemoryVersion]:
+        """The stored versions named by ``(memory_id, version)`` (any status); missing ones are absent."""
+        if not refs:
+            return {}
+        with self._sql.read_tx() as conn:
+            rows = conn.execute(
+                select(memories).where(tuple_(memories.c.memory_id, memories.c.version).in_(list(refs)))
+            )
+            return {(v.memory_id, v.version): v for v in _decode(conn, rows.mappings())}
 
     # ------------------------------------------------------------ writing (in a request's transaction)
     @staticmethod

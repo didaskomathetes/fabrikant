@@ -92,9 +92,9 @@ def test_retry_of_the_same_issue_resumes_and_another_issue_does_not(
     second = _run(name, "42")  # same project/loop/issue → resumes from the first run's state
     assert "wiederhergestellt" in _log(runs_dir, name, second)  # the engine reports the recovery
     # The recovering run carries the work on: the source's checkpoint is gone, its own is recorded.
-    assert store.get(name, first["id"], _KIND) is None
+    assert not store.exists(name, first["id"], _KIND)
     assert not (get_run(first["id"], name) or {}).get("checkpoint_sha")
-    assert store.get(name, second["id"], _KIND) is not None
+    assert store.exists(name, second["id"], _KIND)
 
     third = _run(name, "43")  # another issue: a foreign checkpoint must NOT resume into it
     assert "wiederhergestellt" not in _log(runs_dir, name, third)
@@ -112,7 +112,7 @@ def test_switching_the_store_keeps_old_checkpoints_findable(runs_dir, projects_d
 
     assert "wiederhergestellt" in _log(runs_dir, name, second)
     assert (get_run(second["id"], name) or {})["checkpoint_store"] == other.value  # new checkpoints: the new store
-    assert store.get(name, first["id"], _KIND) is None  # the old one is consumed
+    assert not store.exists(name, first["id"], _KIND)  # the old one is consumed
 
 
 def test_shipped_retry_carries_no_snapshot_commit_and_cleans_up(runs_dir, projects_dir, tmp_path, monkeypatch, store):
@@ -139,8 +139,8 @@ def test_shipped_retry_carries_no_snapshot_commit_and_cleans_up(runs_dir, projec
         ["git", "-C", str(tmp_path / "origin.git"), "show", "fix/42:dirty.txt"], capture_output=True, text=True
     )
     assert shipped.stdout == "dirty\n"  # the recovered work shipped
-    assert store.get(name, first["id"], _KIND) is None
-    assert store.get(name, second["id"], _KIND) is None
+    assert not store.exists(name, first["id"], _KIND)
+    assert not store.exists(name, second["id"], _KIND)
     assert not (get_run(second["id"], name) or {}).get("checkpoint_sha")
 
 
@@ -152,7 +152,7 @@ def test_successful_run_deletes_its_checkpoint(runs_dir, projects_dir, tmp_path,
     assert rec["status"] == "pass"
     log = _log(runs_dir, name, rec)
     assert f"({store.name.value})" in log  # a checkpoint was stored after step w…
-    assert store.get(name, rec["id"], _KIND) is None  # …and deleted at the successful end: the work is on its branch
+    assert not store.exists(name, rec["id"], _KIND)  # …and deleted at the successful end: the work is on its branch
     assert not (get_run(rec["id"], name) or {}).get("checkpoint_sha")
 
 
@@ -163,7 +163,7 @@ def test_read_only_loop_writes_no_checkpoint(runs_dir, projects_dir, tmp_path, m
     rec = _run(name, "42")
 
     assert rec["status"] == "fail"
-    assert store.get(name, rec["id"], _KIND) is None
+    assert not store.exists(name, rec["id"], _KIND)
     assert not (get_run(rec["id"], name) or {}).get("checkpoint_sha")
 
 
@@ -174,7 +174,7 @@ def test_protected_path_discards_the_recovery_with_a_warning(runs_dir, projects_
     spec = projects_dir / f"{name}.fabrikant.yaml"
     spec.write_text(spec.read_text() + "protected_paths:\n  - {paths: [dirty.txt], action: block}\n")
     first = _run(name, "42")
-    assert store.get(name, first["id"], _KIND) is not None  # stored: the store is fabrikant's own, not origin
+    assert store.exists(name, first["id"], _KIND)  # stored: the store is fabrikant's own, not origin
 
     second = _run(name, "42")
 
@@ -199,13 +199,13 @@ def test_rejecting_a_paused_run_deletes_its_checkpoint(runs_dir, projects_dir, t
     name = _setup(projects_dir, tmp_path, monkeypatch, _GATED_STEPS, name="ckpt8")
     paused = _run(name, "42")
     assert paused["status"] == "needs_approval", _log(runs_dir, name, paused)
-    assert store.get(name, paused["id"], _KIND) is not None  # stored after step w
+    assert store.exists(name, paused["id"], _KIND)  # stored after step w
 
     lines: list[str] = []
     rejected = reject_run(name, get_run(paused["id"], name) or {}, "tester", lines.append, note="no")
 
     assert rejected["status"] == "rejected"
-    assert store.get(name, paused["id"], _KIND) is None
+    assert not store.exists(name, paused["id"], _KIND)
     assert not (get_run(paused["id"], name) or {}).get("checkpoint_sha")
     assert not rejected.get("checkpoint_sha")
     assert any(paused["id"] in ln for ln in lines)  # the deletion is logged

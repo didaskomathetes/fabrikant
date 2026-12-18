@@ -21,7 +21,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "src" / "fabrikant" / "fabrikant-spec.schema.json"
 OUT_PATH = REPO_ROOT / "docs" / "spec-reference.md"
 
-HEADER = """# Spec reference
+HEADER = """<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
+# Spec reference
 
 Machine-readable single source of truth: [`src/fabrikant/fabrikant-spec.schema.json`](../src/fabrikant/fabrikant-spec.schema.json).
 This page is generated from it (`scripts/generate-spec-reference.py`) — do not edit by hand.

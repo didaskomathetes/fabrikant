@@ -181,7 +181,7 @@ def test_save_without_changes_of_its_own_stores_nothing(tmp_path, store):
     res = checkpoint.save(wt, PROJECT, RUN_OLD, store)
 
     assert res.outcome is checkpoint.SaveOutcome.NO_CHANGES and not res.outcome.notable
-    assert store.get(PROJECT, RUN_OLD, runartifacts.ArtifactKind.CHECKPOINT) is None
+    assert not store.exists(PROJECT, RUN_OLD, runartifacts.ArtifactKind.CHECKPOINT)
 
 
 def test_save_bundles_only_what_origin_lacks(tmp_path, store):
@@ -219,7 +219,7 @@ def test_save_over_the_cap_is_reported(tmp_path, store, monkeypatch):
     res = checkpoint.save(wt, PROJECT, RUN_OLD, store)
 
     assert res.outcome is checkpoint.SaveOutcome.TOO_LARGE and res.outcome.notable
-    assert store.get(PROJECT, RUN_OLD, runartifacts.ArtifactKind.CHECKPOINT) is None
+    assert not store.exists(PROJECT, RUN_OLD, runartifacts.ArtifactKind.CHECKPOINT)
 
 
 def test_drop_deletes_the_checkpoint(tmp_path, store):
@@ -229,7 +229,7 @@ def test_drop_deletes_the_checkpoint(tmp_path, store):
     _save(wt, store)
 
     assert checkpoint.drop(PROJECT, RUN_OLD, store.name.value)
-    assert store.get(PROJECT, RUN_OLD, runartifacts.ArtifactKind.CHECKPOINT) is None
+    assert not store.exists(PROJECT, RUN_OLD, runartifacts.ArtifactKind.CHECKPOINT)
     assert checkpoint.drop(PROJECT, RUN_OLD, store.name.value)  # already gone: no error
     assert not checkpoint.drop(PROJECT, RUN_OLD, "nonsense")  # an unknown store: reported, not raised
 
@@ -749,12 +749,18 @@ def test_store_round_trip_and_replace(store):
     kind = runartifacts.ArtifactKind.CHECKPOINT
     big = bytes(range(256)) * (runartifacts.CHUNK_BYTES // 256 + 7)  # more than one database chunk
 
+    assert not store.exists(PROJECT, RUN_OLD, kind)
+    with pytest.raises(runartifacts.ArtifactNotFound):
+        store.get(PROJECT, RUN_OLD, kind)
     store.put(PROJECT, RUN_OLD, kind, big)
+    assert store.exists(PROJECT, RUN_OLD, kind)
     assert store.get(PROJECT, RUN_OLD, kind) == big
     store.put(PROJECT, RUN_OLD, kind, b"small")  # replaces, never appends
     assert store.get(PROJECT, RUN_OLD, kind) == b"small"
     store.delete(PROJECT, RUN_OLD, kind)
-    assert store.get(PROJECT, RUN_OLD, kind) is None
+    assert not store.exists(PROJECT, RUN_OLD, kind)
+    with pytest.raises(runartifacts.ArtifactNotFound):
+        store.get(PROJECT, RUN_OLD, kind)
 
 
 def test_store_refuses_invalid_ids_and_oversize(store, monkeypatch):

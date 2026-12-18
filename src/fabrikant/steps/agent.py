@@ -8,7 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 
-from .. import config, metrics, pushpolicy, sandbox
+from .. import cancellation, config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -26,7 +26,9 @@ from ..failures import (
 )
 from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
-from ..runmodel import FailureKind
+from ..memory import gateway as memory_gateway
+from ..memory import run_proposals as memory_proposals
+from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
 from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
@@ -82,6 +84,26 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     if missing := unresolved_issue_vars_failure(prompt, ctx, step):
         return missing
     prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
+    workdir = step_workdir(ctx, step)
+    with_memory = _memory_offered(ctx, step)
+    if with_memory:
+        prompt += memory_proposals.prepare(workdir)
+    with memory_gateway.session(str(ctx.get("run_id") or "") if with_memory else ""):
+        res = _run_agent(ctx, step, emit, prompt)
+    if with_memory:
+        memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
+    return res
+
+
+def _memory_offered(ctx: dict, step: dict) -> bool:
+    """Whether the session takes part in the memory exchange (ADR 0095): on unless the step says ``memory: false``;
+    only in a run (reads are recorded and proposals kept per run). Reading also needs the loop's consent and a
+    configured gateway (:func:`fabrikant.memory.gateway.read_allowed`)."""
+    return step.get("memory", True) is not False and bool(ctx.get("run_id")) and bool(ctx.get("project"))
+
+
+def _run_agent(ctx: dict, step: dict, emit, prompt: str) -> dict:
+    """Run the session with the finished prompt: a backend, or the legacy agent CLI via ``cmd``."""
     backend_name = agent_backend_name(step)
     if backend_name:
         return _step_agent_backend(ctx, step, emit, backend_name, prompt)
@@ -631,7 +653,26 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             err_streak = 0  # consecutive poll errors (for backoff)
             progress = _Progress(started=t0)
             poll_interval = _POLL_INTERVAL_MIN_S
+            c_project, c_run = ctx.get("project"), ctx.get("run_id")
+            cancel_requested = (
+                (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
+                if c_project and c_run
+                else None
+            )
             while time.time() < t0 + timeout:
+                if cancel_requested is not None and cancel_requested():
+                    with contextlib.suppress(Exception):
+                        be.cancel(sid, workdir)
+                    with contextlib.suppress(Exception):
+                        messages = be.transcript(sid, workdir)
+                        _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+                        if lg is not None:
+                            _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+                    with contextlib.suppress(Exception):
+                        partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
+                        if isinstance(partial, dict) and partial:
+                            _emit_failure_evidence(emit, {**last, **partial})
+                    raise cancellation.RunCanceled()
                 try:
                     last = be.poll(sid, workdir)
                     # Stream the conversation to the run log (newly completed messages).
@@ -761,6 +802,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     return failed(
                         _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
                         FailureKind.TRANSIENT,
+                        status=StepStatus.TIMEOUT.value,
                         **err_extra,
                     )
                 last_txt = (last.get("text") or "").strip()
@@ -800,6 +842,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
                     kind,
+                    status=StepStatus.TIMEOUT.value,
                     **result_extra,
                 )
             if last["status"] != "done":

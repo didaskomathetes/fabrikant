@@ -14,7 +14,30 @@ signature (like :class:`fabrikant.backends.port.AgentBackend`).
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol, TypedDict, runtime_checkable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, runtime_checkable
+
+if TYPE_CHECKING:
+    from ..runrequest import RunRequest
+
+
+@dataclass(frozen=True, slots=True)
+class RunHandle:
+    """Opaque reference to a started or adopted run."""
+
+    run_id: str
+    project: str
+    launcher: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcome:
+    """Result of waiting for a run; booking stays in the core."""
+
+    run_id: str
+    project: str
+    status: str
+    record: dict[str, Any] | None = None
 
 
 class LauncherStatus(TypedDict):
@@ -45,6 +68,25 @@ class RunLauncher(Protocol):
 
     name: str
 
+    def start(self, request: RunRequest) -> RunHandle:
+        """Start one run request and return a handle immediately. No adapter books a run."""
+        ...
+
+    def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:
+        """Wait for the run to finish; ``None`` when ``timeout`` expires first."""
+        ...
+
+    def cancel(self, handle: RunHandle) -> bool:
+        """Record a cancel request and stop the execution; True if the run was still active.
+
+        May block for up to about 30 s while a just-started run has not written its
+        record yet, so an early cancel request is not lost."""
+        ...
+
+    def adopt(self, run_id: str) -> RunHandle | None:
+        """Re-attach to a live run after a restart (lease-based); None if unknown or finished."""
+        ...
+
     def submit(self, work: Callable[[], None]) -> None:
         """Fire-and-forget work item (trigger runs, retry attempts).
 
@@ -74,6 +116,23 @@ class RunLauncher(Protocol):
 
     def status(self) -> LauncherStatus:
         """Substrate observability (see :class:`LauncherStatus`)."""
+        ...
+
+    def register_run(self, run_id: str, stop: Callable[[], None]) -> None:
+        """Register the stop callback of an active run (ADR 0098).
+
+        In-process: kept in a map and called by :meth:`stop`. Remote substrates may ignore it
+        and stop the job/pod by ``run_id`` in :meth:`stop`."""
+        ...
+
+    def unregister_run(self, run_id: str) -> None:
+        """Forget the stop callback of a run that ended (ADR 0098)."""
+        ...
+
+    def stop(self, run_id: str) -> bool:
+        """Stop the execution of a run (ADR 0098), idempotent; whether something was active.
+
+        In-process: invokes the registered stop callback (sets the run's cancel token)."""
         ...
 
     def shutdown(self, timeout: float = ...) -> bool:

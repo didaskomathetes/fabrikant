@@ -29,6 +29,7 @@ class RunStatus(StrEnum):
     FAIL = "fail"
     ERROR = "error"
     REJECTED = "rejected"
+    CANCELED = "canceled"  # aborted by a human (ADR 0098); never a failure, never retried
 
 
 #: Display state (not a stored status) of an approved run that waits for a free slot: status ``needs_approval`` with
@@ -47,6 +48,7 @@ class StepStatus(StrEnum):
     TIMEOUT = "timeout"
     ERROR = "error"
     SKIPPED = "skipped"  # not executed any more behind a `done` step (run successful early)
+    CANCELED = "canceled"  # aborted by a human while running (ADR 0098)
 
 
 class ApprovalStatus(StrEnum):
@@ -112,28 +114,31 @@ TIER_APPROVAL_STEP = "tier-approval"  # name of the synthetic tier-gate step (wa
 _S, _R = RunStatus, StepStatus
 _A = ApprovalStatus
 
-# Allowed run transitions (ADR 0034 no. 2). Terminal: pass, fail, error, rejected.
+# Allowed run transitions (ADR 0034 no. 2). Terminal: pass, fail, error, rejected, canceled.
 RUN_TRANSITIONS: Mapping[RunStatus, frozenset[RunStatus]] = {
-    _S.QUEUED: frozenset({_S.RUNNING, _S.ERROR}),  # ERROR: start failed (unknown loop, worker start)
+    _S.QUEUED: frozenset({_S.RUNNING, _S.ERROR, _S.CANCELED}),  # ERROR: start failed (unknown loop, worker start)
     # ERROR also: reaper, stale check. REJECTED: a resumed run finds its gate's request rejected (ADR 0078 step_run).
-    _S.RUNNING: frozenset({_S.NEEDS_APPROVAL, _S.PASS, _S.FAIL, _S.ERROR, _S.REJECTED}),
-    _S.NEEDS_APPROVAL: frozenset({_S.RUNNING, _S.REJECTED, _S.ERROR}),  # RUNNING = resume after approve
+    # CANCELED: a cancel request removed it from the queue or a human aborted it (ADR 0098).
+    _S.RUNNING: frozenset({_S.NEEDS_APPROVAL, _S.PASS, _S.FAIL, _S.ERROR, _S.REJECTED, _S.CANCELED}),
+    _S.NEEDS_APPROVAL: frozenset({_S.RUNNING, _S.REJECTED, _S.ERROR, _S.CANCELED}),  # RUNNING = resume after approve
     _S.PASS: frozenset(),
     _S.FAIL: frozenset(),
     _S.ERROR: frozenset(),
     _S.REJECTED: frozenset(),
+    _S.CANCELED: frozenset(),
 }
 
 # Allowed step transitions. ``WAITING`` is also a start state (gate before execution),
 # ``SKIPPED`` only a start state (steps behind a ``done`` step).
 STEP_TRANSITIONS: Mapping[StepStatus, frozenset[StepStatus]] = {
-    _R.RUNNING: frozenset({_R.WAITING, _R.PASS, _R.FAIL, _R.TIMEOUT, _R.ERROR}),
+    _R.RUNNING: frozenset({_R.WAITING, _R.PASS, _R.FAIL, _R.TIMEOUT, _R.ERROR, _R.CANCELED}),
     _R.WAITING: frozenset({_R.RUNNING}),  # Resume executes the paused step again
     _R.PASS: frozenset(),
     _R.FAIL: frozenset(),
     _R.TIMEOUT: frozenset(),
     _R.ERROR: frozenset(),
     _R.SKIPPED: frozenset(),
+    _R.CANCELED: frozenset(),
 }
 
 # Allowed approval transitions. ``QUEUED → PENDING``: worker start failed, approval revoked.
@@ -257,6 +262,8 @@ class Step:
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     verdict: str = ""  # domain result of the step (e.g. audit `fail`), independent of the step status
+    # Extra visible executions the step produced (ADR 0097), e.g. a gate's fix session and re-run.
+    extra_records: tuple[Step, ...] = ()
 
 
 # Domain result of a step (verdict), separate from the technical status: a step can
@@ -438,6 +445,11 @@ class Run:
 
     attempt: int = 0  # 0-based attempt number (ADR 0036); 0 = first run
     worktree_cleanup_error: str = ""
+    # A cancel request is a run-store transition (ADR 0098): recorded when a human asks to cancel,
+    # acted on by the orchestrator between steps / while it waits for an execution.
+    cancel_requested_at: str = ""
+    cancel_requested_by: str | None = None
+    cancel_requested_note: str | None = None
     # Read-only (MappingProxyType): the run is frozen, ``vars`` too —
     # ``run.vars["x"] = 1`` raises TypeError. :func:`fabrikant.runstore.parse_run` wraps
     # the parsed values; the default is an empty, read-only mapping.

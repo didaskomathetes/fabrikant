@@ -46,6 +46,7 @@ from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .logsetup import configure_logging
+from .memory import gateway as memory_gateway
 from .routes import Route, find_route
 from .runs import (
     reap_orphaned_runs,
@@ -439,6 +440,15 @@ ROUTES: tuple[Route, ...] = (
         body='{"project","run_id","note"}',
     ),
     Route(
+        "POST",
+        "/api/run/<id>/cancel",
+        _H._post_cancel,
+        "Record a cancel request for a run (ADR 0098); the orchestrator stops the execution and books the run "
+        "as `canceled` (operator role). Only records the request — the response contains `status`, "
+        "`cancel_requested` (always true) and `cancelled` (true once the run is booked `canceled`)",
+        body='{"project"?,"note"?}',
+    ),
+    Route(
         "GET",
         "/api/retry-chains",
         _H._get_retry_chains,
@@ -643,6 +653,16 @@ ROUTES: tuple[Route, ...] = (
         "`Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile))",
         body="JSON-RPC",
         bearer=True,
+    ),
+    Route(
+        "POST",
+        memory_gateway.PATH,
+        _H._post_memory_gateway,
+        "One memory read of an agent session, made by the memory gateway (ADR 0095): "
+        "`Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset",
+        body="JSON",
+        bearer=True,
+        docs_auth="gateway credential + run token",
     ),
     Route("GET", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no server-initiated stream (stateless)", bearer=True),
     Route("DELETE", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no MCP session (stateless)", bearer=True),

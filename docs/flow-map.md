@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # Flow map
 
 Decision and rationale: [ADR 0092](adr/0092-flow-map.md).

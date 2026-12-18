@@ -558,14 +558,15 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_CHECKPOINT_STORE",
         _R,
-        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
-        "(chunks in the run store); an installation setting, never a spec's",
+        "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
+        "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
+        "setting, never a spec's",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(
         "FABRIKANT_CHECKPOINT_DIR",
         _R,
-        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
     EnvVar(
@@ -660,6 +661,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _L,
         "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
         "network; needs authentication",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_TOKEN",
+        _L,
+        "Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent "
+        "session; unset: agents cannot read memory during a run",
+        secret=True,
     ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(

@@ -203,7 +203,7 @@ def _decide_outcome(chain: RetryChain | None, policy: RetryPolicy | None, run: R
 
     - ``pass`` (of any run) → ``resolved``.
     - If *another* run holds the claim, only that one decides — do nothing.
-    - ``rejected`` of an attempt → ``dismissed``.
+    - ``rejected`` or ``canceled`` of an attempt → ``dismissed`` (human decision, ADR 0098).
     - Not yet finished (``needs_approval``): do nothing, the claim stays.
     - Failure of an attempt of a finished chain (e.g. discarded during the
       attempt): plans nothing any more.
@@ -224,7 +224,7 @@ def _decide_outcome(chain: RetryChain | None, policy: RetryPolicy | None, run: R
         )
     if chain is not None and chain.is_claimed and not belongs:
         return _NOT_IN_CHAIN
-    if run.status == RunStatus.REJECTED:
+    if run.status in (RunStatus.REJECTED, RunStatus.CANCELED):
         if belongs and active:
             return ChainDecision(
                 ChainAction.TRANSITION, ChainState.DISMISSED, next_attempt_at=None, attempt=run.attempt

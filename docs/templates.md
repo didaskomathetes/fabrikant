@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Template Library
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template

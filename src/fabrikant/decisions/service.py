@@ -8,8 +8,10 @@
   (the code host did not answer) leaves the request ``approved`` and hands it to the caller's ``retry`` (the server
   runs :func:`recover` in the background, with backoff);
 - :func:`withdraw` — the source (or a human operator) cancels a pending request;
-- ``wake``: after a response or a withdrawal the run that waits on the request (``blocks``) is resumed by the
-  caller's waker (the server starts a resume worker, the CLI resumes synchronously) — no polling;
+- ``wake``: after a response or a withdrawal the run that waits on the request (``blocks``) is woken by the
+  caller's waker (the server starts a resume worker; the CLI's decision commands — ``fabrikant approve|reject``
+  and ``fabrikant requests ...`` — pass :func:`fabrikant.cli._cli_wake`, which ends a gate that was not approved
+  in place and leaves every resume to the server's periodic requeue, ADR 0099);
 - :func:`recover` — at server start (in the background), an ``approved`` request whose effect was interrupted is
   settled: an ``internal`` kind never leaves a request ``approved`` (it is applied with the response), so only a row
   from before that is completed; an ``external`` one is reconciled once no live process still runs
@@ -44,6 +46,7 @@ from .model import (
     RequestInvalid,
     StaleCheckFailed,
     new_request_id,
+    valid_request_id,
 )
 from .owner import EffectOwner, effect_live, lease_end, parse_time
 
@@ -70,20 +73,23 @@ def create(
     context: Mapping[str, Any] | None = None,
     blocks: bool | None = None,
     server_context: Mapping[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> DecisionRequest:
     """Validate ``subject`` with its kind and store a pending request; ``source`` defaults to the actor.
 
     ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's). ``context`` is the creator's
     (display only): keys the kind reserves (:attr:`~fabrikant.decisions.kinds.Kind.server_context`) are dropped
     from it. ``server_context`` sets them — only fabrikant's own code passes it (e.g. the escalation step's marker);
-    the API and MCP never do."""
+    the API and MCP never do. ``request_id`` lets fabrikant's own filing use a deterministic id (retry-safe)."""
     ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
     kind_def = get_kind(kind)
     stored = kind_def.validate(subject, project=project, run_id=run_id)
     reserved = kind_def.server_context
     context = {k: v for k, v in (context or {}).items() if k not in reserved} | dict(server_context or {})
+    if request_id is not None and not valid_request_id(request_id):
+        raise RequestInvalid(t("decisions.id_invalid", id=request_id))
     req = DecisionRequest(
-        id=new_request_id(),
+        id=request_id or new_request_id(),
         kind=kind,
         source=source or actor.name,
         subject=stored,
@@ -478,6 +484,24 @@ def _recover_one(ds: _store.DecisionStore, req: DecisionRequest, now: datetime) 
 
 def _short(value: object) -> str:
     return _redact(str(value))[:RESULT_MAX_CHARS]
+
+
+def mark_stale(request_id: str, *, actor_name: str | None = None, reason: str = "") -> DecisionRequest:
+    """Mark an open (or approved, not yet applied) request stale (ADR 0098: its run was cancelled).
+
+    Best-effort idempotent; a request already decided is returned unchanged."""
+    ds = _store.decision_store()
+    req = ds.require(request_id)
+    if req.status not in (S.PENDING, S.APPROVED):
+        return req
+    return ds.transition(
+        req.id,
+        S.STALE,
+        expect=[S.PENDING, S.APPROVED],
+        decided_by=actor_name,
+        decided_at=_store.utc_now(),
+        result=reason or None,
+    )
 
 
 def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason: str = "") -> DecisionRequest:

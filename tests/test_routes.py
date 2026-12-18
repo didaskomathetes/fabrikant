@@ -71,6 +71,7 @@ EXPECTED_ACCESS = {
         "DELETE /api/schedule/onetime",
         "POST /api/approve",
         "POST /api/reject",
+        "POST /api/run/<id>/cancel",
         "POST /api/retry-chains/dismiss",
         "POST /api/retry-chains/retry-now",
         "POST /api/chat",
@@ -87,7 +88,7 @@ EXPECTED_ACCESS = {
         "POST /api/connections/<name>/test",
     ],
     SIGNED: ["POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
-    BEARER: ["POST /api/mcp", "GET /api/mcp", "DELETE /api/mcp"],
+    BEARER: ["POST /api/mcp", "GET /api/mcp", "DELETE /api/mcp", "POST /api/memory-gateway"],
 }
 
 
