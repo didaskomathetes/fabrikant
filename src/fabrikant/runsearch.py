@@ -33,6 +33,7 @@ class RunRow(TypedDict):
     started: str
     finished: str
     note: str
+    started_by: str  # who started the run (ADR 0030: `<user>`, `cli:…`, `mcp:…`), "" for trigger runs
     failure_kind: str  # "" for non-failed runs (ADR 0035)
     verdict: str  # business outcome (runmodel.Run.verdict), "" if none
     cost: CostSummary  # Consumption from the step usages (issue #126)
@@ -78,6 +79,7 @@ def _row(run: Run) -> RunRow:
         "started": run.started,
         "finished": run.finished,
         "note": run.note,
+        "started_by": run.started_by or "",
         "failure_kind": run.failure_kind.value if run.failure_kind else "",
         "verdict": run.verdict,
         "cost": run_cost(run).totals.as_dict(),
@@ -102,7 +104,7 @@ def search_runs(
     """Filtered, cursor-paginated runs (newest first).
 
     q: every word must occur (case-insensitive, as substring) in run id, loop, trigger, status,
-    note or a step summary. date_from/date_to: ISO date (`to` as a pure
+    note, who started the run (``started_by``) or a step summary. date_from/date_to: ISO date (`to` as a pure
     date = whole day inclusive) or time, compared in UTC. status, failure_kind: comma-separated
     (failure_kind hits only failed runs); status ``needs_approval`` hits the runs awaiting a human, ``approval_queued``
     the approved ones waiting for a slot (both stored as ``needs_approval``, issue #397).

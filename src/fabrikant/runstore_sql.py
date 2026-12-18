@@ -1230,8 +1230,8 @@ class SqlRunStore(BaseRunStore):
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:
-    """Word as substring (case-insensitive) in id, loop, trigger, status, note or a step summary."""
-    cols = (runs.c.id, runs.c.loop, runs.c.trigger, runs.c.status, runs.c.note)
+    """Word as substring (case-insensitive) in id, loop, trigger, status, note, started_by or a step summary."""
+    cols = (runs.c.id, runs.c.loop, runs.c.trigger, runs.c.status, runs.c.note, runs.c.started_by)
     in_run = [func.lower(c).contains(word, autoescape=True) for c in cols]
     in_steps = exists().where(steps.c.run_id == runs.c.id, func.lower(steps.c.summary).contains(word, autoescape=True))
     return or_(*in_run, in_steps)
