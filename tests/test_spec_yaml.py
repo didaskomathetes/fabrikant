@@ -5,6 +5,7 @@ and a duplicate top-level key each fail validation; a valid spec loads unchanged
 all bundled templates and the example spec still load."""
 
 import pytest
+import yaml
 
 from fabrikant import config, spec_expand, spec_yaml, specs, templates
 
@@ -53,10 +54,41 @@ def test_nested_duplicate_key_rejected():
         spec_yaml.load_yaml("outer:\n  x: 1\n  x: 2\n")
 
 
-def test_merge_key_conflict_rejected():
+def test_merge_key_override_allowed():
+    """A merge override is not a duplicate key: ``<<: *b`` plus an explicit key the anchor also
+    defines is legitimate YAML — the explicit value wins, exactly as with ``yaml.safe_load``."""
     text = "base: &b\n  x: 1\nmerged:\n  <<: *b\n  x: 2\n"
+    assert spec_yaml.load_yaml(text)["merged"] == {"x": 2}
+
+
+def test_merge_key_list_overlap_earlier_source_wins():
+    """``<<: [*a, *b]`` with overlapping keys: the earlier source wins, as ``SafeConstructor`` does."""
+    text = "a: &a\n  x: 1\n  y: 1\nb: &b\n  x: 2\nmerged:\n  <<: [*a, *b]\n"
+    assert spec_yaml.load_yaml(text)["merged"] == {"x": 1, "y": 1}
+
+
+def test_duplicate_inside_merge_source_rejected():
+    """A repeated key inside the anchored mapping is still a real duplicate — merging must not
+    smuggle it in."""
+    text = "base: &b\n  x: 1\n  x: 2\nmerged:\n  <<: *b\n"
     with pytest.raises(spec_yaml.DuplicateKeyError, match="'x'"):
         spec_yaml.load_yaml(text)
+
+
+def test_unhashable_key_raises_yaml_error():
+    """A complex key (``? [a, b]``) fails with PyYAML's ``ConstructorError`` — a ``yaml.YAMLError`` —
+    not a bare ``TypeError``, so callers catching ``yaml.YAMLError`` (e.g. the template params
+    endpoint) keep working."""
+    with pytest.raises(yaml.YAMLError) as exc:
+        spec_yaml.load_yaml("? [a, b]\n: 1\n")
+    assert "found unhashable key" in str(exc.value)
+
+
+def test_value_tag_key_loads_as_safe_load():
+    """The ``=`` value tag has no own constructor (``flatten_mapping`` re-tags it to ``str``), so
+    the duplicate check must leave it alone — same result as ``yaml.safe_load``."""
+    text = "=: 1\nb: 2\n"
+    assert spec_yaml.load_yaml(text) == yaml.safe_load(text) == {"=": 1, "b": 2}
 
 
 # ---------------------------------------------------------------- spec loading (validate/server/CLI)
