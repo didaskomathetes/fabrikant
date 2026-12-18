@@ -40,3 +40,16 @@ def test_effective_status_ignores_a_trailing_fix_record():
     step[EXTRA_RECORDS_KEY].append({"name": "test · retry 2", "type": "shell", "status": "timeout"})
     assert effective_status(step) == "timeout"
     assert effective_summary(step) == ""
+
+
+def test_canceled_base_record_overrides_an_earlier_failed_retry():
+    """A cancel written after an extra retry failed keeps the step canceled (ADR 0098)."""
+    step = {
+        "name": "test",
+        "type": "shell",
+        "status": "canceled",
+        "summary": "canceled during fix",
+        "extra_records": [{"name": "test · retry 1", "type": "shell", "status": "fail", "summary": "red"}],
+    }
+    assert effective_status(step) == "canceled"
+    assert effective_summary(step) == "canceled during fix"

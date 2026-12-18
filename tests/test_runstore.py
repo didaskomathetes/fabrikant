@@ -149,6 +149,25 @@ def test_step_extra_records_parsed():
     assert run.steps[1].extra_records == ()
 
 
+def test_canceled_step_after_a_failed_retry_parses_as_canceled():
+    """The read model keeps a cancel written after a failed retry authoritative (ADR 0098)."""
+    run = parse_run(
+        _rec(
+            steps=[
+                {
+                    "name": "test",
+                    "type": "shell",
+                    "status": "canceled",
+                    "summary": "canceled during fix",
+                    "extra_records": [{"name": "test · retry 1", "type": "shell", "status": "fail", "summary": "red"}],
+                }
+            ]
+        )
+    )
+    assert run.steps[0].status is StepStatus.CANCELED and run.steps[0].summary == "canceled during fix"
+    assert run.steps[0].failure_kind is None
+
+
 def test_approval_fields_and_reason_fallback():
     rec = _rec(status="needs_approval", waiting_step="tier-approval", approval={"tier": 2, "why": "w", "issue": "i"})
     run = parse_run(rec)

@@ -4,11 +4,10 @@ A loop step owns exactly one record in ``record["steps"]`` (its position is the 
 engine resumes, aborts and checkpoints by). Executions the engine runs *on behalf of* that step —
 a gate's fix-round agent session and gate re-run — are appended to the step record's
 ``extra_records`` list instead, each with its own name, status, output, summary, duration and
-usage. Once a gate re-run passes, the engine also updates the producing record's status and
-summary to that final outcome; its original failing output stays available there.
-:func:`effective_status` / :func:`effective_summary` tell what the step finally amounted to
-(also for records written before the base row was updated). Generic on purpose, so other
-hidden sub-executions (e.g. the pr_review fix rounds, #621) can surface the same way.
+usage. The producing step's own record stays as it ran (a failed gate keeps its original output);
+:func:`effective_status` / :func:`effective_summary` tell what the step finally amounted to.
+Generic on purpose, so other hidden sub-executions (e.g. the pr_review fix rounds, #621) can
+surface the same way.
 """
 
 from __future__ import annotations
@@ -85,7 +84,12 @@ def append_extra(step_record: dict, extra: ExtraRecord) -> None:
 
 
 def _deciding_extra(step_record: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The last extra record of the step's own type, or None (a fix session never decides the outcome)."""
+    """The last extra record of the step's own type, or None (a fix session never decides the outcome).
+
+    A ``canceled`` base record is authoritative: a cancel that lands after an earlier retry failed
+    (ADR 0098) still leaves the step canceled, not failed."""
+    if str(step_record.get("status") or "") == StepStatus.CANCELED.value:
+        return None
     step_type = step_record.get("type")
     for extra in reversed(step_record.get(EXTRA_RECORDS_KEY) or []):
         if isinstance(extra, Mapping) and extra.get("status") and extra.get("type") == step_type:
@@ -98,8 +102,8 @@ def effective_status(step_record: Mapping[str, Any]) -> str:
 
     Only a re-run of the step (same type as the parent, e.g. a gate's ``retry`` shell record) can decide
     the outcome; a fix-session record (type ``agent``) never turns a failed gate green. A gate that
-    failed and passed on its retry record is effectively ``pass`` (the base record is updated on a
-    live run; this also resolves records written before that update)."""
+    failed and passed on its retry record is effectively ``pass``, although its own record keeps
+    ``fail`` with the original output. A base record canceled after the extra records stays ``canceled``."""
     extra = _deciding_extra(step_record)
     return str(extra["status"]) if extra is not None else str(step_record.get("status") or "")
 

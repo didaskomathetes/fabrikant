@@ -239,8 +239,8 @@ def _failure_kind(d: Mapping[str, Any], failed: bool) -> FailureKind | None:
 def _parse_step(d: Mapping[str, Any], index: int) -> Step:
     _enum(StepStatus, d.get("status"), f"Step {index}")
     extras = tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY)))
-    # Read model reflects the final outcome of a gate retried after a fix round (also legacy records
-    # written before the engine updated the base row): a passing retry makes the step `pass`.
+    # Read model reflects the final outcome of a gate retried after a fix round (ADR 0097): a passing
+    # retry makes the step `pass` although the stored base record keeps its original failure.
     status = _enum(StepStatus, effective_status(d), f"Step {index}")
     return Step(
         name=_text(d.get("name")),

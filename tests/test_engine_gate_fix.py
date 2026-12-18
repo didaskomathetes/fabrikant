@@ -14,7 +14,7 @@ import pytest
 from fabrikant import cancellation, connections, engine, runs, secrets
 from fabrikant.engine import run_loop
 from fabrikant.i18n import t
-from fabrikant.steprecords import EXTRA_RECORDS_KEY, effective_status
+from fabrikant.steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary
 
 _STEPS = """\
 - name: changes
@@ -95,13 +95,13 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     rec = run_loop("gf_one", "s")
     assert rec["status"] == "pass"
     test = next(s for s in rec["steps"] if s["name"] == "test")
-    assert test["status"] == "pass" and "failure_kind" not in test  # final outcome replaces the base failure
+    assert test["status"] == "fail" and test["failure_kind"] == "outcome"  # the original record is kept
     extras = test[EXTRA_RECORDS_KEY]
     assert [e["name"] for e in extras] == _names(1)
     assert [e["status"] for e in extras] == ["pass", "pass"]
-    assert test["summary"] == extras[-1]["summary"]  # the passing retry's summary
     assert extras[0]["usage"]["total_tokens"] == 7 and "fixed" in extras[0]["output"]
     assert effective_status(test) == "pass"
+    assert effective_summary(test) == extras[-1]["summary"]  # the passing retry's summary
     assert rec["steps"][-1]["name"] == "ship" and rec["steps"][-1]["status"] == "pass"
     shown = runs.show_run(rec["id"], "gf_one")
     assert shown is not None and "✔ test" in shown and "✖ test" not in shown
@@ -273,8 +273,9 @@ def test_fix_round_runs_on_a_timed_out_outcome_step(runs_dir, projects_dir, tmp_
     rec = run_loop("gf_timeout", "s")
     assert rec["status"] == "pass"
     test = next(s for s in rec["steps"] if s["name"] == "test")
-    assert test["status"] == "pass" and "failure_kind" not in test  # the fixed gate's final outcome
+    assert test["status"] == "timeout" and test["failure_kind"] == "outcome"  # the gate's own record stays a timeout
     assert effective_status(test) == "pass"
+    assert effective_summary(test) == test[EXTRA_RECORDS_KEY][-1]["summary"]
     assert [e["name"] for e in test[EXTRA_RECORDS_KEY]] == _names(1)
     assert rec["steps"][-1]["name"] == "ship" and rec["steps"][-1]["status"] == "pass"
     # The fix prompt carries the hung gate's command (untrusted data).
@@ -312,6 +313,24 @@ def test_cancel_during_fix_rounds_ends_the_run_canceled(runs_dir, projects_dir, 
     assert test["status"] == "canceled" and "failure_kind" not in test
     assert "fix-part" in test["output"]
     assert all(s["name"] != "ship" for s in rec["steps"])
+
+
+def test_cancel_after_a_failed_retry_keeps_the_step_effectively_canceled(runs_dir, projects_dir, tmp_path, fake_agent):
+    """ADR 0098: a cancel in a later fix round wins over the earlier failed retry for the read model."""
+    _spec(projects_dir, tmp_path, "gf_cancel_retry", _STEPS)
+
+    def cancel_fix(ctx):
+        raise cancellation.RunCanceled("fix-2")
+
+    fake_agent["fixes"] = [_noop_fix, cancel_fix]
+    rec = run_loop("gf_cancel_retry", "s")
+    assert rec["status"] == "canceled"
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert test["status"] == "canceled" and "failure_kind" not in test
+    retries = [e for e in test[EXTRA_RECORDS_KEY] if e["type"] == "shell"]
+    assert retries and retries[-1]["status"] == "fail"  # retry 1 failed before fix 2 was canceled
+    assert effective_status(test) == "canceled"
+    assert effective_summary(test) == test["summary"]
 
 
 def test_cancel_during_fix_rounds_of_a_timed_out_gate_ends_the_run_canceled(
