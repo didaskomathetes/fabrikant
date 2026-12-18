@@ -15,8 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, run_lease, runs
-from .engine_worker import _is_trigger_origin, _start_block_reason
+from . import config, retry_attempts, run_lease, runs
+from .engine_worker import _is_trigger_origin, _once_trigger_already_ran, _start_block_reason
 from .failures import Failure, classify_exception
 from .gitops import LeaseHeldError
 from .i18n import t
@@ -77,30 +77,48 @@ class Dispatcher:
         """Ask the loop to stop after the current tick (graceful; waits for started runs in :meth:`stop`)."""
         self._stop.set()
 
-    def _request_for(self, record: dict[str, Any], claim: RunClaim, lease_token: str = "") -> RunRequest:
-        """Serializable run request built from a claimed queued record."""
+    @staticmethod
+    def _is_approved_resume(record: dict[str, Any]) -> bool:
+        """Is this an approved run waiting to resume (``needs_approval`` + ``approval_queued``)?"""
+        return record.get("status") == RunStatus.NEEDS_APPROVAL.value and bool(record.get("approval_queued"))
+
+    def _request_for(
+        self, record: dict[str, Any], claim: RunClaim, lease_token: str = "", *, resume: bool = False
+    ) -> RunRequest:
+        """Serializable run request built from a claimed queued record (or an approved resume)."""
         variables = record.get("queued_vars") or record.get("vars") or {}
         if not isinstance(variables, dict):
             variables = {}
+        attempt = record.get("attempt")
+        run_id = str(record.get("id") or "")
         return RunRequest(
             project=str(record.get("project") or ""),
             loop=str(record.get("loop") or ""),
-            trigger=str(record.get("trigger") or "manual"),
-            run_id=str(record.get("id") or ""),
+            trigger="approve" if resume else str(record.get("trigger") or "manual"),
+            run_id=run_id,
             initial_vars=dict(variables),
+            attempt=attempt if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 0 else 0,
+            retry_of=str(record.get("retry_of") or ""),
+            replay_of=str(record.get("replay_of") or ""),
             note=str(record.get("note") or ""),
             actor=record.get("started_by") or None,
+            resume_id=run_id if resume else None,
+            chain_key=str(record.get("trigger_key") or ""),
             held_scope=claim.scope,
             lease_token=lease_token,
         )
 
     def _claim_record(self, record: dict[str, Any]) -> dict[str, Any] | None:
-        """Atomically move ``queued → running``; None if another dispatcher already claimed the record."""
+        """Atomically move a queued record (or approved resume) to ``running``; None if another claim won."""
         project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
+        expected = RunStatus.NEEDS_APPROVAL if self._is_approved_resume(record) else RunStatus.QUEUED
         claimed = dict(record)
         claimed["status"] = RunStatus.RUNNING.value
+        if expected is RunStatus.NEEDS_APPROVAL:
+            # The queued marker belongs to the claim only; `approved_by` stays as audit.
+            claimed.pop("approval_queued", None)
         try:
-            return self.store.write(project, run_id, claimed, expect=RunStatus.QUEUED)
+            return self.store.write(project, run_id, claimed, expect=expected)
         except PreconditionError:
             return None
 
@@ -115,14 +133,19 @@ class Dispatcher:
 
         Only the live owner of the run lease may book the failure: a dispatcher that lost
         ownership (or watched a run another dispatcher now owns) must not abort the winner."""
-        if lease is None or not lease.is_owned():
+        if lease is None or not lease.can_book_failure():
             return
         failure = classify_exception(error) if isinstance(error, BaseException) else Failure()
         message = str(error)
         try:
             current = self.store.get_record(run_id, project)
             if current is not None and current.get("status") == RunStatus.RUNNING.value:
-                self.store.abort(project, run_id, error=message, failure=failure)
+                aborted = self.store.abort(project, run_id, error=message, failure=failure)
+                if current.get("trigger_key"):
+                    # Retry attempt that never booked its own end: book the chain like _Attempt._finish_crashed.
+                    from . import retry_chains
+
+                    retry_chains.record_run_end(project, aborted)
         except (RunStoreError, OSError) as e:  # best effort: a store failure must not kill the dispatcher
             _log.warning("%s", t("dispatch.book_failure_failed", run_id=run_id, error=e))
 
@@ -171,21 +194,55 @@ class Dispatcher:
             self.store.write(project, run_id, failed, expect=RunStatus.QUEUED)
 
     def _start(self, record: dict[str, Any]) -> bool:
-        """Try to claim and start one queued record; True if started."""
+        """Try to claim and start one queued record or approved resume; True if started."""
         project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
-        trigger = str(record.get("trigger") or "manual")
-        trigger_origin = _is_trigger_origin(trigger)
+        resume = config.execution_is_dispatcher() and self._is_approved_resume(record)
+        is_retry = not resume and bool(record.get("trigger_key"))
+        if is_retry:
+            # Retry attempts are enqueued without code-host calls; refresh their trigger
+            # variables here (on the dispatcher, never the server's scheduler/HTTP thread).
+            prepared, reason = retry_attempts.prepare_queued_attempt(record)
+            if prepared is None:
+                trigger = str(record.get("trigger") or "manual")
+                manual_retry = record.get("attempt", 0) == 0 and bool(record.get("retry_of"))
+                _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=reason))
+                self._fail_blocked_record(
+                    record,
+                    reason or t("engine.trigger_discarded"),
+                    trigger_origin=not manual_retry and _is_trigger_origin(trigger),
+                )
+                return False
+            record = prepared
+        trigger = "approve" if resume else str(record.get("trigger") or "manual")
+        # A manual retry (`retry_now`, attempt 0 with a predecessor) runs with manual priority semantics even
+        # though its trigger string names the original trigger event.
+        manual_retry = not resume and record.get("attempt", 0) == 0 and bool(record.get("retry_of"))
+        trigger_origin = False if resume or manual_retry else _is_trigger_origin(trigger)
         loop = str(record.get("loop") or "")
         blocked = _start_block_reason(project, loop, trigger_origin=trigger_origin)
         if blocked:
             _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=blocked))
-            self._fail_blocked_record(record, blocked, trigger_origin=trigger_origin)
+            if resume:
+                # A disabled loop leaves an approved resume waiting (ADR 0019): revoke the queued approval so the
+                # run can be approved again after the loop resumes, and do not consume the run.
+                with contextlib.suppress(PreconditionError):
+                    self.store.revoke_approval(project, run_id)
+            else:
+                if is_retry:
+                    retry_attempts.abort_queued_attempt(record, blocked)
+                self._fail_blocked_record(record, blocked, trigger_origin=trigger_origin)
             return False
-        variables = record.get("queued_vars") or None
+        variables = record.get("queued_vars") or record.get("vars") or None
         if not isinstance(variables, dict):
             variables = None
-        claim = runs.claim_run(project, loop, variables)
+        claim = runs.claim_run(project, loop, variables, exclude_run_id=run_id if resume else None)
         if claim is None:
+            return False
+        if trigger_origin and not is_retry and _once_trigger_already_ran(project, loop, trigger):
+            claim.release()
+            reason = t("engine.trigger_already_ran")
+            _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=reason))
+            self._fail_blocked_record(record, reason, trigger_origin=True)
             return False
         lease: run_lease.RunLease | None = None
         started = False
@@ -200,7 +257,7 @@ class Dispatcher:
             if claimed_record is None:
                 return False
             try:
-                request = self._request_for(claimed_record, claim, lease.token)
+                request = self._request_for(claimed_record, claim, lease.token, resume=resume)
                 handle = self.launcher.start(request)
             except Exception as e:  # noqa: BLE001 - one bad run must not stop the dispatcher
                 _log.error("%s", t("dispatch.start_failed", run_id=run_id, error=e))
@@ -234,9 +291,14 @@ class Dispatcher:
                         lease.release()
 
     def run_once(self) -> int:
-        """Claim and start every currently queued run that fits the run-slot limits; returns how many started."""
+        """Claim and start every currently queued run (or approved resume) that fits the slots; returns how many."""
         started = 0
         records = self.store.load_records(status=RunStatus.QUEUED)
+        if config.execution_is_dispatcher():
+            # Approved resumes are the dispatcher's queue only in dispatcher mode; in the default
+            # inprocess mode the server's own resume worker handles them.
+            resumes = [r for r in self.store.load_records(status=RunStatus.NEEDS_APPROVAL) if r.get("approval_queued")]
+            records.extend(resumes)
         records.sort(key=lambda r: (str(r.get("started") or ""), str(r.get("id") or "")))
         for record in records:
             if self._stop.is_set():

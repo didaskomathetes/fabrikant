@@ -12,6 +12,7 @@ requirements define their own parameters.
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
 from typing import Any
 
@@ -19,9 +20,17 @@ from ..i18n import t
 from .inprocess import InProcessLauncher
 from .port import RunLauncher
 
+
+def _k8s_job(**kwargs: Any) -> RunLauncher:
+    """Lazy factory of the Kubernetes Job adapter (the core never imports ``fabrikant.k8s``)."""
+    module = importlib.import_module("fabrikant.k8s.job_launcher")
+    return module.K8sJobLauncher(**kwargs)
+
+
 # name → adapter factory. Order = order in error messages.
 ADAPTERS: dict[str, Callable[..., RunLauncher]] = {
     "inprocess": InProcessLauncher,
+    "k8s-job": _k8s_job,
 }
 
 
