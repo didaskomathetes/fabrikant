@@ -331,7 +331,13 @@ Amendment proposed (2026-12-17, #141), pending the maintainer's decision: the ru
 adapters serve all kinds, selected by the ADR 0082 settings (`FABRIKANT_CHECKPOINT_STORE`,
 `FABRIKANT_CHECKPOINT_DIR`; per installation, never a spec's); artifacts stay capped at 64 MiB
 (`ArtifactTooLarge`), and the directory adapter writes atomically so concurrent writers to the same run
-cannot expose a partial artifact. Pause/resume wiring (#141.3) follows behind the same port.
+cannot expose a partial artifact.
+
+Pause/resume wiring (#141.3) uses the same port, pending the maintainer's decision: at a gate pause the engine
+stores the worktree (a git bundle of the commits origin lacks plus a gzipped tar of the worktree files without
+`.git`) as a `workspace-bundle` and the agent state as an `agent-state` artifact; a resume with `resume_id` in a
+fresh process restores both before continuing after the gate. Storing and restoring are best effort: a failure is
+logged and the run continues (on resume, from the existing worktree if there is one).
 
 ## Decided by the maintainer (2026-11-30)
 
