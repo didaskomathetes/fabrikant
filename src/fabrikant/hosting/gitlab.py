@@ -111,6 +111,13 @@ _NOTES_ORDER = "order_by=created_at&sort=asc"
 _PAGE_SIZE = 100  # GitLab's maximum ``per_page``
 ERROR_DETAIL_CHARS = 300  # of an error response body, for diagnostics
 
+
+def _pipeline_id_key(pipeline: dict) -> int:
+    """Numeric id for picking the newest pipeline; missing/invalid ids sort first."""
+    pid = pipeline.get("id")
+    return pid if isinstance(pid, int) else -1
+
+
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
 
@@ -642,7 +649,7 @@ class GitLabProvider(Provider):
             matching = [p for p in pipelines if isinstance(p, dict) and str(p.get("sha", "")) == head_sha]
             if not matching:
                 return RequiredChecks(head_sha=head_sha)
-            pipeline = matching[0]
+            pipeline = max(matching, key=_pipeline_id_key)
             pipeline_id = pipeline.get("id")
             pipeline_status = str(pipeline.get("status", ""))
         if pipeline_id is None:

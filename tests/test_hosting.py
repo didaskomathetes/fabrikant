@@ -1484,6 +1484,7 @@ def _check_run(
     app="github-actions",
     completed_at=None,
     started_at=None,
+    created_at=None,
 ):
     node = {
         "__typename": "CheckRun",
@@ -1497,6 +1498,8 @@ def _check_run(
         node["completedAt"] = completed_at
     if started_at is not None:
         node["startedAt"] = started_at
+    if created_at is not None:
+        node["createdAt"] = created_at
     return node
 
 
@@ -1542,6 +1545,16 @@ class TestGitHubRequiredChecks:
         assert payload["variables"] == {"owner": "o", "name": "r", "number": 7}
         assert "isRequired(" not in payload["query"]
         assert all(field in payload["query"] for field in ("completedAt", "startedAt", "createdAt", "checkSuite"))
+        assert "startedAt createdAt databaseId id" in payload["query"]
+
+    def test_queued_rerun_uses_its_own_creation_time_not_the_suite(self, monkeypatch):
+        """A queued re-run has no startedAt/completedAt; its createdAt must beat the old suite's createdAt."""
+        failed = _check_run("test", conclusion="FAILURE", completed_at="2026-01-01T00:05:00Z")
+        failed["checkSuite"]["createdAt"] = "2026-01-01T00:00:00Z"
+        queued = _check_run("test", status="QUEUED", conclusion=None, created_at="2026-01-01T00:06:00Z")
+        queued["checkSuite"]["createdAt"] = "2026-01-01T00:00:00Z"
+        checks, _ = self._ask(monkeypatch, _rollup_answer(failed, queued))
+        assert checks.failed == () and checks.pending == ("test",)
 
     def test_a_rerun_check_is_pending_not_failed(self, monkeypatch):
         checks, _ = self._ask(
@@ -1848,6 +1861,21 @@ class TestGitLabRequiredChecks:
             },
         )
         assert provider.required_checks("g/p", 1).failed == ("test",)
+
+    def test_head_pipeline_is_the_newest_by_id_not_list_order(self, monkeypatch):
+        provider, seen = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/merge_requests/1/pipelines": [
+                    {"id": 8, "sha": "abc", "status": "failed"},
+                    {"id": 9, "sha": "abc", "status": "success"},
+                ],
+                "/projects/g%2Fp/pipelines/9/jobs": [],
+                "/projects/g%2Fp/merge_requests/1": {"sha": "abc"},
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc")
+        assert ("GET", "/projects/g%2Fp/pipelines/9/jobs?page=1&per_page=100") in seen
 
     def test_no_pipeline_for_head_is_green(self, monkeypatch):
         provider, _ = self._provider(

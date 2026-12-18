@@ -228,7 +228,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
         ... on CheckRun {{
-          name status conclusion completedAt startedAt
+          name status conclusion completedAt startedAt createdAt databaseId id
           checkSuite {{ createdAt app {{ slug databaseId name }} }}
         }}
         ... on StatusContext {{ context state createdAt }}

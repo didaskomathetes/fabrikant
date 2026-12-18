@@ -247,7 +247,7 @@ def _checks_outstanding(pr: PullRequest, checks: RequiredChecks | None) -> bool:
 
 def _ignored_checks(step: dict) -> frozenset[str]:
     """The exact check names the step opts out of evaluating (``ignore_checks``)."""
-    return frozenset(str(name) for name in (step.get(IGNORE_CHECKS_KEY) or ()))
+    return frozenset(str(name).strip() for name in (step.get(IGNORE_CHECKS_KEY) or ()))
 
 
 def _without_ignored(checks: RequiredChecks | None, ignored: frozenset[str]) -> RequiredChecks | None:

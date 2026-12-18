@@ -482,6 +482,13 @@ def test_ignored_red_check_merges(monkeypatch):
     assert res["ok"] is True and host.merge_calls == 1
 
 
+def test_ignored_check_name_is_stripped(monkeypatch):
+    """Load-time validation accepts padded names; matching must strip them too."""
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, failed=("postgres",))])
+    res = _run_checks_host(monkeypatch, host, {"ignore_checks": [" postgres "]})
+    assert res["ok"] is True and host.merge_calls == 1
+
+
 def test_ignored_pending_or_missing_check_does_not_wait(monkeypatch):
     host = _ChecksHost(
         checks=[RequiredChecks(head_sha=OLD, pending=("postgres",), missing=("postgres",))],
