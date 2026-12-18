@@ -187,6 +187,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
 | `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
@@ -305,6 +306,9 @@ loops:
 ```
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).
+
+Duplicate mapping keys are rejected when a spec, loop template or project file is loaded: the error names the key
+and both line numbers, so a repeated loop name cannot silently drop the earlier definition (with all its steps).
 
 ## Spec sources, `vars` and loop templates (ADR 0047)
 

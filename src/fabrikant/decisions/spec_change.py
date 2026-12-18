@@ -34,8 +34,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from .. import config
 from ..context import untrusted_blocks
 from ..failures import classify_exception
@@ -44,6 +42,7 @@ from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import MASKED_VALUE, REDACTED, is_secret_key, redact_for_agent, redact_text, secret_shapes
 from ..spec_sources import TARGET_SPEC_DIR_NAMES
+from ..spec_yaml import DuplicateKeyError, load_yaml
 from ..specs import (
     SpecConflict,
     SpecUpdate,
@@ -240,10 +239,10 @@ def introduced_secrets(base_text: str, new_text: str) -> list[str]:
         if ln.startswith("+") and not ln.startswith("+++")
     ]
     found += secret_shapes("\n".join(added))
-    base = dict(_leaves(yaml.safe_load(base_text) or {}))
+    base = dict(_leaves(load_yaml(base_text) or {}))
     # A value the spec already holds is not introduced, wherever it moves (reordered steps keep their secrets).
     kept = {value for value in base.values() if isinstance(value, str)}
-    for path, value in _leaves(yaml.safe_load(new_text) or {}):
+    for path, value in _leaves(load_yaml(new_text) or {}):
         if base.get(path) == value or value in kept or value in (None, "", MASKED_VALUE) or isinstance(value, bool):
             continue
         if any(is_secret_key(part) for part in path) and not (isinstance(value, str) and _REFERENCE_RE.match(value)):
@@ -253,7 +252,7 @@ def introduced_secrets(base_text: str, new_text: str) -> list[str]:
 
 def summarize(base_text: str, new_text: str) -> list[str]:
     """Value-free description of the change: loops added, changed, removed; top-level keys changed."""
-    old, new = yaml.safe_load(base_text) or {}, yaml.safe_load(new_text) or {}
+    old, new = load_yaml(base_text) or {}, load_yaml(new_text) or {}
     out: list[str] = []
     old_loops, new_loops = old.get("loops") or {}, new.get("loops") or {}
     for name in sorted(old_loops.keys() | new_loops.keys()):
@@ -291,7 +290,7 @@ def _render(project: str, subject: Mapping[str, Any], source: SpecSource) -> tup
             return base_text, base_hash, content
         if not isinstance(patch, Mapping):
             raise RequestInvalid(t("spec_change.patch_or_content"))
-        base_doc = yaml.safe_load(source.path.read_text(encoding="utf-8")) or {}
+        base_doc = load_yaml(source.path.read_text(encoding="utf-8")) or {}
         unmasked = {key: _unmask(value, base_doc.get(key)) for key, value in patch.items()}
         rendered = render_update(project, SpecUpdate.from_payload(unmasked), base_hash=base_hash)
     except SpecConflict as e:
@@ -315,10 +314,14 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None) -> dict[st
         raise RequestInvalid(t("spec_change.masked_in_content"))
     if len(new_text.encode("utf-8")) > MAX_CONTENT_BYTES:
         raise RequestInvalid(t("spec_change.too_large", limit=MAX_CONTENT_BYTES))
-    if (yaml.safe_load(new_text) or {}).get("name", project) != project:
-        raise RequestInvalid(t("spec_change.name_changed", project=project))
-    if found := introduced_secrets(base_text, new_text):
-        raise RequestInvalid(t("spec_change.secret", what=", ".join(found)))
+    try:
+        if (load_yaml(new_text) or {}).get("name", project) != project:
+            raise RequestInvalid(t("spec_change.name_changed", project=project))
+        if found := introduced_secrets(base_text, new_text):
+            raise RequestInvalid(t("spec_change.secret", what=", ".join(found)))
+        changes = summarize(base_text, new_text)
+    except DuplicateKeyError as e:  # a duplicate key in base or content: refuse, naming key and both lines
+        raise RequestInvalid(t("spec_change.invalid", error=e)) from e
     reason = subject.get("reason") or ""
     if not isinstance(reason, str) or len(reason) > REASON_MAX_CHARS:
         raise RequestInvalid(t("spec_change.reason_invalid", limit=REASON_MAX_CHARS))
@@ -329,7 +332,7 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None) -> dict[st
         "base": base_text,
         "content": new_text,
         "result_hash": _sha(new_text),
-        "changes": summarize(base_text, new_text),
+        "changes": changes,
         "reason": reason.strip(),
     }
 

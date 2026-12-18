@@ -269,3 +269,21 @@ def test_a_target_request_writes_only_its_own_branch(request_id):
     assert spec_change.branch_name(req) == "fabrikant/spec-change/dr_" + "a" * 24
     with pytest.raises(RequestInvalid, match="fabrikant/spec-change"):
         spec_change.branch_name(dataclasses.replace(req, id=request_id))
+
+
+def test_spec_change_refuses_duplicate_yaml_keys(project):
+    """A duplicate mapping key is refused wherever the spec is read: in the new content, and in the base spec on
+    disk (the issue scenario — a script copied a block and duplicated a loop name) for both a content and a patch
+    proposal. The refusal names the key and both line numbers."""
+    clean = project.read_text(encoding="utf-8")
+    duplicated = clean + "  build:\n    steps:\n      - {type: shell, cmd: make2}\n"
+    # 1. the new content repeats a loop name → refused by the validation of the content
+    with pytest.raises(RequestInvalid, match="Duplicate YAML key 'build'"):
+        spec_change.build_subject({"base_hash": specs.spec_hash(project), "content": duplicated}, project="p")
+    # 2. the base spec on disk holds the duplicate → refused while the secrets analysis parses the base
+    project.write_text(duplicated, encoding="utf-8")
+    with pytest.raises(RequestInvalid, match="Duplicate YAML key 'build'"):
+        spec_change.build_subject({"base_hash": specs.spec_hash(project), "content": clean}, project="p")
+    # 3. same broken base, a patch proposal → refused when the base document is read for unmasking
+    with pytest.raises(RequestInvalid, match="Duplicate YAML key 'build'"):
+        spec_change.build_subject({"base_hash": specs.spec_hash(project), "patch": {"description": "d"}}, project="p")
