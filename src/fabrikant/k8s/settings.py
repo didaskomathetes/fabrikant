@@ -38,7 +38,7 @@ RUN_JOB_MEMORY_REQUEST_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_REQUEST"
 RUN_JOB_CPU_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_LIMIT"
 RUN_JOB_MEMORY_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT"
 RUN_JOB_IMAGE_PULL_SECRETS_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS"
-RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"
+RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"  # nosec B105 # env var name, not a secret
 #: Namespace the run Jobs are created in (the run namespace, where the chart's Role lives); empty: `namespace`.
 RUN_JOB_NAMESPACE_VAR = "FABRIKANT_K8S_RUN_JOB_NAMESPACE"
 #: JSON list of `{name, value}` plain environment variables of the run Job pod (never Secret values).

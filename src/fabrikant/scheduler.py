@@ -1123,7 +1123,7 @@ class Scheduler(threading.Thread):
         for r in STORE.load_records(status=RunStatus.RUNNING):
             try:
                 age_h = (now_ts - datetime.fromisoformat(r["started"]).timestamp()) / 3600
-            except Exception:
+            except Exception:  # nosec B112 # malformed timestamp: skip the record
                 continue
             orphaned = (
                 age_h < limit_h

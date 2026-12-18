@@ -556,7 +556,7 @@ def test_a_secret_in_a_tag_is_refused(project):
         memory_change.propose(AGENT, op="create", project=project, memory={**CONTENT, "tags": [SECRET]})
 
 
-@pytest.mark.parametrize("char", ["‮", "​", "\U000e0049", "\r"])
+@pytest.mark.parametrize("char", ["\u202e", "\u200b", "\U000e0049", "\r"])
 def test_hidden_characters_in_the_reason_are_refused(project, char):
     with pytest.raises(RequestInvalid, match=f"U\\+{ord(char):04X}"):
         memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, reason=f"see{char}this")

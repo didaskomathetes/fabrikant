@@ -24,7 +24,7 @@ LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in
 CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
 
 # Status mark per step status (CLI `runs show`, `fabrikant run`).
-STEP_MARKS = {"pass": "✔", "fail": "✖", "timeout": "⏱", "error": "✖", "waiting": "⏸", StepStatus.SKIPPED.value: "–"}
+STEP_MARKS = {"pass": "✔", "fail": "✖", "timeout": "⏱", "error": "✖", "waiting": "⏸", StepStatus.SKIPPED.value: "–"}  # nosec B105 # status symbol map, not a password
 
 
 def uses_worktree(loop: dict) -> bool:

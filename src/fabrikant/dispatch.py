@@ -82,7 +82,7 @@ class Dispatcher:
         """Is this an approved run waiting to resume (``needs_approval`` + ``approval_queued``)?"""
         return record.get("status") == RunStatus.NEEDS_APPROVAL.value and bool(record.get("approval_queued"))
 
-    def _request_for(
+    def _request_for(  # nosec B107 # empty default: no lease token, not a password
         self, record: dict[str, Any], claim: RunClaim, lease_token: str = "", *, resume: bool = False
     ) -> RunRequest:
         """Serializable run request built from a claimed queued record (or an approved resume)."""

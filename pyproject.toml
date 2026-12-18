@@ -112,6 +112,11 @@ projectName = "Fabrikant"
 projectVersion = "0.3.0"
 sources = "src"
 test = "tests"
+# SonarQube issue exclusion (issue #757): python:S5332 (clear-text http://) does not apply to the Kubernetes
+# runtime package — its proxy/service URLs are in-cluster HTTP endpoints (the pods have no DNS/TLS for them).
+"issue.ignore.multicriteria" = "inClusterHttp"
+"issue.ignore.multicriteria.inClusterHttp.ruleKey" = "python:S5332"
+"issue.ignore.multicriteria.inClusterHttp.resourceKey" = "src/fabrikant/k8s/**"
 
 [tool.pyright]
 # Typecheck gate (scripts/lint.sh), basic mode; stricter modes step by step (as before with mypy, issue #18).
