@@ -68,7 +68,7 @@ def test_golden_run_job_manifest():
 
 
 def test_request_round_trips_through_the_manifest():
-    request = _request(initial_vars={"body": "line 1\nline 2", "n": 3}, note="n", actor="ann")
+    request = _request(initial_vars={"body": "line 1\nline 2", "n": 3}, note="n", actor="ann", held_scope="p::l")
     manifest = manifests.run_job(_settings(), request)
     container = manifest["spec"]["template"]["spec"]["containers"][0]
     entry = next(item for item in container["env"] if item["name"] == RUN_REQUEST_ENV)

@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .. import config
+from ..i18n import t as _t
 from ..runmodel import TERMINAL_RUN_STATUSES, RunStatus
 from .port import LauncherStatus, RunHandle, RunOutcome
 
@@ -189,9 +190,15 @@ class InProcessLauncher:
         self._runs_guard = threading.Lock()
         self._active: dict[tuple[str, str], _Active] = {}
         self._active_guard = threading.Lock()
+        self._closed = False
 
     def start(self, request: RunRequest) -> RunHandle:
-        """Start a run request asynchronously on the pool after a JSON round trip."""
+        """Start a run request asynchronously on the pool after a JSON round trip.
+
+        When called from one of the engine's execution lanes (worker pool, system lane
+        or priority thread), the request runs inline in that lane: submitting it to the
+        pool again would queue behind (or deadlock on) the lane itself while the core
+        already owns the execution slot."""
         from ..runrequest import RunRequest
 
         parsed = RunRequest.from_json(request.to_json())
@@ -199,6 +206,9 @@ class InProcessLauncher:
         entry = _Active()
         key = (parsed.project, parsed.run_id)
         with self._active_guard:
+            if self._closed:
+                # A run started after shutdown would queue on a drained pool and wait() would block forever.
+                raise RuntimeError(_t("launcher.shut_down"))
             self._active[key] = entry
 
         def work() -> None:
@@ -217,13 +227,20 @@ class InProcessLauncher:
             except Exception as e:  # noqa: BLE001 - reported through wait(), core books errors
                 log.exception("run %s failed in-process", parsed.run_id)
                 outcome = RunOutcome(
-                    parsed.run_id, parsed.project, RunStatus.ERROR.value, {"id": parsed.run_id, "error": str(e)}
+                    parsed.run_id,
+                    parsed.project,
+                    RunStatus.ERROR.value,
+                    {"id": parsed.run_id, "error": str(e)},
+                    exception=e,
                 )
             finally:
                 with self._active_guard:
                     entry.outcome = outcome
                     entry.event.set()
 
+        if _is_engine_execution_thread() or _in_launcher_work():
+            _mark_launcher_work(work)
+            return handle
         try:
             self._pool_factory().submit(work)
         except Exception:
@@ -301,23 +318,30 @@ class InProcessLauncher:
         return RunHandle(run_id, project, self.name)
 
     def submit(self, work: Callable[[], None]) -> None:
-        self._pool_factory().submit(work)
+        with self._active_guard:
+            if self._closed:
+                return  # drained pool: never run work submitted after shutdown
+        self._pool_factory().submit(_MarkedWork(work))
 
     def submit_system(self, work: Callable[[], None]) -> None:
         with self._system_guard:
-            if self._system_closed:
+            if self._system_closed or self._closed:
                 raise RuntimeError("system lane is shut down")
             if self._system is None:
                 self._system = SystemLane(config.configured_system_workers())
             lane = self._system
-        lane.submit(work)
+        lane.submit(_MarkedWork(work))
 
     def submit_priority(self, work: Callable[[], None]) -> None:
+        with self._active_guard:
+            if self._closed:
+                raise RuntimeError(_t("launcher.shut_down"))
+
         # RuntimeError (e.g. thread start fails) is passed on to the core,
         # which cleans up claim/wait counter there.
         def counted() -> None:
             try:
-                work()
+                _mark_launcher_work(work)
             finally:
                 with self._beside_lock:
                     self._beside -= 1
@@ -325,7 +349,7 @@ class InProcessLauncher:
         with self._beside_lock:
             self._beside += 1
         try:
-            threading.Thread(target=counted, daemon=True).start()
+            threading.Thread(target=counted, daemon=True, name="fabrikant-priority").start()
         except RuntimeError:
             with self._beside_lock:
                 self._beside -= 1
@@ -362,6 +386,8 @@ class InProcessLauncher:
         }
 
     def shutdown(self, timeout: float = config.SYSTEM_LANE_DRAIN_S) -> bool:
+        with self._active_guard:
+            self._closed = True
         pool = self._pool_or_none()
         if pool is not None:
             pool.shutdown()
@@ -377,24 +403,79 @@ class InProcessLauncher:
         return lane.shutdown(timeout) if lane is not None else True
 
 
+_EXECUTION_THREAD_PREFIXES = ("fabrikant-worker-", "fabrikant-system-", "fabrikant-priority")
+_work_state = threading.local()
+
+
+def _is_engine_execution_thread() -> bool:
+    """Is the current thread one of the engine's execution lanes (pool/system/priority)?"""
+    return threading.current_thread().name.startswith(_EXECUTION_THREAD_PREFIXES)
+
+
+def _in_launcher_work() -> bool:
+    """Is the current thread already executing a work item handed out by this launcher?"""
+    return getattr(_work_state, "depth", 0) > 0
+
+
+def _mark_launcher_work(work: Callable[[], None]) -> None:
+    """Run ``work`` marked as a launcher execution context, so nested run starts run inline.
+
+    A work item may run on a caller/test thread (e.g. an inline or fake pool invoked directly);
+    the thread-name check alone would then submit the nested run back to the same pool and its
+    ``wait()`` would block until that queued work runs — which cannot happen before the caller
+    returns. The thread-local covers every execution lane regardless of thread naming."""
+    _work_state.depth = getattr(_work_state, "depth", 0) + 1
+    try:
+        work()
+    finally:
+        _work_state.depth -= 1
+
+
+class _MarkedWork:
+    """Wraps a submitted work item to mark the executing thread as a launcher execution context.
+
+    Delegates unknown attributes (e.g. ``__self__`` of a submitted bound method) to the wrapped
+    callable so callers and tests inspecting the submission keep seeing the original work."""
+
+    def __init__(self, work: Callable[[], None]):
+        self._work = work
+
+    def __call__(self) -> None:
+        _mark_launcher_work(self._work)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._work, name)
+
+
 def run_request(request: RunRequest) -> dict[str, Any]:
     """Execute a serialized run request through the core ``engine.run_loop``.
 
     ``request.spec_snapshot`` is ignored here: the engine builds its own snapshot
-    (the reference is for remote orchestrators, see #648)."""
+    (the reference is for remote orchestrators, see #648). Optional fields are only
+    passed when set, keeping the call shape of the direct core path unchanged."""
     from .. import engine
 
-    return engine.run_loop(
-        request.project,
-        request.loop,
-        trigger=request.trigger,
-        note=request.note,
-        resume_id=request.resume_id,
-        initial_vars=request.initial_vars,
-        run_id=request.run_id,
-        actor=request.actor,
-        attempt=request.attempt,
-        retry_of=request.retry_of,
-        chain_key=request.chain_key,
-        replay_of=request.replay_of,
-    )
+    kwargs: dict[str, Any] = {
+        "trigger": request.trigger,
+        "note": request.note,
+        "initial_vars": request.initial_vars or None,
+        "run_id": request.run_id,
+        "actor": request.actor,
+    }
+    if request.held_scope:
+        kwargs["held_scope"] = request.held_scope
+    if request.resume_id is not None:
+        kwargs["resume_id"] = request.resume_id
+    if request.attempt:
+        kwargs["attempt"] = request.attempt
+    if request.retry_of:
+        kwargs["retry_of"] = request.retry_of
+    if request.chain_key:
+        kwargs["chain_key"] = request.chain_key
+    if request.replay_of:
+        kwargs["replay_of"] = request.replay_of
+    engine._enter_launcher_runner()
+    try:
+        return engine.run_loop(request.project, request.loop, **kwargs)
+    finally:
+        engine._leave_launcher_runner()

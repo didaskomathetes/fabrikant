@@ -367,6 +367,47 @@ def test_wait_and_cancel_honour_handle_launcher():
         pool2.shutdown()
 
 
+def test_nested_start_in_submitted_work_runs_inline_and_does_not_deadlock():
+    """A work item invoked on a caller thread that then starts a run must run it inline."""
+    jobs: list = []
+    launcher = InProcessLauncher(
+        pool_factory=lambda: type("P", (), {"submit": staticmethod(jobs.append)})(),
+        pool_or_none=lambda: None,
+        runner=lambda req: {"id": req.run_id, "project": req.project, "status": "pass"},
+    )
+    outcome: dict = {}
+    done = threading.Event()
+
+    def work():
+        handle = launcher.start(_request("contract_nested", run_id="r-nested"))
+        outcome["value"] = launcher.wait(handle, 5)
+        done.set()
+
+    launcher.submit(work)
+    assert len(jobs) == 1
+    runner = threading.Thread(target=jobs[0], daemon=True)
+    runner.start()
+    runner.join(2)
+    assert done.is_set(), "nested start deadlocked in wait()"
+    assert outcome["value"] is not None and outcome["value"].status == "pass"
+    assert not launcher._active
+
+
+def test_start_and_priority_after_shutdown_raise_and_submit_is_dropped():
+    pool = engine._WorkerPool(1)
+    launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
+    launcher.shutdown(timeout=0.1)
+    with pytest.raises(RuntimeError):
+        launcher.start(_request("contract_closed", run_id="r-closed"))
+    assert not launcher._active
+    with pytest.raises(RuntimeError):
+        launcher.submit_priority(lambda: None)
+    ran = threading.Event()
+    launcher.submit(ran.set)
+    assert not ran.wait(0.2)
+    pool.shutdown()
+
+
 def test_shutdown_unblocks_wait_for_dropped_queued_run():
     started = threading.Event()
     release = threading.Event()

@@ -181,6 +181,31 @@ from .steps.agent import _step_agent_backend
 from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
 
+# Thread-local depth of the launcher runner: the public run_loop routes through the
+# launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
+# the core body, which this guard recognises instead of starting another request.
+_launcher_runner_state = threading.local()
+
+
+def _enter_launcher_runner() -> None:
+    """Mark the current thread as executing a launcher request's core run."""
+    _launcher_runner_state.depth = getattr(_launcher_runner_state, "depth", 0) + 1
+
+
+def _leave_launcher_runner() -> None:
+    """Undo :func:`_enter_launcher_runner`."""
+    _launcher_runner_state.depth = max(0, getattr(_launcher_runner_state, "depth", 0) - 1)
+
+
+def _take_launcher_runner() -> bool:
+    """Consume one pending runner re-entry marker of the current thread."""
+    depth = getattr(_launcher_runner_state, "depth", 0)
+    if depth <= 0:
+        return False
+    _launcher_runner_state.depth = depth - 1
+    return True
+
+
 __all__ = [
     "STEP_RESULT_FIELDS",
     "STEP_SKIPPED",
@@ -1226,7 +1251,28 @@ def run_loop(
     chain_key: key of the retry chain whose claim the attempt holds; ""
     = compute from spec + trigger.
     replay_of: run id of the original if this is a replay (ADR 0061);
-    "" = no replay."""
+    "" = no replay.
+
+    Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
+    the in-process runner re-enters the core body below."""
+    if not _take_launcher_runner():
+        from .engine_worker import run_request
+
+        return run_request(
+            project_name,
+            loop_name,
+            trigger=trigger,
+            note=note,
+            resume_id=resume_id,
+            initial_vars=initial_vars,
+            run_id=run_id,
+            held_scope=held_scope,
+            actor=actor,
+            attempt=attempt,
+            retry_of=retry_of,
+            chain_key=chain_key,
+            replay_of=replay_of,
+        )
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
     # there. A resume runs the snapshot stored at start, never the meanwhile-changed spec (issue #67);
