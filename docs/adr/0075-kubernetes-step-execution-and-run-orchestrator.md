@@ -339,6 +339,11 @@ stores the worktree (a git bundle of the commits origin lacks plus a gzipped tar
 fresh process restores both before continuing after the gate. Storing and restoring are best effort: a failure is
 logged and the run continues (on resume, from the existing worktree if there is one).
 
+Cleanup (#141.4) uses the same port, pending the maintainer's decision: rejecting or canceling a paused run deletes
+its workspace bundle and agent state (and its step artifacts/checkpoint) and clears the pause fields on the run
+record. A periodic scheduler sweep deletes leftover pause and step artifacts of terminal runs (and checkpoints of
+non-failed terminal runs; a failed run keeps its checkpoint for the retry, ADR 0082).
+
 ## Decided by the maintainer (2026-11-30)
 
 1. Isolation: per-step opt-in locally, can be made mandatory per deployment, always on on Kubernetes.

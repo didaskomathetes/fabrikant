@@ -621,7 +621,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _R,
         "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
         "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
-        "setting, never a spec's",
+        "setting, never a spec's; a paused run's artifacts are deleted on reject/cancel and by the scheduler's "
+        "periodic orphan sweep once the run is terminal",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(

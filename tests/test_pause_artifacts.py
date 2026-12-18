@@ -15,7 +15,7 @@ import tarfile
 from types import SimpleNamespace
 
 import pytest
-from helpers import approve_gate, stored_run
+from helpers import approve_gate, put_run, stored_run
 from test_engine_worktree import _setup
 
 from fabrikant import agent_state, checkpoint, config, engine, pauseartifacts, runartifacts
@@ -595,3 +595,170 @@ def test_record_pause_fields_handles_empty_and_store_errors(tmp_path, monkeypatc
     assert engine_checkpoint._record_pause_fields(rn, store, {pauseartifacts.STORE_FIELD: "directory"}) is False  # type: ignore[arg-type]
     assert messages == [t("engine.pause_artifacts_failed", error="record down")]
     assert rn.record == {}
+
+
+def test_reject_paused_run_deletes_pause_artifacts(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    from fabrikant.engine import reject_run
+
+    name = _setup(
+        projects_dir, tmp_path, monkeypatch, "- {name: gate, type: shell, cmd: 'true', approval: true}", name="rej_art"
+    )
+    paused = run_loop(name, "s")
+    assert paused["status"] == "needs_approval"
+    assert store.exists(name, paused["id"], WORKSPACE)
+    assert store.exists(name, paused["id"], AGENT_STATE)
+
+    lines: list[str] = []
+    rejected = reject_run(name, stored_run(paused["id"], name), "tester", lines.append, note="no")
+
+    assert rejected["status"] == "rejected"
+    assert not store.exists(name, paused["id"], WORKSPACE)
+    assert not store.exists(name, paused["id"], AGENT_STATE)
+    assert rejected["pause_store"] == "" and rejected["pause_digest"] == ""
+    assert rejected["agent_state_digest"] == ""
+    stored = stored_run(paused["id"], name)
+    assert stored["pause_store"] == "" and stored["pause_digest"] == ""
+    assert stored["agent_state_digest"] == ""
+
+
+def test_cancel_paused_run_deletes_pause_artifacts(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    from fabrikant import cancellation
+
+    name = _setup(
+        projects_dir, tmp_path, monkeypatch, "- {name: gate, type: shell, cmd: 'true', approval: true}", name="can_art"
+    )
+    paused = run_loop(name, "s")
+    assert paused["status"] == "needs_approval"
+    assert store.exists(name, paused["id"], WORKSPACE)
+    assert store.exists(name, paused["id"], AGENT_STATE)
+
+    canceled = cancellation.request_cancel(name, paused["id"], actor="ann")
+
+    assert canceled["status"] == "canceled"
+    assert not store.exists(name, paused["id"], WORKSPACE)
+    assert not store.exists(name, paused["id"], AGENT_STATE)
+    stored = stored_run(paused["id"], name)
+    assert stored["pause_store"] == "" and stored["pause_digest"] == ""
+    assert stored["agent_state_digest"] == ""
+
+
+def test_orphan_sweep_removes_pause_artifacts_of_finished_run(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    from fabrikant.scheduler import Scheduler
+
+    name = _setup(
+        projects_dir,
+        tmp_path,
+        monkeypatch,
+        "- {name: gate, type: shell, cmd: 'true', approval: true}",
+        name="sweep_run",
+    )
+    paused = run_loop(name, "s")
+    approve_gate(name, paused["id"])
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+    assert resumed["status"] == "pass", _log(runs_dir, name, resumed)
+    assert store.exists(name, paused["id"], WORKSPACE)
+    assert store.exists(name, paused["id"], AGENT_STATE)
+
+    Scheduler._sweep_orphan_artifacts()
+
+    assert not store.exists(name, paused["id"], WORKSPACE)
+    assert not store.exists(name, paused["id"], AGENT_STATE)
+    stored = stored_run(paused["id"], name)
+    assert stored["pause_store"] == "" and stored["pause_digest"] == ""
+    assert stored["agent_state_digest"] == ""
+
+
+def test_orphan_sweep_keeps_active_and_failed_checkpoints_and_cleans_terminal_artifacts(runs_dir, monkeypatch, store):
+    from fabrikant.runstore import STORE
+    from fabrikant.scheduler import Scheduler
+
+    put_run("p", {"id": "wait", "project": "p", "loop": "l", "status": "needs_approval"})
+    put_run(
+        "p",
+        {
+            "id": "done",
+            "project": "p",
+            "loop": "l",
+            "status": "pass",
+            "pause_store": store.name.value,
+            "pause_digest": "d",
+            "agent_state_digest": "a",
+        },
+    )
+    put_run("p", {"id": "failed", "project": "p", "loop": "l", "status": "fail"})
+    for run_id in ("wait", "done", "failed"):
+        store.put("p", run_id, WORKSPACE, b"ws")
+        store.put("p", run_id, AGENT_STATE, b"state")
+        store.put("p", run_id, runartifacts.ArtifactKind.CHECKPOINT, b"ckpt")
+        store.put("p", run_id, runartifacts.step_kind("coverage"), b"cov")
+
+    Scheduler._sweep_orphan_artifacts()
+
+    for kind in (WORKSPACE, AGENT_STATE, runartifacts.ArtifactKind.CHECKPOINT, runartifacts.step_kind("coverage")):
+        assert store.exists("p", "wait", kind)  # still waiting at a gate: not an orphan
+        assert not store.exists("p", "done", kind)  # terminal, non-failed: all artifacts gone
+    assert not store.exists("p", "failed", WORKSPACE)
+    assert not store.exists("p", "failed", AGENT_STATE)
+    assert not store.exists("p", "failed", runartifacts.step_kind("coverage"))
+    assert store.exists("p", "failed", runartifacts.ArtifactKind.CHECKPOINT)  # retry resumes from it
+    done = STORE.get_record("done", "p")
+    assert done is not None and done["pause_store"] == "" and done["pause_digest"] == ""
+
+
+def test_pause_cleanup_error_is_logged_and_does_not_stop_reject(monkeypatch):
+    from fabrikant import engine_checkpoint
+
+    monkeypatch.setattr(
+        runartifacts,
+        "configured_store",
+        lambda *a, **k: (_ for _ in ()).throw(runartifacts.ArtifactStoreError("store down")),
+    )
+    lines: list[str] = []
+    engine_checkpoint._drop_pause_artifacts("p", "r1", {}, lines.append)
+    assert t("engine.pause_artifacts_cleanup_failed", run_id="r1", e="store down") in lines
+
+
+def test_pause_cleanup_logs_record_update_failure(monkeypatch, tmp_path):
+    from fabrikant import engine_checkpoint
+
+    store = DirectoryStore(tmp_path / "artifacts")
+    monkeypatch.setattr(runartifacts, "configured_store", lambda *a, **k: store)
+    monkeypatch.setattr(
+        engine_checkpoint,
+        "STORE",
+        SimpleNamespace(
+            update_fields=lambda *a, **k: (_ for _ in ()).throw(engine_checkpoint.RunStoreError("write failed"))
+        ),
+    )
+    lines: list[str] = []
+    record = {pauseartifacts.STORE_FIELD: "directory", pauseartifacts.DIGEST_FIELD: "d"}
+    engine_checkpoint._drop_pause_artifacts("p", "r1", record, lines.append)
+    assert t("engine.pause_artifacts_cleanup_failed", run_id="r1", e="write failed") in lines
+
+
+def test_orphan_sweep_logs_store_errors_and_continues(monkeypatch, logs):
+    from fabrikant import scheduler
+    from fabrikant.scheduler import Scheduler
+
+    class _BoomStore:
+        name = runartifacts.StoreName.DIRECTORY
+
+        def delete(self, *a, **k):
+            raise runartifacts.ArtifactStoreError("boom")
+
+    monkeypatch.setattr(runartifacts, "configured_store", lambda *a, **k: _BoomStore())
+    monkeypatch.setattr(
+        scheduler,
+        "STORE",
+        SimpleNamespace(load_records=lambda: [{"id": "r1", "project": "p", "status": "pass"}]),
+    )
+    Scheduler._sweep_orphan_artifacts()
+    assert "boom" in logs()
+
+    monkeypatch.setattr(
+        runartifacts,
+        "configured_store",
+        lambda *a, **k: (_ for _ in ()).throw(runartifacts.ArtifactStoreError("configured down")),
+    )
+    Scheduler._sweep_orphan_artifacts()
+    assert "configured down" in logs()

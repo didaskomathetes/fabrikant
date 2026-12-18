@@ -290,9 +290,44 @@ def _cleanup_worktree(project: str, run_id: str, emit: Callable[[str], None]) ->
     return message
 
 
-def cleanup_rejected_run(project: str, run_id: str, emit: Callable[[str], None]) -> dict[str, str]:
-    """Clean up after reject and return the cleanup error for the run record."""
+def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: Callable[[str], None]) -> None:
+    """Delete a paused run's stored workspace/agent-state artifacts and clear their record fields (best effort).
+
+    Uses the store recorded with the pause (an operator may have switched the configured store meanwhile),
+    falling back to the configured store for legacy/minimal records."""
+    current = record
+    if current is None:
+        try:
+            current = STORE.get_record(run_id, project)
+        except RunStoreError:
+            current = None
+    recorded = str((current or {}).get(pauseartifacts.STORE_FIELD) or "")
+    try:
+        store = runartifacts.store_for(recorded) if recorded else runartifacts.configured_store()
+        pauseartifacts.delete_pause_artifacts(project, run_id, store)
+    except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
+        emit(_t("engine.pause_artifacts_cleanup_failed", run_id=run_id, e=e))
+        return
+    if current is None or not any(current.get(field) for field in pauseartifacts.ARTIFACT_FIELDS):
+        return
+    cleared = {field: "" for field in pauseartifacts.ARTIFACT_FIELDS}
+    try:
+        STORE.update_fields(project, run_id, cleared)
+        current.update(cleared)
+    except RunStoreError as e:
+        emit(_t("engine.pause_artifacts_cleanup_failed", run_id=run_id, e=e))
+
+
+def cleanup_rejected_run(
+    project: str,
+    run_id: str,
+    emit: Callable[[str], None],
+    record: dict | None = None,
+) -> dict[str, str]:
+    """Clean up after reject/cancel of a paused run: artifacts, scratch/workdir, and cleanup errors for the record."""
     errors: dict[str, str] = {}
+    _drop_step_artifacts(project, run_id, emit)
+    _drop_pause_artifacts(project, run_id, record, emit)
     scratch_error = _eng()._cleanup_scratch(run_id, emit)
     if scratch_error:
         errors["scratch_cleanup_error"] = scratch_error
@@ -334,8 +369,7 @@ def reject_run(
     # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
     if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
         run = {**run, **_CHECKPOINT_CLEARED}
-    _drop_step_artifacts(project, run_id, emit)
-    errors = _eng().cleanup_rejected_run(project, run_id, emit)
+    errors = _eng().cleanup_rejected_run(project, run_id, emit, run)
     if errors:
         run = STORE.update_fields(project, run_id, errors)
     retry_chains.record_run_end(project, run)
