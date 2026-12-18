@@ -68,9 +68,20 @@ class Report:
     measures: dict[str, str | None] = field(default_factory=dict)
     issues: list[Issue] = field(default_factory=list)
     issues_total: int = 0
+    javascript_coverage: bool = False  # True when the scan had a JavaScript coverage report too
 
     @classmethod
-    def from_api(cls, gate: dict, measures: dict, issues: dict, *, project_key: str, repo_prefix: str, dashboard: str):
+    def from_api(
+        cls,
+        gate: dict,
+        measures: dict,
+        issues: dict,
+        *,
+        project_key: str,
+        repo_prefix: str,
+        dashboard: str,
+        javascript_coverage: bool = False,
+    ):
         status = gate["projectStatus"]
         parsed = [Issue.from_api(i, project_key=project_key, repo_prefix=repo_prefix) for i in issues["issues"]]
         return cls(
@@ -84,6 +95,7 @@ class Report:
             },
             issues=parsed,
             issues_total=issues.get("total", len(parsed)),
+            javascript_coverage=javascript_coverage,
         )
 
     def to_json(self) -> str:
@@ -91,7 +103,16 @@ class Report:
 
     def comment(self, link_base: str) -> str:
         """PR comment: gate, metrics, violated conditions, most severe issues, dashboard link."""
-        parts = [f"### SonarQube: Quality Gate {GATE_HEADLINE.get(self.status, self.status)}", self._metrics_table()]
+        scope = (
+            "Coverage covers Python and UI JavaScript."
+            if self.javascript_coverage
+            else "Coverage covers Python only (no browser JavaScript coverage report in this scan)."
+        )
+        parts = [
+            f"### SonarQube: Quality Gate {GATE_HEADLINE.get(self.status, self.status)}",
+            self._metrics_table(),
+            scope,
+        ]
         failed = [c for c in self.conditions if c.get("status") == "ERROR"]
         if failed:
             parts.append("**Failed conditions**\n" + "\n".join(_condition_line(c) for c in failed))
@@ -152,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dashboard", required=True)
     p.add_argument("--comment", type=Path)
     p.add_argument("--link-base", default="")
+    p.add_argument("--javascript-coverage", action="store_true", help="a JavaScript coverage report was supplied too")
     a = p.parse_args(argv)
     if a.comment and not a.link_base:
         p.error("--comment requires --link-base")
@@ -160,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         project_key=a.project_key,
         repo_prefix=a.repo_prefix,
         dashboard=a.dashboard,
+        javascript_coverage=a.javascript_coverage,
     )
     a.report.parent.mkdir(parents=True, exist_ok=True)
     a.report.write_text(report.to_json(), encoding="utf-8")
