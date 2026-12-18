@@ -40,6 +40,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `fabrikant run --var` (and the `vars` payload of `POST /api/runs`) refuses a variable whose name is also a
+  spec `vars:` key: such a value had no effect (`expand_spec` fixes spec vars when the spec loads, the run
+  silently kept the spec value), so the start is now refused before any claim — the CLI exits non-zero, the
+  API answers 400, no run record is written and there is no `--force` (ADR 0100, amending ADR 0047). The
+  `--var` help text states that spec variables can't be overridden.
 - The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
   `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
   `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
