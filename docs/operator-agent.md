@@ -40,7 +40,7 @@ next to your deployment, not here.
      problem** (reply round).
    - Verify claims: after a reply round, check that the pull request head really moved before reporting it fixed.
 3. **Keep the pipeline full.** When a slot is free, start the next issue of the current milestone. Write a precise
-   run note: the scope ("only slice N"), the code it builds on (files, merged pull requests), the tests to add,
+   run note: the scope ("only slice N"), the merged pull requests it builds on, the tests to add,
    `t()` with all catalogs for user-visible texts, and "Part of #N" vs "Closes #N". Leave out how to run the suite
    or what coverage to reach (see [Issues, notes and prompts](#issues-notes-and-prompts-are-the-agents-input)).
 4. **Bring merges to the maintainer** one at a time: start a merge run per ready pull request, give the maintainer
@@ -71,11 +71,15 @@ setting. Observed in this pipeline:
 
 - **One outcome per issue.** If it needs "and" in the title, split it. A slice fits one small pull request.
 - **Scope and out of scope, explicitly.** Name what is not part of it, and which issue covers that.
-- **Name the entry points:** the files, functions, ADR sections and merged pull requests it builds on. The agent
-  should not have to search the repository to find where to start.
+- **Context with stable references only:** the ADRs and doc sections that describe the behaviour, the merged pull
+  requests and issues it builds on, and the affected area (for example "the `pr_merge` step", "the scheduler's
+  stale-run check"). No function names, line numbers or test names. They go stale with every refactor, they are
+  often wrong even when the issue is written, and they fix the solution in advance. The implementing agent finds
+  the code itself.
 - **Dependencies:** "Depends on #N". Start a slice only when its dependencies are merged.
-- **Acceptance criteria that can be checked:** observable behaviour, each with how it is checked (which test, which
-  command output). Not "works well", not "is robust".
+- **Acceptance criteria that can be checked:** observable behaviour, each with how it can be observed (a test of
+  that behaviour, a command output, a run result). Describe the behaviour, not the name of a test. Not "works
+  well", not "is robust".
 - **No process instructions.** Leave out how to run tests or lint, and coverage targets. The loop's steps enforce
   them, and the agent reads any such sentence as a task. The same goes for instructions that belong to the
   operator, not the implementer.
@@ -85,7 +89,8 @@ setting. Observed in this pipeline:
 - **Evidence for bugs:** the observed output (step summary, error, run id), not an interpretation of it.
 
 **Run notes** add only what the issue cannot know: what was merged since, the result of an earlier attempt, or a
-trap seen in another run. They do not repeat the issue.
+trap seen in another run. Concrete code locations belong here, if anywhere: the note is written when the run starts,
+so it is current. They do not repeat the issue.
 
 **Prompts** are short and concrete. They say what to do and what not to do, not why the loop is built the way it
 is. When a run goes wrong because of its input, fix the source (the issue or the prompt). Do not add an override to
