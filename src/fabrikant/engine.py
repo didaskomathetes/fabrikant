@@ -707,12 +707,13 @@ def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -
         rn.emit("  " + "\n  ".join(failure_excerpt(out).render().splitlines()))
 
 
-def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired) -> dict:
+def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired, ctx: Mapping[str, object]) -> dict:
     """Failed step result of a step that hit its ``timeout`` (ADR 0100, proposed).
 
     The class is the step's declared ``failure_kind`` (``unknown`` when none is declared, ADR 0035) —
-    a timeout does not invent a class of its own. The output read before the kill and the command go
-    with it: a gate-fix round (ADR 0097) needs both for its prompt."""
+    a timeout does not invent a class of its own. The output read before the kill and the executed
+    command go with it, redacted like a normal shell failure's output and command: a gate-fix round
+    (ADR 0097) needs both for its prompt."""
     summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
     partial = _as_text(exc.output).rstrip()
     stderr = _as_text(exc.stderr).strip()
@@ -722,9 +723,22 @@ def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpir
         summary,
         parse_kind(step.get("failure_kind")),
         status="timeout",
-        output=cap_output(partial),
-        command=_redact(str(step.get("cmd") or "")),
+        output=cap_output(_redact(partial)),
+        command=_redact(_executed_cmd(exc, step, ctx)),
     )
+
+
+def _executed_cmd(exc: subprocess.TimeoutExpired, step: dict, ctx: Mapping[str, object]) -> str:
+    """The command a timed-out step actually executed (gate-fix prompt, ADR 0097).
+
+    The host runtime runs the command as `sh -c <cmd>`, so the exception's argv carries the executed
+    command (script rewrites included). Any other runtime runs a container client whose argv holds
+    env values, never the shell command — there the substituted template stands in, like the command
+    of a normal shell failure."""
+    argv = exc.cmd
+    if isinstance(argv, (list, tuple)) and len(argv) >= 3 and tuple(argv[:2]) == ("sh", "-c"):
+        return str(argv[2])
+    return _substitute(str(step.get("cmd") or ""), ctx)
 
 
 def _as_text(value: object) -> str:
@@ -732,6 +746,28 @@ def _as_text(value: object) -> str:
     if isinstance(value, bytes):
         return value.decode(errors="replace")
     return str(value or "")
+
+
+def _step_canceled(
+    rn: _Run, sname: str, step_type: str, step_record: dict, exc: cancellation.RunCanceled, t0: float
+) -> str:
+    """Book a step canceled mid-execution (ADR 0098): the partial output at the cancel point
+    (ADR 0081) stays in the record and the run log. Returns the ``canceled`` outcome — the run
+    ends canceled, never retried."""
+    partial = (exc.output or "").rstrip()
+    if exc.stderr and exc.stderr.strip():
+        partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
+    step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
+    # A cancel is no failure (ADR 0098): a step canceled after a recorded failure (gate-fix round,
+    # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
+    step_record.pop("failure_kind", None)
+    step_record.pop("retry_after", None)
+    if partial:
+        step_record["output"] = cap_output(partial)
+        rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
+    rn.log.event("step_done", step_name=sname, step_type=step_type, status="canceled")
+    rn.emit(_t("engine.step_canceled", sname=sname))
+    return "canceled"
 
 
 def _execute_step(rn: _Run, step: dict, i: int) -> str:
@@ -785,21 +821,11 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             return "fail"
         return "done" if res.get("done") else "pass"
     except cancellation.RunCanceled as exc:
-        partial = (exc.output or "").rstrip()
-        if exc.stderr and exc.stderr.strip():
-            partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
-        step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
-        if partial:
-            # Partial output at the cancel point (ADR 0081) stays in the record and the run log.
-            step_record["output"] = cap_output(partial)
-            rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
-        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="canceled")
-        rn.emit(_t("engine.step_canceled", sname=sname))
-        return "canceled"
+        return _step_canceled(rn, sname, step["type"], step_record, exc, t0)
     except subprocess.TimeoutExpired as exc:
         # A timed-out step keeps its declared failure_kind (ADR 0100, proposed); status stays `timeout`.
         dur = round(time.time() - t0, 2)
-        res = _timeout_failure_result(step, sname, exc)
+        res = _timeout_failure_result(step, sname, exc, rn.ctx)
         step_record.update(
             status="timeout",
             duration_s=dur,
@@ -811,7 +837,12 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         rn.emit(res["summary"], Level.WARNING)
         # An `outcome` gate that opts into `fix_round` gets its fix rounds like any other outcome
         # failure (ADR 0097, ADR 0100 proposed); the record above stays the gate's own.
-        fixed = _gate_fix_rounds(rn, eff, step_record, res, dur, recorded=True)
+        try:
+            fixed = _gate_fix_rounds(rn, eff, step_record, res, dur, recorded=True)
+        except cancellation.RunCanceled as cancel_exc:
+            # A cancel during the fix rounds (ADR 0098) must still end the run as `canceled`:
+            # this call sits inside the timeout branch, the sibling `except` above cannot catch it.
+            return _step_canceled(rn, sname, step["type"], step_record, cancel_exc, t0)
         return "timeout" if fixed is None else fixed
     except Exception as e:
         step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
@@ -1052,7 +1083,7 @@ def _gate_fix_rounds(
         except subprocess.TimeoutExpired as exc:
             # A re-run that hangs again fails with its declared kind (ADR 0100 proposed),
             # like the gate's own timeout — the rounds continue with that result.
-            return _timeout_failure_result(gate_step, str(gate_step.get("name") or ""), exc)
+            return _timeout_failure_result(gate_step, str(gate_step.get("name") or ""), exc, rn.ctx)
 
     hooks = gate_fix.RoundHooks(
         start=start,

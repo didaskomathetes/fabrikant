@@ -27,5 +27,6 @@ re-run passes the gate, and the gate's own record keeps the timeout and its clas
 - KPIs and run retry see the declared class of a hang (e.g. `outcome`) instead of `unknown`.
 - A re-run that times out again inside a fix round fails with the gate's declared class;
   only an `outcome` class continues the rounds.
-- The timeout's partial output and the hung command go into the record and the fix-round
-  prompt (as untrusted data).
+- The timeout's partial output goes into the record and the fix-round prompt (as untrusted
+  data); the executed command (substituted, redacted) goes with the fix-round prompt — it stays
+  in the step result, not the persisted record (like every gate failure).
