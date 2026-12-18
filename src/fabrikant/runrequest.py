@@ -32,6 +32,7 @@ _FIELDS = (
     "actor",
     "resume_id",
     "chain_key",
+    "held_scope",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
 
@@ -53,6 +54,7 @@ class RunRequest:
     actor: str | None = None
     resume_id: str | None = None
     chain_key: str = ""
+    held_scope: str = ""
 
     def __post_init__(self) -> None:
         for name in ("project", "loop", "trigger", "run_id"):
@@ -64,7 +66,7 @@ class RunRequest:
             raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
         if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
             raise ValueError(t("runrequest.invalid_field", field="attempt"))
-        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key"):
+        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key", "held_scope"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
         for name in ("actor", "resume_id"):
@@ -90,6 +92,7 @@ class RunRequest:
             "actor": self.actor,
             "resume_id": self.resume_id,
             "chain_key": self.chain_key,
+            "held_scope": self.held_scope,
         }
 
     def to_json(self) -> str:
@@ -128,4 +131,5 @@ class RunRequest:
             actor=data.get("actor"),
             resume_id=data.get("resume_id"),
             chain_key=data.get("chain_key", ""),
+            held_scope=data.get("held_scope", ""),
         )

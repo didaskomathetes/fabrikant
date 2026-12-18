@@ -23,6 +23,7 @@ from .failures import Failure, classify_exception
 from .i18n import t as _t
 from .launcher import LauncherStatus, RunLauncher, create_launcher
 from .runmodel import RunStatus
+from .runrequest import RunRequest
 from .runs import (
     RunClaim,
     list_runs,
@@ -296,6 +297,86 @@ def _start_block_reason(name: str, lname: str, *, trigger_origin: bool) -> str |
     return None if state == pause.ACTIVE else state
 
 
+def run_request(
+    name: str,
+    lname: str,
+    *,
+    trigger: str = "manual",
+    note: str = "",
+    resume_id: str | None = None,
+    initial_vars: dict | None = None,
+    run_id: str | None = None,
+    held_scope: str | None = None,
+    actor: str | None = None,
+    attempt: int = 0,
+    retry_of: str = "",
+    chain_key: str = "",
+    replay_of: str = "",
+) -> dict:
+    """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
+
+    Builds a :class:`RunRequest`, starts it via ``launcher.start`` and waits for the
+    outcome; booking and errors stay in the core runner. Callers with a structured
+    claim pass its scope (``held_scope``) so the config-change note is preserved."""
+    request = RunRequest(
+        project=name,
+        loop=lname,
+        trigger=trigger,
+        run_id=resume_id or run_id or f"{config.now_id()}-{lname}",
+        initial_vars=dict(initial_vars or {}),
+        attempt=attempt,
+        retry_of=retry_of,
+        replay_of=replay_of,
+        note=note,
+        actor=actor,
+        resume_id=resume_id,
+        chain_key=chain_key,
+        held_scope=held_scope or "",
+    )
+    launcher = _eng()._get_launcher()
+    if not (hasattr(launcher, "start") and hasattr(launcher, "wait")):
+        # Legacy/structural doubles and adapters without the run-level contract keep
+        # the direct core path (the launcher port requires start/wait since #644).
+        eng = _eng()
+        eng._enter_launcher_runner()
+        try:
+            return eng.run_loop(
+                name,
+                lname,
+                trigger=trigger,
+                note=note,
+                resume_id=resume_id,
+                initial_vars=initial_vars,
+                run_id=run_id,
+                held_scope=held_scope,
+                actor=actor,
+                attempt=attempt,
+                retry_of=retry_of,
+                chain_key=chain_key,
+                replay_of=replay_of,
+            )
+        finally:
+            eng._leave_launcher_runner()
+    handle = launcher.start(request)
+    outcome = launcher.wait(handle)
+    if outcome is None:
+        raise RuntimeError(_t("engine.run_outcome_missing", run_id=request.run_id))
+    record = outcome.record
+    if outcome.exception is not None:
+        # Local adapter: preserve the runner's original exception type and traceback for callers.
+        raise outcome.exception
+    if record is not None:
+        # Adapters that only report a runner exception as this minimal error record:
+        # re-raise so callers can fail a queued placeholder as before.
+        if set(record) == {"id", "error"} and outcome.status == RunStatus.ERROR.value:
+            raise RuntimeError(str(record["error"]))
+        return record
+    stored = _eng().get_run(request.run_id, name)
+    if stored is not None:
+        return stored
+    return {"id": request.run_id, "project": name, "loop": lname, "status": outcome.status}
+
+
 def _safe_run(
     name: str,
     lname: str,
@@ -430,7 +511,7 @@ def start_run(
             return
         _run_callback(on_claimed, name, lname)
         try:
-            _eng().run_loop(
+            run_request(
                 name,
                 lname,
                 trigger=trigger,
@@ -592,7 +673,7 @@ def _start_priority_run(
                 log.info("Run %s/%s discarded: %s", name, lname, blocked)
                 _fail_queued_record(name, run_id, blocked)
                 return
-            _eng().run_loop(
+            run_request(
                 name,
                 lname,
                 trigger=trigger,

@@ -350,6 +350,8 @@ MESSAGES: dict[str, str] = {
     "engine.no_free_slot": "No free slot (limit/lock)",
     "engine.trigger_already_ran": "Trigger already ran",
     "engine.worker_start_failed": "Worker start failed",
+    "engine.run_outcome_missing": "Run {run_id} ended without an outcome or record",
+    "launcher.shut_down": "run launcher is shut down",
     "engine.unknown_project": "Unknown project: {project_name}",
     "engine.unknown_loop_available": "Unknown loop: {loop_name} (available: {v2})",
     "engine.broken_spec": "Broken spec: {error}",
