@@ -304,8 +304,8 @@ def test_text_is_nfc_normalised_so_equal_text_hashes_equally():
 
 
 HIDDEN = {
-    "right-to-left override": "‮",
-    "zero-width space": "​",
+    "right-to-left override": "\u202e",
+    "zero-width space": "\u200b",
     "tag character": "\U000e0049",
     "carriage return": "\r",
     "private use": "",
@@ -335,4 +335,4 @@ def test_the_refusal_names_the_character_in_both_languages(monkeypatch):
     for lang, word in (("en", "invisible"), ("de", "unsichtbares")):
         monkeypatch.setenv("FABRIKANT_LANG", lang)
         with pytest.raises(RequestInvalid, match=rf"{word}.*U\+202E RIGHT-TO-LEFT OVERRIDE"):
-            _parse(body="a‮b")
+            _parse(body="a\u202eb")

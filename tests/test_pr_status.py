@@ -1581,7 +1581,7 @@ def test_ref_context_valid_accepts_and_renders(mod, warnings_seen):
     refs = (mod.IssueRef(9, "covered_by", "same cause"), mod.IssueRef(10, "duplicate_of"))
     assert ctx.valid(refs, "E") == refs and not warnings_seen()
     text = ctx.render(refs, proposed=True)
-    assert "→ covered by #9 “Stale @​team `#12` draft”: same cause — proposed, reviewer to confirm" in text
+    assert "→ covered by #9 “Stale @\u200bteam `#12` draft”: same cause — proposed, reviewer to confirm" in text
     assert "→ duplicate of #10 “T” — proposed" in text
     assert "proposed" not in ctx.render(refs, proposed=False)
 

@@ -300,6 +300,31 @@ def test_wait_ready_polls_until_port_opens(monkeypatch):
     egress._wait_ready(egress.EgressConfig())
 
 
+def test_port_open_probes_loopback_and_reports_refusal(monkeypatch):
+    class _Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    calls: list[tuple] = []
+
+    def connect(address, timeout):
+        calls.append((address, timeout))
+        return _Connection()
+
+    monkeypatch.setattr(egress.socket, "create_connection", connect)
+    assert egress._port_open(12345) is True
+    assert calls == [(("127.0.0.1", 12345), 1)]
+
+    def refuse(*args, **kwargs):
+        raise OSError("refused")
+
+    monkeypatch.setattr(egress.socket, "create_connection", refuse)
+    assert egress._port_open(12345) is False
+
+
 def test_default_image_is_pinned_by_digest():
     assert "@sha256:" in egress.DEFAULT_IMAGE
 
