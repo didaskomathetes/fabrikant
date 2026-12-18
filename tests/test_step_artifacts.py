@@ -327,3 +327,98 @@ def test_collect_outputs_ignores_missing_file(tmp_path):
     entries = [StepArtifact(kind="coverage", path="coverage.xml")]
     assert step_artifacts.collect_sandbox_outputs(stage, entries) == {}
     step_artifacts.cleanup_stage(None)
+
+
+def test_validation_rejects_git_path():
+    errs = step_artifacts.validate_step_artifacts({"artifacts": [{"kind": "cfg", "path": ".git/config"}]}, "w")
+    assert len(errs) == 1
+    assert step_artifacts.parse({"inputs": [{"kind": "cfg", "path": "sub/.git/config"}]}, "inputs") == []
+
+
+def test_artifact_paths_cannot_escape_through_symlinked_parent(repo, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.txt"
+    outside_file.write_text("outside-secret")
+    (repo / "linked").symlink_to(outside, target_is_directory=True)
+    entries = [StepArtifact(kind="leak", path="linked/secret.txt")]
+    logs: list[str] = []
+    step_artifacts.store_outputs(PROJECT, RUN_ID, str(repo), entries, logs.append)
+    assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("leak"))
+    assert any(t("steps.shell.artifact_outside_worktree", path="linked/secret.txt") in line for line in logs)
+
+    store = runartifacts.configured_store()
+    tree = step_artifacts.tree_hash(str(repo), ["linked/secret.txt"])
+    store.put(PROJECT, RUN_ID, runartifacts.step_kind("leak"), step_artifacts._encode(tree, b"new"))
+    logs.clear()
+    assert step_artifacts.load_inputs(PROJECT, RUN_ID, str(repo), entries, logs.append) == []
+    assert outside_file.read_text() == "outside-secret"
+    assert any(t("steps.shell.artifact_outside_worktree", path="linked/secret.txt") in line for line in logs)
+
+
+def test_artifact_paths_cannot_escape_through_broken_symlink(repo, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / "broken.txt").symlink_to(outside / "created.txt")
+    entries = [StepArtifact(kind="leak", path="broken.txt")]
+    store = runartifacts.configured_store()
+    tree = step_artifacts.tree_hash(str(repo), ["broken.txt"])
+    store.put(PROJECT, RUN_ID, runartifacts.step_kind("leak"), step_artifacts._encode(tree, b"new"))
+    logs: list[str] = []
+    assert step_artifacts.load_inputs(PROJECT, RUN_ID, str(repo), entries, logs.append) == []
+    assert not (outside / "created.txt").exists()
+    assert any(t("steps.shell.artifact_outside_worktree", path="broken.txt") in line for line in logs)
+
+
+@pytest.mark.parametrize("staged", [{}, None], ids=["staged-empty", "staged-none"])
+def test_sandboxed_store_outputs_never_reads_host_file(repo, staged):
+    (repo / "coverage.xml").write_text("stale-host")
+    logs: list[str] = []
+    entries = [StepArtifact(kind="coverage", path="coverage.xml")]
+    step_artifacts.store_outputs(PROJECT, RUN_ID, str(repo), entries, logs.append, staged=staged, sandboxed=True)
+    assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
+    assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def test_sandboxed_producer_with_empty_stage_ignores_host_file(repo, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    (repo / "coverage.xml").write_text("stale-host")
+    monkeypatch.setattr(
+        "fabrikant.sandbox.run_shell",
+        lambda *a, **k: subprocess.CompletedProcess([], 0, "ok", ""),
+    )
+    logs: list[str] = []
+    step = {
+        "type": "shell",
+        "cmd": "true",
+        "sandboxed": True,
+        "artifacts": [{"kind": "coverage", "path": "coverage.xml"}],
+    }
+    res = _step_shell(_ctx(repo), step, logs.append)
+    assert res["ok"] is True
+    assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
+    assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def test_sandboxed_producer_staging_failure_ignores_host_file(repo, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    (repo / "coverage.xml").write_text("stale-host")
+    monkeypatch.setattr(
+        step_artifacts, "stage_sandbox_exchange", lambda *a, **k: (_ for _ in ()).throw(OSError("disk"))
+    )
+    monkeypatch.setattr(
+        "fabrikant.sandbox.run_shell",
+        lambda *a, **k: subprocess.CompletedProcess([], 0, "ok", ""),
+    )
+    logs: list[str] = []
+    step = {
+        "type": "shell",
+        "cmd": "true",
+        "sandboxed": True,
+        "artifacts": [{"kind": "coverage", "path": "coverage.xml"}],
+    }
+    res = _step_shell(_ctx(repo), step, logs.append)
+    assert res["ok"] is True
+    assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
+    assert any(t("steps.shell.artifact_not_staged", error="")[:15] in line for line in logs)
+    assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)

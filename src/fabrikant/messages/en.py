@@ -368,6 +368,8 @@ MESSAGES: dict[str, str] = {
     "engine.checkpoint_not_saved": "⚠ checkpoint not saved ({outcome}): {detail}",
     "engine.checkpoint_dropped": "checkpoint of run {run_id} deleted ({store})",
     "engine.checkpoint_failed": "⚠ checkpoint failed: {e}",
+    "engine.step_artifacts_dropped": "step artifacts of run {run_id} deleted ({count} kinds)",
+    "engine.step_artifacts_cleanup_failed": "⚠ step artifact cleanup failed for run {run_id}: {e}",
     "engine.run_aborted": "✖ Run aborted: {e}",
     "engine.run_canceled": "✖ Run cancelled by a human (ADR 0098)",
     "engine.step_canceled": "⊘ {sname} cancelled",

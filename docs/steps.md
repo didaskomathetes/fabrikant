@@ -77,12 +77,16 @@ A shell step can hand files to later steps of the same run through the run-artif
 
 - `artifacts: [{kind, path}]` — after a successful step each listed file is stored under its free `kind`
   name (e.g. `coverage`, `sarif`, `metrics`) together with the git tree hash of the worktree the step ran on.
-  The port's size limit applies (64 MiB); failures to store are warnings in the run log. Never put secrets in
-  artifacts. Sandboxed steps still return declared artifacts even when the repo ignores them (e.g. `coverage.xml`).
+  Paths are relative to the step workdir, must resolve inside it (symlinks included) and may not contain
+  `.git`; `.`/`..` and absolute paths are rejected. The port's size limit applies (64 MiB); failures to store
+  are warnings in the run log. Never put secrets in artifacts (they are not secret-scanned). Sandboxed steps
+  return only the outputs staged by the sandbox, even when the repo ignores them (e.g. `coverage.xml`), and
+  never fall back to a host file. Step artifacts are deleted from the run-artifacts store when the run ends;
+  retention of other artifact kinds is tracked in #493.
 - `inputs: [{kind, path}]` — before the step the engine places a stored artifact at `path` (relative to the
-  step workdir) **only if** its stored tree hash equals the current worktree tree hash. Otherwise the file is
-  left absent and the run log says why (never stale data). Committing the unchanged tree between steps keeps
-  the hash; a code change invalidates it.
+  step workdir, same containment rules as `artifacts`) **only if** its stored tree hash equals the current
+  worktree tree hash. Otherwise the file is left absent and the run log says why (never stale data).
+  Committing the unchanged tree between steps keeps the hash; a code change invalidates it.
 
 ## Step images (`image:`)
 

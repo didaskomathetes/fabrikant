@@ -87,11 +87,25 @@ def parse(step: Mapping[str, object], key: str) -> list[StepArtifact]:
 
 
 def _safe_relative(path: str) -> bool:
-    """A non-empty relative POSIX path that does not escape its workdir."""
+    """A non-empty relative POSIX path that stays inside its workdir and never touches ``.git``."""
     if not path or "\\" in path or "\x00" in path:
         return False
     pure = PurePosixPath(path)
-    return not (pure.is_absolute() or any(part in ("", ".", "..") for part in pure.parts))
+    return not (pure.is_absolute() or any(part in ("", ".", "..", ".git") for part in pure.parts))
+
+
+def _checked_target(workdir: str, path: str) -> Path:
+    """Lexical target of ``path`` under the real ``workdir``; reject escapes through ``..`` or symlinks.
+
+    The final component is not resolved for the operation itself (unlink removes a symlink, not its target), but
+    its real target must stay inside the real workdir (also for broken symlinks and symlinked parents)."""
+    if not _safe_relative(path):
+        raise OSError(t("steps.shell.artifact_outside_worktree", path=path))
+    real_wd = os.path.realpath(workdir)
+    target = os.path.join(real_wd, *PurePosixPath(path).parts)
+    if os.path.commonpath((real_wd, os.path.realpath(target))) != real_wd:
+        raise OSError(t("steps.shell.artifact_outside_worktree", path=path))
+    return Path(target)
 
 
 def _git(top: str, *args: str, env: Mapping[str, str] | None = None, input_bytes: bytes | None = None) -> str:
@@ -118,6 +132,8 @@ def _top_and_relative(workdir: str, paths: Iterable[str]) -> tuple[str, list[str
         raise OSError(t("steps.shell.artifact_outside_worktree", path=workdir))
     rels = []
     for path in paths:
+        if not _safe_relative(path):
+            raise OSError(t("steps.shell.artifact_outside_worktree", path=path))
         rel = os.path.relpath(os.path.join(wd_real, path), top_real)
         if rel == "." or rel.startswith(".." + os.sep) or rel == ".." or os.path.isabs(rel):
             raise OSError(t("steps.shell.artifact_outside_worktree", path=path))
@@ -166,8 +182,12 @@ def store_outputs(
     entries: list[StepArtifact],
     emit,
     staged: Mapping[str, bytes] | None = None,
+    sandboxed: bool = False,
 ) -> None:
-    """Store a successful step's declared artifacts with the current worktree tree hash (best effort)."""
+    """Store a successful step's declared artifacts with the current worktree tree hash (best effort).
+
+    A sandboxed step (or a call that passes a staged mapping, even an empty one) reads only ``staged``: a path
+    missing there is ``artifact_missing`` and the host workdir file is never read (never stale host data)."""
     if not entries:
         return
     try:
@@ -177,10 +197,17 @@ def store_outputs(
         emit(f"  ⚠ {t('steps.shell.artifact_not_stored', kind=', '.join(e.kind for e in entries), error=e)}")
         return
     for entry in entries:
-        target = Path(workdir) / entry.path
         try:
-            if staged is not None and entry.path in staged:
-                data = staged[entry.path]
+            target = _checked_target(workdir, entry.path)
+        except OSError as e:
+            emit(f"  ⚠ {t('steps.shell.artifact_not_stored', kind=entry.kind, error=e)}")
+            continue
+        try:
+            if sandboxed or staged is not None:
+                data = (staged or {}).get(entry.path)
+                if data is None:
+                    emit(f"  ⚠ {t('steps.shell.artifact_missing', kind=entry.kind, path=entry.path)}")
+                    continue
             elif target.is_file():
                 data = target.read_bytes()
             else:
@@ -209,8 +236,12 @@ def load_inputs(project: str, run_id: str, workdir: str, entries: list[StepArtif
         emit(f"  ⚠ {t('steps.shell.input_absent', kind=', '.join(e.kind for e in entries), reason=e)}")
         return restored
     for entry in entries:
-        target = Path(workdir) / entry.path
-        if target.exists() and not target.is_dir():
+        try:
+            target = _checked_target(workdir, entry.path)
+        except OSError as e:
+            emit(f"  ⚠ {t('steps.shell.input_absent', kind=entry.kind, reason=e)}")
+            continue
+        if (target.exists() or target.is_symlink()) and not target.is_dir():
             target.unlink()
         try:
             payload = store.get(project, run_id, runartifacts.step_kind(entry.kind))

@@ -291,7 +291,13 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         )
     if artifact_entries and project and run_id:
         step_artifacts.store_outputs(
-            str(project), str(run_id), workdir, artifact_entries, emit, staged=staged if sandboxed else None
+            str(project),
+            str(run_id),
+            workdir,
+            artifact_entries,
+            emit,
+            staged=staged if sandboxed else None,
+            sandboxed=sandboxed,
         )
     res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
     return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})
