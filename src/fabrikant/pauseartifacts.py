@@ -52,6 +52,12 @@ STORE_FIELD = "pause_store"
 DIGEST_FIELD = "pause_digest"
 AGENT_DIGEST_FIELD = "agent_state_digest"
 
+#: The run-record fields naming/locating a paused run's artifacts (cleared once they are deleted).
+ARTIFACT_FIELDS = (STORE_FIELD, DIGEST_FIELD, AGENT_DIGEST_FIELD)
+
+#: Artifact kinds stored for a paused run.
+PAUSE_ARTIFACT_KINDS = (ArtifactKind.WORKSPACE_BUNDLE, ArtifactKind.AGENT_STATE)
+
 
 def _digest(data: bytes) -> str:
     """SHA-256 hex digest of an artifact's bytes."""
@@ -342,6 +348,12 @@ def save_pause_artifacts(
     if ok and emit is not None and messages:
         emit(messages[0].format(run_id=run_id))
     return ok
+
+
+def delete_pause_artifacts(project: str, run_id: str, store: ArtifactStore) -> None:
+    """Delete a paused run's workspace bundle and agent state from ``store`` (idempotent; store errors propagate)."""
+    for kind in PAUSE_ARTIFACT_KINDS:
+        store.delete(project, run_id, kind)
 
 
 def load_agent_state(

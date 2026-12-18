@@ -144,7 +144,7 @@ def request_cancel(project: str, run_id: str, *, actor: str | None = None, note:
 
             if _drop_run_checkpoint(project, run_id, str(record.get("checkpoint_store") or ""), lambda _msg: None):
                 record = STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
-            errors = cleanup_rejected_run(project, run_id, lambda _msg: None)
+            errors = cleanup_rejected_run(project, run_id, lambda _msg: None, record)
             if errors:
                 record = STORE.update_fields(project, run_id, errors)
     with contextlib.suppress(Exception):
