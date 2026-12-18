@@ -42,6 +42,8 @@ _logger = logging.getLogger(__name__)
 #: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2) and the stale check
 #: of the other pending decision requests (#378).
 HUMAN_INPUT_RECONCILE_TICKS = 60
+#: Ticks (~2 s each, so ~every 2 min) between two sweeps of orphaned artifacts of finished runs (#141.4).
+ARTIFACT_SWEEP_TICKS = 60
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -491,6 +493,44 @@ class Scheduler(threading.Thread):
             _logger.warning(_t("scheduler.wake_decided_failed", key="approved runs", e=e))
 
     @staticmethod
+    def _sweep_orphan_artifacts() -> None:
+        """Delete stored artifacts left behind by finished runs (#141.4 / ADR 0075); best effort, never stops a tick.
+
+        A paused run's workspace bundle and agent state are orphans once the run is terminal (they are only
+        needed while it waits at a gate); step-declared artifacts and checkpoints of non-failed terminal runs
+        are cleaned as well. A failed/error run's checkpoint stays: a retry resumes from it (ADR 0082)."""
+        from . import pauseartifacts, runartifacts
+        from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES
+
+        try:
+            store = runartifacts.configured_store()
+            records = STORE.load_records()
+        except Exception as e:  # noqa: BLE001 - the scheduler goes on; the next sweep retries
+            _logger.warning(_t("scheduler.artifact_sweep_failed", e=e))
+            return
+        cleaned = 0
+        for record in records:
+            if record.get("status") not in TERMINAL_RUN_STATUSES:
+                continue
+            project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
+            pause_fields = {field: "" for field in pauseartifacts.ARTIFACT_FIELDS}
+            had_pause_fields = any(record.get(field) for field in pause_fields)
+            try:
+                recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
+                pause_store = runartifacts.store_for(recorded) if recorded else store
+                pauseartifacts.delete_pause_artifacts(project, run_id, pause_store)
+                store.delete_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
+                if record.get("status") not in FAILED_RUN_STATUSES:
+                    store.delete(project, run_id, runartifacts.ArtifactKind.CHECKPOINT)
+                if had_pause_fields:
+                    STORE.update_fields(project, run_id, pause_fields)
+                    cleaned += 1
+            except Exception as e:  # noqa: BLE001 - best effort cleanup; the next sweep retries
+                _logger.warning(_t("scheduler.artifact_sweep_failed_run", run_id=run_id, e=e))
+        if cleaned:
+            _logger.info(_t("scheduler.artifact_sweep_removed", count=cleaned))
+
+    @staticmethod
     def _wake_decided(key: str) -> None:
         """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
         from .chat import wake_decided_runs
@@ -511,6 +551,8 @@ class Scheduler(threading.Thread):
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
+        if self._tick_n % ARTIFACT_SWEEP_TICKS == 0:  # ~every 2 min
+            self._sweep_orphan_artifacts()
         if self._kill_switch is not None:
             self._kill_switch.tick()
             if self._kill_switch.blocked:

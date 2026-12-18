@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Secure it](README.md#-secure-it)</sub>
+
 # Security controls
 
 Summary of the controls in the code. The map of trust boundaries and gaps is the [threat model](threat-model.md);

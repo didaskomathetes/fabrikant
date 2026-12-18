@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Contribute](README.md#-contribute)</sub>
+
 # Development
 
 `uv` project (lock file: `uv.lock`); pytest, ruff, pyright and bandit as the dev group. Python 3.11+ (CI runs

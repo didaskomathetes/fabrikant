@@ -18,6 +18,7 @@ from fabrikant.backends._oneshot import _PipeDrain, _pod_diagnostics_from_stderr
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.execution.exchange import ExchangeExecution
 from fabrikant.execution.port import DIAGNOSTICS_MARKER
+from fabrikant.i18n import t as _t
 from fabrikant.runmodel import FailureKind
 
 # Much larger than the Linux pipe buffer (64 KiB).
@@ -227,12 +228,15 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
 
 
-def test_retryable_result_rejection_is_marked_retryable(tmp_path):
+@pytest.mark.parametrize("restart", [True, False])
+def test_retryable_result_rejection_is_marked_retryable(tmp_path, restart):
     """ADR 0054 + #296: a rejected result the validation deems retryable (the agent rewrote history, e.g.
-    amended the base commit) is reported with `retryable: True`, so the agent step restarts the session."""
+    amended the base commit) is reported with `retryable: True`, so the agent step restarts the session.
+    #595: a backend that must not restart (its agent acted on GitHub) fails it as an `outcome` instead."""
     from fabrikant import sandbox
 
     be = _EnvBackend()
+    be.retry_rejected_result = restart
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     rejection = sandbox.SandboxResultRejected("Result rejected: does not descend from the base commit", retryable=True)
@@ -243,7 +247,11 @@ def test_retryable_result_rejection_is_marked_retryable(tmp_path):
         time.sleep(0.05)
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "does not descend" in r["text"]
-    assert r.get("retryable") is True
+    if restart:
+        assert r.get("retryable") is True
+    else:
+        assert not r.get("retryable") and r["failure_kind"] == FailureKind.OUTCOME.value
+        assert _t("backends._oneshot.result_rejected_not_restarted") in r["text"]
 
 
 def test_rejected_result_keeps_tokens_consumed_so_far(tmp_path):

@@ -46,6 +46,7 @@ from .model import (
     RequestInvalid,
     StaleCheckFailed,
     new_request_id,
+    valid_request_id,
 )
 from .owner import EffectOwner, effect_live, lease_end, parse_time
 
@@ -72,20 +73,23 @@ def create(
     context: Mapping[str, Any] | None = None,
     blocks: bool | None = None,
     server_context: Mapping[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> DecisionRequest:
     """Validate ``subject`` with its kind and store a pending request; ``source`` defaults to the actor.
 
     ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's). ``context`` is the creator's
     (display only): keys the kind reserves (:attr:`~fabrikant.decisions.kinds.Kind.server_context`) are dropped
     from it. ``server_context`` sets them — only fabrikant's own code passes it (e.g. the escalation step's marker);
-    the API and MCP never do."""
+    the API and MCP never do. ``request_id`` lets fabrikant's own filing use a deterministic id (retry-safe)."""
     ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
     kind_def = get_kind(kind)
     stored = kind_def.validate(subject, project=project, run_id=run_id)
     reserved = kind_def.server_context
     context = {k: v for k, v in (context or {}).items() if k not in reserved} | dict(server_context or {})
+    if request_id is not None and not valid_request_id(request_id):
+        raise RequestInvalid(t("decisions.id_invalid", id=request_id))
     req = DecisionRequest(
-        id=new_request_id(),
+        id=request_id or new_request_id(),
         kind=kind,
         source=source or actor.name,
         subject=stored,

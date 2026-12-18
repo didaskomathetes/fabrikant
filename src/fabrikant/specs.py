@@ -13,7 +13,7 @@ import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,12 +42,14 @@ from . import (
     spec_snapshot,
     spec_sources,
     specschema,
+    step_artifacts,
     webhook,
 )
 from .backends import agent_backend_name, known_backends
 from .backends._oneshot import csv_arg
 from .backends.registry import BACKEND_ENV_VAR
 from .failures import SPEC_FAILURE_KINDS
+from .fetch import profiles as access_profiles
 from .gitauth import origin_url
 from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from .hosting import registered_providers
@@ -59,6 +61,7 @@ from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module 
     STEP_IMAGE_KEY,
 )
 from .spec_expand import expand_spec
+from .spec_yaml import load_yaml
 from .steps import extra_context
 from .steps import registry as step_registry
 from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
@@ -146,14 +149,6 @@ def _roundtrip_yaml() -> YAML:
     return yml
 
 
-def _load_doc(path: Path) -> object:
-    """Load a spec file: YAML via ruamel round trip (comments stay attached to
-    the document), JSON via ``json`` (there are no comments there)."""
-    if path.suffix == ".json":
-        return json.loads(path.read_text(encoding="utf-8"))
-    return _roundtrip_yaml().load(path.read_text(encoding="utf-8"))
-
-
 def load_spec_raw(path: Path) -> dict:
     """Load a spec file as a raw (non-expanded) mapping.
 
@@ -164,7 +159,7 @@ def load_spec_raw(path: Path) -> dict:
     ``insert:`` loops stay un-inlined, and all loop keys (``worktree``,
     ``retry``, ``tier``, …) are preserved."""
     text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(text) if yaml else json.loads(text)
+    data = load_yaml(text) if yaml else json.loads(text)
     if not isinstance(data, dict):
         raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
     return data
@@ -323,7 +318,7 @@ def load_spec(path: Path, *, check_root: bool = True) -> dict:
     ``check_root=False`` skips the host-dependent check whether ``root`` exists
     (CI validates specs whose project folder does not exist there)."""
     text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(text) if yaml else json.loads(text)
+    data = load_yaml(text) if yaml else json.loads(text)
     if not isinstance(data, dict):
         raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
     data = expand_spec(data, path)
@@ -445,6 +440,16 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
         return [_t("specs.done_marker_only_applies_to", where=where, v2=st.get("type"))]
     if not isinstance(st["done_marker"], bool):
         return [_t("specs.done_marker_must_be_bool", where=where, value=st["done_marker"])]
+    return []
+
+
+def _validate_helpers(st: dict, where: str) -> list[str]:
+    """`helpers`: extra script paths mounted next to `cmd` references, sandboxed shell steps only."""
+    if st.get("type") != "shell" or st.get("sandboxed") is not True:
+        return [_t("specs.helpers_only_for_sandboxed_shell", where=where, v2=st.get("type"))]
+    helpers = st["helpers"]
+    if not isinstance(helpers, list) or not all(isinstance(h, str) and h.strip() for h in helpers):
+        return [_t("specs.helpers_must_be_a", where=where, helpers=helpers)]
     return []
 
 
@@ -735,6 +740,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.result_branches_only_for_agent", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
+    if "helpers" in st:
+        errs += _validate_helpers(st, where)
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
@@ -765,7 +772,7 @@ def _validate_step_image(st: dict, where: str) -> list[str]:
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
     if not st.get("cmd"):
         return [_t("specs.shell_without_cmd", where=where)]
-    return []
+    return step_artifacts.validate_step_artifacts(st, where)
 
 
 def _validate_step_http(st: dict, where: str, spec: dict) -> list[str]:
@@ -980,6 +987,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
     errs += branchprotection.validate(spec)
+    errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
@@ -1188,6 +1196,29 @@ def load_project(name: str) -> dict | None:
         _log_identity_warnings({name: spec})
         return branches.apply_overrides({name: spec})[name]
     return None
+
+
+def spec_var_keys(project: str) -> set[str]:
+    """Top-level ``vars:`` keys of a project's spec — the names fixed when the spec loads, so a run
+    can never override them (:func:`run_var_conflict`).
+
+    Empty set for an unknown or broken project, or a spec without ``vars``."""
+    spec = load_project(project)
+    if not spec:
+        return set()
+    spec_vars = spec.get("vars")
+    return set(spec_vars) if isinstance(spec_vars, dict) else set()
+
+
+def run_var_conflict(project: str, run_vars: Mapping[str, str]) -> str | None:
+    """Name of the first run variable that is also a spec ``vars:`` key, else ``None``.
+
+    ``expand_spec`` substitutes spec vars into every loop when the spec loads, so a run var with
+    the same name would be silently ignored — callers refuse the run instead (no ``--force``)."""
+    if not run_vars:
+        return None
+    spec_vars = spec_var_keys(project)
+    return next((k for k in run_vars if k in spec_vars), None)
 
 
 def load_projects() -> dict[str, dict]:

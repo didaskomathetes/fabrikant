@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Configuration
 
 Field-level reference of the spec: [spec-reference.md](spec-reference.md) (generated from
@@ -60,9 +62,11 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
-| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
-| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
-| `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
+| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs: `inprocess` or `k8s-job` |
+| `FABRIKANT_EXECUTION` | `inprocess` | Where runs execute: `inprocess` (the server executes them) or `dispatcher` (the server only enqueues them into the run store; `fabrikant dispatch` claims and executes them) |
+| `FABRIKANT_DISPATCH_POLL_INTERVAL` | `5` | Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval) |
+| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's; a paused run's artifacts are deleted on reject/cancel and by the scheduler's periodic orphan sweep once the run is terminal |
+| `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_RUN_LOG_STORE` | `database` on Kubernetes, else `file` | Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run store); an installation setting, never a spec's |
 | `FABRIKANT_RUN_LOG_DIR` | the runs directory | Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
@@ -101,6 +105,10 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
 | `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
 | `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
+| `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
+| `FABRIKANT_MEMORY_GATEWAY_SERVER_URL` | `FABRIKANT_URL` | Memory gateway service: base URL of the fabrikant server it forwards reads to |
+| `FABRIKANT_MEMORY_GATEWAY_LISTEN` | — | Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on |
+| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) |
 
 ### Agent sandbox and egress proxy
 
@@ -119,6 +127,18 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
+| `FABRIKANT_K8S_RUN_JOB_IMAGE` | — | Kubernetes run job: image of the orchestrator container |
+| `FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT` | `default` | Kubernetes run job: ServiceAccount of the orchestrator pod |
+| `FABRIKANT_K8S_RUN_JOB_TTL_SECONDS` | `86400` | Kubernetes run job: `ttlSecondsAfterFinished` of finished Jobs |
+| `FABRIKANT_K8S_RUN_JOB_CPU_REQUEST` | `100m` | Kubernetes run job: CPU request |
+| `FABRIKANT_K8S_RUN_JOB_MEMORY_REQUEST` | `256Mi` | Kubernetes run job: memory request |
+| `FABRIKANT_K8S_RUN_JOB_CPU_LIMIT` | `1` | Kubernetes run job: CPU limit |
+| `FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT` | `1Gi` | Kubernetes run job: memory limit |
+| `FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` | — | Kubernetes run job: comma-separated Secret names for `imagePullSecrets` (references only) |
+| `FABRIKANT_K8S_RUN_JOB_SECRET_ENV` | — | Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values) |
+| `FABRIKANT_K8S_RUN_JOB_NAMESPACE` | — | Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`) |
+| `FABRIKANT_K8S_RUN_JOB_ENV` | — | Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod |
+| `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
@@ -164,11 +184,13 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
+| `FABRIKANT_RUN_REQUEST` | Serialized run request read by `fabrikant run-job` in the orchestrator container |
 | `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
 | `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
@@ -179,6 +201,14 @@ identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the ag
 credentials. If a GitHub `git fetch` or `git push` fails (no `gh` credential helper on the host), fabrikant retries
 it once with the developer token as an HTTP Basic header (`x-access-token`), passed through git's environment
 configuration: the token appears neither in the remote URL nor in the process list.
+
+## Execution mode (ADR 0102)
+
+`FABRIKANT_EXECUTION=inprocess` (the default) keeps execution in the server process. Set
+`FABRIKANT_EXECUTION=dispatcher` to make the server only enqueue run requests (manual runs, triggers,
+approved resumes and retries) as `queued` records in the run store; run `fabrikant dispatch` in a separate
+process to claim and execute them. The UI and API keep reading run state from the database, and stopping the
+server does not stop a dispatcher-executed run.
 
 ## GitLab
 
@@ -280,6 +310,9 @@ loops:
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).
 
+Duplicate mapping keys are rejected when a spec, loop template or project file is loaded: the error names the key
+and both line numbers, so a repeated loop name cannot silently drop the earlier definition (with all its steps).
+
 ## Spec sources, `vars` and loop templates (ADR 0047)
 
 **Where specs live** (first hit wins; the same `name:` in two sources is reported as an error by
@@ -294,14 +327,17 @@ Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md
 to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
 step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
-resolver leaves that spelling alone).
+resolver leaves that spelling alone). A sandboxed shell step lists companion helpers of its `cmd` scripts
+under the step key `helpers:` (extra script paths, resolved by the same rules; entries are literal, so
+substituted values never add mounts, and absolute or `..` paths are refused).
 
 **Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
 job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
 stores a version id and hashes), when the `spec_snapshots` table is removed. When a run starts, fabrikant
 stores a snapshot with the run in the run store. It holds only: the expanded spec, every `prompt_file` the
 spec references, the helper scripts a step's `cmd` names literally (`scripts/name.sh`, the same rule as the
-sandbox helper mounts — substituted values never add files, a path with `..` is never resolved) and the
+sandbox helper mounts — substituted values never add files, a path with `..` is never resolved), the explicit
+`helpers:` paths of sandboxed shell steps and the
 files the spec lists under the optional top-level key `snapshot_files` (paths relative to the spec directory,
 for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
 a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from

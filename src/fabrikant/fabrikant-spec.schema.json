@@ -181,6 +181,16 @@
     }
   },
   "$defs": {
+    "step_artifact": {
+      "type": "object",
+      "description": "One step artifact declaration: a free kind name and a workdir-relative path (no traversal, no secrets).",
+      "required": ["kind", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "description": "Free artifact kind name, e.g. coverage (matched by producer and consumer)." },
+        "path": { "type": "string", "description": "File path relative to the step workdir (must not escape it)." }
+      }
+    },
     "context_source": {
       "type": "object",
       "description": "One prompt context source (extra_context entry): exactly one of file/cmd/value (ADR 0008). Untrusted by default; trusted: true only for repo-owned files and tool output.",
@@ -316,6 +326,13 @@
           "description": "Risk tier as spec data (1 = lowest, 4 = highest); mapped to gates/approvals by a single mapping function."
         },
         "retry": { "$ref": "#/$defs/retry" },
+        "access": {
+          "description": "Access profiles of the loop (ADR 0060 §4, §4a): a list of granted profile names, or a mapping profile → granted | forbidden. Built-in profiles need no definition and are granted by default; `memory-read` lets the loop's agent sessions read project memory through the memory gateway (ADR 0095) — `memory-read: forbidden` turns that off.",
+          "oneOf": [
+            { "type": "array", "items": { "type": "string" } },
+            { "type": "object", "additionalProperties": { "type": "string", "enum": ["granted", "forbidden", "ask"] } }
+          ]
+        },
         "lane": {
           "type": "string",
           "enum": ["default", "system"],
@@ -402,7 +419,7 @@
           "x-types": ["shell"],
           "type": "string",
           "enum": ["transient", "environment", "outcome"],
-          "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only."
+          "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only. A step that hits its `timeout` keeps this class (`unknown` when none is declared); its status stays `timeout` (ADR 0101, proposed)."
         },
         "fix_round": {
           "x-types": ["shell"],
@@ -414,12 +431,30 @@
             "agent": { "type": "string", "description": "Name of the builder agent step that runs the fix session." },
             "timeout": { "$ref": "#/$defs/numeric", "description": "Fix-session timeout in seconds (integer >= 1; default: the agent step's timeout)." }
           },
-          "description": "shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. Default off (absent)."
+          "description": "shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. A timed-out gate with class `outcome` gets its fix rounds too (ADR 0101, proposed). Default off (absent)."
         },
         "done_marker": {
           "x-types": ["shell"],
           "type": "boolean",
           "description": "shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps."
+        },
+        "artifacts": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "$ref": "#/$defs/step_artifact" },
+          "description": "shell: files this step produces for later steps of the same run, stored after a successful step via the run-artifacts port with the worktree tree hash. Each entry is `{kind, path}`; kind is a free name (e.g. coverage) and path is relative to the step workdir. Never put secrets in artifacts; the port's size cap applies."
+        },
+        "inputs": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "$ref": "#/$defs/step_artifact" },
+          "description": "shell: artifacts this step needs from an earlier step, placed into the step workdir before it runs only when the stored artifact's worktree tree hash matches the current tree; otherwise the file is absent (never stale data) and the run log says why."
+        },
+        "helpers": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused."
         },
         "extra_context": {
           "x-types": ["llm", "agent", "review", "pr_review", "human_gate"],
@@ -525,6 +560,7 @@
           "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; shell, edit, web, subagent, skill and outside-workdir permissions denied)."
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
+        "memory": { "x-types": ["agent"], "type": "boolean", "description": "agent: project memory exchange of the session (ADR 0095, default true): read through the memory gateway (unless the loop sets `access: {memory-read: forbidden}`) and propose changes in `.fabrikant-session/memory/requests.json`, scanned, shared with the run as unapproved notes and filed as `memory_change` requests after the run. `false` turns both off for this step." },
         "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
         "text": { "x-types": ["report"], "type": "string", "description": "report: report text (template allowed); logged, or written with write:." },
         "write": { "x-types": ["report"], "type": "string", "description": "report: file path (inside the project root) to write the report to." },

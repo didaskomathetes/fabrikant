@@ -51,8 +51,8 @@ postgres = ["psycopg[binary]>=3.2"]
 fabrikant = "fabrikant.cli:main"
 fabrikant-mcp = "fabrikant.mcp_server:main"
 
-# PyPI long description (docs/releasing.md): PyPI renders neither Mermaid nor repo-relative links, so the
-# README is rewritten at build time. The diagram image is rendered from docs/images/architecture.mmd.
+# PyPI long description (docs/releasing.md): PyPI does not resolve repo-relative links, so the README is rewritten
+# at build time. The README has no Mermaid; its pictures are SVGs from scripts/render-readme-art.py.
 [tool.hatch.metadata.hooks.fancy-pypi-readme]
 content-type = "text/markdown"
 
@@ -60,12 +60,22 @@ content-type = "text/markdown"
 path = "README.md"
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-pattern = '(?s)```mermaid\n.*?```'
-replacement = '![fabrikant architecture](https://raw.githubusercontent.com/didaskomathetes/fabrikant/main/docs/images/architecture.png)'
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = '\]\((?!https?://|#)([^)]+)\)'
 replacement = '](https://github.com/didaskomathetes/fabrikant/blob/main/\1)'
+
+# The README's HTML (banner, highlights, screenshots): images from raw, links to the repository.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'src="(?!https?://)([^"]+)"'
+replacement = 'src="https://raw.githubusercontent.com/didaskomathetes/fabrikant/main/\1"'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'href="(?!https?://|#)([^"]+)"'
+replacement = 'href="https://github.com/didaskomathetes/fabrikant/blob/main/\1"'
+
+# GitHub alerts (`> [!IMPORTANT]`) are plain blockquotes on PyPI.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '> \[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\n'
+replacement = '> **\1**  \n'
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fabrikant"]

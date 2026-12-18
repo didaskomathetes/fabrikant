@@ -20,7 +20,8 @@ values, as long as the placeholders do not collide with `env:` keys
 
 Timeout: `timeout` (default 600 s). The command runs in its own process group
 (`procs.run_group`): on expiry the whole process tree dies, not just `sh`; afterwards
-`subprocess.TimeoutExpired` propagates (is caught by the engine).
+`subprocess.TimeoutExpired` propagates (is caught by the engine). The engine records the
+timeout with the step's declared `failure_kind` — status stays `timeout` (ADR 0101, proposed).
 
 Verdict: an output line `::fabrikant-verdict::<word>` (`runmodel.verdict_line`) reports the domain
 result of the step (e.g. `fail` of an audit, the step itself stays green). It is removed from output and
@@ -42,6 +43,8 @@ Failure class (ADR 0035): exit 126/127 → `environment`. Scripts can report the
 themselves (sysexits.h): exit 75 (EX_TEMPFAIL) → `transient`, 78 (EX_CONFIG) →
 `environment`. Other exit codes cannot be interpreted by the shell; the spec names the
 class for them via `failure_kind` (e.g. `outcome` for a test step), otherwise `unknown`.
+A step that hits its `timeout` keeps the declared class as well (default `unknown`,
+ADR 0101, proposed).
 
 Identity (ADR 0010): `github_identity: dev|reviewer` makes `gh` (and `git` with `gh` as credential helper)
 run as that role, like the agent step. Without it the step keeps the project env.
@@ -60,7 +63,7 @@ from __future__ import annotations
 import subprocess
 import uuid
 
-from .. import cancellation, hosting, pushpolicy, sandbox
+from .. import cancellation, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..excerpt import cap_output, failure_reason
@@ -79,7 +82,7 @@ from ..runmodel import (
     split_warnings,
 )
 from ..secrets import _redact, register_secret
-from ..spec_sources import resolve_script_paths, resolve_script_references
+from ..spec_sources import resolve_helper_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
@@ -202,7 +205,23 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # pick which host files the container sees.
     helpers: list[str] = []
     if sandboxed:
-        resolve_script_paths(raw_cmd, ctx.get("spec_path"), worktree_first, helpers)
+        mounts = resolve_script_references(
+            raw_cmd,
+            ctx.get("spec_path"),
+            workdir=worktree_first,
+            prefer_worktree=bool(worktree_first),
+            mounts=helpers,
+        )
+        helpers.extend(
+            path
+            for path in resolve_helper_paths(
+                step.get("helpers") or [],
+                ctx.get("spec_path"),
+                workdir=workdir,
+                prefer_worktree=bool(worktree_first) and not mounts.rewrites,
+            )
+            if path not in helpers
+        )
     try:
         identity_env = github_env(role) if role else None
     except (RuntimeError, ValueError) as e:
@@ -216,14 +235,40 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # substituted values can contain secrets/untrusted text.
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
     project, run_id = ctx.get("project"), ctx.get("run_id")
+    artifact_entries = step_artifacts.parse(step, "artifacts")
+    input_entries = step_artifacts.parse(step, "inputs")
+    if (artifact_entries or input_entries) and sandboxed and not (project and run_id):
+        emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
+    loaded: list[tuple[str, bytes]] = []
+    if input_entries and project and run_id:
+        loaded = step_artifacts.load_inputs(str(project), str(run_id), workdir, input_entries, emit)
+    stage = None
+    exec_cmd = cmd
+    if sandboxed and (loaded or artifact_entries):
+        token = uuid.uuid4().hex[:12]
+        try:
+            stage, in_pairs, out_pairs = step_artifacts.stage_sandbox_exchange(workdir, loaded, artifact_entries, token)
+        except OSError as e:
+            emit(f"  ⚠ {t('steps.shell.artifact_not_staged', error=e)}")
+            stage = None
+        else:
+            exec_cmd = step_artifacts.sandbox_command(cmd, token, in_pairs, out_pairs)
     cancel = (lambda: cancellation.requested(str(project), str(run_id))) if project and run_id else None
+    staged = None
     try:
-        p = _execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel)
+        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, cancel)
     except sandbox.SandboxError as e:
+        step_artifacts.cleanup_stage(stage)
         msg = t("steps.shell.sandbox_failed", error=e)
         emit(f"  ERROR: {msg}")
         kind = FailureKind.TRANSIENT if isinstance(e, sandbox.SandboxUnavailable) else FailureKind.ENVIRONMENT
         return failed(msg, kind, exit_code=1, output="", reason="sandbox")
+    except BaseException:
+        step_artifacts.cleanup_stage(stage)
+        raise
+    if stage is not None:
+        staged = step_artifacts.collect_sandbox_outputs(stage, artifact_entries)
+        step_artifacts.cleanup_stage(stage)
     # Secret redaction (defense in depth): stdout/stderr can contain secrets
     # (e.g. if the command echoes an env value). The step masks output/summary itself;
     # the engine additionally masks at record write (observability.redact_run_record).
@@ -262,6 +307,16 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
             exit_code=p.returncode,
             output=cap_output(out),
             command=_redact(cmd),  # the executed command, for a gate-fix prompt (ADR 0097)
+        )
+    if artifact_entries and project and run_id:
+        step_artifacts.store_outputs(
+            str(project),
+            str(run_id),
+            workdir,
+            artifact_entries,
+            emit,
+            staged=staged if sandboxed else None,
+            sandboxed=sandboxed,
         )
     res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
     return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})

@@ -170,6 +170,9 @@ _RUN_FIELDS: Mapping[str, str] = {
     "push_branch": _TEXT,
     "checkpoint_store": _TEXT,
     "checkpoint_sha": _TEXT,
+    "pause_store": _TEXT,
+    "pause_digest": _TEXT,
+    "agent_state_digest": _TEXT,
     "golden": _TEXT,
     "attempt": _INT,
     "trigger_key": _TEXT,
@@ -1047,10 +1050,25 @@ class SqlRunStore(BaseRunStore):
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.
+    @staticmethod
+    def _lock_artifact_writer(conn: Connection, run_id: str, kind: str) -> None:
+        """Serialise writers of one ``(run_id, kind)`` artifact on PostgreSQL (no-op on SQLite).
+
+        On READ COMMITTED, two transactions can both delete the old chunks and then both insert the
+        new ones, violating the primary key. The transaction-scoped advisory lock is held until
+        commit, so the second writer sees the first one's rows; SQLite's ``BEGIN IMMEDIATE`` already
+        serialises writers. A hash collision only causes harmless extra serialisation."""
+        if conn.dialect.name == "postgresql":
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:run_id), hashtext(:kind))"),
+                {"run_id": run_id, "kind": kind},
+            )
+
     def artifact_put(self, run_id: str, kind: str, chunks: Sequence[bytes]) -> None:
         """Replace the run's artifact ``kind`` with ``chunks`` (one transaction: readers see the old or the new one)."""
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
+            self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
             rows = [{"run_id": run_id, "kind": kind, "seq": seq, "data": chunk} for seq, chunk in enumerate(chunks)]
             conn.execute(insert(run_artifact_chunks), rows)
@@ -1069,7 +1087,26 @@ class SqlRunStore(BaseRunStore):
         """Delete the run's artifact ``kind`` (a missing one is no error)."""
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
+            self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
+
+    def artifact_delete_prefix(self, run_id: str, prefix: str) -> int:
+        """Delete all artifacts of ``run_id`` whose kind starts with ``prefix``; returns the number of kinds."""
+        kinds_col = run_artifact_chunks.c.kind
+        with self.write_tx() as conn:
+            kinds = list(
+                conn.execute(select(kinds_col).where(run_artifact_chunks.c.run_id == run_id).distinct()).scalars()
+            )
+            matched = [kind for kind in kinds if str(kind).startswith(prefix)]
+            for kind in matched:
+                self._lock_artifact_writer(conn, run_id, str(kind))
+            if matched:
+                conn.execute(
+                    delete(run_artifact_chunks).where(
+                        and_(run_artifact_chunks.c.run_id == run_id, kinds_col.in_(matched))
+                    )
+                )
+        return len(matched)
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
     def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:
@@ -1214,8 +1251,8 @@ class SqlRunStore(BaseRunStore):
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:
-    """Word as substring (case-insensitive) in id, loop, trigger, status, note or a step summary."""
-    cols = (runs.c.id, runs.c.loop, runs.c.trigger, runs.c.status, runs.c.note)
+    """Word as substring (case-insensitive) in id, loop, trigger, status, note, started_by or a step summary."""
+    cols = (runs.c.id, runs.c.loop, runs.c.trigger, runs.c.status, runs.c.note, runs.c.started_by)
     in_run = [func.lower(c).contains(word, autoescape=True) for c in cols]
     in_steps = exists().where(steps.c.run_id == runs.c.id, func.lower(steps.c.summary).contains(word, autoescape=True))
     return or_(*in_run, in_steps)

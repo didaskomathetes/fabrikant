@@ -141,3 +141,24 @@ def test_result_branches_rejected_on_other_step_types(step_type):
 
 def test_result_branches_allowed_on_agent_steps():
     assert specs._validate_step_common({"type": "agent", agent_step.RESULT_BRANCHES_KEY: ["main"]}, "s") == []
+
+
+def test_rejection_with_github_identity_is_not_restarted(pr_repo, monkeypatch):
+    """#595: with a GitHub identity the agent pushes and replies itself — a rejected result fails the step
+    as an `outcome` instead of restarting a session that would repeat those effects."""
+    _configure_host_exchange(monkeypatch)
+    monkeypatch.setattr(agent_step, "github_env", lambda role: {"GH_TOKEN": ""})
+    be = _CheckoutBackend(pr_repo)
+    assert agent_step._apply_github_identity(cast(AgentBackend, be), {"github_identity": "dev"}) is None
+    assert be.retry_rejected_result is False
+    res = _run(be, pr_repo)
+    assert res["status"] == "failed" and not res.get("retryable")
+    assert res["failure_kind"] == "outcome"
+    assert not (pr_repo / "fix.txt").exists()
+
+
+def test_rejection_without_github_identity_is_still_restarted(monkeypatch):
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda *a: True)
+    be = _CheckoutBackend(Path("."))
+    assert agent_step._apply_github_identity(cast(AgentBackend, be), {}) is None
+    assert be.retry_rejected_result is True

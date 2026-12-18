@@ -46,6 +46,7 @@ from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .logsetup import configure_logging
+from .memory import gateway as memory_gateway
 from .routes import Route, find_route
 from .runs import (
     reap_orphaned_runs,
@@ -335,7 +336,7 @@ ROUTES: tuple[Route, ...] = (
         "/api/runs",
         _H._runs_response,
         "Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or "
-        "`cursor`, the history search: free text (run ID, loop, trigger, status, note, step summaries; not the "
+        "`cursor`, the history search: free text (run ID, loop, trigger, status, note, who started it, step summaries; not the "
         "log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` "
         "(ADR 0034, 0035)",
         query="project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=",
@@ -652,6 +653,16 @@ ROUTES: tuple[Route, ...] = (
         "`Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile))",
         body="JSON-RPC",
         bearer=True,
+    ),
+    Route(
+        "POST",
+        memory_gateway.PATH,
+        _H._post_memory_gateway,
+        "One memory read of an agent session, made by the memory gateway (ADR 0095): "
+        "`Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset",
+        body="JSON",
+        bearer=True,
+        docs_auth="gateway credential + run token",
     ),
     Route("GET", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no server-initiated stream (stateless)", bearer=True),
     Route("DELETE", mcp_hosted.PATH, _H._mcp_not_allowed, "`405`: no MCP session (stateless)", bearer=True),

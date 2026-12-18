@@ -72,8 +72,17 @@ class ClusterUnavailable(ClusterError):
     """The API server could not be reached or the connection to it was lost (ADR 0075: ``transient``)."""
 
 
+class ClusterNotFound(ClusterError):
+    """The requested cluster object does not exist; it was deleted or never created."""
+
+
 def _api_error(operation: str, e: ApiException) -> ClusterError:
-    kind = ClusterUnavailable if e.status in UNAVAILABLE_STATUSES else ClusterError
+    if e.status in UNAVAILABLE_STATUSES:
+        kind: type[ClusterError] = ClusterUnavailable
+    elif e.status == HTTP_NOT_FOUND:
+        kind = ClusterNotFound
+    else:
+        kind = ClusterError
     return kind(t("k8s.cluster.api_error", operation=operation, status=e.status, reason=e.reason))
 
 
@@ -91,7 +100,8 @@ def cluster_client(settings: K8sSettings, temp_dir: str) -> Cluster:
         config.load_kube_config(
             context=settings.context or None, client_configuration=conf, persist_config=False, temp_file_path=temp_dir
         )
-    return Cluster(client.CoreV1Api(client.ApiClient(conf)), settings.namespace)
+    api_client = client.ApiClient(conf)
+    return Cluster(client.CoreV1Api(api_client), settings.namespace, client.BatchV1Api(api_client))
 
 
 @dataclass(frozen=True)
@@ -338,8 +348,9 @@ class Cluster:
     Every API call goes through :meth:`_mapped`, the one place an ``ApiException`` becomes a
     :class:`ClusterError` (:class:`ClusterUnavailable` for :data:`UNAVAILABLE_STATUSES`)."""
 
-    def __init__(self, api: client.CoreV1Api, namespace: str) -> None:
+    def __init__(self, api: client.CoreV1Api, namespace: str, batch: client.BatchV1Api | None = None) -> None:
         self._api = api
+        self._batch_api = batch
         self.namespace = namespace
 
     @property
@@ -410,6 +421,69 @@ class Cluster:
             ClusterError: the API refused or failed the request."""
         with self._mapped("list pods"):
             self._api.list_namespaced_pod(self.namespace, limit=1, _request_timeout=API_TIMEOUT_S)
+
+    @property
+    def batch(self) -> client.BatchV1Api:
+        """The Batch API client (Jobs); constructed from the core client when not injected."""
+        if self._batch_api is None:
+            self._batch_api = client.BatchV1Api(self._api.api_client)
+        return self._batch_api
+
+    def create_job(self, manifest: dict[str, Any]) -> Any:
+        """Create a run orchestrator Job from ``manifest``.
+
+        Raises:
+            ClusterError: the API refused it (``ClusterUnavailable``: the API server is not reachable)."""
+        with self._mapped("create job"):
+            return self.batch.create_namespaced_job(self.namespace, cast(Any, manifest), _request_timeout=API_TIMEOUT_S)
+
+    def list_jobs(self, label_selector: str) -> list[Any]:
+        """The Job objects matching ``label_selector``.
+
+        Raises:
+            ClusterError: the API refused or failed the request."""
+        with self._mapped("list jobs"):
+            response = self.batch.list_namespaced_job(
+                self.namespace, label_selector=label_selector, _request_timeout=API_TIMEOUT_S
+            )
+        return list(getattr(response, "items", None) or [])
+
+    def read_job(self, name: str) -> Any:
+        """The Job object ``name``.
+
+        Raises:
+            ClusterError: the API refused or failed the request (also: the Job does not exist)."""
+        with self._mapped("read job"):
+            return self.batch.read_namespaced_job(name, self.namespace, _request_timeout=API_TIMEOUT_S)
+
+    def delete_job(self, name: str) -> None:
+        """Delete Job ``name``; a Job that is already gone is fine."""
+        with self._mapped("delete job", tolerated=HTTP_NOT_FOUND):
+            self.batch.delete_namespaced_job(name, self.namespace, _request_timeout=API_TIMEOUT_S)
+
+    def watch_job(self, name: str, version: str, remaining: float) -> Iterator[Any]:
+        """Watch Job ``name`` from ``version``; yields the Job object of each event.
+
+        The watch ends at expiry or on HTTP 410 (resource version too old): the caller re-reads the Job.
+        """
+        w = watch.Watch()
+        window = max(1, int(min(remaining, WATCH_WINDOW_S)))
+        try:
+            with self._mapped("watch job", tolerated=HTTP_GONE):
+                for event in w.stream(
+                    self.batch.list_namespaced_job,
+                    self.namespace,
+                    field_selector=f"metadata.name={name}",
+                    resource_version=version,
+                    timeout_seconds=window,
+                    _request_timeout=window + API_TIMEOUT_S,
+                ):
+                    ev = cast(dict[str, Any], event)
+                    if ev["type"] == "DELETED":
+                        raise ClusterNotFound(t("k8s.cluster.job_gone", name=name))
+                    yield ev["object"]
+        finally:
+            w.stop()
 
     def wait_pod(
         self, name: str, decide: Callable[[Any], Any], timeout: float, clock: Callable[[], float] = time.monotonic

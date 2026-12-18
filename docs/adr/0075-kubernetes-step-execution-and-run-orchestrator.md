@@ -323,6 +323,27 @@ Points 1, 2 (for the stage 1 scope) and 5 are preconditions for the first merge 
 ADR 0057 (non-blocking launcher port, stage 3), ADR 0034 (run log in the store, multi-process, stage 2),
 ADR 0035/0036 (cancelled outcome), ADR 0054 (runtime port, image allowlist, isolation policy).
 
+## Amendment proposed (2026-12-17, #141) — run-artifacts kinds and typed errors (#655)
+
+Amendment proposed (2026-12-17, #141), pending the maintainer's decision: the run-artifacts port of ADR 0082
+(`fabrikant.runartifacts`) is extended with the two pause artifact kinds (workspace bundle and agent state),
+`exists`, and a typed `ArtifactNotFound` for a missing `get`. The existing `directory` and `database`
+adapters serve all kinds, selected by the ADR 0082 settings (`FABRIKANT_CHECKPOINT_STORE`,
+`FABRIKANT_CHECKPOINT_DIR`; per installation, never a spec's); artifacts stay capped at 64 MiB
+(`ArtifactTooLarge`), and the directory adapter writes atomically so concurrent writers to the same run
+cannot expose a partial artifact.
+
+Pause/resume wiring (#141.3) uses the same port, pending the maintainer's decision: at a gate pause the engine
+stores the worktree (a git bundle of the commits origin lacks plus a gzipped tar of the worktree files without
+`.git`) as a `workspace-bundle` and the agent state as an `agent-state` artifact; a resume with `resume_id` in a
+fresh process restores both before continuing after the gate. Storing and restoring are best effort: a failure is
+logged and the run continues (on resume, from the existing worktree if there is one).
+
+Cleanup (#141.4) uses the same port, pending the maintainer's decision: rejecting or canceling a paused run deletes
+its workspace bundle and agent state (and its step artifacts/checkpoint) and clears the pause fields on the run
+record. A periodic scheduler sweep deletes leftover pause and step artifacts of terminal runs (and checkpoints of
+non-failed terminal runs; a failed run keeps its checkpoint for the retry, ADR 0082).
+
 ## Decided by the maintainer (2026-11-30)
 
 1. Isolation: per-step opt-in locally, can be made mandatory per deployment, always on on Kubernetes.

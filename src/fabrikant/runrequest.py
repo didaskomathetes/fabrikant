@@ -1,0 +1,171 @@
+"""Serializable run request (ADR 0075 stage 3, #165).
+
+A run request carries everything an orchestrator needs to execute one run, without
+server-only scheduling state (claims, queue positions, priority): project, loop,
+trigger, run id, initial variables, retry/replay links, the attempt number and the
+reference to the spec snapshot stored with the run (ADR 0075 stage 2). The in-process
+launcher serializes every request through :meth:`RunRequest.to_json` /
+:meth:`RunRequest.from_json`, so remote substrates exercise the same representation.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from .i18n import t
+
+SCHEMA_VERSION = 1
+#: Environment variable carrying one serialized request to ``fabrikant run-job``.
+RUN_REQUEST_ENV = "FABRIKANT_RUN_REQUEST"
+_REQUIRED = ("version", "project", "loop", "trigger", "run_id", "initial_vars", "attempt")
+_FIELDS = (
+    "project",
+    "loop",
+    "trigger",
+    "run_id",
+    "initial_vars",
+    "attempt",
+    "retry_of",
+    "replay_of",
+    "spec_snapshot",
+    "note",
+    "actor",
+    "resume_id",
+    "dispatch_id",
+    "chain_key",
+    "held_scope",
+    "lease_token",
+    "record_claimed",
+)
+_ALLOWED = frozenset(("version", *_FIELDS))
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest:
+    """One run to execute; serializable with :meth:`to_json`/:meth:`from_json`."""
+
+    project: str
+    loop: str
+    trigger: str
+    run_id: str
+    initial_vars: dict[str, Any] = field(default_factory=dict)
+    attempt: int = 0
+    retry_of: str = ""
+    replay_of: str = ""
+    spec_snapshot: str = ""
+    note: str = ""
+    actor: str | None = None
+    resume_id: str | None = None
+    dispatch_id: str = ""  # unique token of one dispatch; a resume without one gets a fresh UUID
+    chain_key: str = ""
+    held_scope: str = ""
+    # Optional handoff of a run lease a dispatcher already acquired in this process. Empty for
+    # normal requests and omitted from the serialized form, so existing manifests stay unchanged.
+    lease_token: str = ""
+    # A dispatcher already claimed the queued record as `running`; a remote orchestrator
+    # (whose own lease it acquired) must replace that record rather than a `queued` one.
+    # Omitted from the serialized form when false.
+    record_claimed: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("project", "loop", "trigger", "run_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(t("runrequest.invalid_field", field=name))
+        variables = self.initial_vars
+        if not isinstance(variables, dict) or not all(isinstance(key, str) for key in variables):
+            raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
+        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
+            raise ValueError(t("runrequest.invalid_field", field="attempt"))
+        for name in (
+            "retry_of",
+            "replay_of",
+            "spec_snapshot",
+            "note",
+            "chain_key",
+            "dispatch_id",
+            "held_scope",
+            "lease_token",
+        ):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(t("runrequest.invalid_field", field=name))
+        for name in ("actor", "resume_id"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(t("runrequest.invalid_field", field=name))
+        if not isinstance(self.record_claimed, bool):
+            raise ValueError(t("runrequest.invalid_field", field="record_claimed"))
+        if self.resume_id and not self.dispatch_id:
+            object.__setattr__(self, "dispatch_id", uuid.uuid4().hex)
+        object.__setattr__(self, "initial_vars", dict(variables))
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready mapping including the schema version."""
+        data = {
+            "version": SCHEMA_VERSION,
+            "project": self.project,
+            "loop": self.loop,
+            "trigger": self.trigger,
+            "run_id": self.run_id,
+            "initial_vars": dict(self.initial_vars),
+            "attempt": self.attempt,
+            "retry_of": self.retry_of,
+            "replay_of": self.replay_of,
+            "spec_snapshot": self.spec_snapshot,
+            "note": self.note,
+            "actor": self.actor,
+            "resume_id": self.resume_id,
+            "dispatch_id": self.dispatch_id,
+            "chain_key": self.chain_key,
+            "held_scope": self.held_scope,
+        }
+        if self.lease_token:
+            data["lease_token"] = self.lease_token
+        if self.record_claimed:
+            data["record_claimed"] = True
+        return data
+
+    def to_json(self) -> str:
+        """Canonical JSON text of the request (including ``version``)."""
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def from_json(cls, raw: str) -> RunRequest:
+        """Parse and validate a serialized request; raises :class:`ValueError` on bad data."""
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError) as e:
+            raise ValueError(t("runrequest.invalid_json")) from e
+        if not isinstance(data, dict):
+            raise ValueError(t("runrequest.invalid_json"))
+        version = data.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
+            raise ValueError(t("runrequest.unsupported_version", version=version))
+        missing = [key for key in _REQUIRED if key not in data]
+        if missing:
+            raise ValueError(t("runrequest.missing_field", field=missing[0]))
+        extra = sorted(set(data) - _ALLOWED)
+        if extra:
+            raise ValueError(t("runrequest.unknown_field", field=extra[0]))
+        return cls(
+            project=data["project"],
+            loop=data["loop"],
+            trigger=data["trigger"],
+            run_id=data["run_id"],
+            initial_vars=data["initial_vars"],
+            attempt=data["attempt"],
+            retry_of=data.get("retry_of", ""),
+            replay_of=data.get("replay_of", ""),
+            spec_snapshot=data.get("spec_snapshot", ""),
+            note=data.get("note", ""),
+            actor=data.get("actor"),
+            resume_id=data.get("resume_id"),
+            dispatch_id=data.get("dispatch_id", ""),
+            chain_key=data.get("chain_key", ""),
+            held_scope=data.get("held_scope", ""),
+            lease_token=data.get("lease_token", ""),
+            record_claimed=data.get("record_claimed", False),
+        )

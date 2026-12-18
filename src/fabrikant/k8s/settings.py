@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -10,8 +11,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
+from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
-from ..sandbox import EGRESS_CHAT
+from ..runrequest import RUN_REQUEST_ENV
+from ..sandbox import EGRESS_CHAT, ENABLE_VAR, IMAGE_NAME_ENV_PREFIX, IMAGE_VAR
 
 NAMESPACE_VAR = "FABRIKANT_K8S_NAMESPACE"
 CONTEXT_VAR = "FABRIKANT_K8S_CONTEXT"
@@ -27,6 +30,21 @@ GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
 #: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
 CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
+RUN_JOB_IMAGE_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE"
+RUN_JOB_SERVICE_ACCOUNT_VAR = "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT"
+RUN_JOB_TTL_VAR = "FABRIKANT_K8S_RUN_JOB_TTL_SECONDS"
+RUN_JOB_CPU_REQUEST_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_REQUEST"
+RUN_JOB_MEMORY_REQUEST_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_REQUEST"
+RUN_JOB_CPU_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_LIMIT"
+RUN_JOB_MEMORY_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT"
+RUN_JOB_IMAGE_PULL_SECRETS_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS"
+RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"
+#: Namespace the run Jobs are created in (the run namespace, where the chart's Role lives); empty: `namespace`.
+RUN_JOB_NAMESPACE_VAR = "FABRIKANT_K8S_RUN_JOB_NAMESPACE"
+#: JSON list of `{name, value}` plain environment variables of the run Job pod (never Secret values).
+RUN_JOB_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_ENV"
+#: JSON `{secret, key}`: the Secret key mounted into the run Job pod as the database CA certificate.
+RUN_JOB_CA_VAR = "FABRIKANT_K8S_RUN_JOB_CA"
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -37,11 +55,19 @@ EXECUTION_ENV_PREFIX = "FABRIKANT_EXECUTION_ENV_"
 DEFAULT_STARTUP_TIMEOUT_S = 300  # image pull + scheduling; separate from the step timeout
 DEFAULT_MAX_SECONDS = 6 * 3600  # activeDeadlineSeconds: upper bound if nobody deletes the pod
 DEFAULT_PULL_POLICY = "IfNotPresent"
+DEFAULT_RUN_JOB_SERVICE_ACCOUNT = "default"
+DEFAULT_RUN_JOB_TTL_SECONDS = 24 * 3600
+DEFAULT_RUN_JOB_CPU_REQUEST = "100m"
+DEFAULT_RUN_JOB_MEMORY_REQUEST = "256Mi"
+DEFAULT_RUN_JOB_CPU_LIMIT = "1"
+DEFAULT_RUN_JOB_MEMORY_LIMIT = "1Gi"
 PULL_POLICIES = ("Always", "IfNotPresent", "Never")
 ISOLATION_REQUIRED = "required"
 ISOLATION_OFF = "off"
 ISOLATION_MODES = (ISOLATION_REQUIRED, ISOLATION_OFF)
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
+#: A namespace name: a DNS-1123 label (lowercase), as the Kubernetes API server requires it.
+_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 #: Egress profiles of an execution pod (``PodRequest.profile``): ``""`` (steps and agents) or
 #: :data:`~fabrikant.sandbox.EGRESS_CHAT` (the chat copilot's CLI, ADR 0078).
 PROFILES = ("", EGRESS_CHAT)
@@ -61,9 +87,34 @@ def check_profile(profile: str) -> str:
     return profile
 
 
+@dataclass(frozen=True, slots=True)
+class SecretEnvRef:
+    """Reference to one Secret key, mounted as environment variable ``name`` (never a value)."""
+
+    name: str
+    secret: str
+    key: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlainEnv:
+    """One plain environment variable of the run Job pod (a configured value, never a Secret reference)."""
+
+    name: str
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class CaCertRef:
+    """One Secret key, mounted into the run Job pod as its database CA certificate file."""
+
+    secret: str
+    key: str
+
+
 @dataclass(frozen=True)
 class K8sSettings:
-    """Where and how execution pods are created."""
+    """Where and how execution pods and run Jobs are created."""
 
     namespace: str
     context: str = ""  # kubeconfig context; empty: in-cluster config, else the current context
@@ -77,11 +128,33 @@ class K8sSettings:
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
+    # Run orchestrator Jobs (ADR 0075 stage 3): rendered from configuration, never secret values.
+    run_job_image: str = ""
+    run_job_service_account: str = DEFAULT_RUN_JOB_SERVICE_ACCOUNT
+    run_job_ttl_seconds: int = DEFAULT_RUN_JOB_TTL_SECONDS
+    run_job_cpu_request: str = DEFAULT_RUN_JOB_CPU_REQUEST
+    run_job_memory_request: str = DEFAULT_RUN_JOB_MEMORY_REQUEST
+    run_job_cpu_limit: str = DEFAULT_RUN_JOB_CPU_LIMIT
+    run_job_memory_limit: str = DEFAULT_RUN_JOB_MEMORY_LIMIT
+    run_job_image_pull_secrets: tuple[str, ...] = ()
+    run_job_secret_env: tuple[SecretEnvRef, ...] = ()
+    #: Namespace the run Jobs are created in (the run namespace, where the chart's Role lives); empty:
+    #: :attr:`namespace` (ADR 0075 §4: the orchestrator Job gets its Secrets in its own namespace).
+    run_job_namespace: str = ""
+    #: Plain environment variables of the run Job pod (the database TLS settings, for example).
+    run_job_env: tuple[PlainEnv, ...] = ()
+    #: Secret key mounted into the run Job pod as the database CA certificate; ``None``: system CAs.
+    run_job_ca: CaCertRef | None = None
 
     @property
     def isolated(self) -> bool:
         """Network isolation is required: every pod runs the gate and uses the egress proxy."""
         return self.isolation == ISOLATION_REQUIRED
+
+    @property
+    def run_jobs_namespace(self) -> str:
+        """The namespace the run Jobs are created in: :attr:`run_job_namespace`, else :attr:`namespace`."""
+        return self.run_job_namespace or self.namespace
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> K8sSettings:
@@ -110,9 +183,30 @@ class K8sSettings:
         chat_proxy_url = env.get(CHAT_PROXY_URL_VAR, "").strip()
         if chat_proxy_url:
             proxy_address(chat_proxy_url, CHAT_PROXY_URL_VAR)
+        pull_secrets = tuple(
+            item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
+        )
+        secret_env = _secret_env_refs(env.get(RUN_JOB_SECRET_ENV_VAR, "").strip())
+        run_job_namespace = env.get(RUN_JOB_NAMESPACE_VAR, "").strip()
+        if run_job_namespace and not _NAMESPACE_RE.match(run_job_namespace):
+            raise SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_NAMESPACE_VAR, value=run_job_namespace))
+        run_job_env = _plain_env(env.get(RUN_JOB_ENV_VAR, "").strip())
+        run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
+            run_job_image=env.get(RUN_JOB_IMAGE_VAR, "").strip(),
+            run_job_service_account=env.get(RUN_JOB_SERVICE_ACCOUNT_VAR, "").strip() or DEFAULT_RUN_JOB_SERVICE_ACCOUNT,
+            run_job_ttl_seconds=_non_negative_int(env, RUN_JOB_TTL_VAR, DEFAULT_RUN_JOB_TTL_SECONDS),
+            run_job_cpu_request=env.get(RUN_JOB_CPU_REQUEST_VAR, "").strip() or DEFAULT_RUN_JOB_CPU_REQUEST,
+            run_job_memory_request=env.get(RUN_JOB_MEMORY_REQUEST_VAR, "").strip() or DEFAULT_RUN_JOB_MEMORY_REQUEST,
+            run_job_cpu_limit=env.get(RUN_JOB_CPU_LIMIT_VAR, "").strip() or DEFAULT_RUN_JOB_CPU_LIMIT,
+            run_job_memory_limit=env.get(RUN_JOB_MEMORY_LIMIT_VAR, "").strip() or DEFAULT_RUN_JOB_MEMORY_LIMIT,
+            run_job_image_pull_secrets=pull_secrets,
+            run_job_secret_env=secret_env,
+            run_job_namespace=run_job_namespace,
+            run_job_env=run_job_env,
+            run_job_ca=run_job_ca,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             proxy_url=proxy_url,
@@ -165,6 +259,14 @@ def _with_ip(url: str) -> str:
 
 
 def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
+    return _int_setting(env, var, default, minimum=1)
+
+
+def _non_negative_int(env: Mapping[str, str], var: str, default: int) -> int:
+    return _int_setting(env, var, default, minimum=0)
+
+
+def _int_setting(env: Mapping[str, str], var: str, default: int, *, minimum: int) -> int:
     raw = env.get(var, "").strip()
     if not raw:
         return default
@@ -172,15 +274,98 @@ def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
         value = int(raw)
     except ValueError:
         raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw)) from None
-    if value <= 0:
+    if value < minimum:
         raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw))
     return value
+
+
+def _secret_env_refs(raw: str) -> tuple[SecretEnvRef, ...]:
+    """Parse ``RUN_JOB_SECRET_ENV_VAR``: JSON list of ``{name, secret, key}`` references."""
+    if not raw:
+        return ()
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_SECRET_ENV_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, list):
+        raise invalid
+    refs: list[SecretEnvRef] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict) or set(item) != {"name", "secret", "key"}:
+            raise invalid
+        values = (item["name"], item["secret"], item["key"])
+        if not all(isinstance(value, str) and value for value in values):
+            raise invalid
+        name = item["name"]
+        if name == RUN_REQUEST_ENV or name in seen:
+            raise invalid
+        seen.add(name)
+        refs.append(SecretEnvRef(*values))
+    return tuple(refs)
+
+
+def _plain_env(raw: str) -> tuple[PlainEnv, ...]:
+    """Parse ``RUN_JOB_ENV_VAR``: JSON list of ``{name, value}`` plain environment variables."""
+    if not raw:
+        return ()
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_ENV_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, list):
+        raise invalid
+    envs: list[PlainEnv] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict) or set(item) != {"name", "value"}:
+            raise invalid
+        name, value = item["name"], item["value"]
+        if not isinstance(name, str) or not name or not isinstance(value, str):
+            raise invalid
+        if name == RUN_REQUEST_ENV or name in seen:
+            raise invalid
+        seen.add(name)
+        envs.append(PlainEnv(name, value))
+    return tuple(envs)
+
+
+def _ca_cert_ref(raw: str) -> CaCertRef | None:
+    """Parse ``RUN_JOB_CA_VAR``: JSON ``{secret, key}`` of the CA certificate Secret; empty: ``None``."""
+    if not raw:
+        return None
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_CA_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, dict) or set(data) != {"secret", "key"}:
+        raise invalid
+    if not all(isinstance(value, str) and value for value in data.values()):
+        raise invalid
+    return CaCertRef(data["secret"], data["key"])
 
 
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     """The host variables the client process needs: cluster access and the ``FABRIKANT_K8S_*`` settings."""
     host = os.environ if host is None else host
     return {k: v for k, v in host.items() if k in CLIENT_ENV_NAMES or k.startswith(SETTINGS_PREFIX)}
+
+
+def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of the run Job pod: the client's variables plus the sandbox selection of the runs
+    (:data:`~fabrikant.sandbox.ENABLE_VAR`, :data:`~fabrikant.execution.registry.RUNTIME_VAR`, the execution
+    image and its name references): the orchestrator starts the run's executions like the server does."""
+    host = os.environ if host is None else host
+    env = client_env(host)
+    for name in (ENABLE_VAR, RUNTIME_VAR, IMAGE_VAR):
+        value = host.get(name, "").strip()
+        if value:
+            env[name] = value
+    env.update({k: v for k, v in host.items() if k.startswith(IMAGE_NAME_ENV_PREFIX)})
+    return env
 
 
 @dataclass(frozen=True)

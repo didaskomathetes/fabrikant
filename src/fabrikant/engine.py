@@ -63,12 +63,15 @@ from .engine_checkpoint import (
     _drop_checkpoint,
     _drop_run_checkpoint,
     _drop_source_checkpoint,
+    _drop_step_artifacts,
     _end_checkpoint,
     _finish_workdir,
     _merge_agent_state,
     _produces_changes,
     _recover_checkpoint,
+    _restore_pause_artifacts,
     _save_checkpoint,
+    _save_pause_artifacts,
     _stale_line,
     cleanup_rejected_run,
     end_rejected_gate,
@@ -125,7 +128,16 @@ from .engine_worker import (
     start_run,
 )
 from .excerpt import cap_output, failure_excerpt
-from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
+from .failures import (
+    Failure,
+    FailureKind,
+    SetupError,
+    classify_exception,
+    failed,
+    from_result,
+    parse_kind,
+    run_failure,
+)
 from .gitops import (
     WorktreeLease,
     _worktree_sync_check,
@@ -136,8 +148,10 @@ from .gitops import (
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
+from .memory import gateway as memory_gateway
+from .memory import run_proposals as memory_proposals
 from .observability import Level
-from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
+from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     claim_run,
     get_run,
@@ -149,7 +163,7 @@ from .runs import (
     uses_worktree,
 )
 from .runstore import STORE, PreconditionError, RunStoreError
-from .secrets import _runtime_secrets
+from .secrets import _redact, _runtime_secrets
 from .sessionlog import SessionLog
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
@@ -179,6 +193,31 @@ from .steps.agent import _step_agent_backend
 from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
 
+# Thread-local depth of the launcher runner: the public run_loop routes through the
+# launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
+# the core body, which this guard recognises instead of starting another request.
+_launcher_runner_state = threading.local()
+
+
+def _enter_launcher_runner() -> None:
+    """Mark the current thread as executing a launcher request's core run."""
+    _launcher_runner_state.depth = getattr(_launcher_runner_state, "depth", 0) + 1
+
+
+def _leave_launcher_runner() -> None:
+    """Undo :func:`_enter_launcher_runner`."""
+    _launcher_runner_state.depth = max(0, getattr(_launcher_runner_state, "depth", 0) - 1)
+
+
+def _take_launcher_runner() -> bool:
+    """Consume one pending runner re-entry marker of the current thread."""
+    depth = getattr(_launcher_runner_state, "depth", 0)
+    if depth <= 0:
+        return False
+    _launcher_runner_state.depth = depth - 1
+    return True
+
+
 __all__ = [
     "STEP_RESULT_FIELDS",
     "STEP_SKIPPED",
@@ -198,6 +237,7 @@ __all__ = [
     "_drop_checkpoint",
     "_drop_run_checkpoint",
     "_drop_source_checkpoint",
+    "_drop_step_artifacts",
     "_emit_approval",
     "_end_checkpoint",
     "_execute_step",
@@ -229,6 +269,7 @@ __all__ = [
     "_queued_guard",
     "_queued_triggers",
     "_recover_checkpoint",
+    "_restore_pause_artifacts",
     "_restart_cron_claimed",
     "_restart_cron_gates",
     "_run_callback",
@@ -238,6 +279,7 @@ __all__ = [
     "_run_steps",
     "_safe_run",
     "_save_checkpoint",
+    "_save_pause_artifacts",
     "_slack_claimed_callback",
     "_stale_line",
     "_start_block_reason",
@@ -319,6 +361,8 @@ class _Run:
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
     checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
     checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
+    agent_sessions: list[str] = field(default_factory=list)  # agent session ids across a pause (ADR 0075, #141)
+    restored_checkpoints: dict[str, str] = field(default_factory=dict)  # checkpoint ctx vars restored on resume
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -462,8 +506,14 @@ def _init_record(
     replay_of: str = "",
     initial_vars: dict | None = None,
     spec_snapshot: dict | None = None,
+    record_claimed: bool = False,
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
+
+    ``record_claimed``: the dispatcher already moved the queued record to ``running`` (and
+    either handed its run lease to this process via the request's lease token or marked the
+    request as claimed for a remote orchestrator), so the fresh record write is expected to
+    replace exactly that claimed ``running`` record.
 
     ``attempt``/``retry_of``/``trigger_key`` (ADR 0036) are set only on new
     records; a resume already carries the values of the original run.
@@ -475,11 +525,15 @@ def _init_record(
     ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
     record in the same store transaction, so the run never exists as ``running`` without it."""
     start_i = 0
+    expected_status = RunStatus.NEEDS_APPROVAL
     if resume_id:
         record = get_run(resume_id, project_name)
         if not record:
             raise RuntimeError(_t("engine.resume_run_not_found", resume_id=resume_id))
-        if record["status"] != "needs_approval":
+        if record_claimed and record["status"] == RunStatus.RUNNING.value:
+            # Dispatcher handoff: it already moved the approved resume to `running` and holds the lease.
+            expected_status = RunStatus.RUNNING
+        elif record["status"] != "needs_approval":
             raise RuntimeError(_t("engine.resume_run_is_not_needs", v1=record["id"], v2=record["status"]))
         run_id = record["id"]
         record.setdefault("started_by", None)
@@ -487,6 +541,8 @@ def _init_record(
         record.setdefault("rejected_by", None)
         record["status"] = "running"
         record["resumed"] = True
+        # The queued-approval marker belonged to this resume only; `approved_by` stays as audit.
+        record.pop("approval_queued", None)
         start_i = _resume_point(record["steps"])
         if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
@@ -536,9 +592,15 @@ def _init_record(
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
     # wins, a concurrent reject rules it out).
     if resume_id:
-        STORE.write(project_name, run_id, record, expect=RunStatus.NEEDS_APPROVAL)
+        STORE.write(project_name, run_id, record, expect=expected_status)
+    elif record_claimed:
+        # Dispatcher handoff: it acquired the run lease and claimed the queued record
+        # (`queued → running`); this process runs under that lease and completes the record.
+        STORE.write(project_name, run_id, record, expect=RunStatus.RUNNING, spec_snapshot=spec_snapshot)
     else:
-        STORE.write(project_name, run_id, record, allow_missing=True, spec_snapshot=spec_snapshot)
+        STORE.write(
+            project_name, run_id, record, allow_missing=True, expect=RunStatus.QUEUED, spec_snapshot=spec_snapshot
+        )
     return record, run_id, start_i
 
 
@@ -574,7 +636,6 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 recovered = _recover_checkpoint(rn, loop_name, initial_vars)
                 if recovered is not None:
                     _save_checkpoint(rn)  # this run holds the recovered work now; the source's is deleted
-            rn.state_snapshot = agent_state.seed(rn.project, base)
     else:
         # ADR 0020: no worktree → empty run workdir, no project lock.
         base = config.SCRATCH_DIR / rn.run_id
@@ -585,6 +646,11 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 rn.log.event("warning", data={"message": cleanup_error})
         base.mkdir(parents=True, exist_ok=True)
         rn.base = base
+    if resume:
+        # A paused run's worktree (or scratch workdir) is restored before continuing after the gate (ADR 0075).
+        _restore_pause_artifacts(rn)
+    if rn.worktree and spec.get("repo"):
+        rn.state_snapshot = agent_state.seed(rn.project, base)
     # Resume: run variables from the record as base (stateless — the
     # in-memory ctx from before the pause is gone). Freshly derived values
     # (base keys, env, workdir, branch, head) deliberately win over it.
@@ -631,6 +697,10 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
             }
         )
+    if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
+        # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the
+        # record (engine-only), consumed by the next git step like a freshly recovered checkpoint.
+        ctx.update(restored_checkpoints)
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
     if recovered is not None:
@@ -696,6 +766,69 @@ def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -
         rn.emit("  " + "\n  ".join(failure_excerpt(out).render().splitlines()))
 
 
+def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired, ctx: Mapping[str, object]) -> dict:
+    """Failed step result of a step that hit its ``timeout`` (ADR 0101, proposed).
+
+    The class is the step's declared ``failure_kind`` (``unknown`` when none is declared, ADR 0035) —
+    a timeout does not invent a class of its own. The output read before the kill and the executed
+    command go with it, redacted like a normal shell failure's output and command: a gate-fix round
+    (ADR 0097) needs both for its prompt."""
+    summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
+    partial = _as_text(exc.output).rstrip()
+    stderr = _as_text(exc.stderr).strip()
+    if stderr:
+        partial += ("\n" if partial else "") + "[stderr]\n" + _as_text(exc.stderr).rstrip()
+    return failed(
+        summary,
+        parse_kind(step.get("failure_kind")),
+        status="timeout",
+        output=cap_output(_redact(partial)),
+        command=_redact(_executed_cmd(exc, step, ctx)),
+    )
+
+
+def _executed_cmd(exc: subprocess.TimeoutExpired, step: dict, ctx: Mapping[str, object]) -> str:
+    """The command a timed-out step actually executed (gate-fix prompt, ADR 0097).
+
+    The host runtime runs the command as `sh -c <cmd>`, so the exception's argv carries the executed
+    command (script rewrites included). Any other runtime runs a container client whose argv holds
+    env values, never the shell command — there the substituted template stands in, like the command
+    of a normal shell failure."""
+    argv = exc.cmd
+    if isinstance(argv, (list, tuple)) and len(argv) >= 3 and tuple(argv[:2]) == ("sh", "-c"):
+        return str(argv[2])
+    return _substitute(str(step.get("cmd") or ""), ctx)
+
+
+def _as_text(value: object) -> str:
+    """``TimeoutExpired`` output arrives as bytes from ``communicate``; everything else as text."""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return str(value or "")
+
+
+def _step_canceled(
+    rn: _Run, sname: str, step_type: str, step_record: dict, exc: cancellation.RunCanceled, t0: float
+) -> str:
+    """Book a step canceled mid-execution (ADR 0098): the partial output at the cancel point
+    (ADR 0081) stays in the record and the run log. Returns the ``canceled`` outcome — the run
+    ends canceled, never retried."""
+    partial = (exc.output or "").rstrip()
+    if exc.stderr and exc.stderr.strip():
+        partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
+    step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
+    # A cancel is no failure (ADR 0098): a step canceled after a recorded failure (gate-fix round,
+    # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
+    step_record.pop("failure_kind", None)
+    step_record.pop("retry_after", None)
+    if partial:
+        step_record["output"] = cap_output(partial)
+        rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
+    rn.log.event("step_done", step_name=sname, step_type=step_type, status="canceled")
+    rn.emit(_t("engine.step_canceled", sname=sname))
+    return "canceled"
+
+
 def _execute_step(rn: _Run, step: dict, i: int) -> str:
     """Execute a step and update record/log/emit.
 
@@ -721,6 +854,9 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         eff = effective_step(rn.spec, eff)
         res = _dispatch_step(rn.ctx, eff, rn.emit)
         dur = round(time.time() - t0, 2)
+        agent_session = res.get("agent_session")
+        if agent_session and str(agent_session) not in rn.agent_sessions:
+            rn.agent_sessions.append(str(agent_session))
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).
         if res.get("needs_approval"):
@@ -747,22 +883,29 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             return "fail"
         return "done" if res.get("done") else "pass"
     except cancellation.RunCanceled as exc:
-        partial = (exc.output or "").rstrip()
-        if exc.stderr and exc.stderr.strip():
-            partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
-        step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
-        if partial:
-            # Partial output at the cancel point (ADR 0081) stays in the record and the run log.
-            step_record["output"] = cap_output(partial)
-            rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
-        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="canceled")
-        rn.emit(_t("engine.step_canceled", sname=sname))
-        return "canceled"
-    except subprocess.TimeoutExpired:
-        step_record.update(status="timeout", duration_s=round(time.time() - t0, 2), **Failure().fields())
-        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout")
-        rn.emit(f"✖ {sname} timed out after {step.get('timeout', '?')}s", Level.WARNING)
-        return "timeout"
+        return _step_canceled(rn, sname, step["type"], step_record, exc, t0)
+    except subprocess.TimeoutExpired as exc:
+        # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
+        dur = round(time.time() - t0, 2)
+        res = _timeout_failure_result(step, sname, exc, rn.ctx)
+        step_record.update(
+            status="timeout",
+            duration_s=dur,
+            summary=res["summary"],
+            output=res["output"],
+            **Failure(parse_kind(step.get("failure_kind"))).fields(),
+        )
+        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout", duration_s=dur)
+        rn.emit(res["summary"], Level.WARNING)
+        # An `outcome` gate that opts into `fix_round` gets its fix rounds like any other outcome
+        # failure (ADR 0097, ADR 0101 proposed); the record above stays the gate's own.
+        try:
+            fixed = _gate_fix_rounds(rn, eff, step_record, res, dur, recorded=True)
+        except cancellation.RunCanceled as cancel_exc:
+            # A cancel during the fix rounds (ADR 0098) must still end the run as `canceled`:
+            # this call sits inside the timeout branch, the sibling `except` above cannot catch it.
+            return _step_canceled(rn, sname, step["type"], step_record, cancel_exc, t0)
+        return "timeout" if fixed is None else fixed
     except Exception as e:
         step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
         step_record.update(classify_exception(e).fields())
@@ -962,18 +1105,22 @@ def _grant_earlier_rejection(rn: _Run) -> None:
     rn.emit(_t("engine.gate_rejection_received", id=req.id, by=req.decided_by or "-"))
 
 
-def _gate_fix_rounds(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> str | None:
+def _gate_fix_rounds(
+    rn: _Run, step: dict, step_record: dict, res: dict, dur: float, recorded: bool = False
+) -> str | None:
     """Engine-driven gate-fix rounds (ADR 0097) for a failed gate that opts in; None if not applicable.
 
     The gate's own record keeps its original failure (output never overwritten); each fix session
     and gate re-run becomes an extra visible record (:mod:`fabrikant.steprecords`). Returns the
-    step outcome: ``pass``/``done`` if a re-run went green, else ``fail``."""
+    step outcome: ``pass``/``done`` if a re-run went green, else ``fail``. ``recorded``: the failing
+    result is already in the record (a timed-out gate, ADR 0101 proposed) — skip re-recording it."""
     if res.get("ok", True) or gate_fix.parse_fix_round(step) is None or not gate_fix.applies(res):
         return None
     for extra in STEP_RESULT_FIELDS:
         if extra in res:
             step_record[extra] = res[extra]
-    _step_fail(rn, step, step_record, res, dur)
+    if not recorded:
+        _step_fail(rn, step, step_record, res, dur)
 
     def start(name: str, step_type: str) -> None:
         rn.emit(f"▶ {name} [{step_type}]")
@@ -992,12 +1139,20 @@ def _gate_fix_rounds(rn: _Run, step: dict, step_record: dict, res: dict, dur: fl
         )
         rn.emit(f"{'✔' if extra.status == StepStatus.PASS else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
 
+    def rerun(gate_step: dict) -> dict:
+        try:
+            return _dispatch_step(rn.ctx, gate_step, rn.emit)
+        except subprocess.TimeoutExpired as exc:
+            # A re-run that hangs again fails with its declared kind (ADR 0101 proposed),
+            # like the gate's own timeout — the rounds continue with that result.
+            return _timeout_failure_result(gate_step, str(gate_step.get("name") or ""), exc, rn.ctx)
+
     hooks = gate_fix.RoundHooks(
         start=start,
         run_fix=lambda agent_step, prompt: _run_fix_session(
             rn.ctx, effective_step(rn.spec, agent_step), prompt, rn.emit
         ),
-        rerun=lambda gate_step: _dispatch_step(rn.ctx, gate_step, rn.emit),
+        rerun=rerun,
         record=record,
     )
     final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
@@ -1143,6 +1298,33 @@ def _abort_unwritten(rn: _Run, cause: RunStoreError) -> None:
         rn.emit(_t("engine.run_record_not_written", e=e))
 
 
+def _file_memory_proposals(rn: _Run) -> None:
+    """After the run: file its agents' memory proposals as ``memory_change`` requests (ADR 0095), as the synthetic
+    step ``memory-proposals`` — deterministic, never an agent. A replay or golden eval files nothing; a failure here
+    is recorded on the step and never changes the run's outcome."""
+    if rn.record.get("replay_of"):
+        return
+    try:
+        outcome = memory_proposals.file_run_proposals(rn.project, rn.run_id, rn.emit)
+    except Exception as e:  # noqa: BLE001 — the run is over; its outcome stands
+        rn.emit(_t("memory_runtime.filing_failed", error=e), Level.WARNING)
+        summary, lines = _t("memory_runtime.filing_failed", error=e), []
+    else:
+        if not outcome.any:
+            return
+        summary = _t("memory_runtime.filing_summary", filed=len(outcome.filed), refused=len(outcome.refused))
+        lines = [*outcome.filed, *outcome.refused]
+    rn.record["steps"].append(
+        {
+            "name": memory_proposals.FILING_STEP,
+            "type": memory_proposals.FILING_STEP_TYPE,
+            "status": StepStatus.PASS.value,
+            "summary": summary,
+            "output": "\n".join(lines),
+        }
+    )
+
+
 def _classify_run(rn: _Run) -> None:
     """Failure class of the failed run into the record (ADR 0035): abort outside the steps,
     otherwise aborting or first failed step. Successful runs get no field."""
@@ -1180,6 +1362,8 @@ def run_loop(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    lease_token: str = "",
+    record_claimed: bool = False,
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -1197,7 +1381,34 @@ def run_loop(
     chain_key: key of the retry chain whose claim the attempt holds; ""
     = compute from spec + trigger.
     replay_of: run id of the original if this is a replay (ADR 0061);
-    "" = no replay."""
+    "" = no replay.
+    lease_token: token of a run lease a dispatcher already acquired in this process
+    (handoff: this run adopts that lease instead of releasing it itself).
+    record_claimed: the dispatcher already moved the queued record to ``running`` (also
+    true for a remote orchestrator that acquired its own lease).
+
+    Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
+    the in-process runner re-enters the core body below."""
+    if not _take_launcher_runner():
+        from .engine_worker import run_request
+
+        return run_request(
+            project_name,
+            loop_name,
+            trigger=trigger,
+            note=note,
+            resume_id=resume_id,
+            initial_vars=initial_vars,
+            run_id=run_id,
+            held_scope=held_scope,
+            actor=actor,
+            attempt=attempt,
+            retry_of=retry_of,
+            chain_key=chain_key,
+            replay_of=replay_of,
+            lease_token=lease_token,
+            record_claimed=record_claimed,
+        )
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
     # there. A resume runs the snapshot stored at start, never the meanwhile-changed spec (issue #67);
@@ -1240,7 +1451,7 @@ def run_loop(
     with (
         project_github(spec),  # GitHub identities
         hosting.spec_context(spec),  # hosting provider (ADR 0062)
-        run_lease.held(project_name, run_id),
+        run_lease.held(project_name, run_id, lease_token=lease_token) as lease,
     ):
         return _run_loop(
             spec,
@@ -1261,6 +1472,7 @@ def run_loop(
             chain_key,
             replay_of,
             snapshot=snapshot,
+            record_claimed=lease.adopted or record_claimed,
         )
 
 
@@ -1282,6 +1494,7 @@ def _run_loop(
     chain_key: str = "",
     replay_of: str = "",
     snapshot: dict | None = None,
+    record_claimed: bool = False,
 ) -> dict:
     """Body of :func:`run_loop` with an already resolved spec snapshot (``snapshot``: the per-run spec
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
@@ -1298,6 +1511,7 @@ def _run_loop(
                 and existing.get("status")
                 in (
                     RunStatus.QUEUED.value,
+                    RunStatus.RUNNING.value,
                     RunStatus.NEEDS_APPROVAL.value,
                 )
             ):
@@ -1319,6 +1533,7 @@ def _run_loop(
         replay_of,
         initial_vars,
         spec_snapshot=snapshot,
+        record_claimed=record_claimed,
     )
     if not resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
@@ -1364,6 +1579,7 @@ def _run_loop(
                 launcher=launcher,
             ),
             pushtarget.run_context(target),
+            memory_gateway.loop_policy(loop),
         ):
             paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
@@ -1377,11 +1593,15 @@ def _run_loop(
         emit(_t("engine.run_aborted", e=e), Level.ERROR)
         emit(traceback.format_exc(limit=3), Level.ERROR)
 
+    _file_memory_proposals(rn)
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
     # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
-    _end_checkpoint(rn, str(record["status"]))
+    status = str(record["status"])
+    _end_checkpoint(rn, status)
+    if status in TERMINAL_RUN_STATUSES:
+        _drop_step_artifacts(rn.project, rn.run_id, rn.emit)
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)

@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Contribute](README.md#-contribute)</sub>
+
 # CI
 
 Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,

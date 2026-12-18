@@ -9,6 +9,7 @@ via `monkeypatch.setattr(fabrikant.config, "RUNS_DIR", …)`.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import threading
@@ -408,6 +409,53 @@ def configured_launcher() -> str:
     return os.environ.get(LAUNCHER_ENV, "").strip() or DEFAULT_LAUNCHER
 
 
+EXECUTION_ENV = "FABRIKANT_EXECUTION"
+EXECUTION_INPROCESS = "inprocess"  # server executes runs in its own process (default, unchanged)
+EXECUTION_DISPATCHER = "dispatcher"  # server only enqueues runs; `fabrikant dispatch` executes them
+DEFAULT_EXECUTION = EXECUTION_INPROCESS
+EXECUTION_MODES = frozenset({EXECUTION_INPROCESS, EXECUTION_DISPATCHER})
+
+
+def configured_execution(environ: Mapping[str, str] | None = None) -> str:
+    """Where runs execute (FABRIKANT_EXECUTION, default :data:`DEFAULT_EXECUTION`).
+
+    ``inprocess``: the server executes runs itself (unchanged behaviour). ``dispatcher``: the server only
+    enqueues run requests into the run store; a separate ``fabrikant dispatch`` process claims and executes them.
+    Empty/unset counts as the default; any other value raises :class:`ValueError`."""
+    raw = (os.environ if environ is None else environ).get(EXECUTION_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_EXECUTION
+    if raw not in EXECUTION_MODES:
+        raise ValueError(t("config.execution_invalid", env=EXECUTION_ENV, value=raw))
+    return raw
+
+
+def execution_is_dispatcher() -> bool:
+    """True when the server only enqueues runs and a dispatcher process executes them."""
+    return configured_execution() == EXECUTION_DISPATCHER
+
+
+DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
+DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
+
+
+def configured_dispatch_poll_interval(environ: Mapping[str, str] | None = None) -> float:
+    """Poll interval in seconds of ``fabrikant dispatch`` (FABRIKANT_DISPATCH_POLL_INTERVAL).
+
+    Empty/unset → :data:`DEFAULT_DISPATCH_POLL_INTERVAL_S`. Anything but a finite positive number raises
+    :class:`ValueError` instead of spinning or silently falling back."""
+    raw = (os.environ if environ is None else environ).get(DISPATCH_POLL_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_DISPATCH_POLL_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(t("config.dispatch_poll_interval_invalid", env=DISPATCH_POLL_INTERVAL_ENV, value=raw))
+    return value
+
+
 # Variables that bind a run to an issue/PR (dedup: one active run per loop + reference).
 DEDUPE_VARS = ("issue_number", "pr_number")
 
@@ -554,18 +602,33 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "own queue, never in the worker pool",
         "`2`",
     ),
-    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs: `inprocess` or `k8s-job`", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_EXECUTION",
+        _R,
+        "Where runs execute: `inprocess` (the server executes them) or `dispatcher` (the server only enqueues "
+        "them into the run store; `fabrikant dispatch` claims and executes them)",
+        "`inprocess`",
+    ),
+    EnvVar(
+        "FABRIKANT_DISPATCH_POLL_INTERVAL",
+        _R,
+        "Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval)",
+        "`5`",
+    ),
     EnvVar(
         "FABRIKANT_CHECKPOINT_STORE",
         _R,
-        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
-        "(chunks in the run store); an installation setting, never a spec's",
+        "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
+        "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
+        "setting, never a spec's; a paused run's artifacts are deleted on reject/cancel and by the scheduler's "
+        "periodic orphan sweep once the run is terminal",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(
         "FABRIKANT_CHECKPOINT_DIR",
         _R,
-        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
     EnvVar(
@@ -661,6 +724,30 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
         "network; needs authentication",
     ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_TOKEN",
+        _L,
+        "Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent "
+        "session; unset: agents cannot read memory during a run",
+        secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_SERVER_URL",
+        _L,
+        "Memory gateway service: base URL of the fabrikant server it forwards reads to",
+        "`FABRIKANT_URL`",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_LISTEN",
+        _L,
+        "Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_URL",
+        _L,
+        "Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token "
+        "(#632)",
+    ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
         "FABRIKANT_SANDBOX_RUNTIME",
@@ -721,6 +808,55 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
+    EnvVar("FABRIKANT_K8S_RUN_JOB_IMAGE", _X, "Kubernetes run job: image of the orchestrator container"),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT",
+        _X,
+        "Kubernetes run job: ServiceAccount of the orchestrator pod",
+        "`default`",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_TTL_SECONDS",
+        _X,
+        "Kubernetes run job: `ttlSecondsAfterFinished` of finished Jobs",
+        "`86400`",
+    ),
+    EnvVar("FABRIKANT_K8S_RUN_JOB_CPU_REQUEST", _X, "Kubernetes run job: CPU request", "`100m`"),
+    EnvVar("FABRIKANT_K8S_RUN_JOB_MEMORY_REQUEST", _X, "Kubernetes run job: memory request", "`256Mi`"),
+    EnvVar("FABRIKANT_K8S_RUN_JOB_CPU_LIMIT", _X, "Kubernetes run job: CPU limit", "`1`"),
+    EnvVar("FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT", _X, "Kubernetes run job: memory limit", "`1Gi`"),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS",
+        _X,
+        "Kubernetes run job: comma-separated Secret names for `imagePullSecrets` (references only)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
+        _X,
+        "Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+        _X,
+        "Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_ENV",
+        _X,
+        "Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_CA",
+        _X,
+        "Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database "
+        "CA certificate",
+    ),
+    EnvVar(
+        "FABRIKANT_RUN_REQUEST",
+        _X,
+        "Serialized run request read by `fabrikant run-job` in the orchestrator container",
+        internal=True,
+    ),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
     EnvVar(
         "FABRIKANT_SANDBOX_IMAGE_<NAME>",
@@ -829,6 +965,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _H,
         "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
         "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GH_WRAPPER_ACTIVE",
+        _H,
+        "Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127",
         internal=True,
     ),
     EnvVar(

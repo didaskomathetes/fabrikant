@@ -26,6 +26,8 @@ from ..failures import (
 )
 from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
+from ..memory import gateway as memory_gateway
+from ..memory import run_proposals as memory_proposals
 from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
 from ..spec_sources import resolve_relative
@@ -82,6 +84,26 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     if missing := unresolved_issue_vars_failure(prompt, ctx, step):
         return missing
     prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
+    workdir = step_workdir(ctx, step)
+    with_memory = _memory_offered(ctx, step)
+    if with_memory:
+        prompt += memory_proposals.prepare(workdir)
+    with memory_gateway.session(str(ctx.get("run_id") or "") if with_memory else ""):
+        res = _run_agent(ctx, step, emit, prompt)
+    if with_memory:
+        memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
+    return res
+
+
+def _memory_offered(ctx: dict, step: dict) -> bool:
+    """Whether the session takes part in the memory exchange (ADR 0095): on unless the step says ``memory: false``;
+    only in a run (reads are recorded and proposals kept per run). Reading also needs the loop's consent and a
+    configured gateway (:func:`fabrikant.memory.gateway.read_allowed`)."""
+    return step.get("memory", True) is not False and bool(ctx.get("run_id")) and bool(ctx.get("project"))
+
+
+def _run_agent(ctx: dict, step: dict, emit, prompt: str) -> dict:
+    """Run the session with the finished prompt: a backend, or the legacy agent CLI via ``cmd``."""
     backend_name = agent_backend_name(step)
     if backend_name:
         return _step_agent_backend(ctx, step, emit, backend_name, prompt)
@@ -409,7 +431,8 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
     project settings (token file, `commit_via` for `python -m fabrikant.push`). In the
     sandbox (ADR 0054), by contrast, NO token: without `github_identity` all token variables are empty —
     otherwise every container would silently carry the project's builder token (GitHub is reachable
-    via the egress proxy). Returns an error message or None."""
+    via the egress proxy). With an identity a rejected sandbox result fails the step instead of
+    restarting the session (#595). Returns an error message or None."""
     role = str(step.get("github_identity") or "").strip()
     if not role:
         if isinstance(be, OneShotCliBackend) and sandbox.sandbox_enabled():
@@ -425,6 +448,9 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
         be.extra_env = github_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
+    # With a GitHub identity the agent pushes and posts itself: a rejected result is not restarted (#595),
+    # a fresh session would repeat those external effects (replies, pushes) from scratch.
+    be.retry_rejected_result = False
     return None
 
 

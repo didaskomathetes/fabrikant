@@ -280,7 +280,7 @@ function traceAgentEvent(e) {
 
 function traceBlock(b, verdicts = {}) {
   if (b.type === "run_start")
-    return `<div class="trace-entry trace-runstart"><span class="trace-icon">▶</span> ${esc(t("run.trace.started"))} · ${esc(t("run.trace.loop"))}: ${esc(b.loop || "")} · ${esc(t("run.trace.trigger"))}: ${esc(b.trigger || "")}</div>`;
+    return `<div class="trace-entry trace-runstart"><span class="trace-icon">▶</span> ${esc(t("run.trace.started"))} · ${esc(t("run.trace.loop"))}: ${esc(b.loop || "")} · ${esc(t("run.trace.trigger"))}: ${esc(b.trigger || "")}${runPanelRec?.started_by ? ` · ${esc(fmtRunBy(runPanelRec.started_by))}` : ""}</div>`;
   if (b.type === "run_end")
     return `<div class="trace-entry trace-runend"><span class="trace-icon">■</span> ${esc(t("run.trace.ended"))} · ${badge(statusLabel(b.status), b.status)}</div>`;
   if (b.type === "approval")

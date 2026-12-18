@@ -11,6 +11,14 @@ All notable changes to fabrikant are documented here. The format follows
 - CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
   The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
 
+- Explicit `helpers:` step key for sandboxed shell steps (ADR 0103): a template-only list of
+  companion script paths resolved like `scripts/...` command references (bare names live under
+  `scripts/`, `./name` at the spec root; substituted values never add mounts and absolute or `..`
+  paths are refused) and mounted read-only next to the referenced scripts and stored in the spec
+  snapshot.
+- Run history and run view show who started a run and through which channel (`started_by`, ADR 0030): "by dom
+  via MCP", "by alice via CLI", "by dom" for the web UI; the run overview also lists the note, the run it retries
+  or replays, and who approved or rejected it. The history search matches `started_by` too, and its rows carry it.
 - Hosted MCP profile (ADR 0064, #589): with `FABRIKANT_MCP_HTTP=1` and authentication on, `fabrikant serve`
   serves the MCP tools over streamable HTTP at `/api/mcp` for any MCP client with a personal API token
   (`fabrikant token create|list|revoke`, `/api/tokens`): hashed at rest, optional expiry, revocable from the next
@@ -40,6 +48,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `scripts/check-adr-numbers.py`: `fix`/`next` fail (exit 2, cause on stderr) when the open-PR lookup fails
+  instead of warning and counting only the base, so a collision with a parallel open PR can no longer slip
+  through a `fix && check` step (#707); `--no-prs` opts out. `fix` also refuses to renumber while a merge,
+  rebase, cherry-pick or revert is in progress. ADR 0032's rules stay: ADRs of the base are never touched,
+  references to renamed ADRs are updated only in the lines the branch added (ambiguous ones to review).
+- `fabrikant run --var` (and the `vars` payload of `POST /api/runs`) refuses a variable whose name is also a
+  spec `vars:` key: such a value had no effect (`expand_spec` fixes spec vars when the spec loads, the run
+  silently kept the spec value), so the start is now refused before any claim — the CLI exits non-zero, the
+  API answers 400, no run record is written and there is no `--force` (ADR 0100, amending ADR 0047). The
+  `--var` help text states that spec variables can't be overridden.
 - The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
   `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
   `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
@@ -54,6 +72,9 @@ All notable changes to fabrikant are documented here. The format follows
   (`ExecutionRequest.result_refs`, pinned at exchange start), not only from the sandbox base. This is groundwork
   for steps that check out the PR branch inside the container (#581). If no ref is named, the result must still
   descend from the base. A result that rewrites a named head or ends on any other branch is rejected and retried.
+- An agent step with a `github_identity` no longer restarts its session when the sandbox rejects the result
+  ("does not descend from the base commit"): its agent may already have pushed or replied on GitHub, and a
+  fresh session repeated that. The step fails as an `outcome` instead; steps without an identity still restart (#595).
 - Flow map (ADR 0092): a placeholder in `remove_labels` (`"{label}"`) now downgrades the hand-off to possible
   like one in the added labels — the issue handler substitutes both lists, so it may take a required label
   away (#562).
