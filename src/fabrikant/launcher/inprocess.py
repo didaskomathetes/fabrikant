@@ -476,6 +476,8 @@ def run_request(request: RunRequest) -> dict[str, Any]:
         kwargs["replay_of"] = request.replay_of
     if request.lease_token:
         kwargs["lease_token"] = request.lease_token
+    if request.record_claimed:
+        kwargs["record_claimed"] = True
     engine._enter_launcher_runner()
     try:
         return engine.run_loop(request.project, request.loop, **kwargs)

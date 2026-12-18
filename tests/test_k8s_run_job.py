@@ -86,6 +86,17 @@ def test_request_dollar_references_survive_kubelet_env_expansion():
     assert RunRequest.from_json(unescaped) == request
 
 
+def test_manifest_strips_an_in_process_lease_token_and_marks_the_record_claimed():
+    request = _request(lease_token="dispatcher-lease")
+    manifest = manifests.run_job(_settings(), request)
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    raw = next(item["value"] for item in container["env"] if item["name"] == RUN_REQUEST_ENV)
+    assert "lease_token" not in raw
+    parsed = RunRequest.from_json(raw.replace("$$", "$"))
+    assert parsed.lease_token == ""
+    assert parsed.record_claimed is True
+
+
 def test_manifest_has_references_not_secret_values_and_one_retry():
     manifest = manifests.run_job(_settings(), _request())
     assert manifest["spec"]["backoffLimit"] == 0

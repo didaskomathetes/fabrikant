@@ -83,7 +83,7 @@ The components map to code as follows:
 |---|---|---|
 | Scheduler | cron, file, issue/PR and Slack triggers | `scheduler.py`, `webhook.py` |
 | Conductor | deterministic loop engine, approval gates, retries | `engine.py`, `approval.py` |
-| Run launcher (port) | executes run work; in-process worker pool today, k8s/ECS later | `launcher/` |
+| Run launcher (port) | executes run work; `inprocess` worker pool or `k8s-job` Kubernetes Job, ECS later | `launcher/`, `k8s/job_launcher.py` |
 | Runner | steps in an isolated git worktree | `steps/`, `gitops.py` |
 | Agent backend (port) | replaceable CLI/server agents | `backends/` |
 | Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`), ADR 0054 exchange | `sandbox.py` |
