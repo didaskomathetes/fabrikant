@@ -670,6 +670,9 @@ def test_cancel_waits_for_just_started_record_and_handles_delete_error(monkeypat
 
     monkeypatch.setattr(job_launcher, "_CANCEL_RECORD_WAIT_S", 0.3)
     monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 0.0)
+    # Warm the store first: on PostgreSQL the first access creates the schema and migrates it, which
+    # can take longer than the shortened wait budget below.
+    assert STORE.get_record("r-cancel-wait", "p") is None
     fake = FakeCluster()
     fake.delete_error = cluster.ClusterUnavailable("delete failed")
     launcher = K8sJobLauncher(_settings(), cast(Any, fake))
