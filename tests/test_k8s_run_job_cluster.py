@@ -1,0 +1,237 @@
+"""End-to-end develop run as a run Job on a real cluster (ADR 0075 stage 3, #647).
+
+The fabrikant chart installed by the CI ``kubernetes`` job (``scripts/kind-cluster.sh app``) runs the server
+and dispatcher in the release namespace with the Kubernetes sandbox runtime on; the dispatcher starts the run
+as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
+sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
+server's HTTP API and must end as a terminal ``pass`` run record while its run Job exists in the cluster.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+from conftest import K8S_CONTEXT_ENV, K8S_IMAGE_ENV, K8S_NAMESPACE_ENV, K8S_REQUIRED_ENV
+
+from fabrikant.k8s import manifests
+from fabrikant.k8s.request import run_label
+
+APP_NAMESPACE_ENV = "FABRIKANT_TEST_K8S_APP_NAMESPACE"
+APP_RELEASE_ENV = "FABRIKANT_TEST_K8S_APP_RELEASE"
+APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
+PROJECT = "develop-job"
+ANSWER = "answer = 42"
+TERMINAL = {"pass", "error", "failed", "canceled", "interrupted", "needs_approval"}
+
+
+def _kubectl(*args: str, namespace: str = "", input_text: str | None = None, check: bool = True):
+    cmd = ["kubectl"]
+    context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
+    if context:
+        cmd += ["--context", context]
+    if namespace:
+        cmd += ["-n", namespace]
+    cmd += list(args)
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _http(url: str, method: str = "GET", body: dict | None = None, token: str = ""):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={
+            "Content-Type": "application/json",
+            **({"Authorization": f"Bearer {token}"} if token else {}),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode()
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+        return e.code, json.loads(raw) if raw else {}
+
+
+def _project_script() -> str:
+    spec = {
+        "name": PROJECT,
+        "root": f"/data/repos/{PROJECT}",
+        "repo": {"branch": "main"},
+        "loops": {
+            "develop": {
+                "steps": [
+                    {"name": "prepare", "type": "git", "branch": "fabrikant/auto/42", "base": "main"},
+                    {
+                        "name": "changes",
+                        "type": "agent",
+                        "backend": "claude_code",
+                        "model": "builder-model",
+                        "prompt_file": "builder.md",
+                    },
+                    {
+                        "name": "lint",
+                        "type": "shell",
+                        "cmd": f"grep -q '{ANSWER}' app.py && echo lint-ok",
+                        "sandboxed": True,
+                        "timeout": 300,
+                    },
+                    {
+                        "name": "test",
+                        "type": "shell",
+                        "cmd": f'test "$(cat app.py)" = "{ANSWER}" && sleep 2 && echo test-ok',
+                        "sandboxed": True,
+                        "timeout": 300,
+                    },
+                ]
+            }
+        },
+    }
+    return f"""set -eu
+rm -rf /data/repos/{PROJECT} /data/repos/{PROJECT}-origin.git /data/projects/{PROJECT}.fabrikant.yaml
+mkdir -p /data/projects /data/repos
+git init -q --bare -b main /data/repos/{PROJECT}-origin.git
+mkdir -p /data/repos/{PROJECT}
+cd /data/repos/{PROJECT}
+git init -q -b main
+git config user.name t
+git config user.email t@t
+git config commit.gpgsign false
+git remote add origin /data/repos/{PROJECT}-origin.git
+cat > README.md <<'EOF'
+readme
+EOF
+cat > app.py <<'EOF'
+answer = 0
+EOF
+cat > /data/projects/builder.md <<'EOF'
+You are the developer. Make the answer right.
+EOF
+cat > /data/projects/{PROJECT}.fabrikant.yaml <<'EOF'
+{json.dumps(spec)}
+EOF
+git add -A
+git commit -q -m init
+git push -q origin HEAD:main
+"""
+
+
+def _fullname(release: str) -> str:
+    return release if "fabrikant" in release else f"{release}-fabrikant"
+
+
+def _job_names(namespace: str, run_id: str) -> list[str]:
+    result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
+    if result.returncode != 0:
+        return []
+    objects = json.loads(result.stdout or "{}").get("items", [])
+    wanted = run_label(run_id)
+    return [
+        str(job["metadata"]["name"])
+        for job in objects
+        if (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_RUN_ID) == wanted
+        and (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_COMPONENT) == manifests.RUN_JOB_COMPONENT
+    ]
+
+
+@pytest.mark.k8s
+def test_develop_run_passes_as_a_run_job():
+    namespace = os.environ.get(APP_NAMESPACE_ENV, "").strip()
+    release = os.environ.get(APP_RELEASE_ENV, "").strip()
+    token = os.environ.get(APP_TOKEN_ENV, "").strip()
+    required = os.environ.get(K8S_REQUIRED_ENV)
+    missing = [
+        name
+        for name, value in ((APP_NAMESPACE_ENV, namespace), (APP_RELEASE_ENV, release), (APP_TOKEN_ENV, token))
+        if not value
+    ]
+    if missing or not os.environ.get(K8S_NAMESPACE_ENV) or not os.environ.get(K8S_IMAGE_ENV):
+        message = f"Kubernetes run Job scenario is not configured: {', '.join(missing) or 'FABRIKANT_TEST_K8S_*'}"
+        if required:
+            pytest.fail(message)
+        pytest.skip(message)
+    assert namespace and release and token  # narrowed above
+
+    fullname = _fullname(release)
+    setup = _kubectl(
+        "exec", "-i", f"deploy/{fullname}", "--", "sh", "-eu", "-s", namespace=namespace, input_text=_project_script()
+    )
+    assert setup.returncode == 0, setup.stderr
+
+    port = _free_port()
+    cmd = ["kubectl"]
+    context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
+    if context:
+        cmd += ["--context", context]
+    cmd += ["-n", namespace, "port-forward", f"svc/{fullname}", f"{port}:8321"]
+    forward = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if forward.poll() is not None:
+                pytest.fail("kubectl port-forward to the fabrikant server exited")
+            try:
+                status, _ = _http(f"{base}/api/health")
+                if status == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.25)
+        else:
+            pytest.fail("manager API did not become reachable through port-forward")
+
+        status, started = _http(f"{base}/api/runs", "POST", {"project": PROJECT, "loop": "develop"}, token=token)
+        assert status in (200, 202), started
+        run_id = str(started["run_id"])
+
+        seen_jobs: set[str] = set()
+        seen_while_running: set[str] = set()
+        record: dict = {}
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            jobs = _job_names(namespace, run_id)
+            seen_jobs.update(jobs)
+            status, record = _http(f"{base}/api/run/{run_id}?project={PROJECT}", token=token)
+            assert status == 200, record
+            run_status = str(record.get("status") or "")
+            if jobs and run_status not in TERMINAL:
+                seen_while_running.update(jobs)
+            if run_status in TERMINAL:
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail(f"run {run_id} did not reach a terminal status: {record}")
+
+        assert record.get("status") == "pass", record
+        assert seen_jobs, f"the run Job of {run_id} was never seen in namespace {namespace}"
+        assert seen_while_running, f"the run Job of {run_id} was not observed while the run was running"
+        assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}
+        assert all(s.get("status") in {"pass", "skipped"} for s in record.get("steps", [])), record
+    finally:
+        forward.terminate()
+        try:
+            forward.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            forward.kill()
+            forward.wait(timeout=5)

@@ -458,6 +458,11 @@ def test_run_job_service_account_and_environment(needs_helm):
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
         {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
     ]
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_VOLUME"]) == {
+        "claim": "fabrikant-data",
+        "mountPath": "/data",
+    }
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [{"name": "FABRIKANT_HOME", "value": "/data"}]
 
 
 def test_run_job_service_account_can_be_existing_or_renamed(needs_helm):
@@ -529,6 +534,7 @@ def test_run_job_pods_verify_an_external_database(needs_helm, ca: str, ca_env):
     [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
     env = _env_of(container)
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [
+        {"name": "FABRIKANT_HOME", "value": "/data"},
         {"name": "PGSSLMODE", "value": "verify-full"},
         {"name": "PGSSLROOTCERT", "value": "/etc/fabrikant/db-ca/ca.crt" if ca else "system"},
     ]
@@ -551,6 +557,7 @@ def test_run_job_settings_are_set_by_the_chart(needs_helm):
         "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT",
         "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
         "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+        "FABRIKANT_K8S_RUN_JOB_VOLUME",
     ):
         result = _helm(
             "template", "fabrikant", str(CHART), "--set", "dispatcher.enabled=true", "--set-string", f"env.{name}=x"

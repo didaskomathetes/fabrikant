@@ -10,6 +10,10 @@
 #   scripts/kind-cluster.sh isolate <cluster> <namespace> <open-namespace> <fabrikant-image> <installation>
 #       install the step namespace chart (deploy/helm/fabrikant-steps) into <namespace>, check it with `helm test`,
 #       create <open-namespace> without its NetworkPolicies, and print FABRIKANT_TEST_K8S_PROXY_URL=<url>
+#   scripts/kind-cluster.sh app <cluster> <namespace> <release> <step-namespace> <fabrikant-image> <sandbox-image> [installation] [token]
+#       create the persistent volumes for the chart (kind has no dynamic provisioner), install the fabrikant chart
+#       (server and dispatcher) with the Kubernetes sandbox runtime on, grant the run Job ServiceAccount the step
+#       namespace Role, and print FABRIKANT_TEST_K8S_APP_*=<value>
 #   scripts/kind-cluster.sh down <cluster>
 #       delete it
 #
@@ -25,7 +29,9 @@ CALICO_VERSION="v3.33.1"
 CALICO_MANIFEST="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
 POD_SUBNET="192.168.0.0/16"  # Calico's default pool
 WAIT="300s"
-CHART="$(cd "$(dirname "$0")/.." && pwd)/deploy/helm/fabrikant-steps"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHART="$ROOT/deploy/helm/fabrikant-steps"
+APP_CHART="$ROOT/deploy/helm/fabrikant"
 RELEASE="steps"
 
 restricted_namespace() {
@@ -75,6 +81,76 @@ isolate() {
   echo "FABRIKANT_TEST_K8S_PROXY_URL=http://${ip}:${port}"
 }
 
+# Static hostPath volumes for the chart's data claim and PostgreSQL volumeClaimTemplate (kind has no default
+# storage provisioner). The directories live in the (single-node) kind node and are world-writable for the
+# non-root server/PostgreSQL users.
+app_volumes() {
+  local cluster="$1" namespace="$2" fullname="$3"
+  local ctx="kind-${cluster}"
+  local data="/var/local/fabrikant/${namespace}/${fullname}-data"
+  local postgres="/var/local/fabrikant/${namespace}/${fullname}-postgres"
+  local node
+  node=$(kind get nodes --name "$cluster" | head -n1)
+  docker exec "$node" mkdir -p "$data" "$postgres"
+  docker exec "$node" chmod 0777 "$data" "$postgres"
+  kubectl --context "$ctx" apply -f - <<EOF >/dev/null
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${namespace}-${fullname}-data
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: ${namespace}
+    name: ${fullname}-data
+  hostPath:
+    path: ${data}
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${namespace}-${fullname}-postgres
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: ${namespace}
+    name: data-${fullname}-postgresql-0
+  hostPath:
+    path: ${postgres}
+    type: DirectoryOrCreate
+EOF
+}
+
+app() {
+  local cluster="$1" namespace="$2" release="$3" step_ns="$4" image="$5" sandbox_image="$6" installation="${7:-test}" token="${8:-e2e-token}"
+  local ctx="kind-${cluster}"
+  restricted_namespace "$ctx" "$namespace"
+  kubectl --context "$ctx" -n "$namespace" create secret generic "${release}-e2e-env" \
+    --from-literal=FABRIKANT_TOKEN="$token" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
+  local fullname="$release"
+  case "$release" in *fabrikant*) ;; *) fullname="${release}-fabrikant" ;; esac
+  app_volumes "$cluster" "$namespace" "$fullname"
+  local run_sa="${fullname}-run-job"
+  helm --kube-context "$ctx" upgrade --install "$release" "$APP_CHART" --namespace "$namespace" --wait --timeout "$WAIT" \
+    --set "image.repository=${image%:*}" --set "image.tag=${image##*:}" --set image.pullPolicy=IfNotPresent \
+    --set existingSecret="${release}-e2e-env" --set dispatcher.enabled=true \
+    --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace="$step_ns" \
+    --set sandbox.kubernetes.installation="$installation" --set sandbox.kubernetes.image="$sandbox_image" \
+    --set sandbox.kubernetes.gateImage="$image" >&2
+  helm --kube-context "$ctx" upgrade "$RELEASE" "$CHART" --namespace "$step_ns" --reuse-values \
+    --set "executor.serviceAccounts[0].name=$run_sa" --set "executor.serviceAccounts[0].namespace=$namespace" >&2
+  echo "FABRIKANT_TEST_K8S_APP_NAMESPACE=$namespace"
+  echo "FABRIKANT_TEST_K8S_APP_RELEASE=$release"
+  echo "FABRIKANT_TEST_K8S_APP_TOKEN=$token"
+}
+
 down() {
   kind delete cluster --name "$1"
 }
@@ -84,6 +160,7 @@ case "${1:-}" in
   create) shift; create "$@" ;;
   load) shift; load "$@" ;;
   isolate) shift; isolate "$@" ;;
+  app) shift; app "$@" ;;
   down) shift; down "$@" ;;
-  *) echo "usage: $0 up <cluster> <namespace> <image>... | create <cluster> | load <cluster> <namespace> <image>... | isolate <cluster> <namespace> <open-namespace> <fabrikant-image> <installation> | down <cluster>" >&2; exit 2 ;;
+  *) echo "usage: $0 up <cluster> <namespace> <image>... | create <cluster> | load <cluster> <namespace> <image>... | isolate <cluster> <namespace> <open-namespace> <fabrikant-image> <installation> | app <cluster> <namespace> <release> <step-namespace> <fabrikant-image> <sandbox-image> [installation] [token] | down <cluster>" >&2; exit 2 ;;
 esac
