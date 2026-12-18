@@ -271,6 +271,7 @@ class QualityReport:
     uncovered: dict[str, list[int]] = field(default_factory=dict)
     coverage_measured: bool = True  # False: no coverage report → one note, no coverage rows
     lint_run: bool = True  # False: the analyzer stage was off → the analyzer line says "not run"
+    javascript_coverage: bool = False  # True when the scan supplied JavaScript coverage too
     changed_files: list[ChangedFile] = field(default_factory=list)
     analyzers: list[AnalyzerResult] = field(default_factory=list)
     gate: GateStatus = field(default_factory=GateStatus)
@@ -329,6 +330,11 @@ class QualityReport:
         if self.coverage_measured:
             cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
             lines.append(f"- Coverage of changed lines: **{cov}**")
+            lines.append(
+                "- Coverage covers Python and UI JavaScript."
+                if self.javascript_coverage
+                else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
+            )
             for path, nums in sorted(self.uncovered.items()):
                 lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
         else:
@@ -791,6 +797,7 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
             external_ran=_external_ran_engines(args.lint_dir),
         )
     report.coverage_measured = not getattr(args, "no_coverage", False) and args.coverage.is_file()
+    report.javascript_coverage = bool(getattr(args, "javascript_coverage", False))
     if report.coverage_measured:
         report.diff_coverage, report.uncovered = diff_coverage(args.coverage, merge_base)
     return report
@@ -820,6 +827,11 @@ def main(argv: list[str] | None = None) -> int:
         "--no-lint",
         action="store_true",
         help="the analyzer stage did not run — the analyzer line says 'not run'",
+    )
+    ap.add_argument(
+        "--javascript-coverage",
+        action="store_true",
+        help="a JavaScript coverage report was supplied too (otherwise the report says Python only)",
     )
     args = ap.parse_args(argv)
     # SONAR_PUBLIC_URL: base of the report's links (unset → the API host, empty → no links at all).
