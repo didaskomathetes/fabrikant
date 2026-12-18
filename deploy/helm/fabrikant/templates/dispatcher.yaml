@@ -1,0 +1,141 @@
+{{- if .Values.dispatcher.enabled }}
+{{- /* The dispatcher (ADR 0102): claims queued run records from the store and starts them. It serves no
+HTTP and opens no port; its NetworkPolicy denies all ingress. The RBAC of its Job launcher is a slice of
+its own (#653). */ -}}
+{{- $managed := dict
+  "FABRIKANT_HOME" .Values.persistence.mountPath
+  "HOME" .Values.persistence.mountPath
+  "FABRIKANT_EXECUTION" "dispatcher" }}
+{{- /* ADR 0102: the dispatcher executes the runs, so the Kubernetes sandbox runtime env belongs to it
+(empty when the runtime is off) — sandboxed steps run in isolated pods, not in the dispatcher. */ -}}
+{{- $managed = merge $managed (include "fabrikant.k8sEnv" . | fromYaml) }}
+{{- $dbSecret := include "fabrikant.dbUrlSecret" . }}
+{{- $external := and (not .Values.postgresql.enabled) $dbSecret }}
+{{- if $external }}
+{{- $_ := set $managed "PGSSLMODE" "verify-full" }}
+{{- $_ := set $managed "PGSSLROOTCERT" (ternary "/etc/fabrikant/db-ca/ca.crt" "system" (not (empty .Values.database.tls.caSecret))) }}
+{{- end }}
+{{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) }}
+{{- if .Values.dispatcher.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "fabrikant.dispatcherServiceAccountName" . }}
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+  {{- with .Values.dispatcher.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fabrikant.fullname" . }}-dispatcher
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+spec:
+  # Stateless (the queue lives in the store); several dispatchers are safe, one is enough here.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "fabrikant.dispatcherSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fabrikant.dispatcherSelectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "fabrikant.dispatcherServiceAccountName" . }}
+      # The token is needed to create execution pods (Job launcher, #653).
+      automountServiceAccountToken: true
+      # Service links would inject e.g. FABRIKANT_PORT=tcp://... for the server's Service.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.runAsUser }}
+        runAsGroup: {{ .Values.runAsGroup }}
+        fsGroup: {{ .Values.runAsGroup }}
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dispatcher
+          image: {{ include "fabrikant.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["dispatch"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            {{- range $name, $value := $managed }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- with $dbSecret }}
+            - name: FABRIKANT_DB_URL
+              valueFrom:
+                secretKeyRef: {name: {{ . }}, key: {{ include "fabrikant.dbUrlKey" $ }}}
+            {{- end }}
+            {{- range $name, $value := .Values.env }}
+            {{- if or (hasKey $managed $name) (has $name $reserved) }}
+            {{- fail (printf "env.%s is set by the chart; use the matching chart value instead" $name) }}
+            {{- end }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- with .Values.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ . }}
+          {{- end }}
+          # No ports and no probes: the dispatcher listens on nothing; it polls the store.
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: tmp
+              mountPath: /tmp
+            {{- if and $external .Values.database.tls.caSecret }}
+            - name: db-ca
+              mountPath: /etc/fabrikant/db-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "fabrikant.claimName" . }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmp.sizeLimit }}
+        {{- if and $external .Values.database.tls.caSecret }}
+        - name: db-ca
+          secret:
+            secretName: {{ .Values.database.tls.caSecret }}
+            items:
+              - {key: {{ .Values.database.tls.caKey }}, path: ca.crt}
+        {{- end }}
+---
+# The dispatcher serves nothing: without an ingress rule, this NetworkPolicy denies all ingress to its pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fabrikant.fullname" . }}-dispatcher
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fabrikant.dispatcherSelectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+{{- end }}

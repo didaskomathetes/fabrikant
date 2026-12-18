@@ -104,6 +104,22 @@ sandbox:
     # named `steps`.
     chatProxyUrl: ""
 
+# Dispatcher (ADR 0102, #165.5): the separate `fabrikant dispatch` process that claims queued run records from
+# the store and starts them. With the dispatcher on, the server only enqueues runs (FABRIKANT_EXECUTION=dispatcher)
+# and mounts no Kubernetes API token. The dispatcher has its own ServiceAccount, no Service and no container
+# ports, and a NetworkPolicy that denies all ingress; the RBAC of its Job launcher is a slice of its own (#653).
+# The data volume is ReadWriteOnce: server and dispatcher pods must land on one node.
+dispatcher:
+  # Deploy the dispatcher Deployment; `false`: the server executes runs itself.
+  enabled: false
+  serviceAccount:
+    # Create the ServiceAccount; `false` uses an existing one named by `name`.
+    create: true
+    # Empty: the release's full name plus `-dispatcher`.
+    name: ""
+    # Annotations of the ServiceAccount (e.g. a cloud IAM role).
+    annotations: {}
+
 # The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that
 # serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the
 # Kubernetes sandbox runtime and `chat.enabled` in the fabrikant-steps release.
