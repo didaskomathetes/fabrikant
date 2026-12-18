@@ -1510,7 +1510,9 @@ class TestGitHubRequiredChecks:
             ),
         )
         assert checks == RequiredChecks(
-            head_sha="abc", failed=("ci/legacy", "e2e", "test"), pending=("build", "ci/deploy")
+            head_sha="abc",
+            failed=("ci/legacy", "e2e", "optional", "superseded", "test"),
+            pending=("build", "ci/deploy"),
         )
         (payload,) = seen
         assert payload["variables"] == {"owner": "o", "name": "r", "number": 7}
@@ -1726,4 +1728,117 @@ class TestGitHubRequiredChecks:
 
     def test_not_supported_by_default(self):
         with pytest.raises(HostingNotSupported, match="required_checks"):
-            GitLabProvider(host="gitlab.example").required_checks("g/p", 1)
+            _MinimalProvider().required_checks("g/p", 1)
+
+
+class TestGitLabRequiredChecks:
+    def _provider(self, monkeypatch, answers):
+        seen = []
+
+        def request(method, path, payload=None, *, raw=False):
+            seen.append((method, path))
+            for suffix, answer in answers.items():
+                if path.startswith(suffix):
+                    return answer(path) if callable(answer) else answer
+            raise AssertionError(path)
+
+        provider = GitLabProvider(host="gitlab.example")
+        monkeypatch.setattr(provider, "_request", request)
+        return provider, seen
+
+    def test_head_pipeline_jobs_failed_pending_and_green(self, monkeypatch):
+        mr = {"sha": "abc", "head_pipeline": {"id": 9, "status": "failed"}}
+        jobs = [
+            {"name": "lint", "status": "success"},
+            {"name": "test", "status": "failed"},
+            {"name": "postgres", "status": "failed"},
+            {"name": "build", "status": "running"},
+            {"name": "docs", "status": "skipped"},
+            {"name": "canceled", "status": "canceled"},
+            {"name": "deploy", "status": "manual"},
+            {"name": "", "status": "failed"},
+            "junk",
+        ]
+        provider, seen = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/pipelines/9/jobs": jobs,
+                "/projects/g%2Fp/merge_requests/1": mr,
+            },
+        )
+        checks = provider.required_checks("g/p", 1)
+        assert checks == RequiredChecks(
+            head_sha="abc", failed=("canceled", "deploy", "postgres", "test"), pending=("build",)
+        )
+        assert seen == [
+            ("GET", "/projects/g%2Fp/merge_requests/1"),
+            ("GET", "/projects/g%2Fp/pipelines/9/jobs?page=1&per_page=100"),
+        ]
+
+    def test_discovers_head_pipeline_and_paginates_jobs(self, monkeypatch):
+        pages = {
+            "page=1": [{"name": f"j{i}", "status": "success"} for i in range(100)],
+            "page=2": [{"name": "test", "status": "failed"}],
+        }
+
+        def jobs(path):
+            return pages["page=2"] if "page=2" in path else pages["page=1"]
+
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/merge_requests/1/pipelines": [
+                    {"id": 8, "sha": "other", "status": "failed"},
+                    {"id": 9, "sha": "abc", "status": "running"},
+                ],
+                "/projects/g%2Fp/pipelines/9/jobs": jobs,
+                "/projects/g%2Fp/merge_requests/1": {"sha": "abc"},
+            },
+        )
+        assert provider.required_checks("g/p", 1).failed == ("test",)
+
+    def test_no_pipeline_for_head_is_green(self, monkeypatch):
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/merge_requests/1/pipelines": [{"id": 8, "sha": "other"}],
+                "/projects/g%2Fp/merge_requests/1": {
+                    "sha": "abc",
+                    "head_pipeline": {"id": 7, "sha": "stale", "status": "failed"},
+                },
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc")
+
+    def test_missing_head_or_pipeline_id_is_green(self, monkeypatch):
+        provider, _ = self._provider(monkeypatch, {"/projects/g%2Fp/merge_requests/1": {"sha": ""}})
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="")
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/merge_requests/1/pipelines": [{"sha": "abc"}],
+                "/projects/g%2Fp/merge_requests/1": {"sha": "abc"},
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc")
+
+    def test_jobless_pipeline_reports_its_own_state(self, monkeypatch):
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/pipelines/9/jobs": [],
+                "/projects/g%2Fp/merge_requests/1": {"sha": "abc", "head_pipeline": {"id": 9, "status": "failed"}},
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc", failed=("pipeline",))
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/pipelines/9/jobs": [],
+                "/projects/g%2Fp/merge_requests/1": {
+                    "sha": "abc",
+                    "head_pipeline": {"id": 9, "status": "pending"},
+                },
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc", pending=("pipeline",))

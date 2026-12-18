@@ -216,7 +216,7 @@ mutation($id: ID!, $head: GitObjectID!) {
 """
 
 
-# -- required checks (GraphQL `statusCheckRollup` of the head; `isRequired` needs no admin permission) -----------
+# -- head checks (GraphQL `statusCheckRollup` of the head; all checks, required or not) ---------------------------
 # The first `_CHECKS_WINDOW` check runs and statuses of the head: a repository with more checks on one commit is
 # read partially (a red required check beyond the window is then found by the merge API instead).
 _CHECKS_WINDOW = 100
@@ -235,9 +235,9 @@ query($owner: String!, $name: String!, $number: Int!) {{
 }}
 """
 _CHECK_RUN_COMPLETED = "COMPLETED"  # CheckStatusState: any other status is still running
-# CheckConclusionState values that are a red result. CANCELLED is not: a superseded run (a concurrency group) is
-# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either.
-_CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+# CheckConclusionState values that are a red result. CANCELLED counts: the step must not merge a head whose check
+# did not finish green. STALE/NEUTRAL/SKIPPED are not red.
+_CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"})
 _STATUS_FAILED = frozenset({"FAILURE", "ERROR"})  # StatusState
 _STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
 
@@ -254,9 +254,10 @@ def _check_state(node: dict) -> tuple[str, bool, bool]:
 def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
-    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red.
-    ``required_names`` are the required contexts the base branch's protection/rulesets name: those with no
-    context on the head at all (not started yet, e.g. right after an update-branch) are ``missing``."""
+    All check runs and commit statuses on the head are evaluated, required or not. A check that runs again (a
+    re-run) is pending, not failed, even when an earlier run of it is red. ``required_names`` are the required
+    contexts the base branch's protection/rulesets name: those with no context on the head at all (not started
+    yet, e.g. right after an update-branch) are ``missing``."""
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
@@ -269,8 +270,6 @@ def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
         name, is_failed, is_pending = _check_state(node)
         if name:
             present.add(name)
-        if node.get("isRequired") is not True:
-            continue
         if is_failed:
             failed.add(name)
         if is_pending:

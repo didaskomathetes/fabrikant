@@ -256,14 +256,15 @@ class MergeQueueStatus:
 
 @dataclass(frozen=True)
 class RequiredChecks:
-    """The required checks on a pull request's head commit (:meth:`Provider.required_checks`).
+    """The checks on a pull request's head commit (:meth:`Provider.required_checks`).
 
-    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of required
-    checks that finished red and are not running again; ``pending``: names of required checks still running;
-    ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on the head
-    yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a required
-    check that has not started yet is in ``missing`` (when the host can list the required contexts; a host that
-    cannot reports neither, as before)."""
+    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of all
+    checks on the head that finished red (failed, cancelled, timed out, ...) and are not running again; ``pending``:
+    names of all checks still running; ``missing``: names of required checks (from the base branch's
+    protection/rulesets) that have no run on the head yet — right after e.g. an update-branch the new head may have
+    no check runs registered at all, so a required check that has not started yet is in ``missing`` (when the host
+    can list the required contexts; a host that cannot reports none). ``failed`` and ``pending`` cover every check
+    on the head, not only the required ones."""
 
     head_sha: str
     failed: tuple[str, ...] = ()
@@ -508,10 +509,9 @@ class Provider(ABC):
         raise HostingNotSupported(f"{self.name}: enqueue_pr")
 
     def required_checks(self, ref: str, number: int) -> RequiredChecks:
-        """The state of the checks pull request ``number`` must pass on its current head before it merges.
+        """The state of all checks on pull request ``number``'s current head before it merges.
 
-        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on the host's merge
-        answer)."""
+        Default: not supported (callers then rely on the host's merge answer)."""
         raise HostingNotSupported(f"{self.name}: required_checks")
 
     @abstractmethod

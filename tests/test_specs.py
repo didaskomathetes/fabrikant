@@ -354,6 +354,18 @@ def test_validate_pr_merge_checks_timeout_rejected_at_load(tmp_path, value):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
 
 
+def test_validate_pr_merge_ignore_checks_ok(tmp_path):
+    step = {"type": "pr_merge", "repo": "o/r", "ignore_checks": ["postgres", "lint / docs"]}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
+@pytest.mark.parametrize("value", ["postgres", [""], [" "], [1], {"postgres": True}])
+def test_validate_pr_merge_ignore_checks_rejected_at_load(tmp_path, value):
+    step = {"type": "pr_merge", "repo": "o/r", "ignore_checks": value}
+    with pytest.raises(ValueError, match="ignore_checks muss Liste"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
 # ------------------------------------------------- step validation helpers (direct)
 def test_step_validators_map_covers_all_inline_types():
     """Every step type with type-specific validation has an entry in the map."""

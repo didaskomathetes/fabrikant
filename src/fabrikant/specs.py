@@ -62,7 +62,7 @@ from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module 
 from .spec_expand import expand_spec
 from .steps import extra_context
 from .steps import registry as step_registry
-from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+from .steps.pr_merge import IGNORE_CHECKS_KEY, UPDATE_CHECKS_TIMEOUT_KEY
 
 
 class SpecConflict(ValueError):
@@ -890,7 +890,13 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
 
 def _validate_step_pr_merge(st: dict, where: str, spec: dict) -> list[str]:
     # update_branch_checks_timeout: seconds, 0 = merge the updated head without waiting for its checks.
-    return _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
+    errs = _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
+    ignored = st.get(IGNORE_CHECKS_KEY)
+    if ignored is not None and (
+        not isinstance(ignored, list) or not all(isinstance(name, str) and name.strip() for name in ignored)
+    ):
+        errs.append(_t("specs.ignore_checks_must_be_a", where=where, checks=ignored))
+    return errs
 
 
 def _validate_step_git(st: dict, where: str, spec: dict) -> list[str]:

@@ -24,8 +24,8 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
   :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
   directly as before.
-- ``required_checks`` (pipeline state of the head) is not implemented yet → :class:`HostingNotSupported`; ``pr_merge``
-  does not run update-branch on GitLab, so nothing waits for it.
+- ``required_checks`` maps the head's pipeline jobs to :class:`RequiredChecks` (``missing`` is always empty:
+  GitLab has no branch-protection check contexts).
 """
 
 from __future__ import annotations
@@ -58,6 +58,7 @@ from .base import (
     Provider,
     PullRequest,
     RepoRef,
+    RequiredChecks,
     Review,
     WebhookEvent,
     repo_host,
@@ -84,6 +85,12 @@ _MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approv
 _MERGE_STATUS_WAIT_S = 60.0
 _MERGE_STATUS_POLL_S = 2.0
 _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
+# Pipeline/job states that block a merge: a red job (canceled counts, like GitHub's CANCELLED; manual needs a
+# human action) or a job still in progress.
+_GITLAB_JOB_FAILED = frozenset({"failed", "canceled", "manual"})
+_GITLAB_JOB_PENDING = frozenset(
+    {"created", "pending", "running", "waiting_for_resource", "preparing", "scheduled", "canceling"}
+)
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
@@ -609,6 +616,71 @@ class GitLabProvider(Provider):
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         raise HostingNotSupported("gitlab: update_branch (no equivalent API; merge the target into the source via git)")
+
+    def required_checks(self, ref, number):
+        """Pipeline/job state of the merge request's head commit.
+
+        Evaluates every job of the pipeline for the head SHA: failed/canceled/manual jobs are red,
+        created/pending/running/waiting/preparing/scheduled jobs are pending, success/skipped are green.
+        A pipeline with no jobs reports its own state as the check ``pipeline``. ``missing`` is empty
+        (GitLab has no required-check contexts)."""
+        pid = self._pid(ref)
+        raw = self._request("GET", f"/projects/{pid}/merge_requests/{number}") or {}
+        head_sha = str(raw.get("sha", "") or raw.get("head_sha", ""))
+        if not head_sha:
+            return RequiredChecks(head_sha="")
+        pipeline = raw.get("head_pipeline")
+        if isinstance(pipeline, dict) and pipeline.get("sha") and str(pipeline.get("sha")) != head_sha:
+            pipeline = None  # stale pipeline of an earlier head; discover the head's pipeline below
+        pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None
+        pipeline_status = str(pipeline.get("status", "")) if isinstance(pipeline, dict) else ""
+        if pipeline_id is None:
+            pipelines = self._request_list(f"/projects/{pid}/merge_requests/{number}/pipelines")
+            matching = [p for p in pipelines if isinstance(p, dict) and str(p.get("sha", "")) == head_sha]
+            if not matching:
+                return RequiredChecks(head_sha=head_sha)
+            pipeline = matching[0]
+            pipeline_id = pipeline.get("id")
+            pipeline_status = str(pipeline.get("status", ""))
+        if pipeline_id is None:
+            return RequiredChecks(head_sha=head_sha)
+        jobs = self._request_list(f"/projects/{pid}/pipelines/{pipeline_id}/jobs")
+        failed: set[str] = set()
+        pending: set[str] = set()
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            name = str(job.get("name") or "")
+            if not name:
+                continue
+            state = str(job.get("status") or "")
+            if state in _GITLAB_JOB_FAILED:
+                failed.add(name)
+            elif state in _GITLAB_JOB_PENDING:
+                pending.add(name)
+        if not jobs:
+            state = pipeline_status.lower()
+            if state in _GITLAB_JOB_FAILED:
+                failed.add("pipeline")
+            elif state in _GITLAB_JOB_PENDING:
+                pending.add("pipeline")
+        return RequiredChecks(
+            head_sha=head_sha,
+            failed=tuple(sorted(failed - pending)),
+            pending=tuple(sorted(pending)),
+        )
+
+    def _request_list(self, path: str) -> list[dict]:
+        """A paginated GitLab list endpoint (all pages, up to ``_PAGE_SIZE`` per page)."""
+        items: list[dict] = []
+        page = 1
+        while True:
+            sep = "&" if "?" in path else "?"
+            batch = self._request("GET", f"{path}{sep}page={page}&per_page={_PAGE_SIZE}") or []
+            items.extend(batch)
+            if len(batch) < _PAGE_SIZE:
+                return items
+            page += 1
 
     # Merge trains are GitLab's merge queue; the adapter does not drive them yet (documented gap): a spec that needs
     # a queue (`pr_merge` with `queue: always`) fails with this message instead of merging directly.

@@ -241,13 +241,15 @@ def test_update_branch_waits_for_checks_on_new_head(monkeypatch):
 
 
 def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
-    """`update_branch_checks_timeout: 0`: merge the updated head at once (old behaviour)."""
+    """`update_branch_checks_timeout: 0`: read the new head's checks once, then merge at once."""
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")])
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 0})
     assert res["ok"] is True
     upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
-    # one poll finds the new head, then straight to the merge — no check-wait polls in between
-    assert calls[upd + 1] == ("GET", "/pulls/7", None) and calls[upd + 2][1].endswith("/merge")
+    # one poll finds the new head, one check read, then straight to the merge — no check-wait polls in between
+    assert calls[upd + 1] == ("GET", "/pulls/7", None)
+    assert calls[upd + 2] == ("GRAPHQL", "required_checks", None)
+    assert calls[upd + 3][1].endswith("/merge")
 
 
 def test_update_branch_checks_never_settle_merge_405_is_outcome(monkeypatch):
@@ -340,7 +342,6 @@ def test_update_branch_red_required_check_fails_fast(monkeypatch):
     "rollup",
     [
         _rollup(NEW, _run_check("test", status="IN_PROGRESS", conclusion=None)),  # still running
-        _rollup(NEW, _run_check("optional", conclusion="FAILURE", required=False)),  # red, but not required
         _rollup(OLD, _run_check("test", conclusion="FAILURE")),  # red on another head
     ],
 )
@@ -464,6 +465,58 @@ def test_without_update_branch_red_required_check_fails_at_once(monkeypatch):
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert "test" in res["summary"]
     assert host.merge_calls == 0
+
+
+def test_red_non_required_check_prevents_merge_and_names_it(monkeypatch):
+    """Regression #659: a red non-required check on the head blocks the automatic merge."""
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, failed=("postgres",))])
+    res = _run_checks_host(monkeypatch, host)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "postgres" in res["summary"] and "Checks" in res["summary"]
+    assert host.merge_calls == 0
+
+
+def test_ignored_red_check_merges(monkeypatch):
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, failed=("postgres",))])
+    res = _run_checks_host(monkeypatch, host, {"ignore_checks": ["postgres"]})
+    assert res["ok"] is True and host.merge_calls == 1
+
+
+def test_ignored_pending_or_missing_check_does_not_wait(monkeypatch):
+    host = _ChecksHost(
+        checks=[RequiredChecks(head_sha=OLD, pending=("postgres",), missing=("postgres",))],
+    )
+    res = _run_checks_host(monkeypatch, host, {"ignore_checks": ["postgres"], "update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.check_calls == 1 and host.merge_calls == 1
+
+
+def test_pending_then_green_check_waits_then_merges(monkeypatch):
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, pending=("postgres",)), RequiredChecks(head_sha=OLD)])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.check_calls == 2 and host.merge_calls == 1
+
+
+def test_red_non_required_check_fails_even_with_timeout_zero(monkeypatch):
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, failed=("postgres",))])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 0})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "postgres" in res["summary"] and host.merge_calls == 0
+
+
+def test_ignored_red_check_on_updated_head_merges(monkeypatch):
+    red = _rollup(NEW, _run_check("lint"), _run_check("postgres", conclusion="FAILURE", required=False))
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "clean")], checks=[red])
+    step = {**STEP, "update_branch_checks_timeout": 3600, "ignore_checks": ["postgres"]}
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, step)
+    assert res["ok"] is True and _merged(calls)
+
+
+def test_red_non_required_check_on_updated_head_fails(monkeypatch):
+    red = _rollup(NEW, _run_check("lint"), _run_check("postgres", conclusion="CANCELLED", required=False))
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")], checks=[red])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "postgres" in res["summary"] and not _merged(calls)
 
 
 def test_405_required_checks_in_progress_waits_and_retries(monkeypatch):
