@@ -312,6 +312,7 @@ def run_request(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    lease_token: str = "",
 ) -> dict:
     """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
 
@@ -332,6 +333,7 @@ def run_request(
         resume_id=resume_id,
         chain_key=chain_key,
         held_scope=held_scope or "",
+        lease_token=lease_token,
     )
     launcher = _eng()._get_launcher()
     if not (hasattr(launcher, "start") and hasattr(launcher, "wait")):
@@ -354,6 +356,7 @@ def run_request(
                 retry_of=retry_of,
                 chain_key=chain_key,
                 replay_of=replay_of,
+                lease_token=lease_token,
             )
         finally:
             eng._leave_launcher_runner()

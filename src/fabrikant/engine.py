@@ -489,8 +489,13 @@ def _init_record(
     replay_of: str = "",
     initial_vars: dict | None = None,
     spec_snapshot: dict | None = None,
+    record_claimed: bool = False,
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
+
+    ``record_claimed``: the dispatcher already moved the queued record to ``running`` and
+    holds its run lease (handed to this process via the request's lease token), so the fresh
+    record write is expected to replace exactly that claimed ``running`` record.
 
     ``attempt``/``retry_of``/``trigger_key`` (ADR 0036) are set only on new
     records; a resume already carries the values of the original run.
@@ -564,8 +569,14 @@ def _init_record(
     # wins, a concurrent reject rules it out).
     if resume_id:
         STORE.write(project_name, run_id, record, expect=RunStatus.NEEDS_APPROVAL)
+    elif record_claimed:
+        # Dispatcher handoff: it acquired the run lease and claimed the queued record
+        # (`queued → running`); this process runs under that lease and completes the record.
+        STORE.write(project_name, run_id, record, expect=RunStatus.RUNNING, spec_snapshot=spec_snapshot)
     else:
-        STORE.write(project_name, run_id, record, allow_missing=True, spec_snapshot=spec_snapshot)
+        STORE.write(
+            project_name, run_id, record, allow_missing=True, expect=RunStatus.QUEUED, spec_snapshot=spec_snapshot
+        )
     return record, run_id, start_i
 
 
@@ -1234,6 +1245,7 @@ def run_loop(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    lease_token: str = "",
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -1252,6 +1264,8 @@ def run_loop(
     = compute from spec + trigger.
     replay_of: run id of the original if this is a replay (ADR 0061);
     "" = no replay.
+    lease_token: token of a run lease a dispatcher already acquired in this process
+    (handoff: this run adopts that lease instead of releasing it itself).
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
@@ -1272,6 +1286,7 @@ def run_loop(
             retry_of=retry_of,
             chain_key=chain_key,
             replay_of=replay_of,
+            lease_token=lease_token,
         )
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
@@ -1315,7 +1330,7 @@ def run_loop(
     with (
         project_github(spec),  # GitHub identities
         hosting.spec_context(spec),  # hosting provider (ADR 0062)
-        run_lease.held(project_name, run_id),
+        run_lease.held(project_name, run_id, lease_token=lease_token) as lease,
     ):
         return _run_loop(
             spec,
@@ -1336,6 +1351,7 @@ def run_loop(
             chain_key,
             replay_of,
             snapshot=snapshot,
+            record_claimed=lease.adopted,
         )
 
 
@@ -1357,6 +1373,7 @@ def _run_loop(
     chain_key: str = "",
     replay_of: str = "",
     snapshot: dict | None = None,
+    record_claimed: bool = False,
 ) -> dict:
     """Body of :func:`run_loop` with an already resolved spec snapshot (``snapshot``: the per-run spec
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
@@ -1373,6 +1390,7 @@ def _run_loop(
                 and existing.get("status")
                 in (
                     RunStatus.QUEUED.value,
+                    RunStatus.RUNNING.value,
                     RunStatus.NEEDS_APPROVAL.value,
                 )
             ):
@@ -1394,6 +1412,7 @@ def _run_loop(
         replay_of,
         initial_vars,
         spec_snapshot=snapshot,
+        record_claimed=record_claimed,
     )
     if not resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key

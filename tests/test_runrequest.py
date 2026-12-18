@@ -132,3 +132,11 @@ def test_resume_without_dispatch_id_gets_a_unique_token():
     assert second.dispatch_id
     assert first.dispatch_id != second.dispatch_id
     assert RunRequest.from_json(first.to_json()) == first
+
+
+def test_lease_token_round_trips_and_is_omitted_when_empty():
+    request = _request(lease_token="lease-1")
+    assert RunRequest.from_json(request.to_json()) == request
+    assert RunRequest.from_json(request.to_json()).lease_token == "lease-1"
+    assert "lease_token" not in _request().to_dict()
+    assert RunRequest.from_json(_request().to_json()) == _request()

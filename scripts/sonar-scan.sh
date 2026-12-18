@@ -20,6 +20,10 @@
 #
 # Env overrides:
 #   SONAR_HOST_URL        (default: http://127.0.0.1:9000)
+#   SONAR_PUBLIC_URL      base of every link in the PR report (sonar-pr-report.py): a cluster's
+#                         SONAR_HOST_URL is a service DNS name no PR reader can open. The API calls
+#                         keep SONAR_HOST_URL. Unset = links from SONAR_HOST_URL; set to the empty
+#                         string = no links at all.
 #   SONAR_TOKEN           scanner token from the environment — wins over the token file and the
 #                         admin-creds generation (the agent sandbox has no token file; ADR 0050)
 #   SONAR_ADMIN_USER      (default: admin)
@@ -387,8 +391,10 @@ else
 fi
 
 # No coverage file → Sonar reports 0 % only as an analysis warning; make it visible here. Not an error:
-# a PR without an affected test package legitimately produces none.
+# a PR without an affected test package legitimately produces none. COVERAGE_PRODUCED also tells the
+# PR report (step 6b) whether coverage was measured at all — never inferred from files/log text there.
 COVERAGE_ARGS=()
+COVERAGE_PRODUCED=""
 if [ -n "$COVERAGE_PATHS" ]; then
   COVERAGE_ARGS=("-Dsonar.python.coverage.reportPaths=$COVERAGE_PATHS")
   IFS=',' read -ra cov_patterns <<< "$COVERAGE_PATHS"
@@ -397,6 +403,7 @@ if [ -n "$COVERAGE_PATHS" ]; then
     if compgen -G "$pattern" >/dev/null; then cov_found=1; fi
   done
   [ -n "$cov_found" ] || log "WARNING: no coverage report for '$COVERAGE_PATHS' in $PROJECT_DIR"
+  COVERAGE_PRODUCED="$cov_found"
 fi
 
 # 4b) Analyzer reports (ruff/bandit/pyright) → external issues. Empty beforehand: no upload of stale reports.
@@ -495,8 +502,15 @@ fi
 # discards external findings for files it does not index (scripts/, Dockerfiles, workflows).
 if [ -n "$CLI_PR" ]; then
   git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE failed — using the local state"
+  # Flags from the scan's own state (never inferred by the report from files/log text):
+  # no coverage report found for COVERAGE_PATHS → "not measured"; no analyzer stage → "not run".
+  REPORT_ARGS=()
+  if [ -n "$COVERAGE_PATHS" ] && [ -z "$COVERAGE_PRODUCED" ]; then
+    REPORT_ARGS+=(--no-coverage)
+  fi
+  [ -n "$LINT_CMD" ] || REPORT_ARGS+=(--no-lint)
   uv run python scripts/sonar-pr-report.py --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" \
-    --lint-dir "$LINT_DIR" $POST
+    --lint-dir "$LINT_DIR" ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"} $POST
   exit 0
 fi
 

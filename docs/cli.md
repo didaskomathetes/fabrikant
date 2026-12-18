@@ -21,6 +21,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `template create <name> [--project <PROJECT>] [--out <OUT>] [--force]` | Scaffold a new spec from a template |
 | `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
 | `run-job` | Run one serialized run request from FABRIKANT_RUN_REQUEST (orchestrator container) |
+| `dispatch` | Claim queued runs from the run store and start them (dispatcher; no HTTP) |
 | `replay <run_id> [--project <PROJECT>] [--yes]` | Re-execute a finished run with pinned inputs (ADR 0061) |
 | `golden capture <project> <loop> <run_id> [--name <NAME>] [--force]` | Pin a golden from a finished run |
 | `golden show <project> [<name>]` | Show goldens |
@@ -64,7 +65,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `template create` | `--project <PROJECT>` | Project name for the scaffolded spec (default: template name) |
 | `template create` | `--out <OUT>` | Output directory (default: the primary projects dir) |
 | `template create` | `--force` | Overwrite an existing spec file |
-| `run` | `--var <K=V>` | Initial variable (may be repeated) |
+| `run` | `--var <K=V>` | Initial variable (may be repeated; spec variables cannot be overridden) |
 | `replay` | `--project <PROJECT>` | Project (otherwise derived from the run) |
 | `replay` | `--yes` | Skip confirmation (required without a TTY) |
 | `golden capture` | `<run_id>` | Id of the finished baseline run |

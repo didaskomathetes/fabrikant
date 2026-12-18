@@ -22,6 +22,7 @@ except ImportError:
 from . import config
 from .context import _PLACEHOLDER_RE
 from .slack import ALERT_VARS
+from .spec_yaml import load_yaml
 
 # Runtime variables set by the engine: a `vars` key of the same name would shadow them.
 RESERVED_VARS = frozenset(
@@ -136,7 +137,7 @@ def _load_template(name: str, spec_path: Path | None) -> dict:
     f = find_template(name, spec_path)
     if f is None:
         raise ValueError(t("spec_expand.template_not_found_name_letters", name=name))
-    data = yaml.safe_load(f.read_text()) if yaml else None
+    data = load_yaml(f.read_text()) if yaml else None
     if not isinstance(data, dict) or not isinstance(data.get("loop"), dict):
         raise ValueError(t("spec_expand.template_mapping_with_loop_expected", name=name, f=f))
     if not isinstance(data.get("params") or {}, dict):
