@@ -609,6 +609,24 @@ def test_pr_exports_title_for_approval_context(monkeypatch, tmp_path, existing):
     assert ctx["pr_title"] == ("Old title" if existing else "New r1")
 
 
+def test_pr_created_exports_head_sha(monkeypatch, tmp_path):
+    """A newly created PR exports its head SHA for later gates and reviews."""
+    repo = _make_repo(tmp_path)
+    head = "abc123def456"
+
+    def _fake(method, url, token, payload=None):
+        if method == "GET":
+            return []
+        return {"number": 7, "html_url": "https://gh/pr/7", "head": {"sha": head}}
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(gitops, "_gh_api", _fake)
+    ctx = _ctx(repo)
+    res = pr._step_pr(ctx, {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert ctx["pr_head_sha"] == head
+
+
 def test_pr_creates_when_lookup_empty(monkeypatch, tmp_path):
     """No open PR for the head branch → normal create path."""
     repo = _make_repo(tmp_path)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from helpers import put_run
 
-from fabrikant import chat
+from fabrikant import chat, engine
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import service, step_run, store
@@ -52,6 +52,16 @@ loops:
         type: shell
         cmd: "echo signed"
         approval: true
+  dynamic_gated:
+    triggers: [{{type: on_pr, repo: o/r}}]
+    steps:
+      - {{name: gate, type: human_gate, repo: o/r}}
+      - {{name: merge, type: shell, cmd: "echo merged"}}
+  tiered:
+    tier: 2
+    triggers: [{{type: on_pr, repo: o/r}}]
+    steps:
+      - {{name: work, type: shell, cmd: "echo work"}}
 """
     )
 
@@ -175,3 +185,137 @@ def test_update_branch_edges_round_trip():
     assert update_branch_edges(ctx["pr_update_branch_edges"]) == [(A, B), (B, C)]
     assert update_branch_edges("") == []
     assert update_branch_edges("bad") == []
+
+
+def test_a_head_reached_by_chained_update_branch_merges_keeps_the_approval(project):
+    first = _run("r1")
+    _respond(first["approval"]["decision_request"], "approve")
+    rec = get_run("r1", PROJECT)
+    assert rec is not None
+    rec["vars"]["pr_update_branch_edges"] = f"{A}>{B},{B}>{C}"
+    put_run(PROJECT, rec)
+
+    retry = _run("r2", head=C, retry_of="r1")
+
+    assert retry["status"] == "pass"
+    assert len(_requests()) == 1
+
+
+def test_a_retry_without_a_predecessor_record_opens_a_fresh_request(project):
+    retry = _run("r2", retry_of="missing")
+
+    assert retry["status"] == "needs_approval"
+    assert len(_requests()) == 1
+
+
+def test_an_unreadable_predecessor_record_keeps_the_same_head_approval(project, monkeypatch):
+    first = _run("r1")
+    _respond(first["approval"]["decision_request"], "approve")
+    real = engine.get_run
+
+    def flaky(run_id: str, project: str | None = None):
+        if run_id == "r1":
+            raise RuntimeError("store down")
+        return real(run_id, project)
+
+    monkeypatch.setattr(engine, "get_run", flaky)
+    retry = _run("r2", retry_of="r1")
+
+    assert retry["status"] == "pass"
+    assert len(_requests()) == 1
+
+
+def test_a_failed_approval_lookup_opens_a_fresh_gate_request(project, monkeypatch):
+    first = _run("r1")
+    _respond(first["approval"]["decision_request"], "approve")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("decision store down")
+
+    monkeypatch.setattr(step_run, "reusable_approval", boom)
+    retry = _run("r2", retry_of="r1")
+
+    assert retry["status"] == "needs_approval"
+    assert len(_requests()) == 2
+
+
+def test_reusable_approval_requires_a_valid_start(project):
+    assert step_run.reusable_approval(PROJECT, {"head_sha": A}, run_id="r2", started="not-a-date") is None
+
+
+def test_reusable_approval_ignores_a_decision_for_another_pr(project):
+    first = _run("r1")
+    req = service.get(first["approval"]["decision_request"])
+    _respond(req.id, "approve")
+
+    other_pr = {**req.subject, "pr": "https://github.com/o/r/pull/99"}
+
+    assert step_run.reusable_approval(PROJECT, other_pr, run_id="r9", started="9999-01-01T00:00:00+00:00") is None
+
+
+def test_a_dynamic_gate_is_reused_on_a_retry_for_the_same_head(project, monkeypatch):
+    def _gate(ctx, step, emit):
+        if ctx.get("human_gate_passed") == "true":
+            return {"ok": True, "summary": "approved", "agent_session": f"sess-{ctx['run_id']}"}
+        ctx["human_gate_passed"] = "true"
+        return {
+            "ok": True,
+            "needs_approval": True,
+            "approval": {"reason": "criticality", "what": "Critical: schema change"},
+            "summary": "critical",
+        }
+
+    monkeypatch.setattr(engine, "_step_human_gate", _gate)
+    first = run_loop(
+        PROJECT,
+        "dynamic_gated",
+        trigger=f"on_pr:#42@{A}",
+        initial_vars=_vars(A),
+        run_id="d1",
+        chain_key="pr:o/r#42",
+    )
+    assert first["status"] == "needs_approval"
+    _respond(first["approval"]["decision_request"], "approve")
+    assert get_run("d1", PROJECT)["status"] == "pass"
+
+    retry = run_loop(
+        PROJECT,
+        "dynamic_gated",
+        trigger=f"on_pr:#42@{A}",
+        initial_vars=_vars(A),
+        run_id="d2",
+        attempt=1,
+        retry_of="d1",
+        chain_key="pr:o/r#42",
+    )
+
+    assert retry["status"] == "pass" and retry["approved_by"] == "ann"
+    assert len(_requests()) == 1
+
+
+def test_a_tier_gate_is_reused_on_a_retry_for_the_same_head(project):
+    first = run_loop(
+        PROJECT,
+        "tiered",
+        trigger=f"on_pr:#42@{A}",
+        initial_vars=_vars(A),
+        run_id="t1",
+        chain_key="pr:o/r#42",
+    )
+    assert first["status"] == "needs_approval" and first["waiting_step"] == "tier-approval"
+    _respond(first["approval"]["decision_request"], "approve")
+    assert get_run("t1", PROJECT)["status"] == "pass"
+
+    retry = run_loop(
+        PROJECT,
+        "tiered",
+        trigger=f"on_pr:#42@{A}",
+        initial_vars=_vars(A),
+        run_id="t2",
+        attempt=1,
+        retry_of="t1",
+        chain_key="pr:o/r#42",
+    )
+
+    assert retry["status"] == "pass"
+    assert len(_requests()) == 1
