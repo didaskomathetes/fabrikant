@@ -460,6 +460,8 @@ def test_display_only_fallback_hides_env_agent_password_without_a_state_db(monke
     out = connections.apply_to_step({"type": "agent", "connection": "env"}, with_secret=False)
     assert "password" not in out
     assert connections.resolve_connection(None, AGENT, with_secret=False).secret == ""
+    monkeypatch.setattr(connections, "db_connections", lambda *a, **k: [])
+    assert next(c for c in connections.list_connections(with_secret=False) if c.name == "env").secret == ""
 
 
 def test_resolve_default_llm_falls_back_to_env_without_a_state_db(monkeypatch):
