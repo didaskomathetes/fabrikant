@@ -285,7 +285,7 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     if request.lease_token:
         # A dispatcher's in-process lease token is meaningless in the Job pod; the orchestrator
         # acquires its own lease, while the dispatcher's claim on the running record stands.
-        request = replace(request, lease_token="", record_claimed=True)
+        request = replace(request, lease_token="", record_claimed=True)  # nosec B106 - lease handoff, not a secret
     dispatch_id = request.dispatch_id
     labels = run_job_labels(settings, request.run_id, dispatch_id)
     env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": _env_value(request.to_json())}]
