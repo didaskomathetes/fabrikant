@@ -35,7 +35,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- The SonarQube analysis covers the infrastructure code too (ADR 0104, #756): `[tool.sonar] sources`
+- The SonarQube analysis covers the infrastructure code too (#756): `[tool.sonar] sources`
   spans `src`, `scripts`, `deploy` (the Helm charts), `.github` and the root `Dockerfile`/
   `compose.yaml` — the Kubernetes/Docker/YAML rules report on the charts and Dockerfiles, and the
   shellcheck/hadolint/actionlint findings of `scripts/lint.sh --reports` land as external issues
