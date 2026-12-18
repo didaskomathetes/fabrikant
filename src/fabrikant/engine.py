@@ -63,6 +63,7 @@ from .engine_checkpoint import (
     _drop_checkpoint,
     _drop_run_checkpoint,
     _drop_source_checkpoint,
+    _drop_step_artifacts,
     _end_checkpoint,
     _finish_workdir,
     _merge_agent_state,
@@ -148,7 +149,7 @@ from .issue_context import fill_manual_issue_vars
 from .memory import gateway as memory_gateway
 from .memory import run_proposals as memory_proposals
 from .observability import Level
-from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
+from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     claim_run,
     get_run,
@@ -234,6 +235,7 @@ __all__ = [
     "_drop_checkpoint",
     "_drop_run_checkpoint",
     "_drop_source_checkpoint",
+    "_drop_step_artifacts",
     "_emit_approval",
     "_end_checkpoint",
     "_execute_step",
@@ -1579,7 +1581,10 @@ def _run_loop(
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
     # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
-    _end_checkpoint(rn, str(record["status"]))
+    status = str(record["status"])
+    _end_checkpoint(rn, status)
+    if status in TERMINAL_RUN_STATUSES:
+        _drop_step_artifacts(rn.project, rn.run_id, rn.emit)
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)
