@@ -450,6 +450,12 @@
           "items": { "$ref": "#/$defs/step_artifact" },
           "description": "shell: artifacts this step needs from an earlier step, placed into the step workdir before it runs only when the stored artifact's worktree tree hash matches the current tree; otherwise the file is absent (never stale data) and the run log says why."
         },
+        "helpers": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused."
+        },
         "extra_context": {
           "x-types": ["llm", "agent", "review", "pr_review", "human_gate"],
           "type": "array",
