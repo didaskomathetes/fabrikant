@@ -9,6 +9,8 @@ parallel xdist workers into the final report.  Only files served from ``src/fabr
 
 from __future__ import annotations
 
+import bisect
+import contextlib
 import heapq
 import json
 import os
@@ -173,17 +175,17 @@ def coverage_lines(source: str, functions: list[dict[str, Any]]) -> dict[int, bo
     parsed = _parse_source(source)
     ranges = _convert_utf16_ranges(_flatten_ranges(functions), source)
     segments = _effective_segments(ranges)
+    segment_ends = [end for _, end, _ in segments]
     result: dict[int, bool] = {}
-    seg_index = 0
     for line_index, (line_start, line_end) in enumerate(zip(parsed.line_starts, parsed.line_ends, strict=True)):
         stripped_line = parsed.stripped[line_start:line_end]
         if not stripped_line.strip():
             continue  # blank or comment-only line
-        while seg_index < len(segments) and segments[seg_index][1] <= line_start:
-            seg_index += 1
         covered = False
         executable = False
-        for seg_start, seg_end, count in segments[seg_index:]:
+        seg_index = bisect.bisect_right(segment_ends, line_start)
+        while seg_index < len(segments):
+            seg_start, seg_end, count = segments[seg_index]
             if seg_start >= line_end:
                 break
             a, b = max(seg_start, line_start), min(seg_end, line_end)
@@ -191,6 +193,7 @@ def coverage_lines(source: str, functions: list[dict[str, Any]]) -> dict[int, bo
                 executable = True
                 if count > 0:
                     covered = True
+            seg_index += 1
         if executable or not segments:
             result[line_index + 1] = covered
     return result
@@ -265,9 +268,11 @@ class CoverageCollector:
             for script in result:
                 self.add_script(str(script.get("url", "")), script.get("functions") or [])
             cdp.send("Profiler.stopPreciseCoverage")
-            cdp.detach()
         except Exception:  # the page/browser may already be gone during teardown
             pass
+        finally:
+            with contextlib.suppress(Exception):  # best-effort teardown; never fail the test
+                cdp.detach()
 
     def stop_all(self) -> None:
         for page, _ in list(self._pages.values()):

@@ -73,6 +73,20 @@ def test_coverage_lines_converts_utf16_offsets_for_non_bmp_characters():
     assert jc.coverage_lines(source, functions) == {1: True, 2: True, 3: False}
 
 
+def test_coverage_lines_skips_segments_before_each_line():
+    source = "const a = 1;\n\n// gap\nconst b = 2;\nconst c = 3;\n"
+    functions = [
+        {
+            "ranges": [
+                {"startOffset": 0, "endOffset": 12, "count": 1},
+                {"startOffset": source.index("const b"), "endOffset": source.index("const c"), "count": 0},
+                {"startOffset": source.index("const c"), "endOffset": len(source), "count": 1},
+            ]
+        }
+    ]
+    assert jc.coverage_lines(source, functions) == {1: True, 4: False, 5: True}
+
+
 def test_coverage_lines_merges_adjacent_segments():
     source = "const a = 1;\nconst b = 2;\n"
     segments = jc._effective_segments([(0, 10, 1), (10, len(source), 1)])
@@ -138,13 +152,29 @@ def test_collector_page_lifecycle_snapshots_and_ignores_errors(monkeypatch):
     collector.stop_page(page)
     assert ("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True}) in sent
     assert ("add", "http://x/app.js") in sent
+    assert sent[-1] == ("detach", None)
 
-    # A page whose CDP session already died must not raise during teardown.
+    # A failing coverage pull must not leave the CDP session attached or raise during teardown.
+    sent.clear()
     Context.fail = True
     page2 = SimpleNamespace(context=Context())
     collector.start_page(page2)
     collector.stop_page(page2)
+    assert ("Profiler.takePreciseCoverage", None) in sent
+    assert sent[-1] == ("detach", None)
     collector.stop_all()  # no active pages left
+
+    # A failing detach is swallowed like the rest of the teardown.
+    class DetachFailCdp(Cdp):
+        def detach(self) -> None:
+            raise RuntimeError("already gone")
+
+    class DetachFailContext:
+        def new_cdp_session(self, page: Any) -> DetachFailCdp:
+            return DetachFailCdp()
+
+    collector.start_page(SimpleNamespace(context=DetachFailContext()))
+    collector.stop_all()
 
 
 def test_collector_start_page_ignores_cdp_errors_and_non_chromium_pages():
