@@ -53,7 +53,7 @@ from ..i18n import t
 from ..runmodel import FailureKind
 from ..validation import validate_branch_name
 from .git import _git
-from .pr_merge import VERIFIED_HEAD_CTX, conflicts_with_base, wait_for_updated_pr
+from .pr_merge import VERIFIED_HEAD_CTX, conflicts_with_base, record_update_branch, wait_for_updated_pr
 
 # update-branch answers 422 for a real merge conflict and for a stale expected_head_sha.
 _UPDATE_REJECTED_STATUS = 422
@@ -115,6 +115,8 @@ def _export_pr(ctx: dict, pr: PullRequest) -> None:
         ctx["pr_url"] = pr.url
     if pr.title:
         ctx["pr_title"] = pr.title
+    if pr.head_sha:
+        ctx["pr_head_sha"] = pr.head_sha
 
 
 def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, branch: str) -> str:
@@ -188,6 +190,7 @@ def _record_updated_head(ctx: dict, old_head: str, new_head: str) -> None:
     bound = str(ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
     if not bound or bound == old_head:
         ctx[VERIFIED_HEAD_CTX] = new_head
+        record_update_branch(ctx, old_head, new_head)
 
 
 def _find_open_pr(provider: Provider, repo_cfg: str, head_branch: str) -> PullRequest | None:
