@@ -80,6 +80,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `failure_kind` | `transient` \| `environment` \| `outcome` | optional | Failure class (ADR 0035) for non-zero exit codes; shell steps only. |
 | `fix_round` | object | optional | shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. Default off (absent). |
 | `done_marker` | boolean | optional | shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps. |
+| `helpers` | list of string | optional | shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused. |
 | `extra_context` | list of → `context_source` | optional | Step-level prompt context sources for LLM steps (ADR 0008); false disables the project-level context for this step. |
 | `cmd` | string | optional | shell: command (sh -c in the workdir; {variables} substituted). |
 | `timeout` | → `numeric` | optional | Step timeout in seconds (>= 0; shell, http, llm, agent). |

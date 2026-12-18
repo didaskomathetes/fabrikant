@@ -314,14 +314,17 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
 step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
-resolver leaves that spelling alone).
+resolver leaves that spelling alone). A sandboxed shell step lists companion helpers of its `cmd` scripts
+under the step key `helpers:` (extra script paths, resolved by the same rules; entries are literal, so
+substituted values never add mounts, and absolute or `..` paths are refused).
 
 **Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
 job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
 stores a version id and hashes), when the `spec_snapshots` table is removed. When a run starts, fabrikant
 stores a snapshot with the run in the run store. It holds only: the expanded spec, every `prompt_file` the
 spec references, the helper scripts a step's `cmd` names literally (`scripts/name.sh`, the same rule as the
-sandbox helper mounts — substituted values never add files, a path with `..` is never resolved) and the
+sandbox helper mounts — substituted values never add files, a path with `..` is never resolved), the explicit
+`helpers:` paths of sandboxed shell steps and the
 files the spec lists under the optional top-level key `snapshot_files` (paths relative to the spec directory,
 for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
 a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from

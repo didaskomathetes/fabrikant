@@ -98,6 +98,58 @@ def test_errors_name_the_step(tmp_path):
     assert any("nope.md" in e and "step a" in e.lower() for e in spec_snapshot.snapshot_errors(spec))
 
 
+def test_helpers_are_snapshotted_without_being_named_in_cmd(tmp_path):
+    spec = _spec(
+        tmp_path,
+        {
+            "type": "shell",
+            "name": "scan",
+            "cmd": "bash scripts/main.sh",
+            "sandboxed": True,
+            "helpers": ["scripts/probe.py", "report.py"],
+        },
+    )
+    scripts = tmp_path / "specs" / "scripts"
+    scripts.mkdir()
+    (scripts / "main.sh").write_text("#!/bin/sh\necho main\n")
+    (scripts / "probe.py").write_text("print(1)\n")
+    (scripts / "report.py").write_text("print(2)\n")
+    assert spec_snapshot.snapshot_errors(spec) == []
+    files = spec_snapshot.build_snapshot(spec)["files"]
+    assert [f["path"] for f in files] == ["scripts/main.sh", "scripts/probe.py", "scripts/report.py"]
+
+
+def test_helpers_dotdot_absolute_and_empty_refused_or_ignored_in_snapshot(tmp_path):
+    spec = _spec(
+        tmp_path,
+        {
+            "type": "shell",
+            "name": "scan",
+            "cmd": "bash scripts/main.sh",
+            "sandboxed": True,
+            "helpers": ["scripts/../secret.env", "/etc/passwd", ""],
+        },
+    )
+    scripts = tmp_path / "specs" / "scripts"
+    scripts.mkdir()
+    (scripts / "main.sh").write_text("#!/bin/sh\n")
+    (tmp_path / "specs" / "secret.env").write_text("TOKEN=x\n")
+    errors = spec_snapshot.snapshot_errors(spec)
+    assert any("scripts/../secret.env" in e and ".." in e for e in errors)
+    assert any("/etc/passwd" in e for e in errors)
+    assert not any("secret.env" in f["path"] for f in spec_snapshot.build_snapshot(_without_errors(spec))["files"])
+
+
+def _without_errors(spec: dict) -> dict:
+    """Copy of ``spec`` with only the safe helper for a build assertion."""
+    clean = {
+        **spec,
+        "loops": {**spec["loops"], "s": {**spec["loops"]["s"], "steps": [{**spec["loops"]["s"]["steps"][0]}]}},
+    }
+    clean["loops"]["s"]["steps"][0]["helpers"] = []
+    return clean
+
+
 def test_snapshot_files_oversize_refused(tmp_path, monkeypatch):
     spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "true"})
     (tmp_path / "specs" / "big.txt").write_text("12345")

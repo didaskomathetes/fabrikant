@@ -661,6 +661,8 @@ MESSAGES: dict[str, str] = {
     "specs.failure_kind_must_be_one": "{where}: failure_kind muss einer von {v2} sein (ist {value!r})",
     "specs.done_marker_only_applies_to": "{where}: done_marker gilt nur für shell-Steps (ist {v2!r})",
     "specs.done_marker_must_be_bool": "{where}: done_marker muss true/false sein (ist {value!r})",
+    "specs.helpers_only_for_sandboxed_shell": "{where}: helpers gilt nur für sandboxed shell-Steps (ist {v2!r})",
+    "specs.helpers_must_be_a": "{where}: helpers muss eine Liste nicht-leerer Skriptpfade sein (ist {helpers!r})",
     "specs.fix_round_only_applies_to": "{where}: fix_round gilt nur für shell-Steps (ist {v2!r})",
     "specs.fix_round_agent_must_be_a": "{where}: fix_round.agent muss ein nicht-leerer String sein (ist {value!r})",
     "specs.fix_round_must_be_int": "{where}: fix_round.{key} muss ein Integer >= 1 sein (ist {value!r})",

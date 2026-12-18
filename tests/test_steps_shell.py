@@ -170,6 +170,33 @@ def test_shell_sandbox_mounts_resolved_spec_helper(tmp_path, monkeypatch):
     assert calls[0]["helper_files"] == (str(helper),)
 
 
+def test_shell_sandbox_mounts_explicit_helpers_without_naming_them_in_cmd(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    calls = _capture_run_shell(monkeypatch)
+    spec = tmp_path / "spec"
+    scripts = spec / "scripts"
+    scripts.mkdir(parents=True)
+    main = scripts / "scan.sh"
+    companion = scripts / "probe.py"
+    bare = scripts / "report.py"
+    main.write_text("echo ok\n")
+    companion.write_text("print(1)\n")
+    bare.write_text("print(2)\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    _step_shell(
+        {"workdir": str(work), "spec_path": str(spec / "spec.yaml")},
+        {
+            "type": "shell",
+            "cmd": "sh scripts/scan.sh",
+            "sandboxed": True,
+            "helpers": ["scripts/probe.py", "report.py"],
+        },
+        NOOP,
+    )
+    assert calls[0]["helper_files"] == (str(main), str(companion), str(bare))
+
+
 def test_shell_timeout(tmp_path):
     """Timeout raises subprocess.TimeoutExpired (caught by the engine)."""
     import subprocess
@@ -720,6 +747,52 @@ def test_shell_sandboxed_with_identity_runs_the_spec_helper(tmp_path, monkeypatc
     _step_shell(ctx, step, NOOP)
     helper = str(spec_dir / "scripts" / "which.sh")
     assert calls[0]["cmd"] == f"sh {helper}" and calls[0]["helper_files"] == (helper,)
+
+
+def test_shell_sandbox_helpers_ignore_substituted_values_and_dotdot(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    calls = _capture_run_shell(monkeypatch)
+    spec = tmp_path / "spec"
+    scripts = spec / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "check.sh").write_text("echo ok\n")
+    (scripts / "companion.py").write_text("print(1)\n")
+    (spec / "secret.env").write_text("TOKEN=x\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    ctx = {
+        "workdir": str(work),
+        "spec_path": str(spec / "spec.yaml"),
+        "title": "scripts/companion.py",
+    }
+    _step_shell(
+        ctx,
+        {
+            "type": "shell",
+            "cmd": "bash scripts/check.sh {title}",
+            "sandboxed": True,
+            "helpers": ["scripts/../secret.env", "/etc/passwd", "{title}"],
+        },
+        NOOP,
+    )
+    assert calls[0]["helper_files"] == (str(scripts / "check.sh"),)
+
+
+def test_shell_sandboxed_with_identity_prefers_spec_helper_and_mounts_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok"})
+    calls = _capture_run_shell(monkeypatch)
+    ctx, spec_dir = _same_named_helper(tmp_path)
+    step = {
+        "type": "shell",
+        "cmd": "sh scripts/which.sh",
+        "sandboxed": True,
+        "github_identity": "reviewer",
+        "helpers": ["scripts/which.sh"],
+    }
+    _step_shell(ctx, step, NOOP)
+    helper = str(spec_dir / "scripts" / "which.sh")
+    assert calls[0]["helper_files"] == (helper,)
 
 
 def test_shell_identity_token_is_redacted_from_output(tmp_path, monkeypatch):

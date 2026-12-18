@@ -442,6 +442,16 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
     return []
 
 
+def _validate_helpers(st: dict, where: str) -> list[str]:
+    """`helpers`: extra script paths mounted next to `cmd` references, sandboxed shell steps only."""
+    if st.get("type") != "shell" or st.get("sandboxed") is not True:
+        return [_t("specs.helpers_only_for_sandboxed_shell", where=where, v2=st.get("type"))]
+    helpers = st["helpers"]
+    if not isinstance(helpers, list) or not all(isinstance(h, str) and h.strip() for h in helpers):
+        return [_t("specs.helpers_must_be_a", where=where, helpers=helpers)]
+    return []
+
+
 def _fix_round_int(value: object) -> int | None:
     """Integer >= 1 from an int or an integer string (``vars:`` substitution); otherwise None."""
     if isinstance(value, bool):
@@ -1027,6 +1037,8 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                         errs += _validate_failure_kind(st, where)
                     if "done_marker" in st:
                         errs += _validate_done_marker(st, where)
+                    if "helpers" in st:
+                        errs += _validate_helpers(st, where)
                     if "fix_round" in st:
                         errs += _validate_fix_round(st, where)
                     stype = st.get("type")

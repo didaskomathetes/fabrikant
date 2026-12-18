@@ -10,7 +10,12 @@ import pytest
 from helpers import SCRIPTS_DIR, load_script
 
 from fabrikant import config
-from fabrikant.spec_sources import resolve_script_paths, resolve_script_references
+from fabrikant.spec_sources import (
+    helper_rel_candidates,
+    resolve_helper_paths,
+    resolve_script_paths,
+    resolve_script_references,
+)
 
 SHIM = SCRIPTS_DIR / "pr-status.py"
 PACKAGED = config.SCRIPTS_DIR / "pr-status.py"
@@ -153,3 +158,54 @@ def test_pwd_script_path_is_left_for_the_worktree(tmp_path):
     """`$PWD/scripts/...` opts into the worktree's copy: the resolver must not rewrite it."""
     result = resolve_script_references("bash $PWD/scripts/lint.sh", tmp_path / "spec.yaml", workdir=tmp_path)
     assert result.command == "bash $PWD/scripts/lint.sh" and result.rewrites == ()
+
+
+def test_helper_candidates_accept_named_and_bare_scripts_and_refuse_escapes():
+    assert helper_rel_candidates("./scripts/a.py") == ["scripts/a.py"]
+    assert helper_rel_candidates("a.py") == ["a.py", "scripts/a.py"]
+    assert helper_rel_candidates("lib/a.py") == ["lib/a.py"]
+    assert helper_rel_candidates("../secret") == []
+    assert helper_rel_candidates("scripts/../secret") == []
+    assert helper_rel_candidates("/etc/passwd") == []
+    assert helper_rel_candidates("") == []
+
+
+def test_resolve_helper_paths_prefers_spec_dir_and_handles_bare_names(tmp_path):
+    spec = tmp_path / "spec"
+    (spec / "scripts").mkdir(parents=True)
+    written = spec / "scripts" / "probe.py"
+    written.write_text("print(1)\n")
+    (spec / "root.py").write_text("print(2)\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    assert resolve_helper_paths(["scripts/probe.py", "probe.py", "root.py"], spec / "spec.yaml", workdir=work) == [
+        str(written),
+        str(written),
+        str(spec / "root.py"),
+    ]
+
+
+def test_resolve_helper_paths_worktree_first_skips_mounted_copy(tmp_path):
+    spec = tmp_path / "spec"
+    (spec / "scripts").mkdir(parents=True)
+    written = spec / "scripts" / "probe.py"
+    written.write_text("spec\n")
+    work = tmp_path / "work"
+    (work / "scripts").mkdir(parents=True)
+    (work / "scripts" / "probe.py").write_text("work\n")
+    assert resolve_helper_paths(["scripts/probe.py"], spec / "spec.yaml", workdir=work, prefer_worktree=True) == []
+    assert resolve_helper_paths(["scripts/probe.py"], spec / "spec.yaml", workdir=work, prefer_worktree=False) == [
+        str(written)
+    ]
+
+
+def test_resolve_helper_paths_skips_missing_absolute_and_dotdot(tmp_path):
+    spec = tmp_path / "spec"
+    (spec / "scripts").mkdir(parents=True)
+    (spec / "secret.env").write_text("TOKEN=x\n")
+    assert (
+        resolve_helper_paths(
+            ["scripts/missing.py", "scripts/../secret.env", "/etc/passwd"], spec / "spec.yaml", workdir=tmp_path
+        )
+        == []
+    )

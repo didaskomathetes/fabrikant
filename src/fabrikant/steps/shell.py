@@ -79,7 +79,7 @@ from ..runmodel import (
     split_warnings,
 )
 from ..secrets import _redact, register_secret
-from ..spec_sources import resolve_script_paths, resolve_script_references
+from ..spec_sources import resolve_helper_paths, resolve_script_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
@@ -203,6 +203,16 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     helpers: list[str] = []
     if sandboxed:
         resolve_script_paths(raw_cmd, ctx.get("spec_path"), worktree_first, helpers)
+        helpers.extend(
+            path
+            for path in resolve_helper_paths(
+                step.get("helpers") or [],
+                ctx.get("spec_path"),
+                workdir=workdir,
+                prefer_worktree=bool(worktree_first),
+            )
+            if path not in helpers
+        )
     try:
         identity_env = github_env(role) if role else None
     except (RuntimeError, ValueError) as e:

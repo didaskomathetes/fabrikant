@@ -549,6 +549,8 @@
   "spec/$defs/step/head": {"types": ["string"]},
   "spec/$defs/step/headers": {"types": ["object"]},
   "spec/$defs/step/headers/*": {"types": ["string"]},
+  "spec/$defs/step/helpers": {"types": ["array"]},
+  "spec/$defs/step/helpers/[]": {"types": ["string"]},
   "spec/$defs/step/image": {"types": ["string"]},
   "spec/$defs/step/inherit_labels": {"types": ["array"]},
   "spec/$defs/step/inherit_labels/[]": {"types": ["string"]},
