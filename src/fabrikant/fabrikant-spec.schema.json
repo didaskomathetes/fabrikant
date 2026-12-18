@@ -181,6 +181,16 @@
     }
   },
   "$defs": {
+    "step_artifact": {
+      "type": "object",
+      "description": "One step artifact declaration: a free kind name and a workdir-relative path (no traversal, no secrets).",
+      "required": ["kind", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "description": "Free artifact kind name, e.g. coverage (matched by producer and consumer)." },
+        "path": { "type": "string", "description": "File path relative to the step workdir (must not escape it)." }
+      }
+    },
     "context_source": {
       "type": "object",
       "description": "One prompt context source (extra_context entry): exactly one of file/cmd/value (ADR 0008). Untrusted by default; trusted: true only for repo-owned files and tool output.",
@@ -427,6 +437,18 @@
           "x-types": ["shell"],
           "type": "boolean",
           "description": "shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps."
+        },
+        "artifacts": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "$ref": "#/$defs/step_artifact" },
+          "description": "shell: files this step produces for later steps of the same run, stored after a successful step via the run-artifacts port with the worktree tree hash. Each entry is `{kind, path}`; kind is a free name (e.g. coverage) and path is relative to the step workdir. Never put secrets in artifacts; the port's size cap applies."
+        },
+        "inputs": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "$ref": "#/$defs/step_artifact" },
+          "description": "shell: artifacts this step needs from an earlier step, placed into the step workdir before it runs only when the stored artifact's worktree tree hash matches the current tree; otherwise the file is absent (never stale data) and the run log says why."
         },
         "extra_context": {
           "x-types": ["llm", "agent", "review", "pr_review", "human_gate"],

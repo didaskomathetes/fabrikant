@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -72,6 +73,20 @@ class ArtifactKind(StrEnum):
     AGENT_STATE = "agent-state"  # the paused run's agent state (ADR 0075, #141)
 
 
+# Step-declared artifact kinds are free names (`coverage`, `sarif`, ...) under this port-level prefix.
+_STEP_KIND_RE = re.compile(r"^step-[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def step_kind(kind: str) -> str:
+    """The port kind of a step-declared artifact kind (``coverage`` → ``step-coverage``)."""
+    return f"step-{kind}"
+
+
+def kind_name(kind: ArtifactKind | str) -> str:
+    """The wire/path name of an artifact kind (enum value or free step kind)."""
+    return kind.value if isinstance(kind, ArtifactKind) else str(kind)
+
+
 class StoreName(StrEnum):
     """The adapters of the port."""
 
@@ -88,7 +103,7 @@ class ArtifactRef:
 
     project: str
     run_id: str
-    kind: ArtifactKind
+    kind: ArtifactKind | str
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kind", _check(self.project, self.run_id, self.kind))
@@ -151,34 +166,41 @@ class ArtifactStore(ABC):
     name: StoreName
 
     @abstractmethod
-    def put(self, project: str, run_id: str, kind: ArtifactKind, data: bytes) -> None:
+    def put(self, project: str, run_id: str, kind: ArtifactKind | str, data: bytes) -> None:
         """Store ``data`` (replacing an older version); :class:`ArtifactTooLarge` above :data:`MAX_BYTES`."""
 
     @abstractmethod
-    def get(self, project: str, run_id: str, kind: ArtifactKind) -> bytes:
+    def get(self, project: str, run_id: str, kind: ArtifactKind | str) -> bytes:
         """The stored bytes; :class:`ArtifactNotFound` if there is none."""
 
     @abstractmethod
-    def delete(self, project: str, run_id: str, kind: ArtifactKind) -> None:
+    def delete(self, project: str, run_id: str, kind: ArtifactKind | str) -> None:
         """Remove the artifact (a missing one is no error)."""
 
     @abstractmethod
-    def exists(self, project: str, run_id: str, kind: ArtifactKind) -> bool:
+    def exists(self, project: str, run_id: str, kind: ArtifactKind | str) -> bool:
         """Whether an artifact is stored for this reference."""
 
 
-def _check(project: str, run_id: str, kind: ArtifactKind | str, data: bytes | None = None) -> ArtifactKind:
-    """Valid ids (no path traversal), a known kind and the size cap."""
+def _check(project: str, run_id: str, kind: ArtifactKind | str, data: bytes | None = None) -> ArtifactKind | str:
+    """Valid ids (no path traversal), a known or step-prefixed kind and the size cap."""
     from .runstore import valid_project, valid_run_id
 
-    try:
-        normalized = ArtifactKind(kind)
-    except ValueError:
-        raise ArtifactStoreError(
-            t("runartifacts.invalid_ids", project=project, run_id=run_id, kind=str(kind))
-        ) from None
+    if isinstance(kind, ArtifactKind):
+        normalized: ArtifactKind | str = kind
+    else:
+        try:
+            normalized = ArtifactKind(kind)
+        except ValueError:
+            if not isinstance(kind, str) or not _STEP_KIND_RE.fullmatch(kind):
+                raise ArtifactStoreError(
+                    t("runartifacts.invalid_ids", project=project, run_id=run_id, kind=str(kind))
+                ) from None
+            normalized = kind
     if not valid_project(project) or not valid_run_id(run_id) or "\x00" in project or "\x00" in run_id:
-        raise ArtifactStoreError(t("runartifacts.invalid_ids", project=project, run_id=run_id, kind=normalized.value))
+        raise ArtifactStoreError(
+            t("runartifacts.invalid_ids", project=project, run_id=run_id, kind=kind_name(normalized))
+        )
     if data is not None and len(data) > MAX_BYTES:
         raise ArtifactTooLarge(t("runartifacts.too_large", size=len(data), limit=MAX_BYTES))
     return normalized
@@ -192,20 +214,20 @@ class DirectoryStore(ArtifactStore):
     def __init__(self, root: Path | str | None = None):
         self.root = Path(root) if root is not None else None
 
-    def path(self, project: str, run_id: str, kind: ArtifactKind) -> Path:
+    def path(self, project: str, run_id: str, kind: ArtifactKind | str) -> Path:
         """Where the artifact lives: ``<root>/<project>/<run_id>.<kind>``.
 
         :class:`ArtifactStoreError` for an invalid id or a path that leaves the root (also through a symlink)."""
         kind = _check(project, run_id, kind)
         root = self.root if self.root is not None else config.RUNS_DIR
         try:
-            return real_path_below(root, project, f"{run_id}.{kind.value}")
+            return real_path_below(root, project, f"{run_id}.{kind_name(kind)}")
         except ValueError:
             raise ArtifactStoreError(
-                t("runartifacts.path_escape", project=project, run_id=run_id, kind=kind.value, root=root)
+                t("runartifacts.path_escape", project=project, run_id=run_id, kind=kind_name(kind), root=root)
             ) from None
 
-    def put(self, project: str, run_id: str, kind: ArtifactKind, data: bytes) -> None:
+    def put(self, project: str, run_id: str, kind: ArtifactKind | str, data: bytes) -> None:
         kind = _check(project, run_id, kind, data)
         target = self.path(project, run_id, kind)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -222,26 +244,26 @@ class DirectoryStore(ArtifactStore):
             Path(tmp).unlink(missing_ok=True)
             raise
 
-    def get(self, project: str, run_id: str, kind: ArtifactKind) -> bytes:
+    def get(self, project: str, run_id: str, kind: ArtifactKind | str) -> bytes:
         kind = _check(project, run_id, kind)
         target = self.path(project, run_id, kind)
         try:
             return target.read_bytes()
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             raise ArtifactNotFound(
-                t("runartifacts.not_found", project=project, run_id=run_id, kind=kind.value)
+                t("runartifacts.not_found", project=project, run_id=run_id, kind=kind_name(kind))
             ) from None
         except OSError as e:
             raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
 
-    def delete(self, project: str, run_id: str, kind: ArtifactKind) -> None:
+    def delete(self, project: str, run_id: str, kind: ArtifactKind | str) -> None:
         kind = _check(project, run_id, kind)
         try:
             self.path(project, run_id, kind).unlink(missing_ok=True)
         except OSError as e:
             raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
 
-    def exists(self, project: str, run_id: str, kind: ArtifactKind) -> bool:
+    def exists(self, project: str, run_id: str, kind: ArtifactKind | str) -> bool:
         kind = _check(project, run_id, kind)
         return self.path(project, run_id, kind).is_file()
 
@@ -257,25 +279,25 @@ class DatabaseStore(ArtifactStore):
 
         return STORE.backend()
 
-    def put(self, project: str, run_id: str, kind: ArtifactKind, data: bytes) -> None:
+    def put(self, project: str, run_id: str, kind: ArtifactKind | str, data: bytes) -> None:
         kind = _check(project, run_id, kind, data)
         chunks = [data[i : i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)] or [b""]
-        self._sql().artifact_put(run_id, kind.value, chunks)
+        self._sql().artifact_put(run_id, kind_name(kind), chunks)
 
-    def get(self, project: str, run_id: str, kind: ArtifactKind) -> bytes:
+    def get(self, project: str, run_id: str, kind: ArtifactKind | str) -> bytes:
         kind = _check(project, run_id, kind)
-        data = self._sql().artifact_get(run_id, kind.value)
+        data = self._sql().artifact_get(run_id, kind_name(kind))
         if data is None:
-            raise ArtifactNotFound(t("runartifacts.not_found", project=project, run_id=run_id, kind=kind.value))
+            raise ArtifactNotFound(t("runartifacts.not_found", project=project, run_id=run_id, kind=kind_name(kind)))
         return data
 
-    def delete(self, project: str, run_id: str, kind: ArtifactKind) -> None:
+    def delete(self, project: str, run_id: str, kind: ArtifactKind | str) -> None:
         kind = _check(project, run_id, kind)
-        self._sql().artifact_delete(run_id, kind.value)
+        self._sql().artifact_delete(run_id, kind_name(kind))
 
-    def exists(self, project: str, run_id: str, kind: ArtifactKind) -> bool:
+    def exists(self, project: str, run_id: str, kind: ArtifactKind | str) -> bool:
         kind = _check(project, run_id, kind)
-        return self._sql().artifact_get(run_id, kind.value) is not None
+        return self._sql().artifact_get(run_id, kind_name(kind)) is not None
 
 
 def on_kubernetes(env: Mapping[str, str] | None = None) -> bool:
