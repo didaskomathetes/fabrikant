@@ -576,7 +576,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "own queue, never in the worker pool",
         "`2`",
     ),
-    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs: `inprocess` or `k8s-job`", "`inprocess`"),
     EnvVar(
         "FABRIKANT_DISPATCH_POLL_INTERVAL",
         _R,
