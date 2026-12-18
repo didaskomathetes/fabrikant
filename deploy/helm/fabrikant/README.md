@@ -163,6 +163,17 @@ steps can use `FABRIKANT_AGENT_*` (`connection: env`). Stage 3 will resolve conn
 which has the database, and hand only the values a step needs to the execution explicitly; execution pods still get
 no database access (ADR 0075).
 
+## Dispatcher (enqueue-only server)
+
+With `dispatcher.enabled` the chart deploys the standalone dispatcher (`fabrikant dispatch`, ADR 0102): a
+Deployment of its own that claims queued run records from the store and starts them. The server then only
+enqueues runs (`FABRIKANT_EXECUTION=dispatcher`) and mounts no Kubernetes API token. The Kubernetes sandbox
+runtime settings (`sandbox.kubernetes.*`) go to the dispatcher instead, so the runs it executes stay
+sandboxed. The dispatcher has its own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no
+container ports**, and a NetworkPolicy that denies all ingress — nothing connects to it. The RBAC of its Job
+launcher is a slice of its own (#653). The data volume is ReadWriteOnce, so the server and dispatcher pods
+must land on one node.
+
 ## Local k3d cluster
 
 [`values-k3d.yaml`](values-k3d.yaml) assumes a cluster with the registry `k3d-fabrikant-registry.localhost:5111`

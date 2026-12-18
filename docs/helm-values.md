@@ -26,6 +26,8 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `serviceAccount` | object |  | type `"object"` | The server's ServiceAccount. Its token is mounted only when the Kubernetes sandbox runtime is on. |
 | `sandbox` | object |  | type `"object"` | Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR (0075)): agents and `sandboxed: true` shell steps run in their own pods in a step namespace prepared with the chart deploy/helm/fabrikant-steps; bind this server's ServiceAccount there with its `executor.serviceAccounts`. Needs an image with the `k8s` extra. Unmarked shell steps still run in this pod. |
 | `sandbox.kubernetes` | object |  | type `"object"` | — |
+| `dispatcher` | object |  | type `"object"` | Dispatcher (ADR 0102, #165.5): the separate `fabrikant dispatch` process that claims queued run records from the store and starts them. With the dispatcher on, the server only enqueues runs (FABRIKANT_EXECUTION=dispatcher) and mounts no Kubernetes API token. The dispatcher has its own ServiceAccount, no Service and no container ports, and a NetworkPolicy that denies all ingress; the RBAC of its Job launcher is a slice of its own (#653). The data volume is ReadWriteOnce: server and dispatcher pods must land on one node. |
+| `dispatcher.serviceAccount` | object |  | type `"object"` | — |
 | `chatMcp` | object |  | type `"object"` | The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the Kubernetes sandbox runtime and `chat.enabled` in the fabrikant-steps release. |
 | `chatMcp.chatProxyPodSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | The step namespace's chat proxy pods, the only peers of the listener. |
 | `service` | object |  | — | — |
@@ -74,6 +76,10 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `sandbox.kubernetes.networkIsolation` | string | `"required"` | one of `"required"`, `"off"` | `required` (default) or `off` for clusters whose network plugin does not enforce NetworkPolicies. |
 | `sandbox.kubernetes.startupTimeoutSeconds` | integer | `300` | type `"integer"`; min `1` | How long an execution pod may take to start (seconds) before the step fails. |
 | `sandbox.kubernetes.chatProxyUrl` | string | `""` | type `"string"`; pattern `^(http://[^/]+:[0-9]+)?$` | FABRIKANT_K8S_CHAT_PROXY_URL (with `chatMcp.enabled`). Empty: the chat proxy Service of a fabrikant-steps release named `steps`. |
+| `dispatcher.enabled` | boolean | `false` | type `"boolean"` | Deploy the dispatcher Deployment; `false`: the server executes runs itself. |
+| `dispatcher.serviceAccount.create` | boolean | `true` | type `"boolean"` | Create the ServiceAccount; `false` uses an existing one named by `name`. |
+| `dispatcher.serviceAccount.name` | string | `""` | type `"string"` | Empty: the release's full name plus `-dispatcher`. |
+| `dispatcher.serviceAccount.annotations` | object | `{}` | type `"object"` | Annotations of the ServiceAccount (e.g. a cloud IAM role). |
 | `chatMcp.enabled` | boolean | `false` | type `"boolean"` | Open the listener, its Service and the NetworkPolicy that lets only the chat proxy reach it. |
 | `chatMcp.port` | integer | `8766` | type `"integer"`; min `1`; max `65535` | Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service. |
 | `chatMcp.chatProxyPodSelector.fabrikant\.dev/component` | string | `"chat-egress-proxy"` | — | The step namespace's chat proxy pods, the only peers of the listener. |
