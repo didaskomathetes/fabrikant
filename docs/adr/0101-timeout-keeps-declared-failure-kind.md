@@ -1,4 +1,4 @@
-# ADR 0100: A step that hits its timeout keeps its declared failure_kind
+# ADR 0101: A step that hits its timeout keeps its declared failure_kind
 
 **Status:** Proposed (2026-12-18; would amend ADR 0097; relates to ADR 0035, ADR 0081; issue #680)
 **Amends:** ADR 0097 (gate-fix round); the timeout case of ADR 0035 (failure classification)

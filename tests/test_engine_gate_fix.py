@@ -1,6 +1,6 @@
 """Engine-driven gate-fix rounds (ADR 0097): visible records, per-round commits, connection resolution.
 
-Also covers the timeout class of a step (ADR 0100, proposed): a timed-out step keeps its declared
+Also covers the timeout class of a step (ADR 0101, proposed): a timed-out step keeps its declared
 ``failure_kind``, and a timed-out ``outcome`` gate gets its fix rounds like any other outcome failure —
 including a cancel inside those rounds, which still ends the run canceled (ADR 0098)."""
 
@@ -187,7 +187,7 @@ def test_gate_retry_reporting_done_ends_the_run(runs_dir, projects_dir, tmp_path
     assert ship["status"] == "skipped"
 
 
-# ------------------------------------------------------------------ step timeouts (ADR 0100, proposed)
+# ------------------------------------------------------------------ step timeouts (ADR 0101, proposed)
 
 _HANG_STEPS = """\
 - name: slow

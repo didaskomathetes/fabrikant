@@ -708,7 +708,7 @@ def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -
 
 
 def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired, ctx: Mapping[str, object]) -> dict:
-    """Failed step result of a step that hit its ``timeout`` (ADR 0100, proposed).
+    """Failed step result of a step that hit its ``timeout`` (ADR 0101, proposed).
 
     The class is the step's declared ``failure_kind`` (``unknown`` when none is declared, ADR 0035) —
     a timeout does not invent a class of its own. The output read before the kill and the executed
@@ -823,7 +823,7 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     except cancellation.RunCanceled as exc:
         return _step_canceled(rn, sname, step["type"], step_record, exc, t0)
     except subprocess.TimeoutExpired as exc:
-        # A timed-out step keeps its declared failure_kind (ADR 0100, proposed); status stays `timeout`.
+        # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
         dur = round(time.time() - t0, 2)
         res = _timeout_failure_result(step, sname, exc, rn.ctx)
         step_record.update(
@@ -836,7 +836,7 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout", duration_s=dur)
         rn.emit(res["summary"], Level.WARNING)
         # An `outcome` gate that opts into `fix_round` gets its fix rounds like any other outcome
-        # failure (ADR 0097, ADR 0100 proposed); the record above stays the gate's own.
+        # failure (ADR 0097, ADR 0101 proposed); the record above stays the gate's own.
         try:
             fixed = _gate_fix_rounds(rn, eff, step_record, res, dur, recorded=True)
         except cancellation.RunCanceled as cancel_exc:
@@ -1051,7 +1051,7 @@ def _gate_fix_rounds(
     The gate's own record keeps its original failure (output never overwritten); each fix session
     and gate re-run becomes an extra visible record (:mod:`fabrikant.steprecords`). Returns the
     step outcome: ``pass``/``done`` if a re-run went green, else ``fail``. ``recorded``: the failing
-    result is already in the record (a timed-out gate, ADR 0100 proposed) — skip re-recording it."""
+    result is already in the record (a timed-out gate, ADR 0101 proposed) — skip re-recording it."""
     if res.get("ok", True) or gate_fix.parse_fix_round(step) is None or not gate_fix.applies(res):
         return None
     for extra in STEP_RESULT_FIELDS:
@@ -1081,7 +1081,7 @@ def _gate_fix_rounds(
         try:
             return _dispatch_step(rn.ctx, gate_step, rn.emit)
         except subprocess.TimeoutExpired as exc:
-            # A re-run that hangs again fails with its declared kind (ADR 0100 proposed),
+            # A re-run that hangs again fails with its declared kind (ADR 0101 proposed),
             # like the gate's own timeout — the rounds continue with that result.
             return _timeout_failure_result(gate_step, str(gate_step.get("name") or ""), exc, rn.ctx)
 

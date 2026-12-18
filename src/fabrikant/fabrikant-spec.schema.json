@@ -409,7 +409,7 @@
           "x-types": ["shell"],
           "type": "string",
           "enum": ["transient", "environment", "outcome"],
-          "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only. A step that hits its `timeout` keeps this class (`unknown` when none is declared); its status stays `timeout` (ADR 0100, proposed)."
+          "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only. A step that hits its `timeout` keeps this class (`unknown` when none is declared); its status stays `timeout` (ADR 0101, proposed)."
         },
         "fix_round": {
           "x-types": ["shell"],
@@ -421,7 +421,7 @@
             "agent": { "type": "string", "description": "Name of the builder agent step that runs the fix session." },
             "timeout": { "$ref": "#/$defs/numeric", "description": "Fix-session timeout in seconds (integer >= 1; default: the agent step's timeout)." }
           },
-          "description": "shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. A timed-out gate with class `outcome` gets its fix rounds too (ADR 0100, proposed). Default off (absent)."
+          "description": "shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. A timed-out gate with class `outcome` gets its fix rounds too (ADR 0101, proposed). Default off (absent)."
         },
         "done_marker": {
           "x-types": ["shell"],
