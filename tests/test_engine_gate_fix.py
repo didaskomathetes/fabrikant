@@ -1,4 +1,7 @@
-"""Engine-driven gate-fix rounds (ADR 0097): visible records, per-round commits, connection resolution."""
+"""Engine-driven gate-fix rounds (ADR 0097): visible records, per-round commits, connection resolution.
+
+Also covers the timeout class of a step (ADR 0100, proposed): a timed-out step keeps its declared
+``failure_kind``, and a timed-out ``outcome`` gate gets its fix rounds like any other outcome failure."""
 
 from __future__ import annotations
 
@@ -181,3 +184,90 @@ def test_gate_retry_reporting_done_ends_the_run(runs_dir, projects_dir, tmp_path
     assert test[EXTRA_RECORDS_KEY][-1]["name"] == _names(1)[1] and test[EXTRA_RECORDS_KEY][-1]["status"] == "pass"
     ship = next(s for s in rec["steps"] if s["name"] == "ship")
     assert ship["status"] == "skipped"
+
+
+# ------------------------------------------------------------------ step timeouts (ADR 0100, proposed)
+
+_HANG_STEPS = """\
+- name: slow
+  type: shell
+  cmd: echo hanging; echo oops >&2; sleep 30
+  timeout: 1
+"""
+
+_HANG_GATE = """\
+- name: changes
+  type: agent
+  backend: opencode
+  model: m
+  prompt: build it
+- name: test
+  type: shell
+  cmd: "test -f fixed || sleep 30"
+  timeout: 2
+  failure_kind: outcome
+  fix_round: {max: 2, agent: changes}
+- name: ship
+  type: shell
+  cmd: echo shipped
+"""
+
+
+def test_timed_out_step_keeps_its_declared_failure_kind(runs_dir, projects_dir, tmp_path):
+    """A timed-out shell step with `failure_kind: outcome` is recorded as `outcome` (not `unknown`)."""
+    _spec(projects_dir, tmp_path, "to_kind", _HANG_STEPS + "  failure_kind: outcome\n")
+    rec = run_loop("to_kind", "s")
+    assert rec["status"] == "fail"
+    assert rec["failure_kind"] == "outcome"  # the run's class (KPIs, retry) follows the declared kind
+    slow = next(s for s in rec["steps"] if s["name"] == "slow")
+    assert slow["status"] == "timeout" and slow["failure_kind"] == "outcome"
+    # The output read before the kill (stdout + stderr) stays in the record.
+    assert slow["output"] == "hanging\n[stderr]\noops"
+
+
+def test_timeout_failure_result_handles_text_and_missing_output():
+    """`TimeoutExpired` carries bytes from `communicate`; a manual/text result and missing stderr stay text."""
+    exc = subprocess.TimeoutExpired(["sh", "-c", "x"], 1, output="already text", stderr=None)
+    res = engine._timeout_failure_result({"cmd": "x", "timeout": 1, "failure_kind": "outcome"}, "slow", exc)
+    assert res["ok"] is False and res["status"] == "timeout"
+    assert res["failure_kind"] == "outcome" and res["output"] == "already text" and res["command"] == "x"
+
+
+def test_timed_out_step_without_declared_kind_stays_unknown(runs_dir, projects_dir, tmp_path):
+    """No declared `failure_kind` → the timeout keeps today's class: `unknown`."""
+    _spec(projects_dir, tmp_path, "to_unknown", _HANG_STEPS)
+    rec = run_loop("to_unknown", "s")
+    assert rec["status"] == "fail"
+    assert rec["failure_kind"] == "unknown"  # unchanged default when no kind is declared
+    slow = next(s for s in rec["steps"] if s["name"] == "slow")
+    assert slow["status"] == "timeout" and slow["failure_kind"] == "unknown"
+
+
+def test_fix_round_runs_on_a_timed_out_outcome_step(runs_dir, projects_dir, tmp_path, fake_agent):
+    """A timed-out `outcome` gate with `fix_round` gets its rounds: the fix unhangs the gate, the run continues."""
+    _spec(projects_dir, tmp_path, "gf_timeout", _HANG_GATE)
+    fake_agent["fixes"] = [_write_fix]
+    rec = run_loop("gf_timeout", "s")
+    assert rec["status"] == "pass"
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert test["status"] == "timeout" and test["failure_kind"] == "outcome"  # the gate's own record stays a timeout
+    assert effective_status(test) == "pass"
+    assert [e["name"] for e in test[EXTRA_RECORDS_KEY]] == _names(1)
+    assert rec["steps"][-1]["name"] == "ship" and rec["steps"][-1]["status"] == "pass"
+    # The fix prompt carries the hung gate's command (untrusted data).
+    assert "test -f fixed || sleep 30" in fake_agent["sessions"][0][2]
+
+
+def test_fix_round_on_a_gate_that_keeps_timing_out(runs_dir, projects_dir, tmp_path, fake_agent):
+    """A re-run that hangs again fails with the gate's declared kind; the rounds continue until exhausted."""
+    steps = _HANG_GATE.replace('cmd: "test -f fixed || sleep 30"', "cmd: sleep 30").replace("timeout: 2", "timeout: 1")
+    _spec(projects_dir, tmp_path, "gf_timeout_stuck", steps)
+    fake_agent["fixes"] = [_noop_fix, _noop_fix]
+    rec = run_loop("gf_timeout_stuck", "s")
+    assert rec["status"] == "fail"
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert test["status"] == "timeout" and test["failure_kind"] == "outcome"
+    extras = test[EXTRA_RECORDS_KEY]
+    assert [e["name"] for e in extras] == _names(1) + _names(2)
+    assert [e["status"] for e in extras if e["type"] == "shell"] == ["timeout", "timeout"]
+    assert all(s["name"] != "ship" for s in rec["steps"])

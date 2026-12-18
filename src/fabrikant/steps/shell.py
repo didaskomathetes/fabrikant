@@ -20,7 +20,8 @@ values, as long as the placeholders do not collide with `env:` keys
 
 Timeout: `timeout` (default 600 s). The command runs in its own process group
 (`procs.run_group`): on expiry the whole process tree dies, not just `sh`; afterwards
-`subprocess.TimeoutExpired` propagates (is caught by the engine).
+`subprocess.TimeoutExpired` propagates (is caught by the engine). The engine records the
+timeout with the step's declared `failure_kind` — status stays `timeout` (ADR 0100, proposed).
 
 Verdict: an output line `::fabrikant-verdict::<word>` (`runmodel.verdict_line`) reports the domain
 result of the step (e.g. `fail` of an audit, the step itself stays green). It is removed from output and
@@ -42,6 +43,8 @@ Failure class (ADR 0035): exit 126/127 → `environment`. Scripts can report the
 themselves (sysexits.h): exit 75 (EX_TEMPFAIL) → `transient`, 78 (EX_CONFIG) →
 `environment`. Other exit codes cannot be interpreted by the shell; the spec names the
 class for them via `failure_kind` (e.g. `outcome` for a test step), otherwise `unknown`.
+A step that hits its `timeout` keeps the declared class as well (default `unknown`,
+ADR 0100, proposed).
 
 Identity (ADR 0010): `github_identity: dev|reviewer` makes `gh` (and `git` with `gh` as credential helper)
 run as that role, like the agent step. Without it the step keeps the project env.

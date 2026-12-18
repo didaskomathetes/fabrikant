@@ -473,7 +473,7 @@ def test_timeout_log_includes_timeout_value(runs_dir, projects_dir, tmp_path):
     rec = run_loop("to_detail", "s")
     assert rec["status"] == "fail"
     log = _log_text(runs_dir, "to_detail", rec["id"])
-    assert "slow timed out after 1s" in log
+    assert t("engine.step_timeout", sname="slow", timeout=1) in log
 
 
 def test_exception_log_includes_traceback(runs_dir, projects_dir, tmp_path):

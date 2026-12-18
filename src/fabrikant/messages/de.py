@@ -368,6 +368,7 @@ MESSAGES: dict[str, str] = {
     "engine.run_aborted": "✖ Run abgebrochen: {e}",
     "engine.run_canceled": "✖ Run von einem Menschen abgebrochen (ADR 0098)",
     "engine.step_canceled": "⊘ {sname} abgebrochen",
+    "engine.step_timeout": "✖ {sname}: Zeitüberschreitung nach {timeout}s",
     "engine.run_record_not_written_run": "⚠ Run-Record nicht geschrieben, Run wurde extern beendet: {e}",
     "engine.run_record_not_written": "⚠ Run-Record nicht geschrieben: {e}",
     "engine.blocked_report_path_is_outside": "BLOCKED: Report-Pfad {p} liegt außerhalb der Projekt-Root {root_res} (Path-Traversal-Schutz)",
