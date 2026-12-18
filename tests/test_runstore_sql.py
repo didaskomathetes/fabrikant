@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0024"
+    assert version == "0025"
 
 
 @sqlite_only
@@ -834,6 +834,27 @@ def test_migration_0015_adds_run_artifact_chunks_and_downgrades(tmp_path):
     with engine.connect() as conn:
         assert "run_artifact_chunks" not in set(inspect(conn).get_table_names())
         assert "checkpoint_sha" not in {c["name"] for c in inspect(conn).get_columns("runs")}
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
+def test_migration_0025_adds_pause_artifact_fields_and_downgrades(tmp_path):
+    """ADR 0075/#141: 0024 → 0025 adds the pause artifact store and digest columns; the downgrade removes them
+    again and keeps the runs."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'pause.db'}")
+    migrate(engine, "0024")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="needs_approval")
+    migrate(engine)
+    pause_fields = {"pause_store", "pause_digest", "agent_state_digest"}
+    with engine.connect() as conn:
+        assert pause_fields <= {c["name"] for c in inspect(conn).get_columns("runs")}
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0024")
+    with engine.connect() as conn:
+        assert not pause_fields & {c["name"] for c in inspect(conn).get_columns("runs")}
         assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
     engine.dispose()
 

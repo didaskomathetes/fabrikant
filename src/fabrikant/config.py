@@ -621,7 +621,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _R,
         "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
         "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
-        "setting, never a spec's",
+        "setting, never a spec's; a paused run's artifacts are deleted on reject/cancel and by the scheduler's "
+        "periodic orphan sweep once the run is terminal",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(
@@ -833,6 +834,22 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
         _X,
         "Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+        _X,
+        "Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_ENV",
+        _X,
+        "Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_CA",
+        _X,
+        "Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database "
+        "CA certificate",
     ),
     EnvVar(
         "FABRIKANT_RUN_REQUEST",

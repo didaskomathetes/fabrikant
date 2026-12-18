@@ -69,7 +69,9 @@ from .engine_checkpoint import (
     _merge_agent_state,
     _produces_changes,
     _recover_checkpoint,
+    _restore_pause_artifacts,
     _save_checkpoint,
+    _save_pause_artifacts,
     _stale_line,
     cleanup_rejected_run,
     end_rejected_gate,
@@ -267,6 +269,7 @@ __all__ = [
     "_queued_guard",
     "_queued_triggers",
     "_recover_checkpoint",
+    "_restore_pause_artifacts",
     "_restart_cron_claimed",
     "_restart_cron_gates",
     "_run_callback",
@@ -276,6 +279,7 @@ __all__ = [
     "_run_steps",
     "_safe_run",
     "_save_checkpoint",
+    "_save_pause_artifacts",
     "_slack_claimed_callback",
     "_stale_line",
     "_start_block_reason",
@@ -357,6 +361,8 @@ class _Run:
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
     checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
     checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
+    agent_sessions: list[str] = field(default_factory=list)  # agent session ids across a pause (ADR 0075, #141)
+    restored_checkpoints: dict[str, str] = field(default_factory=dict)  # checkpoint ctx vars restored on resume
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -630,7 +636,6 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 recovered = _recover_checkpoint(rn, loop_name, initial_vars)
                 if recovered is not None:
                     _save_checkpoint(rn)  # this run holds the recovered work now; the source's is deleted
-            rn.state_snapshot = agent_state.seed(rn.project, base)
     else:
         # ADR 0020: no worktree → empty run workdir, no project lock.
         base = config.SCRATCH_DIR / rn.run_id
@@ -641,6 +646,11 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 rn.log.event("warning", data={"message": cleanup_error})
         base.mkdir(parents=True, exist_ok=True)
         rn.base = base
+    if resume:
+        # A paused run's worktree (or scratch workdir) is restored before continuing after the gate (ADR 0075).
+        _restore_pause_artifacts(rn)
+    if rn.worktree and spec.get("repo"):
+        rn.state_snapshot = agent_state.seed(rn.project, base)
     # Resume: run variables from the record as base (stateless — the
     # in-memory ctx from before the pause is gone). Freshly derived values
     # (base keys, env, workdir, branch, head) deliberately win over it.
@@ -687,6 +697,10 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
             }
         )
+    if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
+        # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the
+        # record (engine-only), consumed by the next git step like a freshly recovered checkpoint.
+        ctx.update(restored_checkpoints)
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
     if recovered is not None:
@@ -840,6 +854,9 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         eff = effective_step(rn.spec, eff)
         res = _dispatch_step(rn.ctx, eff, rn.emit)
         dur = round(time.time() - t0, 2)
+        agent_session = res.get("agent_session")
+        if agent_session and str(agent_session) not in rn.agent_sessions:
+            rn.agent_sessions.append(str(agent_session))
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).
         if res.get("needs_approval"):

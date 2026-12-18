@@ -155,6 +155,10 @@ runs = Table(
     # Durable run checkpoint (ADR 0082): the store that holds it and the commit it must carry; ''/NULL = none.
     Column("checkpoint_store", Text),
     Column("checkpoint_sha", Text),
+    # Pause artifacts (ADR 0075, #141): the store that holds the workspace/agent-state artifacts and their digests.
+    Column("pause_store", Text),
+    Column("pause_digest", Text),
+    Column("agent_state_digest", Text),
     Column("golden", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),

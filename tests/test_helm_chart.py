@@ -6,6 +6,7 @@ or failed when ``FABRIKANT_TEST_HELM_REQUIRED`` is set, as in the CI jobs that i
 
 from __future__ import annotations
 
+import json
 import socket
 import subprocess
 import sys
@@ -297,8 +298,9 @@ def test_dispatcher_is_off_by_default(needs_helm):
 
 def test_dispatcher_has_no_service_no_ports_and_denied_ingress(needs_helm):
     objects = _render_all("--set", "dispatcher.enabled=true")
-    assert not {o["kind"] for o in objects} & {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
-    # RBAC for the Job launcher is a slice of its own (#653): the chart grants the accounts nothing yet.
+    # The chart's RBAC is the dispatcher's namespace Role (#653, least privilege asserted in its own test);
+    # never cluster-wide.
+    assert not {o["kind"] for o in objects} & {"ClusterRole", "ClusterRoleBinding"}
     deployment = _dispatcher(objects)
     pod = deployment["spec"]["template"]["spec"]
     [container] = pod["containers"]
@@ -341,9 +343,11 @@ def test_server_enqueues_only_with_the_dispatcher(needs_helm):
     # The server never executes runs in this mode: it needs no Kubernetes API access, so no token.
     assert pod["automountServiceAccountToken"] is False
     assert pod["serviceAccountName"] == "fabrikant"
-    # Its ServiceAccount also has no Kubernetes API RBAC: the chart renders no Role/RoleBinding/
-    # ClusterRole/ClusterRoleBinding at all (the Job launcher's RBAC is a slice of its own, #653).
-    assert not {o["kind"] for o in objects} & {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
+    # The server's ServiceAccount has no Kubernetes API RBAC: the only Role/RoleBinding in the chart binds
+    # the dispatcher's account (#653), and there is no ClusterRole/ClusterRoleBinding.
+    assert not {o["kind"] for o in objects} & {"ClusterRole", "ClusterRoleBinding"}
+    [role] = _of_kind(objects, "Role").values()
+    assert role["metadata"]["name"] == "fabrikant-dispatcher"
 
 
 def test_dispatcher_gets_the_sandbox_runtime_settings(needs_helm):
@@ -405,3 +409,151 @@ def test_dispatcher_verifies_an_external_database(needs_helm):
     assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "url"}}
     assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == "system"
     assert {m["mountPath"] for m in container["volumeMounts"]} == {"/data", "/tmp"}
+
+
+# ── the dispatcher's RBAC and the run Job's ServiceAccount (#653) ──
+def test_dispatcher_rbac_is_least_privilege_in_the_run_namespace(needs_helm):
+    """#653: the Job launcher's RBAC — create/get/watch/delete the run Jobs and read pods, in the run
+    namespace only. No ClusterRole and no other resource, and no Secrets: the run Job pods carry the
+    database URL as a pod secretKeyRef, which the kubelet resolves without any RBAC."""
+    objects = _render_all("--namespace", "fabrikant", "--set", "dispatcher.enabled=true")
+    assert not {o["kind"] for o in objects} & {"ClusterRole", "ClusterRoleBinding"}
+    [role] = _of_kind(objects, "Role").values()
+    assert role["metadata"]["name"] == "fabrikant-dispatcher"
+    assert {(tuple(rule["apiGroups"]), tuple(rule["resources"]), tuple(rule["verbs"])) for rule in role["rules"]} == {
+        (("batch",), ("jobs",), ("create", "get", "watch", "delete")),
+        (("",), ("pods",), ("get", "list", "watch")),
+    }
+    assert all("*" not in rule["verbs"] for rule in role["rules"])
+    [binding] = _of_kind(objects, "RoleBinding").values()
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "fabrikant-dispatcher",
+    }
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "fabrikant-dispatcher", "namespace": "fabrikant"}]
+
+
+def test_dispatcher_rbac_binding_follows_the_service_account(needs_helm):
+    objects = _render_all(
+        "--namespace",
+        "run-ns",
+        "--set",
+        "dispatcher.enabled=true,dispatcher.serviceAccount.create=false,dispatcher.serviceAccount.name=dispatch-sa",
+    )
+    [binding] = _of_kind(objects, "RoleBinding").values()
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "dispatch-sa", "namespace": "run-ns"}]
+
+
+def test_run_job_service_account_and_environment(needs_helm):
+    """#653: the run Job pods run under their own ServiceAccount and carry the database URL as a
+    secretKeyRef of the pod spec (FABRIKANT_K8S_RUN_JOB_SECRET_ENV) — never as a Secret RBAC rule. The only
+    Secret in the chart stays the database's."""
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    assert "fabrikant-run-job" in _of_kind(objects, "ServiceAccount")
+    assert {o["metadata"]["name"] for o in objects if o["kind"] == "Secret"} == {"fabrikant-postgresql"}
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert env["FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT"] == "fabrikant-run-job"
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
+    ]
+
+
+def test_run_job_service_account_can_be_existing_or_renamed(needs_helm):
+    objects = _render_all("--set", "dispatcher.enabled=true,dispatcher.runJobServiceAccount.create=false")
+    assert "fabrikant-run-job" not in _of_kind(objects, "ServiceAccount")
+    objects = _render_all("--set", "dispatcher.enabled=true,dispatcher.runJobServiceAccount.name=runner")
+    assert "runner" in _of_kind(objects, "ServiceAccount")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT"] == "runner"
+
+
+def test_run_job_secret_env_references_the_external_database(needs_helm):
+    objects = _render_all(
+        "--set", "dispatcher.enabled=true,postgresql.enabled=false,database.existingSecret=db,database.urlKey=dburl"
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "dburl"}}
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "db", "key": "dburl"}
+    ]
+
+
+def test_run_jobs_are_created_in_the_release_namespace(needs_helm):
+    """#653 review: the dispatcher's Role — and so the run Jobs — live in the release namespace, whatever
+    the step namespace of the execution pods is (FABRIKANT_K8S_RUN_JOB_NAMESPACE)."""
+    objects = _render_all("--namespace", "run-ns", "--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_NAMESPACE"] == "run-ns"
+
+
+def test_dispatcher_launches_runs_as_jobs_with_the_kubernetes_runtime(needs_helm):
+    """#653 review: with the Kubernetes sandbox runtime the dispatcher starts the runs as run Jobs
+    (FABRIKANT_LAUNCHER=k8s-job) — the run Job pods create the execution pods under their own
+    ServiceAccount, which the step namespace binds; the dispatcher's account may not."""
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert "FABRIKANT_LAUNCHER" not in _env_of(container)  # no sandbox runtime: the runs run in the dispatcher
+    objects = _render_all("--set", "dispatcher.enabled=true," + K8S)
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_LAUNCHER"] == "k8s-job"
+
+
+def test_run_job_image_defaults_to_the_chart_image(needs_helm):
+    """The orchestrator is `fabrikant run-job`: the run Jobs run the chart's own image, unless the operator
+    names another one via `env.FABRIKANT_K8S_RUN_JOB_IMAGE`."""
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_IMAGE"] == container["image"]
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true",
+        "--set-string",
+        "env.FABRIKANT_K8S_RUN_JOB_IMAGE=registry.example/runner@sha256:9",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_IMAGE"] == "registry.example/runner@sha256:9"
+
+
+@pytest.mark.parametrize(("ca", "ca_env"), [("", None), ("db-ca", {"secret": "db-ca", "key": "ca.crt"})])
+def test_run_job_pods_verify_an_external_database(needs_helm, ca: str, ca_env):
+    """The run Job pods reach the same external database as the dispatcher: the chart hands them the TLS
+    settings it gives the dispatcher (FABRIKANT_K8S_RUN_JOB_ENV), and the CA Secret's reference
+    (FABRIKANT_K8S_RUN_JOB_CA) when there is one — the manifest mounts it into the pod."""
+    objects = _render_all(
+        "--set",
+        f"dispatcher.enabled=true,postgresql.enabled=false,database.existingSecret=db,database.tls.caSecret={ca}",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [
+        {"name": "PGSSLMODE", "value": "verify-full"},
+        {"name": "PGSSLROOTCERT", "value": "/etc/fabrikant/db-ca/ca.crt" if ca else "system"},
+    ]
+    assert json.loads(env.get("FABRIKANT_K8S_RUN_JOB_CA", "null")) == ca_env
+
+
+def test_run_job_ca_follows_the_configured_key(needs_helm):
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true,postgresql.enabled=false,database.existingSecret=db,"
+        "database.tls.caSecret=db-ca,database.tls.caKey=server-ca.pem",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_CA"]) == {"secret": "db-ca", "key": "server-ca.pem"}
+
+
+def test_run_job_settings_are_set_by_the_chart(needs_helm):
+    for name in (
+        "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT",
+        "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
+        "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+    ):
+        result = _helm(
+            "template", "fabrikant", str(CHART), "--set", "dispatcher.enabled=true", "--set-string", f"env.{name}=x"
+        )
+        assert result.returncode != 0
+        assert "set by the chart" in result.stderr
