@@ -81,7 +81,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     labels = normalize_labels(step.get("labels") or [])
     existing = _find_open_pr(provider, repo_cfg, head_branch)
     if existing is not None:
-        _export_pr(ctx, existing)
+        _export_pr(ctx, existing, with_head=False)  # list entries may carry a stale head; get_pr below is authoritative
         _label(provider, repo_cfg, existing.number, labels)
         summary = t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch)
         try:
@@ -107,15 +107,17 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     return {"ok": True, "summary": f"PR #{pr.number} {pr.url}"}
 
 
-def _export_pr(ctx: dict, pr: PullRequest) -> None:
+def _export_pr(ctx: dict, pr: PullRequest, *, with_head: bool = True) -> None:
     """PR data for subsequent steps (pr_review, pr_merge, human_gate) into the ctx:
-    ``pr_number``, ``pr_url`` and ``pr_title`` (approval context, ADR 0011)."""
+    ``pr_number``, ``pr_url``, ``pr_title`` (approval context, ADR 0011) and, when ``with_head``
+    is set, ``pr_head_sha``. A reused PR's list entry can carry a stale head, so that path exports
+    the authoritative head from its full read in :func:`_bring_up_to_base` instead."""
     ctx["pr_number"] = str(pr.number)
     if pr.url:
         ctx["pr_url"] = pr.url
     if pr.title:
         ctx["pr_title"] = pr.title
-    if pr.head_sha:
+    if with_head and pr.head_sha:
         ctx["pr_head_sha"] = pr.head_sha
 
 
@@ -129,6 +131,9 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, bra
     ``update-branch`` but did not report the new head in time, and :class:`HostingNotSupported` for a host without
     one of the operations; other host errors propagate (the engine classifies them)."""
     pr = provider.get_pr(repo, number)  # list responses often lack mergeable/mergeable_state
+    # The full read is authoritative (the list head may be stale); never overwrite a trigger-bound head.
+    if pr.head_sha and not str(ctx.get("pr_head_sha") or "").strip():
+        ctx["pr_head_sha"] = pr.head_sha
     if conflicts_with_base(pr):
         return t("steps.pr.pr_reused_pr_conflicts_with_base")  # update-branch would be rejected (422)
     head = pr.head_sha

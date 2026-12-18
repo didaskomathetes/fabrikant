@@ -1,4 +1,4 @@
-# 0104 — Retry reuses an approved PR run gate while the reviewed head is unchanged
+# ADR 0104: Retry reuses an approved PR run gate while the reviewed head is unchanged
 
 - Status: Accepted
 - Date: 2026-12-18
