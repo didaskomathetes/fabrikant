@@ -802,6 +802,15 @@ def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
 
 
+def test_validate_verify_checks_reject_helpers_on_non_sandboxed_shell(tmp_path):
+    check = {"type": "shell", "cmd": "x", "helpers": ["scripts/probe.py"]}
+    with pytest.raises(ValueError, match="verify-Check 0.*helpers gilt nur"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+    invalid = {"type": "shell", "cmd": "x", "sandboxed": True, "helpers": [""]}
+    with pytest.raises(ValueError, match="verify-Check 0.*helpers muss eine Liste"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [invalid]}))
+
+
 def test_pr_review_fix_commit_is_a_message(tmp_path):
     """`fix_commit` is the commit message of fix rounds: a string validates, a boolean is rejected."""
     s = _valid_spec(str(tmp_path))

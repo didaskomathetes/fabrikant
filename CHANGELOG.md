@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Explicit `helpers:` step key for sandboxed shell steps (ADR 0100): a template-only list of
+  companion script paths resolved like `scripts/...` command references (bare names live under
+  `scripts/`, `./name` at the spec root; substituted values never add mounts and absolute or `..`
+  paths are refused) and mounted read-only next to the referenced scripts and stored in the spec
+  snapshot.
 - Run history and run view show who started a run and through which channel (`started_by`, ADR 0030): "by dom
   via MCP", "by alice via CLI", "by dom" for the web UI; the run overview also lists the note, the run it retries
   or replays, and who approved or rejected it. The history search matches `started_by` too, and its rows carry it.

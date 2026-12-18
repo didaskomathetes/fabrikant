@@ -119,6 +119,28 @@ def test_helpers_are_snapshotted_without_being_named_in_cmd(tmp_path):
     assert [f["path"] for f in files] == ["scripts/main.sh", "scripts/probe.py", "scripts/report.py"]
 
 
+def test_helpers_bare_names_resolve_under_scripts_not_the_spec_root(tmp_path):
+    spec = _spec(
+        tmp_path,
+        {
+            "type": "shell",
+            "name": "scan",
+            "cmd": "bash scripts/main.sh",
+            "sandboxed": True,
+            "helpers": ["report.py", "fabrikant.env"],
+        },
+    )
+    scripts = tmp_path / "specs" / "scripts"
+    scripts.mkdir()
+    (scripts / "main.sh").write_text("#!/bin/sh\n")
+    (scripts / "report.py").write_text("print(2)\n")
+    (tmp_path / "specs" / "report.py").write_text("print(unrelated)\n")
+    (tmp_path / "specs" / "fabrikant.env").write_text("TOKEN=x\n")
+    assert spec_snapshot.snapshot_errors(spec) == []
+    files = spec_snapshot.build_snapshot(spec)["files"]
+    assert [f["path"] for f in files] == ["scripts/main.sh", "scripts/report.py"]
+
+
 def test_helpers_dotdot_absolute_and_empty_refused_or_ignored_in_snapshot(tmp_path):
     spec = _spec(
         tmp_path,

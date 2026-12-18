@@ -739,6 +739,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.result_branches_only_for_agent", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
+    if "helpers" in st:
+        errs += _validate_helpers(st, where)
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
@@ -1037,8 +1039,6 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                         errs += _validate_failure_kind(st, where)
                     if "done_marker" in st:
                         errs += _validate_done_marker(st, where)
-                    if "helpers" in st:
-                        errs += _validate_helpers(st, where)
                     if "fix_round" in st:
                         errs += _validate_fix_round(st, where)
                     stype = st.get("type")

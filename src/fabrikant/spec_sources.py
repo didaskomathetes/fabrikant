@@ -207,16 +207,21 @@ def resolve_script_paths(
 def helper_rel_candidates(raw: str) -> list[str]:
     """Relative paths an explicit ``helpers:`` entry may name, in resolution order.
 
-    ``scripts/x.py`` is used as written. A bare filename (``x.py``) is first resolved like any
-    relative path, then next to the spec's ``scripts/`` helpers. Absolute paths and paths with
+    ``scripts/x.py`` is used as written, a bare filename (``x.py``) names the spec's
+    ``scripts/x.py`` companion like a ``scripts/...`` command reference; only an explicit
+    relative root path (``./x.py``) resolves at the spec root. Absolute paths and paths with
     ``..`` have no candidates: they can never select a mount.
     """
-    rel = str(raw).removeprefix("./")
+    text = str(raw)
+    explicit_root = text.startswith("./")
+    rel = text.removeprefix("./")
     if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
         return []
     if rel == "scripts" or "/" in rel:
         return [rel]
-    return [rel, f"scripts/{rel}"]
+    if explicit_root:
+        return [rel]
+    return [f"scripts/{rel}"]
 
 
 def resolve_helper_paths(
@@ -228,17 +233,18 @@ def resolve_helper_paths(
 ) -> list[str]:
     """Mounted host paths for a sandboxed step's explicit ``helpers:`` entries.
 
-    Same rules as script references in ``cmd``: the spec directory's trusted copy wins over a
-    same-named worktree file, except in worktree-first mode (no token) where a worktree file is
-    already in the clone and needs no mount. Missing, absolute and ``..`` paths are skipped
-    silently (the runtime reports the missing script as before).
+    Same trust rules as script references in ``cmd``: the spec directory's copies are mounted
+    when a ``cmd`` script runs from the spec copy. ``prefer_worktree`` marks a worktree-first
+    step whose ``cmd`` scripts all run from the worktree clone (none was rewritten to the spec
+    copy): the clone already carries worktree files and a spec helper would not sit next to a
+    worktree-running script, so nothing is mounted. Missing, absolute and ``..`` paths are
+    skipped silently (the runtime reports the missing script as before).
     """
+    if prefer_worktree:
+        return []
     resolved_paths: list[str] = []
     for raw in helpers:
         for rel in helper_rel_candidates(str(raw)):
-            worktree_copy = Path(workdir) / rel if workdir is not None else None
-            if prefer_worktree and worktree_copy is not None and worktree_copy.is_file():
-                break  # the worktree clone already carries it at the relative path
             path = resolve_relative(rel, spec_path)
             if path.is_file():
                 resolved_paths.append(str(path))

@@ -162,7 +162,8 @@ def test_pwd_script_path_is_left_for_the_worktree(tmp_path):
 
 def test_helper_candidates_accept_named_and_bare_scripts_and_refuse_escapes():
     assert helper_rel_candidates("./scripts/a.py") == ["scripts/a.py"]
-    assert helper_rel_candidates("a.py") == ["a.py", "scripts/a.py"]
+    assert helper_rel_candidates("a.py") == ["scripts/a.py"]
+    assert helper_rel_candidates("./a.py") == ["a.py"]
     assert helper_rel_candidates("lib/a.py") == ["lib/a.py"]
     assert helper_rel_candidates("../secret") == []
     assert helper_rel_candidates("scripts/../secret") == []
@@ -178,11 +179,9 @@ def test_resolve_helper_paths_prefers_spec_dir_and_handles_bare_names(tmp_path):
     (spec / "root.py").write_text("print(2)\n")
     work = tmp_path / "work"
     work.mkdir()
-    assert resolve_helper_paths(["scripts/probe.py", "probe.py", "root.py"], spec / "spec.yaml", workdir=work) == [
-        str(written),
-        str(written),
-        str(spec / "root.py"),
-    ]
+    assert resolve_helper_paths(
+        ["scripts/probe.py", "probe.py", "./root.py", "root.py"], spec / "spec.yaml", workdir=work
+    ) == [str(written), str(written), str(spec / "root.py")]
 
 
 def test_resolve_helper_paths_worktree_first_skips_mounted_copy(tmp_path):
@@ -197,6 +196,9 @@ def test_resolve_helper_paths_worktree_first_skips_mounted_copy(tmp_path):
     assert resolve_helper_paths(["scripts/probe.py"], spec / "spec.yaml", workdir=work, prefer_worktree=False) == [
         str(written)
     ]
+    # A worktree-running script never looks at a spec-only helper: no mount either.
+    (work / "scripts" / "probe.py").unlink()
+    assert resolve_helper_paths(["scripts/probe.py"], spec / "spec.yaml", workdir=work, prefer_worktree=True) == []
 
 
 def test_resolve_helper_paths_skips_missing_absolute_and_dotdot(tmp_path):
