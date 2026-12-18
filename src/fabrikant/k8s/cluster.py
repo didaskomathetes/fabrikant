@@ -436,6 +436,11 @@ class Cluster:
         with self._mapped("read job"):
             return self.batch.read_namespaced_job(name, self.namespace, _request_timeout=API_TIMEOUT_S)
 
+    def delete_job(self, name: str) -> None:
+        """Delete Job ``name``; a Job that is already gone is fine."""
+        with self._mapped("delete job", tolerated=HTTP_NOT_FOUND):
+            self.batch.delete_namespaced_job(name, self.namespace, _request_timeout=API_TIMEOUT_S)
+
     def watch_job(self, name: str, version: str, remaining: float) -> Iterator[Any]:
         """Watch Job ``name`` from ``version``; yields the Job object of each event.
 

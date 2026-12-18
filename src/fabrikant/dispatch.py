@@ -115,7 +115,7 @@ class Dispatcher:
 
         Only the live owner of the run lease may book the failure: a dispatcher that lost
         ownership (or watched a run another dispatcher now owns) must not abort the winner."""
-        if lease is None or not lease.is_owned():
+        if lease is None or not lease.can_book_failure():
             return
         failure = classify_exception(error) if isinstance(error, BaseException) else Failure()
         message = str(error)

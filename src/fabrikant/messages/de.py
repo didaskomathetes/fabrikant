@@ -946,6 +946,7 @@ MESSAGES: dict[str, str] = {
     "k8s.cluster.pod_gone": "Pod {name} wurde gelöscht",
     "k8s.cluster.job_gone": "Run-Job {name} wurde gelöscht",
     "k8s.launcher.job_failed": "Run-Job {name} endete ohne abschließenden Run-Eintrag",
+    "k8s.launcher.job_cleanup_failed": "Run-Job {name} konnte nach dem Herunterfahren nicht gelöscht werden: {error}",
     "k8s.launcher.watch_reconnect": "Watch auf Run-Job {name} verloren, verbinde neu: {error}",
     "k8s.cluster.upload_failed": "Upload der Eingabe in den Pod fehlgeschlagen (Exit {code}): {stderr}",
     "k8s.cluster.read_failed": "Lesen von {path} aus dem Pod fehlgeschlagen (Exit {code})",

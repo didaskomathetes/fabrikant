@@ -14,11 +14,12 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from urllib3.exceptions import HTTPError as Urllib3Error
 
+from .. import config, run_lease
 from ..i18n import t
 from ..launcher.port import LauncherStatus, RunHandle, RunOutcome
 from ..runmodel import TERMINAL_RUN_STATUSES, RunStatus
@@ -32,7 +33,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
-_WATCH_BACKOFF_S = 0.01  # pause after an empty watch before re-reading the Job
+_WATCH_BACKOFF_S = 0.5  # initial pause after an empty watch or a failed read/watch
+_WATCH_BACKOFF_MAX_S = 30.0  # cap of the exponential backoff
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -122,6 +124,7 @@ class K8sJobLauncher:
             target = runtime_api(self._settings)
         self._cluster = target
         self._active: dict[tuple[str, str], _Job] = {}
+        self._submit_threads: set[threading.Thread] = set()
         self._active_guard = threading.Lock()
         self._closed = False
 
@@ -130,14 +133,36 @@ class K8sJobLauncher:
         with self._active_guard:
             if self._closed:
                 raise RuntimeError(t("launcher.shut_down"))
+        if request.lease_token:
+            # The Job pod is another process: it cannot adopt the dispatcher's in-process lease.
+            # Release it now so the orchestrator can acquire its own, and keep the record claim.
+            run_lease.release_handoff(request.project, request.run_id, request.lease_token)
+            request = replace(request, lease_token="", record_claimed=True)
         manifest = manifests.run_job(self._settings, request)
         job_name = str(manifest["metadata"]["name"])
         created = self._cluster.create_job(manifest)
         key = (request.project, request.run_id)
+        entry = _Job(job_name, _resource_version(created))
+        cleanup = False
         with self._active_guard:
             if self._closed:
-                raise RuntimeError(t("launcher.shut_down"))
-            self._active[key] = _Job(job_name, _resource_version(created))
+                cleanup = True
+            else:
+                self._active[key] = entry
+        if cleanup:
+            # Shutdown raced the creation: never leave a Job untracked and running.
+            delete = getattr(self._cluster, "delete_job", None)
+            deleted = False
+            if delete is not None:
+                try:
+                    delete(job_name)
+                    deleted = True
+                except Exception as e:  # noqa: BLE001 - shutting down; keep the Job tracked instead
+                    log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=job_name, error=e))
+            if not deleted:
+                with self._active_guard:
+                    self._active[key] = entry
+            raise RuntimeError(t("launcher.shut_down"))
         return RunHandle(request.run_id, request.project, self.name)
 
     def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:
@@ -155,6 +180,23 @@ class K8sJobLauncher:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         job_name = entry.name
         version = entry.version
+        initial_backoff = max(0.0, _WATCH_BACKOFF_S)
+        backoff = initial_backoff
+
+        def pause(delay: float) -> None:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                delay = min(delay, remaining)
+            if delay > 0:
+                time.sleep(delay)
+
+        def grow() -> None:
+            nonlocal backoff
+            if backoff > 0:
+                backoff = min(backoff * 2, _WATCH_BACKOFF_MAX_S)
+
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 return None
@@ -163,8 +205,15 @@ class K8sJobLauncher:
             except (cluster.ClusterUnavailable, Urllib3Error, OSError):
                 if deadline is not None and time.monotonic() >= deadline:
                     return None
-                time.sleep(_WATCH_BACKOFF_S)
+                pause(backoff)
+                grow()
                 continue
+            except cluster.ClusterError:
+                # The Job is gone (404/deleted); a terminal store record still holds the outcome.
+                record = _terminal_record(handle.run_id, handle.project)
+                if record is not None:
+                    return self._finish(handle, entry, job_name, key)
+                raise
             if job_ended(job):
                 return self._finish(handle, entry, job_name, key)
             version = _resource_version(job) or version
@@ -178,6 +227,7 @@ class K8sJobLauncher:
                     job_name, version, remaining if remaining is not None else float(cluster.WATCH_WINDOW_S)
                 ):
                     yielded = True
+                    backoff = initial_backoff
                     version = _resource_version(event_job) or version
                     entry.version = version
                     if job_ended(event_job):
@@ -188,10 +238,17 @@ class K8sJobLauncher:
                 log.warning("%s", t("k8s.launcher.watch_reconnect", name=job_name, error=e))
                 if deadline is not None and time.monotonic() >= deadline:
                     return None
-                time.sleep(_WATCH_BACKOFF_S)
+                pause(backoff)
+                grow()
                 continue
+            except cluster.ClusterError:
+                record = _terminal_record(handle.run_id, handle.project)
+                if record is not None:
+                    return self._finish(handle, entry, job_name, key)
+                raise
             if not yielded:
-                time.sleep(_WATCH_BACKOFF_S)
+                backoff = initial_backoff
+                pause(initial_backoff)
 
     def _finish(self, handle: RunHandle, entry: _Job, job_name: str, key: tuple[str, str]) -> RunOutcome:
         """Read the booked outcome after the Job ended, or report an error if it booked none."""
@@ -226,7 +283,23 @@ class K8sJobLauncher:
         with self._active_guard:
             if self._closed:
                 raise RuntimeError(t("launcher.shut_down"))
-            threading.Thread(target=work, daemon=True, name="fabrikant-k8s-submit").start()
+
+            def run() -> None:
+                try:
+                    work()
+                except Exception:
+                    log.exception("k8s launcher work item failed")
+                finally:
+                    with self._active_guard:
+                        self._submit_threads.discard(threading.current_thread())
+
+            thread = threading.Thread(target=run, daemon=True, name="fabrikant-k8s-submit")
+            self._submit_threads.add(thread)
+            try:
+                thread.start()
+            except BaseException:
+                self._submit_threads.discard(thread)
+                raise
 
     def submit(self, work: Callable[[], None]) -> None:
         """Run a work item on a daemon thread (it starts and waits for its own Job)."""
@@ -267,8 +340,15 @@ class K8sJobLauncher:
         """Not implemented until #652; returns ``False``."""
         return False
 
-    def shutdown(self, timeout: float = 0.0) -> bool:
-        """Refuse new starts/submissions; already running Jobs are left to the cluster."""
+    def shutdown(self, timeout: float = config.SYSTEM_LANE_DRAIN_S) -> bool:
+        """Refuse new starts/submissions and wait up to ``timeout`` s for submitted work; True if idle.
+
+        Submitted work runs on its own daemon thread; a thread still blocked in its work item
+        counts as busy. Already running Jobs are left to the cluster. Idempotent."""
         with self._active_guard:
             self._closed = True
-        return True
+            threads = list(self._submit_threads)
+        deadline = time.monotonic() + max(0.0, timeout)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return not any(thread.is_alive() for thread in threads)

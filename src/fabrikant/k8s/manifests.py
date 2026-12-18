@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from .. import sandbox, token_refresh
@@ -282,6 +283,10 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
         SettingsError: ``settings.run_job_image`` is empty."""
     if not settings.run_job_image:
         raise SettingsError(t("k8s.settings.run_job_image_missing", var=RUN_JOB_IMAGE_VAR))
+    if request.lease_token:
+        # A dispatcher's in-process lease token is meaningless in the Job pod; the orchestrator
+        # acquires its own lease, while the dispatcher's claim on the running record stands.
+        request = replace(request, lease_token="", record_claimed=True)
     dispatch_id = request.dispatch_id
     labels = run_job_labels(settings, request.run_id, dispatch_id)
     env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": _env_value(request.to_json())}]
