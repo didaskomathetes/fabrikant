@@ -50,7 +50,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0028](0028-worktree-per-run.md) | Worktree per run instead of project lock (`max_parallel`, shared agent state) | Accepted (changed 2026-10-23; amended 2026-11-28: `exclusive_group`, corrections to match the implementation; amended 2026-12-08: loop-level `max_parallel`); references fixed 2026-12-02 |
 | [0030](0030-auth-local-users-roles.md) | Authentication + authorization (local users, roles) | Accepted; references fixed 2026-11-26 and 2026-12-02 |
 | [0031](0031-issue-duplicates-dependencies.md) | Duplicate/dependency detection in refine, missing prerequisites as an issue, blocker gate in develop (`skip_blocked`), backfill | Accepted; references fixed 2026-12-02 |
-| [0032](0032-adr-number-check.md) | ADR numbers — assignment, collision check, renumbering | Accepted; references fixed 2026-12-02 |
+| [0032](0032-adr-number-check.md) | ADR numbers — assignment, collision check, renumbering | Accepted; references fixed 2026-12-02; decision 1 amended 2026-12-18 (#707): `next`/`fix` fail on an open-PR lookup error (`--no-prs` opts out) |
 | [0034](0034-run-domain-model-relational-store.md) | Typed run model + relational storage (SQLite / Postgres) | Accepted; references fixed 2026-12-02; decision 7 amended 2026-12-14 by ADR 0083 (accepted) |
 | [0035](0035-failure-classification.md) | Failure classification of failed steps and runs (`FailureKind`) | Accepted; amendment `max_wait` capping (draft); references fixed 2026-11-26 and 2026-12-02 |
 | [0036](0036-run-retry.md) | Run retry with backoff and shelving of exhausted jobs | Accepted (incl. amendment `max_wait`, trigger keys, claim); references fixed 2026-12-02 |
