@@ -17,7 +17,7 @@ import subprocess
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from . import agent_state, checkpoint, config, pushtarget, retry_chains, runartifacts
+from . import agent_state, checkpoint, config, pauseartifacts, pushtarget, retry_chains, runartifacts
 from .decisions.model import DecisionRequest
 from .decisions.runlink import run_vars
 from .gitops import run_worktree_path
@@ -144,6 +144,53 @@ def _end_checkpoint(rn: _Run, status: str) -> None:
     elif status in TERMINAL_RUN_STATUSES:
         _drop_source_checkpoint(rn)
         _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
+
+
+def _save_pause_artifacts(rn: _Run) -> bool:
+    """Store the paused run's workspace and agent state in the run-artifact store (ADR 0075, #141); best effort."""
+    if rn.base is None:
+        return False
+    try:
+        store = runartifacts.configured_store()
+        return pauseartifacts.save_pause_artifacts(
+            rn.project,
+            rn.run_id,
+            rn.base,
+            store,
+            agent_state=runartifacts.AgentState(session_ids=tuple(getattr(rn, "agent_sessions", ()))),
+            emit=rn.emit,
+            messages=(_t("engine.pause_artifacts_saved"), _t("engine.pause_artifacts_failed")),
+        )
+    except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
+        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        return False
+
+
+def _restore_pause_artifacts(rn: _Run) -> bool:
+    """Restore the paused run's workspace and agent state from the run-artifact store (ADR 0075, #141); best
+    effort."""
+    if rn.base is None:
+        return False
+    try:
+        store = runartifacts.configured_store()
+    except Exception as e:  # noqa: BLE001 - best effort: restore problems never fail the resume
+        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        return False
+    restored = False
+    try:
+        restored = pauseartifacts.restore_workspace(rn.project, rn.run_id, rn.base, store)
+    except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
+        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+    state = None
+    try:
+        state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store)
+    except Exception as e:  # noqa: BLE001 - best effort: agent state restore never fails the resume
+        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+    if state is not None:
+        rn.agent_sessions = list(state.session_ids)
+    if restored or state is not None:
+        rn.emit(_t("engine.pause_artifacts_restored", run_id=rn.run_id))
+    return restored
 
 
 def _drop_step_artifacts(project: str, run_id: str, emit: Callable[[str], None]) -> None:
@@ -278,6 +325,8 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     record = rn.record
     errors: dict[str, str] = {}
     try:
+        if paused:
+            _eng()._save_pause_artifacts(rn)
         if not rn.worktree:
             errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
         else:
