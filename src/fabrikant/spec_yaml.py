@@ -49,7 +49,7 @@ class _StrictSafeLoader(yaml.SafeLoader):
 _StrictSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
 
-def load_yaml(text: str) -> object:
+def load_yaml(text: str) -> Any:
     """Parse one YAML document from ``text``; a duplicate mapping key → :class:`DuplicateKeyError`.
 
     Same result as ``yaml.safe_load`` for documents without repeated keys."""

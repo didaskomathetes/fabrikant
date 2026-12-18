@@ -148,14 +148,6 @@ def _roundtrip_yaml() -> YAML:
     return yml
 
 
-def _load_doc(path: Path) -> object:
-    """Load a spec file: YAML via ruamel round trip (comments stay attached to
-    the document), JSON via ``json`` (there are no comments there)."""
-    if path.suffix == ".json":
-        return json.loads(path.read_text(encoding="utf-8"))
-    return _roundtrip_yaml().load(path.read_text(encoding="utf-8"))
-
-
 def load_spec_raw(path: Path) -> dict:
     """Load a spec file as a raw (non-expanded) mapping.
 
