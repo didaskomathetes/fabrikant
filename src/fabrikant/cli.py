@@ -66,7 +66,7 @@ from .runrequest import RUN_REQUEST_ENV, RunRequest
 from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
-from .specs import collect_projects, identity_warnings, load_projects
+from .specs import collect_projects, identity_warnings, load_projects, run_var_conflict
 
 # Exit codes of `golden` / `eval`: a real regression must be distinguishable from infrastructure errors.
 EXIT_OK = 0
@@ -283,6 +283,12 @@ def cmd_run(args):
             sys.exit(1)
         k, v = kv.split("=", 1)
         vars[k] = v
+    # A --var that names a spec `vars:` key would be silently ignored (spec_expand substitutes it
+    # when the spec loads) — refuse the run before any claim is taken (no --force).
+    conflict = run_var_conflict(args.project, vars)
+    if conflict:
+        print(t("cli.error", error=t("runs.var_is_spec_var", var=conflict)))
+        sys.exit(1)
     blocked = pause.manual_block_reason(args.project, args.loop)
     if blocked:
         print(t("cli.error", error=blocked))
