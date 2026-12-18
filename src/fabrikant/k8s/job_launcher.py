@@ -137,7 +137,7 @@ class K8sJobLauncher:
             # The Job pod is another process: it cannot adopt the dispatcher's in-process lease.
             # Release it now so the orchestrator can acquire its own, and keep the record claim.
             run_lease.release_handoff(request.project, request.run_id, request.lease_token)
-            request = replace(request, lease_token="", record_claimed=True)
+            request = replace(request, lease_token="", record_claimed=True)  # nosec B106 - lease handoff, not a secret
         manifest = manifests.run_job(self._settings, request)
         job_name = str(manifest["metadata"]["name"])
         created = self._cluster.create_job(manifest)
