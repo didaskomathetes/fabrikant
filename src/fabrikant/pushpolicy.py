@@ -63,6 +63,9 @@ from .secrets import _redact, secret_shapes
 PROTECTED_PATHS_KEY = "protected_paths"
 PUSH_IDENTITY_KEY = "push_identity"
 POLICY_ENV = "FABRIKANT_PROTECTED_PATHS"
+#: GitHub workflow files need the App permission ``workflows``; the everyday builder identity lacks it.
+GITHUB_WORKFLOWS_GLOB = ".github/workflows/"
+WORKFLOWS_PERMISSION = "workflows"
 # Identity names: also the key prefix of their configuration (`<NAME>_APP_ID`, …). The everyday identities are
 # refused: the policy exists so that they never need the right to push protected paths.
 IDENTITY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
@@ -136,6 +139,19 @@ class PushPolicy:
         """The ``paths`` covered by a rule with ``action``."""
         globs = [g for r in self.rules if r.action is action for g in r.paths]
         return tuple(sorted(p for p in paths if covered(p, globs))) if globs else ()
+
+    def unwritable_workflow_paths(self, paths: Iterable[str]) -> tuple[str, ...]:
+        """GitHub workflow ``paths`` the everyday push identity cannot write (missing ``workflows`` permission).
+
+        A workflow path is writable when a ``decide`` rule routes it through a configured ``push_identity`` (that
+        identity is the one configured with the ``workflows`` permission, ADR proposal 0078)."""
+        candidates = sorted(p for p in paths if covered(p, (GITHUB_WORKFLOWS_GLOB,)))
+        if not candidates:
+            return ()
+        if self.identity and self.decides:
+            routed = set(self.matched(candidates, PolicyAction.DECIDE))
+            candidates = [p for p in candidates if p not in routed]
+        return tuple(candidates)
 
     def to_json(self) -> list[dict[str, object]]:
         return [{"paths": list(r.paths), "action": str(r.action)} for r in self.rules]
@@ -433,6 +449,63 @@ def _synced(root: Path, branch: str) -> bool:
         return p.returncode == 0
     with gitops.repo_lock(root):
         return gitops.sync_tracking_ref(root, branch)
+
+
+# ── early check of the agent's change ────────────────────────────────────────
+
+
+def _git_output(root: Path, *args: str) -> str | None:
+    """``git -C root <args>`` stdout, or ``None`` if it fails; unlike :func:`git` it raises no error (and does not
+    redact, since its output never surfaces): the early agent check must not fail a step when git is unavailable."""
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=GIT_TIMEOUT_S,
+            env=hardened_git_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def worktree_head(root: Path) -> str | None:
+    """The worktree's ``HEAD`` commit, or ``None`` outside a git worktree (or on an unborn branch)."""
+    head = _git_output(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head is None:
+        return None
+    return head.strip() or None
+
+
+def changed_paths(root: Path, base: str | None) -> tuple[str, ...]:
+    """Paths changed in ``root`` since commit ``base`` (working tree and commits after it) plus untracked files."""
+    if not base:
+        return ()
+    tracked = _git_output(root, "diff", "-z", "--name-only", "--no-renames", base)
+    untracked = _git_output(root, "ls-files", "-z", "--others", "--exclude-standard")
+    if tracked is None or untracked is None:
+        return ()
+    return tuple(sorted({*_names(tracked), *_names(untracked)}))
+
+
+def unwritable_change(root: Path, base: str | None) -> tuple[tuple[str, ...], str] | None:
+    """A change in ``root`` since ``base`` that the project's push identity cannot write: ``(paths, permission)``.
+
+    GitHub is the default host; a project explicitly hosted elsewhere has no GitHub workflow permission check.
+    Only paths the policy routes through a ``push_identity`` with the permission are allowed."""
+    from .hosting import current_spec
+
+    spec = current_spec()
+    host = str(spec.get("hosting") or "").strip().lower()
+    if host and host != "github":
+        return None
+    paths = changed_paths(root, base)
+    if not paths:
+        return None
+    missing = PushPolicy.from_spec(spec).unwritable_workflow_paths(paths)
+    return (missing, WORKFLOWS_PERMISSION) if missing else None
 
 
 # ── the policy ───────────────────────────────────────────────────────────────
