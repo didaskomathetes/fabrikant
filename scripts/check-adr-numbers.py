@@ -16,10 +16,9 @@ not via prompt logic:
   fix [--base B] [--repo R] [--no-prs]
       Rename colliding NEW ADRs to the next free numbers (also in
       open PRs too): file name, title line `# ADR NNNN`, file path references as well as
-      plain `ADR NNNN`/`ADR-NNNN` references in lines added by the branch, and references
-      in all files under docs/adr/ (e.g. amendment notes in other ADRs). ADRs that exist
-      on B keep their own number; references to renamed ADRs in them are updated.
-      Refuses to run while a merge is in progress (MERGE_HEAD exists).
+      plain `ADR NNNN`/`ADR-NNNN` references in lines added by the branch. ADRs that exist
+      on B are never touched (ADR 0032). Refuses to run while a merge, rebase, cherry-pick
+      or revert is in progress (the working tree mixes both sides).
 
 `check` only compares with B (deterministic, CI-friendly). `next`/`fix` read open PRs
 via `gh` and fail (exit non-zero) when that lookup fails (missing `gh`, timeout, non-zero
@@ -49,6 +48,8 @@ SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", "runs", "
 ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 NUMBER_WIDTH = 4
+# Git files/dirs marking an unfinished operation whose working tree mixes both sides.
+IN_PROGRESS_STATES = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 
 
 class PrLookupError(RuntimeError):
@@ -60,7 +61,8 @@ class PrLookupError(RuntimeError):
 
 
 class MergeInProgressError(RuntimeError):
-    """A merge is in progress (`MERGE_HEAD` exists); `fix` refuses to renumber then."""
+    """A merge, rebase, cherry-pick or revert is in progress and the working tree mixes
+    both sides; `fix` refuses to renumber then."""
 
 
 def subprocess_timeout() -> float:
@@ -107,10 +109,14 @@ def _merge_base(base: str) -> str:
     return _git("merge-base", base, "HEAD").strip()
 
 
-def _merge_in_progress() -> bool:
-    """True while a merge is in progress (`MERGE_HEAD` exists): the working tree mixes
-    both sides, so `fix` must not renumber in that state."""
-    return Path(_git("rev-parse", "--git-path", "MERGE_HEAD").strip()).is_file()
+def _merge_in_progress() -> str | None:
+    """Name of the in-progress git state (`IN_PROGRESS_STATES`) present under the git
+    directory, else None. A merge, rebase, cherry-pick or revert mixes both sides in the
+    working tree, so `fix` must not renumber in that state."""
+    for state in IN_PROGRESS_STATES:
+        if Path(_git("rev-parse", "--git-path", state).strip()).exists():
+            return state
+    return None
 
 
 def _working_diffs(base: str, *args: str) -> list[str]:
@@ -247,22 +253,18 @@ def _working_files() -> set[str]:
     }
 
 
-def rewrite_text(
-    text: str, renames: dict[str, tuple[int, int]], lines: set[int] | None, is_adr: bool, own: int | None = None
-) -> str:
+def rewrite_text(text: str, renames: dict[str, tuple[int, int]], lines: set[int] | None, is_adr: bool) -> str:
     """Update references to renamed ADRs.
 
     File names/stems everywhere; `ADR NNNN`/`ADR-NNNN` (old number) only in added lines
     (`lines`; None = all) — the rest of the file belongs to the state on base. In the
-    renamed ADR itself (`is_adr`) this applies to all lines. `own` is an existing file's
-    own ADR number: bare-number references to that number are skipped there, so a file
-    never rewrites its own title."""
+    renamed ADR itself (`is_adr`) this applies to all lines."""
     out = []
     for i, line in enumerate(text.splitlines(keepends=True), start=1):
         for old_stem, (old, new) in renames.items():
             new_stem = renumbered_name(old_stem, new)
             line = line.replace(old_stem, new_stem).replace(f"[{old:04d}]({new_stem}", f"[{new:04d}]({new_stem}")
-            if own != old and (is_adr or lines is None or i in lines):
+            if is_adr or lines is None or i in lines:
                 line = re.sub(rf"\bADR([- ]){old:04d}\b", lambda m, n=new: f"ADR{m.group(1)}{n:04d}", line)
         out.append(line)
     return "".join(out)
@@ -280,13 +282,13 @@ def fix(base: str, reserved: frozenset[int] = frozenset()) -> list[tuple[str, st
     """Rename colliding new ADRs; returns [(old path, new path)].
 
     `reserved`: additionally taken numbers (open PRs) that new numbers skip.
-    Refuses while a merge is in progress (the working tree mixes both sides); the simpler
-    alternative — only renumbering branch-side ADRs — would still leave references in
-    untouched files half-updated. References to the renamed ADRs are updated in every
-    scanned file and in all files under `docs/adr/` (amendment notes in other ADRs); an
-    existing ADR never rewrites bare references to its own number (its title)."""
-    if _merge_in_progress():
-        raise MergeInProgressError("merge in progress (MERGE_HEAD exists) — resolve or abort the merge first")
+    Refuses while a merge, rebase, cherry-pick or revert is in progress (the working tree
+    mixes both sides). References to renamed ADRs are updated only in the lines the branch
+    added (ADR 0032); ADRs that exist on the base are never touched."""
+    if (state := _merge_in_progress()) is not None:
+        raise MergeInProgressError(
+            f"merge/rebase/cherry-pick/revert in progress ({state} exists) — resolve or abort it first"
+        )
     clashing = collisions(base)
     if not clashing:
         return []
@@ -305,19 +307,15 @@ def fix(base: str, reserved: frozenset[int] = frozenset()) -> list[tuple[str, st
         if old_path in touched:
             touched[new_path] = touched.pop(old_path)
     moved = {new for _, new in moves}
-    adr_files = {p.as_posix() for p in Path(ADR_DIR).rglob("*.md") if p.is_file()}
-    for path in sorted(path for path in touched.keys() | adr_files if Path(path).is_file()):
+    for path, lines in touched.items():
         p = Path(path)
-        in_adr_dir = path.startswith(f"{ADR_DIR}/")
-        # Amendment notes in docs/adr/ live on unchanged lines → rewrite all lines there;
-        # elsewhere only the lines the branch added (the rest belongs to base).
-        own = adr_number(path) if in_adr_dir and path not in moved else None
-        lines = None if in_adr_dir else touched[path]
+        if not p.is_file() or (path.startswith(f"{ADR_DIR}/") and path not in moved and adr_number(path) is not None):
+            continue  # existing ADRs (base) stay untouched (ADR 0032)
         try:
             text = p.read_text()
         except UnicodeDecodeError:
             continue
-        new_text = rewrite_text(text, renames, lines, is_adr=path in moved, own=own)
+        new_text = rewrite_text(text, renames, lines, is_adr=path in moved)
         if new_text != text:
             p.write_text(new_text)
     return moves

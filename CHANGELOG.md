@@ -40,6 +40,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `scripts/check-adr-numbers.py`: `fix`/`next` fail (exit 2, cause on stderr) when the open-PR lookup fails
+  instead of warning and counting only the base, so a collision with a parallel open PR can no longer slip
+  through a `fix && check` step (#707); `--no-prs` opts out. `fix` also refuses to renumber while a merge,
+  rebase, cherry-pick or revert is in progress. ADR 0032's rules stay: ADRs of the base are never touched,
+  references to renamed ADRs are updated only in the lines the branch added (ambiguous ones to review).
 - `fabrikant run --var` (and the `vars` payload of `POST /api/runs`) refuses a variable whose name is also a
   spec `vars:` key: such a value had no effect (`expand_spec` fixes spec vars when the spec loads, the run
   silently kept the spec value), so the start is now refused before any claim — the CLI exits non-zero, the

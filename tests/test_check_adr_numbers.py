@@ -321,20 +321,27 @@ def test_pr_numbers_raises_on_timeout(mod, monkeypatch):
         mod.pr_numbers("o/r")
 
 
-def test_fix_skips_undecodable_file_under_adr_dir(mod, repo):
-    """A binary file under docs/adr/ must not break `fix` (read_text raises)."""
+def test_fix_skips_undecodable_files_under_adr_dir(mod, repo):
+    """A binary file under docs/adr/ must not break `fix`: an ADR-named one is skipped by
+    its number, a non-ADR-named one hits the read_text guard."""
     _add(repo, "0005-new.md")
     (repo / "docs/adr/0003-bin.md").write_bytes(b"\xff\xfe\x00binary")
+    (repo / "docs/adr/notes.md").write_bytes(b"\xff\xfe\x00binary")
     assert mod.fix("origin/main") == [("docs/adr/0005-new.md", "docs/adr/0006-new.md")]
     assert (repo / "docs/adr/0003-bin.md").exists()
+    assert (repo / "docs/adr/notes.md").exists()
 
 
-# ---------------------------------------------------------------- merge in progress (issue #707)
-def test_fix_refuses_while_merge_in_progress(mod, repo, capsys):
-    """`fix` must not renumber while the working tree mixes both sides of a merge."""
+# ---------------------------------------------------------- in-progress operations (issue #707)
+@pytest.mark.parametrize("state", ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"])
+def test_fix_refuses_while_merge_rebase_cherry_pick_or_revert_in_progress(mod, repo, capsys, state):
+    """`fix` must not renumber while an operation mixes both sides of the working tree."""
     _add(repo, "0005-new.md")
-    merge_head = repo.parent / ".git" / "MERGE_HEAD"
-    merge_head.write_text("0" * 40)
+    marker = repo.parent / ".git" / state
+    if state.startswith("rebase-"):
+        marker.mkdir()
+    else:
+        marker.write_text("0" * 40)
     try:
         assert mod.main(["fix"]) == 2
         assert "merge" in capsys.readouterr().err
@@ -342,21 +349,24 @@ def test_fix_refuses_while_merge_in_progress(mod, repo, capsys):
             mod.fix("origin/main")
         assert (repo / "docs/adr/0005-new.md").exists()  # nothing renamed
     finally:
-        merge_head.unlink()
+        if marker.is_dir():
+            marker.rmdir()
+        else:
+            marker.unlink()
     assert mod.main(["fix"]) == 0
     assert (repo / "docs/adr/0006-new.md").exists()
 
 
-# ---------------------------------------------------------------- plain references everywhere (issue #707)
+# ------------------------------------------------------- references in the renamed ADR (issue #707)
 def test_fix_renumbers_hyphenated_and_parenthesized_references(mod, repo):
     _add(repo, "0005-new.md", "# ADR 0005: new\nSee ADR-0005 and (0005-new.md).\n")
     mod.fix("origin/main")
     assert (repo / "docs/adr/0006-new.md").read_text() == "# ADR 0006: new\nSee ADR-0006 and (0006-new.md).\n"
 
 
-def test_fix_updates_amendment_notes_in_existing_adrs(mod, repo):
-    """References in untouched ADRs (amendment notes) are updated for the renumbered ADR;
-    an ADR's own title/number is never rewritten."""
+def test_fix_never_touches_base_adrs_referencing_the_renamed_one(mod, repo):
+    """ADR 0032: ADRs of the base are never touched — a reference inside one to the
+    renumbered ADR stays and is checked in review, not rewritten by `fix`."""
     _git(repo, "checkout", "main")
     (repo / "docs/adr/0002-beta.md").write_text("# ADR 0002: beta\n\nAmended by ADR 0005 and ADR-0005 (0005-new.md).\n")
     _git(repo, "add", "-A")
@@ -369,6 +379,7 @@ def test_fix_updates_amendment_notes_in_existing_adrs(mod, repo):
     mod.fix("origin/main")
 
     assert (repo / "docs/adr/0002-beta.md").read_text() == (
-        "# ADR 0002: beta\n\nAmended by ADR 0006 and ADR-0006 (0006-new.md).\n"
-    )
+        "# ADR 0002: beta\n\nAmended by ADR 0005 and ADR-0005 (0005-new.md).\n"
+    )  # base ADR untouched — the ambiguous reference stays for review (ADR 0032)
     assert (repo / "docs/adr/0005-gamma.md").read_text() == "# ADR 0005: gamma\n"  # own number kept
+    assert (repo / "docs/adr/0006-new.md").read_text() == "# ADR 0006: new\n"
