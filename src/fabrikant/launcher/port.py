@@ -32,12 +32,16 @@ class RunHandle:
 
 @dataclass(frozen=True, slots=True)
 class RunOutcome:
-    """Result of waiting for a run; booking stays in the core."""
+    """Result of waiting for a run; booking stays in the core.
+
+    ``exception`` carries a runner exception from a local adapter so the core can re-raise the
+    original error type (e.g. :class:`SetupError`) instead of only a generic error string."""
 
     run_id: str
     project: str
     status: str
     record: dict[str, Any] | None = None
+    exception: BaseException | None = None
 
 
 class LauncherStatus(TypedDict):

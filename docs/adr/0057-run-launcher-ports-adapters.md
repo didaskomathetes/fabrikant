@@ -78,7 +78,8 @@ serializable :class:`fabrikant.runrequest.RunRequest` and returns a handle; `wai
 returns the outcome (`None` on timeout); `cancel(handle)` reuses the RunStore cancel request and
 stops the execution (ADR 0098); `adopt(run_id)` re-attaches to a live run after a restart using
 run leases, or returns `None` for unknown/finished runs. Booking stays in the core after the
-outcome; adapters never book a run. The in-process adapter passes every request through its
+outcome; adapters never book a run. The request also carries the held claim scope (`held_scope`) so the
+config-change note stays identical. The in-process adapter passes every request through its
 serialized JSON form, and `submit`/`submit_system`/`submit_priority` remain for scheduling
 closures.
 

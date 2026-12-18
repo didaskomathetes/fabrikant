@@ -36,6 +36,7 @@ _FIELDS = (
     "resume_id",
     "dispatch_id",
     "chain_key",
+    "held_scope",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
 
@@ -58,6 +59,7 @@ class RunRequest:
     resume_id: str | None = None
     dispatch_id: str = ""  # unique token of one dispatch; a resume without one gets a fresh UUID
     chain_key: str = ""
+    held_scope: str = ""
 
     def __post_init__(self) -> None:
         for name in ("project", "loop", "trigger", "run_id"):
@@ -69,7 +71,7 @@ class RunRequest:
             raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
         if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
             raise ValueError(t("runrequest.invalid_field", field="attempt"))
-        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key", "dispatch_id"):
+        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key", "dispatch_id", "held_scope"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
         for name in ("actor", "resume_id"):
@@ -98,6 +100,7 @@ class RunRequest:
             "resume_id": self.resume_id,
             "dispatch_id": self.dispatch_id,
             "chain_key": self.chain_key,
+            "held_scope": self.held_scope,
         }
 
     def to_json(self) -> str:
@@ -137,4 +140,5 @@ class RunRequest:
             resume_id=data.get("resume_id"),
             dispatch_id=data.get("dispatch_id", ""),
             chain_key=data.get("chain_key", ""),
+            held_scope=data.get("held_scope", ""),
         )

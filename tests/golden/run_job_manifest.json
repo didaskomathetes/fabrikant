@@ -31,7 +31,7 @@
             "env": [
               {
                 "name": "FABRIKANT_RUN_REQUEST",
-                "value": "{\"actor\":null,\"attempt\":1,\"chain_key\":\"\",\"dispatch_id\":\"\",\"initial_vars\":{\"issue\":7},\"loop\":\"l\",\"note\":\"\",\"project\":\"p\",\"replay_of\":\"\",\"resume_id\":null,\"retry_of\":\"r0\",\"run_id\":\"2026-12-18-l\",\"spec_snapshot\":\"\",\"trigger\":\"manual\",\"version\":1}"
+                "value": "{\"actor\":null,\"attempt\":1,\"chain_key\":\"\",\"dispatch_id\":\"\",\"held_scope\":\"\",\"initial_vars\":{\"issue\":7},\"loop\":\"l\",\"note\":\"\",\"project\":\"p\",\"replay_of\":\"\",\"resume_id\":null,\"retry_of\":\"r0\",\"run_id\":\"2026-12-18-l\",\"spec_snapshot\":\"\",\"trigger\":\"manual\",\"version\":1}"
               },
               {
                 "name": "FABRIKANT_DB_URL",
