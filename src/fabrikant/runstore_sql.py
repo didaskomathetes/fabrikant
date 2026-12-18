@@ -1087,6 +1087,24 @@ class SqlRunStore(BaseRunStore):
             self._lock_artifact_writer(conn, run_id, kind)
             conn.execute(delete(run_artifact_chunks).where(where))
 
+    def artifact_delete_prefix(self, run_id: str, prefix: str) -> int:
+        """Delete all artifacts of ``run_id`` whose kind starts with ``prefix``; returns the number of kinds."""
+        kinds_col = run_artifact_chunks.c.kind
+        with self.write_tx() as conn:
+            kinds = list(
+                conn.execute(select(kinds_col).where(run_artifact_chunks.c.run_id == run_id).distinct()).scalars()
+            )
+            matched = [kind for kind in kinds if str(kind).startswith(prefix)]
+            for kind in matched:
+                self._lock_artifact_writer(conn, run_id, str(kind))
+            if matched:
+                conn.execute(
+                    delete(run_artifact_chunks).where(
+                        and_(run_artifact_chunks.c.run_id == run_id, kinds_col.in_(matched))
+                    )
+                )
+        return len(matched)
+
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
     def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:
         """Append ``data`` to the run's log, serialised on its head row; returns the new total byte size.

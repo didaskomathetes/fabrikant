@@ -202,6 +202,26 @@ class TestContract:
         for kind in kinds:
             assert store.get(PROJECT, RID, kind) == kind.value.encode()
 
+    def test_delete_prefix_only_removes_matching_kinds_of_the_run(self, store):
+        if store.name is StoreName.DATABASE:
+            _ensure_run("other-run")
+        store.put(PROJECT, RID, runartifacts.step_kind("coverage"), b"cov")
+        store.put(PROJECT, RID, runartifacts.step_kind("sarif"), b"sarif")
+        store.put(PROJECT, RID, ArtifactKind.CHECKPOINT, b"ckpt")
+        store.put(PROJECT, "other-run", runartifacts.step_kind("coverage"), b"other")
+        assert store.delete_prefix(PROJECT, RID, runartifacts.STEP_KIND_PREFIX) == 2
+        assert not store.exists(PROJECT, RID, runartifacts.step_kind("coverage"))
+        assert not store.exists(PROJECT, RID, runartifacts.step_kind("sarif"))
+        assert store.get(PROJECT, RID, ArtifactKind.CHECKPOINT) == b"ckpt"
+        assert store.get(PROJECT, "other-run", runartifacts.step_kind("coverage")) == b"other"
+        assert store.delete_prefix(PROJECT, RID, runartifacts.STEP_KIND_PREFIX) == 0
+
+    def test_delete_prefix_rejects_invalid_prefix_and_ids(self, store):
+        with pytest.raises(ArtifactStoreError):
+            store.delete_prefix(PROJECT, RID, "step/")
+        with pytest.raises(ArtifactStoreError):
+            store.delete_prefix("../evil", RID, runartifacts.STEP_KIND_PREFIX)
+
 
 class TestDirectoryStore:
     def test_configured_store_uses_directory_root(self, tmp_path):
@@ -234,6 +254,25 @@ class TestDirectoryStore:
         store = DirectoryStore(root)
         with pytest.raises(ArtifactStoreError):
             store.path(PROJECT, RID, ArtifactKind.WORKSPACE_BUNDLE)
+
+    def test_delete_prefix_refuses_symlinked_project_dir(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        outside_file = outside / f"{RID}.step-coverage"
+        outside_file.write_bytes(b"x")
+        root = tmp_path / "root"
+        root.mkdir()
+        (root / PROJECT).symlink_to(outside, target_is_directory=True)
+        store = DirectoryStore(root)
+        with pytest.raises(ArtifactStoreError):
+            store.delete_prefix(PROJECT, RID, runartifacts.STEP_KIND_PREFIX)
+        assert outside_file.read_bytes() == b"x"
+
+    def test_delete_prefix_skips_directories(self, tmp_path):
+        store = DirectoryStore(tmp_path)
+        (tmp_path / PROJECT).mkdir()
+        (tmp_path / PROJECT / f"{RID}.step-dir").mkdir()
+        assert store.delete_prefix(PROJECT, RID, runartifacts.STEP_KIND_PREFIX) == 0
 
     def test_get_directory_at_artifact_path_is_not_found(self, tmp_path):
         store = DirectoryStore(tmp_path)
