@@ -35,6 +35,8 @@ def _patch(
 
     def _api(method, url, token, payload=None, accept=None):
         calls.append((method, url))
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"pullRequest": {}}}}
         if method == "GET":
             if default_branch and url.rstrip("/").endswith("/repos/o/r"):
                 return {"default_branch": default_branch}
@@ -157,6 +159,8 @@ def test_failed_merge_keeps_the_branch(monkeypatch):
 
     def _api(method, url, token, payload=None, accept=None):
         calls.append(method)
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"pullRequest": {}}}}
         if method == "GET":
             return _pr()
         return {"merged": False, "message": "nope"}
