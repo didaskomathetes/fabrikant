@@ -1146,6 +1146,7 @@ MESSAGES: dict[str, str] = {
     "engine.gate_request_orphan_failed": "gate request {id} could not be withdrawn: {error}",
     "engine.gate_request_orphaned": "the run's pause at this gate could not be written: no run waits on this request",
     "engine.decision_received": "decision request {id}: {status} (by {by})",
+    "engine.gate_approval_reused": "gate passes on the earlier approval {id} (by {by}): the reviewed PR head is unchanged",
     "engine.decision_still_pending": "⏸ still waiting for decision request {id}: only its response resumes the run",
     "steps.git.push_decision_refused": "push needs a human decision, but no request could be made: {reason} — nothing pushed",
     "steps.git.push_held": "push of {branch} touches protected paths: decision request {id} created — the patch is pushed once a human approves it",

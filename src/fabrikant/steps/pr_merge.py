@@ -122,6 +122,32 @@ VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
 # Context variable: a head of the trigger's PR that this run pushed itself and then checked (a `pr_review` fix round
 # it approved). The merge queue accepts it in place of the trigger's `pr_head_sha` (see `_trigger_head`).
 VERIFIED_HEAD_CTX = "pr_verified_head_sha"
+#: Heads this run's own ``update-branch`` calls created, as ``old>new`` edges (comma-separated): a retry gate reuses
+#: an approval across a head that differs only by these mechanical merges (#745).
+UPDATE_BRANCH_EDGES_CTX = "pr_update_branch_edges"
+
+
+def record_update_branch(ctx: dict, old_head: str, new_head: str) -> None:
+    """Record that the run's own update-branch turned ``old_head`` into ``new_head``."""
+    if not old_head or not new_head or old_head == new_head:
+        return
+    edge = f"{old_head}>{new_head}"
+    edges = [e for e in str(ctx.get(UPDATE_BRANCH_EDGES_CTX) or "").split(",") if e]
+    if edge not in edges:
+        edges.append(edge)
+    ctx[UPDATE_BRANCH_EDGES_CTX] = ",".join(edges)
+
+
+def update_branch_edges(raw: object) -> list[tuple[str, str]]:
+    """Parse recorded update-branch edges (``old>new,old>new``)."""
+    out: list[tuple[str, str]] = []
+    for item in str(raw or "").split(","):
+        old, sep, new = item.partition(">")
+        if sep and old and new:
+            out.append((old, new))
+    return out
+
+
 _MERGEABLE_STATE_DIRTY = "dirty"  # GitHub's `mergeable_state` for a branch that conflicts with its base
 # GitHub's `mergeable_state` while required checks/approvals on the head are still outstanding
 # ("blocked") or mergeability is still being computed ("unknown"): the merge API would refuse (HTTP 405).
@@ -437,9 +463,11 @@ class _BranchUpdate:
         checks_timeout_s: int,
         deadline: float | None = None,
         reader: _RequiredChecksReader | None = None,
+        ctx: dict | None = None,
     ) -> None:
         self.provider, self.repo, self.pr_number = provider, repo, pr_number
         self.checks_timeout_s = checks_timeout_s
+        self._ctx = ctx
         # The one checks deadline of the step (computed by the caller before any wait): every update
         # round waits only until it, never a fresh timeout per round. ``None`` disables the checks wait
         # (``update_branch_checks_timeout: 0``).
@@ -500,6 +528,8 @@ class _BranchUpdate:
                     FailureKind.TRANSIENT,
                 )
             )
+        if self._ctx is not None:
+            record_update_branch(self._ctx, old_sha, pr.head_sha)
         self.head = pr.head_sha  # the first new head: the commit update-branch created
         return pr
 
@@ -596,11 +626,12 @@ def _update_branch_if_behind(
     checks_timeout_s: int = _UPDATE_CHECKS_WAIT_TIMEOUT_S,
     deadline: float | None = None,
     reader: _RequiredChecksReader | None = None,
+    ctx: dict | None = None,
 ) -> str:
     """Bring the PR branch up to the base if it is behind; returns the head to merge ("" = unchanged).
 
     See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
-    return _BranchUpdate(provider, repo, pr_number, checks_timeout_s, deadline, reader).run()
+    return _BranchUpdate(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx).run()
 
 
 def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
@@ -627,14 +658,21 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
     pr_number = int(raw)
     emit = emit or (lambda _line: None)
     merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number))
-    res = _merge(merge, provider, repo, pr_number, step, method, queue_mode)
+    res = _merge(merge, provider, repo, pr_number, step, method, queue_mode, ctx)
     if res.get("ok") and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED and step.get(DELETE_BRANCH_KEY, True):
         res["summary"] += _delete_work_branch(ctx, provider, repo, pr_number, emit)
     return res
 
 
 def _merge(
-    merge: _QueueMerge, provider: Provider, repo: str, pr_number: int, step: dict, method: str, queue_mode: str
+    merge: _QueueMerge,
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    step: dict,
+    method: str,
+    queue_mode: str,
+    ctx: dict | None = None,
 ) -> dict:
     """Merge or enqueue the PR per ``queue_mode``; a direct merge's result has no verdict."""
     if queue_mode == QUEUE_ALWAYS:
@@ -643,7 +681,7 @@ def _merge(
         settled = merge.before_direct_merge()
         if settled is not None:
             return settled
-    return _merge_directly(provider, repo, pr_number, step, method, queue_mode, merge)
+    return _merge_directly(provider, repo, pr_number, step, method, queue_mode, merge, ctx)
 
 
 def _delete_work_branch(ctx: dict, provider: Provider, repo: str, pr_number: int, emit: Emit) -> str:
@@ -713,7 +751,14 @@ def _checkout_root(ctx: dict) -> Path | None:
 
 
 def _merge_directly(
-    provider: Provider, repo: str, pr_number: int, step: dict, method: str, queue_mode: str, merge: _QueueMerge
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    step: dict,
+    method: str,
+    queue_mode: str,
+    merge: _QueueMerge,
+    ctx: dict | None = None,
 ) -> dict:
     """The direct merge (the behaviour without a merge queue); a merge-queue refusal hands over to the queue.
 
@@ -733,7 +778,7 @@ def _merge_directly(
     if step.get("update_branch"):
         try:
             # merge only the head the update created (a later push by anyone else fails the step)
-            sha = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader) or None
+            sha = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx) or None
             if sha:
                 merge.accept_own_head(sha)
         except HostingNotSupported:

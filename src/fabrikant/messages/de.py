@@ -1146,6 +1146,7 @@ MESSAGES: dict[str, str] = {
     "engine.gate_request_orphan_failed": "Gate-Anfrage {id} konnte nicht zurückgezogen werden: {error}",
     "engine.gate_request_orphaned": "die Pause des Runs an diesem Gate konnte nicht geschrieben werden: kein Run wartet auf diese Anfrage",
     "engine.decision_received": "Entscheidungsanfrage {id}: {status} (von {by})",
+    "engine.gate_approval_reused": "Gate passiert mit der früheren Freigabe {id} (von {by}): der geprüfte PR-Head ist unverändert",
     "engine.decision_still_pending": "⏸ wartet weiter auf Entscheidungsanfrage {id}: nur ihre Antwort setzt den Run fort",
     "steps.git.push_decision_refused": "Push braucht eine menschliche Entscheidung, aber es ließ sich keine Anfrage anlegen: {reason} — nichts gepusht",
     "steps.git.push_held": "Push von {branch} berührt geschützte Pfade: Entscheidungsanfrage {id} angelegt — der Patch wird gepusht, sobald ein Mensch ihn freigibt",
