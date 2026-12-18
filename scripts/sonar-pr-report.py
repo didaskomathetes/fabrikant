@@ -12,8 +12,8 @@ plugin) succeeded: the scan uploads under the main project key tagged with
 
 - Quality gate of the PR analysis (`api/qualitygates/project_status` + `pullRequest`): passed,
   failed with its failed conditions, or not computed.
-- SonarQube analysis membership per changed file: `[tool.sonar] sources` of pyproject.toml
-  decides which changed files SonarQube analysed; files outside it are listed as
+- SonarQube analysis membership per changed file: `[tool.sonar] sources` and `test` of
+  pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
   metrics table and findings).
 - The PR's open findings on the changed lines of analysed files (`api/issues/search` +
@@ -126,8 +126,13 @@ def project_relative(path: str, prefix: str) -> str:
     return path[len(prefix) :] if prefix and path.startswith(prefix) else path
 
 
+def _sonar_path_entries(raw: object) -> tuple[str, ...]:
+    """Comma-separated Sonar path property → cleaned path patterns (empty when unset)."""
+    return tuple(entry.strip().strip("/") for entry in str(raw).split(",") if entry.strip())
+
+
 def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
-    """`[tool.sonar] sources` of pyproject.toml (comma-separated); missing config = all files."""
+    """`[tool.sonar] sources` and `test` of pyproject.toml (comma-separated); missing config = all files."""
     path = pyproject or Path.cwd() / "pyproject.toml"
     try:
         with path.open("rb") as handle:
@@ -137,9 +142,10 @@ def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
     sonar = data.get("tool", {}).get("sonar", {})
     if not isinstance(sonar, dict):
         return ("",)
-    raw = sonar.get("sources", "")
-    entries = tuple(entry.strip().strip("/") for entry in str(raw).split(",") if entry.strip())
-    return entries or ("",)
+    sources = _sonar_path_entries(sonar.get("sources", ""))
+    if not sources:
+        return ("",)
+    return sources + _sonar_path_entries(sonar.get("test", ""))
 
 
 def in_sonar_sources(path: str, sources: tuple[str, ...]) -> bool:
@@ -214,7 +220,7 @@ class FindingsSummary:
 
 @dataclass(frozen=True)
 class ChangedFile:
-    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources)."""
+    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources/test)."""
 
     path: str
     analysed: bool

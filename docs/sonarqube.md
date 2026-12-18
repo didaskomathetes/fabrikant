@@ -109,8 +109,8 @@ plugin) of the current workdir (PR head): the scan uploads under the main projec
 the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
 HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
 writes a deterministic Markdown report to stdout: the PR analysis's quality gate (passed, failed with its
-failed conditions, or not computed), per changed file whether SonarQube analysed it (`[tool.sonar] sources` of
-pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), the PR's open
+failed conditions, or not computed), per changed file whether SonarQube analysed it (`[tool.sonar] sources` and
+`test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), the PR's open
 findings **on the changed lines of analysed files** — total, per severity, the most affected areas with their
 findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
 is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS name no PR reader can open, while the API
