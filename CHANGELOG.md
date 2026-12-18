@@ -8,7 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
-- Explicit `helpers:` step key for sandboxed shell steps (ADR 0100): a template-only list of
+- Explicit `helpers:` step key for sandboxed shell steps (ADR 0103): a template-only list of
   companion script paths resolved like `scripts/...` command references (bare names live under
   `scripts/`, `./name` at the spec root; substituted values never add mounts and absolute or `..`
   paths are refused) and mounted read-only next to the referenced scripts and stored in the spec

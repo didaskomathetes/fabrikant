@@ -1,4 +1,4 @@
-# ADR 0100: Explicit `helpers:` step key for sandboxed shell companion scripts
+# ADR 0103: Explicit `helpers:` step key for sandboxed shell companion scripts
 
 Status: Accepted (2026-12-18)
 
