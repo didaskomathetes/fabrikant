@@ -643,6 +643,7 @@ MESSAGES: dict[str, str] = {
     "spec_expand.insert_after_is_not_a": "{where}: insert.after {v2!r} is not a step of the template",
     "spec_expand.spec_invalid": "Spec invalid:\n  ",
     "spec_expand.vars_is_a_reserved_runtime": "vars: {k!r} is a reserved runtime variable",
+    "spec_yaml.duplicate_key": "Duplicate YAML key {key!r}: first on line {first}, repeated on line {line} — the earlier value would be silently dropped",
     "spec_sources.no_spec_found": "No spec found: {spec}",
     "specs.unknown_available": "{where}: {label} '{value}' unknown (available: {v4})",
     "specs.spec_must_be_a_mapping": "Spec must be a mapping: {path}",
