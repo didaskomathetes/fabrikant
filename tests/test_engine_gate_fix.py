@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import cancellation, connections, engine, secrets
+from fabrikant import cancellation, connections, engine, runs, secrets
 from fabrikant.engine import run_loop
 from fabrikant.i18n import t
 from fabrikant.steprecords import EXTRA_RECORDS_KEY, effective_status
@@ -95,13 +95,16 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     rec = run_loop("gf_one", "s")
     assert rec["status"] == "pass"
     test = next(s for s in rec["steps"] if s["name"] == "test")
-    assert test["status"] == "fail" and test["failure_kind"] == "outcome"  # the original record is kept
+    assert test["status"] == "pass" and "failure_kind" not in test  # final outcome replaces the base failure
     extras = test[EXTRA_RECORDS_KEY]
     assert [e["name"] for e in extras] == _names(1)
     assert [e["status"] for e in extras] == ["pass", "pass"]
+    assert test["summary"] == extras[-1]["summary"]  # the passing retry's summary
     assert extras[0]["usage"]["total_tokens"] == 7 and "fixed" in extras[0]["output"]
     assert effective_status(test) == "pass"
     assert rec["steps"][-1]["name"] == "ship" and rec["steps"][-1]["status"] == "pass"
+    shown = runs.show_run(rec["id"], "gf_one")
+    assert shown is not None and "✔ test" in shown and "✖ test" not in shown
     log = subprocess.run(["git", "-C", str(root), "log", "--format=%s"], capture_output=True, text=True).stdout
     assert log.splitlines()[0] == "fix(gate): test round 1"
     # The fix session resolves its agent step through the connection layer, named like its record.
@@ -120,6 +123,7 @@ def test_second_failure_fails_the_run_as_today(runs_dir, projects_dir, tmp_path,
     rec = run_loop("gf_two", "s")
     assert rec["status"] == "fail"
     test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert test["status"] == "fail" and test["failure_kind"] == "outcome"  # still failing after all rounds
     assert [e["name"] for e in test[EXTRA_RECORDS_KEY]] == _names(1) + _names(2)
     assert effective_status(test) == "fail"
     assert all(s["name"] != "ship" for s in rec["steps"])
@@ -269,7 +273,7 @@ def test_fix_round_runs_on_a_timed_out_outcome_step(runs_dir, projects_dir, tmp_
     rec = run_loop("gf_timeout", "s")
     assert rec["status"] == "pass"
     test = next(s for s in rec["steps"] if s["name"] == "test")
-    assert test["status"] == "timeout" and test["failure_kind"] == "outcome"  # the gate's own record stays a timeout
+    assert test["status"] == "pass" and "failure_kind" not in test  # the fixed gate's final outcome
     assert effective_status(test) == "pass"
     assert [e["name"] for e in test[EXTRA_RECORDS_KEY]] == _names(1)
     assert rec["steps"][-1]["name"] == "ship" and rec["steps"][-1]["status"] == "pass"

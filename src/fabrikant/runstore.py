@@ -77,7 +77,7 @@ from .runmodel import (
     VerifyCheck,
 )
 from .runquery import RunQuery
-from .steprecords import EXTRA_RECORDS_KEY
+from .steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -237,13 +237,17 @@ def _failure_kind(d: Mapping[str, Any], failed: bool) -> FailureKind | None:
 
 
 def _parse_step(d: Mapping[str, Any], index: int) -> Step:
-    status = _enum(StepStatus, d.get("status"), f"Step {index}")
+    _enum(StepStatus, d.get("status"), f"Step {index}")
+    extras = tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY)))
+    # Read model reflects the final outcome of a gate retried after a fix round (also legacy records
+    # written before the engine updated the base row): a passing retry makes the step `pass`.
+    status = _enum(StepStatus, effective_status(d), f"Step {index}")
     return Step(
         name=_text(d.get("name")),
         type=_text(d.get("type")),
         status=status,
         duration_s=_num(d.get("duration_s")),
-        summary=_text(d.get("summary")),
+        summary=effective_summary(d),
         output=_text(d.get("output")),
         usage=_parse_usage(d.get("usage")),
         review=_parse_review(d.get("review")),
@@ -254,7 +258,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
         retry_after=_text(d.get("retry_after")),
         verdict=_text(d.get("verdict")),
-        extra_records=tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY))),
+        extra_records=extras,
     )
 
 

@@ -1110,10 +1110,12 @@ def _gate_fix_rounds(
 ) -> str | None:
     """Engine-driven gate-fix rounds (ADR 0097) for a failed gate that opts in; None if not applicable.
 
-    The gate's own record keeps its original failure (output never overwritten); each fix session
-    and gate re-run becomes an extra visible record (:mod:`fabrikant.steprecords`). Returns the
-    step outcome: ``pass``/``done`` if a re-run went green, else ``fail``. ``recorded``: the failing
-    result is already in the record (a timed-out gate, ADR 0101 proposed) — skip re-recording it."""
+    Each fix session and gate re-run becomes an extra visible record (:mod:`fabrikant.steprecords`).
+    When a re-run passes, the base record is updated to that final ``pass`` status/summary (clearing
+    its failure class) while its original output stays; when every round stays red, the base record
+    keeps its failing state. Returns the step outcome: ``pass``/``done`` if a re-run went green, else
+    ``fail``. ``recorded``: the failing result is already in the record (a timed-out gate, ADR 0101
+    proposed) — skip re-recording it."""
     if res.get("ok", True) or gate_fix.parse_fix_round(step) is None or not gate_fix.applies(res):
         return None
     for extra in STEP_RESULT_FIELDS:
@@ -1158,6 +1160,9 @@ def _gate_fix_rounds(
     final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
     if final is None or not final.get("ok", True):
         return "fail"
+    step_record.update(status="pass", summary=str(final.get("summary") or ""))
+    step_record.pop("failure_kind", None)
+    step_record.pop("retry_after", None)
     return "done" if final.get("done") else "pass"
 
 

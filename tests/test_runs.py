@@ -311,3 +311,32 @@ def test_blocking_claim_waits_for_exclusive_group(runs_dir, monkeypatch):
     waiter.join(5)
     assert not waiter.is_alive() and got[0] is not None
     got[0].release()
+
+
+def test_show_run_legacy_failed_gate_with_passing_retry_shows_final_state():
+    """A stored record whose base gate row still says fail but whose retry passed (#767) shows no ✖."""
+    rec = {
+        "id": "20261218T201602Z-abc",
+        "project": "p",
+        "loop": "l",
+        "status": "pass",
+        "started": "2026-12-18T20:16:02Z",
+        "steps": [
+            {
+                "name": "test",
+                "type": "shell",
+                "status": "fail",
+                "failure_kind": "outcome",
+                "summary": "coverage gate failed",
+                "extra_records": [
+                    {"name": "test · fix 1", "type": "agent", "status": "pass"},
+                    {"name": "test · retry 1", "type": "shell", "status": "pass", "summary": "all green"},
+                ],
+            }
+        ],
+    }
+    put_run("p", rec)
+    shown = runs.show_run(rec["id"], "p")
+    assert shown is not None
+    assert "✔ test [shell] all green" in shown
+    assert "✖" not in shown

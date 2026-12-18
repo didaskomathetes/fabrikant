@@ -127,7 +127,16 @@ def test_step_extra_records_parsed():
                     "type": "shell",
                     "status": "fail",
                     "failure_kind": "outcome",
-                    "extra_records": [{"name": "test · retry 1", "type": "shell", "status": "pass", "duration_s": 1}],
+                    "summary": "red",
+                    "extra_records": [
+                        {
+                            "name": "test · retry 1",
+                            "type": "shell",
+                            "status": "pass",
+                            "summary": "green",
+                            "duration_s": 1,
+                        }
+                    ],
                 },
                 {"name": "u", "type": "shell", "status": "pass"},
             ]
@@ -135,6 +144,8 @@ def test_step_extra_records_parsed():
     )
     assert [e.name for e in run.steps[0].extra_records] == ["test · retry 1"]
     assert run.steps[0].extra_records[0].duration_s == 1.0
+    assert run.steps[0].status is StepStatus.PASS and run.steps[0].summary == "green"
+    assert run.steps[0].failure_kind is None
     assert run.steps[1].extra_records == ()
 
 
