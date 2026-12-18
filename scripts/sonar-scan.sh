@@ -519,7 +519,7 @@ fi
 if [ -n "$CLI_PR" ]; then
   git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE failed — using the local state"
   # Flags from the scan's own state (never inferred by the report from files/log text):
-  # no coverage report found for COVERAGE_PATHS → "not measured"; no analyzer stage → "not run".
+  # no coverage report found for COVERAGE_PATHS → one note, no coverage rows; no analyzer stage → "not run".
   REPORT_ARGS=()
   if [ -n "$COVERAGE_PATHS" ] && [ -z "$COVERAGE_PRODUCED" ]; then
     REPORT_ARGS+=(--no-coverage)
