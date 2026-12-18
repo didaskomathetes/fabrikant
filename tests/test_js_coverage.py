@@ -54,6 +54,25 @@ def test_coverage_lines_without_ranges_and_malformed_ranges():
     assert jc.coverage_lines(source, bad) == {1: False, 3: False}
 
 
+def test_coverage_lines_converts_utf16_offsets_for_non_bmp_characters():
+    """V8 offsets are UTF-16 code units: an emoji shifts later offsets by one code point."""
+    source = 'const s = "😀";\nconst a = 1;\nconst b = 2;\n'
+
+    def utf16_len(text: str) -> int:
+        return len(text.encode("utf-16-le")) // 2
+
+    line3_utf16 = utf16_len(source[: source.index("const b")])
+    functions = [
+        {
+            "ranges": [
+                {"startOffset": 0, "endOffset": line3_utf16, "count": 1},
+                {"startOffset": line3_utf16, "endOffset": utf16_len(source), "count": 0},
+            ]
+        }
+    ]
+    assert jc.coverage_lines(source, functions) == {1: True, 2: True, 3: False}
+
+
 def test_coverage_lines_merges_adjacent_segments():
     source = "const a = 1;\nconst b = 2;\n"
     segments = jc._effective_segments([(0, 10, 1), (10, len(source), 1)])
@@ -128,6 +147,34 @@ def test_collector_page_lifecycle_snapshots_and_ignores_errors(monkeypatch):
     collector.stop_all()  # no active pages left
 
 
+def test_collector_start_page_ignores_cdp_errors_and_non_chromium_pages():
+    """Firefox/webkit have no CDP and a dying session must not fail the test."""
+    collector = jc.CoverageCollector()
+
+    class NoCdpContext:
+        def new_cdp_session(self, page):
+            raise AttributeError("new_cdp_session")
+
+    page = SimpleNamespace(context=NoCdpContext())
+    collector.start_page(page)  # must not raise
+    collector.stop_page(page)  # uninstrumented page → no-op
+    collector.stop_all()
+    browser = jc._CoveredBrowser(SimpleNamespace(new_page=lambda: page, close=lambda: None), collector)
+    assert browser.new_page() is page  # wrapper returns the page despite no CDP
+    browser.close()
+
+    class FailingSendCdp:
+        def send(self, method, params=None):
+            raise RuntimeError("browser gone")
+
+    class FailingContext:
+        def new_cdp_session(self, page):
+            return FailingSendCdp()
+
+    collector.start_page(SimpleNamespace(context=FailingContext()))
+    collector.stop_all()
+
+
 def test_partial_merge_and_lcov_report(tmp_path, monkeypatch):
     report = tmp_path / "coverage-js.lcov"
     monkeypatch.setenv(jc.REPORT_ENV, str(report))
@@ -148,6 +195,18 @@ def test_partial_merge_and_lcov_report(tmp_path, monkeypatch):
     report.unlink()
     jc.merge_partials()
     assert not report.exists()
+
+
+def test_merge_partials_removes_stale_report_without_data(tmp_path, monkeypatch):
+    report = tmp_path / "coverage-js.lcov"
+    monkeypatch.setenv(jc.REPORT_ENV, str(report))
+    report.write_text("SF:src/fabrikant/web/app.js\nDA:1,1\nend_of_record\n")
+    partial = tmp_path / ".fabrikant" / "js-coverage"
+    partial.mkdir(parents=True)
+    (partial / "empty.json").write_text("{}")
+    jc.merge_partials()
+    assert not report.exists()
+    assert not partial.exists()
 
 
 def test_report_path_default_and_override(monkeypatch, tmp_path):

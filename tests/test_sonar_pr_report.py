@@ -494,6 +494,24 @@ def test_build_report_no_coverage_says_not_measured(mod, monkeypatch, tmp_path):
     assert "| New violations | 2 |" in body  # non-coverage metrics stay
 
 
+def test_build_report_javascript_coverage_sets_scope_line(mod, monkeypatch, tmp_path):
+    """--javascript-coverage: the report scope line names JavaScript, otherwise Python only."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    monkeypatch.setattr(mod, "diff_coverage", lambda path, ref: (55.0, {}))
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    cov = tmp_path / "coverage.xml"
+    cov.write_text("<coverage/>")
+    js_report = mod.build_report(_pr_report_namespace(coverage=cov, javascript_coverage=True), "http://sonar", "t")
+    assert js_report.javascript_coverage is True
+    assert "- Coverage covers Python and UI JavaScript." in js_report.render()
+    py_report = mod.build_report(_pr_report_namespace(coverage=cov, javascript_coverage=False), "http://sonar", "t")
+    assert py_report.javascript_coverage is False
+    body = py_report.render()
+    assert "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)." in body
+    assert "Coverage covers Python and UI JavaScript." not in body
+
+
 def test_build_report_no_lint_says_not_run(mod, monkeypatch):
     """--no-lint (analyzer stage off): the analyzer line says 'not run', the lint tools are not run."""
     _mock_git_and_sonar(mod, monkeypatch)

@@ -37,7 +37,11 @@ class _ParsedSource:
 
 
 def _strip_comments(source: str) -> str:
-    """Blank out JS comments (keeping offsets/newlines); strings are left intact."""
+    """Blank out JS comments (keeping offsets/newlines); strings are left intact.
+
+    Heuristic state machine: regex literals containing quotes or ``${...}`` in template
+    literals can flip its state and leave comments unstripped (affects line
+    classification only, never offsets)."""
     out = list(source)
     i, n, state = 0, len(source), "code"
     while i < n:
@@ -137,10 +141,38 @@ def _effective_segments(ranges: list[tuple[int, int, int]]) -> list[tuple[int, i
     return merged
 
 
+def _utf16_offset_map(source: str) -> list[int] | None:
+    """Map UTF-16 code-unit offsets (V8/CDP) to Python ``str`` indices; None for BMP-only sources."""
+    if not any(ord(char) > 0xFFFF for char in source):
+        return None
+    mapping: list[int] = [0]
+    for index, char in enumerate(source):
+        mapping.extend([index + 1] * (2 if ord(char) > 0xFFFF else 1))
+    return mapping
+
+
+def _convert_utf16_ranges(ranges: list[tuple[int, int, int]], source: str) -> list[tuple[int, int, int]]:
+    """Convert V8 range offsets (UTF-16 code units) to Python code-point indices in ``source``."""
+    mapping = _utf16_offset_map(source)
+    if mapping is None:
+        return ranges
+    limit = len(mapping) - 1
+
+    def index(offset: int) -> int:
+        if offset <= 0:
+            return 0
+        if offset >= limit:
+            return mapping[-1]
+        return mapping[offset]
+
+    return [(index(start), index(end), count) for start, end, count in ranges]
+
+
 def coverage_lines(source: str, functions: list[dict[str, Any]]) -> dict[int, bool]:
     """Executable 1-based lines of ``source`` → covered? from CDP function coverage ranges."""
     parsed = _parse_source(source)
-    segments = _effective_segments(_flatten_ranges(functions))
+    ranges = _convert_utf16_ranges(_flatten_ranges(functions), source)
+    segments = _effective_segments(ranges)
     result: dict[int, bool] = {}
     seg_index = 0
     for line_index, (line_start, line_end) in enumerate(zip(parsed.line_starts, parsed.line_ends, strict=True)):
@@ -210,10 +242,16 @@ class CoverageCollector:
         self.add_lines(path, coverage_lines(source, functions))
 
     def start_page(self, page: Any) -> None:
-        """Start precise coverage on a Playwright page via a CDP session."""
-        cdp = page.context.new_cdp_session(page)
-        cdp.send("Profiler.enable")
-        cdp.send("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True})
+        """Start precise coverage on a Playwright page via a CDP session (best effort).
+
+        Engines without CDP (firefox/webkit) or a failing CDP setup leave the page
+        uninstrumented without failing the test."""
+        try:
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("Profiler.enable")
+            cdp.send("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True})
+        except Exception:  # no CDP or page already gone: coverage must never fail a test
+            return
         self._pages[id(page)] = (page, cdp)
 
     def stop_page(self, page: Any) -> None:
@@ -268,7 +306,9 @@ def write_partial(collector: CoverageCollector, name: str) -> None:
 
 
 def merge_partials() -> None:
-    """Merge all worker partials into the final lcov report (no-op without data)."""
+    """Merge all worker partials into the final lcov report.
+
+    Without data, any existing report file is removed so a scan never picks up a stale one."""
     directory = partial_dir()
     merged: dict[str, dict[int, int]] = {}
     for partial in sorted(directory.glob("*.json")) if directory.is_dir() else []:
@@ -281,18 +321,22 @@ def merge_partials() -> None:
             for line, hits in lines.items():
                 line_no, hits_int = int(line), int(hits)
                 target[line_no] = target.get(line_no, 0) + hits_int
+    path = report_path()
     if merged:
         collector = CoverageCollector()
         collector.lines = merged
-        path = report_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(collector.to_lcov(), encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
     if directory.is_dir():
         shutil.rmtree(directory, ignore_errors=True)
 
 
 class _CoveredBrowser:
-    """Proxy around a Playwright Browser that instruments every new page."""
+    """Proxy around a Playwright Browser that instruments its own ``new_page()`` pages.
+
+    Pages created via ``browser.new_context().new_page()`` are not instrumented."""
 
     def __init__(self, inner: Any, collector: CoverageCollector) -> None:
         self._inner = inner

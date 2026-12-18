@@ -117,3 +117,32 @@ def test_cli_comment_requires_link_base(tmp_path):
     with pytest.raises(SystemExit):
         sr.main([*args, "--project-key", KEY, "--dashboard", "d", "--report", str(tmp_path / "r.json"),
                  "--comment", str(tmp_path / "c.md")])  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("flag", "javascript_coverage", "scope"),
+    [
+        ([], False, "Coverage covers Python only (no browser JavaScript coverage report in this scan)."),
+        (["--javascript-coverage"], True, "Coverage covers Python and UI JavaScript."),
+    ],
+)
+def test_cli_javascript_coverage_flag_sets_scope(tmp_path, flag, javascript_coverage, scope):
+    files = {
+        "gate": {"projectStatus": {"status": "OK"}},
+        "measures": {"component": {"measures": []}},
+        "issues": {"issues": [], "total": 0},
+    }
+    for name, data in files.items():
+        (tmp_path / f"{name}.json").write_text(json.dumps(data))
+    out = tmp_path / "out"
+    rc = sr.main(
+        [
+            *(a for n in files for a in (f"--{n}", str(tmp_path / f"{n}.json"))),
+            "--project-key", KEY, "--repo-prefix", "fabrikant/", "--dashboard", "d",
+            "--report", str(out / "report.json"), "--comment", str(out / "comment.md"),
+            "--link-base", LINK, *flag,
+        ]
+    )  # fmt: skip
+    assert rc == 0
+    assert json.loads((out / "report.json").read_text())["javascript_coverage"] is javascript_coverage
+    assert scope in (out / "comment.md").read_text()
