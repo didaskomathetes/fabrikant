@@ -2,7 +2,7 @@
 
 import pytest
 
-from fabrikant.steprecords import EXTRA_RECORDS_KEY, ExtraRecord, effective_status
+from fabrikant.steprecords import EXTRA_RECORDS_KEY, ExtraRecord, effective_status, effective_summary
 
 
 @pytest.mark.parametrize(
@@ -26,12 +26,30 @@ def test_effective_status_ignores_a_trailing_fix_record():
         "name": "test",
         "type": "shell",
         "status": "fail",
-        "extra_records": [{"name": "test · fix 1", "type": "agent", "status": "pass"}],
+        "summary": "red",
+        "extra_records": [{"name": "test · fix 1", "type": "agent", "status": "pass", "summary": "fixed"}],
     }
     assert effective_status(step) == "fail"
-    step[EXTRA_RECORDS_KEY].append({"name": "test · retry 1", "type": "shell", "status": "pass"})
+    assert effective_summary(step) == "red"
+    step[EXTRA_RECORDS_KEY].append({"name": "test · retry 1", "type": "shell", "status": "pass", "summary": "green"})
     assert effective_status(step) == "pass"
+    assert effective_summary(step) == "green"
     step[EXTRA_RECORDS_KEY].append({"name": "test · fix 2", "type": "agent", "status": "pass"})
     assert effective_status(step) == "pass"
+    assert effective_summary(step) == "green"
     step[EXTRA_RECORDS_KEY].append({"name": "test · retry 2", "type": "shell", "status": "timeout"})
     assert effective_status(step) == "timeout"
+    assert effective_summary(step) == ""
+
+
+def test_canceled_base_record_overrides_an_earlier_failed_retry():
+    """A cancel written after an extra retry failed keeps the step canceled (ADR 0098)."""
+    step = {
+        "name": "test",
+        "type": "shell",
+        "status": "canceled",
+        "summary": "canceled during fix",
+        "extra_records": [{"name": "test · retry 1", "type": "shell", "status": "fail", "summary": "red"}],
+    }
+    assert effective_status(step) == "canceled"
+    assert effective_summary(step) == "canceled during fix"

@@ -160,9 +160,21 @@ def test_auto_confirms_a_pr_the_queue_merged_without_the_merge_api(monkeypatch):
     assert host.calls == ["get_pr"]
 
 
-def test_auto_failed_pr_read_merges_directly(monkeypatch):
+def test_auto_failed_pr_read_is_retried_then_merges_directly(monkeypatch):
+    """A host error on the PR read is retried with backoff inside the merge wait; once the read succeeds the
+    host with no merge queue merges directly."""
     host = QueueHost()
-    host.get_pr = lambda ref, number: (_ for _ in ()).throw(HostingRefused(502, "bad gateway"))
+    original = host.get_pr
+    remaining = {"fails": 1}
+
+    def flaky(ref, number):
+        if remaining["fails"]:
+            remaining["fails"] -= 1
+            raise HostingRefused(502, "bad gateway")
+        return original(ref, number)
+
+    host.get_pr = flaky
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
     assert _run(host, monkeypatch)["ok"] is True and host.merged
 
 

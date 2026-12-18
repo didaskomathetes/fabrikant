@@ -34,7 +34,7 @@ DEFAULT_SESSION_TTL_S = 8 * 3600
 MIN_PASSWORD_LEN = 8
 SCRYPT_N, SCRYPT_R, SCRYPT_P, SCRYPT_SALT_BYTES = 2**14, 8, 1, 16
 SCRYPT_MAXMEM = 64 * 1024 * 1024
-TOKEN_USER = "token"  # Principal name for FABRIKANT_TOKEN callers  # nosec B105
+TOKEN_USER = "token"  # Principal name for FABRIKANT_TOKEN callers  # nosec B105 # principal name, not a password
 
 # Routes without login (login form, liveness, session status). Static UI files
 # (everything outside /api/) are also public and contain no data.

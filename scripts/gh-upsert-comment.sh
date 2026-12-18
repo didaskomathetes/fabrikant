@@ -50,7 +50,7 @@ own_login="${own_login%\[bot\]}"
 # Never splice anything but a plain login into the jq filter.
 case "$own_login" in *[!A-Za-z0-9_.-]*) own_login="" ;; esac
 if [ -n "$own_login" ]; then
-  author_filter="(.user.login == \"$own_login\" or .user.login == \"$own_login[bot]\")"
+  author_filter="(.user.login == \"$own_login\" or .user.login == \"${own_login}[bot]\")"
 else
   author_filter='.user.type == "Bot"'
 fi

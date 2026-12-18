@@ -893,6 +893,6 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             try:
                 be.cancel(sid, workdir)
                 emit(_t("steps.agent.agent_session_aborted_after_exception", sid=sid))
-            except Exception:
+            except Exception:  # nosec B110 # best-effort: optional failure ignored
                 pass
         raise
