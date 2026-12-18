@@ -9,6 +9,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import js_coverage
 import pytest
 
 # Before the first fabrikant import: the developer's fabrikant.env must not leak into tests (CI has none).
@@ -338,3 +339,35 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     both = [i.nodeid for i in items if i.get_closest_marker("browser") and i.get_closest_marker("perf")]
     if both:
         raise pytest.UsageError(f"a test cannot be both `browser` and `perf` (see the CI browser job): {both}")
+
+
+# JavaScript coverage of the web UI (browser tests): write coverage-js.lcov (see tests/js_coverage.py).
+_JS_COVERAGE = js_coverage.CoverageCollector()
+_RESTORE_PLAYWRIGHT: object = None
+
+
+def _xdist_worker_id(config: pytest.Config) -> str | None:
+    """Worker id for an xdist worker process; None on the controller/normal pytest run."""
+    workerinput = getattr(config, "workerinput", None)
+    if not isinstance(workerinput, dict):
+        return None
+    return str(workerinput.get("workerid", f"worker-{os.getpid()}"))
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    global _RESTORE_PLAYWRIGHT
+    if _xdist_worker_id(session.config) is None:
+        shutil.rmtree(js_coverage.partial_dir(), ignore_errors=True)
+    try:
+        _RESTORE_PLAYWRIGHT = js_coverage.install(_JS_COVERAGE)
+    except (ImportError, AttributeError):
+        _RESTORE_PLAYWRIGHT = None
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if callable(_RESTORE_PLAYWRIGHT):
+        _RESTORE_PLAYWRIGHT()
+    worker = _xdist_worker_id(session.config)
+    js_coverage.write_partial(_JS_COVERAGE, worker or "main")
+    if worker is None:
+        js_coverage.merge_partials()

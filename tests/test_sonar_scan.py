@@ -817,6 +817,52 @@ def test_other_project_uses_its_dir_test_cmd_scanner_and_args(tmp_path, green_se
         assert arg in call
 
 
+def test_javascript_coverage_report_is_passed_to_scanner(tmp_path, green_server):
+    """The browser tests' LCOV report is read next to the Python coverage report."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    args = _scan_args(
+        tmp_path,
+        green_server,
+        {
+            "SONAR_PROJECT_DIR": str(project),
+            "SONAR_TEST_CMD": "true",
+            "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+        },  # fmt: skip
+    )
+    assert "-Dsonar.javascript.lcov.reportPaths=coverage-js.lcov" in args
+    assert "-Dsonar.python.coverage.reportPaths=coverage.xml" in args
+
+
+def test_missing_javascript_coverage_report_warns(tmp_path, green_server):
+    args_file = tmp_path / "scan-args"
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=_UV_RECORD,
+        extra_env={
+            "SCAN_ARGS_FILE": str(args_file),
+            "SONAR_TEST_CMD": "true",
+            "SONAR_JS_COVERAGE_PATHS": "missing-js.lcov",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "-Dsonar.javascript.lcov.reportPaths=missing-js.lcov" in args_file.read_text()
+    assert "WARNING: no JavaScript coverage report" in p.stdout
+
+
+def test_default_test_cmd_runs_python_and_browser_tests(tmp_path, green_server):
+    calls = tmp_path / "pytest-calls"
+    uv = f'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "browser and not perf" in logged
+
+
 def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):
     project = tmp_path / "proj"
     (project / "cov").mkdir(parents=True)
@@ -903,7 +949,7 @@ def test_stale_lint_reports_are_removed_before_run(tmp_path, green_server):
     lint_dir.mkdir()
     (lint_dir / "bandit.json").write_text("{}")  # leftover from an earlier run
     args = _scan_args(tmp_path, green_server, {"SONAR_LINT_CMD": "true", "SONAR_LINT_DIR": str(lint_dir)})
-    assert "reportPaths" not in args.replace("coverage.reportPaths", "")
+    assert "reportPaths" not in args.replace("coverage.reportPaths", "").replace("javascript.lcov.reportPaths", "")
     assert not (lint_dir / "bandit.json").exists()
 
 

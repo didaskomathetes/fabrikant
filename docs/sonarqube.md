@@ -17,7 +17,10 @@ because it holds a copy of the plugin JAR.
 
 ## Scanning
 
-`scripts/sonar-scan.sh` (tests + coverage → analyzer reports → pysonar → quality gate):
+`scripts/sonar-scan.sh` (tests + coverage → analyzer reports → pysonar → quality gate). The default test
+command runs the Python tests (`coverage.xml` via `sonar.python.coverage.reportPaths`) and then the `browser`
+tests, which collect JavaScript coverage of `src/fabrikant/web/*.js` (`coverage-js.lcov` via
+`sonar.javascript.lcov.reportPaths`; disable with `SONAR_JS_COVERAGE_PATHS=`).
 
 | Call | Analysis |
 |---|---|
