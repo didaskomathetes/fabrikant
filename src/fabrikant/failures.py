@@ -284,12 +284,30 @@ def classify_agent_output(text: str) -> Failure:
     return Failure(_F.UNKNOWN)
 
 
+# A push the host refuses because the identity lacks a permission (GitHub: workflow files without `workflows`).
+_GIT_WORKFLOW_REFUSAL = re.compile(
+    r"refusing to allow .*? to (?:create|update)(?: or (?:create|update))? workflow ['\"`]?(?P<path>[^'\"`\s]+)['\"`]?"
+    r" without ['\"`]?(?P<permission>\w+)['\"`]? permission",
+    re.IGNORECASE,
+)
 _GIT_ENVIRONMENT = re.compile(
     r"authentication failed|invalid username or token|permission denied \(publickey\)"
     r"|repository not found|could not read username|returned error: 40[13]"
-    r"|ssl certificate problem|certificate verify failed|could not resolve proxy|proxy connect aborted",
+    r"|ssl certificate problem|certificate verify failed|could not resolve proxy|proxy connect aborted"
+    r"|without ['\"`]?workflows['\"`]? permission",
     re.IGNORECASE,
 )
+
+
+def git_permission_refusal(text: str) -> tuple[str, str] | None:
+    """``(path, permission)`` of a push the host refused for a missing permission, or ``None``.
+
+    GitHub's workflow refusal names the workflow path and the ``workflows`` permission; the location is used for a
+    readable step summary and its class is ``environment`` (ADR 0035)."""
+    m = _GIT_WORKFLOW_REFUSAL.search(text or "")
+    return (m.group("path"), m.group("permission")) if m else None
+
+
 _GIT_TRANSIENT = re.compile(
     r"could not resolve host|temporary failure in name resolution|failed to connect|connection timed out"
     r"|connection reset|operation timed out|early eof|rpc failed|remote end hung up"

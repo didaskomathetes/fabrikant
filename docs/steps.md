@@ -392,7 +392,11 @@ project spec and the run record. Child processes (relay, `python -m fabrikant.pu
 branch and `protected_branches` through the environment variable `FABRIKANT_PROTECTED_PATHS`, which the process
 itself controls: there the check is cooperative, not an enforcement boundary. Pushes that bypass fabrikant
 (a shell step running `git push` with the builder token) are not checked; the code host covers only workflow files
-(the everyday identity has no right to push them). One push path for every push is issue #338.
+(the everyday identity has no right to push them). An agent step also checks its own change before the next
+step: a change under `.github/workflows/` without a `decide` rule routed through a configured `push_identity`
+fails the step early as `outcome` (before lint/test); a push the code host refuses for the missing `workflows`
+permission is `environment`, with the refused path and permission in the summary. One push path for every push is
+issue #338.
 
 **Locking** (ADR 0020, ADR 0028): each run of a loop works in its own git worktree and occupies one of the
 project's `max_parallel` slots ([worktrees](operations.md#parallel-runs-and-worktrees-adr-0028)). A loop with

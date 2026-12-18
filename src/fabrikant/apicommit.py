@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import re
 import subprocess
 import sys
@@ -43,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitops, netretry, pushpolicy
-from .failures import GitError, classify_exception, exit_code
+from .failures import GitError, classify_exception, exit_code, git_permission_refusal
 from .gitauth import remote_env
 from .gitenv import hardened_git_env
 from .hosting import GITHUB_HOST, HostingNotSupported, current_spec, repo_host
@@ -172,7 +173,18 @@ class ApiPusher:
 
     # ── API ──────────────────────────────────────────────────────────────────
     def _api(self, method: str, path: str, payload: dict | None = None) -> dict:
-        return gitops._gh_api(method, f"{gitops.GITHUB_API}/repos/{self.repo}{path}", self.token, payload)
+        try:
+            return gitops._gh_api(method, f"{gitops.GITHUB_API}/repos/{self.repo}{path}", self.token, payload)
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                body = ""
+                with contextlib.suppress(Exception):
+                    body = e.read().decode(errors="replace")
+                if refusal := git_permission_refusal(body):
+                    refused, permission = refusal
+                    msg = t("pushpolicy.missing_permission", permission=permission, path=refused)
+                    raise GitError(msg, body) from e
+            raise
 
     def _ref_path(self, branch: str) -> str:
         return "/git/refs/heads/" + urllib.parse.quote(branch, safe="/")
