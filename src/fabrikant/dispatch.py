@@ -196,7 +196,7 @@ class Dispatcher:
     def _start(self, record: dict[str, Any]) -> bool:
         """Try to claim and start one queued record or approved resume; True if started."""
         project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
-        resume = self._is_approved_resume(record)
+        resume = config.execution_is_dispatcher() and self._is_approved_resume(record)
         is_retry = not resume and bool(record.get("trigger_key"))
         if is_retry:
             # Retry attempts are enqueued without code-host calls; refresh their trigger
@@ -294,8 +294,11 @@ class Dispatcher:
         """Claim and start every currently queued run (or approved resume) that fits the slots; returns how many."""
         started = 0
         records = self.store.load_records(status=RunStatus.QUEUED)
-        resumes = [r for r in self.store.load_records(status=RunStatus.NEEDS_APPROVAL) if r.get("approval_queued")]
-        records.extend(resumes)
+        if config.execution_is_dispatcher():
+            # Approved resumes are the dispatcher's queue only in dispatcher mode; in the default
+            # inprocess mode the server's own resume worker handles them.
+            resumes = [r for r in self.store.load_records(status=RunStatus.NEEDS_APPROVAL) if r.get("approval_queued")]
+            records.extend(resumes)
         records.sort(key=lambda r: (str(r.get("started") or ""), str(r.get("id") or "")))
         for record in records:
             if self._stop.is_set():

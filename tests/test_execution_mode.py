@@ -455,7 +455,7 @@ def test_dispatcher_does_not_resume_a_later_gate_from_a_stale_approval_queued_ma
     assert len(launcher.requests) == 1
 
 
-def test_dispatcher_revokes_approval_for_disabled_resume(runs_dir):
+def test_dispatcher_revokes_approval_for_disabled_resume(dispatcher_env, runs_dir):
     from fabrikant.runstore import STORE
 
     STORE.loop_state_put("p", "l", "disabled", None)
@@ -856,6 +856,50 @@ def test_dispatcher_blocked_retry_releases_chain_and_clears_trigger(dispatcher_e
 def test_default_inprocess_mode_still_uses_launcher(monkeypatch):
     monkeypatch.delenv(config.EXECUTION_ENV, raising=False)
     assert not config.execution_is_dispatcher()
+    calls = []
+
+    def fake_worker(*a, **k):
+        calls.append(("priority", a[0], a[1]))
+
+    monkeypatch.setattr("fabrikant.engine_worker.spawn_priority_worker", fake_worker)
+    assert engine.start_priority_run("p", "l", "manual", run_id="r-default") is False
+    assert calls == [("priority", "p", "l")]
+
+    monkeypatch.setattr(engine, "_queued_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_triggers", {})
+
+    class _Launcher:
+        def submit(self, work):
+            calls.append(("submit",))
+
+        def submit_system(self, work):
+            calls.append(("submit_system",))
+
+    monkeypatch.setattr(engine, "_get_launcher", _Launcher)
+    assert engine.start_run("p", "l", "cron", run_id="r-trigger", persist=False) is True
+    assert calls[-1] == ("submit",)
+
+
+def test_default_inprocess_mode_dispatcher_ignores_approved_resumes(runs_dir, monkeypatch):
+    monkeypatch.delenv(config.EXECUTION_ENV, raising=False)
+    put_run(
+        "p",
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "status": "needs_approval",
+            "trigger": "manual",
+            "approval_queued": "2026-01-01T00:00:00Z",
+            "approved_by": "ann",
+        },
+    )
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    assert dispatcher.run_once() == 0
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "needs_approval" and rec["approval_queued"]
+    assert launcher.requests == []
 
 
 def test_two_process_server_enqueues_and_dispatcher_survives_server_exit(tmp_path):
