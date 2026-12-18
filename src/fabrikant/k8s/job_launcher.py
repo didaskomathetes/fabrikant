@@ -182,6 +182,7 @@ class K8sJobLauncher:
         if handle.launcher == self.name:
             with self._active_guard:
                 entry = self._active.get(key)
+        owned = entry is not None
         if entry is None:
             record = _terminal_record(handle.run_id, handle.project)
             if record is not None:
@@ -218,11 +219,11 @@ class K8sJobLauncher:
                 pause(backoff)
                 grow()
                 continue
-            except cluster.ClusterError:
+            except cluster.ClusterNotFound:
                 # The Job is gone (404/deleted); a terminal store record still holds the outcome,
-                # and a still-running record is booked interrupted/canceled.
-                if _terminal_record(handle.run_id, handle.project) is not None or self._running_record(
-                    handle.run_id, handle.project
+                # and an active Job whose run is still running is booked interrupted/canceled.
+                if _terminal_record(handle.run_id, handle.project) is not None or (
+                    owned and self._running_record(handle.run_id, handle.project)
                 ):
                     return self._finish(handle, entry, job_name, key)
                 raise
@@ -253,9 +254,9 @@ class K8sJobLauncher:
                 pause(backoff)
                 grow()
                 continue
-            except cluster.ClusterError:
-                if _terminal_record(handle.run_id, handle.project) is not None or self._running_record(
-                    handle.run_id, handle.project
+            except cluster.ClusterNotFound:
+                if _terminal_record(handle.run_id, handle.project) is not None or (
+                    owned and self._running_record(handle.run_id, handle.project)
                 ):
                     return self._finish(handle, entry, job_name, key)
                 raise
@@ -284,6 +285,7 @@ class K8sJobLauncher:
         except (RunStoreError, OSError):
             # Another process may have booked it meanwhile; only a terminal record is a usable outcome.
             return _terminal_record(handle.run_id, handle.project)
+        run_lease.forget(handle.project, handle.run_id)  # the dead owner's store lease row goes with the run
         if str(record.get("status") or "") in _TERMINAL:
             try:
                 retry_chains.record_run_end(handle.project, record)

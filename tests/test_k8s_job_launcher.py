@@ -76,7 +76,7 @@ class FakeCluster:
 
     def read_job(self, name):
         if name not in self.jobs:
-            raise cluster.ClusterError("job not found")
+            raise cluster.ClusterNotFound("job not found")
         return self.jobs[name]
 
     def watch_job(self, name: str, version: str, remaining: float) -> Iterator[Any]:
@@ -314,7 +314,7 @@ def test_deleted_job_returns_terminal_record_but_raises_without_one():
     put_run("p", {"id": "r-read-gone", "project": "p", "status": "pass", "loop": "s"})
 
     def gone_read(name):
-        raise cluster.ClusterError("404 not found")
+        raise cluster.ClusterNotFound("404 not found")
 
     fake.read_job = gone_read
     outcome = launcher.wait(handle, 5)
@@ -324,15 +324,15 @@ def test_deleted_job_returns_terminal_record_but_raises_without_one():
     fake2 = FakeCluster()
     launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
     handle2 = launcher2.start(_request("p", "r-watch-gone"))
-    fake2.script = [cluster.ClusterError("run Job deleted")]
-    with pytest.raises(cluster.ClusterError, match="deleted"):
+    fake2.script = [cluster.ClusterNotFound("run Job deleted")]
+    with pytest.raises(cluster.ClusterNotFound, match="deleted"):
         launcher2.wait(handle2, 5)
 
     fake3 = FakeCluster()
     launcher3 = K8sJobLauncher(_settings(), cast(Any, fake3))
     handle3 = launcher3.start(_request("p", "r-watch-terminal"))
     put_run("p", {"id": "r-watch-terminal", "project": "p", "status": "pass", "loop": "s"})
-    fake3.script = [cluster.ClusterError("run Job deleted")]
+    fake3.script = [cluster.ClusterNotFound("run Job deleted")]
     outcome3 = launcher3.wait(handle3, 5)
     assert outcome3 is not None and outcome3.status == "pass"
     assert not launcher3._active
@@ -473,6 +473,15 @@ def test_cluster_job_methods_map_errors_and_watch_events(monkeypatch):
         cluster.Cluster(
             cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=403, reason="no")))
         ).read_job("j")
+    with pytest.raises(cluster.ClusterNotFound):
+        cluster.Cluster(
+            cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=404, reason="gone")))
+        ).read_job("j")
+    with pytest.raises(cluster.ClusterError) as conflict:
+        cluster.Cluster(
+            cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=409, reason="conflict")))
+        ).read_job("j")
+    assert not isinstance(conflict.value, cluster.ClusterNotFound)  # only a missing Job is "not found"
     c.list_jobs("a=b")  # empty list response is tolerated
     with pytest.raises(cluster.ClusterUnavailable):
         cluster.Cluster(
@@ -505,7 +514,7 @@ def test_cluster_job_methods_map_errors_and_watch_events(monkeypatch):
             yield {"type": "DELETED", "object": _job("j", "2")}
 
     monkeypatch.setattr(cluster.watch, "Watch", _Deleted)
-    with pytest.raises(cluster.ClusterError, match="j"):
+    with pytest.raises(cluster.ClusterNotFound, match="j"):
         list(c.watch_job("j", "1", 5))
 
 
@@ -539,6 +548,8 @@ def test_store_errors_and_foreign_handle_fallback(monkeypatch):
 
 
 def test_killed_job_books_interrupted_and_makes_retry_decision_once(monkeypatch):
+    import time
+
     from fabrikant import retry_chains
 
     calls = []
@@ -563,6 +574,7 @@ def test_killed_job_books_interrupted_and_makes_retry_decision_once(monkeypatch)
             "trigger_key": "issue:o/r#1",
         },
     )
+    assert STORE.run_lease_claim("p", "r-killed", "dead-host:1:x", time.time()) is True
     fake.jobs[job_name] = _job(job_name, "2", failed=1)
     outcome = launcher.wait(handle, 5)
     assert outcome is not None and outcome.status == "error"
@@ -570,14 +582,29 @@ def test_killed_job_books_interrupted_and_makes_retry_decision_once(monkeypatch)
     assert stored is not None and stored["status"] == "error"
     assert stored["failure_kind"] == "interrupted"
     assert "r-killed" not in str(stored.get("error", "")) or job_name in stored["error"]
+    assert STORE.run_lease("p", "r-killed") is None  # the dead owner's lease row is forgotten
     assert calls == [("p", "error")]
     again = launcher.wait(handle, 1)
     assert again is not None and again.status == "error"
     assert calls == [("p", "error")]  # booked and decided once
 
 
-def test_killed_canceled_job_books_canceled_and_never_retries(monkeypatch):
+def test_killed_canceled_job_books_canceled_and_never_retries(projects_dir, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
     from fabrikant import retry_chains
+    from fabrikant.retry_chain_store import ChainState, ChainStore
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {root}\nloops:\n  s:\n    retry: {{max: 3, backoff: [1m]}}\n"
+        '    steps:\n      - {type: shell, cmd: "true"}\n'
+    )
+    now = datetime.now(UTC)
+    chains = ChainStore()
+    chains.create("p", "s", "issue:o/r#2", next_attempt_at=now, last_run_id="r0", now=now)
+    assert chains.claim("p", "s", "issue:o/r#2", "r-cancel-kill", now) is True
 
     calls = []
     real = retry_chains.record_run_end
@@ -608,6 +635,12 @@ def test_killed_canceled_job_books_canceled_and_never_retries(monkeypatch):
     stored = STORE.get_record("r-cancel-kill", "p")
     assert stored is not None and stored["status"] == "canceled" and "failure_kind" not in stored
     assert calls == [("p", "canceled")]
+    chain = chains.get("p", "s", "issue:o/r#2")
+    assert chain is not None and chain.state is ChainState.DISMISSED
+    assert not chain.claimed_run_id and not chain.next_attempt_at  # no retry planned or claimed
+    again = launcher.wait(handle, 1)
+    assert again is not None and again.status == "canceled"
+    assert calls == [("p", "canceled")]  # the retry decision is recorded once
 
 
 def test_cancel_records_request_and_deletes_job_after_grace(monkeypatch):
@@ -813,13 +846,52 @@ def test_read_error_with_running_record_books_interrupted():
     put_run("p", {"id": "r-read-running", "project": "p", "loop": "s", "status": "running"})
 
     def gone_read(name):
-        raise cluster.ClusterError("404 not found")
+        raise cluster.ClusterNotFound("404 not found")
 
     fake.read_job = gone_read
     outcome = launcher.wait(handle, 5)
     assert outcome is not None and outcome.status == "error"
     stored = STORE.get_record("r-read-running", "p")
     assert stored is not None and stored["failure_kind"] == "interrupted"
+    assert not launcher._active
+
+
+def test_non_not_found_cluster_error_never_books_a_running_run():
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-forbidden"))
+    put_run("p", {"id": "r-forbidden", "project": "p", "loop": "s", "status": "running"})
+
+    def forbidden(name):
+        raise cluster.ClusterError("403 forbidden")
+
+    fake.read_job = forbidden
+    with pytest.raises(cluster.ClusterError, match="403"):
+        launcher.wait(handle, 5)
+    stored = STORE.get_record("r-forbidden", "p")
+    assert stored is not None and stored["status"] == "running"
+    assert ("p", "r-forbidden") in launcher._active
+
+    fake2 = FakeCluster()
+    launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
+    handle2 = launcher2.start(_request("p", "r-conflict-watch"))
+    put_run("p", {"id": "r-conflict-watch", "project": "p", "loop": "s", "status": "running"})
+    fake2.script = [cluster.ClusterError("409 conflict")]
+    with pytest.raises(cluster.ClusterError, match="409"):
+        launcher2.wait(handle2, 5)
+    stored2 = STORE.get_record("r-conflict-watch", "p")
+    assert stored2 is not None and stored2["status"] == "running"
+    assert ("p", "r-conflict-watch") in launcher2._active
+
+
+def test_not_found_foreign_handle_does_not_book_running_record():
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    put_run("p", {"id": "r-foreign", "project": "p", "loop": "s", "status": "running"})
+    with pytest.raises(cluster.ClusterNotFound):
+        launcher.wait(RunHandle("r-foreign", "p", "k8s-job"), 5)
+    stored = STORE.get_record("r-foreign", "p")
+    assert stored is not None and stored["status"] == "running"
     assert not launcher._active
 
 

@@ -83,7 +83,7 @@ class _FakeJobApi:
             if name not in self.jobs:
                 from fabrikant.k8s import cluster
 
-                raise cluster.ClusterError("job not found")
+                raise cluster.ClusterNotFound("job not found")
             return self.jobs[name]
 
     def watch_job(self, name, version, remaining):
