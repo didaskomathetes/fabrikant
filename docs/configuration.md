@@ -63,6 +63,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_DISPATCH_POLL_INTERVAL` | `5` | Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval) |
 | `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
 | `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_RUN_LOG_STORE` | `database` on Kubernetes, else `file` | Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run store); an installation setting, never a spec's |
@@ -104,6 +105,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
 | `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
 | `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
+| `FABRIKANT_MEMORY_GATEWAY_SERVER_URL` | `FABRIKANT_URL` | Memory gateway service: base URL of the fabrikant server it forwards reads to |
+| `FABRIKANT_MEMORY_GATEWAY_LISTEN` | — | Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on |
+| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) |
 
 ### Agent sandbox and egress proxy
 
@@ -182,6 +186,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
 | `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
@@ -292,6 +297,9 @@ loops:
 ```
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).
+
+Duplicate mapping keys are rejected when a spec, loop template or project file is loaded: the error names the key
+and both line numbers, so a repeated loop name cannot silently drop the earlier definition (with all its steps).
 
 ## Spec sources, `vars` and loop templates (ADR 0047)
 

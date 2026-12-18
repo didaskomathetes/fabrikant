@@ -20,12 +20,17 @@ import hmac
 import json
 import logging
 import os
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
 from ..fetch import profiles as access_profiles
+from ..httpsafe import urlopen as _urlopen
 from ..i18n import t
 from .run_reads import TOOLS, RunMemoryReader, RunScope
 from .run_store import RunMemoryStore, run_memory_store
@@ -34,10 +39,21 @@ log = logging.getLogger("fabrikant.memory")
 
 #: The gateway's credential (bearer of every call it makes to the route).
 TOKEN_VAR = "FABRIKANT_MEMORY_GATEWAY_TOKEN"
-#: Header carrying the session's run token.
+#: Base URL of the long-running memory gateway service, as the engine reaches it (#632).
+SERVICE_URL_VAR = "FABRIKANT_MEMORY_GATEWAY_URL"
+#: Header carrying the session's run token (gateway -> server only).
 RUN_TOKEN_HEADER = "X-Fabrikant-Run-Token"
+#: Header the sandbox uses to present its opaque, non-secret session id (gateway service only).
+SESSION_HEADER = "X-Fabrikant-Memory-Session"
+#: Path of the gateway route on the server, and of the session registry on the gateway service.
 PATH = "/api/memory-gateway"
+SESSIONS_PATH = "/api/sessions"
 MAX_BODY_BYTES = 64 * 1024
+#: Opaque session ids have their own prefix so they can never be mistaken for a run token.
+SESSION_PREFIX = "fbk_ses_"
+_SESSION_BYTES = 24
+_NONCE_BYTES = 8
+_CLIENT_TIMEOUT_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -56,6 +72,7 @@ class LoopMemoryPolicy:
 
 _policy: ContextVar[LoopMemoryPolicy | None] = ContextVar("fabrikant_memory_policy", default=None)
 _run_token: ContextVar[str] = ContextVar("fabrikant_memory_run_token", default="")
+_session_id: ContextVar[str] = ContextVar("fabrikant_memory_session_id", default="")
 
 
 @contextlib.contextmanager
@@ -85,13 +102,63 @@ def read_allowed() -> bool:
 
 
 def current_run_token() -> str:
-    """The run token of the session being started ("" without one): what the backend hands to the gateway."""
+    """The run token of the session being started ("" without one): server-side only, never handed to the sandbox."""
     return _run_token.get()
+
+
+def current_session_id() -> str:
+    """The opaque session id the sandbox presents to the gateway ("" without a session); never the run token."""
+    return _session_id.get()
+
+
+def _credential_text() -> str:
+    return _credential()
+
+
+def _redact(text: str, *secrets_to_hide: str) -> str:
+    for value in secrets_to_hide:
+        if value:
+            text = text.replace(value, "***")
+    return text
+
+
+def _service_url() -> str:
+    return os.environ.get(SERVICE_URL_VAR, "").strip().rstrip("/")
+
+
+def _registry_request(url: str, method: str, body: dict[str, Any] | None = None) -> None:
+    """Call the gateway's session registry with the gateway credential; never echoes a secret in its error."""
+    credential = _credential_text()
+    headers = {"Authorization": f"Bearer {credential}", "Content-Type": "application/json"}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _urlopen(req, timeout=_CLIENT_TIMEOUT_S):
+            return
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(t("memory_gateway.session_registry_http", status=e.code)) from None
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        raise RuntimeError(t("memory_gateway.session_registry_unreachable")) from None
+
+
+def register_session(base_url: str, session_id: str, run_token: str, nonce: str) -> None:
+    """Register one opaque session id with the gateway; the run token stays on the gateway side (#632)."""
+    body = {"session_id": session_id, "run_token": run_token, "nonce": nonce}
+    _registry_request(f"{base_url.rstrip('/')}{SESSIONS_PATH}", "POST", body)
+
+
+def revoke_session(base_url: str, session_id: str) -> None:
+    """Forget a session id at the gateway when the agent session ends."""
+    quoted = urllib.parse.quote(session_id, safe="")
+    _registry_request(f"{base_url.rstrip('/')}{SESSIONS_PATH}/{quoted}", "DELETE")
 
 
 @contextlib.contextmanager
 def session(run_id: str, store: RunMemoryStore | None = None) -> Iterator[str]:
-    """A run token for one agent session (when reading is allowed), revoked when the session ends."""
+    """An opaque session id for one agent session (when reading is allowed), revoked when the session ends.
+
+    The engine mints the run token, registers ``session id -> run token`` with the gateway (#632), and hands the
+    sandbox only the session id. The run token itself never leaves the engine/gateway side."""
     if not run_id or not read_allowed():
         yield ""
         return
@@ -102,16 +169,40 @@ def session(run_id: str, store: RunMemoryStore | None = None) -> Iterator[str]:
         log.warning(t("memory_runtime.token_failed", error=e))
         yield ""
         return
-    reset = _run_token.set(token)
+    session_id = SESSION_PREFIX + secrets.token_urlsafe(_SESSION_BYTES)
+    nonce = secrets.token_hex(_NONCE_BYTES)
+    gateway_url = _service_url()
+    registered = False
+    if gateway_url:
+        try:
+            register_session(gateway_url, session_id, token, nonce)
+            registered = True
+        except Exception as e:  # noqa: BLE001 — no registration means no memory reads, never the step
+            log.warning(t("memory_runtime.session_register_failed", error=_redact(str(e), token)))
+            try:
+                store.revoke_token(token)
+                store.purge_tokens()
+            except Exception as revoke_error:  # noqa: BLE001
+                log.warning(t("memory_runtime.token_revoke_failed", error=_redact(str(revoke_error), token)))
+            yield ""
+            return
+    run_reset = _run_token.set(token)
+    session_reset = _session_id.set(session_id)
     try:
-        yield token
+        yield session_id
     finally:
-        _run_token.reset(reset)
+        _session_id.reset(session_reset)
+        _run_token.reset(run_reset)
+        if registered:
+            try:
+                revoke_session(gateway_url, session_id)
+            except Exception as e:  # noqa: BLE001 — the server-side token revocation below still ends access
+                log.warning(t("memory_runtime.session_unregister_failed", error=_redact(str(e), token)))
         try:
             store.revoke_token(token)
             store.purge_tokens()
         except Exception as e:  # noqa: BLE001 — the TTL bounds a lost revocation; never fail the step
-            log.warning(t("memory_runtime.token_revoke_failed", error=e))
+            log.warning(t("memory_runtime.token_revoke_failed", error=_redact(str(e), token)))
 
 
 # --------------------------------------------------------------------------- the route

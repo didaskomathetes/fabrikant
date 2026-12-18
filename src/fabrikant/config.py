@@ -9,6 +9,7 @@ via `monkeypatch.setattr(fabrikant.config, "RUNS_DIR", …)`.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import threading
@@ -408,6 +409,27 @@ def configured_launcher() -> str:
     return os.environ.get(LAUNCHER_ENV, "").strip() or DEFAULT_LAUNCHER
 
 
+DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
+DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
+
+
+def configured_dispatch_poll_interval(environ: Mapping[str, str] | None = None) -> float:
+    """Poll interval in seconds of ``fabrikant dispatch`` (FABRIKANT_DISPATCH_POLL_INTERVAL).
+
+    Empty/unset → :data:`DEFAULT_DISPATCH_POLL_INTERVAL_S`. Anything but a finite positive number raises
+    :class:`ValueError` instead of spinning or silently falling back."""
+    raw = (os.environ if environ is None else environ).get(DISPATCH_POLL_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_DISPATCH_POLL_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(t("config.dispatch_poll_interval_invalid", env=DISPATCH_POLL_INTERVAL_ENV, value=raw))
+    return value
+
+
 # Variables that bind a run to an issue/PR (dedup: one active run per loop + reference).
 DEDUPE_VARS = ("issue_number", "pr_number")
 
@@ -556,6 +578,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
     EnvVar(
+        "FABRIKANT_DISPATCH_POLL_INTERVAL",
+        _R,
+        "Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval)",
+        "`5`",
+    ),
+    EnvVar(
         "FABRIKANT_CHECKPOINT_STORE",
         _R,
         "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
@@ -668,6 +696,23 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent "
         "session; unset: agents cannot read memory during a run",
         secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_SERVER_URL",
+        _L,
+        "Memory gateway service: base URL of the fabrikant server it forwards reads to",
+        "`FABRIKANT_URL`",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_LISTEN",
+        _L,
+        "Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on",
+    ),
+    EnvVar(
+        "FABRIKANT_MEMORY_GATEWAY_URL",
+        _L,
+        "Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token "
+        "(#632)",
     ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
@@ -870,6 +915,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _H,
         "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
         "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GH_WRAPPER_ACTIVE",
+        _H,
+        "Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127",
         internal=True,
     ),
     EnvVar(

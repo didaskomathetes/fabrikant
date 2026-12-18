@@ -36,6 +36,8 @@ _FIELDS = (
     "resume_id",
     "dispatch_id",
     "chain_key",
+    "held_scope",
+    "lease_token",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
 
@@ -58,6 +60,10 @@ class RunRequest:
     resume_id: str | None = None
     dispatch_id: str = ""  # unique token of one dispatch; a resume without one gets a fresh UUID
     chain_key: str = ""
+    held_scope: str = ""
+    # Optional handoff of a run lease a dispatcher already acquired in this process. Empty for
+    # normal requests and omitted from the serialized form, so existing manifests stay unchanged.
+    lease_token: str = ""
 
     def __post_init__(self) -> None:
         for name in ("project", "loop", "trigger", "run_id"):
@@ -69,7 +75,16 @@ class RunRequest:
             raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
         if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
             raise ValueError(t("runrequest.invalid_field", field="attempt"))
-        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key", "dispatch_id"):
+        for name in (
+            "retry_of",
+            "replay_of",
+            "spec_snapshot",
+            "note",
+            "chain_key",
+            "dispatch_id",
+            "held_scope",
+            "lease_token",
+        ):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
         for name in ("actor", "resume_id"):
@@ -82,7 +97,7 @@ class RunRequest:
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready mapping including the schema version."""
-        return {
+        data = {
             "version": SCHEMA_VERSION,
             "project": self.project,
             "loop": self.loop,
@@ -98,7 +113,11 @@ class RunRequest:
             "resume_id": self.resume_id,
             "dispatch_id": self.dispatch_id,
             "chain_key": self.chain_key,
+            "held_scope": self.held_scope,
         }
+        if self.lease_token:
+            data["lease_token"] = self.lease_token
+        return data
 
     def to_json(self) -> str:
         """Canonical JSON text of the request (including ``version``)."""
@@ -137,4 +156,6 @@ class RunRequest:
             resume_id=data.get("resume_id"),
             dispatch_id=data.get("dispatch_id", ""),
             chain_key=data.get("chain_key", ""),
+            held_scope=data.get("held_scope", ""),
+            lease_token=data.get("lease_token", ""),
         )

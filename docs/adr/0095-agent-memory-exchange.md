@@ -1,6 +1,6 @@
 # ADR 0095: Agents read project memory through a gateway during the run and propose changes for after it
 
-**Status:** Accepted (2026-12-17: server side implemented in #629; proposed 2026-12-17)
+**Status:** Accepted (2026-12-17: server side implemented in #629; proposed 2026-12-17); amendment proposed (2026-12-18, #632), pending the maintainer's decision
 **Amends:** ADR 0060 §4 (loop `access` as a mapping, built-in profiles; §4a)
 **Relates to:** ADR 0079 (project memory; decides the runtime query from the sandbox that decision 5 left open),
 ADR 0078 (decision requests), ADR 0071 (agent results are data), ADR 0060 (injection scan), ADR 0051/0054 (egress
@@ -83,3 +83,17 @@ server (ADR 0075).
   a file taken by a deterministic step keeps the scan and the filing on the host.
 - **Filing each proposal when its session ends:** splits one run's proposals across the inbox while the run goes on,
   and lets a replay file again.
+
+## Amendment proposed (2026-12-18, #632)
+
+Amendment proposed (2026-12-18, #632), pending the maintainer's decision: the gateway is a long-running service
+(`fabrikant memory-gateway serve`) that offers exactly the four read tools (`memory_list`, `memory_get`,
+`memory_search`, `memory_proposed_in_run`) over MCP streamable HTTP and forwards every call to the server's
+`POST /api/memory-gateway` with its own credential and the calling session's run token. The engine mints the run
+token and registers `session id -> run token` with the gateway (`POST /api/sessions`, authenticated with the
+gateway credential); the sandbox presents only an opaque session id (`fbk_ses_...`, in the
+`X-Fabrikant-Memory-Session` header or a bearer token) and never sees the run token or the gateway credential.
+Tool results keep the server's result and add its trust label (`trusted` for approved memories, `unapproved` for
+`memory_proposed_in_run`) and the session's nonce. The gateway keeps session registrations in memory only and
+revokes them when the session ends; its configuration is environment-only (server URL, credential, listen
+address) and the engine reaches it at `FABRIKANT_MEMORY_GATEWAY_URL`.

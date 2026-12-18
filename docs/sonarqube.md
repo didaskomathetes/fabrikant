@@ -82,6 +82,7 @@ with **Checks: Read & write**; without it the check run fails and the comment is
 `sonar-scan.sh` scans any repo via environment: `SONAR_PROJECT_DIR` (worktree, e.g. `.`), `SONAR_PROJECT_KEY`,
 `SONAR_SCANNER` (`{fabrikant_home}/.venv/bin/pysonar` if the project doesn't have pysonar as a dependency),
 `SONAR_SCANNER_ARGS` (`-Dsonar.…`, replaces `[tool.sonar]`), `SONAR_TEST_CMD` + `SONAR_COVERAGE_PATHS`,
+`SONAR_PUBLIC_URL` (base of the links in the PR report; unset = `SONAR_HOST_URL`, empty = no links),
 `SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; without it, no
 import for foreign projects). The generic report merges pyright, shellcheck, hadolint and actionlint
 (`scripts/lint.sh --reports` → `scripts/sonar_issues.py`). A missing shellcheck, hadolint or actionlint is skipped
@@ -107,11 +108,17 @@ the plugin scopes the analysis to the PR's changes — no separate project per P
 HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
 writes a deterministic Markdown report to stdout: the PR's open findings **on the diff** — total, per severity,
 the most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser
+(the base of every link in the report is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS
+name no PR reader can open, while the API calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty
+string = no links at all;
 (the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
 it turns the backlog into refactoring issues),
 lint & external linter findings for files Sonar does not index (`scripts/`, Dockerfiles,
 workflows — read from the lint reports, Sonar discards them there), coverage of the changed lines (`diff-cover`),
-PR key figures; last line `<!-- fabrikant-quality sha=<head> -->`.
+PR key figures; a scan without a coverage report (e.g. `SONAR_TEST_CMD=true`) or without an analyzer stage
+(`SONAR_LINT_CMD=`) gets `--no-coverage` / `--no-lint` from `sonar-scan.sh` (its own state, never inferred from
+files or log text): the coverage rows then read "not measured (no test run in this scan)" and the analyzer line
+"not run", instead of a misleading 0; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
 comment. Logs go to stderr.

@@ -386,6 +386,145 @@ def test_build_report_scopes_findings_to_the_pr(mod, monkeypatch):
     assert report.findings.listed[0].path == "fabrikant/src/a.py"
 
 
+def _pr_report_namespace(**overrides) -> argparse.Namespace:
+    """Namespace for build_report tests: no coverage/lint files, flags overridable."""
+    values = {
+        "pr": 7,
+        "base": "main",
+        "project_key": KEY,
+        "coverage": Path("no-such-coverage.xml"),
+        "lint_dir": Path("no-such-lint"),
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def _mock_git_and_sonar(mod, monkeypatch, measures=None):
+    """_git + sonar_get stand-ins: DIFF, one PR issue on a changed line, empty (or given) measures."""
+
+    def _git(*args):
+        if args[0] == "diff":
+            return DIFF
+        if args[0] == "merge-base":
+            return "base-sha"
+        if "--show-prefix" in args:
+            return "fabrikant/"
+        return "HEAD-SHA"
+
+    def _get(host, token, path, params):
+        if path == "/api/measures/component":
+            return {"component": {"measures": measures or []}}
+        return {"issues": [_issue("src/a.py", 4, "CRITICAL")]}
+
+    monkeypatch.setattr(mod, "_git", _git)
+    monkeypatch.setattr(mod, "sonar_get", _get)
+
+
+def test_build_report_links_use_public_url_but_api_stays_on_host(mod, monkeypatch):
+    """SONAR_PUBLIC_URL is the base of every link in the report; the API calls keep SONAR_HOST_URL."""
+    hosts = []
+
+    def _get(host, token, path, params):
+        hosts.append(host)
+        if path == "/api/measures/component":
+            return {"component": {"measures": []}}
+        return {"issues": [_issue("src/a.py", 4, "CRITICAL")]}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(
+        mod,
+        "_git",
+        lambda *a: (
+            DIFF
+            if a[0] == "diff"
+            else ("base-sha" if a[0] == "merge-base" else ("fabrikant/" if "--show-prefix" in a else "HEAD-SHA"))
+        ),
+    )
+    report = mod.build_report(_pr_report_namespace(), "http://sonar.internal", "t", link_base="https://sonar.example/")
+    assert report.findings.url == "https://sonar.example/project/issues?id=fabrikant%3Afabrikant"
+    assert hosts and all(h == "http://sonar.internal" for h in hosts)  # API: unchanged host
+    body = report.render()
+    assert "[issues browser](https://sonar.example/project/issues?id=fabrikant%3Afabrikant)" in body
+    assert "sonar.internal" not in body  # the API host appears nowhere in the posted report
+
+
+def test_build_report_empty_public_url_has_no_links(mod, monkeypatch):
+    """SONAR_PUBLIC_URL="" → the report carries no links at all."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    report = mod.build_report(_pr_report_namespace(), "http://sonar.internal", "t", link_base="")
+    assert report.findings.url == ""
+    body = report.render()
+    assert "- Open issues on the diff: **1** (project-wide — filter to the PR)" in body
+    assert "](http" not in body and "sonar.internal" not in body
+
+
+def test_build_report_without_public_url_links_from_host(mod, monkeypatch):
+    """Unset SONAR_PUBLIC_URL (link_base=None) → today's behaviour: links from the API host."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    report = mod.build_report(_pr_report_namespace(), "http://sonar.internal", "t")
+    assert report.findings.url == "http://sonar.internal/project/issues?id=fabrikant%3Afabrikant"
+
+
+def test_build_report_no_coverage_says_not_measured(mod, monkeypatch, tmp_path):
+    """--no-coverage (scan ran no tests): coverage rows say 'not measured', diff-cover is not run."""
+    _mock_git_and_sonar(
+        mod,
+        monkeypatch,
+        measures=[
+            {"metric": "new_coverage", "value": "0.0"},
+            {"metric": "coverage", "value": "0.0"},
+            {"metric": "new_violations", "value": "2"},
+        ],
+    )
+    called = []
+    monkeypatch.setattr(mod, "diff_coverage", lambda *a: called.append(a) or (50.0, {}))
+    cov = tmp_path / "coverage.xml"
+    cov.write_text("<coverage/>")
+    report = mod.build_report(_pr_report_namespace(no_coverage=True, coverage=cov), "http://sonar", "t")
+    assert report.coverage_measured is False and called == []  # not even run with an existing file
+    body = report.render()
+    assert f"- Coverage of changed lines: **{mod.COVERAGE_NOT_MEASURED}**" in body
+    assert f"| Coverage of new code | {mod.COVERAGE_NOT_MEASURED} |" in body
+    assert f"| Coverage | {mod.COVERAGE_NOT_MEASURED} |" in body
+    assert "| New violations | 2 |" in body  # non-coverage metrics stay
+
+
+def test_build_report_no_lint_says_not_run(mod, monkeypatch):
+    """--no-lint (analyzer stage off): the analyzer line says 'not run', the lint tools are not run."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    called = []
+    monkeypatch.setattr(mod, "lint_issues", lambda *a: called.append("lint") or [])
+    monkeypatch.setattr(mod, "external_issues", lambda *a: called.append("external") or [])
+    report = mod.build_report(_pr_report_namespace(no_lint=True), "http://sonar", "t")
+    assert report.lint_run is False and report.lint_issues == [] and called == []
+    body = report.render()
+    lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
+    assert f"- {lint_title} on changed lines: **{mod.LINT_NOT_RUN}**" in body
+    assert "on changed lines: **0**" not in body
+
+
+def test_build_report_default_unchanged(mod, monkeypatch, tmp_path):
+    """Without the flags: coverage measured + lint run, links from the host (today's behaviour)."""
+    _mock_git_and_sonar(mod, monkeypatch, measures=[{"metric": "coverage", "value": "81.0"}])
+    monkeypatch.setattr(mod, "diff_coverage", lambda path, ref: (55.0, {"fabrikant/src/a.py": [9]}))
+    monkeypatch.setattr(
+        mod,
+        "lint_issues",
+        lambda changed, prefix: [mod.Issue("fabrikant/src/a.py", 4, "error", "LINT", "ruff-format", "reformat")],
+    )
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    cov = tmp_path / "coverage.xml"
+    cov.write_text("<coverage/>")
+    report = mod.build_report(_pr_report_namespace(coverage=cov), "http://sonar.internal", "t")
+    assert report.coverage_measured is True and report.lint_run is True
+    assert report.diff_coverage == 55.0 and len(report.lint_issues) == 1
+    body = report.render()
+    assert "- Coverage of changed lines: **55 %**" in body
+    assert "| Coverage | 81.0 |" in body
+    assert "on changed lines: **1**" in body
+    assert "not measured" not in body and "not run" not in body
+
+
 def test_finding_areas_group_by_file_with_top_rule(mod):
     """Duplications stay visible: one area per file, most affected first, with the most common rule."""
     findings = [
@@ -572,3 +711,41 @@ def test_main_without_coverage_file(mod, monkeypatch, tmp_path, capsys):
     args = ["--pr", "7", "--project-key", KEY, "--coverage", str(tmp_path / "nope.xml"), "--lint-dir", str(tmp_path)]
     assert mod.main(args) == 0
     assert "**–**" in capsys.readouterr().out
+
+
+def _mock_report_inputs(mod, monkeypatch):
+    """main() stand-ins: git state + empty fetches + no lint findings."""
+    monkeypatch.setattr(mod, "_git", lambda *a: SHA if a == ("rev-parse", "HEAD") else "")
+    monkeypatch.setattr(mod, "fetch_measures", lambda h, t, k, pull_request=None: {})
+    monkeypatch.setattr(mod, "fetch_issues", lambda h, t, k, pull_request=None: [])
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+
+
+def test_main_public_url_and_flags(mod, monkeypatch, capsys):
+    """SONAR_PUBLIC_URL drives the report's links; --no-coverage/--no-lint mark the missing results."""
+    _mock_report_inputs(mod, monkeypatch)
+    monkeypatch.setenv("SONAR_HOST_URL", "http://sonar.internal")
+    monkeypatch.setenv("SONAR_PUBLIC_URL", "https://sonar.example")
+    args = ["--pr", "7", "--project-key", KEY, "--no-coverage", "--no-lint"]
+    assert mod.main(args) == 0
+    out = capsys.readouterr().out
+    lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
+    assert (
+        "- Open issues on the diff: **0** — [issues browser](https://sonar.example/project/issues?id=fabrikant%3Afabrikant)"
+        in out
+    )
+    assert f"- Coverage of changed lines: **{mod.COVERAGE_NOT_MEASURED}**" in out
+    assert f"- {lint_title} on changed lines: **{mod.LINT_NOT_RUN}**" in out
+    assert "sonar.internal" not in out
+
+
+def test_main_empty_public_url_has_no_links(mod, monkeypatch, tmp_path, capsys):
+    """SONAR_PUBLIC_URL="" → the posted report carries no links at all."""
+    _mock_report_inputs(mod, monkeypatch)
+    monkeypatch.setenv("SONAR_PUBLIC_URL", "")
+    args = ["--pr", "7", "--project-key", KEY, "--coverage", str(tmp_path / "nope.xml")]
+    assert mod.main(args) == 0
+    out = capsys.readouterr().out
+    assert "- Open issues on the diff: **0** (project-wide — filter to the PR)" in out
+    assert "](http" not in out
