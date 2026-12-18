@@ -37,11 +37,16 @@ def _render_all(*args: str) -> list[dict]:
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
 
+def _env_of(container: dict) -> dict:
+    """The container's environment as a dict (``value``, or ``valueFrom`` for Secret references)."""
+    return {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+
+
 def _server(objects: dict[str, dict]) -> tuple[dict, dict, dict]:
-    """Pod spec, server container and its environment (``value``, or ``valueFrom`` for Secret references)."""
+    """Pod spec, server container and its environment."""
     pod = objects["Deployment"]["spec"]["template"]["spec"]
     container = pod["containers"][0]
-    return pod, container, {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+    return pod, container, _env_of(container)
 
 
 def test_app_version_matches_the_package():
@@ -286,7 +291,7 @@ def _dispatcher(objects: list[dict]) -> dict:
 def test_dispatcher_is_off_by_default(needs_helm):
     objects = _render_all()
     assert not [o for o in objects if "dispatcher" in o["metadata"]["name"]]
-    _, _, env = _server({"Deployment": next(o for o in objects if o["kind"] == "Deployment")})
+    _, _, env = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
     assert "FABRIKANT_EXECUTION" not in env  # the server executes runs itself
 
 
@@ -294,7 +299,8 @@ def test_dispatcher_has_no_service_no_ports_and_denied_ingress(needs_helm):
     objects = _render_all("--set", "dispatcher.enabled=true")
     assert not {o["kind"] for o in objects} & {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
     # RBAC for the Job launcher is a slice of its own (#653): the chart grants the accounts nothing yet.
-    pod = _dispatcher(objects)["spec"]["template"]["spec"]
+    deployment = _dispatcher(objects)
+    pod = deployment["spec"]["template"]["spec"]
     [container] = pod["containers"]
     assert container["args"] == ["dispatch"]
     assert "ports" not in container  # no listening port, no probes
@@ -306,9 +312,13 @@ def test_dispatcher_has_no_service_no_ports_and_denied_ingress(needs_helm):
     assert pod["automountServiceAccountToken"] is True  # the Job launcher (#653) will need it
     assert pod["serviceAccountName"] == "fabrikant-dispatcher"
     assert "fabrikant-dispatcher" in _of_kind(objects, "ServiceAccount")
-    # No Service of its own: only the server's Service exists.
-    assert set(_of_kind(objects, "Service")) == {"fabrikant"}
-    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+    # No Service of its own: none of the chart's Services selects the dispatcher's pods (the chart also
+    # renders the database's Service when postgresql.enabled, which must not match them either).
+    dispatcher_labels = deployment["spec"]["template"]["metadata"]["labels"]
+    services = _of_kind(objects, "Service")
+    assert "fabrikant-dispatcher" not in services
+    assert all(not service["spec"]["selector"].items() <= dispatcher_labels.items() for service in services.values())
+    env = _env_of(container)
     assert env["FABRIKANT_HOME"] == "/data" and env["HOME"] == "/data"
     assert env["FABRIKANT_EXECUTION"] == "dispatcher"
     assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "url"}}
@@ -317,19 +327,38 @@ def test_dispatcher_has_no_service_no_ports_and_denied_ingress(needs_helm):
     assert "ingress" not in policy  # no rule: all ingress is denied
     assert policy["podSelector"]["matchLabels"] == {
         "app.kubernetes.io/name": "fabrikant",
-        "app.kubernetes.io/instance": "default",
+        "app.kubernetes.io/instance": "fabrikant",  # the release name the tests render with
         "app.kubernetes.io/component": "dispatcher",
     }
 
 
 def test_server_enqueues_only_with_the_dispatcher(needs_helm):
-    pod, _, env = _server(_render("--set", "dispatcher.enabled=true"))
+    # _render() maps kind to a single document; with the dispatcher on there are two Deployments, so
+    # pick the server's one explicitly.
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    pod, _, env = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
     assert env["FABRIKANT_EXECUTION"] == "dispatcher"
     # The server never executes runs in this mode: it needs no Kubernetes API access, so no token.
     assert pod["automountServiceAccountToken"] is False
     assert pod["serviceAccountName"] == "fabrikant"
-    pod, _, _ = _server(_render("--set", "dispatcher.enabled=true," + K8S))
-    assert pod["automountServiceAccountToken"] is False  # also with the sandbox runtime on
+    # Its ServiceAccount also has no Kubernetes API RBAC: the chart renders no Role/RoleBinding/
+    # ClusterRole/ClusterRoleBinding at all (the Job launcher's RBAC is a slice of its own, #653).
+    assert not {o["kind"] for o in objects} & {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
+
+
+def test_dispatcher_gets_the_sandbox_runtime_settings(needs_helm):
+    """ADR 0102: the dispatcher executes the runs, so the Kubernetes sandbox runtime env belongs to it —
+    sandboxed steps run in isolated pods, not silently in the dispatcher. The token-less server gets none."""
+    objects = _render_all("--set", "dispatcher.enabled=true," + K8S)
+    pod = _dispatcher(objects)["spec"]["template"]["spec"]
+    [container] = pod["containers"]
+    env = _env_of(container)
+    assert env["FABRIKANT_SANDBOX"] == "1" and env["FABRIKANT_SANDBOX_RUNTIME"] == "kubernetes"
+    assert env["FABRIKANT_SANDBOX_IMAGE"] == "agent@sha256:1" and env["FABRIKANT_K8S_NAMESPACE"] == "steps"
+    assert env["FABRIKANT_K8S_PROXY_URL"] == "http://steps-fabrikant-steps-egress-proxy.steps.svc:8888"
+    server_pod, _, server_env = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    assert "FABRIKANT_SANDBOX_RUNTIME" not in server_env
+    assert server_pod["automountServiceAccountToken"] is False  # the server still mounts no token
 
 
 def test_server_and_dispatcher_do_not_select_each_other(needs_helm):
@@ -339,10 +368,20 @@ def test_server_and_dispatcher_do_not_select_each_other(needs_helm):
     dispatcher_labels = deployments["fabrikant-dispatcher"]["spec"]["template"]["metadata"]["labels"]
     assert server_labels["app.kubernetes.io/component"] == "server"
     assert dispatcher_labels["app.kubernetes.io/component"] == "dispatcher"
-    assert deployments["fabrikant"]["spec"]["selector"]["matchLabels"] == server_labels
+    # The server's Deployment selector stays the pre-component one: a Deployment selector is immutable,
+    # so helm upgrade must not change it. It still matches the server's own pods.
+    server_selector = deployments["fabrikant"]["spec"]["selector"]["matchLabels"]
+    assert server_selector == {
+        "app.kubernetes.io/name": "fabrikant",
+        "app.kubernetes.io/instance": "fabrikant",
+    }
+    assert server_selector.items() <= server_labels.items()
+    # The dispatcher's Deployment is new: it keeps its own component selector.
     assert deployments["fabrikant-dispatcher"]["spec"]["selector"]["matchLabels"] == dispatcher_labels
     # The server's Service reaches the server pods only, never the dispatcher's.
-    assert not deployments["fabrikant"]["spec"]["selector"]["matchLabels"].items() <= dispatcher_labels.items()
+    service_selector = _of_kind(objects, "Service")["fabrikant"]["spec"]["selector"]
+    assert service_selector["app.kubernetes.io/component"] == "server"
+    assert not service_selector.items() <= dispatcher_labels.items()
 
 
 def test_dispatcher_service_account_can_be_existing(needs_helm):
@@ -362,7 +401,7 @@ def test_dispatcher_verifies_an_external_database(needs_helm):
     objects = _render_all("--set", "dispatcher.enabled=true,postgresql.enabled=false,database.existingSecret=db")
     pod = _dispatcher(objects)["spec"]["template"]["spec"]
     [container] = pod["containers"]
-    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+    env = _env_of(container)
     assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "url"}}
     assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == "system"
     assert {m["mountPath"] for m in container["volumeMounts"]} == {"/data", "/tmp"}

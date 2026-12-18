@@ -23,9 +23,13 @@ only enqueues them). It has no Service and no inbound traffic; its Job launcher 
 {{- end }}
 {{ if .Values.sandbox.kubernetes.enabled }}
 Agents and sandboxed shell steps run in pods in namespace {{ .Values.sandbox.kubernetes.namespace }}. Install the step
-namespace chart there and bind this server's account:
-  --set 'executor.serviceAccounts[0].name={{ include "fabrikant.serviceAccountName" . }}' --set 'executor.serviceAccounts[0].namespace={{ .Release.Namespace }}'
+namespace chart there and bind the account that creates the pods ({{ ternary "the dispatcher" "this server" .Values.dispatcher.enabled }}):
+  --set 'executor.serviceAccounts[0].name={{ ternary (include "fabrikant.dispatcherServiceAccountName" .) (include "fabrikant.serviceAccountName" .) .Values.dispatcher.enabled }}' --set 'executor.serviceAccounts[0].namespace={{ .Release.Namespace }}'
+{{- if .Values.dispatcher.enabled }}
+Other shell steps still run inside the dispatcher pod; the checks still run inside the server pod.
+{{- else }}
 Other shell steps and checks still run inside the server pod.
+{{- end }}
 {{- else }}
 WARNING: runs execute inside the server pod, without the Docker sandbox. Run trusted loops only.
 {{- end }}

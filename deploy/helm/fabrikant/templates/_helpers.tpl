@@ -19,8 +19,10 @@ app.kubernetes.io/name: {{ include "fabrikant.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
-{{/* Pod labels of the server: the chart's labels plus the component, so no dispatcher object ever selects
-a server pod (and vice versa). */}}
+{{/* Labels of the server pods and of the selectors that must reach them only (the server's Service and
+NetworkPolicies): the chart's labels plus the component, so they never match a dispatcher pod. The server
+Deployment's own selector stays `fabrikant.selectorLabels`: a Deployment selector is immutable, so a
+`helm upgrade` of an existing release must not change it. */}}
 {{- define "fabrikant.serverSelectorLabels" -}}
 {{ include "fabrikant.selectorLabels" . }}
 app.kubernetes.io/component: server
@@ -76,7 +78,8 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
 {{- ternary "url" .Values.database.urlKey .Values.postgresql.enabled }}
 {{- end }}
 
-{{/* Settings of the Kubernetes sandbox runtime (empty dict when off). */}}
+{{/* Settings of the Kubernetes sandbox runtime (empty dict when off): they belong to whoever executes
+the runs — the server in the default mode, the dispatcher in dispatcher mode (ADR 0102). */}}
 {{- define "fabrikant.k8sEnv" -}}
 {{- $k := .Values.sandbox.kubernetes }}
 {{- if $k.enabled }}
@@ -96,6 +99,11 @@ FABRIKANT_K8S_GATE_IMAGE: {{ default (include "fabrikant.image" .) $k.gateImage 
 FABRIKANT_K8S_CHAT_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-chat-egress-proxy.%s.svc:8888" $namespace) $k.chatProxyUrl | quote }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{/* Settings of the chat copilot's MCP listener (empty dict when off): the server always serves the
+endpoint, also in dispatcher mode — it is the one process that answers HTTP. */}}
+{{- define "fabrikant.chatMcpEnv" -}}
 {{- if .Values.chatMcp.enabled }}
 {{- if eq .Values.auth.mode "none" }}
 {{- fail "chatMcp.enabled needs auth.mode local or oidc: the chat MCP endpoint never runs without authentication" }}

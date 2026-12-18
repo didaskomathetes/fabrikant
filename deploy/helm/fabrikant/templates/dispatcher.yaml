@@ -6,6 +6,9 @@ its own (#653). */ -}}
   "FABRIKANT_HOME" .Values.persistence.mountPath
   "HOME" .Values.persistence.mountPath
   "FABRIKANT_EXECUTION" "dispatcher" }}
+{{- /* ADR 0102: the dispatcher executes the runs, so the Kubernetes sandbox runtime env belongs to it
+(empty when the runtime is off) — sandboxed steps run in isolated pods, not in the dispatcher. */ -}}
+{{- $managed = merge $managed (include "fabrikant.k8sEnv" . | fromYaml) }}
 {{- $dbSecret := include "fabrikant.dbUrlSecret" . }}
 {{- $external := and (not .Values.postgresql.enabled) $dbSecret }}
 {{- if $external }}

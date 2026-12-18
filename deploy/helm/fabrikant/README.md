@@ -167,10 +167,12 @@ no database access (ADR 0075).
 
 With `dispatcher.enabled` the chart deploys the standalone dispatcher (`fabrikant dispatch`, ADR 0102): a
 Deployment of its own that claims queued run records from the store and starts them. The server then only
-enqueues runs (`FABRIKANT_EXECUTION=dispatcher`) and mounts no Kubernetes API token. The dispatcher has its
-own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no container ports**, and a
-NetworkPolicy that denies all ingress — nothing connects to it. The RBAC of its Job launcher is a slice of
-its own (#653). The data volume is ReadWriteOnce, so the server and dispatcher pods must land on one node.
+enqueues runs (`FABRIKANT_EXECUTION=dispatcher`) and mounts no Kubernetes API token. The Kubernetes sandbox
+runtime settings (`sandbox.kubernetes.*`) go to the dispatcher instead, so the runs it executes stay
+sandboxed. The dispatcher has its own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no
+container ports**, and a NetworkPolicy that denies all ingress — nothing connects to it. The RBAC of its Job
+launcher is a slice of its own (#653). The data volume is ReadWriteOnce, so the server and dispatcher pods
+must land on one node.
 
 ## Local k3d cluster
 
