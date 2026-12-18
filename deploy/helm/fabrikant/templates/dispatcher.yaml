@@ -1,7 +1,7 @@
 {{- if .Values.dispatcher.enabled }}
 {{- /* The dispatcher (ADR 0102): claims queued run records from the store and starts them. It serves no
-HTTP and opens no port; its NetworkPolicy denies all ingress. The RBAC of its Job launcher is a slice of
-its own (#653). */ -}}
+HTTP and opens no port; its NetworkPolicy denies all ingress. Its RBAC (the Job launcher's, #653) is a
+namespace Role of its own in dispatcher-rbac.yaml. */ -}}
 {{- $managed := dict
   "FABRIKANT_HOME" .Values.persistence.mountPath
   "HOME" .Values.persistence.mountPath
@@ -10,6 +10,13 @@ its own (#653). */ -}}
 (empty when the runtime is off) — sandboxed steps run in isolated pods, not in the dispatcher. */ -}}
 {{- $managed = merge $managed (include "fabrikant.k8sEnv" . | fromYaml) }}
 {{- $dbSecret := include "fabrikant.dbUrlSecret" . }}
+{{- /* The run Job pods (#651, ADR 0075 stage 3): they run under their own ServiceAccount (#653) and carry
+the database URL as a secretKeyRef of the pod spec — never as an RBAC Secret rule. */ -}}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT" (include "fabrikant.runJobServiceAccountName" .) }}
+{{- if $dbSecret }}
+{{- $dbRef := dict "name" "FABRIKANT_DB_URL" "secret" $dbSecret "key" (include "fabrikant.dbUrlKey" .) }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" (list $dbRef | toJson) }}
+{{- end }}
 {{- $external := and (not .Values.postgresql.enabled) $dbSecret }}
 {{- if $external }}
 {{- $_ := set $managed "PGSSLMODE" "verify-full" }}
@@ -24,6 +31,22 @@ metadata:
   labels:
     {{- include "fabrikant.labels" . | nindent 4 }}
   {{- with .Values.dispatcher.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+{{- end }}
+{{- /* The run Job's identity (#653): the run Job pods create the execution pods in the step namespace —
+the fabrikant-steps chart binds this account there via `executor.serviceAccounts` (nothing else, no RBAC
+of its own in this namespace). The token stays mounted: the pods need it for that. */ -}}
+{{- if .Values.dispatcher.runJobServiceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "fabrikant.runJobServiceAccountName" . }}
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+  {{- with .Values.dispatcher.runJobServiceAccount.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -49,7 +72,7 @@ spec:
         {{- include "fabrikant.dispatcherSelectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "fabrikant.dispatcherServiceAccountName" . }}
-      # The token is needed to create execution pods (Job launcher, #653).
+      # The token is needed for the Job launcher's RBAC (create/watch/delete the run Jobs, #653).
       automountServiceAccountToken: true
       # Service links would inject e.g. FABRIKANT_PORT=tcp://... for the server's Service.
       enableServiceLinks: false
