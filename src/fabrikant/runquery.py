@@ -80,7 +80,7 @@ class RunQuery:
     """Validated search filters. Empty fields do not filter.
 
     words: lowercase search words; each must occur as a substring in id, loop, trigger,
-    status, note or a step summary. lower/upper: UTC bounds on ``started``
+    status, note, ``started_by`` (who started the run, e.g. ``mcp:dom``) or a step summary. lower/upper: UTC bounds on ``started``
     (``upper_exclusive``: ``<`` instead of ``<=``); a run without parseable ``started`` then drops out.
     failure_kinds hits only failed runs. after: cursor — only runs with smaller :func:`sort_key`.
     limit: page size; stores return up to ``limit + 1`` runs (the last one indicates a next page)."""
@@ -115,7 +115,7 @@ class RunQuery:
 
     @staticmethod
     def _haystack(run: Run) -> str:
-        parts = [run.id, run.loop, run.trigger, run.status.value, run.note]
+        parts = [run.id, run.loop, run.trigger, run.status.value, run.note, run.started_by or ""]
         parts += [s.summary for s in run.steps]
         return "\n".join(parts).lower()
 

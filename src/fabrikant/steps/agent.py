@@ -431,7 +431,8 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
     project settings (token file, `commit_via` for `python -m fabrikant.push`). In the
     sandbox (ADR 0054), by contrast, NO token: without `github_identity` all token variables are empty —
     otherwise every container would silently carry the project's builder token (GitHub is reachable
-    via the egress proxy). Returns an error message or None."""
+    via the egress proxy). With an identity a rejected sandbox result fails the step instead of
+    restarting the session (#595). Returns an error message or None."""
     role = str(step.get("github_identity") or "").strip()
     if not role:
         if isinstance(be, OneShotCliBackend) and sandbox.sandbox_enabled():
@@ -447,6 +448,9 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
         be.extra_env = github_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
+    # With a GitHub identity the agent pushes and posts itself: a rejected result is not restarted (#595),
+    # a fresh session would repeat those external effects (replies, pushes) from scratch.
+    be.retry_rejected_result = False
     return None
 
 
