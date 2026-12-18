@@ -51,6 +51,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A gate step fixed by a fix round now shows its final `pass` outcome in `fabrikant runs show` and the
+  typed run record (`parse_run`): the read model resolves a stored fail → fix → retry-pass sequence to the
+  deciding retry's status and summary, while the gate's own record keeps its original failure/output (#767).
 - `scripts/check-adr-numbers.py`: `fix`/`next` fail (exit 2, cause on stderr) when the open-PR lookup fails
   instead of warning and counting only the base, so a collision with a parallel open PR can no longer slip
   through a `fix && check` step (#707); `--no-prs` opts out. `fix` also refuses to renumber while a merge,
