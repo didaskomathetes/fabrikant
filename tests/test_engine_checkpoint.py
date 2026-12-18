@@ -14,6 +14,7 @@ from test_engine_worktree import _setup
 
 from fabrikant import runartifacts
 from fabrikant.engine import run_loop
+from fabrikant.i18n import t
 from fabrikant.runs import get_run
 
 #: The ship step: what makes a loop one that produces changes (a pushing step) — only those checkpoint.
@@ -35,6 +36,14 @@ _PASSING_STEPS = f"""\
 _RESUMING_STEPS = f"""\
 - {{name: w, type: shell, cmd: 'true'}}
 {_SHIP}"""
+_STEP_ARTIFACT_STEPS = """\
+- name: t
+  type: shell
+  cmd: 'echo cov > coverage.xml'
+  artifacts:
+    - {kind: coverage, path: coverage.xml}
+"""
+_FAILING_STEP = "- {name: f, type: shell, cmd: 'exit 1', failure_kind: outcome}\n"
 _KIND = runartifacts.ArtifactKind.CHECKPOINT
 
 
@@ -209,3 +218,44 @@ def test_rejecting_a_paused_run_deletes_its_checkpoint(runs_dir, projects_dir, t
     assert not (get_run(paused["id"], name) or {}).get("checkpoint_sha")
     assert not rejected.get("checkpoint_sha")
     assert any(paused["id"] in ln for ln in lines)  # the deletion is logged
+
+
+@pytest.mark.parametrize("failing", [False, True], ids=["pass", "fail"])
+def test_run_end_deletes_step_artifacts(runs_dir, projects_dir, tmp_path, monkeypatch, store, failing):
+    steps = _STEP_ARTIFACT_STEPS + (_FAILING_STEP if failing else "")
+    name = _setup(projects_dir, tmp_path, monkeypatch, steps, name=f"ckpt-art-{'fail' if failing else 'pass'}")
+
+    rec = _run(name, "42")
+
+    assert rec["status"] == ("fail" if failing else "pass")
+    assert not store.exists(name, rec["id"], runartifacts.step_kind("coverage"))
+    assert t("engine.step_artifacts_dropped", run_id=rec["id"], count=1) in _log(runs_dir, name, rec)
+
+
+def test_paused_run_keeps_step_artifacts_and_reject_deletes_them(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    from fabrikant.engine import reject_run
+
+    steps = _STEP_ARTIFACT_STEPS + "- {name: g, type: shell, cmd: 'true', approval: true}\n"
+    name = _setup(projects_dir, tmp_path, monkeypatch, steps, name="ckpt-art-reject")
+    paused = _run(name, "42")
+    kind = runartifacts.step_kind("coverage")
+    assert paused["status"] == "needs_approval"
+    assert store.exists(name, paused["id"], kind)  # kept while the run can still resume
+
+    lines: list[str] = []
+    reject_run(name, get_run(paused["id"], name) or {}, "tester", lines.append, note="no")
+
+    assert not store.exists(name, paused["id"], kind)
+
+
+def test_drop_step_artifacts_store_error_is_logged(monkeypatch):
+    from fabrikant.engine import _drop_step_artifacts
+
+    monkeypatch.setattr(
+        runartifacts,
+        "configured_store",
+        lambda *a, **k: (_ for _ in ()).throw(runartifacts.ArtifactStoreError("boom")),
+    )
+    logs: list[str] = []
+    _drop_step_artifacts("proj", "run-1", logs.append)
+    assert any("boom" in line for line in logs)

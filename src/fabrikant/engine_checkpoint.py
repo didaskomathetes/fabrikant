@@ -1,9 +1,10 @@
 """Checkpoint lifecycle glue for the run engine (extracted from ``engine``).
 
 Durable checkpoints (ADR 0082), workdir cleanup at run end/pause and the reject path:
-saving/recovering/dropping checkpoints via :mod:`fabrikant.checkpoint`, merging agent
-state, cleaning scratch/worktree dirs and ending a rejected gate. Best-effort as
-before: a checkpoint that cannot be stored is logged, never fails the run.
+saving/recovering/dropping checkpoints via :mod:`fabrikant.checkpoint`, dropping the run's
+step-declared artifacts at run end, merging agent state, cleaning scratch/worktree dirs and
+ending a rejected gate. Best-effort as before: a checkpoint that cannot be stored is logged,
+never fails the run.
 
 Functions take the engine's ``_Run`` bundle (only under ``TYPE_CHECKING`` here, to
 avoid a circular import) and otherwise only explicit parameters.
@@ -145,6 +146,20 @@ def _end_checkpoint(rn: _Run, status: str) -> None:
         _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
 
 
+def _drop_step_artifacts(project: str, run_id: str, emit: Callable[[str], None]) -> None:
+    """Delete the run's step-declared artifacts from the run-artifact store (best effort, at run end).
+
+    ``step-*`` artifacts live only for the run that declared them; deleting them at the end keeps the store from
+    accumulating stale payloads (the full retention policy for other kinds is #493)."""
+    try:
+        removed = runartifacts.configured_store().delete_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
+    except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
+        emit(_t("engine.step_artifacts_cleanup_failed", run_id=run_id, e=e))
+        return
+    if removed:
+        emit(_t("engine.step_artifacts_dropped", run_id=run_id, count=removed))
+
+
 def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
     """Remove the scratch workdir and report a cleanup error as run log."""
 
@@ -231,6 +246,7 @@ def reject_run(
     # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
     if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
         run = {**run, **_CHECKPOINT_CLEARED}
+    _drop_step_artifacts(project, run_id, emit)
     errors = _eng().cleanup_rejected_run(project, run_id, emit)
     if errors:
         run = STORE.update_fields(project, run_id, errors)

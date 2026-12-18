@@ -42,6 +42,7 @@ from . import (
     spec_snapshot,
     spec_sources,
     specschema,
+    step_artifacts,
     webhook,
 )
 from .backends import agent_backend_name, known_backends
@@ -771,7 +772,7 @@ def _validate_step_image(st: dict, where: str) -> list[str]:
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
     if not st.get("cmd"):
         return [_t("specs.shell_without_cmd", where=where)]
-    return []
+    return step_artifacts.validate_step_artifacts(st, where)
 
 
 def _validate_step_http(st: dict, where: str, spec: dict) -> list[str]:
