@@ -227,10 +227,46 @@ def test_gh_open_prs_parses_json(mod, monkeypatch):
     monkeypatch.undo()  # real _gh_open_prs, only subprocess mocked
     calls = []
 
-    def fake_run(cmd, check, capture_output, text):
-        calls.append(cmd)
+    def fake_run(cmd, check, capture_output, text, timeout):
+        calls.append((cmd, timeout))
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([_pr("b", "pkg/docs/adr/0001-x.md")]))
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
     assert mod._gh_open_prs("o/r") == [_pr("b", "pkg/docs/adr/0001-x.md")]
-    assert calls[0][:5] == ["gh", "pr", "list", "--repo", "o/r"]
+    assert calls[0][0][:5] == ["gh", "pr", "list", "--repo", "o/r"]
+    assert calls[0][1] == mod.DEFAULT_SUBPROCESS_TIMEOUT_S
+
+
+def test_git_uses_subprocess_timeout(mod, monkeypatch):
+    monkeypatch.delenv(mod.SUBPROCESS_TIMEOUT_ENV, raising=False)
+    calls = []
+
+    def fake_run(cmd, check, capture_output, text, timeout):
+        calls.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    mod._git("status")
+    assert calls == [mod.DEFAULT_SUBPROCESS_TIMEOUT_S]
+
+
+def test_subprocess_timeout_env_override(mod, monkeypatch):
+    monkeypatch.setenv(mod.SUBPROCESS_TIMEOUT_ENV, "5")
+    assert mod.subprocess_timeout() == 5.0
+    monkeypatch.setenv(mod.SUBPROCESS_TIMEOUT_ENV, "0")
+    assert mod.subprocess_timeout() == mod.DEFAULT_SUBPROCESS_TIMEOUT_S
+    monkeypatch.setenv(mod.SUBPROCESS_TIMEOUT_ENV, "not-a-number")
+    assert mod.subprocess_timeout() == mod.DEFAULT_SUBPROCESS_TIMEOUT_S
+
+
+def test_pr_numbers_timeout_degrades_with_warning(mod, monkeypatch, capsys):
+    monkeypatch.undo()
+    monkeypatch.delenv(mod.SUBPROCESS_TIMEOUT_ENV, raising=False)
+
+    def fake_run(cmd, check, capture_output, text, timeout):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.pr_numbers("o/r") == set()
+    out = capsys.readouterr()
+    assert "Warning" in out.err and "timed out" in out.err
