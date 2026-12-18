@@ -10,7 +10,7 @@ Step def:
     pr: {pr_number}        # optional; default: ctx variable pr_number (pr step)
     method: squash         # squash | merge | rebase (default: squash)
     update_branch: false   # true: bring the PR branch up to the base before merging (default false)
-    update_branch_checks_timeout: 1800  # s to wait for the checks of the head being merged (0 = don't wait)
+    update_branch_checks_timeout: 1800  # s to wait for the checks of the head being merged (0 = don't wait; evaluated once)
     ignore_checks: [postgres]  # optional: exact names of checks on the head that are not evaluated before merging
 
 `update_branch`: if the PR branch falls behind the base (e.g. while a human_gate waits), the step calls
@@ -19,7 +19,8 @@ host reports the new head and its mergeability. That head, the commit update-bra
 merges (the merge call's `sha`):
 
 - Checks: the update invalidates the checks a `wait-ci` gate passed on the old head, so the step polls (bounded by
-  `update_branch_checks_timeout`, default 1800 s, `0` disables) while the new head still has outstanding required
+  `update_branch_checks_timeout`, default 1800 s, `0` disables waiting but the head's checks are still evaluated once)
+  while the new head still has outstanding required
   checks: the host reports it blocked (`mergeable_state` `blocked`/`unknown`, a secondary signal) **or**
   `Provider.required_checks` reports its checks `pending` or `missing` (required, but no run on the new head yet —
   right after the update GitHub may report a non-blocking state while no check run exists at all; merging then

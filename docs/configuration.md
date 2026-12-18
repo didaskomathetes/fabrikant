@@ -231,7 +231,7 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
 - triggers `on_issue` and `on_pr` (forks skipped unless `forks: true`; `states: [closed]` includes merged merge
   requests), run retries;
 - steps `git`, `pr`, `pr_review` (approval through GitLab's approve call, other verdicts as notes),
-  `human_gate`, `pr_merge` (checks are the head pipeline's job statuses; `ignore_checks` works the same),
+  `human_gate`, `pr_merge` (checks are the head pipeline's own status and job statuses, `manual` jobs count as skipped; `ignore_checks` works the same),
   `escalation`, and `issue` (with `number: "{pr_number}"` on the merge request);
 - templates: `develop` end to end (with `skip_blocked: false`, see below), `review-pr` and `escalation`.
   `pr-status.py escalation-check` and `escalate` work on merge requests without `gh`. `docs`, `dogfood` and

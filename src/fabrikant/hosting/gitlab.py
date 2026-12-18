@@ -85,12 +85,13 @@ _MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approv
 _MERGE_STATUS_WAIT_S = 60.0
 _MERGE_STATUS_POLL_S = 2.0
 _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
-# Pipeline/job states that block a merge: a red job (canceled counts, like GitHub's CANCELLED; manual needs a
-# human action) or a job still in progress.
-_GITLAB_JOB_FAILED = frozenset({"failed", "canceled", "manual"})
+# Pipeline/job states that block a merge: a red job (failed/canceled; `manual` is optional like GitHub's
+# SKIPPED and neither blocks nor waits) or a job still in progress.
+_GITLAB_JOB_FAILED = frozenset({"failed", "canceled"})
 _GITLAB_JOB_PENDING = frozenset(
     {"created", "pending", "running", "waiting_for_resource", "preparing", "scheduled", "canceling"}
 )
+# GitLab job lists are newest first by default; use the API timestamps/id so retried jobs never depend on order.
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
@@ -620,10 +621,12 @@ class GitLabProvider(Provider):
     def required_checks(self, ref, number):
         """Pipeline/job state of the merge request's head commit.
 
-        Evaluates every job of the pipeline for the head SHA: failed/canceled/manual jobs are red,
-        created/pending/running/waiting/preparing/scheduled jobs are pending, success/skipped are green.
-        A pipeline with no jobs reports its own state as the check ``pipeline``. ``missing`` is empty
-        (GitLab has no required-check contexts)."""
+        Evaluates the head pipeline's own status and its jobs: a failed/canceled pipeline or job is red;
+        a pipeline running/pending/created/... or a job in progress is pending; success/skipped/manual are
+        green (`manual` is optional like GitHub's SKIPPED and neither blocks nor waits). Only the latest run
+        of a retried job counts, ordered by completion/creation time from the API fields. A red or pending
+        pipeline is always reported as the check ``pipeline`` in addition to the jobs (bridges and child
+        pipelines are not in `/jobs`). ``missing`` is empty (GitLab has no required-check contexts)."""
         pid = self._pid(ref)
         raw = self._request("GET", f"/projects/{pid}/merge_requests/{number}") or {}
         head_sha = str(raw.get("sha", "") or raw.get("head_sha", ""))
@@ -647,6 +650,7 @@ class GitLabProvider(Provider):
         jobs = self._request_list(f"/projects/{pid}/pipelines/{pipeline_id}/jobs")
         failed: set[str] = set()
         pending: set[str] = set()
+        latest_jobs: dict[str, tuple[tuple[str, int, str], str]] = {}
         for job in jobs:
             if not isinstance(job, dict):
                 continue
@@ -654,19 +658,29 @@ class GitLabProvider(Provider):
             if not name:
                 continue
             state = str(job.get("status") or "")
+            job_id = job.get("id")
+            order = (
+                str(job.get("finished_at") or job.get("started_at") or job.get("created_at") or ""),
+                job_id if isinstance(job_id, int) else 0,
+                state,
+            )
+            current = latest_jobs.get(name)
+            if current is None or order > current[0]:
+                latest_jobs[name] = (order, state)
+        for name, (_, state) in latest_jobs.items():
             if state in _GITLAB_JOB_FAILED:
                 failed.add(name)
             elif state in _GITLAB_JOB_PENDING:
                 pending.add(name)
-        if not jobs:
-            state = pipeline_status.lower()
-            if state in _GITLAB_JOB_FAILED:
-                failed.add("pipeline")
-            elif state in _GITLAB_JOB_PENDING:
-                pending.add("pipeline")
+        # The pipeline's own status must be consulted even with jobs (bridges/child pipelines are not in /jobs).
+        state = pipeline_status.lower()
+        if state in _GITLAB_JOB_FAILED:
+            failed.add("pipeline")
+        elif state in _GITLAB_JOB_PENDING:
+            pending.add("pipeline")
         return RequiredChecks(
             head_sha=head_sha,
-            failed=tuple(sorted(failed - pending)),
+            failed=tuple(sorted(failed)),
             pending=tuple(sorted(pending)),
         )
 

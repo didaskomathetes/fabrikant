@@ -218,7 +218,7 @@ mutation($id: ID!, $head: GitObjectID!) {
 
 # -- head checks (GraphQL `statusCheckRollup` of the head; all checks, required or not) ---------------------------
 # The first `_CHECKS_WINDOW` check runs and statuses of the head: a repository with more checks on one commit is
-# read partially (a red required check beyond the window is then found by the merge API instead).
+# read partially (a red check beyond the window is then found by the merge API instead).
 _CHECKS_WINDOW = 100
 _REQUIRED_CHECKS_QUERY = f"""
 query($owner: String!, $name: String!, $number: Int!) {{
@@ -227,8 +227,11 @@ query($owner: String!, $name: String!, $number: Int!) {{
       baseRefName
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
-        ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
-        ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
+        ... on CheckRun {{
+          name status conclusion completedAt startedAt
+          checkSuite {{ createdAt app {{ slug databaseId name }} }}
+        }}
+        ... on StatusContext {{ context state createdAt }}
       }} }} }} }} }}
     }}
   }}
@@ -240,6 +243,34 @@ _CHECK_RUN_COMPLETED = "COMPLETED"  # CheckStatusState: any other status is stil
 _CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"})
 _STATUS_FAILED = frozenset({"FAILURE", "ERROR"})  # StatusState
 _STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
+
+
+def _as_dict(value: Any) -> dict:
+    """``value`` when it is a JSON object, else an empty one (shape-changed API answers stay readable)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _check_key(node: dict) -> tuple[str, str, str]:
+    """Identity of one ``statusCheckRollup`` context: (kind, check name, app or context).
+
+    Check runs are keyed by name and GitHub App (two apps can report the same check name);
+    status contexts have no app and are keyed by their context name."""
+    if node.get("__typename") == "StatusContext":
+        return "status", str(node.get("context") or ""), ""
+    suite = _as_dict(node.get("checkSuite"))
+    app = _as_dict(suite.get("app"))
+    app_id = str(app.get("slug") or app.get("databaseId") or app.get("name") or "")
+    return "check_run", str(node.get("name") or ""), app_id
+
+
+def _check_time(node: dict) -> str:
+    """When this run/status last changed: completion time, else creation/start time (API fields)."""
+    if node.get("__typename") == "StatusContext":
+        return str(node.get("createdAt") or "")
+    suite = _as_dict(node.get("checkSuite"))
+    return str(
+        node.get("completedAt") or node.get("startedAt") or node.get("createdAt") or suite.get("createdAt") or ""
+    )
 
 
 def _check_state(node: dict) -> tuple[str, bool, bool]:
@@ -254,30 +285,42 @@ def _check_state(node: dict) -> tuple[str, bool, bool]:
 def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
-    All check runs and commit statuses on the head are evaluated, required or not. A check that runs again (a
-    re-run) is pending, not failed, even when an earlier run of it is red. ``required_names`` are the required
-    contexts the base branch's protection/rulesets name: those with no context on the head at all (not started
-    yet, e.g. right after an update-branch) are ``missing``."""
+    All check runs and commit statuses on the head are evaluated, required or not. Only the latest run/status
+    per check name and app/context counts, ordered by completion/creation time from the API fields — never by
+    list order; so a cancelled or failed run re-run green is green, and a re-run still in progress is pending.
+    ``required_names`` are the required contexts the base branch's protection/rulesets name: those with no
+    context on the head at all (not started yet, e.g. right after an update-branch) are ``missing``."""
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
-    failed: set[str] = set()
-    pending: set[str] = set()
-    present: set[str] = set()
+    # key → ((timestamp, tie-break id, pending, failed), failed, pending) of the latest entry seen
+    latest: dict[tuple[str, str, str], tuple[tuple[str, str, int, int], bool, bool]] = {}
     for node in contexts:
         if not isinstance(node, dict):
             continue
-        name, is_failed, is_pending = _check_state(node)
-        if name:
-            present.add(name)
+        key = _check_key(node)
+        name = key[1]
+        if not name:
+            continue
+        _, is_failed, is_pending = _check_state(node)
+        tie = str(node.get("databaseId") or node.get("id") or "")
+        order = (_check_time(node), tie, int(is_pending), int(is_failed))
+        current = latest.get(key)
+        if current is None or order > current[0]:
+            latest[key] = (order, is_failed, is_pending)
+    failed: set[str] = set()
+    pending: set[str] = set()
+    present: set[str] = set()
+    for (_, name, _), (_, is_failed, is_pending) in latest.items():
+        present.add(name)
         if is_failed:
             failed.add(name)
-        if is_pending:
+        elif is_pending:
             pending.add(name)
     missing = {str(name) for name in required_names or () if name} - present
     return RequiredChecks(
         head_sha=str(commit.get("oid") or ""),
-        failed=tuple(sorted(failed - pending)),
+        failed=tuple(sorted(failed)),
         pending=tuple(sorted(pending)),
         missing=tuple(sorted(missing)),
     )

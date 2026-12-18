@@ -889,7 +889,7 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
 
 
 def _validate_step_pr_merge(st: dict, where: str, spec: dict) -> list[str]:
-    # update_branch_checks_timeout: seconds, 0 = merge the updated head without waiting for its checks.
+    # update_branch_checks_timeout: seconds >= 0; 0 = don't wait, but the head's checks are still evaluated once.
     errs = _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
     ignored = st.get(IGNORE_CHECKS_KEY)
     if ignored is not None and (

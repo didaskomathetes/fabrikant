@@ -258,13 +258,13 @@ class MergeQueueStatus:
 class RequiredChecks:
     """The checks on a pull request's head commit (:meth:`Provider.required_checks`).
 
-    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of all
-    checks on the head that finished red (failed, cancelled, timed out, ...) and are not running again; ``pending``:
-    names of all checks still running; ``missing``: names of required checks (from the base branch's
-    protection/rulesets) that have no run on the head yet — right after e.g. an update-branch the new head may have
-    no check runs registered at all, so a required check that has not started yet is in ``missing`` (when the host
-    can list the required contexts; a host that cannot reports none). ``failed`` and ``pending`` cover every check
-    on the head, not only the required ones."""
+    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of the
+    latest run of each check on the head that finished red (failed, cancelled, timed out, ...) and is not running
+    again; ``pending``: names of the latest run of each check still running; ``missing``: names of required checks
+    (from the base branch's protection/rulesets) that have no run on the head yet — right after e.g. an
+    update-branch the new head may have no check runs registered at all, so a required check that has not started
+    yet is in ``missing`` (when the host can list the required contexts; a host that cannot reports none).
+    ``failed`` and ``pending`` cover every check on the head, not only the required ones."""
 
     head_sha: str
     failed: tuple[str, ...] = ()

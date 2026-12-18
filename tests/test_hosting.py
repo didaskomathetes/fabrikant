@@ -1475,12 +1475,36 @@ def _rollup_answer(*contexts, oid="abc", base=None):
     return {"data": {"repository": {"pullRequest": pr}}}
 
 
-def _check_run(name, status="COMPLETED", conclusion: str | None = "SUCCESS", required=True):
-    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion, "isRequired": required}
+def _check_run(
+    name,
+    status="COMPLETED",
+    conclusion: str | None = "SUCCESS",
+    required=True,
+    *,
+    app="github-actions",
+    completed_at=None,
+    started_at=None,
+):
+    node = {
+        "__typename": "CheckRun",
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "isRequired": required,
+        "checkSuite": {"app": {"slug": app}} if app is not None else None,
+    }
+    if completed_at is not None:
+        node["completedAt"] = completed_at
+    if started_at is not None:
+        node["startedAt"] = started_at
+    return node
 
 
-def _status_context(context, state, required=True):
-    return {"__typename": "StatusContext", "context": context, "state": state, "isRequired": required}
+def _status_context(context, state, required=True, *, created_at=None):
+    node = {"__typename": "StatusContext", "context": context, "state": state, "isRequired": required}
+    if created_at is not None:
+        node["createdAt"] = created_at
+    return node
 
 
 class TestGitHubRequiredChecks:
@@ -1516,16 +1540,44 @@ class TestGitHubRequiredChecks:
         )
         (payload,) = seen
         assert payload["variables"] == {"owner": "o", "name": "r", "number": 7}
-        assert "isRequired(pullRequestNumber: $number)" in payload["query"]
+        assert "isRequired(" not in payload["query"]
+        assert all(field in payload["query"] for field in ("completedAt", "startedAt", "createdAt", "checkSuite"))
 
     def test_a_rerun_check_is_pending_not_failed(self, monkeypatch):
         checks, _ = self._ask(
             monkeypatch,
             _rollup_answer(
-                _check_run("test", conclusion="FAILURE"), _check_run("test", status="QUEUED", conclusion=None)
+                _check_run("test", status="QUEUED", conclusion=None, started_at="2026-01-01T00:05:00Z"),
+                _check_run("test", conclusion="FAILURE", completed_at="2026-01-01T00:00:00Z"),
             ),
         )
         assert checks.failed == () and checks.pending == ("test",)
+
+    def test_only_the_latest_run_per_check_and_app_counts(self, monkeypatch):
+        """A cancelled/failed run re-run green is green; a new run in progress is pending; list order is ignored."""
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("test", conclusion="SUCCESS", completed_at="2026-01-01T00:05:00Z"),
+                _check_run("test", conclusion="CANCELLED", completed_at="2026-01-01T00:00:00Z"),
+                _check_run("build", status="IN_PROGRESS", conclusion=None, started_at="2026-01-01T00:06:00Z"),
+                _check_run("build", conclusion="FAILURE", completed_at="2026-01-01T00:00:00Z"),
+                _status_context("ci/legacy", "SUCCESS", created_at="2026-01-01T00:04:00Z"),
+                _status_context("ci/legacy", "ERROR", created_at="2026-01-01T00:00:00Z"),
+            ),
+        )
+        assert checks == RequiredChecks(head_sha="abc", pending=("build",))
+
+    def test_same_check_name_from_two_apps_is_evaluated_separately(self, monkeypatch):
+        """Keying by name alone would hide the red run of one app behind the green run of another."""
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("lint", conclusion="FAILURE", app="ci-a", completed_at="2026-01-01T00:04:00Z"),
+                _check_run("lint", conclusion="SUCCESS", app="ci-b", completed_at="2026-01-01T00:05:00Z"),
+            ),
+        )
+        assert checks == RequiredChecks(head_sha="abc", failed=("lint",))
 
     def test_no_checks_yet(self, monkeypatch):
         checks, _ = self._ask(monkeypatch, {"data": {"repository": {"pullRequest": {"commits": {"nodes": []}}}}})
@@ -1768,7 +1820,7 @@ class TestGitLabRequiredChecks:
         )
         checks = provider.required_checks("g/p", 1)
         assert checks == RequiredChecks(
-            head_sha="abc", failed=("canceled", "deploy", "postgres", "test"), pending=("build",)
+            head_sha="abc", failed=("canceled", "pipeline", "postgres", "test"), pending=("build",)
         )
         assert seen == [
             ("GET", "/projects/g%2Fp/merge_requests/1"),
@@ -1842,3 +1894,45 @@ class TestGitLabRequiredChecks:
             },
         )
         assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc", pending=("pipeline",))
+
+    @pytest.mark.parametrize(
+        ("pipeline_status", "failed", "pending"),
+        [
+            ("failed", ("pipeline",), ()),
+            ("canceled", ("pipeline",), ()),
+            ("running", (), ("pipeline",)),
+            ("pending", (), ("pipeline",)),
+            ("success", (), ()),
+        ],
+    )
+    def test_pipeline_own_status_is_always_consulted(self, monkeypatch, pipeline_status, failed, pending):
+        """Bridges/child pipelines are not in `/jobs`: a failed or running pipeline blocks even with green jobs."""
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/pipelines/9/jobs": [{"name": "lint", "status": "success"}],
+                "/projects/g%2Fp/merge_requests/1": {
+                    "sha": "abc",
+                    "head_pipeline": {"id": 9, "status": pipeline_status},
+                },
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc", failed=failed, pending=pending)
+
+    def test_retried_job_uses_the_latest_run_not_list_order(self, monkeypatch):
+        provider, _ = self._provider(
+            monkeypatch,
+            {
+                "/projects/g%2Fp/pipelines/9/jobs": [
+                    {"id": 3, "name": "test", "status": "success", "finished_at": "2026-01-01T00:05:00Z"},
+                    {"id": 2, "name": "test", "status": "canceled", "finished_at": "2026-01-01T00:00:00Z"},
+                    {"id": 4, "name": "lint", "status": "running", "created_at": "2026-01-01T00:06:00Z"},
+                    {"id": 1, "name": "lint", "status": "failed", "finished_at": "2026-01-01T00:00:00Z"},
+                ],
+                "/projects/g%2Fp/merge_requests/1": {
+                    "sha": "abc",
+                    "head_pipeline": {"id": 9, "status": "success"},
+                },
+            },
+        )
+        assert provider.required_checks("g/p", 1) == RequiredChecks(head_sha="abc", pending=("lint",))
