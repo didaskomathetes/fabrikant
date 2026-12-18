@@ -20,6 +20,7 @@ _DNS_NAME_MAX = 63
 _NAME_HASH_LEN = 10
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
 _RUN_LABEL_PREFIX = "run-"
+_RUN_DISPATCH_LABEL_PREFIX = "dispatch-"
 _RUN_LABEL_HASH_LEN = 16
 _TUPLE_FIELDS = ("cmd", "env_keys", "helper_paths")
 
@@ -82,26 +83,28 @@ def pod_name(session_id: str) -> str:
     return _dns_name(_NAME_PREFIX, session_id)
 
 
-def _dispatch_key(run_id: str, discriminator: str) -> str:
-    """Key of one run dispatch: the run id, plus a discriminator for a resume of the same run."""
-    return f"{run_id}-{discriminator}" if discriminator else run_id
+def _dispatch_key(run_id: str, dispatch_id: str) -> str:
+    """Key of one run dispatch: the run id, plus the dispatch token for a resume of the same run."""
+    return f"{run_id}-{dispatch_id}" if dispatch_id else run_id
 
 
-def job_name(run_id: str, discriminator: str = "") -> str:
-    """DNS-1123 Job name, unique per run dispatch (``discriminator`` separates resumes of one run)."""
-    return _dns_name(_RUN_JOB_PREFIX, _dispatch_key(run_id, discriminator))
+def job_name(run_id: str, dispatch_id: str = "") -> str:
+    """DNS-1123 Job name, unique per run dispatch (``dispatch_id`` separates resumes of one run)."""
+    return _dns_name(_RUN_JOB_PREFIX, _dispatch_key(run_id, dispatch_id))
 
 
-def run_label(run_id: str, discriminator: str = "") -> str:
-    """Label value carrying the run id (and dispatch discriminator); unsafe or overlong ids become a hash."""
-    if not discriminator and _LABEL_VALUE_RE.match(run_id):
-        return run_id
-    if discriminator:
-        suffix = hashlib.sha256(f"{run_id}\0{discriminator}".encode()).hexdigest()[:8]
-        candidate = f"{run_id}-{suffix}"
-        if len(candidate) <= 63 and _LABEL_VALUE_RE.match(candidate):
-            return candidate
-    return (
-        _RUN_LABEL_PREFIX
-        + hashlib.sha256(_dispatch_key(run_id, discriminator).encode()).hexdigest()[:_RUN_LABEL_HASH_LEN]
-    )
+def _label_value(value: str, prefix: str) -> str:
+    """Label-safe value: a valid value as is, otherwise ``prefix`` plus a stable hash."""
+    if _LABEL_VALUE_RE.match(value):
+        return value
+    return prefix + hashlib.sha256(value.encode()).hexdigest()[:_RUN_LABEL_HASH_LEN]
+
+
+def run_label(run_id: str) -> str:
+    """Label value carrying the run id; unsafe or overlong ids become a hash."""
+    return _label_value(run_id, _RUN_LABEL_PREFIX)
+
+
+def dispatch_label(dispatch_id: str) -> str:
+    """Label value carrying the dispatch token of a resume; unsafe or overlong tokens become a hash."""
+    return _label_value(dispatch_id, _RUN_DISPATCH_LABEL_PREFIX)

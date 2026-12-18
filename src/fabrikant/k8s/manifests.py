@@ -28,7 +28,7 @@ from .. import sandbox, token_refresh
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
-from .request import PodRequest, job_name, pod_name, run_label, session_label
+from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label
 from .settings import RUN_JOB_IMAGE_VAR, K8sSettings, SettingsError, check_profile, proxy_address
 
 if TYPE_CHECKING:
@@ -39,6 +39,7 @@ LABEL_INSTALLATION = f"{PREFIX}installation"
 LABEL_COMPONENT = f"{PREFIX}component"  # selected by the NetworkPolicies of the chart
 LABEL_SESSION = f"{PREFIX}session"
 LABEL_RUN_ID = f"{PREFIX}run-id"
+LABEL_RUN_DISPATCH = f"{PREFIX}run-dispatch"
 COMPONENT = "sandbox"
 #: Chat execution pods (ADR 0078 "Chat copilot"): their own NetworkPolicy, only the chat egress proxy.
 CHAT_COMPONENT = "chat-sandbox"
@@ -65,6 +66,17 @@ GH_BIN_DIR = f"{SECRETS_DIR}/bin"
 GH_WRAPPER = f"{GH_BIN_DIR}/gh"
 GH_WRAPPER_SCRIPT = token_refresh.gh_wrapper_script(GH_TOKEN_FILE, GH_BIN_DIR)
 UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
+RUN_JOB_CONTAINER_SECURITY = {
+    "allowPrivilegeEscalation": False,
+    "capabilities": {"drop": ["ALL"]},
+}
+RUN_JOB_POD_SECURITY = {
+    "runAsNonRoot": True,
+    "runAsUser": UNPRIVILEGED_ID,
+    "runAsGroup": UNPRIVILEGED_ID,
+    "fsGroup": UNPRIVILEGED_ID,
+    "seccompProfile": {"type": "RuntimeDefault"},
+}
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
 SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
@@ -220,25 +232,24 @@ def run_command(req: PodRequest) -> list[str]:
     return ["sh", "-c", RUN_SCRIPT, "fabrikant-exec", sandbox.entrypoint_script(), req.ref, *req.cmd]
 
 
-def _dispatch_discriminator(request: RunRequest) -> str:
-    """Per-dispatch discriminator of ``request``: a resume keeps the run id (ADR 0075 §5)."""
-    if not request.resume_id:
-        return ""
-    return f"{request.resume_id}:{request.attempt}"
-
-
 def _env_value(value: str) -> str:
     """Escape ``$`` as ``$$``: the kubelet expands ``$(VAR)`` in literal env values."""
     return value.replace("$", "$$")
 
 
-def run_job_labels(settings: K8sSettings, run_id: str, discriminator: str = "") -> dict[str, str]:
-    """Labels of a run orchestrator Job and its pod template."""
-    return {
+def run_job_labels(settings: K8sSettings, run_id: str, dispatch_id: str = "") -> dict[str, str]:
+    """Labels of a run orchestrator Job and its pod template.
+
+    ``run-id`` always carries the run id (so every Job of one run is selectable by it); a resume's
+    dispatch token goes into its own label."""
+    labels = {
         LABEL_INSTALLATION: settings.installation,
         LABEL_COMPONENT: RUN_JOB_COMPONENT,
-        LABEL_RUN_ID: run_label(run_id, discriminator),
+        LABEL_RUN_ID: run_label(run_id),
     }
+    if dispatch_id:
+        labels[LABEL_RUN_DISPATCH] = dispatch_label(dispatch_id)
+    return labels
 
 
 def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
@@ -271,8 +282,8 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
         SettingsError: ``settings.run_job_image`` is empty."""
     if not settings.run_job_image:
         raise SettingsError(t("k8s.settings.run_job_image_missing", var=RUN_JOB_IMAGE_VAR))
-    discriminator = _dispatch_discriminator(request)
-    labels = run_job_labels(settings, request.run_id, discriminator)
+    dispatch_id = request.dispatch_id
+    labels = run_job_labels(settings, request.run_id, dispatch_id)
     env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": _env_value(request.to_json())}]
     env.extend(
         {"name": ref.name, "valueFrom": {"secretKeyRef": {"name": ref.secret, "key": ref.key}}}
@@ -286,10 +297,12 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
         "args": list(RUN_JOB_ARGS),
         "env": env,
         "resources": _run_job_resources(settings),
+        "securityContext": dict(RUN_JOB_CONTAINER_SECURITY),
     }
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "serviceAccountName": settings.run_job_service_account,
+        "securityContext": dict(RUN_JOB_POD_SECURITY),
         "containers": [container],
     }
     if settings.run_job_image_pull_secrets:
@@ -297,7 +310,7 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": job_name(request.run_id, discriminator), "labels": dict(labels)},
+        "metadata": {"name": job_name(request.run_id, dispatch_id), "labels": dict(labels)},
         "spec": {
             "backoffLimit": 0,
             "ttlSecondsAfterFinished": settings.run_job_ttl_seconds,

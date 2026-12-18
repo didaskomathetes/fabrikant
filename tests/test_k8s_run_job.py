@@ -9,7 +9,7 @@ import pytest
 
 from fabrikant import cli
 from fabrikant.k8s import manifests
-from fabrikant.k8s.request import job_name, run_label
+from fabrikant.k8s.request import dispatch_label, job_name, run_label
 from fabrikant.k8s.settings import (
     RUN_JOB_SECRET_ENV_VAR,
     K8sSettings,
@@ -93,7 +93,18 @@ def test_manifest_has_references_not_secret_values_and_one_retry():
     spec = manifest["spec"]["template"]["spec"]
     assert spec["serviceAccountName"] == "fabrikant-orchestrator"
     assert spec["restartPolicy"] == "Never"
+    assert spec["securityContext"] == {
+        "runAsNonRoot": True,
+        "runAsUser": 10001,
+        "runAsGroup": 10001,
+        "fsGroup": 10001,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
     container = spec["containers"][0]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
     assert container["image"] == "ghcr.io/didaskomathetes/fabrikant@sha256:abc"
     assert container["command"] == ["fabrikant"]
     assert container["args"] == ["run-job"]
@@ -147,20 +158,31 @@ def test_run_ids_become_safe_labels_and_dns_names():
     assert job_name("My Run/1") == "fabrikant-run-my-run-1-e30f353067"
     assert job_name("!!!").startswith("fabrikant-run-")
     assert len(job_name("a" * 100)) <= 63
-    assert run_label("r1", "r1:0") != run_label("r1")
-    assert job_name("r1", "r1:0") != job_name("r1")
+    assert dispatch_label("d1") == "d1"
+    assert dispatch_label("!" * 64).startswith("dispatch-")
+    assert len(dispatch_label("!" * 64)) <= 63
+    assert job_name("r1", "d1") != job_name("r1")
+    assert run_label("r1") == "r1"
 
 
-def test_resume_job_does_not_collide_with_the_original_job():
+def test_resume_job_does_not_collide_with_the_original_job_or_another_resume():
     original = _request(run_id="2026-12-18-l")
-    resumed = _request(run_id="2026-12-18-l", resume_id="2026-12-18-l")
+    first_resume = _request(run_id="2026-12-18-l", resume_id="2026-12-18-l", dispatch_id="d1")
+    second_resume = _request(run_id="2026-12-18-l", resume_id="2026-12-18-l", dispatch_id="d2")
     first = manifests.run_job(_settings(), original)
-    again = manifests.run_job(_settings(), resumed)
-    assert first["metadata"]["name"] != again["metadata"]["name"]
-    assert first["metadata"]["labels"][manifests.LABEL_RUN_ID] != again["metadata"]["labels"][manifests.LABEL_RUN_ID]
-    assert again["metadata"]["labels"][manifests.LABEL_RUN_ID].startswith("2026-12-18-l-")
+    again = manifests.run_job(_settings(), first_resume)
+    twice = manifests.run_job(_settings(), second_resume)
+    assert len({first["metadata"]["name"], again["metadata"]["name"], twice["metadata"]["name"]}) == 3
+    # Every Job of the run stays selectable by run id; the dispatch token has its own label.
+    assert first["metadata"]["labels"][manifests.LABEL_RUN_ID] == "2026-12-18-l"
+    assert again["metadata"]["labels"][manifests.LABEL_RUN_ID] == "2026-12-18-l"
+    assert twice["metadata"]["labels"][manifests.LABEL_RUN_ID] == "2026-12-18-l"
+    assert manifests.LABEL_RUN_DISPATCH not in first["metadata"]["labels"]
+    assert again["metadata"]["labels"][manifests.LABEL_RUN_DISPATCH] == "d1"
+    assert twice["metadata"]["labels"][manifests.LABEL_RUN_DISPATCH] == "d2"
     assert first["spec"]["template"]["metadata"]["labels"] == first["metadata"]["labels"]
     assert again["spec"]["template"]["metadata"]["labels"] == again["metadata"]["labels"]
+    assert twice["spec"]["template"]["metadata"]["labels"] == twice["metadata"]["labels"]
 
 
 def test_settings_read_and_validate_run_job_configuration():

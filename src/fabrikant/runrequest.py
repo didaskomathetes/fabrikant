@@ -11,6 +11,7 @@ launcher serializes every request through :meth:`RunRequest.to_json` /
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,6 +34,7 @@ _FIELDS = (
     "note",
     "actor",
     "resume_id",
+    "dispatch_id",
     "chain_key",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
@@ -54,6 +56,7 @@ class RunRequest:
     note: str = ""
     actor: str | None = None
     resume_id: str | None = None
+    dispatch_id: str = ""  # unique token of one dispatch; a resume without one gets a fresh UUID
     chain_key: str = ""
 
     def __post_init__(self) -> None:
@@ -66,13 +69,15 @@ class RunRequest:
             raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
         if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
             raise ValueError(t("runrequest.invalid_field", field="attempt"))
-        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key"):
+        for name in ("retry_of", "replay_of", "spec_snapshot", "note", "chain_key", "dispatch_id"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
         for name in ("actor", "resume_id"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
+        if self.resume_id and not self.dispatch_id:
+            object.__setattr__(self, "dispatch_id", uuid.uuid4().hex)
         object.__setattr__(self, "initial_vars", dict(variables))
 
     def to_dict(self) -> dict[str, Any]:
@@ -91,6 +96,7 @@ class RunRequest:
             "note": self.note,
             "actor": self.actor,
             "resume_id": self.resume_id,
+            "dispatch_id": self.dispatch_id,
             "chain_key": self.chain_key,
         }
 
@@ -129,5 +135,6 @@ class RunRequest:
             note=data.get("note", ""),
             actor=data.get("actor"),
             resume_id=data.get("resume_id"),
+            dispatch_id=data.get("dispatch_id", ""),
             chain_key=data.get("chain_key", ""),
         )
