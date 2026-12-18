@@ -7,6 +7,7 @@ import contextlib
 import getpass
 import json
 import os
+import signal
 import sys
 import time
 import traceback
@@ -64,7 +65,7 @@ from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
 from .runrequest import RUN_REQUEST_ENV, RunRequest
 from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
-from .runstore import STORE, PreconditionError
+from .runstore import STORE, PreconditionError, RunStoreError
 from .server import serve
 from .specs import collect_projects, identity_warnings, load_projects
 
@@ -311,6 +312,34 @@ def cmd_run(args):
     if rec["status"] == "needs_approval":
         print(_approval_detail(rec.get("approval") or {}))
     sys.exit(0 if rec["status"] == "pass" else 1)
+
+
+def cmd_dispatch(_args):
+    """Standalone dispatcher: claim queued runs from the store and start them (no HTTP, no listening port)."""
+    from .dispatch import Dispatcher
+
+    try:
+        dispatcher = Dispatcher()
+    except (ValueError, RunStoreError) as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    previous = {}
+
+    def _stop(_signum, _frame):
+        dispatcher.request_stop()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):  # not the main thread: no signal handlers
+            previous[sig] = signal.signal(sig, _stop)
+    try:
+        dispatcher.run_forever()
+    except RunStoreError as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    finally:
+        dispatcher.stop()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def cmd_run_job(_args):
@@ -1090,6 +1119,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_run)
 
     sub.add_parser("run-job", help=t("cli.help.run_job")).set_defaults(func=cmd_run_job)
+
+    sub.add_parser("dispatch", help=t("cli.help.dispatch")).set_defaults(func=cmd_dispatch)
 
     p = sub.add_parser("replay", help=t("cli.help.replay"))
     p.add_argument("run_id")
