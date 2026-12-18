@@ -548,6 +548,17 @@ def cmd_mcp(args):
     mcp_server.serve_stdio(options)
 
 
+def cmd_memory_gateway(args):
+    """Run the memory gateway service (ADR 0095, #632): MCP over streamable HTTP, reads forwarded to the server."""
+    from .memory import gateway_service
+
+    try:
+        gateway_service.serve()
+    except (ValueError, OSError) as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+
+
 def _record_decision_result(project: str, run_id: str, approve: bool, note: str = "") -> tuple[str, bool]:
     """Like :func:`_record_decision`, also returning whether this call recorded a decision."""
     run = get_run(run_id, project)
@@ -1138,6 +1149,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-approvals", action="store_true", help=t("cli.help.mcp_allow_approvals"))
     p.add_argument("--allow-spec-write", action="store_true", help=t("cli.help.mcp_allow_spec_write"))
     p.set_defaults(func=cmd_mcp)
+
+    p = sub.add_parser("memory-gateway", help=t("cli.help.memory_gateway"))
+    mg = p.add_subparsers(dest="memory_gateway_cmd", required=True)
+    mg.add_parser("serve", help=t("cli.help.memory_gateway_serve")).set_defaults(func=cmd_memory_gateway)
 
     p = sub.add_parser("requests", help=t("cli.help.requests"))
     p.add_argument("action", choices=["list", "show", "approve", "reject", "answer"])

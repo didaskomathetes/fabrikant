@@ -381,16 +381,22 @@ def test_a_session_token_needs_a_gateway_and_the_loops_consent(project, monkeypa
     monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
     with gateway.loop_policy({"access": {"memory-read": "forbidden"}}), gateway.session(RUN) as token:
         assert token == ""
-    with gateway.loop_policy({"steps": []}), gateway.session(RUN) as token:
-        assert gateway.current_run_token() == token and run_memory_store().token_run(token) == RUN
+    with gateway.loop_policy({"steps": []}), gateway.session(RUN) as session_id:
+        token = gateway.current_run_token()
+        assert session_id.startswith(gateway.SESSION_PREFIX) and gateway.current_session_id() == session_id
+        assert token != session_id and token.startswith("fbk_run_") and run_memory_store().token_run(token) == RUN
+    assert gateway.current_session_id() == "" and gateway.current_run_token() == ""
     assert run_memory_store().token_run(token) is None
 
 
 def test_a_session_revokes_its_token_when_the_session_raises(project, monkeypatch):
     monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
-    with pytest.raises(RuntimeError), gateway.session(RUN) as token:
+    with pytest.raises(RuntimeError), gateway.session(RUN) as session_id:
+        token = gateway.current_run_token()
+        assert session_id.startswith(gateway.SESSION_PREFIX) and gateway.current_session_id() == session_id
         assert run_memory_store().token_run(token) == RUN
         raise RuntimeError("boom")
+    assert gateway.current_session_id() == "" and gateway.current_run_token() == ""
     assert run_memory_store().token_run(token) is None
     with run_memory_store()._sql.read_tx() as conn:
         assert conn.execute(select(run_memory_tokens)).first() is None
@@ -404,7 +410,7 @@ def test_a_session_survives_token_store_failures(project, monkeypatch):
             raise RuntimeError("database gone")
 
     with gateway.session(RUN, store=_Down()) as token:  # type: ignore[arg-type]
-        assert token == "" and gateway.current_run_token() == ""
+        assert token == "" and gateway.current_session_id() == "" and gateway.current_run_token() == ""
 
     class _NoRevoke:
         def mint_token(self, run_id: str) -> str:
@@ -417,7 +423,8 @@ def test_a_session_survives_token_store_failures(project, monkeypatch):
             return 0
 
     with gateway.session(RUN, store=_NoRevoke()) as token:  # type: ignore[arg-type]
-        assert token == "fbk_run_test"
+        assert token.startswith(gateway.SESSION_PREFIX) and gateway.current_run_token() == "fbk_run_test"
+    assert gateway.current_session_id() == "" and gateway.current_run_token() == ""
 
 
 # --------------------------------------------------------------------------- f. agent step and engine
