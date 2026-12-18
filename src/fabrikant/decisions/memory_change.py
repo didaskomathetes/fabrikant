@@ -300,7 +300,7 @@ class MemoryChange(Kind):
         current = MemoryStore.lock_current(conn, s["memory_id"])
         if reason := _moved(s, current):
             raise SubjectStale(reason)
-        assert current is not None  # _moved says why otherwise
+        assert current is not None  # _moved says why otherwise  # nosec B101 # internal invariant, not input validation
         if s["op"] == OP_EXPIRE:
             MemoryStore.expire(conn, current.id, at=now, by=decider, request_id=req.id)
             return t("memory_change.expired", id=s["memory_id"], version=current.version)

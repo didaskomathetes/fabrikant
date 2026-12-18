@@ -959,7 +959,7 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108 # tmpfs in the agent container, not the host /tmp
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",

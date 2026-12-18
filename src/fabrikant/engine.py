@@ -1348,7 +1348,7 @@ def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None
     return [_t("engine.config_changed_scope_run_follows", held_scope=held_scope, current=current)]
 
 
-def run_loop(
+def run_loop(  # nosec B107 # empty default: no lease token, not a password
     project_name: str,
     loop_name: str,
     trigger: str = "manual",

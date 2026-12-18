@@ -130,7 +130,7 @@ def server_url() -> str:
     raw = (
         os.environ.get(SERVER_URL_VAR, "").strip()
         or os.environ.get("FABRIKANT_URL", "").strip()
-        or f"http://127.0.0.1:{config.DEFAULT_PORT}"
+        or f"http://127.0.0.1:{config.DEFAULT_PORT}"  # NOSONAR # loopback default server URL
     )
     parts = urlsplit(raw)
     if parts.scheme not in ("http", "https") or not parts.hostname or any(c in raw for c in '"%\\ \n'):
@@ -345,7 +345,7 @@ class GatewayService:
             return jsonrpc_error(404, INVALID_REQUEST, t("memory_gateway.unknown_tool", known=", ".join(sorted(TOOLS))))
         sid = self._session_id(headers)
         session = self.resolve(sid)
-        assert session is not None  # checked in _mcp_refusal
+        assert session is not None  # checked in _mcp_refusal  # nosec B101 # internal invariant, not input validation
         for name in called:
             if name in TOOLS:  # only known names reach the log, never request-provided junk
                 log.info("memory gateway tool %s", name)

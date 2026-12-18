@@ -498,8 +498,8 @@ if [ "$task_status" != "SUCCESS" ]; then
 fi
 
 # PR mode (advisory, CLI): report instead of gate. The report queries the native PR analysis
-# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — Sonar
-# discards external findings for files it does not index (scripts/, Dockerfiles, workflows).
+# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — the only
+# source for the tools Sonar has no analyzer for (shell, GitHub Actions; issue #756).
 if [ -n "$CLI_PR" ]; then
   git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE failed — using the local state"
   # Flags from the scan's own state (never inferred by the report from files/log text):

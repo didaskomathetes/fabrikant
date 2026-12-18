@@ -927,7 +927,7 @@ def cmd_token(args):
     """token create|list|revoke — per-user API tokens of the hosted MCP endpoint (ADR 0064). The local CLI is an
     admin (shell access to the store): it manages every user's tokens."""
     try:
-        if args.token_cmd == "create":
+        if args.token_cmd == "create":  # nosec B105 # subcommand name, not a password
             created = api_tokens.create(
                 args.user, name=args.name or "", expires_days=args.expires_days, created_by=_cli_actor()
             )
@@ -935,7 +935,7 @@ def cmd_token(args):
             # intentional: the new secret is printed once; only its hash is stored
             print(created.secret)
             print(t("cli.token_shown_once"), file=sys.stderr)
-        elif args.token_cmd == "list":
+        elif args.token_cmd == "list":  # nosec B105 # subcommand name, not a password
             _print_tokens(api_tokens.list_tokens(args.user))
         else:
             token = api_tokens.revoke(args.id, revoked_by=_cli_actor())
