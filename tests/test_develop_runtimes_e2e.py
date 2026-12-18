@@ -45,6 +45,8 @@ class _GitHub:
     merged: list[dict] = field(default_factory=list)
 
     def api(self, method, url, token, payload=None, accept=None):
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"pullRequest": {}}}}
         if method == "GET" and "/pulls?head=" in url:
             return []
         if method == "GET" and "/compare/" in url:

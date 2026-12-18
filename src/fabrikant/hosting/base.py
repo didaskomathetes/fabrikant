@@ -263,12 +263,20 @@ class RequiredChecks:
     ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on the head
     yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a required
     check that has not started yet is in ``missing`` (when the host can list the required contexts; a host that
-    cannot reports neither, as before)."""
+    cannot reports neither, as before).
+
+    Optional structured merge signals of the same head (empty/``None`` when the host does not report them):
+    ``review_decision`` is the host's review verdict (GitHub: ``APPROVED``, ``CHANGES_REQUESTED``,
+    ``REVIEW_REQUIRED``); ``unresolved_threads`` is the count of unresolved review threads (``None``: not reported);
+    ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved."""
 
     head_sha: str
     failed: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
+    review_decision: str = ""
+    unresolved_threads: int | None = None
+    requires_conversation_resolution: bool = False
 
 
 @dataclass
@@ -508,10 +516,11 @@ class Provider(ABC):
         raise HostingNotSupported(f"{self.name}: enqueue_pr")
 
     def required_checks(self, ref: str, number: int) -> RequiredChecks:
-        """The state of the checks pull request ``number`` must pass on its current head before it merges.
+        """The required checks and optional merge signals of pull request ``number``'s current head.
 
-        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on the host's merge
-        answer)."""
+        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on what the host
+        reports in the PR itself, e.g. ``mergeable_state``). A host that can read checks but reports no review
+        signals leaves the review fields of :class:`RequiredChecks` at their defaults (unknown)."""
         raise HostingNotSupported(f"{self.name}: required_checks")
 
     @abstractmethod
