@@ -1,8 +1,7 @@
-"""The shared ``gh`` wrapper: baked real ``gh``, PATH stripping at every position, recursion guard."""
+"""The shared ``gh`` wrapper: runtime PATH resolution, stripping bin_dir at every position, recursion guard."""
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -22,7 +21,7 @@ def _run(wrapper: Path, path: str, out: Path, **extra: str) -> subprocess.Comple
     return subprocess.run([str(wrapper)], env=env, text=True, capture_output=True, timeout=5, check=False)
 
 
-def test_prepended_venv_path_runs_the_baked_fake_gh_once_with_the_token(tmp_path):
+def test_prepended_venv_path_runs_the_runtime_resolved_fake_gh_once_with_the_token(tmp_path):
     """A directory before bin_dir in PATH (uv run's .venv/bin) does not make the wrapper loop."""
     venv = tmp_path / "venv" / "bin"
     venv.mkdir(parents=True)
@@ -32,10 +31,8 @@ def test_prepended_venv_path_runs_the_baked_fake_gh_once_with_the_token(tmp_path
     fake = _fake_gh(real)
     token = tmp_path / "token"
     token.write_text("tok-1")
-    script = token_refresh.gh_wrapper_script(
-        str(token), str(bin_dir), path=f"{venv}:{bin_dir}:{real}:{os.environ['PATH']}"
-    )
-    assert str(fake) in script  # the absolute real gh is rendered into the wrapper
+    script = token_refresh.gh_wrapper_script(str(token), str(bin_dir))
+    assert str(fake) not in script  # resolved inside the sandbox at runtime, never baked from the host
     wrapper = bin_dir / "gh"
     wrapper.write_text(script)
     wrapper.chmod(0o755)
@@ -55,7 +52,7 @@ def test_bin_dir_twice_and_missing_token_file_preserves_the_process_env(tmp_path
     _fake_gh(real)
     token = tmp_path / "token"  # does not exist yet: GH_TOKEN/GITHUB_TOKEN stay untouched
     wrapper = bin_dir / "gh"
-    wrapper.write_text(token_refresh.gh_wrapper_script(str(token), str(bin_dir), path=f"{bin_dir}:{real}:{bin_dir}"))
+    wrapper.write_text(token_refresh.gh_wrapper_script(str(token), str(bin_dir)))
     wrapper.chmod(0o755)
     out = tmp_path / "out"
     result = _run(wrapper, f"{bin_dir}:{real}:{bin_dir}", out)
@@ -69,7 +66,7 @@ def test_no_real_gh_anywhere_exits_nonzero_with_a_clear_message(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     wrapper = bin_dir / "gh"
-    wrapper.write_text(token_refresh.gh_wrapper_script(str(tmp_path / "token"), str(bin_dir), path=str(bin_dir)))
+    wrapper.write_text(token_refresh.gh_wrapper_script(str(tmp_path / "token"), str(bin_dir)))
     wrapper.chmod(0o755)
     result = _run(wrapper, str(bin_dir), tmp_path / "out")
     assert result.returncode == 127
@@ -82,7 +79,7 @@ def test_recursion_guard_marker_exits_127_without_running_gh(tmp_path):
     real = tmp_path / "real"
     _fake_gh(real)
     wrapper = bin_dir / "gh"
-    wrapper.write_text(token_refresh.gh_wrapper_script(str(tmp_path / "token"), str(bin_dir), path=str(real)))
+    wrapper.write_text(token_refresh.gh_wrapper_script(str(tmp_path / "token"), str(bin_dir)))
     wrapper.chmod(0o755)
     out = tmp_path / "out"
     result = _run(wrapper, str(real), out, **{token_refresh._GH_WRAPPER_GUARD: "1"})
@@ -91,13 +88,56 @@ def test_recursion_guard_marker_exits_127_without_running_gh(tmp_path):
     assert not out.exists()
 
 
-def test_resolve_real_gh_skips_bin_dir_and_ignores_invalid_paths(tmp_path):
+def test_empty_path_entries_are_preserved(tmp_path):
+    """Leading and trailing empty PATH entries (the current directory) survive the bin_dir strip."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "gh").write_text("#!/bin/sh\n")
-    (bin_dir / "gh").chmod(0o755)
-    assert token_refresh._resolve_real_gh(str(bin_dir), f"{bin_dir}::") is None
-    assert token_refresh._resolve_real_gh(str(bin_dir), f"{bin_dir}/:") is None
     real = tmp_path / "real"
     _fake_gh(real)
-    assert token_refresh._resolve_real_gh(str(bin_dir), f"{bin_dir}:{real}") == str(real / "gh")
+    token = tmp_path / "token"
+    token.write_text("tok-1")
+    wrapper = bin_dir / "gh"
+    wrapper.write_text(token_refresh.gh_wrapper_script(str(token), str(bin_dir)))
+    wrapper.chmod(0o755)
+    out = tmp_path / "out"
+    result = _run(wrapper, f":{bin_dir}:{real}:", out)
+    assert result.returncode == 0, result.stderr
+    assert out.read_text().strip().split("|")[2] == f":{real}:"
+
+
+def test_glob_characters_in_path_entries_are_not_expanded(tmp_path):
+    """The PATH rebuild disables pathname expansion, so glob entries stay literal."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real = tmp_path / "real"
+    _fake_gh(real)
+    (tmp_path / "glob*").mkdir()
+    (tmp_path / "globX").mkdir()
+    token = tmp_path / "token"
+    token.write_text("tok-1")
+    wrapper = bin_dir / "gh"
+    wrapper.write_text(token_refresh.gh_wrapper_script(str(token), str(bin_dir)))
+    wrapper.chmod(0o755)
+    out = tmp_path / "out"
+    result = _run(wrapper, f"{bin_dir}:{real}:{tmp_path}/glob*", out)
+    assert result.returncode == 0, result.stderr
+    entries = out.read_text().strip().split("|")[2].split(":")
+    assert entries == [str(real), f"{tmp_path}/glob*"]
+
+
+def test_wrapper_keeps_noglob_enabled_when_invoked_with_dash_f(tmp_path):
+    """The wrapper restores the caller's noglob state instead of enabling pathname expansion."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real = tmp_path / "real"
+    _fake_gh(real)
+    token = tmp_path / "token"
+    token.write_text("tok-1")
+    wrapper = bin_dir / "gh"
+    wrapper.write_text(token_refresh.gh_wrapper_script(str(token), str(bin_dir)))
+    wrapper.chmod(0o755)
+    out = tmp_path / "out"
+    env = {"PATH": f"{bin_dir}:{real}", "GH_OUT": str(out), "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}
+    result = subprocess.run(["/bin/sh", "-f", str(wrapper)], env=env, text=True, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert out.read_text().startswith("tok-1|tok-1|")

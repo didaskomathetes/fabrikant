@@ -24,7 +24,7 @@ import os
 import re
 from typing import TYPE_CHECKING, Any
 
-from .. import sandbox, token_refresh
+from .. import sandbox
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
@@ -64,7 +64,6 @@ ENV_FILE = f"{SECRETS_DIR}/env"
 GH_TOKEN_FILE = f"{SECRETS_DIR}/gh-token"  # nosec B105 - a path, not a secret
 GH_BIN_DIR = f"{SECRETS_DIR}/bin"
 GH_WRAPPER = f"{GH_BIN_DIR}/gh"
-GH_WRAPPER_SCRIPT = token_refresh.gh_wrapper_script(GH_TOKEN_FILE, GH_BIN_DIR)
 UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
 RUN_JOB_CONTAINER_SECURITY = {
     "allowPrivilegeEscalation": False,

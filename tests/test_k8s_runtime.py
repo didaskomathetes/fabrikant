@@ -1184,7 +1184,10 @@ def test_the_thread_picks_up_a_rotation_and_survives_failed_refreshes(tmp_path, 
     ref = _refresher(pod, path, interval=0.01)
     ref.start()
     try:
-        assert pod.uploads[0] == (client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())
+        assert pod.uploads[0] == (
+            client._STORE_WRAPPER,
+            token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR).encode(),
+        )
         pod.uploaded.clear()
         pod.fail = 1
         path.write_text(f"{KEY}=tok-2\n")
@@ -1234,7 +1237,7 @@ def test_the_wrapper_reads_the_rotated_token_per_call(tmp_path):
     (real / "gh").chmod(0o755)
     bin_dir = tmp_path / "secrets" / "bin"
     bin_dir.mkdir(parents=True)
-    script = token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR, real_gh=str(real / "gh"))
+    script = token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR)
     (bin_dir / "gh").write_text(_pod_paths(script, tmp_path))
     (bin_dir / "gh").chmod(0o700)
     token = tmp_path / "secrets" / "gh-token"
@@ -1297,7 +1300,10 @@ def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, 
         assert pod.uploaded.wait(5)
     finally:
         ref.stop()
-    assert pod.uploads[0] == (client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())
+    assert pod.uploads[0] == (
+        client._STORE_WRAPPER,
+        token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR).encode(),
+    )
     assert pod.tokens() == [b"tok-1"]
     assert "exec failed" in capsys.readouterr().err
 
@@ -1310,7 +1316,12 @@ def test_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, ca
     ref = _refresher(pod, path, interval=0.01)
     ref.start()
     try:
-        assert pod.uploads == [(client._STORE_WRAPPER, manifests.GH_WRAPPER_SCRIPT.encode())]
+        assert pod.uploads == [
+            (
+                client._STORE_WRAPPER,
+                token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR).encode(),
+            )
+        ]
         assert "UnicodeDecodeError" in capsys.readouterr().err
         pod.uploaded.clear()
         path.write_text(f"{KEY}=tok-2\n")

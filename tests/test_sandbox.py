@@ -1162,9 +1162,7 @@ def test_docker_gh_wrapper_reads_the_rotated_token_per_call(tmp_path):
     bin_dir = gh_dir / "bin"
     bin_dir.mkdir(parents=True)
     wrapper = bin_dir / "gh"
-    script = token_refresh.gh_wrapper_script(
-        sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR, real_gh=str(real / "gh")
-    )
+    script = token_refresh.gh_wrapper_script(sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR)
     wrapper.write_text(script.replace(sandbox.DOCKER_GH_DIR, str(gh_dir)))
     wrapper.chmod(0o755)
     env = {"PATH": f"{bin_dir}:{real}:{os.environ['PATH']}", "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}
@@ -1200,7 +1198,10 @@ def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monk
     runtime = docker.DockerRuntime(refresh_interval=0.01)
     argv = runtime.command(_cfg(proxy_url=""), "sid", ["gh", "api", "user"], ex, env)
     gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
-    assert (gh_dir / "bin" / "gh").is_file() and (gh_dir / "token").read_text() == "tok-1"
+    assert (gh_dir / "token").read_text() == "tok-1"
+    assert (gh_dir / "bin" / "gh").read_text() == token_refresh.gh_wrapper_script(
+        sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR
+    )
     assert f"{gh_dir}:{sandbox.DOCKER_GH_DIR}:ro" in argv
     assert "rev" not in (gh_dir / "token").read_text()
     source.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-2\nGITHUB_REVIEWER_TOKEN=rev\n")
