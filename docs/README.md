@@ -70,6 +70,7 @@ Architecture decisions are recorded in the [ADRs](adr/README.md).
 | Page | What you'll find |
 |---|---|
 | [Development](development.md) | Dev setup, tests, lint gate. |
+| [Operator agent](operator-agent.md) | Playbook for driving fabrikant's own pipeline: feeding loops, watching runs, conflicts, merges, redeploys, handover (not worker context). |
 | [Step plugins](plugins.md) | Installing fabrikant (pip/Docker), `fabrikant init`, writing step plugins (ADR 0069). |
 | [CI](ci.md) | The GitHub CI workflow (`test`, `postgres`, `sandbox`, `kubernetes`, `gitlab`, `browser`, `package`, `classifier` jobs; `release.yml` for tags), secrets handling, artifact-leak rules. |
 | [Releasing](releasing.md) | Release process: tag-driven PyPI + GHCR publish (ADR 0069). |
