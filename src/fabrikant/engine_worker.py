@@ -450,6 +450,16 @@ def start_run(
             actor=actor,
         )
 
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record.
+        run_id = run_id or f"{config.now_id()}-{lname}"
+        if persist:
+            _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        _run_callback(on_claimed, name, lname)
+        if done is not None:
+            done.set()
+        return True
+
     # Resolve the launcher before mutating `_queued_triggers`: an unknown
     # substrate (FABRIKANT_LAUNCHER) raises without permanently suppressing the trigger.
     launcher = _eng()._get_launcher()
@@ -609,11 +619,22 @@ def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) ->
 
 
 def _write_queued_record(
-    name: str, lname: str, run_id: str, trigger: str, note: str, initial_vars: dict | None, actor: str | None = None
+    name: str,
+    lname: str,
+    run_id: str,
+    trigger: str,
+    note: str,
+    initial_vars: dict | None,
+    actor: str | None = None,
+    *,
+    attempt: int = 0,
+    retry_of: str = "",
+    replay_of: str = "",
+    chain_key: str = "",
 ):
     """Placeholder record (status `queued`): the UI shows the waiting state, and a
     server restart resumes the run (requeue_queued_runs). run_loop
-    overwrites it at start."""
+    overwrites it at start; in dispatcher mode `fabrikant dispatch` claims it."""
     record: dict[str, Any] = {
         "id": run_id,
         "project": name,
@@ -630,6 +651,14 @@ def _write_queued_record(
         "approved_by": None,
         "rejected_by": None,
     }
+    if attempt:
+        record["attempt"] = attempt
+    if retry_of:
+        record["retry_of"] = retry_of
+    if replay_of:
+        record["replay_of"] = replay_of
+    if chain_key:
+        record["trigger_key"] = chain_key
     # New: file missing; requeue after restart: an existing queued placeholder is overwritten.
     STORE.write(name, run_id, record, allow_missing=True)
 
@@ -667,6 +696,10 @@ def _start_priority_run(
     actor: str | None = None,
 ) -> bool:
     """Priority path of `start_run`: blocking claim, queued record only when busy (ADR 0015)."""
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: always enqueue; `fabrikant dispatch` claims and executes the run.
+        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        return True
     queued = False
 
     def work(held: RunClaim) -> None:
@@ -828,6 +861,9 @@ def requeue_queued_runs() -> list[str]:
     Manual records go through the priority path (paused allowed, disabled blocks);
     scheduler-trigger records through the trigger path (pool/system lane, paused
     or disabled discards) — the record keeps its id and queued variables."""
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: queued records are already the queue; the dispatcher claims them itself.
+        return []
     started = []
     for run in list_runs(limit=None):
         if run.get("status") != "queued":

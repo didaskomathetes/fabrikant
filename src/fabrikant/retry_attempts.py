@@ -237,6 +237,28 @@ class _Attempt:
         _rc().record_run_end(c.project, record)
         return True
 
+    def enqueue(self) -> None:
+        """Dispatcher mode: prepare the attempt and enqueue it as a `queued` run record for `fabrikant dispatch`."""
+        initial_vars = self._prepare()
+        if initial_vars is None:
+            return
+        from .engine import _write_queued_record
+
+        c = self.chain
+        trigger = _trigger_for_key(c.trigger_key, initial_vars, per_update=self._per_update())
+        _write_queued_record(
+            c.project,
+            c.loop,
+            self.run_id,
+            trigger,
+            "",
+            initial_vars,
+            self.actor,
+            attempt=self.attempt,
+            retry_of=c.last_run_id,
+            chain_key=c.trigger_key,
+        )
+
     def run(self) -> None:
         """Scheduled attempt (worker pool): prepare, claim the run slot
         non-blockingly, execute the loop."""
@@ -263,6 +285,9 @@ class _Attempt:
 
 
 def _submit(attempt: _Attempt) -> None:
+    if config.execution_is_dispatcher():
+        attempt.enqueue()
+        return
     from .engine import _get_launcher  # local: engine imports this module
 
     _get_launcher().submit(attempt.run)
@@ -271,6 +296,9 @@ def _submit(attempt: _Attempt) -> None:
 def _spawn_manual(attempt: _Attempt) -> None:
     """Start a manual attempt with priority: immediately, or it waits for the
     slot (like manual runs, ADR 0015). RuntimeError if the thread does not start."""
+    if config.execution_is_dispatcher():
+        attempt.enqueue()
+        return
     from .engine import spawn_priority_worker  # local: engine imports this module
 
     c = attempt.chain

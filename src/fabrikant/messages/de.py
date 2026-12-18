@@ -968,6 +968,7 @@ MESSAGES: dict[str, str] = {
     "server.sandbox_runtime_problem": "[fabrikant] Sandbox-Runtime {name}: {problem}",
     "launcher.registry.unknown_substrate": "run-launcher: unbekanntes Substrat '{name}' (verfügbar: {available})",
     "config.dispatch_poll_interval_invalid": "Ungültig: {env}={value!r} (positive endliche Sekundenzahl erwartet)",
+    "config.execution_invalid": "Ungültig: {env}={value!r} (`inprocess` oder `dispatcher` erwartet)",
     "dispatch.book_failure_failed": "Dispatcher: Fehler von {run_id} konnte nicht gebucht werden: {error}",
     "dispatch.run_failed_no_record": "Dispatcher: Run {run_id} fehlgeschlagen ohne Fehlereintrag",
     "dispatch.run_outcome_missing": "Dispatcher: Run {run_id} lieferte kein Ergebnis",
