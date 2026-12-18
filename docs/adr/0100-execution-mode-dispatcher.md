@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+**Amends:** ADR 0099 (decision 2 / Consequences: in `dispatcher` mode the dispatcher, not the server's resume worker, executes approved resumes; amendment proposed, pending the maintainer's decision)
+
 ## Context
 
 ADR 0075 separates the server (UI, API, scheduler, approvals) from the dispatcher that claims queued runs
@@ -18,7 +20,8 @@ Add `FABRIKANT_EXECUTION` with two values:
    dispatch` claims and executes them. Every server start path funnels into that single enqueue path:
    manual/priority runs, trigger runs, approved resumes (marked `approval_queued` on their existing
    `needs_approval` record) and retry attempts. The server starts no worker threads, resolves no launcher and
-   does not requeue queued records on startup (they are already the dispatcher's queue).
+   does not requeue queued records on startup (they are already the dispatcher's queue). In this mode the
+   dispatcher executes approved resumes in place of the server's resume worker (amends ADR 0099 decision 2).
 3. The dispatcher handles queued records and approved resumes through the same claim/lease/run-request path.
    A disabled loop's queued resume revokes the queued approval without consuming the run; a manual retry keeps
    manual priority semantics (runs while paused) even when its trigger names the original event.

@@ -523,6 +523,8 @@ def _init_record(
         record.setdefault("rejected_by", None)
         record["status"] = "running"
         record["resumed"] = True
+        # The queued-approval marker belonged to this resume only; `approved_by` stays as audit.
+        record.pop("approval_queued", None)
         start_i = _resume_point(record["steps"])
         if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps

@@ -593,12 +593,7 @@ def _claim_trigger_run_checked(
     if not _is_once_trigger(trigger):
         return claim, None
     try:
-        # `queued` placeholders do not count: our own persisted record carries this
-        # trigger, and a still-queued copy has claimed nothing (the claim above and
-        # the in-memory queue dedup serialize the copies). A started/finished record
-        # counts as before.
-        seen_statuses = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
-        seen = trigger in _eng().loop_run_triggers(name, lname, statuses=seen_statuses)
+        seen = _once_trigger_already_ran(name, lname, trigger)
     except BaseException:
         claim.release()
         raise
@@ -606,6 +601,18 @@ def _claim_trigger_run_checked(
         claim.release()
         return None, _t("engine.trigger_already_ran")
     return claim, None
+
+
+def _once_trigger_already_ran(name: str, lname: str, trigger: str) -> bool:
+    """Execution-time dedup of a once trigger (checked while holding the run claim).
+
+    ``queued`` placeholders do not count: our own persisted record carries this trigger,
+    and a still-queued copy has claimed nothing (the claim and the in-memory queue dedup
+    serialize the copies). A started/finished record counts."""
+    if not _is_once_trigger(trigger):
+        return False
+    seen_statuses = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
+    return trigger in _eng().loop_run_triggers(name, lname, statuses=seen_statuses)
 
 
 def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) -> None:

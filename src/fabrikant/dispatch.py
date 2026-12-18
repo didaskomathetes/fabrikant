@@ -15,8 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, run_lease, runs
-from .engine_worker import _is_trigger_origin, _start_block_reason
+from . import config, retry_attempts, run_lease, runs
+from .engine_worker import _is_trigger_origin, _once_trigger_already_ran, _start_block_reason
 from .failures import Failure, classify_exception
 from .gitops import LeaseHeldError
 from .i18n import t
@@ -114,6 +114,9 @@ class Dispatcher:
         expected = RunStatus.NEEDS_APPROVAL if self._is_approved_resume(record) else RunStatus.QUEUED
         claimed = dict(record)
         claimed["status"] = RunStatus.RUNNING.value
+        if expected is RunStatus.NEEDS_APPROVAL:
+            # The queued marker belongs to the claim only; `approved_by` stays as audit.
+            claimed.pop("approval_queued", None)
         try:
             return self.store.write(project, run_id, claimed, expect=expected)
         except PreconditionError:
@@ -137,7 +140,12 @@ class Dispatcher:
         try:
             current = self.store.get_record(run_id, project)
             if current is not None and current.get("status") == RunStatus.RUNNING.value:
-                self.store.abort(project, run_id, error=message, failure=failure)
+                aborted = self.store.abort(project, run_id, error=message, failure=failure)
+                if current.get("trigger_key"):
+                    # Retry attempt that never booked its own end: book the chain like _Attempt._finish_crashed.
+                    from . import retry_chains
+
+                    retry_chains.record_run_end(project, aborted)
         except (RunStoreError, OSError) as e:  # best effort: a store failure must not kill the dispatcher
             _log.warning("%s", t("dispatch.book_failure_failed", run_id=run_id, error=e))
 
@@ -189,6 +197,22 @@ class Dispatcher:
         """Try to claim and start one queued record or approved resume; True if started."""
         project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
         resume = self._is_approved_resume(record)
+        is_retry = not resume and bool(record.get("trigger_key"))
+        if is_retry:
+            # Retry attempts are enqueued without code-host calls; refresh their trigger
+            # variables here (on the dispatcher, never the server's scheduler/HTTP thread).
+            prepared, reason = retry_attempts.prepare_queued_attempt(record)
+            if prepared is None:
+                trigger = str(record.get("trigger") or "manual")
+                manual_retry = record.get("attempt", 0) == 0 and bool(record.get("retry_of"))
+                _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=reason))
+                self._fail_blocked_record(
+                    record,
+                    reason or t("engine.trigger_discarded"),
+                    trigger_origin=not manual_retry and _is_trigger_origin(trigger),
+                )
+                return False
+            record = prepared
         trigger = "approve" if resume else str(record.get("trigger") or "manual")
         # A manual retry (`retry_now`, attempt 0 with a predecessor) runs with manual priority semantics even
         # though its trigger string names the original trigger event.
@@ -204,6 +228,8 @@ class Dispatcher:
                 with contextlib.suppress(PreconditionError):
                     self.store.revoke_approval(project, run_id)
             else:
+                if is_retry:
+                    retry_attempts.abort_queued_attempt(record, blocked)
                 self._fail_blocked_record(record, blocked, trigger_origin=trigger_origin)
             return False
         variables = record.get("queued_vars") or record.get("vars") or None
@@ -211,6 +237,12 @@ class Dispatcher:
             variables = None
         claim = runs.claim_run(project, loop, variables, exclude_run_id=run_id if resume else None)
         if claim is None:
+            return False
+        if trigger_origin and not is_retry and _once_trigger_already_ran(project, loop, trigger):
+            claim.release()
+            reason = t("engine.trigger_already_ran")
+            _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=reason))
+            self._fail_blocked_record(record, reason, trigger_origin=True)
             return False
         lease: run_lease.RunLease | None = None
         started = False
