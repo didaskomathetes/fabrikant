@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +31,7 @@ from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
 from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label
-from .settings import RUN_JOB_IMAGE_VAR, K8sSettings, SettingsError, check_profile, proxy_address
+from .settings import RUN_JOB_IMAGE_VAR, K8sSettings, SettingsError, check_profile, proxy_address, run_job_env
 
 if TYPE_CHECKING:
     from ..runrequest import RunRequest
@@ -50,6 +51,9 @@ RUN_JOB_COMPONENT = "run-orchestrator"
 RUN_JOB_CONTAINER = "orchestrator"
 RUN_JOB_COMMAND = ["fabrikant"]
 RUN_JOB_ARGS = ["run-job"]
+#: Mount point of the database CA Secret of a run Job pod (mirrors the chart's ``PGSSLROOTCERT`` path).
+RUN_JOB_CA_DIR = "/etc/fabrikant/db-ca"
+RUN_JOB_CA_VOLUME = "db-ca"
 
 CONTAINER = "sandbox"
 GATE = "isolation-gate"
@@ -276,12 +280,16 @@ def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
     return resources
 
 
-def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
+def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Job manifest for one run orchestrator (ADR 0075 stage 3): a plain dict, no client types.
 
     The request travels as the JSON environment variable trailing its schema, with ``$`` escaped
-    against the kubelet's ``$(VAR)`` expansion; configured secret environment variables are included
-    only as ``secretKeyRef`` references, never as values.
+    against the kubelet's ``$(VAR)`` expansion; the pod also carries the client's variables and the
+    sandbox selection (:func:`~fabrikant.k8s.settings.run_job_env`, from ``host``, the server's own
+    environment by default) and the configured plain environment variables, so the orchestrator can
+    start executions of its own. Configured secret environment variables are included only as
+    ``secretKeyRef`` references, never as values; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
+    mounts the database CA certificate read-only.
 
     Raises:
         SettingsError: ``settings.run_job_image`` is empty."""
@@ -294,6 +302,8 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     dispatch_id = request.dispatch_id
     labels = run_job_labels(settings, request.run_id, dispatch_id)
     env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": _env_value(request.to_json())}]
+    env.extend({"name": name, "value": _env_value(value)} for name, value in run_job_env(host).items())
+    env.extend({"name": item.name, "value": _env_value(item.value)} for item in settings.run_job_env)
     env.extend(
         {"name": ref.name, "valueFrom": {"secretKeyRef": {"name": ref.secret, "key": ref.key}}}
         for ref in settings.run_job_secret_env
@@ -316,6 +326,17 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     }
     if settings.run_job_image_pull_secrets:
         pod_spec["imagePullSecrets"] = [{"name": name} for name in settings.run_job_image_pull_secrets]
+    if settings.run_job_ca:
+        container["volumeMounts"] = [{"name": RUN_JOB_CA_VOLUME, "mountPath": RUN_JOB_CA_DIR, "readOnly": True}]
+        pod_spec["volumes"] = [
+            {
+                "name": RUN_JOB_CA_VOLUME,
+                "secret": {
+                    "secretName": settings.run_job_ca.secret,
+                    "items": [{"key": settings.run_job_ca.key, "path": "ca.crt"}],
+                },
+            }
+        ]
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",

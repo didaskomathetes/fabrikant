@@ -129,7 +129,9 @@ class K8sJobLauncher:
         if target is None:
             from .runtime import runtime_api
 
-            target = runtime_api(self._settings)
+            # The run Jobs are created in their own namespace (the run namespace, where the chart's Role
+            # lives), which may differ from the step namespace of the execution pods (ADR 0075 §4).
+            target = runtime_api(replace(self._settings, namespace=self._settings.run_jobs_namespace))
         self._cluster = target
         self._active: dict[tuple[str, str], _Job] = {}
         self._runs: dict[str, Callable[[], None]] = {}
