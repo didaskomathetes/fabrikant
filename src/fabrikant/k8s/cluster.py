@@ -72,8 +72,17 @@ class ClusterUnavailable(ClusterError):
     """The API server could not be reached or the connection to it was lost (ADR 0075: ``transient``)."""
 
 
+class ClusterNotFound(ClusterError):
+    """The requested cluster object does not exist; it was deleted or never created."""
+
+
 def _api_error(operation: str, e: ApiException) -> ClusterError:
-    kind = ClusterUnavailable if e.status in UNAVAILABLE_STATUSES else ClusterError
+    if e.status in UNAVAILABLE_STATUSES:
+        kind: type[ClusterError] = ClusterUnavailable
+    elif e.status == HTTP_NOT_FOUND:
+        kind = ClusterNotFound
+    else:
+        kind = ClusterError
     return kind(t("k8s.cluster.api_error", operation=operation, status=e.status, reason=e.reason))
 
 
@@ -428,6 +437,17 @@ class Cluster:
         with self._mapped("create job"):
             return self.batch.create_namespaced_job(self.namespace, cast(Any, manifest), _request_timeout=API_TIMEOUT_S)
 
+    def list_jobs(self, label_selector: str) -> list[Any]:
+        """The Job objects matching ``label_selector``.
+
+        Raises:
+            ClusterError: the API refused or failed the request."""
+        with self._mapped("list jobs"):
+            response = self.batch.list_namespaced_job(
+                self.namespace, label_selector=label_selector, _request_timeout=API_TIMEOUT_S
+            )
+        return list(getattr(response, "items", None) or [])
+
     def read_job(self, name: str) -> Any:
         """The Job object ``name``.
 
@@ -460,7 +480,7 @@ class Cluster:
                 ):
                     ev = cast(dict[str, Any], event)
                     if ev["type"] == "DELETED":
-                        raise ClusterError(t("k8s.cluster.job_gone", name=name))
+                        raise ClusterNotFound(t("k8s.cluster.job_gone", name=name))
                     yield ev["object"]
         finally:
             w.stop()

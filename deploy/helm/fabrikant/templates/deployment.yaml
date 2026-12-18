@@ -5,7 +5,14 @@
   "FABRIKANT_PORT" (.Values.containerPort | toString)
   "FABRIKANT_AUTH" .Values.auth.mode
   "FABRIKANT_COOKIE_SECURE" (ternary "1" "0" .Values.auth.cookieSecure) -}}
+{{- if .Values.dispatcher.enabled }}
+{{- /* ADR 0102: with the dispatcher on, the server only enqueues runs and never executes them, so the
+sandbox runtime env belongs to the dispatcher (dispatcher.yaml), not to this token-less server. */ -}}
+{{- $managed = merge $managed (dict "FABRIKANT_EXECUTION" "dispatcher") }}
+{{- else }}
 {{- $managed = merge $managed (include "fabrikant.k8sEnv" . | fromYaml) -}}
+{{- end }}
+{{- $managed = merge $managed (include "fabrikant.chatMcpEnv" . | fromYaml) -}}
 {{- $dbSecret := include "fabrikant.dbUrlSecret" . -}}
 {{- $external := and (not .Values.postgresql.enabled) $dbSecret -}}
 {{- if $external }}
@@ -25,6 +32,8 @@ spec:
   strategy:
     type: Recreate
   selector:
+    # Unchanged for existing releases: a Deployment selector is immutable, so `helm upgrade` must not
+    # change it. The component label goes on the pod template and the Service/NetworkPolicy selectors.
     matchLabels:
       {{- include "fabrikant.selectorLabels" . | nindent 6 }}
   template:
@@ -34,14 +43,15 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "fabrikant.selectorLabels" . | nindent 8 }}
+        {{- include "fabrikant.serverSelectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
       serviceAccountName: {{ include "fabrikant.serviceAccountName" . }}
-      # The token is needed only to create execution pods (Kubernetes sandbox runtime).
-      automountServiceAccountToken: {{ .Values.sandbox.kubernetes.enabled }}
+      # The token is needed only to create execution pods (Kubernetes sandbox runtime); in dispatcher mode
+      # (ADR 0102) the server never executes runs, so it needs no Kubernetes API access.
+      automountServiceAccountToken: {{ and .Values.sandbox.kubernetes.enabled (not .Values.dispatcher.enabled) }}
       # Service links would inject e.g. FABRIKANT_PORT=tcp://... for a Service named `fabrikant`.
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}

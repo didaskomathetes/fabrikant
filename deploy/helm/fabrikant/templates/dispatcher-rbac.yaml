@@ -1,0 +1,38 @@
+{{- if .Values.dispatcher.enabled }}
+{{- /* RBAC of the dispatcher's Job launcher (#653, ADR 0075): least privilege in the run namespace — the
+namespace the dispatcher and its run Jobs live in. A namespace Role, never a ClusterRole, and no Secrets:
+the run Job pods carry the database URL as a secretKeyRef of their pod spec, which the kubelet resolves
+without any RBAC. */ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "fabrikant.fullname" . }}-dispatcher
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+rules:
+  # The Job launcher (#651): create the run Job, re-read it between watches (get), watch it to completion
+  # and delete it when the dispatcher shuts down.
+  - apiGroups: ["batch"]
+    resources: [jobs]
+    verbs: [create, get, watch, delete]
+  # Read the run Jobs' pods only (status and diagnostics); the dispatcher never creates them — the run Job
+  # pods create the execution pods in the step namespace (bound there by the fabrikant-steps chart).
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "fabrikant.fullname" . }}-dispatcher
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "fabrikant.fullname" . }}-dispatcher
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "fabrikant.dispatcherServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

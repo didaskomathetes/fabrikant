@@ -43,6 +43,7 @@ class FakeCluster:
         self.jobs: dict[str, Any] = {}
         self.created: list[dict[str, Any]] = []
         self.deleted: list[str] = []
+        self.labels: dict[str, dict[str, str]] = {}
         self.watches: list[tuple[str, str]] = []
         self.script: list[list[Any] | BaseException] = []
         self.on_create: Callable[[dict[str, Any]], None] | None = None
@@ -53,17 +54,29 @@ class FakeCluster:
         name = manifest["metadata"]["name"]
         job = _job(name, "1")
         self.jobs[name] = job
+        self.labels[name] = dict(manifest["metadata"].get("labels") or {})
         if self.on_create is not None:
             self.on_create(manifest)
         return job
+
+    def list_jobs(self, label_selector: str):
+        wanted = dict(part.split("=", 1) for part in label_selector.split(",") if "=" in part)
+        return [
+            job
+            for name, job in self.jobs.items()
+            if all((self.labels.get(name) or {}).get(k) == v for k, v in wanted.items())
+        ]
 
     def delete_job(self, name):
         if self.delete_error is not None:
             raise self.delete_error
         self.deleted.append(name)
         self.jobs.pop(name, None)
+        self.labels.pop(name, None)
 
     def read_job(self, name):
+        if name not in self.jobs:
+            raise cluster.ClusterNotFound("job not found")
         return self.jobs[name]
 
     def watch_job(self, name: str, version: str, remaining: float) -> Iterator[Any]:
@@ -301,7 +314,7 @@ def test_deleted_job_returns_terminal_record_but_raises_without_one():
     put_run("p", {"id": "r-read-gone", "project": "p", "status": "pass", "loop": "s"})
 
     def gone_read(name):
-        raise cluster.ClusterError("404 not found")
+        raise cluster.ClusterNotFound("404 not found")
 
     fake.read_job = gone_read
     outcome = launcher.wait(handle, 5)
@@ -311,15 +324,15 @@ def test_deleted_job_returns_terminal_record_but_raises_without_one():
     fake2 = FakeCluster()
     launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
     handle2 = launcher2.start(_request("p", "r-watch-gone"))
-    fake2.script = [cluster.ClusterError("run Job deleted")]
-    with pytest.raises(cluster.ClusterError, match="deleted"):
+    fake2.script = [cluster.ClusterNotFound("run Job deleted")]
+    with pytest.raises(cluster.ClusterNotFound, match="deleted"):
         launcher2.wait(handle2, 5)
 
     fake3 = FakeCluster()
     launcher3 = K8sJobLauncher(_settings(), cast(Any, fake3))
     handle3 = launcher3.start(_request("p", "r-watch-terminal"))
     put_run("p", {"id": "r-watch-terminal", "project": "p", "status": "pass", "loop": "s"})
-    fake3.script = [cluster.ClusterError("run Job deleted")]
+    fake3.script = [cluster.ClusterNotFound("run Job deleted")]
     outcome3 = launcher3.wait(handle3, 5)
     assert outcome3 is not None and outcome3.status == "pass"
     assert not launcher3._active
@@ -406,9 +419,10 @@ def test_store_error_paths_are_tolerated(assets=None):
 
 
 class _BatchApi:
-    def __init__(self, *, fail=None, fail_delete=None):
+    def __init__(self, *, fail=None, fail_delete=None, list_response=None):
         self.fail = fail
         self.fail_delete = fail_delete
+        self.list_response = list_response
         self.created = []
         self.deleted = []
 
@@ -429,7 +443,9 @@ class _BatchApi:
         self.deleted.append((ns, name))
 
     def list_namespaced_job(self, *a, **k):
-        return None
+        if self.fail:
+            raise self.fail
+        return self.list_response if self.list_response is not None else NS(items=[])
 
 
 def test_cluster_job_methods_map_errors_and_watch_events(monkeypatch):
@@ -457,6 +473,23 @@ def test_cluster_job_methods_map_errors_and_watch_events(monkeypatch):
         cluster.Cluster(
             cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=403, reason="no")))
         ).read_job("j")
+    with pytest.raises(cluster.ClusterNotFound):
+        cluster.Cluster(
+            cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=404, reason="gone")))
+        ).read_job("j")
+    with pytest.raises(cluster.ClusterError) as conflict:
+        cluster.Cluster(
+            cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=409, reason="conflict")))
+        ).read_job("j")
+    assert not isinstance(conflict.value, cluster.ClusterNotFound)  # only a missing Job is "not found"
+    c.list_jobs("a=b")  # empty list response is tolerated
+    with pytest.raises(cluster.ClusterUnavailable):
+        cluster.Cluster(
+            cast(Any, NS()), "ns", cast(Any, _BatchApi(fail=ApiException(status=503, reason="down")))
+        ).list_jobs("a=b")
+    assert cluster.Cluster(cast(Any, NS()), "ns", cast(Any, _BatchApi(list_response=NS(items=["j1"])))).list_jobs(
+        "a=b"
+    ) == ["j1"]
 
     class _W:
         def stream(self, *a, **k):
@@ -481,7 +514,7 @@ def test_cluster_job_methods_map_errors_and_watch_events(monkeypatch):
             yield {"type": "DELETED", "object": _job("j", "2")}
 
     monkeypatch.setattr(cluster.watch, "Watch", _Deleted)
-    with pytest.raises(cluster.ClusterError, match="j"):
+    with pytest.raises(cluster.ClusterNotFound, match="j"):
         list(c.watch_job("j", "1", 5))
 
 
@@ -493,6 +526,21 @@ def test_default_cluster_comes_from_runtime_api(monkeypatch):
     monkeypatch.setattr(runtime, "runtime_api", lambda settings: seen.append(settings) or cast(Any, fake))
     launcher = K8sJobLauncher(_settings())
     assert launcher._cluster is fake and seen == [_settings()]
+
+
+def test_default_cluster_uses_the_run_jobs_namespace(monkeypatch):
+    """The run Jobs are created in their own namespace (the run namespace, where the chart's Role lives),
+    which may differ from the step namespace of the execution pods (ADR 0075 §4)."""
+    from fabrikant.k8s import runtime
+
+    fake = FakeCluster()
+    seen = []
+    monkeypatch.setattr(runtime, "runtime_api", lambda settings: seen.append(settings) or cast(Any, fake))
+    launcher = K8sJobLauncher(_settings(run_job_namespace="run-ns"))
+    assert launcher._cluster is fake
+    assert seen == [
+        K8sSettings(namespace="run-ns", installation="inst", run_job_image="img@sha256:1", run_job_namespace="run-ns")
+    ]
 
 
 def test_store_errors_and_foreign_handle_fallback(monkeypatch):
@@ -512,3 +560,441 @@ def test_store_errors_and_foreign_handle_fallback(monkeypatch):
     monkeypatch.setattr(job_launcher, "STORE", type("S", (), {"get_record": lambda *a, **k: None})())
     outcome = launcher.wait(RunHandle("ghost", "p", "k8s-job"), 5)
     assert outcome is not None and outcome.status == "error"
+
+
+def test_killed_job_books_interrupted_and_makes_retry_decision_once(monkeypatch):
+    import time
+
+    from fabrikant import retry_chains
+
+    calls = []
+    real = retry_chains.record_run_end
+
+    def spy(project, record, projects=None):
+        calls.append((project, record.get("status")))
+        return real(project, record, projects)
+
+    monkeypatch.setattr(retry_chains, "record_run_end", spy)
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-killed"))
+    job_name = next(iter(fake.jobs))
+    put_run(
+        "p",
+        {
+            "id": "r-killed",
+            "project": "p",
+            "loop": "s",
+            "status": "running",
+            "trigger_key": "issue:o/r#1",
+        },
+    )
+    assert STORE.run_lease_claim("p", "r-killed", "dead-host:1:x", time.time()) is True
+    fake.jobs[job_name] = _job(job_name, "2", failed=1)
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "error"
+    stored = STORE.get_record("r-killed", "p")
+    assert stored is not None and stored["status"] == "error"
+    assert stored["failure_kind"] == "interrupted"
+    assert "r-killed" not in str(stored.get("error", "")) or job_name in stored["error"]
+    assert STORE.run_lease("p", "r-killed") is None  # the dead owner's lease row is forgotten
+    assert calls == [("p", "error")]
+    again = launcher.wait(handle, 1)
+    assert again is not None and again.status == "error"
+    assert calls == [("p", "error")]  # booked and decided once
+
+
+def test_killed_canceled_job_books_canceled_and_never_retries(projects_dir, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from fabrikant import retry_chains
+    from fabrikant.retry_chain_store import ChainState, ChainStore
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {root}\nloops:\n  s:\n    retry: {{max: 3, backoff: [1m]}}\n"
+        '    steps:\n      - {type: shell, cmd: "true"}\n'
+    )
+    now = datetime.now(UTC)
+    chains = ChainStore()
+    chains.create("p", "s", "issue:o/r#2", next_attempt_at=now, last_run_id="r0", now=now)
+    assert chains.claim("p", "s", "issue:o/r#2", "r-cancel-kill", now) is True
+
+    calls = []
+    real = retry_chains.record_run_end
+
+    def spy(project, record, projects=None):
+        calls.append((project, record.get("status")))
+        return real(project, record, projects)
+
+    monkeypatch.setattr(retry_chains, "record_run_end", spy)
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-cancel-kill"))
+    job_name = next(iter(fake.jobs))
+    put_run(
+        "p",
+        {
+            "id": "r-cancel-kill",
+            "project": "p",
+            "loop": "s",
+            "status": "running",
+            "trigger_key": "issue:o/r#2",
+            "cancel_requested_at": "2026-12-18T00:00:00",
+        },
+    )
+    fake.jobs[job_name] = _job(job_name, "2", failed=1)
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "canceled"
+    stored = STORE.get_record("r-cancel-kill", "p")
+    assert stored is not None and stored["status"] == "canceled" and "failure_kind" not in stored
+    assert calls == [("p", "canceled")]
+    chain = chains.get("p", "s", "issue:o/r#2")
+    assert chain is not None and chain.state is ChainState.DISMISSED
+    assert not chain.claimed_run_id and not chain.next_attempt_at  # no retry planned or claimed
+    again = launcher.wait(handle, 1)
+    assert again is not None and again.status == "canceled"
+    assert calls == [("p", "canceled")]  # the retry decision is recorded once
+
+
+def test_cancel_records_request_and_deletes_job_after_grace(monkeypatch):
+    import time
+
+    monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 0.02)
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-cancel-grace"))
+    job_name = next(iter(fake.jobs))
+    put_run("p", {"id": "r-cancel-grace", "project": "p", "loop": "s", "status": "running"})
+    assert launcher.cancel(handle) is True
+    stored = STORE.get_record("r-cancel-grace", "p")
+    assert stored is not None and stored.get("cancel_requested_at")
+    deadline = time.monotonic() + 2
+    while job_name not in fake.deleted and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert job_name in fake.deleted
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "canceled"
+    assert launcher.cancel(handle) is False  # terminal now
+    assert launcher.cancel(RunHandle("missing", "p", "k8s-job")) is False
+
+
+def test_cancel_waits_for_just_started_record_and_handles_delete_error(monkeypatch):
+    import time
+
+    monkeypatch.setattr(job_launcher, "_CANCEL_RECORD_WAIT_S", 0.3)
+    monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 0.0)
+    # Warm the store first: on PostgreSQL the first access creates the schema and migrates it, which
+    # can take longer than the shortened wait budget below.
+    assert STORE.get_record("r-cancel-wait", "p") is None
+    fake = FakeCluster()
+    fake.delete_error = cluster.ClusterUnavailable("delete failed")
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-cancel-wait"))
+
+    def write_record():
+        time.sleep(0.05)
+        put_run("p", {"id": "r-cancel-wait", "project": "p", "loop": "s", "status": "running"})
+
+    import threading
+
+    threading.Thread(target=write_record, daemon=True).start()
+    assert launcher.cancel(handle) is True
+    assert (STORE.get_record("r-cancel-wait", "p") or {}).get("cancel_requested_at")
+    # The cleanup thread fails to delete; the Job stays active until it ends.
+    time.sleep(0.05)
+    assert not fake.deleted
+
+
+def test_adopt_by_run_id_label_and_fallback(monkeypatch):
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    launcher.start(_request("p", "r-adopt-label"))
+    put_run("p", {"id": "r-adopt-label", "project": "p", "loop": "s", "status": "running"})
+    restarted = K8sJobLauncher(_settings(), cast(Any, fake))
+    adopted = restarted.adopt("r-adopt-label")
+    assert adopted == RunHandle("r-adopt-label", "p", "k8s-job")
+    assert ("p", "r-adopt-label") in restarted._active
+    assert restarted.adopt("r-adopt-label") == adopted
+
+    # Fallback for a duck-typed fake without list_jobs: read the canonical Job name.
+    fallback = FakeCluster()
+    fallback.list_jobs = None  # type: ignore[method-assign]
+    fallback_launcher = K8sJobLauncher(_settings(), cast(Any, fallback))
+    fallback_launcher.start(_request("p", "r-fallback"))
+    put_run("p", {"id": "r-fallback", "project": "p", "loop": "s", "status": "running"})
+    assert K8sJobLauncher(_settings(), cast(Any, fallback)).adopt("r-fallback") is not None
+
+    # No live Job / ended Job / missing record / cluster error all yield None.
+    put_run("p", {"id": "r-ended", "project": "p", "loop": "s", "status": "running"})
+    assert restarted.adopt("r-ended") is None
+    put_run("p", {"id": "r-terminal", "project": "p", "loop": "s", "status": "pass"})
+    assert restarted.adopt("r-terminal") is None
+    put_run("p", {"id": "r-noproject", "loop": "s", "status": "running"})
+    assert restarted.adopt("r-noproject") is None
+    put_run("p", {"id": "r-cluster-down", "project": "p", "loop": "s", "status": "running"})
+
+    def boom(_selector):
+        raise cluster.ClusterUnavailable("down")
+
+    monkeypatch.setattr(fake, "list_jobs", boom)
+    assert restarted.adopt("r-cluster-down") is None
+
+
+def test_stop_uses_registered_callback_or_deletes_active_job():
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    called = []
+    launcher.register_run("r-cb", lambda: called.append(1))
+    assert launcher.stop("r-cb") is True and called == [1]
+    launcher.unregister_run("r-cb")
+    assert launcher.stop("r-cb") is False
+
+    launcher.start(_request("p", "r-stop-job"))
+    job_name = next(iter(fake.jobs))
+    assert launcher.stop("r-stop-job") is True
+    assert fake.deleted == [job_name]
+
+    fake.delete_error = cluster.ClusterUnavailable("down")
+    launcher2 = K8sJobLauncher(_settings(), cast(Any, fake))
+    launcher2.start(_request("p", "r-stop-fail"))
+    assert launcher2.stop("r-stop-fail") is False
+
+
+def test_book_unbooked_tolerates_store_errors_and_nonterminal(monkeypatch):
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-store-err"))
+    put_run("p", {"id": "r-store-err", "project": "p", "loop": "s", "status": "running"})
+
+    class _Store:
+        def get_record(self, *a, **k):
+            return {"id": "r-store-err", "project": "p", "status": "running"}
+
+        def reap(self, *a, **k):
+            raise RuntimeError("unexpected")  # not RunStoreError/OSError: must surface
+
+    monkeypatch.setattr(job_launcher, "STORE", _Store())
+    job_name = next(iter(fake.jobs))
+    fake.jobs[job_name] = _job(job_name, "2", failed=1)
+    with pytest.raises(RuntimeError, match="unexpected"):
+        launcher.wait(handle, 5)
+    assert not launcher._active  # still cleaned up in _finish finally
+
+    fake2 = FakeCluster()
+    launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
+    handle2 = launcher2.start(_request("p", "r-store-err2"))
+    put_run("p", {"id": "r-store-err2", "project": "p", "loop": "s", "status": "running"})
+    job_name2 = next(iter(fake2.jobs))
+    fake2.jobs[job_name2] = _job(job_name2, "2", failed=1)
+    monkeypatch.setattr(job_launcher, "STORE", type("S", (), {"get_record": lambda *a, **k: None})())
+    outcome = launcher2.wait(handle2, 5)
+    assert outcome is not None and outcome.status == "error"
+
+
+def test_book_unbooked_handles_store_race_and_nonterminal_record(monkeypatch):
+    from fabrikant.runstore import RunStoreError
+
+    running = {"id": "r-race", "project": "p", "status": "running"}
+    passed = {"id": "r-race", "project": "p", "status": "pass"}
+
+    class _RaceStore:
+        calls = 0
+
+        def get_record(self, *a, **k):
+            self.calls += 1
+            return running if self.calls <= 2 else passed
+
+        def reap(self, *a, **k):
+            raise RunStoreError("another process booked it")
+
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-race"))
+    job_name = next(iter(fake.jobs))
+    fake.jobs[job_name] = _job(job_name, "2", failed=1)
+    store = _RaceStore()
+    monkeypatch.setattr(job_launcher, "STORE", store)
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "pass"
+    assert store.calls == 3
+
+    class _NonTerminalStore:
+        def get_record(self, *a, **k):
+            return {**running, "id": "r-nonterminal"}
+
+        def reap(self, *a, **k):
+            return {**running, "id": "r-nonterminal"}
+
+    fake2 = FakeCluster()
+    launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
+    handle2 = launcher2.start(_request("p", "r-nonterminal"))
+    job_name2 = next(iter(fake2.jobs))
+    fake2.jobs[job_name2] = _job(job_name2, "2", failed=1)
+    monkeypatch.setattr(job_launcher, "STORE", _NonTerminalStore())
+    outcome2 = launcher2.wait(handle2, 5)
+    assert outcome2 is not None and outcome2.status == "error"
+
+
+def test_book_unbooked_logs_retry_decision_error(monkeypatch):
+    from fabrikant import retry_chains
+    from fabrikant.runstore import RunStoreError
+
+    def boom(*a, **k):
+        raise RunStoreError("chain store down")
+
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-chain-err"))
+    put_run("p", {"id": "r-chain-err", "project": "p", "loop": "s", "status": "running"})
+    job_name = next(iter(fake.jobs))
+    fake.jobs[job_name] = _job(job_name, "2", failed=1)
+    monkeypatch.setattr(retry_chains, "record_run_end", boom)
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "error"
+    stored = STORE.get_record("r-chain-err", "p")
+    assert stored is not None and stored["failure_kind"] == "interrupted"
+
+
+def test_read_error_with_running_record_books_interrupted():
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-read-running"))
+    put_run("p", {"id": "r-read-running", "project": "p", "loop": "s", "status": "running"})
+
+    def gone_read(name):
+        raise cluster.ClusterNotFound("404 not found")
+
+    fake.read_job = gone_read
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "error"
+    stored = STORE.get_record("r-read-running", "p")
+    assert stored is not None and stored["failure_kind"] == "interrupted"
+    assert not launcher._active
+
+
+def test_non_not_found_cluster_error_never_books_a_running_run():
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-forbidden"))
+    put_run("p", {"id": "r-forbidden", "project": "p", "loop": "s", "status": "running"})
+
+    def forbidden(name):
+        raise cluster.ClusterError("403 forbidden")
+
+    fake.read_job = forbidden
+    with pytest.raises(cluster.ClusterError, match="403"):
+        launcher.wait(handle, 5)
+    stored = STORE.get_record("r-forbidden", "p")
+    assert stored is not None and stored["status"] == "running"
+    assert ("p", "r-forbidden") in launcher._active
+
+    fake2 = FakeCluster()
+    launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
+    handle2 = launcher2.start(_request("p", "r-conflict-watch"))
+    put_run("p", {"id": "r-conflict-watch", "project": "p", "loop": "s", "status": "running"})
+    fake2.script = [cluster.ClusterError("409 conflict")]
+    with pytest.raises(cluster.ClusterError, match="409"):
+        launcher2.wait(handle2, 5)
+    stored2 = STORE.get_record("r-conflict-watch", "p")
+    assert stored2 is not None and stored2["status"] == "running"
+    assert ("p", "r-conflict-watch") in launcher2._active
+
+
+def test_not_found_foreign_handle_does_not_book_running_record():
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    put_run("p", {"id": "r-foreign", "project": "p", "loop": "s", "status": "running"})
+    with pytest.raises(cluster.ClusterNotFound):
+        launcher.wait(RunHandle("r-foreign", "p", "k8s-job"), 5)
+    stored = STORE.get_record("r-foreign", "p")
+    assert stored is not None and stored["status"] == "running"
+    assert not launcher._active
+
+
+def test_cancel_gives_up_when_active_run_ends_while_waiting(monkeypatch):
+    import time
+
+    monkeypatch.setattr(job_launcher, "_CANCEL_RECORD_WAIT_S", 0.2)
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-cancel-end"))
+    entry = launcher._active[("p", "r-cancel-end")]
+
+    def finish_entry():
+        time.sleep(0.02)
+        entry.finished.set()
+
+    thread = threading.Thread(target=finish_entry, daemon=True)
+    thread.start()
+    assert launcher.cancel(handle) is False
+    thread.join(2)
+    assert launcher._active[("p", "r-cancel-end")] is entry
+
+
+def test_cancel_cleanup_skips_ended_gone_missing_and_finishing_jobs(monkeypatch):
+    monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 0.0)
+
+    class _InlineThread:
+        def __init__(self, target: Callable[[], None], **kw):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    real_thread = threading.Thread
+    monkeypatch.setattr(job_launcher.threading, "Thread", _InlineThread)
+
+    def make_case(run_id):
+        fake = FakeCluster()
+        launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+        handle = launcher.start(_request("p", run_id))
+        put_run("p", {"id": run_id, "project": "p", "loop": "s", "status": "running"})
+        return fake, launcher, handle, next(iter(fake.jobs))
+
+    fake, launcher, handle, job_name = make_case("r-clean-ended")
+    fake.jobs[job_name] = _job(job_name, "2", succeeded=1)
+    assert launcher.cancel(handle) is True
+    assert not fake.deleted and job_name in fake.jobs
+
+    fake, launcher, handle, job_name = make_case("r-clean-down")
+    fake.read_job = lambda name: (_ for _ in ()).throw(cluster.ClusterUnavailable("down"))
+    assert launcher.cancel(handle) is True
+    assert fake.deleted == [job_name]
+
+    fake, launcher, handle, job_name = make_case("r-clean-gone")
+    fake.read_job = lambda name: (_ for _ in ()).throw(cluster.ClusterError("gone"))
+    assert launcher.cancel(handle) is True
+    assert fake.deleted == []
+
+    fake, launcher, handle, job_name = make_case("r-clean-nodelete")
+    fake.delete_job = None  # type: ignore[method-assign]
+    assert launcher.cancel(handle) is True
+    assert job_name in fake.jobs
+
+    created = []
+
+    class _CaptureThread:
+        def __init__(self, target=None, **kw):
+            self.thread = real_thread(target=target, **kw)
+            created.append(self.thread)
+
+        def start(self):
+            self.thread.start()
+
+    monkeypatch.setattr(job_launcher.threading, "Thread", _CaptureThread)
+    monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 1.0)
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-clean-finish"))
+    put_run("p", {"id": "r-clean-finish", "project": "p", "loop": "s", "status": "running"})
+    entry = launcher._active[("p", "r-clean-finish")]
+    assert launcher.cancel(handle) is True
+    assert len(created) == 1
+    assert launcher.cancel(handle) is True
+    assert len(created) == 1  # cleanup already scheduled
+    entry.finished.set()
+    created[0].join(2)
+    assert not fake.deleted
+    assert STORE.get_record("r-clean-finish", "p") is not None

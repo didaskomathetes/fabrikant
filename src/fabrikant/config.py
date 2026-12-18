@@ -835,6 +835,22 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values)",
     ),
     EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+        _X,
+        "Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_ENV",
+        _X,
+        "Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_CA",
+        _X,
+        "Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database "
+        "CA certificate",
+    ),
+    EnvVar(
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",
