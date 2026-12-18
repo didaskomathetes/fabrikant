@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import config, egress, sandbox
+from fabrikant import config, egress, sandbox, token_refresh
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 
 _REAL_STOP_CONTAINER = sandbox.stop_container  # before the autouse mock
@@ -1162,7 +1162,10 @@ def test_docker_gh_wrapper_reads_the_rotated_token_per_call(tmp_path):
     bin_dir = gh_dir / "bin"
     bin_dir.mkdir(parents=True)
     wrapper = bin_dir / "gh"
-    wrapper.write_text(sandbox.DOCKER_GH_WRAPPER_SCRIPT.replace(sandbox.DOCKER_GH_DIR, str(gh_dir)))
+    script = token_refresh.gh_wrapper_script(
+        sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR, real_gh=str(real / "gh")
+    )
+    wrapper.write_text(script.replace(sandbox.DOCKER_GH_DIR, str(gh_dir)))
     wrapper.chmod(0o755)
     env = {"PATH": f"{bin_dir}:{real}:{os.environ['PATH']}", "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}
 

@@ -8,12 +8,16 @@ refresher loop. Runtimes subclass :class:`TokenRefresher` and pass the delivery 
 
 from __future__ import annotations
 
+import os
+import shlex
+import shutil
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
 TOKEN_REFRESH_S = 60.0  # how often the source token file is checked for a rotated token (only a change is delivered)
 _REFRESH_ERRORS: tuple[type[BaseException], ...] = (OSError, UnicodeError)
+_GH_WRAPPER_GUARD = "FABRIKANT_GH_WRAPPER_ACTIVE"  # env marker: a re-entered wrapper exits 127 instead of looping
 
 
 def describe_error(error: BaseException) -> str:
@@ -21,18 +25,61 @@ def describe_error(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
-def gh_wrapper_script(token_file: str, bin_dir: str) -> str:
+def _resolve_real_gh(bin_dir: str, path: str | None = None) -> str | None:
+    """Resolve the absolute ``gh`` path from ``PATH``, ignoring every entry equal to ``bin_dir``."""
+    search = os.environ.get("PATH", "") if path is None else path
+    blocked = os.path.normpath(os.path.abspath(bin_dir))
+    filtered = [
+        entry for entry in search.split(os.pathsep) if entry and os.path.normpath(os.path.abspath(entry)) != blocked
+    ]
+    found = shutil.which("gh", path=os.pathsep.join(filtered)) if filtered else None
+    return os.path.abspath(found) if found else None
+
+
+def gh_wrapper_script(token_file: str, bin_dir: str, real_gh: str | None = None, *, path: str | None = None) -> str:
     """The ``gh`` shell wrapper that reads the refreshed token file on every call.
 
-    The runtime puts ``bin_dir`` first in ``PATH``; the wrapper strips it before executing the real
-    ``gh`` and leaves the process environment untouched while the token file does not exist yet."""
+    The runtime bakes the absolute path of the real ``gh`` (resolved from ``path``/``PATH`` with
+    ``bin_dir`` excluded, or passed explicitly) into the wrapper, so ``exec`` can never resolve the
+    wrapper itself. The wrapper still strips ``bin_dir`` from every ``PATH`` position for the children of
+    ``gh``. It leaves the token environment untouched while the token file does not exist yet, and an
+    environment marker makes a re-entered wrapper exit 127 with a clear message instead of looping.
+    """
+    if real_gh is None:
+        real_gh = _resolve_real_gh(bin_dir, path)
+    token = shlex.quote(token_file)
+    strip_dir = shlex.quote(bin_dir)
+    guard = _GH_WRAPPER_GUARD
+    if real_gh:
+        execute = f'exec {shlex.quote(real_gh)} "$@"'
+    else:
+        message = f"fabrikant: gh wrapper: no executable gh found in PATH outside {bin_dir}"
+        execute = f"echo {shlex.quote(message)} >&2\nexit 127"
     return f"""#!/bin/sh
 # fabrikant: gh with the identity token refreshed in {token_file} (1h installation token).
-tok=$(cat {token_file} 2>/dev/null)
+if [ "${{{guard}:-}}" = "1" ]; then
+  echo "fabrikant: gh wrapper recursion detected ({guard} is already set)" >&2
+  exit 127
+fi
+tok=
+if [ -r {token} ]; then
+  IFS= read -r tok < {token} || :
+fi
 if [ -n "$tok" ]; then GH_TOKEN=$tok; GITHUB_TOKEN=$tok; export GH_TOKEN GITHUB_TOKEN; fi
-PATH=${{PATH#{bin_dir}:}}
+_new_path=
+_old_ifs=$IFS
+IFS=:
+for _dir in $PATH; do
+  if [ "$_dir" != {strip_dir} ]; then
+    _new_path="${{_new_path:+$_new_path:}}$_dir"
+  fi
+done
+IFS=$_old_ifs
+PATH=$_new_path
 export PATH
-exec gh "$@"
+{guard}=1
+export {guard}
+{execute}
 """
 
 

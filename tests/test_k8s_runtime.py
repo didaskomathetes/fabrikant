@@ -35,7 +35,7 @@ from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CH
 from urllib3.exceptions import MaxRetryError  # noqa: E402
 from websocket import ABNF  # noqa: E402
 
-from fabrikant import gitops, sandbox  # noqa: E402
+from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
@@ -1234,7 +1234,8 @@ def test_the_wrapper_reads_the_rotated_token_per_call(tmp_path):
     (real / "gh").chmod(0o755)
     bin_dir = tmp_path / "secrets" / "bin"
     bin_dir.mkdir(parents=True)
-    (bin_dir / "gh").write_text(_pod_paths(manifests.GH_WRAPPER_SCRIPT, tmp_path))
+    script = token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR, real_gh=str(real / "gh"))
+    (bin_dir / "gh").write_text(_pod_paths(script, tmp_path))
     (bin_dir / "gh").chmod(0o700)
     token = tmp_path / "secrets" / "gh-token"
     env = {"PATH": f"{bin_dir}:{real}:{os.environ['PATH']}", "GH_TOKEN": "static", "GITHUB_TOKEN": "static"}

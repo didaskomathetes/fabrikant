@@ -88,7 +88,8 @@ class TokenRefresher(token_refresh.TokenRefresher):
     def _upload_wrapper(self) -> None:
         if self._wrapper:
             return
-        wrapper = manifests.GH_WRAPPER_SCRIPT.encode()
+        script = token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR)
+        wrapper = script.encode()
         self._pod.upload(io.BytesIO(wrapper), len(wrapper), _STORE_WRAPPER)
         self._wrapper = True
 

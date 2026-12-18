@@ -890,6 +890,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar(
+        "FABRIKANT_GH_WRAPPER_ACTIVE",
+        _H,
+        "Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_PROTECTED_PATHS",
         _H,
         "The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: "
