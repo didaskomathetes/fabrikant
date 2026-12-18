@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..i18n import t
+from ..runrequest import RUN_REQUEST_ENV
 from ..sandbox import EGRESS_CHAT
 
 NAMESPACE_VAR = "FABRIKANT_K8S_NAMESPACE"
@@ -245,12 +246,17 @@ def _secret_env_refs(raw: str) -> tuple[SecretEnvRef, ...]:
     if not isinstance(data, list):
         raise invalid
     refs: list[SecretEnvRef] = []
+    seen: set[str] = set()
     for item in data:
         if not isinstance(item, dict) or set(item) != {"name", "secret", "key"}:
             raise invalid
         values = (item["name"], item["secret"], item["key"])
         if not all(isinstance(value, str) and value for value in values):
             raise invalid
+        name = item["name"]
+        if name == RUN_REQUEST_ENV or name in seen:
+            raise invalid
+        seen.add(name)
         refs.append(SecretEnvRef(*values))
     return tuple(refs)
 

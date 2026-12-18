@@ -46,7 +46,8 @@ COMPONENTS = (COMPONENT, CHAT_COMPONENT)
 #: Run orchestrator Jobs (ADR 0075 stage 3): trusted container running `fabrikant run-job`.
 RUN_JOB_COMPONENT = "run-orchestrator"
 RUN_JOB_CONTAINER = "orchestrator"
-RUN_JOB_COMMAND = ["fabrikant", "run-job"]
+RUN_JOB_COMMAND = ["fabrikant"]
+RUN_JOB_ARGS = ["run-job"]
 
 CONTAINER = "sandbox"
 GATE = "isolation-gate"
@@ -219,12 +220,24 @@ def run_command(req: PodRequest) -> list[str]:
     return ["sh", "-c", RUN_SCRIPT, "fabrikant-exec", sandbox.entrypoint_script(), req.ref, *req.cmd]
 
 
-def run_job_labels(settings: K8sSettings, run_id: str) -> dict[str, str]:
+def _dispatch_discriminator(request: RunRequest) -> str:
+    """Per-dispatch discriminator of ``request``: a resume keeps the run id (ADR 0075 §5)."""
+    if not request.resume_id:
+        return ""
+    return f"{request.resume_id}:{request.attempt}"
+
+
+def _env_value(value: str) -> str:
+    """Escape ``$`` as ``$$``: the kubelet expands ``$(VAR)`` in literal env values."""
+    return value.replace("$", "$$")
+
+
+def run_job_labels(settings: K8sSettings, run_id: str, discriminator: str = "") -> dict[str, str]:
     """Labels of a run orchestrator Job and its pod template."""
     return {
         LABEL_INSTALLATION: settings.installation,
         LABEL_COMPONENT: RUN_JOB_COMPONENT,
-        LABEL_RUN_ID: run_label(run_id),
+        LABEL_RUN_ID: run_label(run_id, discriminator),
     }
 
 
@@ -250,15 +263,17 @@ def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
 def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     """Job manifest for one run orchestrator (ADR 0075 stage 3): a plain dict, no client types.
 
-    The request travels as the JSON environment variable trailing its schema; configured secret
-    environment variables are included only as ``secretKeyRef`` references, never as values.
+    The request travels as the JSON environment variable trailing its schema, with ``$`` escaped
+    against the kubelet's ``$(VAR)`` expansion; configured secret environment variables are included
+    only as ``secretKeyRef`` references, never as values.
 
     Raises:
         SettingsError: ``settings.run_job_image`` is empty."""
     if not settings.run_job_image:
         raise SettingsError(t("k8s.settings.run_job_image_missing", var=RUN_JOB_IMAGE_VAR))
-    labels = run_job_labels(settings, request.run_id)
-    env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": request.to_json()}]
+    discriminator = _dispatch_discriminator(request)
+    labels = run_job_labels(settings, request.run_id, discriminator)
+    env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": _env_value(request.to_json())}]
     env.extend(
         {"name": ref.name, "valueFrom": {"secretKeyRef": {"name": ref.secret, "key": ref.key}}}
         for ref in settings.run_job_secret_env
@@ -268,6 +283,7 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
         "image": settings.run_job_image,
         "imagePullPolicy": settings.pull_policy,
         "command": list(RUN_JOB_COMMAND),
+        "args": list(RUN_JOB_ARGS),
         "env": env,
         "resources": _run_job_resources(settings),
     }
@@ -281,7 +297,7 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": job_name(request.run_id), "labels": dict(labels)},
+        "metadata": {"name": job_name(request.run_id, discriminator), "labels": dict(labels)},
         "spec": {
             "backoffLimit": 0,
             "ttlSecondsAfterFinished": settings.run_job_ttl_seconds,

@@ -22,9 +22,11 @@
       "spec": {
         "containers": [
           {
-            "command": [
-              "fabrikant",
+            "args": [
               "run-job"
+            ],
+            "command": [
+              "fabrikant"
             ],
             "env": [
               {

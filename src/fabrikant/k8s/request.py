@@ -82,13 +82,26 @@ def pod_name(session_id: str) -> str:
     return _dns_name(_NAME_PREFIX, session_id)
 
 
-def job_name(run_id: str) -> str:
-    """DNS-1123 Job name, unique per run."""
-    return _dns_name(_RUN_JOB_PREFIX, run_id)
+def _dispatch_key(run_id: str, discriminator: str) -> str:
+    """Key of one run dispatch: the run id, plus a discriminator for a resume of the same run."""
+    return f"{run_id}-{discriminator}" if discriminator else run_id
 
 
-def run_label(run_id: str) -> str:
-    """Label value carrying the run id; unsafe or overlong ids become a stable hash."""
-    if _LABEL_VALUE_RE.match(run_id):
+def job_name(run_id: str, discriminator: str = "") -> str:
+    """DNS-1123 Job name, unique per run dispatch (``discriminator`` separates resumes of one run)."""
+    return _dns_name(_RUN_JOB_PREFIX, _dispatch_key(run_id, discriminator))
+
+
+def run_label(run_id: str, discriminator: str = "") -> str:
+    """Label value carrying the run id (and dispatch discriminator); unsafe or overlong ids become a hash."""
+    if not discriminator and _LABEL_VALUE_RE.match(run_id):
         return run_id
-    return _RUN_LABEL_PREFIX + hashlib.sha256(run_id.encode()).hexdigest()[:_RUN_LABEL_HASH_LEN]
+    if discriminator:
+        suffix = hashlib.sha256(f"{run_id}\0{discriminator}".encode()).hexdigest()[:8]
+        candidate = f"{run_id}-{suffix}"
+        if len(candidate) <= 63 and _LABEL_VALUE_RE.match(candidate):
+            return candidate
+    return (
+        _RUN_LABEL_PREFIX
+        + hashlib.sha256(_dispatch_key(run_id, discriminator).encode()).hexdigest()[:_RUN_LABEL_HASH_LEN]
+    )

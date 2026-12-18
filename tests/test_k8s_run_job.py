@@ -75,6 +75,17 @@ def test_request_round_trips_through_the_manifest():
     assert RunRequest.from_json(entry["value"]) == request
 
 
+def test_request_dollar_references_survive_kubelet_env_expansion():
+    request = _request(initial_vars={"body": "cost $(HOME) and $$"}, note="$(PWD)", actor="$(USER)")
+    manifest = manifests.run_job(_settings(), request)
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    entry = next(item for item in container["env"] if item["name"] == RUN_REQUEST_ENV)
+    assert entry["value"] == request.to_json().replace("$", "$$")
+    # The kubelet turns every `$$` back into a literal `$` and expands nothing inside the JSON.
+    unescaped = entry["value"].replace("$$", "$")
+    assert RunRequest.from_json(unescaped) == request
+
+
 def test_manifest_has_references_not_secret_values_and_one_retry():
     manifest = manifests.run_job(_settings(), _request())
     assert manifest["spec"]["backoffLimit"] == 0
@@ -84,7 +95,8 @@ def test_manifest_has_references_not_secret_values_and_one_retry():
     assert spec["restartPolicy"] == "Never"
     container = spec["containers"][0]
     assert container["image"] == "ghcr.io/didaskomathetes/fabrikant@sha256:abc"
-    assert container["command"] == ["fabrikant", "run-job"]
+    assert container["command"] == ["fabrikant"]
+    assert container["args"] == ["run-job"]
     secret_env = [item for item in container["env"] if item["name"] != RUN_REQUEST_ENV]
     assert secret_env == [
         {
@@ -135,6 +147,20 @@ def test_run_ids_become_safe_labels_and_dns_names():
     assert job_name("My Run/1") == "fabrikant-run-my-run-1-e30f353067"
     assert job_name("!!!").startswith("fabrikant-run-")
     assert len(job_name("a" * 100)) <= 63
+    assert run_label("r1", "r1:0") != run_label("r1")
+    assert job_name("r1", "r1:0") != job_name("r1")
+
+
+def test_resume_job_does_not_collide_with_the_original_job():
+    original = _request(run_id="2026-12-18-l")
+    resumed = _request(run_id="2026-12-18-l", resume_id="2026-12-18-l")
+    first = manifests.run_job(_settings(), original)
+    again = manifests.run_job(_settings(), resumed)
+    assert first["metadata"]["name"] != again["metadata"]["name"]
+    assert first["metadata"]["labels"][manifests.LABEL_RUN_ID] != again["metadata"]["labels"][manifests.LABEL_RUN_ID]
+    assert again["metadata"]["labels"][manifests.LABEL_RUN_ID].startswith("2026-12-18-l-")
+    assert first["spec"]["template"]["metadata"]["labels"] == first["metadata"]["labels"]
+    assert again["spec"]["template"]["metadata"]["labels"] == again["metadata"]["labels"]
 
 
 def test_settings_read_and_validate_run_job_configuration():
@@ -175,6 +201,8 @@ def test_settings_read_and_validate_run_job_configuration():
         '[{"name": "TOKEN", "secret": "s"}]',
         '[{"name": "", "secret": "s", "key": "k"}]',
         '[{"name": "TOKEN", "secret": 1, "key": "k"}]',
+        '[{"name": "FABRIKANT_RUN_REQUEST", "secret": "s", "key": "k"}]',
+        '[{"name": "TOKEN", "secret": "s", "key": "k"}, {"name": "TOKEN", "secret": "s", "key": "other"}]',
     ],
 )
 def test_invalid_secret_env_references_are_refused(raw):
