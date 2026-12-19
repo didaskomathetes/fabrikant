@@ -398,17 +398,21 @@ def request_push(
 ) -> DecisionRequest:
     """Create the ``git_push`` request for a push the policy stopped (the subject is the patch, not the branch).
 
+    Mint count per push request: the load-time check is cached once per process (:func:`specs._log_identity_warnings`)
+    and warning-only; this request-time check is a fresh mint once per request, using the actual changed paths, so
+    an inaccessible installation is refused before a human is asked; the approval then mints the scoped credential
+    itself, which is the token the push uses and cannot be reused. That is at most two fresh mints per request.
+
     ``blocks``: the run waits on the request (git step); ``False`` for a request the run does not wait on (the
     pr_review fixer fails its round and an approval still pushes)."""
     from ..hosting.base import push_needs_workflows
     from .service import create  # service imports the kinds
 
     proj = Project.load(project)
-    problems = pushpolicy.push_identity_warnings(
-        proj.spec, remote=proj.remote, workflows=push_needs_workflows(needs.plan.net)
-    )
-    if problems:
-        raise RequestInvalid(problems[0])
+    try:
+        pushpolicy.check_push_identity(proj.spec, remote=proj.remote, workflows=push_needs_workflows(needs.plan.net))
+    except pushpolicy.PushIdentityError as e:
+        raise RequestInvalid(str(e)) from e
     subject, context = subject_from_plan(needs)
     return create(
         KIND, subject, actor=actor, source=source, project=project, run_id=run_id, context=context, blocks=blocks
@@ -557,6 +561,8 @@ class GitPush(Kind):
         return ""
 
     def apply(self, req: DecisionRequest) -> str:
+        """Push the reviewed patch. The scoped credential minted here is the push's own token (scoped to the
+        repository and the permissions the actual change needs), so this mint is necessary and deliberate."""
         from ..hosting import signed_push_host
 
         s = req.subject
