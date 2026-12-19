@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-26; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with an open PR, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout; 2026-12-06 addendum: host script rewrites stay trusted, worktree copies use `$PWD`; 2026-12-19 addendum: packaged helper scripts of the running fabrikant version resolve before local copies, ADR 0105); references fixed 2026-12-02
+**Status:** Accepted (2026-10-26; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with an open PR, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout; 2026-12-06 addendum: host script rewrites stay trusted, worktree copies use `$PWD`; 2026-12-19 addendum: packaged helper scripts of the running fabrikant version resolve before local copies, ADR 0107); references fixed 2026-12-02
 **Origin:** issue "Specs and prompts outside the Fabrikant repo" (portability). Related: data directory decision (no. 0016, not yet merged;
 `FABRIKANT_DATA` is introduced here minimally as `config.DATA_DIR`), ADR 0001 (dogfooding).
 
@@ -109,21 +109,21 @@ lint, Sonar, and ADR-check steps.
 script must opt in explicitly with `$PWD`; a forgotten prefix still runs the trusted copy, now with
 a visible rewrite and a diff warning.
 
-## Addendum 2026-12-19: Packaged helper scripts (ADR 0105)
+## Addendum 2026-12-19: Packaged helper scripts (ADR 0107)
 
 **Context.** fabrikant now packages every helper script from the repository's `scripts/` into the wheel as
-`fabrikant/scripts/` (ADR 0105). Decision 2 above and the 2026-12-06 addendum make the trusted copy next
+`fabrikant/scripts/` (ADR 0107). Decision 2 above and the 2026-12-06 addendum make the trusted copy next
 to the spec (or in the installation) win for every `scripts/…` reference; a deployment upgrading fabrikant
 therefore kept running stale hand-copied helpers in its spec directories.
 
 **Decision.** For a safe relative `scripts/…` reference that names a helper shipped with the running
 fabrikant version, the packaged copy resolves first — before a same-named file in the spec directory,
-`FABRIKANT_HOME`, `FABRIKANT_DATA` or the package root (ADR 0105 decision 2). Deployment-owned script
+`FABRIKANT_HOME`, `FABRIKANT_DATA` or the package root (ADR 0107 decision 2). Deployment-owned script
 names (not shipped with fabrikant) keep the resolution order of decision 2 above and the 2026-12-06
 addendum; their spec-directory copies stay authoritative. The worktree rules of the 2026-12-06 addendum
 are unchanged: a same-named worktree copy still never wins on the host or in a step with
 `github_identity`, and `$PWD/scripts/…` remains the explicit opt-in to the worktree's copy.
 
 **Consequences.** Upgrades update shipped helpers without copying files into spec directories. Differing
-same-named local copies are reported as drift by `fabrikant validate` and spec loading (ADR 0105
+same-named local copies are reported as drift by `fabrikant validate` and spec loading (ADR 0107
 decision 4).

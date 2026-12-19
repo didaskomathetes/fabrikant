@@ -501,7 +501,7 @@ def test_fabrikant_data_from_env_file(tmp_path):
     assert out.stdout.strip() == str(data / "projects")
 
 
-# ---------------------------------------------------------------- Packaged helper scripts (ADR 0105)
+# ---------------------------------------------------------------- Packaged helper scripts (ADR 0107)
 def _packaged(tmp_path, monkeypatch, **files):
     """Point the packaged scripts at a temp directory (no checkout fallback)."""
     packaged = tmp_path / "packaged"

@@ -3,7 +3,7 @@
 The scripts under the repository's ``scripts/`` are helper programs that loops run on the host or in the
 agent container (``{fabrikant_scripts}`` / ``scripts/...`` references). Packaging them with the wheel
 lets deployments update them with the fabrikant version instead of keeping hand-copied files in spec
-directories (ADR 0105). Files already present in ``src/fabrikant/scripts`` win (``pr-status.py`` is
+directories (ADR 0107). Files already present in ``src/fabrikant/scripts`` win (``pr-status.py`` is
 canonical there; the repository copy is a compatibility shim).
 
 The hook only adds files to wheel builds; the sdist keeps the repository's ``scripts/`` directory so a

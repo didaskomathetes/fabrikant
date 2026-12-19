@@ -51,7 +51,7 @@ them as `error`/`interrupted`; auto-retry kicks in if configured, ADR 0036). `ne
 GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
 [configuration.md](configuration.md#github-identity-and-commits).
 
-## Packaged helper scripts (ADR 0105)
+## Packaged helper scripts (ADR 0107)
 
 The helper scripts in the repository's `scripts/` are packaged into the `fabrikant` wheel as
 `fabrikant/scripts/`, so the Docker image and the Helm chart's image ship the scripts of their own version. A

@@ -28,7 +28,7 @@ GITHUB_HOST = "github.com"
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
 # Helper scripts packaged in the wheel (`src/fabrikant/scripts/` plus the repository's `scripts/` copied in
-# at build time, ADR 0105), run on the host or in the agent container (`{fabrikant_scripts}`).
+# at build time, ADR 0107), run on the host or in the agent container (`{fabrikant_scripts}`).
 SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"

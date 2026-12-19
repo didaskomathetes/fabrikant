@@ -1,4 +1,4 @@
-# ADR 0105: Packaged helper scripts follow the running fabrikant version
+# ADR 0107: Packaged helper scripts follow the running fabrikant version
 
 - Status: Accepted
 - Date: 2026-12-19
