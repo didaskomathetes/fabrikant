@@ -501,6 +501,15 @@ def test_develop_review_fix_rounds_are_bounded_and_checked():
     assert _loop_steps("develop")["merge"]["update_branch"] is True
 
 
+def test_develop_lint_test_gates_opt_into_gate_fix_round():
+    """ADR 0097: develop's lint/test gates opt into the bounded gate-fix round, naming the builder."""
+    steps = _loop_steps("develop")
+    assert steps["changes"]["type"] == "agent"  # the builder agent the fix session reuses
+    for name in ("lint", "test"):
+        assert steps[name]["failure_kind"] == "outcome"
+        assert steps[name]["fix_round"] == {"max": 2, "agent": "changes", "timeout": 1800}
+
+
 def test_sonar_main_scan_is_cron_only():
     """Daily main baseline; PRs run in `sonar-pr` (otherwise PR scans would overwrite the main analysis)."""
     triggers = _spec()["loops"]["sonar-scan"]["triggers"]

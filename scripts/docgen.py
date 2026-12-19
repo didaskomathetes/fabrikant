@@ -167,6 +167,8 @@ def render_api() -> str:
     for route in server.ROUTES:
         if route.signed:
             role = "signature"
+        elif route.docs_auth:
+            role = route.docs_auth
         elif route.bearer:
             role = "API token (role per tool)"
         else:

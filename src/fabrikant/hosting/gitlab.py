@@ -64,9 +64,9 @@ from .base import (
 )
 from .registry import register_provider
 
-DEFAULT_TOKEN_FILE = "~/.config/gitlab/token"
-TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"
-TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"
+DEFAULT_TOKEN_FILE = "~/.config/gitlab/token"  # nosec B105 # token path or env var name, not a secret
+TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"  # nosec B105 # token path or env var name, not a secret
+TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"  # nosec B105 # token path or env var name, not a secret
 
 # Host / base-URL resolution for the registry factory (ADR 0063).
 GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
@@ -88,6 +88,11 @@ _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's voca
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
 _DIFF_POLL_INTERVAL_S = 1.0
+
+# ``ship`` pushes the branch and ``pr`` creates the merge request right after; GitLab processes the push
+# asynchronously, so for a short time it rejects the MR with 400 ``source_branch does not exist``. Only
+# that response is retried (the rejected POST created nothing), with a bounded backoff — ~7 s in total.
+_CREATE_PR_BRANCH_WAITS_S = (1.0, 2.0, 4.0)
 
 # Git over HTTP takes the token as the password of any non-empty user name; GitLab recommends this one.
 _GIT_USER = "oauth2"
@@ -282,6 +287,30 @@ def _with_detail(error: urllib.error.HTTPError) -> urllib.error.HTTPError:
     return urllib.error.HTTPError(error.filename, error.code, message, error.headers, io.BytesIO(body))
 
 
+def _is_missing_source_branch(error: urllib.error.HTTPError) -> bool:
+    """True only for the 400 that says the MR's source branch is unknown — GitLab's async push handling.
+
+    The response body is parsed as JSON (``{"message": {"source_branch": ["does not exist"]}}``), never
+    matched as free text. The stream position is restored so the error stays readable when it is raised.
+    """
+    if error.code != 400:
+        return False
+    body = error.read()
+    fp = getattr(error, "fp", None)
+    if fp is not None:
+        fp.seek(0)  # keep the body readable for the caller when the error is raised
+    try:
+        payload = json.loads(body)
+    except ValueError:  # not JSON (empty body, html error page, ...) → not the push race
+        return False
+    message = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(message, dict):
+        return False
+    branch = message.get("source_branch")
+    details = branch if isinstance(branch, list) else (branch,)
+    return any(isinstance(d, str) and "does not exist" in d for d in details)
+
+
 class GitLabProvider(Provider):
     """GitLab adapter (REST API v4)."""
 
@@ -379,7 +408,7 @@ class GitLabProvider(Provider):
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
         ref = (ref or "").strip()
-        if ref.startswith(("http://", "https://")):
+        if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
             parts = urllib.parse.urlsplit(ref)
             path = parts.path.strip("/")
             owner, _, name = path.partition("/")
@@ -472,6 +501,12 @@ class GitLabProvider(Provider):
     def _commit(self, pid: str, raw: dict) -> dict:
         return self._request("GET", f"/projects/{pid}/repository/commits/{raw['id']}") or raw
 
+    def commit_parents(self, ref, sha):
+        pid = self._pid(ref)
+        path = f"/projects/{pid}/repository/commits/{urllib.parse.quote(sha, safe='')}"
+        raw = self._request("GET", path) or {}
+        return [str(p) for p in raw.get("parent_ids") or []]
+
     def authenticated_login(self):
         return str((self._request("GET", "/user") or {}).get("username", ""))
 
@@ -512,8 +547,25 @@ class GitLabProvider(Provider):
 
     # -- pull / merge requests -----------------------------------------------
     def create_pr(self, ref, *, title, head, base, body=""):
+        """Create a merge request.
+
+        Retries only the 400 that says the source branch "does not exist" (GitLab processes the branch
+        push asynchronously, so the ``pr`` step right after ``ship`` can race it; the rejected POST
+        created nothing, so retrying is safe). Every other 400 — and any other error — fails at once.
+        """
         payload = {"title": title, "source_branch": head, "target_branch": base, "description": body}
-        return _pr_from(self._request("POST", f"/projects/{self._pid(ref)}/merge_requests", payload))
+        path = f"/projects/{self._pid(ref)}/merge_requests"
+        waits = (0.0, *_CREATE_PR_BRANCH_WAITS_S)
+        for attempt, wait in enumerate(waits):
+            if wait:
+                time.sleep(wait)
+            try:
+                return _pr_from(self._request("POST", path, payload))
+            except urllib.error.HTTPError as e:
+                if not _is_missing_source_branch(e):
+                    raise
+                if attempt == len(waits) - 1:
+                    raise  # the branch never appeared within the budget → report the rejection
 
     def get_pr(self, ref, number):
         return _pr_from(self._request("GET", f"/projects/{self._pid(ref)}/merge_requests/{number}"))

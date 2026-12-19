@@ -12,6 +12,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from fabrikant import config, gitops, retry_chains, runs, scheduler
 from fabrikant.hosting.github import _issue_from
+from fabrikant.i18n import t
+from fabrikant.runstore import STORE
 from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
 from fabrikant.steps.notify import ChannelResult, alert_summary
@@ -827,8 +829,42 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
     s._check_stale_runs()
     rec = stored_run("r1", "p")
     assert rec["status"] == "error"
-    assert "stale" in rec["error"]
+    assert rec["error"] == t("runs.stale_error", hours="6")
     assert rec["failure_kind"] == "interrupted"  # ADR 0035: Dead-Man's-Switch → interrupted
+
+
+def _run_start_event(run_id: str, seq: int, ts: str) -> None:
+    """Seed a ``run_start`` session-log event for a stored run (as a start/resume does)."""
+    STORE.backend().session_log.event(run_id, seq, ts, "run_start", "", "", "", '{"loop": "l", "trigger": "approve"}')
+
+
+def test_stale_runs_leaves_resumed_run_alone_when_resumed_execution_is_young(runs_dir):
+    """#711: time paused at a gate does not count; age is measured from the latest run_start (resume)."""
+    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    _run_start_event("r1", 1, started)
+    _run_start_event("r1", 2, datetime.fromtimestamp(time.time() - 45 * 60, tz=UTC).isoformat())
+    _FakeSched()._check_stale_runs()
+    assert stored_run("r1", "p")["status"] == "running"
+
+
+def test_stale_runs_reaps_resumed_run_whose_resumed_execution_exceeded_limit(runs_dir, monkeypatch):
+    """#711: a resumed run still stuck longer than the limit since its latest start is reaped as today."""
+    from fabrikant import metrics
+
+    started = datetime.fromtimestamp(time.time() - 16 * 3600, tz=UTC).isoformat()
+    resumed = datetime.fromtimestamp(time.time() - 7 * 3600, tz=UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    _run_start_event("r1", 1, started)
+    _run_start_event("r1", 2, resumed)
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+    before = metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale")
+    _FakeSched()._check_stale_runs()
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "error"
+    assert rec["error"] == t("runs.stale_error", hours="6")
+    assert rec["failure_kind"] == "interrupted"
+    assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
 
 
 def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -867,14 +903,183 @@ def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects
 
 
 def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):
+    """A young running run whose owner still holds its liveness lease is left alone (ADR 0099)."""
     from datetime import datetime
 
     started = datetime.now(UTC).isoformat()
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    monkeypatch.setattr(scheduler.run_lease, "is_held", lambda *a, **k: True)
     s = _FakeSched()
     s._check_stale_runs()
     rec = stored_run("r1", "p")
     assert rec["status"] == "running"  # unchanged
+
+
+def test_stale_runs_reaps_young_run_whose_lease_expired(runs_dir, projects_dir, tmp_path, monkeypatch, logs):
+    """#605/ADR 0099: a young 'running' run with an expired shared store lease row (owner process gone) is
+    ``interrupted`` at once, not after the stale-hours limit — so retry/reconcile can pick the work up."""
+    from datetime import datetime
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f'name: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
+    )
+    started = datetime.now(UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    assert STORE.run_lease_claim("p", "r1", "other-host:1:x", time.time() - 10 * 3600) is True
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+    _FakeSched()._check_stale_runs()
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "error"
+    assert rec["error"] == t("runs.orphaned_error")
+    assert rec["failure_kind"] == "interrupted"
+    line = logs()
+    assert "orphaned run r1" in line and "STALE RUN" not in line
+
+
+def test_stale_runs_does_not_reap_young_run_without_a_store_lease_row(runs_dir):
+    """ADR 0099: a young run with no shared store lease row is not assumed orphaned (degraded/file-lease-only
+    mode, or a live foreign process): it waits for the stale-age limit."""
+    started = datetime.now(UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    _FakeSched()._check_stale_runs()
+    assert stored_run("r1", "p")["status"] == "running"
+
+
+def test_stale_runs_skips_malformed_started_timestamp(runs_dir):
+    put_run("p", {"id": "bad", "project": "p", "loop": "l", "status": "running", "started": "not-a-timestamp"})
+    _FakeSched()._check_stale_runs()
+    assert stored_run("bad", "p")["status"] == "running"
+
+
+def test_stale_runs_does_not_reap_live_foreign_run(runs_dir):
+    """ADR 0099: a fresh shared store lease held by another owner keeps the young run alive."""
+    started = datetime.now(UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    assert STORE.run_lease_claim("p", "r1", "other-host:1:x", time.time()) is True
+    _FakeSched()._check_stale_runs()
+    assert stored_run("r1", "p")["status"] == "running"
+    assert STORE.run_lease("p", "r1") is not None
+
+
+@pytest.mark.parametrize("old", [True, False], ids=["stale", "orphaned"])
+def test_stale_runs_books_a_cancel_requested_run_canceled_without_retry(runs_dir, monkeypatch, old):
+    """ADR 0098/0099: a run a human asked to cancel is booked ``canceled``, never retried and no failure."""
+    started = (
+        datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat() if old else datetime.now(UTC).isoformat()
+    )
+    put_run(
+        "p",
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "status": "running",
+            "started": started,
+            "cancel_requested_at": datetime.now(UTC).isoformat(),
+            "cancel_requested_by": "ann",
+        },
+    )
+    if not old:
+        assert STORE.run_lease_claim("p", "r1", "other-host:1:x", time.time() - 10 * 3600) is True
+    monkeypatch.setattr(scheduler, "_notify", lambda *a, **k: pytest.fail("no alert for a canceled run"))
+    monkeypatch.setattr(retry_chains, "on_run_finished_safe", lambda *a, **k: pytest.fail("never retry"))
+    _FakeSched()._check_stale_runs()
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "canceled"
+    assert rec["cancel_requested_by"] == "ann"
+    assert not rec.get("failure_kind")
+    assert STORE.run_lease("p", "r1") is None
+
+
+@pytest.mark.parametrize(
+    ("lang", "stale_prefix", "orphaned_prefix"),
+    [("en", "stale:", "orphaned:"), ("de", "veraltet:", "verwaist:")],
+)
+def test_stale_reap_error_text_is_localized(runs_dir, monkeypatch, lang, stale_prefix, orphaned_prefix):
+    """ADR 0099: the stored reap error goes through the message catalogs (en/de), never hard-coded English."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    put_run(
+        "p",
+        {
+            "id": "old",
+            "project": "p",
+            "loop": "l",
+            "status": "running",
+            "started": datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat(),
+        },
+    )
+    put_run(
+        "p",
+        {"id": "young", "project": "p", "loop": "l", "status": "running", "started": datetime.now(UTC).isoformat()},
+    )
+    assert STORE.run_lease_claim("p", "young", "other-host:1:x", time.time() - 10 * 3600) is True
+    monkeypatch.setattr(scheduler, "_notify", lambda *a, **k: [])
+    _FakeSched()._check_stale_runs()
+    assert stored_run("old", "p")["error"].startswith(stale_prefix)
+    assert stored_run("young", "p")["error"].startswith(orphaned_prefix)
+
+
+def test_requeue_approved_swallows_errors(monkeypatch, logs):
+    """The periodic requeue (ADR 0099) is best effort: a broken sweep never stops the tick."""
+
+    def _boom():
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr("fabrikant.chat.requeue_approved_runs", _boom)
+    scheduler.Scheduler._requeue_approved()  # does not raise
+    assert "approved runs" in logs()
+
+
+def test_tick_requeues_approved_runs_on_the_sixtieth_tick(projects_dir, monkeypatch):
+    """ADR 0099: the tick itself runs the approved-run requeue (with the stale sweep, ~every 2 min) — the
+    wiring that picks up a decision a CLI process recorded and then exited."""
+    calls: list[bool] = []
+    monkeypatch.setattr("fabrikant.chat.requeue_approved_runs", lambda: calls.append(True) or [])
+    s = _FakeSched()
+    for _ in range(59):
+        s.tick()
+    assert calls == []  # not on every tick
+    s.tick()
+    assert calls == [True]
+
+
+def test_tripped_kill_switch_does_not_requeue_approved_runs(monkeypatch):
+    """ADR 0091/0099: the requeue runs only after the kill-switch check — a tripped switch resumes nothing."""
+    from fabrikant import observability_live as live
+
+    calls: list[int] = []
+    monkeypatch.setattr("fabrikant.chat.requeue_approved_runs", lambda: calls.append(1) or [])
+    ks = live.OrchestratorKillSwitch(live.Consequence.STOP, tail=live.AlertTailSink())
+    ks.stopped = True
+    s = Scheduler(ks)
+    s._tick_n = 59  # the next tick is the 60th: where the periodic requeue would run
+    s.tick()
+    assert calls == []
+
+
+def test_requeue_approved_requeues_an_approval_queued_run(runs_dir, monkeypatch):
+    """ADR 0099: ``Scheduler._requeue_approved`` hands a run whose approval was queued elsewhere (no process
+    resumed it) to the resume worker."""
+    from fabrikant import chat
+
+    put_run(
+        "p",
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "status": "needs_approval",
+            "started": datetime.now(UTC).isoformat(),
+            "approval_queued": datetime.now(UTC).isoformat(),
+            "approved_by": "cli:ann",
+        },
+    )
+    started: list[str] = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    scheduler.Scheduler._requeue_approved()
+    assert started == ["r1"]
 
 
 def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):

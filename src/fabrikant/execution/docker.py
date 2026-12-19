@@ -94,7 +94,9 @@ class DockerRuntime:
                 gh_dir.chmod(0o755)
                 bin_dir.chmod(0o755)
                 wrapper = bin_dir / "gh"
-                wrapper.write_text(sandbox.DOCKER_GH_WRAPPER_SCRIPT)
+                wrapper.write_text(
+                    token_refresh.gh_wrapper_script(sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR)
+                )
                 wrapper.chmod(0o755)
                 refresher = TokenRefresher(gh_dir, Path(token_file), token_key, self._refresh_interval)
         argv = sandbox.render_docker_cmd(cfg, session_id, cmd, exchange, dict(env), shell)

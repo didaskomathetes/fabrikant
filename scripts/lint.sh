@@ -26,7 +26,7 @@ EX_CONFIG=78
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 RUFF_PATHS=(src tests scripts)
-REPORT_RUFF_PATHS=(src tests)  # only what Sonar indexes (sources + tests), otherwise "unresolved file" warnings
+REPORT_RUFF_PATHS=(src tests scripts)  # only what Sonar indexes ([tool.sonar] sources + test), otherwise "unresolved file" warnings
 BANDIT_PATHS=(src)
 BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 

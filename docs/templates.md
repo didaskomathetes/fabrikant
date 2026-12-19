@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Write loops](README.md#-write-loops)</sub>
+
 # Template Library
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template
@@ -97,6 +99,8 @@ For repositories that require [Conventional Commits](https://www.conventionalcom
 of `develop` or `hotfix` to `"{issue_commit_type}"`. Each issue run then takes the type from the issue's labels:
 `enhancement` gives `feat`, `bug` or `hotfix` gives `fix`, `documentation` gives `docs`, anything else `chore`. With
 several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a breaking change by editing the title before the merge.
+Dotted slice references in an issue title (`#165.6 …`) are rendered without `#` (`165.6 …`) in generated PR titles and commit
+subjects so a closing-keyword prefix such as `fix:` cannot close the parent issue `#165` when the slice merges.
 
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 

@@ -45,7 +45,14 @@ from pathlib import Path
 from . import gitops, run_lease
 from .failures import GitError
 from .pushpolicy import DETERMINISTIC_IDENTITY, DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushPolicy, git
-from .runartifacts import ArtifactKind, ArtifactStore, ArtifactStoreError, ArtifactTooLarge, store_for
+from .runartifacts import (
+    ArtifactKind,
+    ArtifactNotFound,
+    ArtifactStore,
+    ArtifactStoreError,
+    ArtifactTooLarge,
+    store_for,
+)
 from .secrets import secret_shapes
 
 #: Ref family of the run checkpoints (the result-bundle namespace).
@@ -230,7 +237,7 @@ class Discard(StrEnum):
     UNRELATED = "unrelated"  # no common history with the base (or a prerequisite is missing)
     ALREADY_IN_BASE = "already_in_base"
     PROTECTED_PATHS = "protected_paths"  # a block/decide path of the push policy
-    SECRET_SCAN = "secret_scan"
+    SECRET_SCAN = "secret_scan"  # nosec B105 # scan status value, not a secret
     CONFLICT = "conflict"  # the rebase onto the base conflicts
     ERROR = "error"
 
@@ -309,10 +316,10 @@ def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy 
     Raises :class:`Discarded` with the reason; see :func:`_recover_fetched` for the checks after the fetch."""
     try:
         data = store_for(found.store).get(project, found.run_id, ArtifactKind.CHECKPOINT)
+    except ArtifactNotFound:
+        raise Discarded(Discard.MISSING, found.store) from None
     except (ArtifactStoreError, OSError) as e:
         raise Discarded(Discard.ERROR, str(e)) from e
-    if data is None:
-        raise Discarded(Discard.MISSING, found.store)
     ref = run_ref(found.run_id)
     with tempfile.TemporaryDirectory(prefix="fabrikant-checkpoint-") as tmp:
         path = Path(tmp) / "checkpoint.bundle"
@@ -439,7 +446,7 @@ def unsnapshot(worktree: Path) -> bool:
 class ScanFinding(StrEnum):
     """Why the secret scan withholds a checkpoint (it can be neither redacted nor recovered in part)."""
 
-    SECRET = "secret"  # a secret shape in an added line or a commit message
+    SECRET = "secret"  # a secret shape in an added line or a commit message  # nosec B105 # scan status value, not a secret
     BINARY = "binary"  # a binary addition (the push path refuses binary, too)
     OVERSIZE = "oversize"  # more diff than the scan reads: it must see every added line
 

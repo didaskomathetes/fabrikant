@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Contribute](README.md#-contribute)</sub>
+
 # Installing fabrikant and writing step plugins
 
 See [ADR 0069](adr/0069-distribution-and-plugin-contract.md) for the design.

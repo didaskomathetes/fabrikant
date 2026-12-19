@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # HTTP API
 
 Served by `fabrikant serve` (default `127.0.0.1:8321`). The table is generated from the server's route table
@@ -26,7 +28,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/projects/<name>/branches` | GET | — | viewer | Available branches + current branch (ADR 0004) |
 | `/api/projects/<name>/branch` | POST | `{"branch"}` | admin | Switch the target branch (override, ADR 0004) |
 | `/api/projects/<name>/state` | POST | `{"state","loop"?,"until"?}` | operator | Set `active`/`paused`/`disabled` for a project (or loop) (ADR 0019) |
-| `/api/runs?project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=` | GET | — | viewer | Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or `cursor`, the history search: free text (run ID, loop, trigger, status, note, step summaries; not the log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` (ADR 0034, 0035) |
+| `/api/runs?project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=` | GET | — | viewer | Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or `cursor`, the history search: free text (run ID, loop, trigger, status, note, who started it, step summaries; not the log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` (ADR 0034, 0035) |
 | `/api/runs` | POST | `{"project","loop","note"?,"vars"?}` | operator | Start a run; if the project is running, it is queued (202, `queued: true`, record status `queued`) and starts with priority over trigger runs (ADR 0015). The response contains `run_id` |
 | `/api/run/<id>?project=` | GET | — | viewer | Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`) |
 | `/api/run/<id>/log?project=&lines=` | GET | — | viewer | Raw run log as plain text (tail via `lines`) |
@@ -69,6 +71,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/webhook/<project>/<loop>` | POST | — | signature | Start a run from an `on_webhook` trigger ([triggers](triggers.md)) |
 | `/api/alert/<project>/<loop>` | POST | — | signature | Start a triage run from an `on_alert` trigger ([triggers](triggers.md)) |
 | `/api/mcp` | POST | `JSON-RPC` | API token (role per tool) | MCP over streamable HTTP for any MCP client (`FABRIKANT_MCP_HTTP=1`, needs authentication); `Authorization: Bearer <API token>`, tools by the token user's role ([MCP](mcp.md#hosted-profile)) |
+| `/api/memory-gateway` | POST | `JSON` | gateway credential + run token | One memory read of an agent session, made by the memory gateway (ADR 0095): `Authorization: Bearer <FABRIKANT_MEMORY_GATEWAY_TOKEN>` and the session's run token; 404 when unset |
 | `/api/mcp` | GET | — | API token (role per tool) | `405`: no server-initiated stream (stateless) |
 | `/api/mcp` | DELETE | — | API token (role per tool) | `405`: no MCP session (stateless) |
 | `/api/tokens?user=&all=` | GET | — | viewer | The caller's API tokens (never their secrets); an admin may pass `user` or `all=1` |

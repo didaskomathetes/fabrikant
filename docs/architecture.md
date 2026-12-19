@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Start here](README.md#-start-here)</sub>
+
 # Architecture overview
 
 fabrikant defines agentic development loops as YAML specs, runs them locally and lets you steer them from a web
@@ -36,18 +38,56 @@ the [ADRs](adr/README.md); the plan is in the [roadmap](roadmap.md).
 
 ## Components
 
-The diagram in the [README](../README.md#how-it-fits-together) maps to code as follows. Each substrate-specific
-piece sits behind a port, so deployments (local, server, cluster) differ only in which adapter is registered.
+Each substrate-specific piece sits behind a port, so deployments (local, server, cluster) differ only in which
+adapter is registered. The diagram (the README shows a drawn version of it, `docs/images/architecture.svg`, generated
+by `scripts/render-readme-art.py`: keep the two in step):
+
+```mermaid
+flowchart LR
+    subgraph In["Inputs"]
+        TR["Triggers<br/>cron · issue/PR · webhook · Slack"]
+        UI["Web UI · CLI · Chat · MCP"]
+    end
+    SP[("Specs<br/>YAML + plugins")]
+    subgraph Core["Engine"]
+        SCH["Scheduler"]
+        ENG["Conductor<br/>deterministic, gates"]
+        LCH["Run launcher<br/>port"]
+    end
+    subgraph Work["Execution"]
+        RUN["Runner<br/>steps · worktree"]
+        AG["Agent backend<br/>Claude · Codex · Copilot · opencode"]
+        SBX["Sandbox<br/>per-run container"]
+    end
+    EGR["Egress proxy<br/>default-deny allowlist"]
+    ST[("Run store<br/>+ session logs")]
+    HOST["Code host<br/>GitHub · GitLab"]
+    NET(("Internet<br/>LLM APIs"))
+
+    TR --> SCH --> ENG
+    UI <--> ENG
+    SP --> ENG
+    ENG --> LCH --> RUN
+    RUN --> AG
+    AG --- SBX
+    SBX --> EGR --> NET
+    RUN --> HOST
+    ENG <--> ST
+    RUN --> ST
+    ENG -. approval gate .-> UI
+```
+
+The components map to code as follows:
 
 | Component | Role | Code |
 |---|---|---|
 | Scheduler | cron, file, issue/PR and Slack triggers | `scheduler.py`, `webhook.py` |
 | Conductor | deterministic loop engine, approval gates, retries | `engine.py`, `approval.py` |
-| Run launcher (port) | executes run work; in-process worker pool today, k8s/ECS later | `launcher/` |
+| Run launcher (port) | executes run work; `inprocess` worker pool or `k8s-job` Kubernetes Job, ECS later | `launcher/`, `k8s/job_launcher.py` |
 | Runner | steps in an isolated git worktree | `steps/`, `gitops.py` |
 | Agent backend (port) | replaceable CLI/server agents | `backends/` |
 | Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`), ADR 0054 exchange | `sandbox.py` |
-| Sandbox runtime port | where an execution runs: host, Docker (ADR 0075); the core imports no adapter | `execution/` |
+| Sandbox runtime port | where an execution runs: host, Docker or Kubernetes (`FABRIKANT_SANDBOX_RUNTIME`, ADR 0075); the core imports no adapter | `execution/`, `k8s/` |
 | Egress proxy | default-deny allowlist for agent traffic (ADR 0051) | `egress.py` |
 | Run store | SQL store (SQLite or PostgreSQL), session log | `runstore.py`, `runstore_sql.py` |
 | Code host (port) | GitHub, GitLab or registered provider | `hosting/` |

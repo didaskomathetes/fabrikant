@@ -155,6 +155,10 @@ runs = Table(
     # Durable run checkpoint (ADR 0082): the store that holds it and the commit it must carry; ''/NULL = none.
     Column("checkpoint_store", Text),
     Column("checkpoint_sha", Text),
+    # Pause artifacts (ADR 0075, #141): the store that holds the workspace/agent-state artifacts and their digests.
+    Column("pause_store", Text),
+    Column("pause_digest", Text),
+    Column("agent_state_digest", Text),
     Column("golden", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),
@@ -204,20 +208,49 @@ def _step_fk() -> ForeignKeyConstraint:
     return ForeignKeyConstraint(["run_id", "step_idx"], ["steps.run_id", "steps.idx"], ondelete="CASCADE")
 
 
+def _usage_columns() -> list[Column]:
+    """Token/cost columns of one agent session (step usage and extra step records)."""
+    return [
+        Column("model", Text),
+        Column("provider", Text),
+        Column("prompt_tokens", Integer),
+        Column("completion_tokens", Integer),
+        Column("total_tokens", Integer),
+        Column("cost_usd", Float),
+        Column("cache_read_tokens", Integer),
+        Column("cache_write_tokens", Integer),
+        Column("billing", Text),
+    ]
+
+
 step_usage = Table(
     "step_usage",
     metadata,
     Column("run_id", Text, primary_key=True),
     Column("step_idx", Integer, primary_key=True),
-    Column("model", Text),
-    Column("provider", Text),
-    Column("prompt_tokens", Integer),
-    Column("completion_tokens", Integer),
-    Column("total_tokens", Integer),
-    Column("cost_usd", Float),
-    Column("cache_read_tokens", Integer),
-    Column("cache_write_tokens", Integer),
-    Column("billing", Text),
+    *_usage_columns(),
+    _step_fk(),
+)
+
+# Extra visible executions a step produced besides its own record (ADR 0097, migration 0023), e.g. a gate's
+# "test · fix 1" agent session and "test · retry 1" re-run; ordered by ``seq``, usage inline (one session each).
+step_records = Table(
+    "step_records",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("step_idx", Integer, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("type", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("duration_s", Float),
+    Column("summary", Text),
+    Column("output", Text),
+    Column("failure_kind", Text),
+    *_usage_columns(),
+    CheckConstraint(in_enum("status", StepStatus), name="status"),
+    CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
+    CheckConstraint(f"failure_kind IS NULL OR {_FAILED_STEP}", name="failure_kind_only_failed"),
     _step_fk(),
 )
 
@@ -362,6 +395,7 @@ run_checkpoints = Table(
 RECORD_CHILD_TABLES = (
     steps,
     step_usage,
+    step_records,
     review_results,
     review_findings,
     review_acceptance,
@@ -509,6 +543,49 @@ run_memory_refs = Table(
     CheckConstraint("version >= 1", name="version_positive"),
 )
 Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)
+
+# Memory gaps of a run (ADR 0095): a version a replay or golden eval should get from its frozen set but cannot (deleted,
+# or sealed — sealing wins over replay). A run with a gap is not a faithful replay.
+run_memory_gaps = Table(
+    "run_memory_gaps",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("memory_id", Text, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("noted_at", Text, nullable=False),
+)
+
+# Memory proposals of a run's agent sessions (ADR 0095): taken and scanned when the session ends, shared with later
+# sessions of the run and its retry chain as unapproved data, filed as ``memory_change`` requests after the run.
+run_memory_proposals = Table(
+    "run_memory_proposals",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("step", Text, nullable=False),
+    Column("proposal", Text, nullable=False),  # JSON: the agent's proposal as taken (shape-checked)
+    Column("scan_verdict", Text, nullable=False),  # clean | suspicious (quarantined ones are never stored)
+    Column("scan_findings", Text, nullable=False),  # JSON list of {rule, severity, snippet}
+    Column("created_at", Text, nullable=False),
+    Column("request_id", Text),  # the memory_change request it was filed as
+    Column("filing_error", Text),  # why filing it was refused
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+)
+
+# Run tokens of the memory gateway (ADR 0095): one per agent session, only the SHA-256 of the secret is stored. Valid
+# until it expires or is revoked, and only while its run is running.
+run_memory_tokens = Table(
+    "run_memory_tokens",
+    metadata,
+    Column("token_hash", Text, primary_key=True),
+    Column("run_id", Text, _run_fk(), nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("expires_at", Text, nullable=False),
+    Column("revoked_at", Text),
+    CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
+)
+Index("ix_run_memory_tokens_run", run_memory_tokens.c.run_id)
 
 # Run liveness lease in the store (ADR 0075 stage 2, #51): one row per live run, claimed before
 # the run record exists (hence no FK to ``runs``), renewed by the orchestrator's heartbeat

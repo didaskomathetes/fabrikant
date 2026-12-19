@@ -44,7 +44,7 @@ def with_http_headers(base: Mapping[str, str], remote: str, headers: Mapping[str
 
 
 # User name GitHub expects with an installation or personal access token over HTTP Basic.
-GITHUB_TOKEN_USER = "x-access-token"
+GITHUB_TOKEN_USER = "x-access-token"  # nosec B105 # HTTP Basic user name, not a password
 
 
 def github_token_env(base: Mapping[str, str], remote: str, token: str) -> dict[str, str] | None:

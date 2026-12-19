@@ -35,7 +35,7 @@ from .tokens import MILLION, TokenCounts
 log = logging.getLogger("fabrikant.connections")
 
 KEY_ENV = "FABRIKANT_SECRET_KEY"
-SECRET_KEY_FILE = "secret.key"
+SECRET_KEY_FILE = "secret.key"  # nosec B105 # key file name, not a secret
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 ENV_AGENT_NAME = "env"
 DRIVER_HTTP = "http"  # LLM: OpenAI-compatible endpoint (counterpart to the CLI drivers)
@@ -431,7 +431,7 @@ def list_connections(kind: ConnectionKind | None = None, *, with_secret: bool = 
     merged: dict[tuple[ConnectionKind, str], Connection] = {}
     for c in env_connections() + db_connections(with_secret=with_secret):
         if not with_secret and c.secret:
-            c = replace(c, secret="")
+            c = replace(c, secret="")  # nosec B106 # empty value clears the secret, not a credential
         if kind is None or c.kind is kind:
             merged[(c.kind, c.name)] = c
     return list(merged.values())
@@ -452,7 +452,7 @@ def _env_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool
     ``with_secret=False`` strips the env secret, so the display-only contract of
     :func:`apply_to_step` holds on the fallback path too."""
     conn = next((c for c in env_connections() if c.kind is kind and (name is None or c.name == name)), None)
-    return replace(conn, secret="") if conn is not None and not with_secret else conn
+    return replace(conn, secret="") if conn is not None and not with_secret else conn  # nosec B106 # empty value clears the secret, not a credential
 
 
 def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:

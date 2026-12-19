@@ -251,6 +251,9 @@ class OneShotCliBackend:
         self.extra_env: dict[str, str] = {}
         # Host refs an isolated result may descend from besides the base (#581; set by the agent step).
         self.result_refs: tuple[str, ...] = ()
+        # Whether a retryable result rejection restarts the session (#595; the agent step clears it for a
+        # step whose agent acts on GitHub: a fresh session would repeat its pushes and replies).
+        self.retry_rejected_result = True
         # Egress profile of an isolated session (`sandbox.EGRESS_AGENT`; the chat copilot sets `EGRESS_CHAT`).
         self.egress = sandbox.EGRESS_AGENT
         self._sessions: dict[str, dict] = {}
@@ -546,8 +549,13 @@ class OneShotCliBackend:
                 live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
                 res = {**base, **live, "status": "failed", "text": f"{self.name}: Sandbox — {e}", **partial}
                 if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
-                    # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
-                    res["retryable"] = True
+                    if self.retry_rejected_result:
+                        # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
+                        res["retryable"] = True
+                    else:
+                        # #595: the agent acted on GitHub; a restart would redo that — fail as an outcome.
+                        res["text"] += " — " + t("backends._oneshot.result_rejected_not_restarted")
+                        res["failure_kind"] = FailureKind.OUTCOME.value
                 return self._with_exit(res, rc, err)
         if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
             # The shell in the execution could not start the CLI (`health` cannot check an isolated image).

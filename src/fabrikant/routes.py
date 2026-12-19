@@ -35,6 +35,8 @@ class Route:
     #: The route checks its own bearer credential (the hosted MCP endpoint's per-user API token): no session,
     #: origin, CSRF or role check here; unlike a signed route it is not reachable through the tunnel host.
     bearer: bool = False
+    #: Display label for the docs' Role column when neither :attr:`signed` nor :attr:`bearer` describes its auth.
+    docs_auth: str = ""
     _pattern: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

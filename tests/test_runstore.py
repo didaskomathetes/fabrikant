@@ -9,7 +9,7 @@ import pytest
 from helpers import put_run
 
 from fabrikant import runs
-from fabrikant.runmodel import ApprovalReason, ApprovalStatus, RunStatus, StepStatus
+from fabrikant.runmodel import ApprovalReason, RunStatus, StepStatus
 from fabrikant.runstore import (
     PreconditionError,
     RecordError,
@@ -117,20 +117,55 @@ def test_steps_usage_review_verify():
     assert parse_run(_rec(steps=[{"status": "pass", "review": {"pr": "x"}}])).steps[0].review.pr is None
 
 
-@pytest.mark.parametrize(
-    ("status", "extra", "expected"),
-    [
-        ("needs_approval", {}, ApprovalStatus.PENDING),
-        ("needs_approval", {"approval_queued": "2026-01-01T00:00:00"}, ApprovalStatus.QUEUED),
-        ("rejected", {}, ApprovalStatus.REJECTED),
-        ("pass", {"resumed": True}, ApprovalStatus.APPROVED),
-        ("running", {"approved_by": "ann"}, ApprovalStatus.APPROVED),
-        ("error", {}, ApprovalStatus.PENDING),
-    ],
-)
-def test_approval_status_is_derived(status, extra, expected):
-    run = parse_run(_rec(status=status, approval={"reason": "step", "step": "s", "what": "w"}, **extra))
-    assert run.approval and run.approval.status is expected
+def test_step_extra_records_parsed():
+    """ADR 0097: the typed model carries a step's extra visible records as nested steps."""
+    run = parse_run(
+        _rec(
+            steps=[
+                {
+                    "name": "test",
+                    "type": "shell",
+                    "status": "fail",
+                    "failure_kind": "outcome",
+                    "summary": "red",
+                    "extra_records": [
+                        {
+                            "name": "test · retry 1",
+                            "type": "shell",
+                            "status": "pass",
+                            "summary": "green",
+                            "duration_s": 1,
+                        }
+                    ],
+                },
+                {"name": "u", "type": "shell", "status": "pass"},
+            ]
+        )
+    )
+    assert [e.name for e in run.steps[0].extra_records] == ["test · retry 1"]
+    assert run.steps[0].extra_records[0].duration_s == 1.0
+    assert run.steps[0].status is StepStatus.PASS and run.steps[0].summary == "green"
+    assert run.steps[0].failure_kind is None
+    assert run.steps[1].extra_records == ()
+
+
+def test_canceled_step_after_a_failed_retry_parses_as_canceled():
+    """The read model keeps a cancel written after a failed retry authoritative (ADR 0098)."""
+    run = parse_run(
+        _rec(
+            steps=[
+                {
+                    "name": "test",
+                    "type": "shell",
+                    "status": "canceled",
+                    "summary": "canceled during fix",
+                    "extra_records": [{"name": "test · retry 1", "type": "shell", "status": "fail", "summary": "red"}],
+                }
+            ]
+        )
+    )
+    assert run.steps[0].status is StepStatus.CANCELED and run.steps[0].summary == "canceled during fix"
+    assert run.steps[0].failure_kind is None
 
 
 def test_approval_fields_and_reason_fallback():

@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Use it](README.md#-use-it)</sub>
+
 # MCP server (ADR 0064)
 
 > Two profiles: the **local profile** below (`fabrikant mcp`, stdio, the OS user is the identity) and the
@@ -87,6 +89,29 @@ The approvals inbox shows a `spec_change` with the whole diff of the spec file a
 For a server installation (e.g. Kubernetes) the same tools are served by the fabrikant server itself, over the
 MCP streamable-HTTP transport at `/api/mcp`, so an MCP client needs a URL and a personal token, not a shell on the
 server. It runs only with authentication.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP client
+    participant S as fabrikant server (POST /api/mcp)
+    participant T as token check (api_tokens, user store role)
+    participant R as RBAC gate (ADR 0030 roles)
+    participant P as fabrikant primitives
+    participant H as Human (UI / `fabrikant requests`)
+
+    C->>S: POST /api/mcp with Bearer `fbk_` API token
+    S->>T: refuse Origin header (403), authenticate token (401 if unknown, revoked, expired, outdated)
+    T-->>S: user and current role
+    S->>R: tools/list filtered, every tools/call checked (403 outside role)
+    R->>P: permitted call, audited as actor `mcp:<user>`
+    P-->>R: result
+    R-->>C: masked result / `isError`
+    C->>R: create_decision_request (spec_change allowed for operator)
+    R->>P: decision request, never decided by a client
+    P-->>C: request id
+    H->>P: approve / reject in UI or `fabrikant requests`
+```
 
 **Turn it on:** set `FABRIKANT_MCP_HTTP=1` for `fabrikant serve`, with `FABRIKANT_AUTH=local` (or `oidc`, see
 below). With `FABRIKANT_AUTH=none` the server refuses to start. The endpoint shares the server's address, so put

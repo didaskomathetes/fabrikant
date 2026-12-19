@@ -1723,7 +1723,7 @@ def hosting_kind(repo: str) -> str:
     if explicit:
         return explicit
     ref = repo.strip()
-    if ref.startswith(("http://", "https://")):
+    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
         host = ref.split("://", 1)[1].split("/", 1)[0].lower()
     elif ref.startswith("git@"):
         host = ref.split("@", 1)[1].split(":", 1)[0].lower()

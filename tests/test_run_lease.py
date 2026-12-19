@@ -36,6 +36,37 @@ def _dead_pid() -> int:
 
 
 # ---------------------------------------------------------------- lease primitives
+def test_is_held_without_any_lease_is_false(runs_dir):
+    """No file lease and no store row: the owner is gone (ADR 0099 stale sweep relies on this)."""
+    assert run_lease.is_held(PROJECT, "never-claimed") is False
+
+
+def test_is_held_counts_a_fresh_foreign_store_lease(runs_dir):
+    assert STORE.run_lease_claim(PROJECT, "held-foreign", "other-host:1:x", time.time()) is True
+    assert run_lease.is_held(PROJECT, "held-foreign") is True
+
+
+def test_is_held_expired_store_lease_is_false(runs_dir):
+    assert STORE.run_lease_claim(PROJECT, "held-expired", "other-host:1:x", time.time() - 10 * 3600) is True
+    assert run_lease.is_held(PROJECT, "held-expired") is False
+
+
+def test_is_held_counts_own_fresh_file_lease(runs_dir):
+    _foreign_lease("held-file", pid=os.getpid(), heartbeat=time.time())
+    assert run_lease.is_held(PROJECT, "held-file") is True
+
+
+def test_is_held_store_error_fails_closed(runs_dir, monkeypatch):
+    def _boom(*a, **k):
+        raise RunStoreError("down")
+
+    class _BoomStore:
+        run_lease = staticmethod(_boom)
+
+    monkeypatch.setattr(run_lease, "_store", lambda: _BoomStore())
+    assert run_lease.is_held(PROJECT, "whatever") is True
+
+
 def test_anchor_lives_under_state_dir():
     assert run_lease.run_lease_anchor(PROJECT, "r1") == config.STATE_DIR / config.RUN_LEASES_DIRNAME / PROJECT / "r1"
 
@@ -69,6 +100,68 @@ def test_held_takes_over_a_dead_owners_lease():
         lease = gitops.read_lease(run_lease.run_lease_anchor(PROJECT, "r1"))
         assert lease is not None and lease.pid == os.getpid()
     assert not _lease_file("r1").exists()
+
+
+def test_acquire_hands_lease_to_held_with_token_without_releasing(runs_dir):
+    lease = run_lease.acquire(PROJECT, "r1")
+    try:
+        assert lease.is_owned()
+        with run_lease.held(PROJECT, "r1", lease_token=lease.token) as adopted:
+            assert adopted is lease
+            assert lease.adopted is True
+        assert lease.is_owned()  # the dispatcher's watcher releases the handed-off lease
+        assert run_lease.is_held(PROJECT, "r1")
+    finally:
+        lease.release()
+    assert not lease.is_owned()
+    assert not _lease_file("r1").exists()
+    assert STORE.run_lease(PROJECT, "r1") is None
+
+
+def test_acquire_refuses_second_lease_in_process_and_wrong_token(runs_dir):
+    lease = run_lease.acquire(PROJECT, "r2")
+    try:
+        with pytest.raises(gitops.LeaseHeldError):
+            run_lease.acquire(PROJECT, "r2")
+        with pytest.raises(gitops.LeaseHeldError), run_lease.held(PROJECT, "r2"):
+            pytest.fail("pending handoff must not start without its lease token")
+        with pytest.raises(gitops.LeaseHeldError), run_lease.held(PROJECT, "r2", lease_token="wrong"):
+            pytest.fail("wrong token must not adopt")
+        assert lease.is_owned()
+    finally:
+        lease.release()
+
+
+def test_release_handoff_releases_pending_lease_for_remote_process(runs_dir):
+    lease = run_lease.acquire(PROJECT, "r-handoff")
+    assert run_lease.release_handoff(PROJECT, "r-handoff", "") is False
+    assert run_lease.release_handoff(PROJECT, "r-handoff", "wrong") is False
+    assert lease.is_owned()
+    assert run_lease.release_handoff(PROJECT, "r-handoff", lease.token) is True
+    assert not lease.is_owned()
+    assert lease.handed_off is True
+    assert lease.can_book_failure() is True
+    assert not run_lease.is_held(PROJECT, "r-handoff")
+    assert not _lease_file("r-handoff").exists()
+    assert STORE.run_lease(PROJECT, "r-handoff") is None
+    assert run_lease.release_handoff(PROJECT, "r-handoff", lease.token) is False
+
+
+def test_lost_lease_may_not_book_failure(runs_dir):
+    lease = run_lease.acquire(PROJECT, "r-lost")
+    lease.release()
+    assert lease.can_book_failure() is False
+
+
+def test_held_is_reentrant_in_the_same_process_and_outer_releases(runs_dir):
+    with run_lease.held(PROJECT, "r3") as outer:
+        with run_lease.held(PROJECT, "r3") as inner:
+            assert inner is outer
+            assert outer.is_owned()
+        assert outer.is_owned()
+        assert run_lease.is_held(PROJECT, "r3")
+    assert not outer.is_owned()
+    assert not run_lease.is_held(PROJECT, "r3")
 
 
 def test_held_elsewhere_by_live_process_with_fresh_heartbeat():
@@ -170,6 +263,20 @@ def test_store_lease_expired_or_nonfinite_does_not_protect(runs_dir):
     assert not run_lease.is_held_elsewhere(PROJECT, "stale")
     assert STORE.run_lease_claim(PROJECT, "forever", OTHER, float("inf")) is True
     assert not run_lease.is_held_elsewhere(PROJECT, "forever")  # corrupt heartbeat never protects
+
+
+def test_store_lease_expired_requires_an_expired_store_row(runs_dir):
+    """ADR 0099: only an existing, expired store lease row counts as orphaned — no row is not visible."""
+    assert run_lease.store_lease_expired(PROJECT, "never-claimed") is False
+    _foreign_store_lease("fresh", time.time())
+    assert run_lease.store_lease_expired(PROJECT, "fresh") is False
+    _foreign_store_lease("dead", time.time() - config.WORKTREE_LEASE_TIMEOUT_S - 60)
+    assert run_lease.store_lease_expired(PROJECT, "dead") is True
+
+
+def test_store_lease_expired_fails_closed_on_store_error(runs_dir, monkeypatch):
+    monkeypatch.setattr(run_lease, "_store", lambda: _BrokenStore())
+    assert run_lease.store_lease_expired(PROJECT, "r1") is False
 
 
 def test_reaper_spares_run_with_fresh_store_lease_on_another_host(runs_dir):

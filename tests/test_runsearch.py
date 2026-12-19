@@ -13,7 +13,8 @@ import pytest
 from helpers import not_none, put_run
 
 from fabrikant import runsearch
-from fabrikant.runstore import STORE
+from fabrikant.runquery import RunQuery
+from fabrikant.runstore import STORE, parse_run
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -110,6 +111,25 @@ def test_text_search_covers_note_trigger_step_summaries(idx):
     assert _ids(runsearch.search_runs("p", q="boom Step")) == [rec3["id"]]  # AND
     assert _ids(runsearch.search_runs("p", q="refused")) == [rec3["id"]]  # case-insensitive
     assert runsearch.search_runs("p", q="notpresent")["runs"] == []
+
+
+def test_search_finds_and_returns_who_started_a_run(idx):
+    """started_by (ADR 0030) is searchable and part of the row; a trigger run has "" (stored as NULL)."""
+    by_mcp, by_ui, by_trigger = _rec(1, started_by="mcp:dom"), _rec(2, started_by="sameer"), _rec(3, trigger="cron")
+    _save_all([by_mcp, by_ui, by_trigger])
+    rows = {r["id"]: r["started_by"] for r in runsearch.search_runs("p")["runs"]}
+    assert rows == {by_mcp["id"]: "mcp:dom", by_ui["id"]: "sameer", by_trigger["id"]: ""}
+    assert _ids(runsearch.search_runs("p", q="mcp")) == [by_mcp["id"]]
+    assert _ids(runsearch.search_runs("p", q="dom")) == [by_mcp["id"]]
+    assert _ids(runsearch.search_runs("p", q="SAMEER")) == [by_ui["id"]]
+
+
+def test_reference_matcher_searches_started_by():
+    """RunQuery.matches (reference semantics for every backend) agrees with the SQL filter on started_by."""
+    run = parse_run(_rec(1, started_by="cli:alice"))
+    assert RunQuery(words=("alice",)).matches(run)
+    assert RunQuery(words=("cli",)).matches(run)
+    assert not RunQuery(words=("bob",)).matches(parse_run(_rec(2)))
 
 
 def test_log_text_is_not_searched(idx):

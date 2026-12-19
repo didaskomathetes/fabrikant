@@ -603,7 +603,7 @@ def archive_and_strip(ctx: RelayContext, ws: Workspace, state: StatusState, dige
     Removal happens only after a verified archive; if the archive fails, the trail stays on the
     branch and the status comment warns (the audit verdict stays valid)."""
     cfg_archive = ctx.cfg.trail_archive
-    assert cfg_archive is not None
+    assert cfg_archive is not None  # nosec B101 # internal invariant, not input validation
     issue = ws.issue
     archiver = ctx.archive(cfg_archive.type, ws)
     commit = ws.git("rev-parse", "HEAD").strip()

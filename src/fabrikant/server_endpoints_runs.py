@@ -43,7 +43,7 @@ from .runmeta import run_meta
 from .runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
 from .runstore import PreconditionError
 from .server_handler_base import HandlerBase
-from .specs import load_projects
+from .specs import load_projects, run_var_conflict
 
 
 class RunStartResult(NamedTuple):
@@ -247,6 +247,12 @@ class RunEndpointsMixin(HandlerBase):
             self._json({"error": _t("server.vars_must_be_an_object")}, 400)
             return
         initial_vars = {str(k): str(v) for k, v in (raw_vars or {}).items()} or None
+        # A payload var that names a spec `vars:` key would be silently ignored (spec_expand
+        # substitutes it when the spec loads) — refuse with 400 before the claim.
+        conflict = run_var_conflict(name, initial_vars or {})
+        if conflict:
+            self._json({"error": t("runs.var_is_spec_var", var=conflict)}, 400)
+            return
 
         blocked = pause.manual_block_reason(name, lname)
         if blocked:

@@ -23,6 +23,7 @@ from .failures import Failure, classify_exception
 from .i18n import t as _t
 from .launcher import LauncherStatus, RunLauncher, create_launcher
 from .runmodel import RunStatus
+from .runrequest import RunRequest
 from .runs import (
     RunClaim,
     list_runs,
@@ -296,6 +297,92 @@ def _start_block_reason(name: str, lname: str, *, trigger_origin: bool) -> str |
     return None if state == pause.ACTIVE else state
 
 
+def run_request(
+    name: str,
+    lname: str,
+    *,
+    trigger: str = "manual",
+    note: str = "",
+    resume_id: str | None = None,
+    initial_vars: dict | None = None,
+    run_id: str | None = None,
+    held_scope: str | None = None,
+    actor: str | None = None,
+    attempt: int = 0,
+    retry_of: str = "",
+    chain_key: str = "",
+    replay_of: str = "",
+    lease_token: str = "",
+    record_claimed: bool = False,
+) -> dict:
+    """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
+
+    Builds a :class:`RunRequest`, starts it via ``launcher.start`` and waits for the
+    outcome; booking and errors stay in the core runner. Callers with a structured
+    claim pass its scope (``held_scope``) so the config-change note is preserved."""
+    request = RunRequest(
+        project=name,
+        loop=lname,
+        trigger=trigger,
+        run_id=resume_id or run_id or f"{config.now_id()}-{lname}",
+        initial_vars=dict(initial_vars or {}),
+        attempt=attempt,
+        retry_of=retry_of,
+        replay_of=replay_of,
+        note=note,
+        actor=actor,
+        resume_id=resume_id,
+        chain_key=chain_key,
+        held_scope=held_scope or "",
+        lease_token=lease_token,
+        record_claimed=record_claimed,
+    )
+    launcher = _eng()._get_launcher()
+    if not (hasattr(launcher, "start") and hasattr(launcher, "wait")):
+        # Legacy/structural doubles and adapters without the run-level contract keep
+        # the direct core path (the launcher port requires start/wait since #644).
+        eng = _eng()
+        eng._enter_launcher_runner()
+        try:
+            return eng.run_loop(
+                name,
+                lname,
+                trigger=trigger,
+                note=note,
+                resume_id=resume_id,
+                initial_vars=initial_vars,
+                run_id=run_id,
+                held_scope=held_scope,
+                actor=actor,
+                attempt=attempt,
+                retry_of=retry_of,
+                chain_key=chain_key,
+                replay_of=replay_of,
+                lease_token=lease_token,
+                record_claimed=record_claimed,
+            )
+        finally:
+            eng._leave_launcher_runner()
+    handle = launcher.start(request)
+    outcome = launcher.wait(handle)
+    if outcome is None:
+        raise RuntimeError(_t("engine.run_outcome_missing", run_id=request.run_id))
+    record = outcome.record
+    if outcome.exception is not None:
+        # Local adapter: preserve the runner's original exception type and traceback for callers.
+        raise outcome.exception
+    if record is not None:
+        # Adapters that only report a runner exception as this minimal error record:
+        # re-raise so callers can fail a queued placeholder as before.
+        if set(record) == {"id", "error"} and outcome.status == RunStatus.ERROR.value:
+            raise RuntimeError(str(record["error"]))
+        return record
+    stored = _eng().get_run(request.run_id, name)
+    if stored is not None:
+        return stored
+    return {"id": request.run_id, "project": name, "loop": lname, "status": outcome.status}
+
+
 def _safe_run(
     name: str,
     lname: str,
@@ -366,6 +453,16 @@ def start_run(
             actor=actor,
         )
 
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record.
+        run_id = run_id or f"{config.now_id()}-{lname}"
+        if persist:
+            _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        _run_callback(on_claimed, name, lname)
+        if done is not None:
+            done.set()
+        return True
+
     # Resolve the launcher before mutating `_queued_triggers`: an unknown
     # substrate (FABRIKANT_LAUNCHER) raises without permanently suppressing the trigger.
     launcher = _eng()._get_launcher()
@@ -430,7 +527,7 @@ def start_run(
             return
         _run_callback(on_claimed, name, lname)
         try:
-            _eng().run_loop(
+            run_request(
                 name,
                 lname,
                 trigger=trigger,
@@ -499,12 +596,7 @@ def _claim_trigger_run_checked(
     if not _is_once_trigger(trigger):
         return claim, None
     try:
-        # `queued` placeholders do not count: our own persisted record carries this
-        # trigger, and a still-queued copy has claimed nothing (the claim above and
-        # the in-memory queue dedup serialize the copies). A started/finished record
-        # counts as before.
-        seen_statuses = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
-        seen = trigger in _eng().loop_run_triggers(name, lname, statuses=seen_statuses)
+        seen = _once_trigger_already_ran(name, lname, trigger)
     except BaseException:
         claim.release()
         raise
@@ -512,6 +604,18 @@ def _claim_trigger_run_checked(
         claim.release()
         return None, _t("engine.trigger_already_ran")
     return claim, None
+
+
+def _once_trigger_already_ran(name: str, lname: str, trigger: str) -> bool:
+    """Execution-time dedup of a once trigger (checked while holding the run claim).
+
+    ``queued`` placeholders do not count: our own persisted record carries this trigger,
+    and a still-queued copy has claimed nothing (the claim and the in-memory queue dedup
+    serialize the copies). A started/finished record counts."""
+    if not _is_once_trigger(trigger):
+        return False
+    seen_statuses = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
+    return trigger in _eng().loop_run_triggers(name, lname, statuses=seen_statuses)
 
 
 def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) -> None:
@@ -525,11 +629,22 @@ def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) ->
 
 
 def _write_queued_record(
-    name: str, lname: str, run_id: str, trigger: str, note: str, initial_vars: dict | None, actor: str | None = None
+    name: str,
+    lname: str,
+    run_id: str,
+    trigger: str,
+    note: str,
+    initial_vars: dict | None,
+    actor: str | None = None,
+    *,
+    attempt: int = 0,
+    retry_of: str = "",
+    replay_of: str = "",
+    chain_key: str = "",
 ):
     """Placeholder record (status `queued`): the UI shows the waiting state, and a
     server restart resumes the run (requeue_queued_runs). run_loop
-    overwrites it at start."""
+    overwrites it at start; in dispatcher mode `fabrikant dispatch` claims it."""
     record: dict[str, Any] = {
         "id": run_id,
         "project": name,
@@ -546,6 +661,14 @@ def _write_queued_record(
         "approved_by": None,
         "rejected_by": None,
     }
+    if attempt:
+        record["attempt"] = attempt
+    if retry_of:
+        record["retry_of"] = retry_of
+    if replay_of:
+        record["replay_of"] = replay_of
+    if chain_key:
+        record["trigger_key"] = chain_key
     # New: file missing; requeue after restart: an existing queued placeholder is overwritten.
     STORE.write(name, run_id, record, allow_missing=True)
 
@@ -583,6 +706,10 @@ def _start_priority_run(
     actor: str | None = None,
 ) -> bool:
     """Priority path of `start_run`: blocking claim, queued record only when busy (ADR 0015)."""
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: always enqueue; `fabrikant dispatch` claims and executes the run.
+        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        return True
     queued = False
 
     def work(held: RunClaim) -> None:
@@ -592,7 +719,7 @@ def _start_priority_run(
                 log.info("Run %s/%s discarded: %s", name, lname, blocked)
                 _fail_queued_record(name, run_id, blocked)
                 return
-            _eng().run_loop(
+            run_request(
                 name,
                 lname,
                 trigger=trigger,
@@ -664,7 +791,7 @@ def spawn_priority_worker(
             if on_start_error:
                 on_start_error()
             raise
-        assert acquired is not None  # blocking=True always returns a claim
+        assert acquired is not None  # blocking=True always returns a claim  # nosec B101 # internal invariant, not input validation
         try:
             work(acquired)
         finally:
@@ -744,6 +871,9 @@ def requeue_queued_runs() -> list[str]:
     Manual records go through the priority path (paused allowed, disabled blocks);
     scheduler-trigger records through the trigger path (pool/system lane, paused
     or disabled discards) — the record keeps its id and queued variables."""
+    if config.execution_is_dispatcher():
+        # Dispatcher mode: queued records are already the queue; the dispatcher claims them itself.
+        return []
     started = []
     for run in list_runs(limit=None):
         if run.get("status") != "queued":

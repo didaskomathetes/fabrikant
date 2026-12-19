@@ -94,7 +94,7 @@ function renderHistoryList() {
     <div class="histrow" data-run="${esc(r.id)}" data-project="${esc(r.project)}">
       <span class="histmain" data-act="open">
         <span class="histid">${esc(r.id)}</span> ${badge(statusLabel(runStatusKey(r)), runStatusKey(r))}${kindBadge(r)}${verdictBadge(r)}
-        <span class="histmeta">${esc(r.loop)} · ${esc(r.trigger)} · ${esc(fmtDateTime(r.started))}</span>
+        <span class="histmeta">${esc(r.loop)} · ${esc(r.trigger)}${r.started_by ? ` · <span class="histby">${esc(fmtRunBy(r.started_by))}</span>` : ""} · ${esc(fmtDateTime(r.started))}</span>
         ${fmtCost(r.cost) ? `<span class="histcost">${esc(fmtCost(r.cost))}</span>` : ""}
         ${r.note ? `<span class="histnote">${esc(r.note)}</span>` : ""}
       </span>

@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0022"
+    assert version == "0025"
 
 
 @sqlite_only
@@ -357,6 +357,8 @@ def test_stale_check_on_sql_backend(sql, monkeypatch):
     monkeypatch.setattr(scheduler, "load_projects", lambda: {})
     sql.create("p", "old", _rec(id="old", started="2020-01-01T00:00:00+00:00"))
     sql.create("p", "new", _rec(id="new", started=config.utcnow().isoformat()))
+    # ADR 0099: a young run is reaped only when its liveness lease expired — "new" is held by a live owner.
+    sql.run_lease_claim("p", "new", "other-host:1:x", config.utcnow().timestamp())
     scheduler.Scheduler.__new__(scheduler.Scheduler)._check_stale_runs()
     assert sql.get_record("old")["status"] == "error" and sql.get_record("new")["status"] == "running"
 
@@ -574,6 +576,63 @@ def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     engine.dispose()
 
 
+def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
+    """ADR 0097 (migration 0023): a step's extra visible records (fix session, re-run) round-trip in order."""
+    extras = [
+        {
+            "name": "test · fix 1",
+            "type": "agent",
+            "status": "pass",
+            "duration_s": 1.5,
+            "summary": "s",
+            "output": "o",
+            "usage": {"model": "m", "total_tokens": 7},
+        },
+        {
+            "name": "test · retry 1",
+            "type": "shell",
+            "status": "fail",
+            "duration_s": 0.2,
+            "summary": "",
+            "output": "x",
+            "failure_kind": "outcome",
+        },
+    ]
+    step = {"name": "test", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": extras}
+    sql.create("p", "fr", _rec(id="fr", status="fail", steps=[step]))
+    stored = runs.get_run("fr", "p")
+    assert stored["steps"][0]["extra_records"] == extras
+    with pytest.raises(InvalidRecordError):
+        sql.create(
+            "p", "bad", _rec(id="bad", status="fail", steps=[{**step, "extra_records": [{**extras[0], "x": 1}]}])
+        )
+    with pytest.raises(InvalidRecordError):
+        sql.create("p", "bad2", _rec(id="bad2", status="fail", steps=[{**step, "extra_records": [None]}]))
+
+    # 0021 → 0022 → 0023 on a DB with a step + child row: the new table leaves existing rows alone; downgrade drops it.
+    engine = make_engine(f"sqlite:///{tmp_path / 'up.db'}")
+    migrate(engine, "0021")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO step_usage (run_id, step_idx, model) VALUES ('r1', 0, 'm')"))
+    migrate(engine)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM step_usage").scalar() == 1
+        conn.execute(
+            text(
+                "INSERT INTO step_records (run_id, step_idx, seq, name, type, status) VALUES ('r1', 0, 0, 'n', 'shell', 'pass')"
+            )
+        )
+    with engine.begin() as conn:
+        cfg = alembic_config()
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0021")
+    with engine.connect() as conn:
+        assert "step_records" not in inspect(conn).get_table_names()
+        assert conn.exec_driver_sql("SELECT count(*) FROM steps").scalar() == 1
+    engine.dispose()
+
+
 def test_escalation_approval_round_trips_and_migration_keeps_permissions(sql, tmp_path):
     """ADR 0059: reason=escalation + kind in the SQL store; 0003 → 0004 loses no approval permissions."""
     approval = {"reason": "escalation", "kind": "stalled", "why": "2 rounds without change"}
@@ -779,6 +838,27 @@ def test_migration_0015_adds_run_artifact_chunks_and_downgrades(tmp_path):
     engine.dispose()
 
 
+def test_migration_0025_adds_pause_artifact_fields_and_downgrades(tmp_path):
+    """ADR 0075/#141: 0024 → 0025 adds the pause artifact store and digest columns; the downgrade removes them
+    again and keeps the runs."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'pause.db'}")
+    migrate(engine, "0024")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="needs_approval")
+    migrate(engine)
+    pause_fields = {"pause_store", "pause_digest", "agent_state_digest"}
+    with engine.connect() as conn:
+        assert pause_fields <= {c["name"] for c in inspect(conn).get_columns("runs")}
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0024")
+    with engine.connect() as conn:
+        assert not pause_fields & {c["name"] for c in inspect(conn).get_columns("runs")}
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
 def _seed_cancel_migration_children(conn, blob: bytes) -> None:
     """Populate every child table of ``runs``/``steps`` at revision 0021 (incl. a large artifact chunk)."""
     conn.execute(text("INSERT INTO runs (id, project, loop, status) VALUES ('r1', 'p', 'l', 'pass')"))
@@ -878,3 +958,57 @@ def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
         assert conn.exec_driver_sql("SELECT status FROM steps WHERE run_id = 'r1'").scalar() == "error"
         _assert_cancel_migration_children(conn, blob)
     engine.dispose()
+
+
+def test_artifact_writer_lock_uses_advisory_lock_on_postgres_only():
+    """Concurrent chunk writers of one artifact are serialised by an advisory xact lock on PostgreSQL;
+    SQLite's ``BEGIN IMMEDIATE`` already serialises writers, so no extra statement is issued."""
+    import contextlib
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    class FakeConn:
+        def __init__(self, dialect_name: str):
+            self.dialect = SimpleNamespace(name=dialect_name)
+            self.calls: list[tuple[Any, Any]] = []
+
+        def execute(self, statement, params=None):
+            self.calls.append((str(statement), params))
+
+    def make_store(conn: FakeConn) -> SqlRunStore:
+        store = object.__new__(SqlRunStore)
+
+        @contextlib.contextmanager
+        def write_tx():
+            yield conn
+
+        cast(Any, store).write_tx = write_tx
+        return store
+
+    for dialect_name, lock_expected in (("postgresql", True), ("sqlite", False)):
+        conn = FakeConn(dialect_name)
+        store = make_store(conn)
+        store.artifact_put("r1", "workspace-bundle", [b"a", b"b"])
+        statements = [sql for sql, _ in conn.calls]
+        if lock_expected:
+            assert statements[0].startswith("SELECT pg_advisory_xact_lock(")
+            assert conn.calls[0][1] == {"run_id": "r1", "kind": "workspace-bundle"}
+            assert statements[1].startswith("DELETE FROM run_artifact_chunks")
+            assert statements[2].startswith("INSERT INTO run_artifact_chunks")
+            assert len(statements) == 3
+        else:
+            assert statements[0].startswith("DELETE FROM run_artifact_chunks")
+            assert statements[1].startswith("INSERT INTO run_artifact_chunks")
+            assert len(statements) == 2
+
+        conn.calls.clear()
+        store.artifact_delete("r1", "workspace-bundle")
+        statements = [sql for sql, _ in conn.calls]
+        if lock_expected:
+            assert statements[0].startswith("SELECT pg_advisory_xact_lock(")
+            assert conn.calls[0][1] == {"run_id": "r1", "kind": "workspace-bundle"}
+            assert statements[1].startswith("DELETE FROM run_artifact_chunks")
+            assert len(statements) == 2
+        else:
+            assert statements[0].startswith("DELETE FROM run_artifact_chunks")
+            assert len(statements) == 1

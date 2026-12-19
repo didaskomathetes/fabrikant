@@ -51,8 +51,8 @@ postgres = ["psycopg[binary]>=3.2"]
 fabrikant = "fabrikant.cli:main"
 fabrikant-mcp = "fabrikant.mcp_server:main"
 
-# PyPI long description (docs/releasing.md): PyPI renders neither Mermaid nor repo-relative links, so the
-# README is rewritten at build time. The diagram image is rendered from docs/images/architecture.mmd.
+# PyPI long description (docs/releasing.md): PyPI does not resolve repo-relative links, so the README is rewritten
+# at build time. The README has no Mermaid; its pictures are SVGs from scripts/render-readme-art.py.
 [tool.hatch.metadata.hooks.fancy-pypi-readme]
 content-type = "text/markdown"
 
@@ -60,12 +60,22 @@ content-type = "text/markdown"
 path = "README.md"
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-pattern = '(?s)```mermaid\n.*?```'
-replacement = '![fabrikant architecture](https://raw.githubusercontent.com/didaskomathetes/fabrikant/main/docs/images/architecture.png)'
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = '\]\((?!https?://|#)([^)]+)\)'
 replacement = '](https://github.com/didaskomathetes/fabrikant/blob/main/\1)'
+
+# The README's HTML (banner, highlights, screenshots): images from raw, links to the repository.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'src="(?!https?://)([^"]+)"'
+replacement = 'src="https://raw.githubusercontent.com/didaskomathetes/fabrikant/main/\1"'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'href="(?!https?://|#)([^"]+)"'
+replacement = 'href="https://github.com/didaskomathetes/fabrikant/blob/main/\1"'
+
+# GitHub alerts (`> [!IMPORTANT]`) are plain blockquotes on PyPI.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '> \[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\n'
+replacement = '> **\1**  \n'
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fabrikant"]
@@ -97,11 +107,25 @@ dev = [
 [tool.sonar]
 # SonarQube project key (pysonar scanner, see scripts/sonar-scan.sh + loop `sonar-scan`).
 # sources/test are COMMA-separated strings (SonarQube scanner format), not lists.
+# The analysis covers the infrastructure code too (issue #756): helper scripts, the Helm
+# charts, .github and the root Dockerfile/compose.yaml — the Kubernetes/Docker/YAML rules
+# report on them, and the shellcheck/hadolint/actionlint findings of scripts/lint.sh
+# --reports land as external issues (Sonar drops them on files outside sources).
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
 projectVersion = "0.3.0"
-sources = "src"
+sources = "src,scripts,deploy,.github,Dockerfile,compose.yaml"
 test = "tests"
+# SonarQube issue exclusion (issue #757): python:S5332 (clear-text http://) does not apply to the Kubernetes
+# runtime package — its proxy/service URLs are in-cluster HTTP endpoints (the pods have no DNS/TLS for them).
+"issue.ignore.multicriteria" = "inClusterHttp"
+"issue.ignore.multicriteria.inClusterHttp.ruleKey" = "python:S5332"
+"issue.ignore.multicriteria.inClusterHttp.resourceKey" = "src/fabrikant/k8s/**"
+
+# Coverage: the test run measures the package only (--cov=src). Files the tests do not
+# measure (helper scripts, charts, workflows) would count as 0 % — keep them out.
+[tool.sonar.coverage]
+exclusions = "scripts/**,deploy/**,.github/**,Dockerfile,compose.yaml"
 
 [tool.pyright]
 # Typecheck gate (scripts/lint.sh), basic mode; stricter modes step by step (as before with mypy, issue #18).

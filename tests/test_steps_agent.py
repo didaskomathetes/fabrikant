@@ -14,6 +14,13 @@ from fabrikant.runmodel import FailureKind
 from fabrikant.steps import agent as agent_step
 
 
+@pytest.fixture(autouse=True)
+def _no_memory_exchange(monkeypatch):
+    """These tests drive the backend mechanics (with a mocked clock); the memory exchange (ADR 0095) has its own
+    tests in test_memory_run_access.py."""
+    monkeypatch.setattr(agent_step, "_memory_offered", lambda ctx, step: False)
+
+
 class _FakeBackend:
     """Fake AgentBackend: poll() returns a fixed status sequence (the last
     entry is repeated while the loop keeps polling). `transcript`
@@ -1596,3 +1603,29 @@ def test_agent_tool_calls_counted_per_attempt_across_retries(monkeypatch):
     res, n = _tool_calls_for(monkeypatch, "m-rt", [[(failed, t1)], [(done, t1)]], "bash-rt")
     assert res["ok"] is True
     assert n == 2
+
+
+def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
+    """An exception mid-run aborts the session; a failing cancel must not mask the original exception."""
+    failed = {"status": "failed", "text": "boom", "tokens": {}, "tools": []}
+    fake = _FakeBackend([failed])
+    cancels: list[str] = []
+
+    def broken_cancel(sid, workdir):
+        cancels.append(sid)
+        raise RuntimeError("cancel failed")
+
+    fake.cancel = broken_cancel
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        agent_step._step_agent(ctx, step, lambda m: None)
+    assert cancels == ["ses_fake", "ses_fake"]

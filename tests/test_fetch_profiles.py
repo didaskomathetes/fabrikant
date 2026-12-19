@@ -162,6 +162,20 @@ def test_validate_ignores_ro_egress_with_fetch():
     assert validate_access_spec(spec) == []
 
 
+def test_validate_conflict_on_mapping_form_access():
+    # The mapping form (ADR 0060 §4a) names granted/forbidden per profile: granted still conflicts.
+    spec = {
+        "access": SPEC["access"],
+        "loops": {
+            "L": {"access": {"research-web": "granted", "dangerous-write": "granted"}},
+            "forbidden": {"access": {"research-web": "granted", "dangerous-write": "forbidden"}},
+        },
+    }
+    problems = validate_access_spec(spec)
+    assert len(problems) == 1
+    assert "L" in problems[0] and "fetch profile" in problems[0]
+
+
 # --- Fetcher wiring -------------------------------------------------------------
 def test_fetcher_config_union_and_min():
     spec = {
@@ -280,3 +294,65 @@ def test_public_key_is_not_write_credential():
     assert not is_write_credential("GITHUB_READ_ONLY_TOKEN")
     # real secrets remain write credentials.
     assert is_write_credential("DEPLOY_TOKEN")
+
+
+# ---------------------------------------------------------------- loop access as a mapping (§4a, ADR 0095)
+from fabrikant.fetch.profiles import (  # noqa: E402
+    BUILTIN_PROFILES,
+    FORBIDDEN,
+    GRANTED,
+    MEMORY_READ,
+    access_state,
+    loop_access,
+    validate_loop_access,
+)
+
+_MAPPED = {
+    "access": {"web": {"fetch": {"approved_domains": ["a.org"]}}, "ro": {"egress": ["x.internal"]}},
+    "loops": {
+        "listed": {"access": ["web"]},
+        "mapped": {"access": {"web": "granted", "ro": "forbidden", MEMORY_READ: "forbidden"}},
+        "plain": {},
+    },
+    "relay": {"access": {"web": "Granted"}},
+}
+
+
+def test_the_list_form_grants_and_the_mapping_form_names_a_state():
+    assert loop_access(["web", "ro"]) == {"web": GRANTED, "ro": GRANTED}
+    assert loop_access({"web": "Granted ", "ro": "forbidden"}) == {"web": GRANTED, "ro": FORBIDDEN}
+    assert loop_access(None) == {} and loop_access(42) == {}
+    assert profile_names_for_loop(_MAPPED, "listed") == ["web"]
+    assert profile_names_for_loop(_MAPPED, "mapped") == ["web"]
+    assert profile_names_for_loop(_MAPPED, "relay") == ["web"]
+
+
+def test_built_in_profiles_are_granted_unless_forbidden():
+    assert BUILTIN_PROFILES[MEMORY_READ] == GRANTED
+    loops = _MAPPED["loops"]
+    assert access_state(loops["plain"], MEMORY_READ) == GRANTED
+    assert access_state(loops["listed"], MEMORY_READ) == GRANTED
+    assert access_state(loops["mapped"], MEMORY_READ) == FORBIDDEN
+    assert access_state(loops["plain"], "web") == FORBIDDEN  # a project profile is never granted by default
+    assert access_state("not a loop", MEMORY_READ) == GRANTED
+
+
+def test_loop_access_validation(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    assert validate_loop_access(_MAPPED) == []
+    bad = {
+        "access": {MEMORY_READ: {"egress": ["x"]}},
+        "loops": {
+            "a": {"access": {"web": "ask"}},
+            "b": {"access": {MEMORY_READ: "maybe"}},
+            "c": {"access": ["nowhere"]},
+            "d": "not a loop",
+        },
+    }
+    problems = validate_loop_access(bad)
+    assert len(problems) == 4
+    assert any("built-in profile" in p for p in problems)
+    assert any("loops.a.access.web" in p and "reserved" in p for p in problems)
+    assert any("loops.b.access.memory-read" in p and "'maybe'" in p for p in problems)
+    assert any("loops.c.access.nowhere" in p for p in problems)
+    assert validate_loop_access("x") == []

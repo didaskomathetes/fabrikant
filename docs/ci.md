@@ -1,3 +1,5 @@
+<sub>📚 [Docs](README.md) › [Contribute](README.md#-contribute)</sub>
+
 # CI
 
 Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,
@@ -21,7 +23,8 @@ Jobs run in the repository root (no `working-directory`).
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m "browser and not perf" -n 4 --dist worksteal` (collection fails for a test that is
-  both `browser` and `perf`). Blocking (no `continue-on-error`).
+  both `browser` and `perf`). Writes `coverage-js.lcov` (JavaScript coverage of the UI, merged from the
+  workers; `scripts/sonar-scan.sh` reads it). Blocking (no `continue-on-error`).
 - `classifier`: the `llm-guard` detector with the extra `injection-llm-guard` and the real model
   (`pytest -m classifier`). torch comes from PyTorch's CPU index, the rest at the locked versions; the model (about
   0.7 GB) is cached. Elsewhere the tests are skipped unless `FABRIKANT_TEST_CLASSIFIER` is set.

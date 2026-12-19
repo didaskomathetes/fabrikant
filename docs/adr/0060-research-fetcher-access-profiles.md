@@ -3,6 +3,7 @@
 > Originally written partly in German; translated to English 2026-11-30 (wording only, content unchanged).
 
 **Status:** Accepted (2026-11-19); proposed (2026-11-16)
+Amendment 2026-12-17 (ADR 0095, proposed, pending the maintainer's decision): a loop's `access` may be a mapping `profile: granted | forbidden`, and fabrikant ships built-in profiles that are granted by default — the first is `memory-read`; see §4a.
 Amendment 2026-11-22: in-process detector for stage C, scan verdict never grants capability, redirect
 re-approval; references fixed 2026-12-02.
 **Amends:** ADR 0037 (relay tasks), ADR 0051 (egress proxy), ADR 0054 (per-run sandbox),
@@ -242,6 +243,32 @@ relay:
 - **Spec validation:** a profile with `egress` and a profile with `fetch` must not be combined in the same
   loop if the `egress` profile carries write credentials. Whoever reads foreign content
   gets no write access to systems outside its branch.
+
+### 4a. Granting and forbidding per loop; built-in profiles
+
+*Amendment 2026-12-17, with ADR 0095 (proposed).*
+
+A loop's `access` may also be a mapping from profile name to a state. The list form stays and means `granted`
+for every name in it:
+
+```yaml
+loops:
+  develop:
+    access: [langfuse-read]              # list form: each name granted
+  review-pr:
+    access:
+      langfuse-read: granted
+      memory-read: forbidden             # a built-in profile, switched off for this loop
+```
+
+- **States:** `granted` (the loop has the profile) and `forbidden` (it never has it). `ask` is reserved for a
+  profile that a run gets only through a one-off grant (§5) and is refused by validation until that is built.
+- **Built-in profiles** are fabrikant's own and need no definition under `access:`; a project may not define a
+  profile of the same name. Each has a default state. The first is `memory-read` (default `granted`): the loop's
+  agent sessions may read project memory through the memory gateway (ADR 0095). A loop turns it off with
+  `memory-read: forbidden`.
+- **Validation:** an unknown state, a `forbidden` or `granted` on a name that is neither a built-in profile nor
+  defined in the project, and a project profile named like a built-in one are spec errors.
 
 ### 5. One-off grants
 
