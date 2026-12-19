@@ -51,6 +51,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A run paused at a gate releases its local branch while keeping its worktree and changes: HEAD is detached at the
+  same commit, so another run can check out, commit and push the same PR branch. Resuming re-attaches the branch
+  when free (or stays detached at the saved commit when another worktree holds it), and a resumed merge step still
+  reports a PR head moved by the other run (#709).
 - A gate step fixed by a fix round now shows its final `pass` outcome in `fabrikant runs show` and the
   typed run record (`parse_run`): the read model resolves a stored fail → fix → retry-pass sequence to the
   deciding retry's status and summary, while the gate's own record keeps its original failure/output (#767).

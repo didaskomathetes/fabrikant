@@ -1,0 +1,197 @@
+"""Issue #709: a paused run releases its local branch; another run can work on the same PR branch and the paused
+run resumes afterwards (detached if the branch is held elsewhere, re-attached when free)."""
+
+from __future__ import annotations
+
+import subprocess
+
+from helpers import approve_gate
+
+from fabrikant import config, gitops, pauseartifacts
+from fabrikant.engine import run_loop
+from fabrikant.hosting import CompareResult, MergeQueue, MergeQueueStatus, PullRequest
+from fabrikant.i18n import t
+from fabrikant.runartifacts import ArtifactKind, DirectoryStore
+from fabrikant.steps import pr as pr_step
+from fabrikant.steps import pr_merge
+
+
+def _git(cwd, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repo(tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    (repo / "f.txt").write_text("x")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "c1")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    return repo, origin
+
+
+def test_release_worktree_branch_detaches_and_keeps_changes(tmp_path):
+    repo, _origin = _repo(tmp_path)
+    wt = tmp_path / "wt"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/7", str(wt), "main")
+    (wt / "work.txt").write_text("committed")
+    _git(wt, "add", ".")
+    _git(wt, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work")
+    head = _git(wt, "rev-parse", "HEAD")
+    (wt / "dirty.txt").write_text("dirty")
+
+    assert gitops.release_worktree_branch(wt) == "feat/7"
+    assert _git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert _git(wt, "rev-parse", "HEAD") == head
+    assert (wt / "dirty.txt").read_text() == "dirty"
+    assert gitops.release_worktree_branch(wt) == ""  # already detached
+    assert gitops.release_worktree_branch(tmp_path / "not-git") == ""
+
+
+def _spec(projects_dir, repo, name: str, steps: list[str]) -> None:
+    body = "\n".join("      - " + line for line in steps)
+    (projects_dir / f"{name}.fabrikant.yaml").write_text(
+        f"name: {name}\nroot: {repo}\nrepo: {{branch: main}}\nloops:\n  s:\n    steps:\n{body}\n"
+    )
+
+
+def test_second_run_on_a_paused_branch_checks_out_commits_and_pushes(runs_dir, projects_dir, tmp_path, monkeypatch):
+    repo, origin = _repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+    _spec(
+        projects_dir,
+        repo,
+        "develop",
+        [
+            "{name: prepare, type: git, branch: feat/7, base: main}",
+            "{name: work, type: shell, cmd: 'echo one > one.txt && git add one.txt && git commit -qm one && git push -q origin feat/7'}",
+            "{name: gate, type: shell, cmd: 'test -f one.txt', approval: true}",
+            "{name: done, type: shell, cmd: 'test \"$(git rev-parse --abbrev-ref HEAD)\" = feat/7'}",
+        ],
+    )
+    _spec(
+        projects_dir,
+        repo,
+        "fix",
+        [
+            "{name: edit, type: shell, cmd: 'echo two > two.txt'}",
+            "{name: ship, type: git, branch: feat/7, commit: {message: two}, push: true}",
+        ],
+    )
+
+    paused = run_loop("develop", "s")
+    assert paused["status"] == "needs_approval"
+    wt = tmp_path / "wt" / "develop" / paused["id"]
+    assert _git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+
+    second = run_loop("fix", "s")
+    assert second["status"] == "pass", second
+    origin_head = _git(origin, "rev-parse", "refs/heads/feat/7")
+    assert _git(origin, "show", "-s", "--format=%s", origin_head) == "two"
+
+    approve_gate("develop", paused["id"])
+    resumed = run_loop("develop", "s", resume_id=paused["id"])
+    assert resumed["status"] == "pass", resumed
+
+
+def test_resumed_run_merge_reports_the_head_moved_by_the_second_run(runs_dir, projects_dir, tmp_path, monkeypatch):
+    repo, origin = _repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+
+    class MovingHeadHost:
+        name = "movinghead"
+
+        def _pr(self):
+            head = _git(origin, "rev-parse", "refs/heads/feat/7")
+            return PullRequest(7, "t", "", "open", [], "https://host/pull/7", "feat/7", head, "main", from_fork=False)
+
+        def list_prs(self, ref, **_kw):
+            return [self._pr()]
+
+        def get_pr(self, ref, number):
+            return self._pr()
+
+        def compare(self, ref, base, head):
+            return CompareResult(ahead_by=1, behind_by=0)
+
+        def merge_queue(self, ref, branch):
+            return MergeQueue(merge_method="squash")
+
+        def merge_queue_status(self, ref, number):
+            return MergeQueueStatus()
+
+    host = MovingHeadHost()
+    monkeypatch.setattr(pr_step, "get_provider", lambda repo: host)
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    _spec(
+        projects_dir,
+        repo,
+        "develop",
+        [
+            "{name: prepare, type: git, branch: feat/7, base: main}",
+            "{name: work, type: shell, cmd: 'echo one > one.txt && git add one.txt && git commit -qm one && git push -q origin feat/7'}",
+            "{name: pr, type: pr, repo: o/r, base: main, head: feat/7}",
+            "{name: gate, type: shell, cmd: 'true', approval: true}",
+            "{name: merge, type: pr_merge, repo: o/r, method: squash, queue: always}",
+        ],
+    )
+    _spec(
+        projects_dir,
+        repo,
+        "fix",
+        [
+            "{name: edit, type: shell, cmd: 'echo two > two.txt'}",
+            "{name: ship, type: git, branch: feat/7, commit: {message: two}, push: true}",
+        ],
+    )
+
+    paused = run_loop("develop", "s")
+    assert paused["status"] == "needs_approval"
+    head_one = _git(origin, "rev-parse", "refs/heads/feat/7")
+    second = run_loop("fix", "s")
+    assert second["status"] == "pass", second
+    head_two = _git(origin, "rev-parse", "refs/heads/feat/7")
+    assert head_two != head_one
+
+    approve_gate("develop", paused["id"])
+    resumed = run_loop("develop", "s", resume_id=paused["id"])
+    assert resumed["status"] == "fail"
+    merge = next(step for step in resumed["steps"] if step["name"] == "merge")
+    assert merge["status"] == "fail" and merge["failure_kind"] == "outcome"
+    expected = t(
+        "steps.pr_merge.queue_head_moved",
+        pr_number=7,
+        expected=head_one[:12],
+        head=head_two[:12],
+    )
+    assert expected in merge["summary"]
+
+
+def test_restore_with_the_branch_held_by_another_worktree_stays_detached(tmp_path):
+    repo, _origin = _repo(tmp_path)
+    work = tmp_path / "work"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/7", str(work), "main")
+    (work / "w.txt").write_text("w")
+    _git(work, "add", ".")
+    _git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work")
+    head = _git(work, "rev-parse", "HEAD")
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", ArtifactKind.WORKSPACE_BUNDLE, pauseartifacts.workspace_bundle("proj", "run-1", work))
+
+    assert gitops.release_worktree_branch(work) == "feat/7"
+    holder = tmp_path / "holder"
+    _git(repo, "worktree", "add", "-q", str(holder), "feat/7")
+
+    assert pauseartifacts.restore_workspace("proj", "run-1", work, store) is True
+    assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert _git(work, "rev-parse", "HEAD") == head
+    assert _git(holder, "rev-parse", "--abbrev-ref", "HEAD") == "feat/7"
+    assert (work / "w.txt").read_text() == "w"

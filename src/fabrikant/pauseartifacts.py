@@ -285,7 +285,16 @@ def restore_workspace(
                 rev = head
             try:
                 if branch:
-                    git(root, "checkout", "-q", "-B", branch, rev)
+                    # `checkout -B` resets the branch even when another worktree holds it on older git; detach
+                    # first and let `branch -f` refuse while another worktree checks the branch out (a second run
+                    # on the same PR, issue #709). Then stay detached at the saved commit instead of failing the
+                    # restore; a later merge step still notices the PR head moved on the code host.
+                    git(root, "checkout", "-q", "--detach", rev)
+                    try:
+                        git(root, "branch", "-f", branch, rev)
+                        git(root, "checkout", "-q", branch)
+                    except GIT_ERRORS:
+                        pass
                 else:
                     git(root, "checkout", "-q", "--detach", rev)
             finally:

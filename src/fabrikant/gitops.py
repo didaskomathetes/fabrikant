@@ -338,6 +338,24 @@ def repo_toplevel(path: Path) -> Path | None:
     return Path(top) if top else None
 
 
+def release_worktree_branch(workdir: Path) -> str:
+    """Release the local branch a run worktree holds: detach HEAD at the same commit (working tree unchanged).
+
+    A branch can be checked out in one worktree only. A paused run keeps its worktree, so detaching on pause frees
+    the branch for another run; the saved pause workspace records the branch for the resume to re-attach (issue #709).
+    Returns the released branch name (``""`` if ``workdir`` is not a git checkout or already detached)."""
+    top = repo_toplevel(workdir)
+    if top is None:
+        return ""
+    ref = _git_out(top, "symbolic-ref", "--quiet", "HEAD")
+    if not ref or not ref.startswith("refs/heads/"):
+        return ""
+    branch = ref.removeprefix("refs/heads/")
+    with repo_lock(top):  # shared repo: not parallel to worktree add/fetch (issue #460)
+        _git_local(top, "checkout", "--quiet", "--detach")
+    return branch
+
+
 def drop_merged_branch(repo_root: Path, branch: str) -> None:
     """Remove the local traces of a work branch deleted on origin after its merge (issue #558).
 
