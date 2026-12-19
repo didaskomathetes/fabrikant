@@ -80,9 +80,13 @@ replacement = '> **\1**  \n'
 [tool.hatch.build.targets.wheel]
 packages = ["src/fabrikant"]
 
+[tool.hatch.build.hooks.custom]
+# Ships the repository's helper scripts inside the wheel as `fabrikant/scripts/` (ADR 0107).
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.sdist]
 # Allowlist: only what the wheel build needs. Docs, tests, CI and deploy files are not distributed.
-only-include = ["src/fabrikant", "README.md", "LICENSE"]
+only-include = ["src/fabrikant", "scripts", "hatch_build.py", "README.md", "LICENSE"]
 
 [dependency-groups]
 dev = [

@@ -325,13 +325,19 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 3. Target repos with `.fabrikant/fabrikant.yaml`, registered via `fabrikant project add <repo-path>` (without `name:` the repo folder applies, without `root:` the repo)
 4. The bundled examples in `projects/`
 
-**Paths:** `prompt_file` and `scripts/...` in shell commands are resolved relative to the spec file, then relative
-to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
-step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
-file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
-resolver leaves that spelling alone). A sandboxed shell step lists companion helpers of its `cmd` scripts
-under the step key `helpers:` (extra script paths, resolved by the same rules; entries are literal, so
-substituted values never add mounts, and absolute or `..` paths are refused).
+**Paths:** a `scripts/...` path that names a helper shipped with the running fabrikant version resolves to the
+packaged copy first (ADR 0107): an upgrade takes effect even if the spec directory still holds an older
+same-named file, and a differing local copy produces a drift warning (`fabrikant validate`, spec loading)
+while the packaged copy runs. A `scripts/...` name fabrikant does not ship resolves relative to the spec file,
+then relative to the installation (`scripts/...` of the factory — so keep deployment-added script names
+unique); scripts a deployment adds to a spec directory stay authoritative. Other relative paths (`prompt_file`,
+`prompts/...`) resolve relative to the spec file, then relative to the installation. The shell step logs every
+rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree file with
+different content (only a sandboxed step without `github_identity` runs the worktree's own copy). Write
+`$PWD/scripts/...` when the step must run the worktree's own copy (the resolver leaves that spelling alone). A
+sandboxed shell step lists companion helpers of its `cmd` scripts under the step key `helpers:` (extra script
+paths, resolved by the same rules; entries are literal, so substituted values never add mounts, and absolute
+or `..` paths are refused).
 
 **Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
 job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
