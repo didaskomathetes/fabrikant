@@ -651,6 +651,10 @@ def test_github_merge_queue_graphql_error_is_a_host_error(monkeypatch):
             MergeQueueStatus(entry=MergeQueueEntry("AWAITING_CHECKS", 3)),
         ),
         (
+            _status(entry={"state": "AWAITING_CHECKS", "position": 3, "headCommit": {"oid": HEAD}}),
+            MergeQueueStatus(entry=MergeQueueEntry("AWAITING_CHECKS", 3, HEAD)),
+        ),
+        (
             _status(merged=True, last={"__typename": "RemovedFromMergeQueueEvent", "reason": "merged"}),
             MergeQueueStatus(merged=True),
         ),
@@ -674,6 +678,7 @@ def test_github_merge_queue_status(github, status, expected):
     (query,) = fake.graphql()
     assert query["variables"] == {"owner": "o", "name": "r", "number": 7}
     assert "REMOVED_FROM_MERGE_QUEUE_EVENT" in query["query"] and "PULL_REQUEST_COMMIT" in query["query"]
+    assert "headCommit { oid }" in query["query"]
 
 
 def _event(kind: str, reason: str | None = None) -> dict:

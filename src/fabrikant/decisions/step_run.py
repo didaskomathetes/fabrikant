@@ -79,6 +79,7 @@ _TEXT_FIELDS = {
     "pr": URL_MAX_CHARS,
     "pr_title": SHORT_MAX_CHARS,
     "head_sha": SHORT_MAX_CHARS,
+    "approved_head_sha": SHORT_MAX_CHARS,
 }
 FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier"})
 REQUIRED = ("run_id", "loop", "step")
@@ -123,6 +124,7 @@ def subject_for(
         "pr": approval.pr,
         "pr_title": approval.pr_title,
         "head_sha": approval.head_sha,
+        "approved_head_sha": approval.head_sha,
     }
     if step_index is not None:
         subject["step_index"] = step_index
