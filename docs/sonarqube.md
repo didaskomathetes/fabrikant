@@ -31,8 +31,8 @@ tests, which collect JavaScript coverage of `src/fabrikant/web/*.js` (`coverage-
 
 `SONAR_REPORT_FILE=<path>` additionally writes the result (gate, metrics, open issues) as JSON, even when the gate
 is red. A sandboxed shell step running `scripts/sonar-scan.sh` lists its companions in `helpers:`
-(`scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`, `scripts/sonar-pr-report.py`,
-`scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
+(`scripts/lint.sh`, `scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`,
+`scripts/sonar-pr-report.py`, `scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
 
 **Analyzer reports:** before the scan, `scripts/lint.sh --reports .fabrikant/sonar/lint` writes the findings of
 Ruff, Bandit (SAST) and Pyright; Sonar shows them as external issues (they count as new issues for the quality
@@ -42,6 +42,9 @@ rule IDs `<tool>:<rule>`, e.g. `pyright:reportOptionalMemberAccess`; it also con
 `--shellcheck`). `--skip-rule <tool>:<rule>` (repeatable) drops a rule whose findings the scan environment makes
 meaningless, e.g. `pyright:reportMissingImports` when a foreign project's `SONAR_LINT_CMD` runs pyright against a
 pinned interpreter without the project's packages; the ID needs the tool prefix.
+**Non-fabrikant projects:** the default analyzer stage calls `scripts/lint.sh` for fabrikant-shaped checkouts
+(`src`/`tests`/`scripts` plus the ruff/pyright config); on a repo without them it exits 78 and aborts the scan.
+Set `SONAR_LINT_CMD=` (empty) to skip the analyzer stage for such projects.
 Report findings don't fail the scan — the gate for that is plain `scripts/lint.sh` (CI, the `lint` step of
 develop/refactor). "New code" of a branch/PR is computed against the analysis of the target branch, which is why
 `sonar-scan` runs daily on `main`. For a PR the scanner computes the changed lines against the PR base; it would
@@ -95,10 +98,17 @@ with **Checks: Read & write**; without it the check run fails and the comment is
 `SONAR_SCANNER` (`{fabrikant_home}/.venv/bin/pysonar` if the project doesn't have pysonar as a dependency),
 `SONAR_SCANNER_ARGS` (`-Dsonar.…`, replaces `[tool.sonar]`), `SONAR_TEST_CMD` + `SONAR_COVERAGE_PATHS`,
 `SONAR_PUBLIC_URL` (base of the links in the PR report; unset = `SONAR_HOST_URL`, empty = no links),
-`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; without it, no
-import for foreign projects). The generic report merges pyright, shellcheck, hadolint and actionlint
-(`scripts/lint.sh --reports` → `scripts/sonar_issues.py`). A missing shellcheck, hadolint or actionlint is skipped
-with a warning and the other analyzers still report; `lint.sh --reports DIR --strict` makes it an error (exit 78).
+`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; the default runs
+the script's own `scripts/lint.sh --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR"` against the scanned
+project, also when that differs from the script's checkout; set it empty to skip the analyzer stage). The generic
+report merges pyright, shellcheck, hadolint and actionlint (`scripts/lint.sh --reports` → `scripts/sonar_issues.py`).
+A missing shellcheck, hadolint or actionlint is skipped with a warning and the other analyzers still report;
+`lint.sh --reports DIR --strict` makes it an error (exit 78). `scripts/lint.sh` lints its own checkout by default;
+`--project DIR` / `LINT_PROJECT_DIR` selects another project, with all lint paths and relative report dirs resolved
+against it. This is how a deployment gets analyzer findings into PR reports from the trusted spec-directory helper:
+the helper is mounted read-only, so pointing it at the writable PR checkout (via `--project`, or the default above
+when `SONAR_PROJECT_DIR` is the PR worktree) keeps every report and tool cache out of the helper directory and lets
+Sonar import ruff, bandit, pyright, shellcheck, hadolint and actionlint from PR scans.
 For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
 (`--all` = whole matrix, otherwise only packages affected by the diff) writes `D/coverage-<n>.xml`. If pytest dies
 from a signal (e.g. SIGSEGV), the entry is rerun once; if it still crashes and nothing is red, the script exits
