@@ -13,7 +13,7 @@ import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -99,7 +99,7 @@ def _run(
     uv: str | None = None,
     bindir: Path | None = None,
     script: Path = SCRIPT,
-    extra_env: dict[str, str | None] | None = None,
+    extra_env: Mapping[str, str | None] | None = None,
     args: list[str] | None = None,
     docker_on_path: bool = True,
 ) -> subprocess.CompletedProcess:
@@ -1077,3 +1077,203 @@ def test_fabrikant_default_lint_cmd_runs_lint_reports(tmp_path, green_server):
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload error
     assert out.read_text().split() == ["-Dsonar.python.ruff.reportPaths=.fabrikant/sonar/lint/ruff.json"]
     assert (tmp_path / "fab" / ".fabrikant" / "sonar" / "lint" / "ruff.json").exists()
+
+
+# --- Coverage stamp: reuse only a report stamped for the current worktree tree --------------------------
+
+
+def _coverage_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    (repo / ".gitignore").write_text("coverage.xml\n.fabrikant/\n")
+    (repo / "main.py").write_text("print('v1')\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    return repo
+
+
+def _tree_hash(project: Path, stamp: str = ".fabrikant/coverage.tree") -> str:
+    env = {**os.environ, "SONAR_PROJECT_DIR": str(project), "SONAR_COVERAGE_STAMP": stamp}
+    p = subprocess.run(["bash", str(SCRIPT), "--tree-hash"], env=env, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stdout + p.stderr
+    return p.stdout.strip()
+
+
+def _scan_with_coverage(
+    tmp_path: Path, project: Path, extra_env: dict[str, str], url: str
+) -> subprocess.CompletedProcess:
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    _stub(bindir, "scanner", "exit 1")
+    env = {
+        "SONAR_PROJECT_DIR": str(project),
+        "SONAR_TEST_CMD": "echo ran > tests-ran; echo '<coverage/>' > coverage.xml",
+        "SONAR_SCANNER": "scanner",
+        **extra_env,
+    }
+    return _run(tmp_path, token="tok", host_url=url, bindir=bindir, extra_env=env)
+
+
+def test_tree_hash_flag_prints_artifact_binding_hash(tmp_path):
+    """`--tree-hash` matches the engine's tree_hash binding (tracked + untracked, minus report/stamp)."""
+    from fabrikant import step_artifacts
+
+    repo = _coverage_repo(tmp_path)
+    (repo / "extra.txt").write_text("untracked")
+    (repo / "coverage.xml").write_text("<coverage/>")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("anything")
+    assert _tree_hash(repo) == step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"])
+
+
+def test_tree_hash_flag_writes_stamp_file(tmp_path):
+    """`--tree-hash` creates the stamp (and its parent dir) when SONAR_COVERAGE_STAMP is set."""
+    repo = _coverage_repo(tmp_path)
+    tree = _tree_hash(repo, ".fabrikant/nested/coverage.tree")
+    stamp = repo / ".fabrikant" / "nested" / "coverage.tree"
+    assert stamp.read_text().strip() == tree
+
+
+def test_tree_hash_flag_ignores_harness_and_step_exchange_files(tmp_path):
+    """In the sandbox clone .fabrikant-session is force-added and step-exchange staged; neither may alter
+    the hash (the quality step must compute the same tree hash as the producer host/container)."""
+    from fabrikant import step_artifacts
+
+    repo = _coverage_repo(tmp_path)
+    base = _tree_hash(repo)
+    session = repo / ".fabrikant-session"
+    exchange = session / "step-exchange" / "tok"
+    (exchange / "out").mkdir(parents=True)
+    (exchange / "out" / "0").write_text("coverage")
+    (exchange / "in").mkdir(parents=True)
+    (exchange / "in" / "0").write_text("stamp")
+    (session / "BRIEF.md").write_text("brief")
+    _git(repo, "add", "-f", ".fabrikant-session")
+    _git(repo, "commit", "-qm", "sandbox base with carried harness")
+    private = repo / ".fabrikant-harness"
+    private.mkdir()
+    (private / "plan.json").write_text("{}")
+    (session / "BRIEF.md").write_text("changed after commit")
+    assert _tree_hash(repo) == base
+    assert step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"]) == base
+
+
+def test_provided_coverage_stamped_for_current_tree_is_reused(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text(_tree_hash(repo) + "\n")
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(stamp)}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # scanner stub after the reuse path
+    assert "stamped for the current tree" in p.stdout and "tests skipped" in p.stdout
+    assert not (repo / "tests-ran").exists()
+
+
+def test_provided_coverage_via_tree_env_is_reused(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    tree = _tree_hash(repo)
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_TREE": tree}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "stamped for the current tree" in p.stdout
+    assert not (repo / "tests-ran").exists()
+
+
+def test_stale_coverage_stamp_runs_tests_and_writes_fresh_stamp(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("stale")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("0" * 40)
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(stamp)}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "does not match the current tree" in p.stdout
+    assert (repo / "tests-ran").exists()  # stale data forced a test run
+    assert stamp.read_text().strip() == _tree_hash(repo)
+
+
+def test_code_change_after_stamp_runs_tests(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text(_tree_hash(repo))
+    (repo / "coverage.xml").write_text("<coverage/>")
+    (repo / "main.py").write_text("print('changed')\n")
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(stamp)}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "does not match the current tree" in p.stdout
+    assert (repo / "tests-ran").exists()
+
+
+def test_missing_stamp_file_runs_tests(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(repo / "missing.tree")}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "coverage stamp file not found" in p.stdout
+    assert (repo / "tests-ran").exists()
+
+
+def test_stale_stamp_prevents_mtime_fallback_and_runs_tests(tmp_path, green_server):
+    """An explicit but stale stamp must not fall back to the standalone mtime-vs-HEAD reuse."""
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("0" * 40)
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *"log -1"*) echo 1;; *rev-parse*) echo {PR_HEAD_SHA};; esac',
+        scanner="exit 1",
+    )
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        bindir=bindir,
+        args=["--pr", "449"],
+        extra_env={
+            "SONAR_PROJECT_DIR": str(repo),
+            "SONAR_TEST_CMD": "echo '<coverage/>' > coverage.xml",
+            "SONAR_COVERAGE_STAMP": str(stamp),
+            "SONAR_SCANNER": "scanner",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "does not match the current tree" in p.stderr
+    assert "Tests + coverage report" in p.stderr
+    assert "newer than HEAD" not in p.stderr
+
+
+def test_standalone_pr_scan_still_reuses_coverage_newer_than_head(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *"log -1"*) echo 1;; *rev-parse*) echo {PR_HEAD_SHA};; esac',
+        scanner="exit 1",
+    )
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        bindir=bindir,
+        args=["--pr", "449"],
+        extra_env={
+            "SONAR_PROJECT_DIR": str(repo),
+            "SONAR_TEST_CMD": "echo ran > tests-ran; exit 1",
+            "SONAR_COVERAGE_STAMP": None,
+            "SONAR_COVERAGE_TREE": None,
+            "SONAR_SCANNER": "scanner",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "newer than HEAD" in p.stderr and "tests skipped" in p.stderr
+    assert not (repo / "tests-ran").exists()
