@@ -7,6 +7,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .. import cancellation, config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
@@ -88,8 +89,17 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     with_memory = _memory_offered(ctx, step)
     if with_memory:
         prompt += memory_proposals.prepare(workdir)
+    workdir_path = Path(workdir)
+    base_head = pushpolicy.worktree_head(workdir_path)
     with memory_gateway.session(str(ctx.get("run_id") or "") if with_memory else ""):
         res = _run_agent(ctx, step, emit, prompt)
+    if res.get("ok", True) and (unwritable := pushpolicy.unwritable_change(workdir_path, base_head)):
+        paths, permission = unwritable
+        return failed(
+            _t("pushpolicy.unwritable_change", paths=", ".join(paths), permission=permission),
+            FailureKind.OUTCOME,
+            output="\n".join(paths),
+        )
     if with_memory:
         memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
     return res

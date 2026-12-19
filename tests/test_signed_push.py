@@ -124,6 +124,37 @@ def test_mint_error_falls_back_to_the_http_status(tmp_path, monkeypatch):
             ghapp.AppIdentity.from_env("workflow_pusher"),
             lambda *a: (_ for _ in ()).throw(http_error(502, body=b"not json")),
         )
+    with pytest.raises(RuntimeError, match="HTTP Error 503"):
+        ghapp.mint_installation_token(
+            ghapp.AppIdentity.from_env("workflow_pusher"),
+            lambda *a: (_ for _ in ()).throw(http_error(503, body=json.dumps({"documentation_url": "x"}).encode())),
+        )
+
+
+def test_github_probe_mints_are_registered_as_secrets(tmp_path, monkeypatch):
+    _identity_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+    monkeypatch.setattr(gitops, "_gh_api", lambda *a, **k: {"token": "ghs_probe_token"})
+    registered = []
+    monkeypatch.setattr("fabrikant.secrets.register_secret", registered.append)
+    GitHubProvider().check_push_identity("https://github.com/acme/app.git", "workflow_pusher")
+    assert registered == ["ghs_probe_token"]
+
+
+def test_github_scoped_credential_defaults_to_full_permissions_without_context(tmp_path, monkeypatch):
+    _identity_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+    seen = []
+    monkeypatch.setattr(
+        gitops, "_gh_api", lambda method, url, token, payload=None, **k: seen.append(payload) or {"token": "t"}
+    )
+    GitHubProvider().scoped_push_credential("https://github.com/acme/app.git", "workflow_pusher")
+    assert seen[-1]["permissions"] == PUSH_PERMISSIONS
+    from fabrikant.hosting.base import push_permissions_context
+
+    with push_permissions_context(workflows=False):
+        GitHubProvider().scoped_push_credential("https://github.com/acme/app.git", "workflow_pusher")
+    assert seen[-1]["permissions"] == PUSH_PERMISSIONS_NO_WORKFLOWS
 
 
 def test_default_check_push_identity_uses_a_scoped_credential():
@@ -191,6 +222,33 @@ def test_load_time_workflow_probe_is_conservative(pattern):
     assert policy.needs_workflows
     no_workflow = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": ["docs/"], "action": "decide"}]})
     assert not no_workflow.needs_workflows
+
+
+def test_load_time_identity_warning_is_cached_per_process(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.setattr(specs, "_checked_push_identities", set())
+    monkeypatch.setattr(specs, "_logged_identity_warnings", set())
+    calls = []
+
+    def failing(_self, repo, identity, *, workflows=False):
+        calls.append((repo, identity, workflows))
+        raise HostingError("installation cannot reach the repository")
+
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", failing)
+    monkeypatch.setattr(specs, "origin_url", lambda root, *, push=False: "https://github.com/acme/app.git")
+    spec = {
+        "name": "p",
+        "root": str(tmp_path),
+        "hosting": "github",
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+    with caplog.at_level("WARNING", logger="fabrikant"):
+        specs._log_identity_warnings({"p": spec})
+        specs._log_identity_warnings({"p": spec})
+
+    assert len(calls) == 1
+    assert sum("installation cannot reach the repository" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_push_identity_warning_redacts_credentials_in_the_remote_url(tmp_path, monkeypatch):

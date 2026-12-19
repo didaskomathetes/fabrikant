@@ -811,14 +811,16 @@ class GitHubProvider(Provider, SignedPush):
 
     def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
         from .. import ghapp
+        from ..secrets import register_secret
 
         app = self._app_identity(identity)
         ref = self.parse_repo(repo)
         permissions = push_permissions(workflows)
         try:
-            ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
+            token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
         except RuntimeError as e:
             raise HostingError(str(e)) from e
+        register_secret(token)  # masked in every log line from here on, like the scoped push credential
 
     def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
         from .. import ghapp
