@@ -11,6 +11,7 @@ import json
 import os
 import urllib.request
 
+import pytest
 from helpers import approve_gate, gate_context, stored_run
 
 from fabrikant import llm
@@ -195,6 +196,22 @@ def test_approval_context_on_pr_shows_pr_link_and_title():
 
 def test_pr_link_from_manual_pr_number_and_project_repo():
     assert _pr_link({"github": "o/r"}, "manual", {"pr_number": "7"}) == "https://github.com/o/r/pull/7"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/o/r/pull/42", "42"),
+        ("https://github.com/o/r/pull/42/files#diff", "42"),
+        ("https://gitlab.example/o/r/-/merge_requests/7", "7"),
+        ("https://github.com/o/r/issues/42", ""),
+        ("", ""),
+    ],
+)
+def test_pr_number_from_url(url, expected):
+    from fabrikant.engine_intent import _pr_number_from_url
+
+    assert _pr_number_from_url(url) == expected
 
 
 def test_approval_context_manual_pr_number_records_the_head():

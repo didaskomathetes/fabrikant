@@ -340,6 +340,42 @@ def test_a_manual_gate_on_a_pr_reads_and_binds_the_head_when_it_opens(project, m
     _respond(rec["approval"]["decision_request"], "approve")
     approved = get_run("m1", PROJECT)
     assert approved is not None and approved["vars"]["pr_approved_head_sha"] == A
+    assert approved["vars"]["pr_approved_head_number"] == "42"
+
+
+def test_a_manual_gate_with_only_a_pr_url_reads_and_binds_the_head(project, monkeypatch):
+    class _Provider:
+        def get_pr(self, repo, number):
+            assert (repo, number) == ("o/r", 42)
+            return type("PR", (), {"head_sha": A})()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    url = "https://github.com/o/r/pull/42"
+    rec = run_loop(PROJECT, "pr_gated", trigger="manual", initial_vars={"pr_url": url}, run_id="m2url")
+
+    assert rec["status"] == "needs_approval"
+    subject = service.get(rec["approval"]["decision_request"]).subject
+    assert subject["head_sha"] == A and subject["pr"] == url
+    _respond(rec["approval"]["decision_request"], "approve")
+    approved = get_run("m2url", PROJECT)
+    assert approved is not None and approved["vars"]["pr_approved_head_sha"] == A
+    assert approved["vars"]["pr_approved_head_number"] == "42"
+
+
+@pytest.mark.parametrize("head_or_error", [RuntimeError("host down"), ""])
+def test_a_gate_fails_closed_when_the_pr_head_cannot_be_read(project, monkeypatch, head_or_error):
+    class _Provider:
+        def get_pr(self, repo, number):
+            if isinstance(head_or_error, Exception):
+                raise head_or_error
+            return type("PR", (), {"head_sha": head_or_error})()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    rec = run_loop(PROJECT, "pr_gated", trigger="manual", initial_vars={"pr_number": "42"}, run_id="m3")
+
+    assert rec["status"] == "error" and rec["failure_kind"] == "transient"
+    assert "decision_request" not in (rec.get("approval") or {})
+    assert _requests() == []
 
 
 def test_the_approved_head_is_bound_in_the_run_after_the_gate(project):
@@ -348,6 +384,7 @@ def test_the_approved_head_is_bound_in_the_run_after_the_gate(project):
     rec = get_run("r1", PROJECT)
     assert rec is not None
     assert rec["vars"]["pr_approved_head_sha"] == A
+    assert rec["vars"]["pr_approved_head_number"] == "42"
 
 
 def test_a_reused_approval_also_binds_the_approved_head(project):
@@ -358,3 +395,4 @@ def test_a_reused_approval_also_binds_the_approved_head(project):
     rec = get_run("r2", PROJECT)
     assert rec is not None
     assert rec["vars"]["pr_approved_head_sha"] == A
+    assert rec["vars"]["pr_approved_head_number"] == "42"

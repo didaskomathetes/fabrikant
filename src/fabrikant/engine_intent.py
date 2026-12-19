@@ -51,6 +51,15 @@ def _pr_link(spec: dict, trigger: str, run_ctx: dict | None) -> str:
     return f"https://github.com/{repo}/pull/{number}" if number.isdigit() and repo else ""
 
 
+_PR_URL_NUMBER_RE = re.compile(r"/(?:pull|merge_requests)/(\d+)(?:[/?#]|$)")
+
+
+def _pr_number_from_url(url: object) -> str:
+    """PR/MR number from a web URL (GitHub ``/pull/N`` or GitLab ``/-/merge_requests/N``); "" if none."""
+    match = _PR_URL_NUMBER_RE.search(str(url or ""))
+    return match.group(1) if match else ""
+
+
 def _format_permissions(perms: list[dict | str] | None) -> list[str]:
     """Permission rules (step.permissions) as a readable list, e.g. 'edit * → allow'.
 

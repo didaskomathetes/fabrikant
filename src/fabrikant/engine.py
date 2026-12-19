@@ -87,6 +87,7 @@ from .engine_intent import (
     _issue_intent,
     _issue_link,
     _pr_link,
+    _pr_number_from_url,
     _step_intent,
     _trigger_link,
 )
@@ -132,6 +133,7 @@ from .failures import (
     Failure,
     FailureKind,
     SetupError,
+    StepFailure,
     classify_exception,
     failed,
     from_result,
@@ -192,7 +194,12 @@ from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
 from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
-from .steps.pr_merge import APPROVED_HEAD_CTX, UPDATE_BRANCH_EDGES_CTX, update_branch_edges
+from .steps.pr_merge import (
+    APPROVED_HEAD_CTX,
+    APPROVED_HEAD_NUMBER_CTX,
+    UPDATE_BRANCH_EDGES_CTX,
+    update_branch_edges,
+)
 
 # Thread-local depth of the launcher runner: the public run_loop routes through the
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
@@ -266,6 +273,7 @@ __all__ = [
     "_persist",
     "_persist_vars",
     "_pr_link",
+    "_pr_number_from_url",
     "_produces_changes",
     "_queued_guard",
     "_queued_triggers",
@@ -498,15 +506,24 @@ def _retry_update_branch_edges(rn: _Run) -> list[tuple[str, str]]:
     return edges
 
 
+def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
+    """PR number of a run gate: ``pr_number`` from the context, else the web URL (``pr_url`` or its PR link)."""
+    number = str(ctx.get("pr_number") or "").strip()
+    if number.isdigit():
+        return number
+    return _pr_number_from_url(link) or _pr_number_from_url(ctx.get("pr_url"))
+
+
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
     """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
 
-    A manual run started with only ``pr_number`` has no ``pr_head_sha`` in its context. Reading the head when the
-    gate opens keeps the approval bound to the head the approver saw; a failed read warns and leaves the approval
-    unbound rather than failing the run."""
+    A manual run started with only ``pr_number`` or ``pr_url`` has no ``pr_head_sha`` in its context. Reading the
+    head when the gate opens keeps the approval bound to the head the approver saw. The lookup fails closed (a
+    retryable run failure): a gate never opens unbound, so a push during the approval wait cannot be merged under
+    the old approval."""
     if approval.head_sha or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
         return approval
-    number = str(rn.ctx.get("pr_number") or "").strip()
+    number = _gate_pr_number(rn.ctx, approval.pr)
     if not number.isdigit():
         return approval
     loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
@@ -515,10 +532,15 @@ def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
         return approval
     try:
         head = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).head_sha or "").strip()
-    except Exception as e:  # noqa: BLE001 — best effort like the manual issue context: the gate still opens
-        rn.emit(_t("engine.approval_head_lookup_failed", repo=repo, number=number, error=e), Level.WARNING)
-        return approval
-    return replace(approval, head_sha=head) if head else approval
+    except Exception as e:  # noqa: BLE001 — any host read error fails closed, like a gate whose request failed
+        message = _t("engine.approval_head_lookup_failed", repo=repo, number=number, error=e)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT) from e
+    if not head:
+        message = _t("engine.approval_head_lookup_missing", repo=repo, number=number)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT)
+    return replace(approval, head_sha=head)
 
 
 def _reused_gate_approval(
@@ -542,12 +564,15 @@ def _reused_gate_approval(
 
 
 def _bind_approved_head(ctx: dict, subject: Mapping[str, Any]) -> None:
-    """Record the PR head a run gate was approved for, so ``pr_merge`` merges exactly that head (#620)."""
+    """Record the PR number and head a run gate was approved for, so ``pr_merge`` merges exactly that head (#620)."""
     head = str(subject.get("head_sha") or subject.get("approved_head_sha") or "").strip()
-    if head:
+    number = _pr_number_from_url(subject.get("pr")) or _gate_pr_number(ctx)
+    if head and number.isdigit():
         ctx[APPROVED_HEAD_CTX] = head
+        ctx[APPROVED_HEAD_NUMBER_CTX] = number
     else:
         ctx.pop(APPROVED_HEAD_CTX, None)
+        ctx.pop(APPROVED_HEAD_NUMBER_CTX, None)
 
 
 def _apply_reused_approval(rn: _Run, req: DecisionRequest, approval: ApprovalRequest) -> None:
@@ -556,7 +581,7 @@ def _apply_reused_approval(rn: _Run, req: DecisionRequest, approval: ApprovalReq
     The head bound is the current gate's head (reached through the run's update-branch edges, ADR 0104/0105),
     not the earlier request's pre-update head."""
     head = approval.head_sha or str(req.subject.get("head_sha") or "")
-    _bind_approved_head(rn.ctx, {"head_sha": head})
+    _bind_approved_head(rn.ctx, {"head_sha": head, "pr": approval.pr or req.subject.get("pr") or ""})
     rn.ctx.update(run_vars(req))
     rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
     rn.emit(_t("engine.gate_approval_reused", id=req.id, by=req.decided_by or "-"))

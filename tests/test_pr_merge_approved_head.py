@@ -64,7 +64,8 @@ def _github(monkeypatch, *, head: str = A, update_to: str = "", merge_exc: Excep
 
 def _run(ctx: dict | None = None, step: dict | None = None) -> dict:
     return pr_merge._step_pr_merge(
-        {"pr_number": "7", "pr_approved_head_sha": A, **(ctx or {})}, {"repo": "o/r", **(step or {})}
+        {"pr_number": "7", "pr_approved_head_sha": A, "pr_approved_head_number": "7", **(ctx or {})},
+        {"repo": "o/r", **(step or {})},
     )
 
 
@@ -78,10 +79,24 @@ def test_direct_merge_passes_the_approved_head_to_the_merge_api(monkeypatch):
 
 def test_approved_head_bound_to_another_pr_is_ignored(monkeypatch):
     calls = _github(monkeypatch, head=A)
-    res = _run(ctx={"pr_number": "8"}, step={"pr": "7"})
+    res = _run(ctx={"pr_approved_head_number": "8"}, step={"pr": "7"})
     assert res["ok"] is True
     merge = [c for c in calls if c[1].endswith("/merge")]
     assert merge[0][2] == {"merge_method": "squash"}
+
+
+def test_the_bound_pr_is_explicit_not_inferred_from_the_pr_number_variable():
+    ctx = {"pr_number": "8", "pr_approved_head_sha": A, "pr_approved_head_number": "7"}
+    assert pr_merge.approved_head(ctx, 7) == A
+    assert pr_merge.approved_head(ctx, 8) == ""
+
+
+def test_a_changed_pr_number_variable_does_not_move_the_binding(monkeypatch):
+    calls = _github(monkeypatch, head=A)
+    res = _run(ctx={"pr_number": "8"}, step={"pr": "7"})
+    assert res["ok"] is True
+    merge = [c for c in calls if c[1].endswith("/merge")]
+    assert merge[0][2] == {"merge_method": "squash", "sha": A}
 
 
 def test_a_moved_head_before_the_merge_is_approval_stale(monkeypatch):
@@ -157,7 +172,7 @@ def test_merge_refusal_for_a_moved_head_is_approval_stale():
         "squash",
         pr_merge.QUEUE_NEVER,
         pr_merge._QueueMerge(provider, "o/r", 7, {}, lambda _line: None),  # type: ignore[arg-type]
-        {"pr_number": "7", "pr_approved_head_sha": A},
+        {"pr_number": "7", "pr_approved_head_sha": A, "pr_approved_head_number": "7"},
     )
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert "approval stale (head moved" in res["summary"]
@@ -204,6 +219,23 @@ def test_existing_queue_entry_with_another_head_is_approval_stale():
     assert A[:12] in res["summary"] and B[:12] in res["summary"]
 
 
+def test_existing_queue_entry_with_another_head_is_head_moved_without_an_approval():
+    from fabrikant.hosting import MergeQueueEntry
+
+    qm = pr_merge._QueueMerge(
+        _QueueStub(MergeQueueEntry("QUEUED", 1, B)),  # type: ignore[arg-type]
+        "o/r",
+        7,
+        {},
+        lambda _l: None,
+        expected_head=A,
+        approved_head="",
+    )
+    res = qm.enqueue(_as_pr(A), MergeQueue())
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "the head moved from" in res["summary"] and "not queued" in res["summary"]
+
+
 def test_existing_queue_entry_with_the_approved_head_stays_queued():
     from fabrikant.hosting import MergeQueueEntry
 
@@ -221,7 +253,15 @@ def test_existing_queue_entry_with_the_approved_head_stays_queued():
 
 
 def test_trigger_head_prefers_the_approved_head():
-    ctx = {"pr_number": "7", "pr_head_sha": A, "pr_verified_head_sha": A, "pr_approved_head_sha": B}
+    ctx = {
+        "pr_number": "7",
+        "pr_head_sha": A,
+        "pr_verified_head_sha": A,
+        "pr_approved_head_sha": B,
+        "pr_approved_head_number": "7",
+    }
     assert pr_merge._trigger_head(ctx, 7) == B
+    ctx["pr_approved_head_number"] = "8"  # bound to another PR: ignored, the verified head stays
+    assert pr_merge._trigger_head(ctx, 7) == A
     ctx["pr_number"] = "8"
     assert pr_merge._trigger_head(ctx, 7) == ""

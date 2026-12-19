@@ -45,11 +45,12 @@ On a host without update-branch (GitLab, ADR 0062) the step merges without it: t
 itself, and a conflict makes it refuse the merge (`outcome`).
 
 Approved head (issue #620): when an earlier run gate approved this PR, the engine binds that head in
-``pr_approved_head_sha``. The step merges exactly that head (``merge_pr(sha=...)``), updates the branch from it
-(``update_branch(expected_head_sha=...)``) and binds the merge queue to it in place of the trigger's
-``pr_head_sha``. The update-branch commit made by the step from the approved head stays acceptable; any other
-head (a push during the approval wait, a foreign push during the checks wait, a moved head before the merge API)
-is an ``outcome`` failure reported as "approval stale (head moved X → Y)".
+``pr_approved_head_sha`` together with its PR number in ``pr_approved_head_number``. The step merges exactly that
+head (``merge_pr(sha=...)``), updates the branch from it (``update_branch(expected_head_sha=...)``) and binds
+the merge queue to it in place of the trigger's ``pr_head_sha``. The update-branch commit made by the step from
+the approved head stays acceptable; any other head (a push during the approval wait, a foreign push during the
+checks wait, a moved head before the merge API) is an ``outcome`` failure reported as "approval stale (head
+moved X → Y)".
 
 `queue: auto | always | never` (default `auto`): merge queues (issue #399). When the base branch requires a merge
 queue, the step adds the PR to the queue (`enqueue_pr`, bound to the head it read) instead of merging, and passes with
@@ -132,6 +133,9 @@ VERIFIED_HEAD_CTX = "pr_verified_head_sha"
 #: The PR head a run gate (approval, approval_when, human_gate, tier) was approved for (#620): ``pr_merge`` merges
 #: exactly this head (or the update-branch commit made from it), so a push between approval and merge never lands.
 APPROVED_HEAD_CTX = "pr_approved_head_sha"
+#: The PR the approved head belongs to: carried with the binding instead of inferring it from the mutable ``pr_number``
+#: variable a later step can change.
+APPROVED_HEAD_NUMBER_CTX = "pr_approved_head_number"
 #: Heads this run's own ``update-branch`` calls created, as ``old>new`` edges (comma-separated): a retry gate reuses
 #: an approval across a head that differs only by these mechanical merges (#745).
 UPDATE_BRANCH_EDGES_CTX = "pr_update_branch_edges"
@@ -149,10 +153,10 @@ def record_update_branch(ctx: dict, old_head: str, new_head: str) -> None:
 
 
 def approved_head(ctx: dict | None, pr_number: int | str) -> str:
-    """The approved head of ``pr_number`` from the run context ("" if none or bound to another PR)."""
+    """The approved head bound to ``pr_number`` in the run context ("" if none or bound to another PR)."""
     ctx = ctx or {}
-    requested = str(ctx.get("pr_number") or "").strip()
-    if requested and requested != str(pr_number):
+    bound = str(ctx.get(APPROVED_HEAD_NUMBER_CTX) or "").strip()
+    if not bound or bound != str(pr_number):
         return ""
     return str(ctx.get(APPROVED_HEAD_CTX) or "").strip()
 

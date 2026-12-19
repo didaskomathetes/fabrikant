@@ -16,7 +16,10 @@ gate (`head_sha`) and reuses it across retries, but the merge itself was not bou
 
 1. A gate subject records the approved PR head (`head_sha`, mirrored as
    `approved_head_sha`). On approval the engine binds it to the run as
-   `pr_approved_head_sha` (also for a reused retry approval, ADR 0104).
+   `pr_approved_head_sha` together with its PR number in `pr_approved_head_number`
+   (also for a reused retry approval, ADR 0104). If the PR head cannot be read
+   when the gate opens (a host error or an empty head), the gate fails closed as
+   a retryable run failure instead of opening unbound.
 2. `pr_merge` binds to that head: the direct merge passes `sha=approved_head`, a
    branch update passes `expected_head_sha=approved_head`, and the merge-queue path
    binds `expected_head_sha` to it in place of the trigger's `pr_head_sha`.
