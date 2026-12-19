@@ -38,7 +38,7 @@ from .secrets import _redact
 DEFAULT_ENV_FILE = config.DEFAULT_ENV_FILE
 GH_TOKEN_ENV = {"dev": "GITHUB_TOKEN", "reviewer": "GITHUB_REVIEWER_TOKEN"}
 GITHUB_API = "https://api.github.com"
-GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105
+GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105 # env var name, not a secret
 ENV_FILE_VAR = "FABRIKANT_ENV_FILE"
 # Set by `github_env`: the identity of the agent env, so an isolated runtime can keep the token fresh (#573).
 GH_IDENTITY_VAR = "FABRIKANT_GH_IDENTITY"

@@ -419,7 +419,7 @@
           "x-types": ["shell"],
           "type": "string",
           "enum": ["transient", "environment", "outcome"],
-          "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only."
+          "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only. A step that hits its `timeout` keeps this class (`unknown` when none is declared); its status stays `timeout` (ADR 0101, proposed)."
         },
         "fix_round": {
           "x-types": ["shell"],
@@ -431,7 +431,7 @@
             "agent": { "type": "string", "description": "Name of the builder agent step that runs the fix session." },
             "timeout": { "$ref": "#/$defs/numeric", "description": "Fix-session timeout in seconds (integer >= 1; default: the agent step's timeout)." }
           },
-          "description": "shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. Default off (absent)."
+          "description": "shell: bounded gate-fix round (ADR 0097). On a failure classified `outcome` the gate's failing output is handed to the builder agent step named by `agent` as untrusted data; the agent fixes in the worktree, the gate is re-run, and success continues the run (to ship). Up to `max` rounds; the last failure fails the run as usual. A timed-out gate with class `outcome` gets its fix rounds too (ADR 0101, proposed). Default off (absent)."
         },
         "done_marker": {
           "x-types": ["shell"],
@@ -449,6 +449,12 @@
           "type": "array",
           "items": { "$ref": "#/$defs/step_artifact" },
           "description": "shell: artifacts this step needs from an earlier step, placed into the step workdir before it runs only when the stored artifact's worktree tree hash matches the current tree; otherwise the file is absent (never stale data) and the run log says why."
+        },
+        "helpers": {
+          "x-types": ["shell"],
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused."
         },
         "extra_context": {
           "x-types": ["llm", "agent", "review", "pr_review", "human_gate"],
@@ -648,7 +654,7 @@
         "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
         "queue": { "x-types": ["pr_merge"], "type": "string", "enum": ["auto", "always", "never"], "default": "auto", "description": "pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message." },
         "delete_branch": { "x-types": ["pr_merge"], "type": "boolean", "default": true, "description": "pr_merge: delete the run's work branch on the host (and its local branch and tracking ref) after a confirmed merge, so a later feed starts from the base (default true; a failed deletion only warns)." },
-        "update_branch_checks_timeout": { "x-types": ["pr_merge"], "$ref": "#/$defs/numeric", "description": "pr_merge: seconds (integer >= 0) to wait for the required checks on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). A required check that has not started yet counts as pending; a merge refused with HTTP 405 while required checks are in progress waits and retries within the timeout. A red required check or a push by someone else fails the step." },
+        "update_branch_checks_timeout": { "x-types": ["pr_merge"], "$ref": "#/$defs/numeric", "description": "pr_merge: seconds (integer >= 0) to wait for the required checks and review blockers on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). Pending or missing required checks, a branch behind its base and host errors (5xx, 401, rate limit) are retried with backoff inside the timeout; when the timeout runs out with a blocker still there the step fails `transient` (a red required check, unresolved review threads on a base requiring conversation resolution, changes requested or a missing/dismissed required review, a conflict, or a push by someone else fail `outcome` at once). A host that reports no such signals keeps the old fallback." },
         "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },
         "remove_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue: labels to remove." },
         "inherit_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue (create): whitelist of labels inherited from the referenced issue (e.g. priority)." },

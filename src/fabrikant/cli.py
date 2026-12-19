@@ -204,7 +204,7 @@ def cmd_validate(args):
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
-            for warning in identity_warnings(spec):
+            for warning in identity_warnings(spec, check_push=not args.offline):
                 print(f"  ⚠ {name}: {warning}")
             if not args.offline:
                 _warn_connection_refs(name, spec)
@@ -927,7 +927,7 @@ def cmd_token(args):
     """token create|list|revoke — per-user API tokens of the hosted MCP endpoint (ADR 0064). The local CLI is an
     admin (shell access to the store): it manages every user's tokens."""
     try:
-        if args.token_cmd == "create":
+        if args.token_cmd == "create":  # nosec B105 # subcommand name, not a password
             created = api_tokens.create(
                 args.user, name=args.name or "", expires_days=args.expires_days, created_by=_cli_actor()
             )
@@ -935,7 +935,7 @@ def cmd_token(args):
             # intentional: the new secret is printed once; only its hash is stored
             print(created.secret)
             print(t("cli.token_shown_once"), file=sys.stderr)
-        elif args.token_cmd == "list":
+        elif args.token_cmd == "list":  # nosec B105 # subcommand name, not a password
             _print_tokens(api_tokens.list_tokens(args.user))
         else:
             token = api_tokens.revoke(args.id, revoked_by=_cli_actor())

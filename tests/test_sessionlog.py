@@ -9,6 +9,7 @@ from helpers import put_run, stored_run
 
 from fabrikant import secrets, sessionlog
 from fabrikant.engine import run_loop
+from fabrikant.runstore import STORE
 
 # Events, checkpoints and artifacts are read through ``session_log_dump``.
 
@@ -432,3 +433,19 @@ def test_agent_trace_tool_calls_not_duplicated_across_polls(projects_dir, tmp_pa
     assert rec["status"] == "pass"
     tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
     assert tools == [{"tool": "read", "input": {"filePath": "a"}}, {"tool": "bash", "input": {"command": "ls"}}]
+
+
+def test_last_run_start_returns_latest_event_and_handles_missing_or_broken_log(monkeypatch):
+    put_run("proj", {"id": "s10", "status": "running"})
+    assert sessionlog.last_run_start("s10") is None  # no events yet
+    log = STORE.backend().session_log
+    log.event("s10", 1, "2026-12-18T01:00:00+00:00", sessionlog.RUN_START_EVENT, "", "", "", "{}")
+    log.event("s10", 2, "2026-12-18T10:00:00+00:00", sessionlog.RUN_START_EVENT, "", "", "", '{"trigger": "approve"}')
+    assert sessionlog.last_run_start("s10") == "2026-12-18T10:00:00+00:00"
+
+    class _BrokenLog:
+        def last_event_ts(self, *args, **kwargs):
+            raise RuntimeError("store down")
+
+    monkeypatch.setattr(sessionlog, "_sql_log", lambda: _BrokenLog())
+    assert sessionlog.last_run_start("s10") is None  # read error → best effort fallback

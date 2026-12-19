@@ -62,13 +62,14 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
-| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs: `inprocess` or `k8s-job` |
+| `FABRIKANT_EXECUTION` | `inprocess` | Where runs execute: `inprocess` (the server executes them) or `dispatcher` (the server only enqueues them into the run store; `fabrikant dispatch` claims and executes them) |
 | `FABRIKANT_DISPATCH_POLL_INTERVAL` | `5` | Poll interval in seconds of `fabrikant dispatch` (queued runs are claimed and started within one interval) |
-| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
+| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's; a paused run's artifacts are deleted on reject/cancel and by the scheduler's periodic orphan sweep once the run is terminal |
 | `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` run-artifact store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
 | `FABRIKANT_RUN_LOG_STORE` | `database` on Kubernetes, else `file` | Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run store); an installation setting, never a spec's |
 | `FABRIKANT_RUN_LOG_DIR` | the runs directory | Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
-| `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
+| `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours since its last start/resume ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools (the hosted endpoint: to no caller, whatever their role) |
 | `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
 | `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
@@ -135,6 +136,10 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT` | `1Gi` | Kubernetes run job: memory limit |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` | — | Kubernetes run job: comma-separated Secret names for `imagePullSecrets` (references only) |
 | `FABRIKANT_K8S_RUN_JOB_SECRET_ENV` | — | Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values) |
+| `FABRIKANT_K8S_RUN_JOB_NAMESPACE` | — | Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`) |
+| `FABRIKANT_K8S_RUN_JOB_ENV` | — | Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod |
+| `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |
+| `FABRIKANT_K8S_RUN_JOB_VOLUME` | — | Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
@@ -197,6 +202,14 @@ identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the ag
 credentials. If a GitHub `git fetch` or `git push` fails (no `gh` credential helper on the host), fabrikant retries
 it once with the developer token as an HTTP Basic header (`x-access-token`), passed through git's environment
 configuration: the token appears neither in the remote URL nor in the process list.
+
+## Execution mode (ADR 0102)
+
+`FABRIKANT_EXECUTION=inprocess` (the default) keeps execution in the server process. Set
+`FABRIKANT_EXECUTION=dispatcher` to make the server only enqueue run requests (manual runs, triggers,
+approved resumes and retries) as `queued` records in the run store; run `fabrikant dispatch` in a separate
+process to claim and execute them. The UI and API keep reading run state from the database, and stopping the
+server does not stop a dispatcher-executed run.
 
 ## GitLab
 
@@ -315,14 +328,17 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
 step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
-resolver leaves that spelling alone).
+resolver leaves that spelling alone). A sandboxed shell step lists companion helpers of its `cmd` scripts
+under the step key `helpers:` (extra script paths, resolved by the same rules; entries are literal, so
+substituted values never add mounts, and absolute or `..` paths are refused).
 
 **Spec snapshot per run** (ADR 0075 stage 2). *Stop-gap:* this exists for the 0.4.0 Kubernetes orchestrator
 job and is replaced by the spec version tables of ADR 0085 in 1.0.0 (specs as immutable versions; a run then
 stores a version id and hashes), when the `spec_snapshots` table is removed. When a run starts, fabrikant
 stores a snapshot with the run in the run store. It holds only: the expanded spec, every `prompt_file` the
 spec references, the helper scripts a step's `cmd` names literally (`scripts/name.sh`, the same rule as the
-sandbox helper mounts — substituted values never add files, a path with `..` is never resolved) and the
+sandbox helper mounts — substituted values never add files, a path with `..` is never resolved), the explicit
+`helpers:` paths of sandboxed shell steps and the
 files the spec lists under the optional top-level key `snapshot_files` (paths relative to the spec directory,
 for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
 a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from
@@ -379,11 +395,14 @@ permission: a pushed workflow runs with the repository's CI credentials before a
 `push_identity: <name>`, a second GitHub App configured like the others: `<NAME>_APP_ID` (client ID or app ID),
 `<NAME>_APP_KEY_FILE` (PEM key) and `<NAME>_INSTALLATION_ID` in `fabrikant.env` or the server environment
 (`builder` and `reviewer` are refused as names). Create the app with the repository permissions **Contents: read and
-write**, **Workflows: read and write** and **Metadata: read**, no events, and install it on **only the target
-repository**. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to that
-repository and those permissions, and keeps it in the server process only (never in a file, an environment
-variable, a step or an agent). The code-host capability is `SignedPush` (ADR 0076 ports); hosts without it (GitLab
-today) cannot use `decide`.
+write** (and **Workflows: read and write** when a `decide` rule covers workflow files) and **Metadata: read**, no
+events, and install it on the target repository. Loading the spec, starting the server and creating a `git_push`
+request check that the installation reaches the repository with those permissions: a missing installation or
+permission is a warning at load and an `environment` error before the request names the identity, the repository
+and what is missing. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to
+the repository and the permissions the patch needs, and keeps it in the server process only (never in a file, an
+environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
+`SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell

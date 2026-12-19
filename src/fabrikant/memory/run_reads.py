@@ -140,7 +140,7 @@ class RunMemoryReader:
             if reason := _unavailable_reason(ref, got):
                 out.unavailable.append(MemoryGap(ref.memory_id, ref.version, reason))
             else:
-                assert got is not None  # _unavailable_reason says why otherwise
+                assert got is not None  # _unavailable_reason says why otherwise  # nosec B101 # internal invariant, not input validation
                 out.memories.append(got)
         return out
 

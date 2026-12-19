@@ -20,7 +20,8 @@ values, as long as the placeholders do not collide with `env:` keys
 
 Timeout: `timeout` (default 600 s). The command runs in its own process group
 (`procs.run_group`): on expiry the whole process tree dies, not just `sh`; afterwards
-`subprocess.TimeoutExpired` propagates (is caught by the engine).
+`subprocess.TimeoutExpired` propagates (is caught by the engine). The engine records the
+timeout with the step's declared `failure_kind` — status stays `timeout` (ADR 0101, proposed).
 
 Verdict: an output line `::fabrikant-verdict::<word>` (`runmodel.verdict_line`) reports the domain
 result of the step (e.g. `fail` of an audit, the step itself stays green). It is removed from output and
@@ -42,6 +43,8 @@ Failure class (ADR 0035): exit 126/127 → `environment`. Scripts can report the
 themselves (sysexits.h): exit 75 (EX_TEMPFAIL) → `transient`, 78 (EX_CONFIG) →
 `environment`. Other exit codes cannot be interpreted by the shell; the spec names the
 class for them via `failure_kind` (e.g. `outcome` for a test step), otherwise `unknown`.
+A step that hits its `timeout` keeps the declared class as well (default `unknown`,
+ADR 0101, proposed).
 
 Identity (ADR 0010): `github_identity: dev|reviewer` makes `gh` (and `git` with `gh` as credential helper)
 run as that role, like the agent step. Without it the step keeps the project env.
@@ -79,7 +82,7 @@ from ..runmodel import (
     split_warnings,
 )
 from ..secrets import _redact, register_secret
-from ..spec_sources import resolve_script_paths, resolve_script_references
+from ..spec_sources import resolve_helper_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
@@ -202,7 +205,23 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # pick which host files the container sees.
     helpers: list[str] = []
     if sandboxed:
-        resolve_script_paths(raw_cmd, ctx.get("spec_path"), worktree_first, helpers)
+        mounts = resolve_script_references(
+            raw_cmd,
+            ctx.get("spec_path"),
+            workdir=worktree_first,
+            prefer_worktree=bool(worktree_first),
+            mounts=helpers,
+        )
+        helpers.extend(
+            path
+            for path in resolve_helper_paths(
+                step.get("helpers") or [],
+                ctx.get("spec_path"),
+                workdir=workdir,
+                prefer_worktree=bool(worktree_first) and not mounts.rewrites,
+            )
+            if path not in helpers
+        )
     try:
         identity_env = github_env(role) if role else None
     except (RuntimeError, ValueError) as e:

@@ -1,6 +1,6 @@
 # ADR 0032: ADR numbers — assignment, collision check, renumbering
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20); references fixed 2026-12-02
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); references fixed 2026-12-02; decision 1 amended 2026-12-18 (#707): `next`/`fix` fail on an open-PR lookup error, `--no-prs` opts out
 **Origin:** an issue about colliding ADR numbers and its PR (there as "ADR 0019", itself a collision with
 0019-pause-resume-disable). That PR was wrongly closed as a duplicate of a CI-workflow PR, which
 contained only a README change; script, ADR and merge check were lost.
@@ -23,7 +23,9 @@ then become ambiguous. Field finding 2026-10-20:
    - `check`: ADRs **new** in the branch with a number already assigned on the base
      → exit 1. Only against the base, so that it is deterministic.
    - `next`: highest number on the base **and in all open PRs** + 1. The PR of the
-     own branch does not count. Without `gh` only the base applies, with a warning.
+     own branch does not count. A failing open-PR lookup (missing `gh`, timeout,
+     non-zero exit, bad JSON) fails `next` and `fix` (non-zero exit, cause on
+     stderr) instead of counting only the base; `--no-prs` opts out.
    - `fix`: renames only colliding **new** ADRs, also skipping past numbers of open
      PRs. Renamed are file name, title line and file path references;
      `ADR NNNN` only in lines added by the branch. ADRs of the base and

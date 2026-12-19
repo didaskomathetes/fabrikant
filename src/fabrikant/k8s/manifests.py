@@ -22,6 +22,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from .. import sandbox
@@ -29,7 +31,7 @@ from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
 from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label
-from .settings import RUN_JOB_IMAGE_VAR, K8sSettings, SettingsError, check_profile, proxy_address
+from .settings import RUN_JOB_IMAGE_VAR, K8sSettings, SettingsError, check_profile, proxy_address, run_job_env
 
 if TYPE_CHECKING:
     from ..runrequest import RunRequest
@@ -49,6 +51,11 @@ RUN_JOB_COMPONENT = "run-orchestrator"
 RUN_JOB_CONTAINER = "orchestrator"
 RUN_JOB_COMMAND = ["fabrikant"]
 RUN_JOB_ARGS = ["run-job"]
+#: Mount point of the database CA Secret of a run Job pod (mirrors the chart's ``PGSSLROOTCERT`` path).
+RUN_JOB_CA_DIR = "/etc/fabrikant/db-ca"
+RUN_JOB_CA_VOLUME = "db-ca"
+#: Name of the data PersistentVolumeClaim volume of a run Job pod (mounted when configured).
+RUN_JOB_DATA_VOLUME = "data"
 
 CONTAINER = "sandbox"
 GATE = "isolation-gate"
@@ -251,6 +258,11 @@ def run_job_labels(settings: K8sSettings, run_id: str, dispatch_id: str = "") ->
     return labels
 
 
+def run_job_selector(settings: K8sSettings, run_id: str) -> str:
+    """Label selector of the run orchestrator Jobs of one run (every dispatch/resume of it)."""
+    return ",".join(f"{key}={value}" for key, value in run_job_labels(settings, run_id).items())
+
+
 def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
     requests = {
         key: value
@@ -270,20 +282,31 @@ def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
     return resources
 
 
-def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
+def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Job manifest for one run orchestrator (ADR 0075 stage 3): a plain dict, no client types.
 
     The request travels as the JSON environment variable trailing its schema, with ``$`` escaped
-    against the kubelet's ``$(VAR)`` expansion; configured secret environment variables are included
-    only as ``secretKeyRef`` references, never as values.
+    against the kubelet's ``$(VAR)`` expansion; the pod also carries the client's variables and the
+    sandbox selection (:func:`~fabrikant.k8s.settings.run_job_env`, from ``host``, the server's own
+    environment by default) and the configured plain environment variables, so the orchestrator can
+    start executions of its own. Configured secret environment variables are included only as
+    ``secretKeyRef`` references, never as values; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
+    mounts the database CA certificate read-only, and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_volume`
+    mounts the shared data PersistentVolumeClaim.
 
     Raises:
         SettingsError: ``settings.run_job_image`` is empty."""
     if not settings.run_job_image:
         raise SettingsError(t("k8s.settings.run_job_image_missing", var=RUN_JOB_IMAGE_VAR))
+    if request.lease_token:
+        # A dispatcher's in-process lease token is meaningless in the Job pod; the orchestrator
+        # acquires its own lease, while the dispatcher's claim on the running record stands.
+        request = replace(request, lease_token="", record_claimed=True)  # nosec B106 - lease handoff, not a secret
     dispatch_id = request.dispatch_id
     labels = run_job_labels(settings, request.run_id, dispatch_id)
     env: list[dict[str, Any]] = [{"name": RUN_REQUEST_ENV, "value": _env_value(request.to_json())}]
+    env.extend({"name": name, "value": _env_value(value)} for name, value in run_job_env(host).items())
+    env.extend({"name": item.name, "value": _env_value(item.value)} for item in settings.run_job_env)
     env.extend(
         {"name": ref.name, "valueFrom": {"secretKeyRef": {"name": ref.secret, "key": ref.key}}}
         for ref in settings.run_job_secret_env
@@ -306,6 +329,27 @@ def run_job(settings: K8sSettings, request: RunRequest) -> dict[str, Any]:
     }
     if settings.run_job_image_pull_secrets:
         pod_spec["imagePullSecrets"] = [{"name": name} for name in settings.run_job_image_pull_secrets]
+    volume_mounts: list[dict[str, Any]] = []
+    volumes: list[dict[str, Any]] = []
+    if settings.run_job_volume:
+        volume_mounts.append({"name": RUN_JOB_DATA_VOLUME, "mountPath": settings.run_job_volume.mount_path})
+        volumes.append(
+            {"name": RUN_JOB_DATA_VOLUME, "persistentVolumeClaim": {"claimName": settings.run_job_volume.claim}}
+        )
+    if settings.run_job_ca:
+        volume_mounts.append({"name": RUN_JOB_CA_VOLUME, "mountPath": RUN_JOB_CA_DIR, "readOnly": True})
+        volumes.append(
+            {
+                "name": RUN_JOB_CA_VOLUME,
+                "secret": {
+                    "secretName": settings.run_job_ca.secret,
+                    "items": [{"key": settings.run_job_ca.key, "path": "ca.crt"}],
+                },
+            }
+        )
+    if volume_mounts:
+        container["volumeMounts"] = volume_mounts
+        pod_spec["volumes"] = volumes
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",

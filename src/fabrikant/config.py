@@ -225,7 +225,7 @@ HARNESS_DIR = ".fabrikant-session"
 # HARNESS_DIR into the container and back, but this directory stays on the host.
 HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
@@ -409,6 +409,32 @@ def configured_launcher() -> str:
     return os.environ.get(LAUNCHER_ENV, "").strip() or DEFAULT_LAUNCHER
 
 
+EXECUTION_ENV = "FABRIKANT_EXECUTION"
+EXECUTION_INPROCESS = "inprocess"  # server executes runs in its own process (default, unchanged)
+EXECUTION_DISPATCHER = "dispatcher"  # server only enqueues runs; `fabrikant dispatch` executes them
+DEFAULT_EXECUTION = EXECUTION_INPROCESS
+EXECUTION_MODES = frozenset({EXECUTION_INPROCESS, EXECUTION_DISPATCHER})
+
+
+def configured_execution(environ: Mapping[str, str] | None = None) -> str:
+    """Where runs execute (FABRIKANT_EXECUTION, default :data:`DEFAULT_EXECUTION`).
+
+    ``inprocess``: the server executes runs itself (unchanged behaviour). ``dispatcher``: the server only
+    enqueues run requests into the run store; a separate ``fabrikant dispatch`` process claims and executes them.
+    Empty/unset counts as the default; any other value raises :class:`ValueError`."""
+    raw = (os.environ if environ is None else environ).get(EXECUTION_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_EXECUTION
+    if raw not in EXECUTION_MODES:
+        raise ValueError(t("config.execution_invalid", env=EXECUTION_ENV, value=raw))
+    return raw
+
+
+def execution_is_dispatcher() -> bool:
+    """True when the server only enqueues runs and a dispatcher process executes them."""
+    return configured_execution() == EXECUTION_DISPATCHER
+
+
 DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
 DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
 
@@ -576,7 +602,14 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "own queue, never in the worker pool",
         "`2`",
     ),
-    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs: `inprocess` or `k8s-job`", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_EXECUTION",
+        _R,
+        "Where runs execute: `inprocess` (the server executes them) or `dispatcher` (the server only enqueues "
+        "them into the run store; `fabrikant dispatch` claims and executes them)",
+        "`inprocess`",
+    ),
     EnvVar(
         "FABRIKANT_DISPATCH_POLL_INTERVAL",
         _R,
@@ -588,7 +621,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _R,
         "Store of durable run artifacts (ADR 0082; ADR 0075 / #141): checkpoints, workspace bundles and agent "
         "state; `directory` (files next to the run logs) or `database` (chunks in the run store); an installation "
-        "setting, never a spec's",
+        "setting, never a spec's; a paused run's artifacts are deleted on reject/cancel and by the scheduler's "
+        "periodic orphan sweep once the run is terminal",
         "`database` on Kubernetes, else `directory`",
     ),
     EnvVar(
@@ -610,7 +644,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
-    EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
+    EnvVar(
+        "FABRIKANT_STALE_HOURS",
+        _R,
+        "A run still `running` after this many hours since its last start/resume ends as `error`",
+        "`6`",
+    ),
     EnvVar(
         "FABRIKANT_RUN_ID",
         _R,
@@ -800,6 +839,27 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
         _X,
         "Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+        _X,
+        "Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_ENV",
+        _X,
+        "Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_CA",
+        _X,
+        "Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database "
+        "CA certificate",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_VOLUME",
+        _X,
+        "Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod",
     ),
     EnvVar(
         "FABRIKANT_RUN_REQUEST",

@@ -40,8 +40,8 @@ TIMEOUT_S = 2.0
 _GATE_ATTEMPT_S = 1.0
 _GATE_PAUSE_S = 0.2
 TERMINATION_LOG = "/dev/termination-log"  # shown by Kubernetes as the reason of the failed container
-METADATA_ADDRESS = "169.254.169.254"
-PUBLIC_ADDRESS = "1.1.1.1"
+METADATA_ADDRESS = "169.254.169.254"  # NOSONAR # network isolation gate probes the metadata address by design
+PUBLIC_ADDRESS = "1.1.1.1"  # NOSONAR # network isolation gate probes a public address by design
 DNS_PROBE = "kubernetes.default.svc.cluster.local"
 # Reserved by RFC 6761: can never be on an allowlist.
 REFUSED_DOMAIN = "netcheck.invalid"

@@ -220,11 +220,14 @@ mutation($id: ID!, $head: GitObjectID!) {
 # The first `_CHECKS_WINDOW` check runs and statuses of the head: a repository with more checks on one commit is
 # read partially (a red required check beyond the window is then found by the merge API instead).
 _CHECKS_WINDOW = 100
+_REVIEW_THREADS_WINDOW = 100  # unresolved review threads are counted over this window
 _REQUIRED_CHECKS_QUERY = f"""
 query($owner: String!, $name: String!, $number: Int!) {{
   repository(owner: $owner, name: $name) {{
     pullRequest(number: $number) {{
       baseRefName
+      reviewDecision
+      reviewThreads(first: {_REVIEW_THREADS_WINDOW}) {{ nodes {{ isResolved }} }}
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
         ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
@@ -251,12 +254,30 @@ def _check_state(node: dict) -> tuple[str, bool, bool]:
     return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
 
 
-def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
+def _unresolved_threads_from(review_threads: Any) -> int | None:
+    """Unresolved ``reviewThreads`` count; ``None`` when the host did not report the connection.
+
+    Counts ``nodes`` with ``isResolved`` not true. A reply that only reports ``totalCount`` (older/lean
+    test answers) is taken at face value."""
+    if not isinstance(review_threads, dict):
+        return None
+    nodes = review_threads.get("nodes")
+    if isinstance(nodes, list):
+        return sum(1 for node in nodes if isinstance(node, dict) and node.get("isResolved") is not True)
+    total = review_threads.get("totalCount")
+    return total if type(total) is int else None
+
+
+def _required_checks_from(
+    pr: dict, required_names: Any = (), requires_conversation_resolution: bool = False
+) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
     A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red.
     ``required_names`` are the required contexts the base branch's protection/rulesets name: those with no
-    context on the head at all (not started yet, e.g. right after an update-branch) are ``missing``."""
+    context on the head at all (not started yet, e.g. right after an update-branch) are ``missing``.
+    ``reviewDecision``, the unresolved ``reviewThreads`` count and the base's conversation-resolution
+    requirement travel in the same result."""
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
@@ -281,45 +302,70 @@ def _required_checks_from(pr: dict, required_names: Any = ()) -> RequiredChecks:
         failed=tuple(sorted(failed - pending)),
         pending=tuple(sorted(pending)),
         missing=tuple(sorted(missing)),
+        review_decision=str(pr.get("reviewDecision") or "").upper(),
+        unresolved_threads=_unresolved_threads_from(pr.get("reviewThreads")),
+        requires_conversation_resolution=requires_conversation_resolution,
     )
 
 
 def _required_names_from_rules(rules: Any) -> set[str]:
     """Required status-check contexts of a ruleset ``required_status_checks`` rule list (branch rules API)."""
+    return _requirements_from_rules(rules)[0]
+
+
+def _requirements_from_rules(rules: Any) -> tuple[set[str], bool]:
+    """(required status-check contexts, required conversation resolution) of a branch ruleset rule list."""
     names: set[str] = set()
+    requires_resolution = False
     if not isinstance(rules, list):
-        return names
+        return names, requires_resolution
     for rule in rules:
-        if not isinstance(rule, dict) or rule.get("type") not in ("required_status_checks", "status_checks"):
+        if not isinstance(rule, dict):
             continue
+        kind = rule.get("type")
         params = rule.get("parameters")
-        entries = []
-        if isinstance(params, dict):
-            entries = params.get("required_status_checks") or params.get("checks") or []
-        elif isinstance(params, list):
-            entries = params
-        if not entries:
-            entries = rule.get("required_status_checks") or []
-        for entry in entries or []:
-            name = entry.get("context") if isinstance(entry, dict) else entry
-            if isinstance(name, str) and name:
-                names.add(name)
-    return names
+        if kind in ("required_status_checks", "status_checks"):
+            entries = []
+            if isinstance(params, dict):
+                entries = params.get("required_status_checks") or params.get("checks") or []
+            elif isinstance(params, list):
+                entries = params
+            if not entries:
+                entries = rule.get("required_status_checks") or []
+            for entry in entries or []:
+                name = entry.get("context") if isinstance(entry, dict) else entry
+                if isinstance(name, str) and name:
+                    names.add(name)
+        elif kind == "required_review_thread_resolution" or (
+            kind == "pull_request"
+            and isinstance(params, dict)
+            and params.get("required_review_thread_resolution") is True
+        ):
+            requires_resolution = True
+    return names, requires_resolution
 
 
 def _required_names_from_protection(payload: Any) -> set[str]:
     """Required status-check contexts of classic branch protection (``required_status_checks`` of the payload)."""
+    return _requirements_from_protection(payload)[0]
+
+
+def _requirements_from_protection(payload: Any) -> tuple[set[str], bool]:
+    """(required status-check contexts, required conversation resolution) of classic branch protection."""
     names: set[str] = set()
-    required = payload.get("required_status_checks") if isinstance(payload, dict) else None
-    if not isinstance(required, dict):
-        return names
-    for name in required.get("contexts") or []:
-        if isinstance(name, str) and name:
-            names.add(name)
-    for check in required.get("checks") or []:
-        if isinstance(check, dict) and isinstance(check.get("context"), str) and check["context"]:
-            names.add(check["context"])
-    return names
+    if not isinstance(payload, dict):
+        return names, False
+    required = payload.get("required_status_checks")
+    if isinstance(required, dict):
+        for name in required.get("contexts") or []:
+            if isinstance(name, str) and name:
+                names.add(name)
+        for check in required.get("checks") or []:
+            if isinstance(check, dict) and isinstance(check.get("context"), str) and check["context"]:
+                names.add(check["context"])
+    conversation = payload.get("required_conversation_resolution")
+    requires_resolution = isinstance(conversation, dict) and conversation.get("enabled") is True
+    return names, requires_resolution
 
 
 def _graphql_errors(res: Any) -> str:
@@ -375,6 +421,13 @@ def _status_from(pr: dict) -> MergeQueueStatus:
 
 # What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
 PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
+PUSH_PERMISSIONS_NO_WORKFLOWS = {"contents": "write", "metadata": "read"}
+
+
+def push_permissions(workflows: bool) -> dict[str, str]:
+    """The installation-token permissions of a push identity: contents write, plus workflows write for workflow
+    paths."""
+    return dict(PUSH_PERMISSIONS if workflows else PUSH_PERMISSIONS_NO_WORKFLOWS)
 
 
 def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
@@ -399,7 +452,7 @@ class GitHubProvider(Provider, SignedPush):
         self._role = role
         # Configured required contexts per (repo, base branch): a step holds one provider and polls
         # `required_checks` for up to its checks timeout, but the names rarely change during one step.
-        self._configured_required_cache: dict[tuple[str, str], frozenset[str]] = {}
+        self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool]] = {}
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -510,6 +563,11 @@ class GitHubProvider(Provider, SignedPush):
         payload = {"expected_head_sha": expected_head_sha} if expected_head_sha else {}
         self._api("PUT", f"/repos/{ref}/pulls/{number}/update-branch", payload)
 
+    def commit_parents(self, ref, sha):
+        res = self._api("GET", f"/repos/{ref}/commits/{urllib.parse.quote(sha, safe='')}")
+        parents = res.get("parents") if isinstance(res, dict) else None
+        return [str(p["sha"]) for p in parents or [] if isinstance(p, dict) and p.get("sha")]
+
     # -- merge queue -----------------------------------------------------------
     def merge_queue(self, ref, branch):
         repo = self._graphql(_MERGE_QUEUE_QUERY, self._repo_vars(ref) | {"branch": branch}).get("repository")
@@ -536,45 +594,55 @@ class GitHubProvider(Provider, SignedPush):
 
     def required_checks(self, ref, number):
         pr = self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY)
-        required_names = self._configured_required_checks(ref, str(pr.get("baseRefName") or ""))
-        return _required_checks_from(pr, required_names)
+        required_names, requires_resolution = self._configured_branch_requirements(
+            ref, str(pr.get("baseRefName") or "")
+        )
+        return _required_checks_from(pr, required_names, requires_resolution)
 
     def _configured_required_checks(self, ref: str, branch: str) -> frozenset[str]:
-        """The required check contexts the base ``branch`` names — from its rulesets (branch rules API) and
-        its classic branch protection, unioned. Best effort per source: a source the token cannot read (classic
-        protection needs administration rights; no protection at all answers 404) contributes nothing, so the
-        caller falls back to the rollup plus ``mergeable_state``.
+        """The required check contexts the base ``branch`` names (see :meth:`_configured_branch_requirements`)."""
+        return self._configured_branch_requirements(ref, branch)[0]
+
+    def _configured_branch_requirements(self, ref: str, branch: str) -> tuple[frozenset[str], bool]:
+        """The required check contexts and conversation-resolution flag the base ``branch`` names — from its
+        rulesets (branch rules API) and its classic branch protection, unioned. Best effort per source: a source
+        the token cannot read (classic protection needs administration rights; no protection at all answers 404)
+        contributes nothing, so the caller falls back to the rollup plus ``mergeable_state``.
 
         Cached per (repo, branch) on this provider instance: a step builds one provider and polls
-        :meth:`required_checks` every few seconds, but the configured contexts do not change during a step —
+        :meth:`required_checks` every few seconds, but the configured requirements do not change during a step —
         the rollup is re-read each poll, only these two config reads are spared. A read that fails transiently
         (a hosting error other than a credential rejection, an HTTP 429/5xx, or a rate-limited answer) leaves
         the union incomplete, so its result is returned but not cached: the next poll retries the reads instead
         of pinning a possibly empty ``missing`` set for the whole wait. Permanent answers — a credential
         rejection (401/403, :class:`HostingRefused`) or e.g. 404 "no protection" — are cached as before."""
         if not branch:
-            return frozenset()
+            return frozenset(), False
         cache = self._configured_required_cache
         key = (ref, branch)
         if key in cache:
             return cache[key]
         quoted = urllib.parse.quote(branch, safe="")
         names: set[str] = set()
+        requires_resolution = False
         cacheable = True
         loads = (
-            lambda: _required_names_from_rules(self._branch_rules(ref, branch)),
-            lambda: _required_names_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
+            lambda: _requirements_from_rules(self._branch_rules(ref, branch)),
+            lambda: _requirements_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
         )
         for load in loads:
             try:
-                names |= load()
+                source_names, source_resolution = load()
             except HostingError as e:
                 cacheable = cacheable and isinstance(e, HostingRefused)
             except urllib.error.HTTPError as e:
                 cacheable = cacheable and not (
                     e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT
                 )
-        result = frozenset(names)
+            else:
+                names |= source_names
+                requires_resolution = requires_resolution or source_resolution
+        result = (frozenset(names), requires_resolution)
         if cacheable:
             cache[key] = result
         return result
@@ -733,16 +801,37 @@ class GitHubProvider(Provider, SignedPush):
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
     # -- signed push as a separate identity (ADR proposal 0078) -------------
-    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+    def _app_identity(self, identity: str):
         from .. import ghapp  # stdlib-only module, imported where used
-        from ..secrets import register_secret
 
         try:
-            app = ghapp.AppIdentity.from_env(identity)
+            return ghapp.AppIdentity.from_env(identity)
         except LookupError as e:
             raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+
+    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
+        from .. import ghapp
+        from ..secrets import register_secret
+
+        app = self._app_identity(identity)
         ref = self.parse_repo(repo)
-        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=PUSH_PERMISSIONS)
+        permissions = push_permissions(workflows)
+        try:
+            token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
+        except RuntimeError as e:
+            raise HostingError(str(e)) from e
+        register_secret(token)  # masked in every log line from here on, like the scoped push credential
+
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        from .. import ghapp
+        from ..secrets import register_secret
+        from .base import _PUSH_WORKFLOWS
+
+        app = self._app_identity(identity)
+        ref = self.parse_repo(repo)
+        workflows = _PUSH_WORKFLOWS.get()
+        permissions = PUSH_PERMISSIONS if workflows is None else push_permissions(workflows)
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
         register_secret(token)  # masked in every log line from here on
         return PushCredential(identity=identity, repo=ref.slug, token=token)
 

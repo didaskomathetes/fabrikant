@@ -73,6 +73,7 @@ def host(tmp_path, monkeypatch):
         return PushCredential(identity=identity, repo="o/r", token="ghs_minted_push_token")
 
     monkeypatch.setattr(GitHubProvider, "scoped_push_credential", mint)
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", lambda *a, **k: None)
     return repo, origin, fake, minted
 
 

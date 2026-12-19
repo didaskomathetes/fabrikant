@@ -817,6 +817,132 @@ def test_other_project_uses_its_dir_test_cmd_scanner_and_args(tmp_path, green_se
         assert arg in call
 
 
+def test_javascript_coverage_report_is_passed_to_scanner(tmp_path, green_server):
+    """The browser tests' LCOV report is read next to the Python coverage report."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    args = _scan_args(
+        tmp_path,
+        green_server,
+        {
+            "SONAR_PROJECT_DIR": str(project),
+            "SONAR_TEST_CMD": "true",
+            "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+        },  # fmt: skip
+    )
+    assert "-Dsonar.javascript.lcov.reportPaths=coverage-js.lcov" in args
+    assert "-Dsonar.python.coverage.reportPaths=coverage.xml" in args
+
+
+def test_missing_javascript_coverage_report_warns(tmp_path, green_server):
+    args_file = tmp_path / "scan-args"
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=_UV_RECORD,
+        extra_env={
+            "SCAN_ARGS_FILE": str(args_file),
+            "SONAR_TEST_CMD": "true",
+            "SONAR_JS_COVERAGE_PATHS": "missing-js.lcov",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "-Dsonar.javascript.lcov.reportPaths=missing-js.lcov" in args_file.read_text()
+    assert "WARNING: no JavaScript coverage report" in p.stdout
+
+
+@pytest.mark.parametrize(("js_lcov", "expect_flag"), [(True, True), (False, False)])
+def test_report_file_script_gets_javascript_coverage_flag(tmp_path, js_lcov, expect_flag):
+    """Main-mode report script receives --javascript-coverage only when the LCOV exists."""
+    script = tmp_path / "fabrikant" / "scripts" / "sonar-scan.sh"
+    _copy_scan_script(script)
+    args_file = tmp_path / "report-args.json"
+    (script.parent / "sonar_report.py").write_text(
+        "import json, os, sys\nwith open(os.environ['REPORT_ARGS_FILE'], 'w') as f:\n    json.dump(sys.argv[1:], f)\n"
+    )
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage.xml").write_text("<coverage/>")
+    if js_lcov:
+        (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    bindir = _bindir_with(
+        tmp_path,
+        scanner='echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0',
+        git='case "$*" in *"rev-parse --show-prefix"*) echo "";; *) exit 0;; esac',
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            script=script,
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_TEST_CMD": "true",
+                "SONAR_COVERAGE_PATHS": "coverage.xml",
+                "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+                "SONAR_SCANNER": "scanner",
+                "SONAR_REPORT_FILE": str(tmp_path / "report.json"),
+                "SONAR_PROJECT_KEY": "fabrikant",
+                "REPORT_ARGS_FILE": str(args_file),
+            },
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert ("--javascript-coverage" in json.loads(args_file.read_text())) is expect_flag
+
+
+@pytest.mark.parametrize(("js_lcov", "expect_flag"), [(True, True), (False, False)])
+def test_cli_pr_report_script_gets_javascript_coverage_flag(tmp_path, js_lcov, expect_flag):
+    """PR-mode report script receives --javascript-coverage only when the LCOV exists."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    if js_lcov:
+        (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    args_file = tmp_path / "report-args"
+    uv = (
+        'case "$*" in '
+        '*sonar-pr-report.py*) printf "%s\\n" "$*" > "$REPORT_ARGS_FILE"; exit 0;; '
+        '*"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0;; '
+        "*) exit 0;; esac"
+    )
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *rev-parse*) echo {PR_HEAD_SHA};; *) exit 1;; esac',
+        uv=uv,
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            args=["--pr", "449"],
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_TEST_CMD": "true",
+                "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+                "REPORT_ARGS_FILE": str(args_file),
+            },
+        )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert ("--javascript-coverage" in args_file.read_text()) is expect_flag
+
+
+def test_default_test_cmd_runs_python_and_browser_tests(tmp_path, green_server):
+    calls = tmp_path / "pytest-calls"
+    uv = f'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "browser and not perf" in logged
+
+
 def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):
     project = tmp_path / "proj"
     (project / "cov").mkdir(parents=True)
@@ -903,7 +1029,7 @@ def test_stale_lint_reports_are_removed_before_run(tmp_path, green_server):
     lint_dir.mkdir()
     (lint_dir / "bandit.json").write_text("{}")  # leftover from an earlier run
     args = _scan_args(tmp_path, green_server, {"SONAR_LINT_CMD": "true", "SONAR_LINT_DIR": str(lint_dir)})
-    assert "reportPaths" not in args.replace("coverage.reportPaths", "")
+    assert "reportPaths" not in args.replace("coverage.reportPaths", "").replace("javascript.lcov.reportPaths", "")
     assert not (lint_dir / "bandit.json").exists()
 
 

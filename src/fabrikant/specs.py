@@ -443,6 +443,16 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
     return []
 
 
+def _validate_helpers(st: dict, where: str) -> list[str]:
+    """`helpers`: extra script paths mounted next to `cmd` references, sandboxed shell steps only."""
+    if st.get("type") != "shell" or st.get("sandboxed") is not True:
+        return [_t("specs.helpers_only_for_sandboxed_shell", where=where, v2=st.get("type"))]
+    helpers = st["helpers"]
+    if not isinstance(helpers, list) or not all(isinstance(h, str) and h.strip() for h in helpers):
+        return [_t("specs.helpers_must_be_a", where=where, helpers=helpers)]
+    return []
+
+
 def _fix_round_int(value: object) -> int | None:
     """Integer >= 1 from an int or an integer string (``vars:`` substitution); otherwise None."""
     if isinstance(value, bool):
@@ -559,6 +569,7 @@ IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
 _logged_identity_warnings: set[str] = set()
+_checked_push_identities: set[tuple[str, str, str, str]] = set()
 
 
 def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
@@ -648,12 +659,22 @@ def _image_ignored_by_unsandboxed_agent(st: dict) -> bool:
     )
 
 
-def identity_warnings(spec: dict) -> list[str]:
+def push_identity_warnings(spec: dict) -> list[str]:
+    """Check a spec's push identity installation against its repository when it has a ``decide`` rule
+    (:func:`fabrikant.pushpolicy.push_identity_warnings`); warning-only, never a validation error."""
+    root = spec.get("root")
+    if not isinstance(root, str) or not Path(root).is_dir():
+        return []
+    return pushpolicy.push_identity_warnings(spec, remote=origin_url(Path(root), push=True))
+
+
+def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     """Deprecated step-level ``protected`` key (protected branches are a project setting now:
     ``protected_branches``); push branch templates with variables a trigger does not provide
     (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
-    (:func:`_host_image_warnings`). Warnings only, never validation errors.
+    (:func:`_host_image_warnings`); a push identity whose installation does not reach the project repository
+    with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -669,6 +690,8 @@ def identity_warnings(spec: dict) -> list[str]:
                 )
     if not sandbox.sandbox_enabled():
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
+    if check_push:
+        found += push_identity_warnings(spec)
     return found + _host_image_warnings(spec)
 
 
@@ -689,9 +712,15 @@ def _host_image_warnings(spec: dict) -> list[str]:
 def _log_identity_warnings(projects: dict[str, dict]) -> None:
     """Log :func:`identity_warnings` once per process: specs are reloaded on every tick and request.
 
+    A push identity's installation is asked at most once per (project, identity, root, rules) per process.
     Logged (stderr), not printed: stdout carries the protocol of ``fabrikant mcp``."""
     for name, spec in projects.items():
-        for warning in identity_warnings(spec):
+        policy = pushpolicy.PushPolicy.from_spec(spec)
+        key = (name, policy.identity, str(spec.get("root") or ""), repr(policy.to_json()))
+        check_push = key not in _checked_push_identities
+        if check_push:
+            _checked_push_identities.add(key)
+        for warning in identity_warnings(spec, check_push=check_push):
             msg = f"{name}: {warning}"
             if msg not in _logged_identity_warnings:
                 _logged_identity_warnings.add(msg)
@@ -730,6 +759,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.result_branches_only_for_agent", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
+    if "helpers" in st:
+        errs += _validate_helpers(st, where)
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
@@ -883,7 +914,7 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
 
 
 def _validate_step_pr_merge(st: dict, where: str, spec: dict) -> list[str]:
-    # update_branch_checks_timeout: seconds, 0 = merge the updated head without waiting for its checks.
+    # update_branch_checks_timeout: seconds to wait for checks/review blockers; 0 = merge at once.
     return _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
 
 

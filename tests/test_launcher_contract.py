@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace as NS
+from typing import Any, cast
 
 import pytest
 
 from fabrikant import engine, runstore
+from fabrikant.k8s.job_launcher import K8sJobLauncher
+from fabrikant.k8s.settings import K8sSettings
 from fabrikant.launcher import InProcessLauncher, RunHandle, RunOutcome
-from fabrikant.runrequest import RunRequest
+from fabrikant.launcher.inprocess import run_request as run_loop_request
+from fabrikant.runrequest import RUN_REQUEST_ENV, RunRequest
 from fabrikant.runstore import STORE, RunStoreError
 
 
@@ -35,20 +40,92 @@ def _wait(predicate, timeout=5.0):
     return False
 
 
-@pytest.fixture(params=["inprocess"])
+class _FakeJobApi:
+    """Fake Kubernetes Job API: creating a Job runs its serialized request like the orchestrator pod."""
+
+    def __init__(self):
+        self.jobs = {}
+        self.threads = {}
+        self.lock = threading.Lock()
+
+    def _set(self, name, job):
+        with self.lock:
+            if name in self.jobs:
+                self.jobs[name] = job
+
+    def create_job(self, manifest):
+        name = manifest["metadata"]["name"]
+        env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+        raw = next(item["value"] for item in env if item["name"] == RUN_REQUEST_ENV)
+        request = RunRequest.from_json(raw.replace("$$", "$"))
+        job = NS(metadata=NS(name=name, resource_version="1"), status=NS(succeeded=0, failed=0, conditions=[]))
+        with self.lock:
+            self.jobs[name] = job
+
+        def run():
+            try:
+                run_loop_request(request)
+            except Exception:  # noqa: BLE001 - fake pod ended; the Job status still reaches the watcher
+                pass
+            finally:
+                self._set(
+                    name,
+                    NS(metadata=NS(name=name, resource_version="2"), status=NS(succeeded=1, failed=0, conditions=[])),
+                )
+
+        thread = threading.Thread(target=run, daemon=True, name=f"fake-k8s-job-{name}")
+        self.threads[name] = thread
+        thread.start()
+        return job
+
+    def read_job(self, name):
+        with self.lock:
+            if name not in self.jobs:
+                from fabrikant.k8s import cluster
+
+                raise cluster.ClusterNotFound("job not found")
+            return self.jobs[name]
+
+    def watch_job(self, name, version, remaining):
+        deadline = time.monotonic() + remaining
+        while True:
+            job = self.read_job(name)
+            if job.status.succeeded or job.status.failed or time.monotonic() >= deadline:
+                yield job
+                return
+            time.sleep(0.02)
+
+    def delete_job(self, name):
+        with self.lock:
+            self.jobs.pop(name, None)
+
+
+@pytest.fixture(params=["inprocess", "k8s-job"])
 def launcher_factory(request):
     created = []
+    if request.param == "k8s-job":
+        settings = K8sSettings(namespace="ns", installation="inst", run_job_image="img@sha256:1")
+        api = _FakeJobApi()
 
-    def make():
-        pool = engine._WorkerPool(2)
-        launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
-        created.append((launcher, pool))
-        return launcher
+        def make_k8s():
+            launcher = K8sJobLauncher(settings, cast(Any, api))
+            created.append((launcher, None))
+            return launcher
 
-    yield make
+        yield make_k8s
+    else:
+
+        def make():
+            pool = engine._WorkerPool(2)
+            launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
+            created.append((launcher, pool))
+            return launcher
+
+        yield make
     for launcher, pool in created:
         launcher.shutdown(timeout=0.1)
-        pool.shutdown()
+        if pool is not None:
+            pool.shutdown()
 
 
 def _request(project: str, *, run_id: str) -> RunRequest:
@@ -121,7 +198,7 @@ def test_adopt_after_simulated_restart(launcher_factory, projects_dir, tmp_path)
     assert not restarted._active  # a fresh process has no in-memory entry
     adopted = restarted.adopt("r-adopt")
     assert adopted is not None and adopted.run_id == "r-adopt"
-    assert adopted.launcher == "inprocess"
+    assert adopted.launcher == restarted.name
     assert restarted.cancel(adopted) is True
     outcome = restarted.wait(adopted, 10)
     assert outcome is not None and outcome.status == "canceled"

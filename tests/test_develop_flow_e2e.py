@@ -84,6 +84,8 @@ def _patch_externals(monkeypatch, verdicts, files):
     review_n = 0
 
     def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"pullRequest": {}}}}
         if method == "GET" and "/pulls?head=" in url:
             return []  # no existing PR → create
         if method == "GET" and "/compare/" in url:

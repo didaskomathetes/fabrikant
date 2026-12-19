@@ -65,6 +65,19 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set e
 
 After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restart deploy/fabrikant`.
 
+## Upgrading from 0.3.x (0.4.0)
+
+0.4.0 adds the top-level `dispatcher` and `chatMcp` values sections (both off by default). Helm's
+`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so those
+sections are missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
+values defaults are absent too. Across chart versions, prefer
+[`--reset-then-reuse-values`](https://helm.sh/docs/helm/helm_upgrade/#options) (Helm 3.14+), which merges
+the stored values over the new chart's defaults, over `--reuse-values`:
+
+```bash
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reset-then-reuse-values
+```
+
 ## Values
 
 Every value with type, default and description: [Helm values](../../../docs/helm-values.md) (generated).
@@ -128,7 +141,8 @@ a separate **step namespace** (stage 1 of the Kubernetes execution ADR (0075)): 
 Standard, no ServiceAccount token, the workspace through the checked git exchange, credentials only in a memory-backed
 volume, network only through the egress proxy, and an isolation gate that fails the pod before any untrusted code runs
 if the NetworkPolicies are not in force. Prepare the step namespace with the chart `deploy/helm/fabrikant-steps` and
-bind this server's account there (the notes print the values):
+bind the account that creates the pods there — this server, or, with `dispatcher.enabled`, the run Job's
+ServiceAccount (the notes print the values):
 
 ```bash
 kubectl create namespace fabrikant-steps
@@ -162,6 +176,27 @@ database does not see them. Configure a complete env provider instead (`FABRIKAN
 steps can use `FABRIKANT_AGENT_*` (`connection: env`). Stage 3 will resolve connections in the run orchestrator,
 which has the database, and hand only the values a step needs to the execution explicitly; execution pods still get
 no database access (ADR 0075).
+
+## Dispatcher (enqueue-only server)
+
+With `dispatcher.enabled` the chart deploys the standalone dispatcher (`fabrikant dispatch`, ADR 0102): a
+Deployment of its own that claims queued run records from the store and starts them. The server then only
+enqueues runs (`FABRIKANT_EXECUTION=dispatcher`) and mounts no Kubernetes API token. The Kubernetes sandbox
+runtime settings (`sandbox.kubernetes.*`) go to the dispatcher instead, so the runs it executes stay
+sandboxed. The dispatcher has its own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no
+container ports**, and a NetworkPolicy that denies all ingress — nothing connects to it. Its RBAC (#653) is a
+namespace Role in the run namespace — create, get, watch and delete the run Jobs, read pods, nothing else:
+no ClusterRole and no Secrets (the run Job pods carry the database URL as a pod `secretKeyRef`). With the
+Kubernetes sandbox runtime the dispatcher starts the runs as run Jobs (`FABRIKANT_LAUNCHER=k8s-job`): the run
+Jobs are created in the release namespace (where the Role lives) and run the chart's own image — override it
+with `env.FABRIKANT_K8S_RUN_JOB_IMAGE` if you keep the orchestrator elsewhere, and name the pull Secrets of
+a private registry with `env.FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` (the run Job pods do not inherit the
+chart's `imagePullSecrets`). Their pods run under their own
+ServiceAccount (`dispatcher.runJobServiceAccount.*`), mount the chart's data volume at
+`persistence.mountPath` as their `FABRIKANT_HOME`, and create the execution pods in the step namespace —
+bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
+verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
+data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
 
 ## Local k3d cluster
 

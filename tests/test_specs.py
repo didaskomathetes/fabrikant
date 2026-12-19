@@ -718,6 +718,51 @@ def test_validate_done_marker_only_shell(tmp_path):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
 
 
+# ---------------------------------------------------------------- helpers
+def test_validate_helpers_ok_on_sandboxed_shell(tmp_path):
+    step = {
+        "type": "shell",
+        "cmd": "bash scripts/scan.sh",
+        "sandboxed": True,
+        "helpers": ["scripts/probe.py", "report.py"],
+    }
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
+@pytest.mark.parametrize("helpers", ["scripts/probe.py", [""], ["  "], [3], None])
+def test_validate_helpers_must_be_list_of_non_empty_strings(tmp_path, helpers):
+    step = {"type": "shell", "cmd": "x", "sandboxed": True, "helpers": helpers}
+    with pytest.raises(ValueError, match="helpers muss eine Liste nicht-leerer Skriptpfade sein"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"type": "shell", "cmd": "x", "helpers": ["scripts/probe.py"]},
+        {"type": "http", "url": "http://x", "helpers": ["scripts/probe.py"]},
+        {"type": "agent", "prompt": "x", "helpers": ["scripts/probe.py"]},
+    ],
+)
+def test_validate_helpers_only_sandboxed_shell(tmp_path, step):
+    with pytest.raises(ValueError, match="helpers gilt nur für sandboxed shell-Steps"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
+def test_validate_helpers_message_english(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    step = {"type": "http", "url": "http://x", "helpers": ["scripts/probe.py"]}
+    with pytest.raises(ValueError, match="helpers only applies to sandboxed shell steps"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+    step = {"type": "shell", "cmd": "x", "sandboxed": True, "helpers": "nope"}
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    with pytest.raises(ValueError, match="helpers muss eine Liste"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(ValueError, match="helpers must be a list"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
 # ---------------------------------------------------------------- fix_round
 def test_validate_fix_round_ok(tmp_path):
     step = {"type": "shell", "cmd": "x", "fix_round": {"max": 2, "agent": "changes", "timeout": 1800}}
@@ -755,6 +800,15 @@ def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
     check = {"type": "llm", "prompt": "x", "sandboxed": True}
     with pytest.raises(ValueError, match="verify-Check 0.*sandboxed"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+
+
+def test_validate_verify_checks_reject_helpers_on_non_sandboxed_shell(tmp_path):
+    check = {"type": "shell", "cmd": "x", "helpers": ["scripts/probe.py"]}
+    with pytest.raises(ValueError, match="verify-Check 0.*helpers gilt nur"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+    invalid = {"type": "shell", "cmd": "x", "sandboxed": True, "helpers": [""]}
+    with pytest.raises(ValueError, match="verify-Check 0.*helpers muss eine Liste"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [invalid]}))
 
 
 def test_pr_review_fix_commit_is_a_message(tmp_path):

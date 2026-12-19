@@ -1410,6 +1410,27 @@ def test_release_stale_claims_keeps_running(store, monkeypatch, runs_dir, fake_n
     assert store.get("p", "l", CRON_KEY).claimed_run_id == "r1"
 
 
+def test_release_stale_claims_keeps_queued_dispatcher_attempt(store, monkeypatch, runs_dir, fake_now):
+    """A server restart must not release the chain claim of an attempt the dispatcher has queued."""
+    monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
+    _write_chain(store, key=ISSUE_KEY, claimed_run_id="r1", last_run_id="r0")
+    _write_run(
+        runs_dir,
+        {
+            "id": "r1",
+            "status": "queued",
+            "trigger": "on_issue:#42",
+            "trigger_key": ISSUE_KEY,
+            "attempt": 1,
+            "retry_of": "r0",
+        },
+    )
+    assert release_stale_claims() == 0
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert chain.claimed_run_id == "r1"
+    assert chain.state is ChainState.PENDING
+
+
 def test_release_stale_claims_keeps_needs_approval(store, monkeypatch, runs_dir, fake_now):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     _write_chain(store, claimed_run_id="r1", last_run_id="r0")

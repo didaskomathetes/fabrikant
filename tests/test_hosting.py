@@ -1144,6 +1144,7 @@ class TestBaseProvider:
             lambda: p.list_comments("o/n", 1),
             lambda: p.list_prs("o/n"),
             lambda: p.update_branch("o/n", 1),
+            lambda: p.commit_parents("o/n", "a"),
             lambda: p.pr_files("o/n", 1),
             lambda: p.pr_diff("o/n", 1),
             lambda: p.post_review("o/n", 1, event="APPROVE"),
@@ -1379,6 +1380,36 @@ def test_port_defaults_for_commits():
         GitHubProvider().pr_commits("o/r", 1)
 
 
+def test_github_commit_parents(monkeypatch):
+    from fabrikant.hosting.github import GitHubProvider
+
+    seen: list[tuple[str, str]] = []
+
+    def fake_api(self, method, path, payload=None):
+        seen.append((method, path))
+        return {"sha": "new", "parents": [{"sha": "old"}, {"sha": "base"}]}
+
+    monkeypatch.setattr(GitHubProvider, "_api", fake_api)
+
+    assert GitHubProvider().commit_parents("o/r", "new") == ["old", "base"]
+    assert seen == [("GET", "/repos/o/r/commits/new")]
+
+
+def test_gitlab_commit_parents(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    seen: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        seen.append(path)
+        return {"id": "new", "parent_ids": ["old", "base"]}
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+
+    assert GitLabProvider().commit_parents("o/r", "new") == ["old", "base"]
+    assert seen == ["/projects/o%2Fr/repository/commits/new"]
+
+
 def test_subprocess_env_hands_the_provider_selection_on():
     from fabrikant.hosting import subprocess_env
 
@@ -1467,11 +1498,15 @@ def test_port_default_has_no_delete_branch():
 # --------------------------------------------------------------------------- required checks (pr_merge, #451)
 
 
-def _rollup_answer(*contexts, oid="abc", base=None):
+def _rollup_answer(*contexts, oid="abc", base=None, review_decision=None, review_threads=None):
     commit = {"oid": oid, "statusCheckRollup": {"contexts": {"nodes": list(contexts)}}}
     pr = {"commits": {"nodes": [{"commit": commit}]}}
     if base is not None:
         pr["baseRefName"] = base
+    if review_decision is not None:
+        pr["reviewDecision"] = review_decision
+    if review_threads is not None:
+        pr["reviewThreads"] = review_threads
     return {"data": {"repository": {"pullRequest": pr}}}
 
 
@@ -1727,3 +1762,75 @@ class TestGitHubRequiredChecks:
     def test_not_supported_by_default(self):
         with pytest.raises(HostingNotSupported, match="required_checks"):
             GitLabProvider(host="gitlab.example").required_checks("g/p", 1)
+
+
+class TestGitHubRequiredSignals:
+    """Structured review signals read with the required checks of the head (issue #705)."""
+
+    def _provider(self, monkeypatch, answer, *, rules, protection):
+        def api(method, url, token, payload=None, accept=None):
+            if url.endswith("/graphql"):
+                return answer
+            if "/rules/branches/" in url:
+                return rules
+            if url.endswith("/branches/main/protection"):
+                if isinstance(protection, Exception):
+                    raise protection
+                return protection
+            raise AssertionError(url)
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        return GitHubProvider()
+
+    def test_review_decision_unresolved_threads_and_protection_resolution(self, monkeypatch):
+        answer = _rollup_answer(
+            _check_run("test", conclusion="SUCCESS"),
+            oid="abc",
+            base="main",
+            review_decision="changes_requested",
+            review_threads={"nodes": [{"isResolved": False}, {"isResolved": True}, {"isResolved": False}]},
+        )
+        provider = self._provider(
+            monkeypatch,
+            answer,
+            rules=[],
+            protection={
+                "required_status_checks": {"contexts": ["test"]},
+                "required_conversation_resolution": {"enabled": True},
+            },
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc",
+            review_decision="CHANGES_REQUESTED",
+            unresolved_threads=2,
+            requires_conversation_resolution=True,
+        )
+
+    def test_ruleset_review_thread_resolution_and_total_count_fallback(self, monkeypatch):
+        answer = _rollup_answer(
+            oid="abc",
+            base="main",
+            review_decision="REVIEW_REQUIRED",
+            review_threads={"totalCount": 2},
+        )
+        rules = [
+            {"type": "pull_request", "parameters": {"required_review_thread_resolution": True}},
+            {"type": "required_review_thread_resolution"},
+        ]
+        provider = self._provider(monkeypatch, answer, rules=rules, protection=HostingNotSupported("no protection"))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc",
+            review_decision="REVIEW_REQUIRED",
+            unresolved_threads=2,
+            requires_conversation_resolution=True,
+        )
+
+    def test_no_review_signals_default_to_unknown(self, monkeypatch):
+        provider = self._provider(
+            monkeypatch,
+            _rollup_answer(oid="abc", base="main"),
+            rules={"message": "unexpected"},
+            protection={"required_conversation_resolution": {"enabled": False}},
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")

@@ -132,6 +132,27 @@ def test_acquire_refuses_second_lease_in_process_and_wrong_token(runs_dir):
         lease.release()
 
 
+def test_release_handoff_releases_pending_lease_for_remote_process(runs_dir):
+    lease = run_lease.acquire(PROJECT, "r-handoff")
+    assert run_lease.release_handoff(PROJECT, "r-handoff", "") is False
+    assert run_lease.release_handoff(PROJECT, "r-handoff", "wrong") is False
+    assert lease.is_owned()
+    assert run_lease.release_handoff(PROJECT, "r-handoff", lease.token) is True
+    assert not lease.is_owned()
+    assert lease.handed_off is True
+    assert lease.can_book_failure() is True
+    assert not run_lease.is_held(PROJECT, "r-handoff")
+    assert not _lease_file("r-handoff").exists()
+    assert STORE.run_lease(PROJECT, "r-handoff") is None
+    assert run_lease.release_handoff(PROJECT, "r-handoff", lease.token) is False
+
+
+def test_lost_lease_may_not_book_failure(runs_dir):
+    lease = run_lease.acquire(PROJECT, "r-lost")
+    lease.release()
+    assert lease.can_book_failure() is False
+
+
 def test_held_is_reentrant_in_the_same_process_and_outer_releases(runs_dir):
     with run_lease.held(PROJECT, "r3") as outer:
         with run_lease.held(PROJECT, "r3") as inner:

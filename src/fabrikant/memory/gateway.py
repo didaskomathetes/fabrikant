@@ -38,11 +38,11 @@ from .run_store import RunMemoryStore, run_memory_store
 log = logging.getLogger("fabrikant.memory")
 
 #: The gateway's credential (bearer of every call it makes to the route).
-TOKEN_VAR = "FABRIKANT_MEMORY_GATEWAY_TOKEN"
+TOKEN_VAR = "FABRIKANT_MEMORY_GATEWAY_TOKEN"  # nosec B105 # env var or header name, not a secret
 #: Base URL of the long-running memory gateway service, as the engine reaches it (#632).
 SERVICE_URL_VAR = "FABRIKANT_MEMORY_GATEWAY_URL"
 #: Header carrying the session's run token (gateway -> server only).
-RUN_TOKEN_HEADER = "X-Fabrikant-Run-Token"
+RUN_TOKEN_HEADER = "X-Fabrikant-Run-Token"  # nosec B105 # env var or header name, not a secret
 #: Header the sandbox uses to present its opaque, non-secret session id (gateway service only).
 SESSION_HEADER = "X-Fabrikant-Memory-Session"
 #: Path of the gateway route on the server, and of the session registry on the gateway service.

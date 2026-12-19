@@ -61,6 +61,26 @@ def test_resume_after_a_tolerated_failure_runs_the_gate_step_once(runs_dir, proj
     assert _origin_file(tmp_path, "out.txt") == "done\n"
 
 
+def test_resume_clears_stale_approval_queued_marker_before_a_later_gate(runs_dir, projects_dir, tmp_path, monkeypatch):
+    from fabrikant.runstore import STORE
+
+    steps = (
+        "- {name: g1, type: shell, cmd: 'true', approval: true}\n- {name: g2, type: shell, cmd: 'true', approval: true}"
+    )
+    name = _setup(projects_dir, tmp_path, monkeypatch, steps, name="gate_stale_marker")
+    paused = run_loop(name, "s")
+    approve_gate(name, paused["id"])
+    stored = get_run(paused["id"], name)
+    assert stored is not None
+    STORE.mark_approval_queued(name, paused["id"], stored, "ann")
+
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+
+    assert resumed["status"] == "needs_approval" and resumed["waiting_step"] == "g2"
+    assert not resumed.get("approval_queued")
+    assert resumed["approved_by"] == "ann"
+
+
 def test_a_rejected_git_gate_pushes_nothing(runs_dir, projects_dir, tmp_path, monkeypatch):
     from fabrikant.decisions import service
     from fabrikant.decisions.model import Actor

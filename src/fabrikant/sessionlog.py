@@ -36,6 +36,8 @@ _log = logging.getLogger(__name__)
 SESSION_EVENT_KIND = "session.event"
 SESSION_ARTIFACT_KIND = "session.artifact"
 SESSION_CHECKPOINT_KIND = "session.checkpoint"
+#: Event name written on every start and resume of a run (:meth:`SessionLog.start`).
+RUN_START_EVENT = "run_start"
 
 
 def db_path() -> Path:
@@ -140,7 +142,7 @@ class SessionLog:
     # -- public API
     def start(self) -> None:
         self._sink.write(lambda log: setattr(self, "_seq", log.last_seq(self.session_id)))
-        self.event("run_start", data={"loop": self.loop, "trigger": self.trigger})
+        self.event(RUN_START_EVENT, data={"loop": self.loop, "trigger": self.trigger})
 
     def event(self, kind: str, step_name: str = "", step_type: str = "", status: str = "", **data) -> None:
         self._seq += 1
@@ -232,3 +234,14 @@ def session_log_dump(session_id: str) -> dict:
         return _sql_log().dump(session_id)
     except Exception:
         return {"events": [], "checkpoints": [], "artifacts": []}
+
+
+def last_run_start(session_id: str) -> str | None:
+    """Timestamp of the latest ``run_start`` event of a session (its last start or resume).
+
+    None when the session has no such event or the log is unreadable (best effort): callers
+    fall back to the run record's ``started``."""
+    try:
+        return _sql_log().last_event_ts(session_id, RUN_START_EVENT)
+    except Exception:
+        return None

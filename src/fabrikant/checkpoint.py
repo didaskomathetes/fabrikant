@@ -237,7 +237,7 @@ class Discard(StrEnum):
     UNRELATED = "unrelated"  # no common history with the base (or a prerequisite is missing)
     ALREADY_IN_BASE = "already_in_base"
     PROTECTED_PATHS = "protected_paths"  # a block/decide path of the push policy
-    SECRET_SCAN = "secret_scan"
+    SECRET_SCAN = "secret_scan"  # nosec B105 # scan status value, not a secret
     CONFLICT = "conflict"  # the rebase onto the base conflicts
     ERROR = "error"
 
@@ -446,7 +446,7 @@ def unsnapshot(worktree: Path) -> bool:
 class ScanFinding(StrEnum):
     """Why the secret scan withholds a checkpoint (it can be neither redacted nor recovered in part)."""
 
-    SECRET = "secret"  # a secret shape in an added line or a commit message
+    SECRET = "secret"  # a secret shape in an added line or a commit message  # nosec B105 # scan status value, not a secret
     BINARY = "binary"  # a binary addition (the push path refuses binary, too)
     OVERSIZE = "oversize"  # more diff than the scan reads: it must see every added line
 

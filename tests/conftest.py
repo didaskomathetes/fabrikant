@@ -9,6 +9,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import js_coverage
 import pytest
 
 # Before the first fabrikant import: the developer's fabrikant.env must not leak into tests (CI has none).
@@ -17,7 +18,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, auth, config, connections, procs, sandbox, schedule
+from fabrikant import agentenv, auth, config, connections, engine, procs, runs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -205,6 +206,24 @@ def _isolated_cron_fires(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_run_state(monkeypatch):
+    """Fresh process-global slot and queued-trigger registries per test.
+
+    A test can shut down its own worker pool while trigger work is still queued (e.g. the
+    paused-while-queued run-slot test): the dropped work never runs, so without this its key
+    would remain in ``_queued_triggers`` and a later test's ``/api/schedule`` queue snapshot
+    (same xdist worker) would count the foreign project. Fresh slot state likewise keeps a
+    previous test's active claims and waiters out of the next schedule view."""
+    monkeypatch.setattr(runs, "_slots_used", {})
+    monkeypatch.setattr(runs, "_active_keys", set())
+    monkeypatch.setattr(runs, "_priority_waiters", {})
+    monkeypatch.setattr(runs, "_loop_waiters", {})
+    monkeypatch.setattr(engine, "_queued_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_waiters", {})
+
+
+@pytest.fixture(autouse=True)
 def _no_real_backends(monkeypatch):
     """No real LLM/agent backends in tests: remove FABRIKANT_LLM_*/FABRIKANT_AGENT_* (loaded locally from
     fabrikant.env) so local runs behave like CI without backends. Otherwise
@@ -338,3 +357,35 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     both = [i.nodeid for i in items if i.get_closest_marker("browser") and i.get_closest_marker("perf")]
     if both:
         raise pytest.UsageError(f"a test cannot be both `browser` and `perf` (see the CI browser job): {both}")
+
+
+# JavaScript coverage of the web UI (browser tests): write coverage-js.lcov (see tests/js_coverage.py).
+_JS_COVERAGE = js_coverage.CoverageCollector()
+_RESTORE_PLAYWRIGHT: object = None
+
+
+def _xdist_worker_id(config: pytest.Config) -> str | None:
+    """Worker id for an xdist worker process; None on the controller/normal pytest run."""
+    workerinput = getattr(config, "workerinput", None)
+    if not isinstance(workerinput, dict):
+        return None
+    return str(workerinput.get("workerid", f"worker-{os.getpid()}"))
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    global _RESTORE_PLAYWRIGHT
+    if _xdist_worker_id(session.config) is None:
+        shutil.rmtree(js_coverage.partial_dir(), ignore_errors=True)
+    try:
+        _RESTORE_PLAYWRIGHT = js_coverage.install(_JS_COVERAGE)
+    except (ImportError, AttributeError):
+        _RESTORE_PLAYWRIGHT = None
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if callable(_RESTORE_PLAYWRIGHT):
+        _RESTORE_PLAYWRIGHT()
+    worker = _xdist_worker_id(session.config)
+    js_coverage.write_partial(_JS_COVERAGE, worker or "main")
+    if worker is None:
+        js_coverage.merge_partials()

@@ -99,7 +99,7 @@ def _strict(node: object, parent: str = "") -> object:
 @lru_cache(maxsize=1)
 def _strict_validator() -> Draft202012Validator:
     strict = _strict(copy.deepcopy(load_schema()))
-    assert isinstance(strict, dict)
+    assert isinstance(strict, dict)  # nosec B101 # internal invariant, not input validation
     return Draft202012Validator(strict)
 
 

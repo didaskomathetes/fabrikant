@@ -11,8 +11,15 @@ from fabrikant import cli
 from fabrikant.k8s import manifests
 from fabrikant.k8s.request import dispatch_label, job_name, run_label
 from fabrikant.k8s.settings import (
+    RUN_JOB_CA_VAR,
+    RUN_JOB_ENV_VAR,
+    RUN_JOB_NAMESPACE_VAR,
     RUN_JOB_SECRET_ENV_VAR,
+    RUN_JOB_VOLUME_VAR,
+    CaCertRef,
     K8sSettings,
+    PlainEnv,
+    RunJobVolume,
     SecretEnvRef,
     SettingsError,
 )
@@ -62,14 +69,14 @@ def _settings(**overrides) -> K8sSettings:
 
 
 def test_golden_run_job_manifest():
-    manifest = manifests.run_job(_settings(), _request())
+    manifest = manifests.run_job(_settings(), _request(), host={})
     expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert manifest == expected
 
 
 def test_request_round_trips_through_the_manifest():
     request = _request(initial_vars={"body": "line 1\nline 2", "n": 3}, note="n", actor="ann", held_scope="p::l")
-    manifest = manifests.run_job(_settings(), request)
+    manifest = manifests.run_job(_settings(), request, host={})
     container = manifest["spec"]["template"]["spec"]["containers"][0]
     entry = next(item for item in container["env"] if item["name"] == RUN_REQUEST_ENV)
     assert RunRequest.from_json(entry["value"]) == request
@@ -86,8 +93,19 @@ def test_request_dollar_references_survive_kubelet_env_expansion():
     assert RunRequest.from_json(unescaped) == request
 
 
+def test_manifest_strips_an_in_process_lease_token_and_marks_the_record_claimed():
+    request = _request(lease_token="dispatcher-lease")
+    manifest = manifests.run_job(_settings(), request)
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    raw = next(item["value"] for item in container["env"] if item["name"] == RUN_REQUEST_ENV)
+    assert "lease_token" not in raw
+    parsed = RunRequest.from_json(raw.replace("$$", "$"))
+    assert parsed.lease_token == ""
+    assert parsed.record_claimed is True
+
+
 def test_manifest_has_references_not_secret_values_and_one_retry():
-    manifest = manifests.run_job(_settings(), _request())
+    manifest = manifests.run_job(_settings(), _request(), host={})
     assert manifest["spec"]["backoffLimit"] == 0
     assert manifest["spec"]["ttlSecondsAfterFinished"] == 3600
     spec = manifest["spec"]["template"]["spec"]
@@ -108,7 +126,7 @@ def test_manifest_has_references_not_secret_values_and_one_retry():
     assert container["image"] == "ghcr.io/didaskomathetes/fabrikant@sha256:abc"
     assert container["command"] == ["fabrikant"]
     assert container["args"] == ["run-job"]
-    secret_env = [item for item in container["env"] if item["name"] != RUN_REQUEST_ENV]
+    secret_env = [item for item in container["env"] if "valueFrom" in item]
     assert secret_env == [
         {
             "name": "FABRIKANT_DB_URL",
@@ -133,7 +151,7 @@ def test_manifest_omits_optional_sections_and_uses_configured_defaults():
         run_job_cpu_limit="",
         run_job_memory_limit="",
     )
-    manifest = manifests.run_job(settings, _request(run_id="r"))
+    manifest = manifests.run_job(settings, _request(run_id="r"), host={})
     spec = manifest["spec"]["template"]["spec"]
     container = spec["containers"][0]
     assert container["resources"] == {}
@@ -237,6 +255,191 @@ def test_invalid_secret_env_references_are_refused(raw):
                 RUN_JOB_SECRET_ENV_VAR: raw,
             }
         )
+
+
+def test_settings_read_the_run_jobs_namespace_env_and_ca():
+    settings = K8sSettings.from_env(
+        {
+            "FABRIKANT_K8S_NAMESPACE": "steps",
+            "FABRIKANT_K8S_INSTALLATION": "inst",
+            "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+            "FABRIKANT_K8S_RUN_JOB_NAMESPACE": "run-ns",
+            RUN_JOB_ENV_VAR: json.dumps([{"name": "PGSSLMODE", "value": "verify-full"}]),
+            RUN_JOB_CA_VAR: json.dumps({"secret": "db-ca", "key": "ca.crt"}),
+            RUN_JOB_VOLUME_VAR: json.dumps({"claim": " fabrikant-data ", "mountPath": " /data "}),
+        }
+    )
+    assert settings.run_jobs_namespace == "run-ns"
+    assert settings.run_job_env == (PlainEnv("PGSSLMODE", "verify-full"),)
+    assert settings.run_job_ca == CaCertRef("db-ca", "ca.crt")
+    assert settings.run_job_volume == RunJobVolume("fabrikant-data", "/data")
+    # Empty settings: the run Jobs live in the client's namespace, no plain env, no CA or data mount.
+    plain = K8sSettings.from_env(
+        {
+            "FABRIKANT_K8S_NAMESPACE": "steps",
+            "FABRIKANT_K8S_INSTALLATION": "inst",
+            "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+        }
+    )
+    assert plain.run_jobs_namespace == "steps"
+    assert plain.run_job_env == () and plain.run_job_ca is None and plain.run_job_volume is None
+
+
+@pytest.mark.parametrize("value", ["run ns", "run_ns", "-run", "run-"])
+def test_invalid_run_jobs_namespace_is_refused(value):
+    with pytest.raises(SettingsError, match=RUN_JOB_NAMESPACE_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_NAMESPACE_VAR: value,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "{}",
+        '[{"name": "PGSSLMODE", "value": 1}]',
+        '[{"name": "", "value": "x"}]',
+        '[{"name": "PGSSLMODE"}]',
+        '[{"name": "FABRIKANT_RUN_REQUEST", "value": "x"}]',
+        '[{"name": "A", "value": "x"}, {"name": "A", "value": "y"}]',
+    ],
+)
+def test_invalid_run_job_env_is_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_ENV_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_ENV_VAR: raw,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[]",
+        '{"secret": "db-ca"}',
+        '{"secret": "db-ca", "key": "ca.crt", "path": "/x"}',
+        '{"secret": "", "key": "ca.crt"}',
+        '{"secret": "db-ca", "key": 1}',
+    ],
+)
+def test_invalid_run_job_ca_is_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_CA_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_CA_VAR: raw,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[]",
+        '{"claim": "fabrikant-data"}',
+        '{"claim": "fabrikant-data", "mountPath": "/data", "extra": "x"}',
+        '{"claim": "", "mountPath": "/data"}',
+        '{"claim": "  ", "mountPath": "/data"}',
+        '{"claim": 1, "mountPath": "/data"}',
+        '{"claim": "fabrikant-data", "mountPath": "data"}',
+        '{"claim": "fabrikant-data", "mountPath": "/"}',
+        '{"claim": "fabrikant-data", "mountPath": "/data/../etc"}',
+        '{"claim": "fabrikant-data", "mountPath": 1}',
+    ],
+)
+def test_invalid_run_job_volume_is_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_VOLUME_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_VOLUME_VAR: raw,
+            }
+        )
+
+
+def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():
+    """The orchestrator starts the run's executions like the server does: it needs the client's variables
+    (cluster access, the FABRIKANT_K8S_* settings) and the sandbox selection — not the host's other env."""
+    host = {
+        "HOME": "/data",
+        "PATH": "/usr/bin",
+        "FABRIKANT_K8S_NAMESPACE": "steps",
+        "FABRIKANT_K8S_INSTALLATION": "inst",
+        "FABRIKANT_SANDBOX": "1",
+        "FABRIKANT_SANDBOX_RUNTIME": "kubernetes",
+        "FABRIKANT_SANDBOX_IMAGE": "agent@sha256:1",
+        "FABRIKANT_SANDBOX_IMAGE_GODOT": "godot@sha256:2",
+        "FABRIKANT_EXECUTION_ENV_TOKEN": "step-only",
+        "UNRELATED": "x",
+    }
+    settings = _settings(
+        run_job_env=(PlainEnv("PGSSLMODE", "verify-full"),),
+        run_job_namespace="run-ns",
+    )
+    manifest = manifests.run_job(settings, _request(), host=host)
+    env = {item["name"]: item.get("value") for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["FABRIKANT_K8S_NAMESPACE"] == "steps"
+    assert env["FABRIKANT_SANDBOX_RUNTIME"] == "kubernetes"
+    assert env["FABRIKANT_SANDBOX_IMAGE_GODOT"] == "godot@sha256:2"
+    assert env["PGSSLMODE"] == "verify-full"  # the configured plain env reaches the pod too
+    assert "UNRELATED" not in env and "FABRIKANT_EXECUTION_ENV_TOKEN" not in env
+
+
+def test_manifest_mounts_the_database_ca_certificate_read_only():
+    settings = _settings(run_job_ca=CaCertRef("db-ca", "server-ca.pem"))
+    manifest = manifests.run_job(settings, _request(), host={})
+    spec = manifest["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    assert container["volumeMounts"] == [
+        {"name": manifests.RUN_JOB_CA_VOLUME, "mountPath": manifests.RUN_JOB_CA_DIR, "readOnly": True}
+    ]
+    assert spec["volumes"] == [
+        {
+            "name": manifests.RUN_JOB_CA_VOLUME,
+            "secret": {"secretName": "db-ca", "items": [{"key": "server-ca.pem", "path": "ca.crt"}]},
+        }
+    ]
+    # Without a CA: no volumes and no mounts (the system's trusted CAs apply).
+    plain = manifests.run_job(_settings(), _request(), host={})
+    assert "volumes" not in plain["spec"]["template"]["spec"]
+    assert "volumeMounts" not in plain["spec"]["template"]["spec"]["containers"][0]
+
+
+def test_manifest_mounts_the_data_claim_alongside_the_database_ca():
+    settings = _settings(
+        run_job_volume=RunJobVolume("fabrikant-data", "/data"),
+        run_job_ca=CaCertRef("db-ca", "ca.crt"),
+    )
+    manifest = manifests.run_job(settings, _request(), host={})
+    spec = manifest["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    assert container["volumeMounts"] == [
+        {"name": manifests.RUN_JOB_DATA_VOLUME, "mountPath": "/data"},
+        {"name": manifests.RUN_JOB_CA_VOLUME, "mountPath": manifests.RUN_JOB_CA_DIR, "readOnly": True},
+    ]
+    assert spec["volumes"] == [
+        {"name": manifests.RUN_JOB_DATA_VOLUME, "persistentVolumeClaim": {"claimName": "fabrikant-data"}},
+        {
+            "name": manifests.RUN_JOB_CA_VOLUME,
+            "secret": {"secretName": "db-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]},
+        },
+    ]
 
 
 def test_invalid_run_job_ttl_is_refused():

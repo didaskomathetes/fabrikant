@@ -82,7 +82,7 @@ def _redact_with_offsets(text: str, offset: int) -> tuple[str, list[int]]:
     # Same pass as `boundaries` → lengths always match.
     # Cross-check against the repo helper so a change to `_redact`
     # becomes loudly visible here instead of silently shifting the offsets.
-    assert redacted_text == _redact(original), t("stream.stream_redaction_deviates_from_secrets")
+    assert redacted_text == _redact(original), t("stream.stream_redaction_deviates_from_secrets")  # nosec B101 # internal invariant, not input validation
     return redacted_text, boundaries
 
 
