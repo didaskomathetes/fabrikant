@@ -10,9 +10,11 @@ import os
 import pytest
 from helpers import put_run, stored_run
 
-from fabrikant import cli, retry_chains
+from fabrikant import cli, config, retry_chains
+from fabrikant import runs as runs_mod
 from fabrikant.messages import de as messages_de
 from fabrikant.messages import en as messages_en
+from fabrikant.runstore import RunStoreError
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -227,6 +229,59 @@ def test_cmd_run_exception(projects_dir, tmp_path, monkeypatch, capsys):
         cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
     assert e.value.code == 1
     assert "broken" in capsys.readouterr().out
+
+
+def test_cmd_run_enqueues_in_dispatcher_mode(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """Dispatcher mode (ADR 0102): `fabrikant run` only enqueues — like every other start path the CLI
+    never executes the run in its own process; the dispatcher claims the queued record and runs it."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+    monkeypatch.setattr(cli, "run_loop", lambda *a, **k: pytest.fail("the CLI must not execute the run"))
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "n", "var": ["k=v"]})())
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "Warteschlange" in out  # the suite runs with FABRIKANT_LANG=de (conftest)
+    [rec] = runs_mod.list_runs("p", limit=None)
+    assert rec["status"] == "queued" and rec["trigger"] == "cli"
+    assert rec["queued_vars"] == {"k": "v"} and rec["note"] == "n"
+    assert rec["id"] in out  # the message names the run to follow
+    # The queued record is the only one and it was never claimed (a claimed run is `running`).
+    assert [r["status"] for r in runs_mod.list_runs("p", limit=None)] == ["queued"]
+
+
+def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """A failing enqueue (worker start, store write) is a CLI error with exit 1 — never a queued
+    record and never a traceback; programming errors stay visible (next test)."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+
+    def attempt(error):
+        def boom(*a, **k):
+            raise error
+
+        monkeypatch.setattr(cli, "start_priority_run", boom)
+        with pytest.raises(SystemExit) as e:
+            cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
+        assert e.value.code == 1
+        assert str(error) in capsys.readouterr().out
+
+    attempt(RuntimeError("worker start failed"))
+    attempt(RunStoreError("store down"))
+    assert runs_mod.list_runs("p", limit=None) == []  # the CLI itself persisted nothing
+
+
+def test_cmd_run_enqueue_lets_programming_errors_surface(projects_dir, tmp_path, runs_dir, monkeypatch):
+    """A TypeError from the enqueue call is a bug, not a run failure: it must not become a CLI error."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+
+    def boom(*a, **k):
+        raise TypeError("bad call")
+
+    monkeypatch.setattr(cli, "start_priority_run", boom)
+    with pytest.raises(TypeError):
+        cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
 
 
 # ---------------------------------------------------------------- runs
