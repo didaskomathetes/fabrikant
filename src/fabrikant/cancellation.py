@@ -86,6 +86,34 @@ def requested(project: str, run_id: str) -> bool:
     return bool(token and token.check())
 
 
+def wait(
+    delay: float,
+    *,
+    project: str | None = None,
+    run_id: str | None = None,
+    deadline: float | None = None,
+) -> None:
+    """Sleep up to ``delay`` seconds (never past ``deadline`` on the monotonic clock) cancel-aware.
+
+    In-process polls in a step call this instead of ``time.sleep`` so a cancel request is seen
+    at least every :data:`POLL_INTERVAL_S` and ends the wait at once by raising :class:`RunCanceled`.
+    Without project/run context (plain unit tests) it is an ordinary bounded sleep."""
+    has_run = bool(project and run_id)
+    if has_run and requested(str(project), str(run_id)):
+        raise RunCanceled()
+    end = time.monotonic() + max(0.0, delay)
+    if deadline is not None:
+        end = min(end, deadline)
+    while True:
+        now = time.monotonic()
+        if now >= end:
+            return
+        interval = POLL_INTERVAL_S if POLL_INTERVAL_S > 0 else end - now
+        time.sleep(min(end - now, interval))
+        if has_run and requested(str(project), str(run_id)):
+            raise RunCanceled()
+
+
 @contextmanager
 def active(
     project: str,

@@ -163,7 +163,7 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, bra
         if provider.get_pr(repo, number).head_sha != head:
             return ""  # stale expected_head_sha: someone pushed meanwhile — no conflict, and not our head to update
         return t("steps.pr.pr_reused_pr_conflicts_with_base")
-    updated = wait_for_updated_pr(provider, repo, number, head)
+    updated = wait_for_updated_pr(provider, repo, number, head, ctx=ctx)
     if updated is None:
         raise _UpdateNotObserved
     own = verify_update_branch_head(provider, repo, number, head, updated.head_sha)

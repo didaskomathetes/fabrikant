@@ -658,6 +658,9 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             progress = _Progress(started=t0)
             poll_interval = _POLL_INTERVAL_MIN_S
             c_project, c_run = ctx.get("project"), ctx.get("run_id")
+            # The sleeps below are the poll/retry intervals themselves and the cancel check runs at the top of
+            # every loop iteration (at least once per interval); it must stay on this path because a cancel
+            # first stops the backend session and flushes its transcript before raising RunCanceled (ADR 0098).
             cancel_requested = (
                 (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
                 if c_project and c_run

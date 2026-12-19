@@ -17,12 +17,14 @@ from test_engine_worktree import _setup
 from fabrikant import cancellation, cli, dashboard, engine, kpis, procs, retry_chains
 from fabrikant.decisions import service as decisions_service
 from fabrikant.engine import run_loop
+from fabrikant.hosting import PullRequest, RequiredChecks
 from fabrikant.launcher import InProcessLauncher
 from fabrikant.retry import RetryPolicy
 from fabrikant.runmodel import DecisionStatus, FailureKind, Run, RunStatus
 from fabrikant.runstore import STORE, RunStoreError
 from fabrikant.steps import agent as agent_step
 from fabrikant.steps import notify as notify_step
+from fabrikant.steps import pr_merge as pr_merge_step
 from fabrikant.steps import shell as shell_step
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
@@ -181,6 +183,70 @@ def test_engine_cancels_a_running_shell_execution(runs_dir, projects_dir, tmp_pa
     log = (runs_dir / "cancel_shell" / f"{rec['id']}.log").read_text()
     assert "abgebrochen" in log
     assert "before-cancel" in log
+
+
+def test_engine_cancels_pr_merge_check_wait_without_merging(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """Issue #660: a cancel request during `pr_merge`'s check wait ends the run `canceled` within one poll
+    interval and the merge API is never called."""
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        "cancel_merge",
+        "- name: merge\n  type: pr_merge\n  repo: o/r\n  pr: '7'\n  queue: never\n",
+    )
+    old = "a" * 40
+    polled = threading.Event()
+    host_calls = {"merge": 0}
+
+    class _Host:
+        def get_pr(self, repo, number):
+            return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", old, "main", raw={})
+
+        def required_checks(self, repo, number):
+            polled.set()
+            return RequiredChecks(head_sha=old, pending=("test",))
+
+        def merge_pr(self, repo, number, *, method="squash", sha=None):
+            host_calls["merge"] += 1
+            raise AssertionError("merge API must not be called after cancel")
+
+    monkeypatch.setattr(pr_merge_step, "get_provider", lambda repo: _Host())
+    monkeypatch.setattr(pr_merge_step, "_UPDATE_CHECKS_POLL_INTERVAL_S", 5)
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
+    run_id = "20261217T000000Z-cancel_merge"
+    result = {}
+
+    def work():
+        result["rec"] = run_loop("cancel_merge", "s", run_id=run_id)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    assert polled.wait(timeout=5), "pr_merge did not reach the check wait"
+    t0 = time.monotonic()
+    cancellation.request_cancel("cancel_merge", run_id, actor="ann")
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "cancel did not stop the pr_merge check wait"
+    assert time.monotonic() - t0 < 2
+    stored = stored_run(run_id, "cancel_merge")
+    assert stored["status"] == "canceled"
+    assert [(s["name"], s["status"]) for s in stored["steps"]] == [("merge", "canceled")]
+    assert host_calls["merge"] == 0
+
+
+def test_cancellation_wait_polls_and_raises(monkeypatch):
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.02)
+    put_run("p", {"id": "r-wait", "status": "running", "loop": "l"})
+    with cancellation.active("p", "r-wait"):
+        thread = threading.Thread(target=lambda: (time.sleep(0.05), cancellation.request_cancel("p", "r-wait")))
+        thread.start()
+        with pytest.raises(cancellation.RunCanceled):
+            cancellation.wait(5, project="p", run_id="r-wait")
+        thread.join(timeout=2)
+    cancellation.wait(0)  # no run context, no sleep
+    cancellation.wait(0.01, project="p", run_id="missing")  # inactive token: plain bounded sleep
+    cancellation.wait(0.01, deadline=time.monotonic() - 1)  # deadline already passed
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.0)
+    cancellation.wait(0.01)  # zero poll interval still sleeps the delay once
 
 
 def test_request_cancel_queued_books_canceled_and_run_never_starts(runs_dir, projects_dir, tmp_path):
