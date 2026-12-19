@@ -34,13 +34,13 @@ app.kubernetes.io/component: dispatcher
 {{- end }}
 
 {{- define "fabrikant.dispatcherServiceAccountName" -}}
-{{- default (printf "%s-dispatcher" (include "fabrikant.fullname" .)) .Values.dispatcher.serviceAccount.name }}
+{{- default (printf "%s-dispatcher" (include "fabrikant.fullname" .)) (((.Values.dispatcher).serviceAccount).name) }}
 {{- end }}
 
 {{/* The run Job's ServiceAccount (#653): the run Job pods run under it and create the execution pods in
 the step namespace (the fabrikant-steps chart binds it there via `executor.serviceAccounts`). */}}
 {{- define "fabrikant.runJobServiceAccountName" -}}
-{{- default (printf "%s-run-job" (include "fabrikant.fullname" .)) .Values.dispatcher.runJobServiceAccount.name }}
+{{- default (printf "%s-run-job" (include "fabrikant.fullname" .)) (((.Values.dispatcher).runJobServiceAccount).name) }}
 {{- end }}
 
 {{- define "fabrikant.labels" -}}
@@ -101,20 +101,28 @@ FABRIKANT_K8S_STARTUP_TIMEOUT: {{ $k.startupTimeoutSeconds | toString | quote }}
 FABRIKANT_K8S_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-egress-proxy.%s.svc:8888" $namespace) $k.proxyUrl | quote }}
 FABRIKANT_K8S_GATE_IMAGE: {{ default (include "fabrikant.image" .) $k.gateImage | quote }}
 {{- end }}
-{{- if .Values.chatMcp.enabled }}
+{{- if (.Values.chatMcp).enabled }}
 FABRIKANT_K8S_CHAT_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-chat-egress-proxy.%s.svc:8888" $namespace) $k.chatProxyUrl | quote }}
 {{- end }}
 {{- end }}
 {{- end }}
 
+{{- define "fabrikant.chatMcpPort" -}}
+{{- default 8766 ((.Values.chatMcp).port) -}}
+{{- end }}
+
+{{- define "fabrikant.chatMcpPodSelector" -}}
+{{- default (dict "fabrikant.dev/component" "chat-egress-proxy") ((.Values.chatMcp).chatProxyPodSelector) | toYaml -}}
+{{- end }}
+
 {{/* Settings of the chat copilot's MCP listener (empty dict when off): the server always serves the
 endpoint, also in dispatcher mode — it is the one process that answers HTTP. */}}
 {{- define "fabrikant.chatMcpEnv" -}}
-{{- if .Values.chatMcp.enabled }}
+{{- if (.Values.chatMcp).enabled }}
 {{- if eq .Values.auth.mode "none" }}
 {{- fail "chatMcp.enabled needs auth.mode local or oidc: the chat MCP endpoint never runs without authentication" }}
 {{- end }}
-FABRIKANT_CHAT_MCP_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.chatMcp.port) | quote }}
-FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabrikant.fullname" .) .Release.Namespace (int .Values.chatMcp.port) | quote }}
+FABRIKANT_CHAT_MCP_LISTEN: {{ printf "0.0.0.0:%d" (int (include "fabrikant.chatMcpPort" .)) | quote }}
+FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabrikant.fullname" .) .Release.Namespace (int (include "fabrikant.chatMcpPort" .)) | quote }}
 {{- end }}
 {{- end }}
