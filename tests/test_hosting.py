@@ -25,6 +25,7 @@ from fabrikant.hosting import (
     get_provider,
     spec_context,
 )
+from fabrikant.hosting import github as github_mod
 from fabrikant.hosting import gitlab as gitlab_mod
 from fabrikant.hosting import registry as registry_mod
 
@@ -1834,3 +1835,32 @@ class TestGitHubRequiredSignals:
             protection={"required_conversation_resolution": {"enabled": False}},
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+
+
+class TestGitHubQueryConstants:
+    """Every GraphQL query constant must be a balanced document (#815).
+
+    An unbalanced query is rejected by the host with a parse error; since the
+    pr_merge wait treats a failed checks read as a host error, one bad constant
+    fails every merge wait until the deadline. The brace scan is dependency-free
+    and catches exactly this bug class — the required-checks query shipped
+    unbalanced from introduction and only broke at runtime."""
+
+    def test_query_constants_have_balanced_braces(self):
+        found = False
+        for name in sorted(vars(github_mod)):
+            if not name.endswith("_QUERY"):
+                continue
+            query = getattr(github_mod, name)
+            if not isinstance(query, str):
+                continue
+            found = True
+            depth = 0
+            for char in query:
+                if char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    assert depth >= 0, f"{name}: a closing brace appears before its opener"
+            assert depth == 0, f"{name}: unbalanced braces — the host rejects the query with a parse error"
+        assert found, "no GraphQL query constants found — the scan lost its target"
