@@ -644,7 +644,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
-    EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
+    EnvVar(
+        "FABRIKANT_STALE_HOURS",
+        _R,
+        "A run still `running` after this many hours since its last start/resume ends as `error`",
+        "`6`",
+    ),
     EnvVar(
         "FABRIKANT_RUN_ID",
         _R,

@@ -11,7 +11,10 @@ plugin) succeeded: the scan uploads under the main project key tagged with
         [--no-coverage] [--no-lint]
 
 - Quality gate of the PR analysis (`api/qualitygates/project_status` + `pullRequest`): passed,
-  failed with its failed conditions, or not computed.
+  failed with its failed conditions, or not computed. Without measured coverage (`--no-coverage`),
+  coverage conditions (`new_coverage`, `coverage`) are omitted so the gate line does not
+  contradict the report's own "coverage not measured" note; if only coverage conditions failed,
+  the gate line is labelled as not measuring coverage.
 - SonarQube analysis membership per changed file: `[tool.sonar] sources` and `test` of
   pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
@@ -87,6 +90,7 @@ MAX_LISTED_AREAS = 10  # most-affected files shown in the areas summary
 MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under the deep link)
 # Shown instead of coverage rows when the PR scan measured no coverage (--no-coverage or no report).
 COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
+GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -271,6 +275,7 @@ class QualityReport:
     uncovered: dict[str, list[int]] = field(default_factory=dict)
     coverage_measured: bool = True  # False: no coverage report → one note, no coverage rows
     lint_run: bool = True  # False: the analyzer stage was off → the analyzer line says "not run"
+    javascript_coverage: bool = False  # True when the scan supplied JavaScript coverage too
     changed_files: list[ChangedFile] = field(default_factory=list)
     analyzers: list[AnalyzerResult] = field(default_factory=list)
     gate: GateStatus = field(default_factory=GateStatus)
@@ -278,10 +283,19 @@ class QualityReport:
     def _render_gate(self) -> list[str]:
         if self.gate.status not in GATE_LABELS:
             return ["- Quality gate: **not computed**"]
+        # A scan without measured coverage must not report coverage conditions the gate
+        # evaluated on empty readings (Sonar's "Coverage on New Code" can turn 0.0).
+        conditions = tuple(
+            condition
+            for condition in self.gate.conditions
+            if self.coverage_measured or condition.metric_key not in COVERAGE_METRICS
+        )
         line = f"- Quality gate: **{GATE_LABELS[self.gate.status]}**"
-        if self.gate.status == "ERROR" and self.gate.conditions:
+        if self.gate.status == "ERROR" and conditions:
             line += " — failed conditions:"
-            return [line, *(f"  - {condition.line()}" for condition in self.gate.conditions)]
+            return [line, *(f"  - {condition.line()}" for condition in conditions)]
+        if self.gate.status == "ERROR" and not self.coverage_measured and self.gate.conditions:
+            return [f"{line} ({GATE_COVERAGE_NOT_MEASURED})"]
         return [line]
 
     def _render_changed_files(self) -> list[str]:
@@ -329,6 +343,11 @@ class QualityReport:
         if self.coverage_measured:
             cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
             lines.append(f"- Coverage of changed lines: **{cov}**")
+            lines.append(
+                "- Coverage covers Python and UI JavaScript."
+                if self.javascript_coverage
+                else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
+            )
             for path, nums in sorted(self.uncovered.items()):
                 lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
         else:
@@ -791,6 +810,7 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
             external_ran=_external_ran_engines(args.lint_dir),
         )
     report.coverage_measured = not getattr(args, "no_coverage", False) and args.coverage.is_file()
+    report.javascript_coverage = bool(getattr(args, "javascript_coverage", False))
     if report.coverage_measured:
         report.diff_coverage, report.uncovered = diff_coverage(args.coverage, merge_base)
     return report
@@ -820,6 +840,11 @@ def main(argv: list[str] | None = None) -> int:
         "--no-lint",
         action="store_true",
         help="the analyzer stage did not run — the analyzer line says 'not run'",
+    )
+    ap.add_argument(
+        "--javascript-coverage",
+        action="store_true",
+        help="a JavaScript coverage report was supplied too (otherwise the report says Python only)",
     )
     args = ap.parse_args(argv)
     # SONAR_PUBLIC_URL: base of the report's links (unset → the API host, empty → no links at all).

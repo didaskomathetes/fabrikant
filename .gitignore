@@ -7,6 +7,7 @@ __pycache__/
 .venv/
 coverage.xml
 coverage.json
+coverage-js.lcov
 /quality-report.md
 # env files hold secrets, and so do their backup and editor copies (.bak, .old, ~, swap files)
 fabrikant.env*
