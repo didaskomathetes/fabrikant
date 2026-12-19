@@ -661,7 +661,7 @@ def _image_ignored_by_unsandboxed_agent(st: dict) -> bool:
 
 def push_identity_warnings(spec: dict) -> list[str]:
     """Check a spec's push identity installation against its repository when it has a ``decide`` rule
-    (:func:`fabrikant.pushpolicy.push_identity_warnings`); a warning, never a validation error."""
+    (:func:`fabrikant.pushpolicy.push_identity_warnings`); warning-only, never a validation error."""
     root = spec.get("root")
     if not isinstance(root, str) or not Path(root).is_dir():
         return []
