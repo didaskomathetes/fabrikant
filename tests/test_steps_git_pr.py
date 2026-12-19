@@ -920,13 +920,61 @@ def test_new_branch_starts_at_base_not_head(tmp_path):
     assert _sh(repo, "for-each-ref", "--format=%(upstream)", "refs/heads/fix/7") == ""
 
 
-def test_existing_branch_keeps_its_commits(tmp_path):
+def test_stale_local_branch_without_remote_starts_at_base(tmp_path):
+    """Issue #808: a local branch with no remote counterpart is stale (merged and deleted) — cut from base."""
     repo = _repo_with_release(tmp_path)
-    _sh(repo, "branch", "fix/7")  # e.g. left by an earlier run of the same issue
+    _sh(repo, "branch", "fix/7")  # e.g. left in the server cache by an earlier run of the same issue
+    stale = _sh(repo, "rev-parse", "fix/7")
+
+    res = git._step_git(_ctx(repo), {"branch": "fix/7", "base": "release/1.0"})
+
+    assert res["ok"] is True
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+    assert _sh(repo, "rev-parse", "fix/7") != stale
+    assert _sh(repo, "for-each-ref", "--format=%(upstream)", "refs/heads/fix/7") == ""
+
+
+def test_stale_local_branch_checked_out_here_is_reset_from_base(tmp_path):
+    """The stale branch held by this (and no other) worktree may be reset."""
+    repo = _repo_with_release(tmp_path)
+    _sh(repo, "checkout", "-q", "-b", "fix/7")
 
     git._step_git(_ctx(repo), {"branch": "fix/7", "base": "release/1.0"})
 
-    assert _sh(repo, "log", "-1", "--format=%s") == "unreleased"
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+
+
+def test_existing_remote_branch_wins_over_a_stale_local_branch(tmp_path):
+    """Reply rounds and retries: a remote branch that exists is continued even when a local ref exists."""
+    repo = _previous_attempt(tmp_path)
+    _sh(repo, "branch", "fabrikant/auto/7", "main")
+
+    git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "base": "main"})
+
+    assert _sh(repo, "log", "-1", "--format=%s") == "previous attempt"
+
+
+def test_stale_local_branch_held_by_another_worktree_fails_clearly(tmp_path):
+    """A paused run's worktree keeps its branch: never reset it under that run, never reuse the stale tip."""
+    repo = _make_repo(tmp_path)
+    paused = tmp_path / "paused"
+    _sh(repo, "worktree", "add", "-q", "-b", "fabrikant/auto/7", str(paused), "main")
+    (paused / "stale.txt").write_text("stale\n")
+    _sh(paused, "add", ".")
+    _sh(paused, "commit", "-q", "-m", "stale attempt")
+    stale = _sh(paused, "rev-parse", "HEAD")
+    run_wt = tmp_path / "run"
+    _sh(repo, "worktree", "add", "-q", "--detach", str(run_wt), "main")
+
+    res = git._step_git(_ctx(run_wt), {"branch": "fabrikant/auto/7", "base": "main"})
+
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "fabrikant/auto/7" in res["summary"]
+    assert str(paused.resolve()) in res["summary"]
+    assert _sh(repo, "rev-parse", "refs/heads/fabrikant/auto/7") == stale
+    assert _sh(paused, "rev-parse", "HEAD") == stale
+    assert _sh(run_wt, "rev-parse", "HEAD") == _sh(repo, "rev-parse", "main")
 
 
 def test_missing_base_branch_fails(tmp_path):

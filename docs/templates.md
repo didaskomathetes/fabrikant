@@ -260,6 +260,14 @@ Generated from the `params:` block of each bundled template; the comment next to
 
 <!-- [[[end]]] -->
 
+**Workflow files (`develop`):** the builder identity deliberately has no GitHub `workflows` permission
+([configuration](configuration.md#github-identity-and-commits)). A change under `.github/workflows/` therefore fails
+the `changes` agent step early as `outcome` (before lint/test), and a push the host refuses for the missing permission
+is classified as `environment` with the refused path in the summary. To let `develop` change workflows, configure a
+`protected_paths` `decide` rule for `.github/workflows/` together with a `push_identity` app that has the `workflows`
+permission (ADR proposal 0078); otherwise let a human make the workflow change. Projects hosted elsewhere are not
+checked.
+
 ## Examples
 
 ### docs — documentation PRs
