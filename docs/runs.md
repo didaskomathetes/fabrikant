@@ -4,7 +4,7 @@
 
 A run is a record in the run store (status, steps, variables, approvals) plus a human-readable live log
 `runs/<project>/<id>.log`. Step output is capped at 200,000 characters. Status: `queued`, `running`, `needs_approval`, `pass`,
-`fail`, `error`, `rejected` (`pass`, `fail`, `error`, `rejected` are terminal). The raw `.log` is served via
+`fail`, `error`, `rejected`, `canceled` (`pass`, `fail`, `error`, `rejected`, `canceled` are terminal). The raw `.log` is served via
 `GET /api/run/<id>/log` and shown on demand in the run panel via the log button (toggle between the formatted
 record view and the raw log). The run panel also has a **Trace** tab: a chronological step timeline from the
 session log (`GET /api/run/<id>/events`) showing each step's status, duration and usage (tokens/cost), with agent
@@ -222,6 +222,21 @@ API and MCP cannot create one.
 - **Migration:** at server start, a run paused at a run gate from before (`reason` `step`, `gate`, `tier` or
   `criticality`, no request) gets a `step_run` request built from its approval and loop, and its approval record is
   replaced by the reference; a run already approved resumes as before.
+
+## Cancelling a run (ADR 0098)
+
+`fabrikant cancel <run> [--project <name>] [--note …]` (or `POST /api/runs/<id>/cancel`) records a cancel request
+on the run; the running server acts on it. Between steps and during every in-process wait of a step (agent and
+shell executions, `pr_merge`'s mergeability/required-checks waits and host-error backoffs, `pr_review`'s head-sync
+wait) the orchestrator checks the request at least once per poll interval (`POLL_INTERVAL_S`), stops the execution
+through the launcher, and books the run `canceled` with the step record marking `canceled` at the point it stopped.
+A canceled run is terminal, has no failure class, raises no alert and is never retried. Queued and paused (`needs_approval`)
+runs become `canceled` directly; a paused run's pending decision request is marked stale and its worktree released.
+
+**During a merge:** a cancel request recorded while `pr_merge` waits for required checks or mergeability — including
+after `update-branch` moved the head — stops the wait at once. The step never calls the merge (or enqueue) API after
+the request is recorded: cancel wins over a pending merge. A merge that already completed before the request is not
+undone (cancel is not a revert); the run still ends `canceled` when the orchestrator sees the request.
 
 ## Failure classes (ADR 0035)
 
