@@ -64,7 +64,7 @@ GIT_TIMEOUT_S = 300
 # Credential helper reads the token from the env — never in argv/URL (process list, logs).
 # No hardcoded password: `$RELAY_PUSH_TOKEN` is an env variable; the git credential helper
 # must literally echo `password=…` (hence NOSONAR).
-_CRED_HELPER = '!f() { echo username=x-access-token; echo "password=$RELAY_PUSH_TOKEN"; }; f'  # NOSONAR
+_CRED_HELPER = '!f() { echo username=x-access-token; echo "password=$RELAY_PUSH_TOKEN"; }; f'  # NOSONAR # credential helper syntax, not a credential
 
 
 def branch_name(issue: int) -> str:
@@ -362,7 +362,7 @@ class Workspace:
 
     def load_checkin(self) -> CheckinResult:
         data = self._read_json(_CHECKIN_FILE)
-        assert isinstance(data, dict)
+        assert isinstance(data, dict)  # nosec B101 # internal invariant, not input validation
         return CheckinResult(data["status"], tuple(data["notes"]), tuple(data["out_of_scope"]))
 
     def read_handoff_or_none(self) -> tuple[Handoff | None, str | None]:
@@ -395,7 +395,7 @@ class Workspace:
 
     def reveal(self) -> list[str]:
         hidden = self._read_json(_HIDDEN_FILE)
-        assert isinstance(hidden, list)
+        assert isinstance(hidden, list)  # nosec B101 # internal invariant, not input validation
         for rel in hidden:
             if self._in_head(rel):
                 self.git("checkout", "HEAD", "--", rel)

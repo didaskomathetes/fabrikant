@@ -64,9 +64,9 @@ from .base import (
 )
 from .registry import register_provider
 
-DEFAULT_TOKEN_FILE = "~/.config/gitlab/token"
-TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"
-TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"
+DEFAULT_TOKEN_FILE = "~/.config/gitlab/token"  # nosec B105 # token path or env var name, not a secret
+TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"  # nosec B105 # token path or env var name, not a secret
+TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"  # nosec B105 # token path or env var name, not a secret
 
 # Host / base-URL resolution for the registry factory (ADR 0063).
 GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
@@ -408,7 +408,7 @@ class GitLabProvider(Provider):
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
         ref = (ref or "").strip()
-        if ref.startswith(("http://", "https://")):
+        if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
             parts = urllib.parse.urlsplit(ref)
             path = parts.path.strip("/")
             owner, _, name = path.partition("/")

@@ -174,7 +174,7 @@ MESSAGES: dict[str, str] = {
     "cli.help.until": "Auto-resume time (ISO 8601, otherwise UTC)",
     "cli.help.user": "Manage users (FABRIKANT_AUTH=local, ADR 0030)",
     "cli.help.user_role": "Role of the user (add: default viewer)",
-    "cli.help.user_password_stdin": "Read the password from stdin (automation)",
+    "cli.help.user_password_stdin": "Read the password from stdin (automation)",  # nosec B105 # i18n message text, not a credential
     "cli.help.token": "Per-user API tokens for the hosted MCP endpoint (ADR 0064)",
     "cli.help.token_create": "Create a token for a user; prints its secret once",
     "cli.help.token_name": "Label, e.g. the client or machine it is for",
@@ -201,7 +201,7 @@ MESSAGES: dict[str, str] = {
     "api.unknown_route": "unknown route",
     "api.invalid_signature": "invalid signature",
     "api.not_an_incident": "not an incident (state != ALARM)",
-    "api.access_denied_origin_token": "access denied (origin/token)",
+    "api.access_denied_origin_token": "access denied (origin/token)",  # nosec B105 # i18n message text, not a credential
     "api.access_denied_origin": "access denied (origin)",
     "api.login_required": "login required",
     "api.role_required": "role '{role}' required",
@@ -242,7 +242,7 @@ MESSAGES: dict[str, str] = {
     "alerts.alert_route_fallback_must_be": "{where}: alert_route fallback must be a loop name (string)",
     "alerts.on_alert_source_must_be": "{where}: on_alert source must be one of {v2} (is {v3!r})",
     "alerts.on_alert_no_replay_protection": "{where}: on_alert does not support {flag} (it would reject every alert); remove it",
-    "alerts.on_alert_needs_secret_env": "{where}: on_alert needs secret_env (name of the env variable holding the shared secret)",
+    "alerts.on_alert_needs_secret_env": "{where}: on_alert needs secret_env (name of the env variable holding the shared secret)",  # nosec B105 # i18n message text, not a credential
     "alerts.invalid_json": "invalid JSON",
     "alerts.cloudwatch_message_is_not_json": "CloudWatch message is not JSON",
     "alerts.alert_route_route_points_to": "alert_route: route {v1!r} → {v2!r} points to its own loop (infinite loop)",
@@ -279,16 +279,16 @@ MESSAGES: dict[str, str] = {
     "backends.opencode.session_without_substance_empty_wrong": "Session without substance (empty/wrong assistant messages, e.g. LLM 500)",
     "backends.opencode.opencode_session_create_without_id": "opencode: session create without id: {v1}",
     "backends.opencode.opencode_serve_not_reachable_2": "opencode serve not reachable: {v1}{hint}",
-    "backends.opencode.opencode_serve_not_reachable_password_hint": " (2.x: set FABRIKANT_AGENT_PASSWORD?)",
+    "backends.opencode.opencode_serve_not_reachable_password_hint": " (2.x: set FABRIKANT_AGENT_PASSWORD?)",  # nosec B105 # i18n message text, not a credential
     "backends.opencode.session_inactive_for_s_no": "Session inactive for {v1}s (no activity)",
     "backends.opencode_cli.provider_aliased": "opencode: connection '{name}' collides with a built-in provider id — registered as '{provider}' in the opencode config",
     "backends.opencode_cli.permission_rule_needs_permission_action": "opencode: permission rule needs permission + action: {rule!r}",
     "backends.registry.agent_step_unknown_backend_available": "agent step: unknown backend '{backend_name}' (available: {v2})",
     "connections.agent_connection_unknown": "{loop}/{step}: agent connection '{name}' unknown",
-    "connections.connection_secret_cannot_be_decrypted": "Connection '{v1}': secret cannot be decrypted — enter it again",
+    "connections.connection_secret_cannot_be_decrypted": "Connection '{v1}': secret cannot be decrypted — enter it again",  # nosec B105 # i18n message text, not a credential
     "connections.name_1_48_characters_from": "Name: 1-48 characters from letters, digits, '.', '_', '-' (not at the start)",
     "connections.secret_cannot_be_decrypted_wrong": "Secret cannot be decrypted (wrong {v1} / {v2}?) — enter it again",
-    "connections.connection_s_secret_cannot_be": "Connection '%s': secret cannot be decrypted (%s / %s?)",
+    "connections.connection_s_secret_cannot_be": "Connection '%s': secret cannot be decrypted (%s / %s?)",  # nosec B105 # i18n message text, not a credential
     "connections.already_exists_as_a_connection": "'{v1}' already exists as a {v2} connection",
     "connections.connection_secrets_could_not_be": "Connection secrets could not be loaded for masking — masking incomplete",
     "connections.agent_connection_unknown_2": "Agent connection '{name}' unknown",
@@ -412,15 +412,15 @@ MESSAGES: dict[str, str] = {
     "oidc.login_attempt_does_not_belong": "Login attempt does not belong to this browser (state) — please sign in again",
     "oidc.login_attempt_unknown_or_expired": "Login attempt unknown or expired (state) — please sign in again",
     "oidc.access_denied_none_of_your": "Access denied: none of your IdP groups is mapped to a fabrikant role",
-    "oidc.id_token_invalid_nonce_does": "ID token invalid: nonce does not match",
-    "oidc.id_token_invalid_azp_is": "ID token invalid: azp is not this client",
-    "oidc.token_response_without_id_token": "Token response without id_token",
+    "oidc.id_token_invalid_nonce_does": "ID token invalid: nonce does not match",  # nosec B105 # i18n message text, not a credential
+    "oidc.id_token_invalid_azp_is": "ID token invalid: azp is not this client",  # nosec B105 # i18n message text, not a credential
+    "oidc.token_response_without_id_token": "Token response without id_token",  # nosec B105 # i18n message text, not a credential
     "oidc.oidc_configuration_incomplete_missing": "OIDC configuration incomplete: {v1} missing",
     "oidc.fabrikant_oidc_role_map_invalid": "FABRIKANT_OIDC_ROLE_MAP: '{part}' invalid (format group=role, roles: {v2})",
     "oidc.fabrikant_auth_oidc_needs_the": "FABRIKANT_AUTH=oidc needs the extra fabrikant[oidc] (PyJWT + cryptography): {v1}",
     "oidc.discovery_issuer_does_not_match": "Discovery issuer {v1!r} does not match FABRIKANT_OIDC_ISSUER {v2!r}",
     "oidc.too_many_open_login_attempts": "too many open login attempts — please try again later",
-    "oidc.id_token_invalid": "ID token invalid: {e}",
+    "oidc.id_token_invalid": "ID token invalid: {e}",  # nosec B105 # i18n message text, not a credential
     "oidc.discovery_document_without": "Discovery document without '{key}'",
     "pause.is_disabled_no_manual_runs": "{v1} is disabled — no manual runs",
     "pause.by": " (by {actor})",
@@ -633,8 +633,8 @@ MESSAGES: dict[str, str] = {
     "server.limit_must_be_1": "limit must be >= 1",
     "server.base_hash_must_be_a": "base_hash must be a string",
     "server.vars_must_be_an_object": "vars must be an object (K=V)",
-    "slack.on_slack_token_does_not": "{where}: on_slack token does not belong in the spec — use token_env (env name)",
-    "slack.on_slack_needs_token_env": "{where}: on_slack needs token_env (name of the env variable holding the bot token)",
+    "slack.on_slack_token_does_not": "{where}: on_slack token does not belong in the spec — use token_env (env name)",  # nosec B105 # i18n message text, not a credential
+    "slack.on_slack_needs_token_env": "{where}: on_slack needs token_env (name of the env variable holding the bot token)",  # nosec B105 # i18n message text, not a credential
     "slack.on_slack_needs_channels_non": "{where}: on_slack needs channels (non-empty whitelist of channel IDs like C0123ABC)",
     "slack.on_slack_s_s_alert": "on_slack %s@%s: alert_text truncated (%d → %d characters)",
     "slack.on_slack_s_page_limit": "on_slack %s: page limit reached — messages after %s and before %s follow on the next poll",
@@ -700,7 +700,7 @@ MESSAGES: dict[str, str] = {
     "specs.github_identity_must_be_one": "{where}: github_identity must be one of {v2} (is {gid!r})",
     "specs.step_protected_deprecated": "{where}: `protected` is deprecated and has no effect: protected branches are a project setting ({key}, plus the default branch and main/master)",
     "specs.github_identity_requires_opt_in": "{where}: github_identity on an agent or sandboxed shell step requires allow_agent_token: true (the token is readable by the step); split the GitHub calls into a separate non-sandboxed shell step, or opt in explicitly",
-    "specs.allow_agent_token_must_be_bool": "{where}: allow_agent_token must be a boolean (true/false)",
+    "specs.allow_agent_token_must_be_bool": "{where}: allow_agent_token must be a boolean (true/false)",  # nosec B105 # i18n message text, not a credential
     "specs.comment_only_only_for_pr_review": "{where}: comment_only applies only to pr_review steps and must be true/false",
     "specs.fix_checks_sandboxed_only_for_pr_review": "{where}: fix_checks_sandboxed applies only to pr_review steps and must be true/false",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed applies only to shell steps and must be true/false",
@@ -859,6 +859,17 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.update_checks_failed": "pr_merge: PR #{pr_number}: required checks failed on the updated head {head}: {checks} — not merged",
     "steps.pr_merge.checks_failed": "pr_merge: PR #{pr_number}: required checks failed on head {head}: {checks} — not merged",
     "steps.pr_merge.update_base_kept_moving": "pr_merge: PR #{pr_number}: the base kept moving — still behind after {rounds} update-branch rounds; not merged, the next run tries again",
+    "steps.pr_merge.conflict_with_base": "merge conflict with the base",
+    "steps.pr_merge.unresolved_threads": "pr_merge: PR #{pr_number}: {count} unresolved review threads — not merged; resolve them first",
+    "steps.pr_merge.review_changes_requested": "pr_merge: PR #{pr_number}: changes requested — not merged; address them first",
+    "steps.pr_merge.review_required": "pr_merge: PR #{pr_number}: a required review is missing or was dismissed — not merged",
+    "steps.pr_merge.wait_timeout": "pr_merge: PR #{pr_number}: still blocked after {timeout}s ({blocker}) — not merged; retry later",
+    "steps.pr_merge.host_error_timeout": "pr_merge: PR #{pr_number}: host error during the merge wait after {timeout}s ({detail}) — not merged; retry later",
+    "steps.pr_merge.blocker_checks_pending": "required checks still running: {checks}",
+    "steps.pr_merge.blocker_checks_missing": "required checks not started: {checks}",
+    "steps.pr_merge.blocker_mergeable_state": "host reports mergeable_state '{state}'",
+    "steps.pr_merge.blocker_checks_in_progress": "required checks still in progress",
+    "steps.pr_merge.blocker_behind": "branch is behind its base",
     "steps.pr_merge.queue_invalid": "pr_merge: queue '{mode}' invalid (allowed: {allowed})",
     "steps.pr_merge.queue_never_refused": "pr_merge: PR #{pr_number}: the base branch requires a merge queue, and the step has `queue: never` — set `queue: auto` (or `always`) to add the PR to the queue",
     "steps.pr_merge.queue_always_without_queue": "pr_merge: PR #{pr_number}: `queue: always`, but branch '{branch}' has no merge queue — nothing merged",
@@ -930,7 +941,7 @@ MESSAGES: dict[str, str] = {
     "steps.state.state_step_unknown_action_available": "state step: unknown action '{action}' (available: {v2})",
     "steps.state.state_step_key_missing": "state step: key missing",
     "steps.state.blocked_state_path_is_outside": "BLOCKED: state path {p} is outside the project root {root_res} (path traversal protection)",
-    "steps.verify.verify_pass_checks_green": "verify pass ({v1}/{v1} checks green)",
+    "steps.verify.verify_pass_checks_green": "verify pass ({v1}/{v1} checks green)",  # nosec B105 # i18n message text, not a credential
     "steps.verify.verify_no_checks_defined_empty": "  verify: no checks defined (empty list) → vacuous pass",
     "steps.verify.verify_no_checks_defined_empty_2": "verify: no checks defined (empty list) → pass",
     "steps.verify.verify_invalid_definition": "  verify [{name}] → invalid definition",
@@ -946,7 +957,7 @@ MESSAGES: dict[str, str] = {
     "webhook.payload_too_large": "Payload too large",
     "webhook.json_object_expected": "JSON object expected",
     "webhook.invalid_signature": "Invalid signature",
-    "webhook.on_webhook_needs_secret_env": "{where}: on_webhook needs secret_env (name of the env variable holding the shared secret)",
+    "webhook.on_webhook_needs_secret_env": "{where}: on_webhook needs secret_env (name of the env variable holding the shared secret)",  # nosec B105 # i18n message text, not a credential
     "webhook.on_webhook_map_must_be": "{where}: on_webhook map must be variable → path (string)",
     "webhook.invalid_json": "invalid JSON",
     "webhook.field_missing": "Field missing: {path}",
@@ -1100,7 +1111,7 @@ MESSAGES: dict[str, str] = {
     "git_push.not_fast_forward": "push of {branch} is not a fast-forward of the remote branch: rebase on it first",
     "git_push.field_required": "git_push subject: {key} is required",
     "git_push.bad_merged": "git_push subject: merged must name at most {limit} distinct published commits, not the base",
-    "pushpolicy.squash_secret": "push of {branch}: the squashed commit message would contain what looks like a credential ({what}) — nothing pushed; reword the commits",
+    "pushpolicy.squash_secret": "push of {branch}: the squashed commit message would contain what looks like a credential ({what}) — nothing pushed; reword the commits",  # nosec B105 # i18n message text, not a credential
     "pushpolicy.squash_branch_moved": "push of {branch}: the branch moved while its commits were squashed (planned at {head}) — nothing pushed, nothing lost; push again",
     "pushtarget.detached_push": "loop {loop}: step {step} pushes, but step {detach} checked out detached (detach: true) — a detached HEAD has no branch to push; set max_rounds: 0 on a pr_review step, or check out the branch without detach",
     "pushtarget.vars_not_triggered": "loop {loop}: the push branch template {template} uses {vars}, which trigger {trigger} does not provide — runs it starts get no push branch and their pushes are refused (only a manual, API or MCP start can pass them)",
@@ -1125,8 +1136,8 @@ MESSAGES: dict[str, str] = {
     "engine.decision_unreadable": "decision request {id} cannot be read: {error} — the gate stays closed, the run waits again",
     "cli.run_waits_on_decided": "  run {run_id} waits on decided request {id}: wake it with `fabrikant approve {run_id}` (or a running server's Resume)",
     "scheduler.wake_decided_failed": "[fabrikant] waking runs with a decided request in {key} failed: {e}",
-    "human_input.answer_secret": "answer refused: it contains a secret-shaped value ({what}); the answer reaches the runs on the item and may be quoted on it",
-    "decisions.note_secret": "note refused: it contains a secret-shaped value ({what}); notes are shown to the waiting run and, for a rejected run gate, to the next attempt's agent",
+    "human_input.answer_secret": "answer refused: it contains a secret-shaped value ({what}); the answer reaches the runs on the item and may be quoted on it",  # nosec B105 # i18n message text, not a credential
+    "decisions.note_secret": "note refused: it contains a secret-shaped value ({what}); notes are shown to the waiting run and, for a rejected run gate, to the next attempt's agent",  # nosec B105 # i18n message text, not a credential
     "chat.gate_not_approved": "⊘ Run {run_id}: gate request {id} was not approved ({status}: {result}) — the run ends rejected",
     "chat.resume_failed": "✖ Resume failed: {error} — approval revoked; fix the cause and approve again",
     "chat.gate_ended": "⊘ Run {run_id}: its gate request {id} ended {status} — the run ends rejected, it does not resume",
@@ -1374,7 +1385,7 @@ MESSAGES: dict[str, str] = {
     "tokens.unknown_user": "user '{user}' unknown (API tokens belong to users of the local user store: `fabrikant user add`)",
     "tokens.name_too_long": "token name too long (at most {limit} characters)",
     "tokens.bad_expiry": "expiry must be a whole number of days from 1 to {limit}",
-    "tokens.unknown_token": "token '{id}' unknown",
+    "tokens.unknown_token": "token '{id}' unknown",  # nosec B105 # i18n message text, not a credential
     "server.gate_migrated": "[fabrikant] run {run_id} paused at a run gate now waits on a step_run request",
     "memory.scope_invalid": 'a scope binding is {type, value} (or "type:value") with text values',
     "memory.scope_unknown": "unknown scope type '{scope}' (known: {known})",
@@ -1428,12 +1439,12 @@ MESSAGES: dict[str, str] = {
     "memory_runtime.requests_not_list": "the memory requests file must hold a JSON list",
     "memory_runtime.requests_too_many": "{n} memory proposals, only the first {limit} are kept",
     "memory_runtime.proposal_dropped": "memory proposal {n} dropped: {error}",
-    "memory_runtime.proposal_secret": "memory proposal {n} dropped: it holds secret-looking values ({what})",
+    "memory_runtime.proposal_secret": "memory proposal {n} dropped: it holds secret-looking values ({what})",  # nosec B105 # i18n message text, not a credential
     "memory_runtime.proposal_quarantined": "memory proposal {n} quarantined by the injection scan ({rules})",
     "memory_runtime.filing_summary": "{filed} memory change requests filed, {refused} refused",
     "memory_runtime.filing_failed": "memory proposals could not be filed: {error}",
     "memory_gateway.unauthorized": "the memory gateway's credential is missing or wrong",
-    "memory_gateway.run_token_invalid": "the run token is unknown, revoked or expired, or its run is no longer running",
+    "memory_gateway.run_token_invalid": "the run token is unknown, revoked or expired, or its run is no longer running",  # nosec B105 # i18n message text, not a credential
     "memory_gateway.body_too_large": "the call is larger than {limit} bytes",
     "memory_gateway.bad_body": "the call must be a JSON object with tool and arguments",
     "memory_gateway.unknown_tool": "unknown memory tool; offered: {known}",
@@ -1490,7 +1501,7 @@ MESSAGES: dict[str, str] = {
     "memory_runtime.session_unregister_failed": "could not unregister the memory session from the gateway: {error}",
     "memory_gateway.session_registry_http": "the memory gateway's session registry answered HTTP {status}",
     "memory_gateway.session_registry_unreachable": "the memory gateway's session registry is unreachable",
-    "memory_gateway_service.needs_token": "the memory gateway service needs its credential in {var}",
+    "memory_gateway_service.needs_token": "the memory gateway service needs its credential in {var}",  # nosec B105 # i18n message text, not a credential
     "memory_gateway_service.needs_listen": "the memory gateway service needs its listen address in {var}",
     "memory_gateway_service.bad_listen": "invalid listen address in {var}: '{value}' (expected host:port)",
     "memory_gateway_service.bad_server_url": "invalid server URL in {var}: '{value}'",

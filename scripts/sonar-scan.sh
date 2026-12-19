@@ -7,11 +7,11 @@
 #   2. Load/create the scanner token (cache it; admin creds only for the first run)
 #   3. Wait for readiness (api/system/health → GREEN, auth via token)
 #   3b. For PR runs (SONAR_PR_HEAD_REF) check out the PR head in the worktree (detached)
-#   4. Tests + coverage report (SONAR_TEST_CMD → Cobertura XML)
+#   4. Tests + coverage reports (SONAR_TEST_CMD → Cobertura XML + JavaScript LCOV)
 #   4b. Analyzer reports (SONAR_LINT_CMD: ruff, bandit, pyright, shellcheck, hadolint, actionlint →
 #       external issues in Sonar)
 #   5. Run the scanner (pysonar reads [tool.sonar] from pyproject.toml, SONAR_SCANNER_ARGS add to it;
-#      coverage via sonar.python.coverage.reportPaths)
+#      coverage via sonar.python.coverage.reportPaths and sonar.javascript.lcov.reportPaths)
 #   6. Check the quality gate (wait for analysis completion, status must be OK)
 #   7. (main scan only, SONAR_PR empty) Clean up orphaned legacy PR projects (ADR 0053, advisory):
 #      `scripts/sonar-pr-cleanup.py` deletes `<PROJECT_KEY>:pr-<n>` projects from the time before
@@ -32,10 +32,12 @@
 #   SONAR_DOCKER          docker CLI for the compose bootstrap (default: docker); missing = no bootstrap
 #   SONAR_PROJECT_KEY     (default: fabrikant)
 #   SONAR_PROJECT_DIR     repo/directory to scan (default: <fabrikant>; relative = to the calling cwd)
-#   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant-pytest → coverage.xml);
-#                         exit 1/2 = tests red
+#   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant pytest → coverage.xml,
+#                         then browser tests → coverage-js.lcov); exit 1/2 = tests red
 #   SONAR_COVERAGE_PATHS  Cobertura reports for Sonar, comma/wildcards (default: coverage.xml);
 #                         set empty = not passed (the project's sonar-project.properties applies)
+#   SONAR_JS_COVERAGE_PATHS  JavaScript LCOV reports for Sonar, comma/wildcards (default: coverage-js.lcov
+#                         when SONAR_COVERAGE_PATHS is non-empty); set empty = not passed
 #   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default for fabrikant:
 #                         scripts/lint.sh --reports; for foreign projects (SONAR_PROJECT_DIR) empty = no import).
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
@@ -151,9 +153,11 @@ if [ -z "$PROJECT_KEY" ]; then
   echo "[sonar-scan] WARNING: project key not derivable from $PROJECT_DIR/pyproject.toml — falling back to 'fabrikant' (set SONAR_PROJECT_KEY)" >&2
   PROJECT_KEY="fabrikant"
 fi
-DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q'
+DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q && uv run pytest -m "browser and not perf" -n 4 --dist worksteal -q'
 TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
+# JavaScript coverage from the browser tests: read next to the Python report when coverage is configured.
+JS_COVERAGE_PATHS="${SONAR_JS_COVERAGE_PATHS-${COVERAGE_PATHS:+coverage-js.lcov}}"
 DEFAULT_LINT_CMD=""
 # Single quotes are the point: LINT_CMD's executor expands $SONAR_LINT_DIR later, not this shell.
 # shellcheck disable=SC2016
@@ -405,6 +409,18 @@ if [ -n "$COVERAGE_PATHS" ]; then
   [ -n "$cov_found" ] || log "WARNING: no coverage report for '$COVERAGE_PATHS' in $PROJECT_DIR"
   COVERAGE_PRODUCED="$cov_found"
 fi
+# JavaScript coverage (browser tests): same treatment, passed as the JS report path of the scanner.
+JS_COVERAGE_PRODUCED=""
+if [ -n "$JS_COVERAGE_PATHS" ]; then
+  COVERAGE_ARGS+=("-Dsonar.javascript.lcov.reportPaths=$JS_COVERAGE_PATHS")
+  IFS=',' read -ra js_patterns <<< "$JS_COVERAGE_PATHS"
+  js_found=""
+  for pattern in ${js_patterns[@]+"${js_patterns[@]}"}; do
+    if compgen -G "$pattern" >/dev/null; then js_found=1; fi
+  done
+  [ -n "$js_found" ] || log "WARNING: no JavaScript coverage report for '$JS_COVERAGE_PATHS' in $PROJECT_DIR"
+  JS_COVERAGE_PRODUCED="$js_found"
+fi
 
 # 4b) Analyzer reports (ruff/bandit/pyright) → external issues. Empty beforehand: no upload of stale reports.
 LINT_ARGS=()
@@ -498,16 +514,17 @@ if [ "$task_status" != "SUCCESS" ]; then
 fi
 
 # PR mode (advisory, CLI): report instead of gate. The report queries the native PR analysis
-# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — Sonar
-# discards external findings for files it does not index (scripts/, Dockerfiles, workflows).
+# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — the only
+# source for the tools Sonar has no analyzer for (shell, GitHub Actions; issue #756).
 if [ -n "$CLI_PR" ]; then
   git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE failed — using the local state"
   # Flags from the scan's own state (never inferred by the report from files/log text):
-  # no coverage report found for COVERAGE_PATHS → "not measured"; no analyzer stage → "not run".
+  # no coverage report found for COVERAGE_PATHS → one note, no coverage rows; no analyzer stage → "not run".
   REPORT_ARGS=()
   if [ -n "$COVERAGE_PATHS" ] && [ -z "$COVERAGE_PRODUCED" ]; then
     REPORT_ARGS+=(--no-coverage)
   fi
+  [ -n "$JS_COVERAGE_PRODUCED" ] && REPORT_ARGS+=(--javascript-coverage)
   [ -n "$LINT_CMD" ] || REPORT_ARGS+=(--no-lint)
   uv run python scripts/sonar-pr-report.py --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" \
     --lint-dir "$LINT_DIR" ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"} $POST
@@ -549,6 +566,7 @@ if [ -n "$REPORT_FILE" ]; then
   if [ -n "$COMMENT_FILE" ]; then
     report_args+=(--comment "$COMMENT_FILE" --link-base "${SONAR_LINK_BASE:?SONAR_LINK_BASE missing (needed for SONAR_COMMENT_FILE)}")
   fi
+  [ -n "$JS_COVERAGE_PRODUCED" ] && report_args+=(--javascript-coverage)
   python3 "$FABRIKANT_DIR/scripts/sonar_report.py" "${report_args[@]}"
   rm -rf "$RAW_DIR"
   log "Report written: $REPORT_FILE${COMMENT_FILE:+ + comment $COMMENT_FILE}"

@@ -225,7 +225,7 @@ HARNESS_DIR = ".fabrikant-session"
 # HARNESS_DIR into the container and back, but this directory stays on the host.
 HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
@@ -644,7 +644,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
-    EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
+    EnvVar(
+        "FABRIKANT_STALE_HOURS",
+        _R,
+        "A run still `running` after this many hours since its last start/resume ends as `error`",
+        "`6`",
+    ),
     EnvVar(
         "FABRIKANT_RUN_ID",
         _R,

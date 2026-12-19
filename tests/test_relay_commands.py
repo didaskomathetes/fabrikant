@@ -250,6 +250,8 @@ def test_checkin_records_progress_and_log_line(repo):
     h = not_none(ws.read_handoff())
     assert (h.verify_result, h.stalled) == ("100/300 rows", 0)
     assert "s1 · 2026-10-21T12:00:00Z · active · progress: 100/300 · verify: 100/300 rows" in h.section("log")
+    checkin = ws.load_checkin()
+    assert (checkin.status, checkin.out_of_scope) == ("active", ())
 
 
 def test_checkin_resets_harness_fields_and_writes_missing_session_log(repo):

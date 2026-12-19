@@ -19,12 +19,13 @@ from . import config, metrics, run_lease, sessionlog
 from .i18n import t
 from .runmodel import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
+from .steprecords import effective_status, effective_summary
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
 CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
 
 # Status mark per step status (CLI `runs show`, `fabrikant run`).
-STEP_MARKS = {"pass": "✔", "fail": "✖", "timeout": "⏱", "error": "✖", "waiting": "⏸", StepStatus.SKIPPED.value: "–"}
+STEP_MARKS = {"pass": "✔", "fail": "✖", "timeout": "⏱", "error": "✖", "waiting": "⏸", StepStatus.SKIPPED.value: "–"}  # nosec B105 # status symbol map, not a password
 
 
 def uses_worktree(loop: dict) -> bool:
@@ -825,9 +826,8 @@ def show_run(run_id: str, project: str | None = None) -> str | None:
     if is_queued_resume(rec):
         lines.append(t("runs.approval_queued", by=rec.get("approved_by") or "-", at=rec.get("approval_queued", "")))
     for s in rec.get("steps", []):
-        lines.append(
-            f"  {STEP_MARKS.get(s.get('status'), '?')} {s.get('name', '')} [{s.get('type', '')}] {s.get('summary', '')}"
-        )
+        status, summary = effective_status(s), effective_summary(s)
+        lines.append(f"  {STEP_MARKS.get(status, '?')} {s.get('name', '')} [{s.get('type', '')}] {summary}")
     log = sessionlog.session_log_dump(run_id)
     lines.append(
         f"  Session log: {len(log['events'])} events, {len(log['checkpoints'])} checkpoints, "
