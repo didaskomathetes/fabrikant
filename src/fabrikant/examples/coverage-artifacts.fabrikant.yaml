@@ -1,5 +1,6 @@
-# Coverage as a step artifact: the test step emits coverage.xml and a tree stamp, the quality step
-# consumes both so sonar-scan.sh reuses the report when the tree is unchanged (no second test run).
+# Coverage as a step artifact: the test step emits coverage.xml and a tree stamp (--tree-hash writes it
+# to $SONAR_COVERAGE_STAMP), the quality step consumes both so sonar-scan.sh reuses the report when the
+# tree is unchanged (no second test run).
 name: coverage-check
 root: .
 loops:

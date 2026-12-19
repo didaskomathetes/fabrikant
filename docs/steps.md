@@ -108,8 +108,9 @@ loops:
   Committing the unchanged tree between steps keeps the hash; a code change invalidates it.
 - **Consumers of the coverage artifact:** `sonar-scan.sh` reuses `coverage.xml` when the report is stamped
   for the current worktree tree via `SONAR_COVERAGE_TREE` (hash in the environment) or
-  `SONAR_COVERAGE_STAMP` (path to a file holding the hash, produced with `sonar-scan.sh --tree-hash`).
-  An absent or stale stamp runs the tests instead; the same script also writes the current tree hash back to
+  `SONAR_COVERAGE_STAMP` (path to a file holding the hash). `sonar-scan.sh --tree-hash` prints the hash and,
+  when `SONAR_COVERAGE_STAMP` is set, writes it to that file (creating parent directories). An absent or
+  stale stamp runs the tests instead; the same script also writes the current tree hash back to
   `SONAR_COVERAGE_STAMP` after a successful test run. A full runnable spec lives in
   `src/fabrikant/examples/coverage-artifacts.fabrikant.yaml`.
 

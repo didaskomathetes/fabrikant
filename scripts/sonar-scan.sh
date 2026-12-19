@@ -39,10 +39,10 @@
 #   SONAR_COVERAGE_TREE   git tree hash the provided coverage report is stamped for (e.g. from the engine's
 #                         step artifact binding). Matches the current worktree → tests skipped; a stale stamp
 #                         never reuses data. Takes precedence over SONAR_COVERAGE_STAMP.
-#   SONAR_COVERAGE_STAMP  path to a stamp file holding that tree hash (e.g. written by a producer step with
-#                         `sonar-scan.sh --tree-hash`); read when SONAR_COVERAGE_TREE is empty. After a test
-#                         run the current tree hash is written back there. When given, a stale/missing stamp
-#                         forces a test run instead of the mtime fallback.
+#   SONAR_COVERAGE_STAMP  path to a stamp file holding that tree hash (written by a producer step with
+#                         `sonar-scan.sh --tree-hash`); read when SONAR_COVERAGE_TREE is empty. --tree-hash
+#                         and a test run both write the current tree hash there (creating the parent dir).
+#                         When given, a stale/missing stamp forces a test run instead of the mtime fallback.
 #   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default for fabrikant:
 #                         scripts/lint.sh --reports; for foreign projects (SONAR_PROJECT_DIR) empty = no import).
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
@@ -75,7 +75,8 @@
 # Examples:
 #   SONAR_BRANCH=auto bash scripts/sonar-scan.sh   # locally before pushing
 #   SONAR_PR=42 bash scripts/sonar-scan.sh         # review of PR #42 (first `gh pr checkout 42`)
-#   bash scripts/sonar-scan.sh --tree-hash         # print the worktree tree hash (producer stamp)
+#   SONAR_COVERAGE_STAMP=.fabrikant/coverage.tree bash scripts/sonar-scan.sh --tree-hash
+#                                                  # print + write the worktree tree hash (producer stamp)
 #
 # PR mode (advisory, for extra_context in pr_review):
 #   sonar-scan.sh --pr <n> [--post] [--base <branch>]
@@ -124,9 +125,10 @@ case "$(uname -s)" in
   *) file_mtime() { stat -c %Y "$1"; } ;;
 esac
 
-# Git tree hash of PROJECT_DIR's current worktree state (tracked + untracked, minus ignored and the
-# coverage report/stamp) using a temporary index — the same binding the engine's step artifacts use
-# (src/fabrikant/step_artifacts.py tree_hash). Never touches the worktree's index or HEAD.
+# Git tree hash of PROJECT_DIR's current worktree state (tracked + untracked, minus ignored, the
+# coverage report/stamp and harness exchange directories) using a temporary index — the same binding
+# the engine's step artifacts use (src/fabrikant/step_artifacts.py tree_hash). Never touches the
+# worktree's index or HEAD.
 current_tree_hash() {
   local tmp idx excl stamp
   tmp="$(mktemp -d)"
@@ -134,13 +136,19 @@ current_tree_hash() {
   idx="$tmp/index"
   GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" read-tree HEAD
   GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" add -A
-  excl=("$PROJECT_DIR/coverage.xml")
+  # The harness dirs (config.HARNESS_DIR / HARNESS_PRIVATE_DIR) are force-added into the sandbox clone
+  # and carry the per-step step-exchange staging dir; they are not part of the scanned worktree.
+  excl=(
+    "$PROJECT_DIR/coverage.xml"
+    "$PROJECT_DIR/.fabrikant-session"
+    "$PROJECT_DIR/.fabrikant-harness"
+  )
   stamp="${SONAR_COVERAGE_STAMP:-}"
   if [ -n "$stamp" ]; then
     case "$stamp" in /*) excl+=("$stamp") ;; *) excl+=("$PROJECT_DIR/$stamp") ;; esac
   fi
   for path in "${excl[@]}"; do
-    GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" rm -q --cached --ignore-unmatch -- "$path" >/dev/null 2>&1 || true
+    GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" rm -r -q --cached --ignore-unmatch -- "$path" >/dev/null 2>&1 || true
   done
   GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" write-tree
 }
@@ -239,7 +247,16 @@ if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 if [ -n "$TREE_HASH_ONLY" ]; then
-  current_tree_hash
+  tree="$(current_tree_hash)"
+  printf '%s\n' "$tree"
+  if [ -n "${SONAR_COVERAGE_STAMP:-}" ]; then
+    case "$SONAR_COVERAGE_STAMP" in
+      /*) stamp_file="$SONAR_COVERAGE_STAMP" ;;
+      *) stamp_file="$PROJECT_DIR/$SONAR_COVERAGE_STAMP" ;;
+    esac
+    mkdir -p "$(dirname "$stamp_file")"
+    printf '%s\n' "$tree" > "$stamp_file"
+  fi
   exit 0
 fi
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import runartifacts, step_artifacts
+from fabrikant import config, runartifacts, step_artifacts
 from fabrikant.i18n import t
 from fabrikant.step_artifacts import StepArtifact
 from fabrikant.steps import _step_shell
@@ -398,6 +398,42 @@ def test_sandboxed_producer_with_empty_stage_ignores_host_file(repo, monkeypatch
     assert res["ok"] is True
     assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
     assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def test_tree_hash_ignores_harness_and_step_exchange_dirs(repo):
+    """The sandbox carries .fabrikant-session (force-added) and per-step step-exchange files; they must not
+    change the binding hash, whether tracked in the container clone or untracked on the host."""
+    base = step_artifacts.tree_hash(str(repo))
+    session = repo / config.HARNESS_DIR
+    exchange = session / "step-exchange" / "tok"
+    (exchange / "out").mkdir(parents=True)
+    (exchange / "out" / "0").write_bytes(b"coverage")
+    (exchange / "in").mkdir(parents=True)
+    (exchange / "in" / "0").write_bytes(b"tree")
+    (session / "BRIEF.md").write_text("brief")
+    _git(repo, "add", "-f", str(session))
+    _git(repo, "commit", "-q", "-m", "sandbox base with carried harness")
+    private = repo / config.HARNESS_PRIVATE_DIR
+    private.mkdir()
+    (private / "plan.json").write_text("{}")
+    (session / "BRIEF.md").write_text("changed after commit")
+    assert step_artifacts.tree_hash(str(repo)) == base
+
+
+def test_sandbox_style_harness_changes_do_not_break_consumer_binding(repo):
+    session = repo / config.HARNESS_DIR
+    session.mkdir()
+    (session / "BRIEF.md").write_text("brief")
+    _git(repo, "add", "-f", str(session))
+    _git(repo, "commit", "-q", "-m", "carried harness")
+    _produce(repo)
+    (repo / "coverage.xml").unlink()  # sandboxed output travels back via the harness, not the host file
+    exchange = session / "step-exchange" / "next"
+    (exchange / "out").mkdir(parents=True)
+    (exchange / "out" / "0").write_bytes(b"staged")
+    (session / "BRIEF.md").write_text("changed by the next step")
+    res, _ = _consume(repo)
+    assert "coverage-v1" in res["output"]
 
 
 def test_sandboxed_producer_staging_failure_ignores_host_file(repo, monkeypatch):

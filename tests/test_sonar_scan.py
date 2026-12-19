@@ -1004,6 +1004,38 @@ def test_tree_hash_flag_prints_artifact_binding_hash(tmp_path):
     assert _tree_hash(repo) == step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"])
 
 
+def test_tree_hash_flag_writes_stamp_file(tmp_path):
+    """`--tree-hash` creates the stamp (and its parent dir) when SONAR_COVERAGE_STAMP is set."""
+    repo = _coverage_repo(tmp_path)
+    tree = _tree_hash(repo, ".fabrikant/nested/coverage.tree")
+    stamp = repo / ".fabrikant" / "nested" / "coverage.tree"
+    assert stamp.read_text().strip() == tree
+
+
+def test_tree_hash_flag_ignores_harness_and_step_exchange_files(tmp_path):
+    """In the sandbox clone .fabrikant-session is force-added and step-exchange staged; neither may alter
+    the hash (the quality step must compute the same tree hash as the producer host/container)."""
+    from fabrikant import step_artifacts
+
+    repo = _coverage_repo(tmp_path)
+    base = _tree_hash(repo)
+    session = repo / ".fabrikant-session"
+    exchange = session / "step-exchange" / "tok"
+    (exchange / "out").mkdir(parents=True)
+    (exchange / "out" / "0").write_text("coverage")
+    (exchange / "in").mkdir(parents=True)
+    (exchange / "in" / "0").write_text("stamp")
+    (session / "BRIEF.md").write_text("brief")
+    _git(repo, "add", "-f", ".fabrikant-session")
+    _git(repo, "commit", "-qm", "sandbox base with carried harness")
+    private = repo / ".fabrikant-harness"
+    private.mkdir()
+    (private / "plan.json").write_text("{}")
+    (session / "BRIEF.md").write_text("changed after commit")
+    assert _tree_hash(repo) == base
+    assert step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"]) == base
+
+
 def test_provided_coverage_stamped_for_current_tree_is_reused(tmp_path, green_server):
     repo = _coverage_repo(tmp_path)
     (repo / "coverage.xml").write_text("<coverage/>")
