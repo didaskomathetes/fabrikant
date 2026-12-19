@@ -31,7 +31,8 @@ plugin) succeeded: the scan uploads under the main project key tagged with
   Sonar discards the external findings for files it does not index (scripts/, Dockerfiles,
   workflows) — the report keeps them, because the builder needs them.
 - PR metrics (`api/measures/component` + `pullRequest`) without coverage rows when coverage
-  was not measured.
+  was not measured; if the analysis returns none of the expected metrics (or the call fails),
+  the report says so explicitly instead of omitting the table.
 - Coverage of the changed lines via `diff-cover` (JSON report), only when measured.
 
 Output: Markdown to stdout, last line `<!-- fabrikant-quality sha=<head> -->`.
@@ -91,6 +92,8 @@ MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under
 # Shown instead of coverage rows when the PR scan measured no coverage (--no-coverage or no report).
 COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
 GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
+# Shown instead of the metrics table when the PR analysis returned none of the expected metrics.
+NO_MEASURES = "PR analysis computed no measures — the scan could not scope findings to the diff"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -312,7 +315,6 @@ class QualityReport:
         return lines
 
     def _render_metrics(self) -> list[str]:
-        lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
         rows = []
         for metric in METRICS:
             if metric not in self.measures:
@@ -320,7 +322,10 @@ class QualityReport:
             if metric in COVERAGE_METRICS and not self.coverage_measured:
                 continue
             rows.append((METRIC_LABELS.get(metric, metric), self.measures[metric]))
-        lines += [f"| {label} | {value} |" for label, value in rows] or ["| – | – |"]
+        if not rows:
+            return ["", f"- {NO_MEASURES}"]
+        lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
+        lines += [f"| {label} | {value} |" for label, value in rows]
         return lines
 
     def _render_analyzers(self) -> list[str]:
@@ -420,11 +425,18 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
     """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
-    PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values."""
+    PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values.
+    Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
     params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
-    data = sonar_get(host, token, "/api/measures/component", params)
+    try:
+        data = sonar_get(host, token, "/api/measures/component", params)
+    except (OSError, ValueError):
+        return {}
+    component = data.get("component") if isinstance(data, dict) else None
+    if not isinstance(component, dict):
+        return {}
     measures: dict[str, str] = {}
-    for measure in (data.get("component") or {}).get("measures") or []:
+    for measure in component.get("measures") or []:
         # PR-scoped report: the period value is the PR's one — prefer it when both are present
         # (the component value can carry the project-wide number).
         period = measure.get("period")

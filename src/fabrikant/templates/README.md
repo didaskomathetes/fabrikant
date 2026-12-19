@@ -21,6 +21,12 @@ then `fabrikant validate`.
 
 Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs sandboxed before `lint` and before every review fix push: put formatter fixes and generators there.
 
+The builder identity has no GitHub `workflows` permission, so a change under `.github/workflows/` fails the agent step
+early as `outcome` (before lint/test); a push refused by the host for the missing permission is classified as
+`environment` with the refused path in the summary. Let `develop` change workflows only with a `protected_paths`
+`decide` rule for `.github/workflows/` and a `push_identity` app that has the `workflows` permission (ADR proposal
+0078), or let a human make the change.
+
 ## The templates
 
 | Template | Use case | Required params | Merges automatically? |
