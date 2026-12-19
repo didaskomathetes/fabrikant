@@ -280,9 +280,8 @@ def test_wait_uses_exponential_backoff_and_resets_on_a_watch_event(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr(job_launcher, "_WATCH_BACKOFF_S", 0.5)
     monkeypatch.setattr(job_launcher, "_WATCH_BACKOFF_MAX_S", 2.0)
-    monkeypatch.setattr(job_launcher.time, "sleep", sleeps.append)
     fake = FakeCluster()
-    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake), sleep=sleeps.append)
     handle = launcher.start(_request())
     job_name = next(iter(fake.jobs))
     put_run("p", {"id": "r1", "project": "p", "status": "pass", "loop": "s"})
