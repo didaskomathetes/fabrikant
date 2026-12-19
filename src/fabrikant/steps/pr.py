@@ -25,6 +25,10 @@ Labels: `POST /pulls` has no labels parameter (GitHub silently
 ignores it) — they are set afterwards on the pull/merge request, also
 for reused PRs (additive, idempotent; heals PRs without labels).
 
+Title safety: dotted slice references (``#165.6``) are rendered without
+``#`` (``165.6``) so a closing-keyword prefix like ``fix:`` cannot close
+parent issue #165 on merge.
+
 The step talks to the hosting provider (ADR 0062), not the GitHub API directly:
 GitHub and GitLab use the same path.
 
@@ -50,6 +54,7 @@ from ..failures import ConfigError, failed
 from ..gitops import _git_fetch, repo_lock
 from ..hosting import HostingNotSupported, Provider, PullRequest, get_provider
 from ..i18n import t
+from ..issue_context import neutralize_slice_refs
 from ..runmodel import FailureKind
 from ..validation import validate_branch_name
 from .git import _git
@@ -99,7 +104,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
             "done": True,
             "summary": t("steps.pr.no_commits_on_compared_to", head_branch=head_branch, base_branch=base_branch),
         }
-    title = _substitute(step.get("title", "fabrikant: {loop} {run_id}"), ctx)
+    title = neutralize_slice_refs(_substitute(step.get("title", "fabrikant: {loop} {run_id}"), ctx))
     body = _substitute(step.get("body", t("steps.pr.created_by_fabrikant_loop_trigger")), ctx)
     pr = provider.create_pr(repo_cfg, title=title, head=head_branch, base=base_branch, body=body)
     _export_pr(ctx, pr)

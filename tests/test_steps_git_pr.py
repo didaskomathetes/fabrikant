@@ -324,6 +324,23 @@ def test_pr_creates(monkeypatch, tmp_path):
     assert ctx["pr_url"] == "https://gh/pr/7"
 
 
+def test_pr_title_neutralizes_slice_reference(monkeypatch, tmp_path):
+    """Issue #719: a slice title after `fix:` must not close the parent issue on merge."""
+    repo = _make_repo(tmp_path)
+    seen = {}
+
+    def _fake(method, url, token, payload=None):
+        seen.update(payload=payload)
+        return {"number": 8, "html_url": "https://gh/pr/8"}
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(gitops, "_gh_api", _fake)
+    ctx = {**_ctx(repo), "issue_title": "#165.6 Kubernetes run Job manifest"}
+    res = pr._step_pr(ctx, {"repo": "o/r", "head": "dev", "title": "fix: {issue_title} (auto)"})
+    assert res["ok"] is True
+    assert seen["payload"]["title"] == "fix: 165.6 Kubernetes run Job manifest (auto)"
+
+
 def test_pr_head_and_base_substitute_variables(monkeypatch, tmp_path):
     # Regression (issue #70): `head: fabrikant/auto/{issue_number}` must be substituted,
     # otherwise the PR points at a non-existent branch.
