@@ -192,7 +192,7 @@ from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
 from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
-from .steps.pr_merge import UPDATE_BRANCH_EDGES_CTX, update_branch_edges
+from .steps.pr_merge import APPROVED_HEAD_CTX, UPDATE_BRANCH_EDGES_CTX, update_branch_edges
 
 # Thread-local depth of the launcher runner: the public run_loop routes through the
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
@@ -518,8 +518,18 @@ def _reused_gate_approval(
         return None
 
 
+def _bind_approved_head(ctx: dict, subject: Mapping[str, Any]) -> None:
+    """Record the PR head a run gate was approved for, so ``pr_merge`` merges exactly that head (#620)."""
+    head = str(subject.get("head_sha") or subject.get("approved_head_sha") or "").strip()
+    if head:
+        ctx[APPROVED_HEAD_CTX] = head
+    else:
+        ctx.pop(APPROVED_HEAD_CTX, None)
+
+
 def _apply_reused_approval(rn: _Run, req: DecisionRequest) -> None:
     """Pass a gate on a retry with its earlier approval (no pause and no new decision request, #745)."""
+    _bind_approved_head(rn.ctx, req.subject)
     rn.ctx.update(run_vars(req))
     rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
     rn.emit(_t("engine.gate_approval_reused", id=req.id, by=req.decided_by or "-"))
@@ -1071,6 +1081,7 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         rn.ctx[DECISION_CTX] = req  # _not_granted reports who decided
         return _Grant.END
     if req.kind == step_run.KIND:
+        _bind_approved_head(rn.ctx, req.subject)
         rn.record["approved_by"] = req.decided_by
         if req.note:
             nonce = _gate_nonce(rn)

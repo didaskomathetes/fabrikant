@@ -320,3 +320,21 @@ def test_a_tier_gate_is_reused_on_a_retry_for_the_same_head(project):
     assert retry["status"] == "pass"
     assert len(_requests()) == 1
     assert all(s.get("name") != "tier-approval" and s.get("status") != "waiting" for s in retry["steps"])
+
+
+def test_the_approved_head_is_bound_in_the_run_after_the_gate(project):
+    first = _run("r1")
+    _respond(first["approval"]["decision_request"], "approve")
+    rec = get_run("r1", PROJECT)
+    assert rec is not None
+    assert rec["vars"]["pr_approved_head_sha"] == A
+
+
+def test_a_reused_approval_also_binds_the_approved_head(project):
+    first = _run("r1")
+    _respond(first["approval"]["decision_request"], "approve")
+    retry = _run("r2", retry_of="r1")
+    assert retry["status"] == "pass"
+    rec = get_run("r2", PROJECT)
+    assert rec is not None
+    assert rec["vars"]["pr_approved_head_sha"] == A

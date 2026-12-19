@@ -44,6 +44,13 @@ checks pass (the base's branch protection remains the gate).
 On a host without update-branch (GitLab, ADR 0062) the step merges without it: the host merges the target in
 itself, and a conflict makes it refuse the merge (`outcome`).
 
+Approved head (issue #620): when an earlier run gate approved this PR, the engine binds that head in
+``pr_approved_head_sha``. The step merges exactly that head (``merge_pr(sha=...)``), updates the branch from it
+(``update_branch(expected_head_sha=...)``) and binds the merge queue to it in place of the trigger's
+``pr_head_sha``. The update-branch commit made by the step from the approved head stays acceptable; any other
+head (a push during the approval wait, a foreign push during the checks wait, a moved head before the merge API)
+is an ``outcome`` failure reported as "approval stale (head moved X → Y)".
+
 `queue: auto | always | never` (default `auto`): merge queues (issue #399). When the base branch requires a merge
 queue, the step adds the PR to the queue (`enqueue_pr`, bound to the head it read) instead of merging, and passes with
 the verdict `queued`: GitHub merges it once the queue's checks pass. For the trigger's own PR the queued head must
@@ -122,6 +129,9 @@ VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
 # Context variable: a head of the trigger's PR that this run pushed itself and then checked (a `pr_review` fix round
 # it approved). The merge queue accepts it in place of the trigger's `pr_head_sha` (see `_trigger_head`).
 VERIFIED_HEAD_CTX = "pr_verified_head_sha"
+#: The PR head a run gate (approval, approval_when, human_gate, tier) was approved for (#620): ``pr_merge`` merges
+#: exactly this head (or the update-branch commit made from it), so a push between approval and merge never lands.
+APPROVED_HEAD_CTX = "pr_approved_head_sha"
 #: Heads this run's own ``update-branch`` calls created, as ``old>new`` edges (comma-separated): a retry gate reuses
 #: an approval across a head that differs only by these mechanical merges (#745).
 UPDATE_BRANCH_EDGES_CTX = "pr_update_branch_edges"
@@ -136,6 +146,28 @@ def record_update_branch(ctx: dict, old_head: str, new_head: str) -> None:
     if edge not in edges:
         edges.append(edge)
     ctx[UPDATE_BRANCH_EDGES_CTX] = ",".join(edges)
+
+
+def approved_head(ctx: dict | None, pr_number: int | str) -> str:
+    """The approved head of ``pr_number`` from the run context ("" if none or bound to another PR)."""
+    ctx = ctx or {}
+    requested = str(ctx.get("pr_number") or "").strip()
+    if requested and requested != str(pr_number):
+        return ""
+    return str(ctx.get(APPROVED_HEAD_CTX) or "").strip()
+
+
+def _approval_stale_failure(pr_number: int, expected: str, actual: str) -> dict:
+    """The approval's head is no longer the PR's head: an ``outcome``, never a silent merge of the new head (#620)."""
+    return failed(
+        t(
+            "steps.pr_merge.approval_stale",
+            pr_number=pr_number,
+            expected=expected[:12],
+            head=(actual or "?")[:12],
+        ),
+        FailureKind.OUTCOME,
+    )
 
 
 def update_branch_edges(raw: object) -> list[tuple[str, str]]:
@@ -412,6 +444,7 @@ def _wait_before_merge(
     known_pr: PullRequest | None = None,
     reader: _RequiredChecksReader | None = None,
     timeout_s: int | None = None,
+    expected_head: str = "",
 ) -> tuple[dict | None, PullRequest | None]:
     """Wait (until ``deadline`` on the monotonic clock) until the head being merged has no blocker.
 
@@ -442,6 +475,8 @@ def _wait_before_merge(
                 continue
         if pr.merged:
             return None, pr
+        if expected_head and pr.head_sha and pr.head_sha != expected_head:
+            return _approval_stale_failure(pr_number, expected_head, pr.head_sha), pr
         if conflicts_with_base(pr):
             return _conflict(repo, pr_number, t("steps.pr_merge.conflict_with_base")), pr
         try:
@@ -493,8 +528,10 @@ class _BranchUpdate:
         deadline: float | None = None,
         reader: _RequiredChecksReader | None = None,
         ctx: dict | None = None,
+        bound_head: str = "",
     ) -> None:
         self.provider, self.repo, self.pr_number = provider, repo, pr_number
+        self.bound_head = bound_head
         self.checks_timeout_s = checks_timeout_s
         self._ctx = ctx
         # The one checks deadline of the step (computed by the caller before any wait): every update
@@ -512,6 +549,8 @@ class _BranchUpdate:
     def run(self) -> str:
         """Update while the PR is behind (at most ``_UPDATE_MAX_ROUNDS`` times); returns :attr:`head`."""
         pr = self.provider.get_pr(self.repo, self.pr_number)
+        if self.bound_head and pr.head_sha and pr.head_sha != self.bound_head:
+            raise _UpdateBranchError(_approval_stale_failure(self.pr_number, self.bound_head, pr.head_sha))
         for _ in range(_UPDATE_MAX_ROUNDS):
             self._ensure_own_head(pr)
             if conflicts_with_base(pr):
@@ -520,7 +559,8 @@ class _BranchUpdate:
                 )
             if not self._behind(pr):
                 return self.head
-            behind = self._wait_for_checks(self._update(pr.head_sha))
+            old_sha = self.head or self.bound_head or pr.head_sha
+            behind = self._wait_for_checks(self._update(old_sha))
             if behind is None:
                 return self.head
             pr = behind
@@ -542,6 +582,12 @@ class _BranchUpdate:
             self.provider.update_branch(self.repo, self.pr_number, expected_head_sha=old_sha)
         except urllib.error.HTTPError as e:
             if e.code == _UPDATE_CONFLICT_STATUS:
+                try:
+                    current = self.provider.get_pr(self.repo, self.pr_number)
+                except _HOST_ERRORS:
+                    current = None
+                if current is not None and current.head_sha and current.head_sha != old_sha:
+                    raise _UpdateBranchError(_approval_stale_failure(self.pr_number, old_sha, current.head_sha)) from e
                 why = t("steps.pr_merge.update_rejected", status=e.code)
                 raise _UpdateBranchError(_conflict(self.repo, self.pr_number, why)) from e
             raise
@@ -648,6 +694,8 @@ class _BranchUpdate:
     def _ensure_own_head(self, pr: PullRequest) -> None:
         """A head other than the one update-branch created was pushed by someone else: never merge it."""
         if self.head and pr.head_sha != self.head:
+            if self.bound_head:
+                raise _UpdateBranchError(_approval_stale_failure(self.pr_number, self.head, pr.head_sha or "?"))
             raise _UpdateBranchError(
                 failed(
                     t(
@@ -669,11 +717,14 @@ def _update_branch_if_behind(
     deadline: float | None = None,
     reader: _RequiredChecksReader | None = None,
     ctx: dict | None = None,
+    bound_head: str = "",
 ) -> str:
     """Bring the PR branch up to the base if it is behind; returns the head to merge ("" = unchanged).
 
-    See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
-    return _BranchUpdate(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx).run()
+    ``bound_head``: the approved head; a different current head fails stale. When omitted, an approved head in
+    ``ctx`` binds the update. See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
+    bound = bound_head or approved_head(ctx, pr_number)
+    return _BranchUpdate(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx, bound).run()
 
 
 def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
@@ -699,7 +750,8 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
         return failed(t("steps.pr_merge.pr_merge_pr_number_cannot", raw=raw), FailureKind.UNKNOWN)
     pr_number = int(raw)
     emit = emit or (lambda _line: None)
-    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number))
+    approval_head = approved_head(ctx, pr_number)
+    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number), approval_head)
     res = _merge(merge, provider, repo, pr_number, step, method, queue_mode, ctx)
     if res.get("ok") and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED and step.get(DELETE_BRANCH_KEY, True):
         res["summary"] += _delete_work_branch(ctx, provider, repo, pr_number, emit)
@@ -809,7 +861,8 @@ def _merge_directly(
     :class:`_BranchUpdate` wait covers the created head; otherwise :func:`_wait_before_merge` polls here.
     A merge the host refuses because required checks are still in progress is retried within the same
     timeout instead of failing at once."""
-    sha: str | None = None
+    approval_head = approved_head(ctx, pr_number)
+    updated_head = ""
     note = ""
     checks_timeout = step.get(UPDATE_CHECKS_TIMEOUT_KEY)  # an int >= 0 (validated at spec load)
     checks_timeout_s = _UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout is None else int(checks_timeout)
@@ -820,9 +873,9 @@ def _merge_directly(
     if step.get("update_branch"):
         try:
             # merge only the head the update created (a later push by anyone else fails the step)
-            sha = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx) or None
-            if sha:
-                merge.accept_own_head(sha)
+            updated_head = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx)
+            if updated_head and updated_head != approval_head:
+                merge.accept_own_head(updated_head)
         except HostingNotSupported:
             note = t("steps.pr_merge.no_update_branch")
         except _UpdateBranchError as e:
@@ -832,15 +885,30 @@ def _merge_directly(
             return failed(f"pr_merge: update-branch failed (HTTP {e.status})", FailureKind.ENVIRONMENT)
         except urllib.error.HTTPError as e:
             return failed(f"pr_merge: update-branch failed (HTTP {e.code})", classify_http(e.code, e.headers))
-    if sha is None:
+    sha: str | None = updated_head or approval_head or None
+    if not updated_head:
         # No head was created (and waited on) by an update-branch: wait for the current head's checks here.
         wait_failure, last_pr = _wait_before_merge(
-            provider, repo, pr_number, deadline, merge._read, reader, checks_timeout_s
+            provider,
+            repo,
+            pr_number,
+            deadline,
+            merge._read,
+            reader,
+            checks_timeout_s,
+            expected_head=approval_head,
         )
         merge._read = last_pr  # the freshest read (None after a failed poll read): never enqueue a stale head
         if wait_failure is not None:
             return wait_failure
     while True:
+        if approval_head and sha:
+            try:
+                current = provider.get_pr(repo, pr_number)
+            except _HOST_ERRORS as e:
+                return _host_failure(e, pr_number)
+            if current.head_sha and current.head_sha != sha and not current.merged:
+                return _approval_stale_failure(pr_number, sha, current.head_sha)
         try:
             res = provider.merge_pr(repo, pr_number, method=method, sha=sha)
         except HostingRefused as e:
@@ -853,6 +921,12 @@ def _merge_directly(
             detail = ""
             with contextlib.suppress(Exception):  # body read is best-effort
                 detail = e.read().decode()[:300]
+            expected = sha or approval_head
+            if expected and e.code in (409, 422):
+                with contextlib.suppress(*_HOST_ERRORS):
+                    current = provider.get_pr(repo, pr_number)
+                    if current.head_sha and current.head_sha != expected and not current.merged:
+                        return _approval_stale_failure(pr_number, expected, current.head_sha)
             if _is_queue_refusal(e.code, detail):
                 if queue_mode == QUEUE_NEVER:
                     return failed(t("steps.pr_merge.queue_never_refused", pr_number=pr_number), FailureKind.ENVIRONMENT)
@@ -867,7 +941,14 @@ def _merge_directly(
                 # pending/missing waits out the rest of the deadline in `_wait_before_merge`.
                 _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline)
                 wait_failure, last_pr = _wait_before_merge(
-                    provider, repo, pr_number, deadline, None, reader, checks_timeout_s
+                    provider,
+                    repo,
+                    pr_number,
+                    deadline,
+                    None,
+                    reader,
+                    checks_timeout_s,
+                    expected_head=approval_head if sha == approval_head else "",
                 )
                 merge._read = last_pr
                 if wait_failure is not None:
@@ -970,7 +1051,7 @@ def _trigger_head(ctx: dict, pr_number: int) -> str:
     approving ``pr_review`` after its fix rounds) replaces it; a push by anyone else still does not."""
     if str(ctx.get("pr_number") or "").strip() != str(pr_number):
         return ""
-    return str(ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
+    return str(approved_head(ctx, pr_number) or ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
 
 
 def _host_failure(e: Exception, pr_number: int) -> dict:
@@ -992,9 +1073,19 @@ def _host_failure(e: Exception, pr_number: int) -> dict:
 class _QueueMerge:
     """The merge-queue path of one ``pr_merge`` step: detect the queue, then enqueue or report the queue's state."""
 
-    def __init__(self, provider: Provider, repo: str, pr_number: int, step: dict, emit: Emit, expected_head: str = ""):
+    def __init__(
+        self,
+        provider: Provider,
+        repo: str,
+        pr_number: int,
+        step: dict,
+        emit: Emit,
+        expected_head: str = "",
+        approved_head: str = "",
+    ):
         self.provider, self.repo, self.pr_number, self.step, self.emit = provider, repo, pr_number, step, emit
-        self.expected_head = expected_head  # the trigger's head ("" = the head the host reports now)
+        self.expected_head = expected_head  # the trigger's/approved head ("" = the head the host reports now)
+        self.approved_head = approved_head  # an approval binds the queue to exactly this head (#620)
         self._read: PullRequest | None = None  # the PR as `before_direct_merge` read it (unchanged since)
 
     def required(self) -> dict:
@@ -1117,6 +1208,8 @@ class _QueueMerge:
         if not pr.head_sha:
             return failed(t("steps.pr_merge.queue_no_head", pr_number=n), FailureKind.UNKNOWN)
         if self.expected_head and self.expected_head != pr.head_sha:
+            if self.approved_head:
+                return _approval_stale_failure(n, self.expected_head, pr.head_sha)
             return failed(
                 t(
                     "steps.pr_merge.queue_head_moved",

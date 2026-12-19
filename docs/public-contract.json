@@ -912,6 +912,7 @@
   "variable/log": {},
   "variable/loop": {},
   "variable/note": {},
+  "variable/pr_approved_head_sha": {},
   "variable/pr_body": {},
   "variable/pr_head_ref": {},
   "variable/pr_head_sha": {},
