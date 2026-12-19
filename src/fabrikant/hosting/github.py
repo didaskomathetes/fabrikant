@@ -232,7 +232,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
         __typename
         ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
         ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
-      }} }} }} }} }}
+      }} }} }} }} }} }}
     }}
   }}
 }}

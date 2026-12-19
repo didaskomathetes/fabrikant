@@ -37,7 +37,8 @@ merges (the merge call's `sha`):
   wait and a 405 retry wait share it too); then it fails (`transient`) and the next run tries.
 - Conflict (HTTP 422 or `mergeable: false`): `outcome` with a message including the PR — a human resolves it, there
   is no automatic routing.
-- Cancellation: the engine gives steps no cancel signal, so the wait cannot be cancelled; the timeouts above bound it.
+- Cancellation (ADR 0098): every wait below is cancel-aware through :func:`~fabrikant.cancellation.wait`; a cancel
+  request ends the step at once as `canceled` and the merge API is never called after it was recorded.
 
 Trade-off: the update merge commit is **not** linted/tested again locally; the host merges it only once its required
 checks pass (the base's branch protection remains the gate).
@@ -93,7 +94,7 @@ import urllib.error
 from collections.abc import Callable
 from pathlib import Path
 
-from .. import gitops
+from .. import cancellation, gitops
 from ..context import _substitute
 from ..failures import ConfigError, Failure, GitError, classify_http, failed
 from ..gitauth import origin_url
@@ -261,12 +262,14 @@ def _conflict(repo: str, pr_number: int, why: str) -> dict:
     )
 
 
-def wait_for_updated_pr(provider: Provider, repo: str, pr_number: int, old_sha: str) -> PullRequest | None:
+def wait_for_updated_pr(
+    provider: Provider, repo: str, pr_number: int, old_sha: str, *, ctx: dict | None = None
+) -> PullRequest | None:
     """Polls the PR after ``update-branch`` (GitHub moves the branch asynchronously) until the host reports a head
     other than ``old_sha`` with computed mergeability; returns that PR, or ``None`` after ``_UPDATE_WAIT_TIMEOUT_S``.
 
     A failed read is retried with backoff inside the wait; when the timeout runs out the caller fails
-    ``transient``."""
+    ``transient``. The wait is cancel-aware (raises :class:`~fabrikant.cancellation.RunCanceled`)."""
     deadline = time.monotonic() + _UPDATE_WAIT_TIMEOUT_S
     backoff = _HostErrorBackoff()
     while True:
@@ -275,14 +278,14 @@ def wait_for_updated_pr(provider: Provider, repo: str, pr_number: int, old_sha: 
         except _HOST_ERRORS:
             if time.monotonic() >= deadline:
                 return None
-            _sleep_until(backoff.next(), deadline)
+            _sleep_until(backoff.next(), deadline, ctx)
             continue
         backoff.reset()
         if pr.head_sha and pr.head_sha != old_sha and pr.mergeable is not None:
             return pr
         if time.monotonic() >= deadline:
             return None
-        _sleep_until(_UPDATE_POLL_INTERVAL_S, deadline)
+        _sleep_until(_UPDATE_POLL_INTERVAL_S, deadline, ctx)
 
 
 def _checks_pending(pr: PullRequest) -> bool:
@@ -320,15 +323,19 @@ class _HostErrorBackoff:
         return delay
 
 
-def _sleep_until(delay: float, deadline: float | None) -> None:
-    """Sleep ``delay`` seconds, never past ``deadline`` (monotonic clock); no sleep once the deadline passed."""
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        delay = min(delay, remaining)
-    if delay > 0:
-        time.sleep(delay)
+def _sleep_until(delay: float, deadline: float | None, ctx: dict | None = None) -> None:
+    """Cancel-aware sleep ``delay`` seconds, never past ``deadline`` (monotonic clock); no sleep once the deadline passed."""
+    project = str(ctx.get("project") or "") if ctx else ""
+    run_id = str(ctx.get("run_id") or "") if ctx else ""
+    cancellation.wait(delay, project=project or None, run_id=run_id or None, deadline=deadline)
+
+
+def _ensure_not_canceled(ctx: dict | None) -> None:
+    """Fresh cancel check immediately before a host side effect (merge/enqueue): cancel wins."""
+    project = str(ctx.get("project") or "") if ctx else ""
+    run_id = str(ctx.get("run_id") or "") if ctx else ""
+    if project and run_id:
+        cancellation.wait(0, project=project, run_id=run_id)
 
 
 def _wait_timeout_failure(pr_number: int, timeout_s: int | None, blocker: str) -> dict:
@@ -345,7 +352,12 @@ def _wait_timeout_failure(pr_number: int, timeout_s: int | None, blocker: str) -
 
 
 def _host_error_failure(
-    e: Exception, pr_number: int, timeout_s: int | None, deadline: float, backoff: _HostErrorBackoff
+    e: Exception,
+    pr_number: int,
+    timeout_s: int | None,
+    deadline: float,
+    backoff: _HostErrorBackoff,
+    ctx: dict | None = None,
 ) -> dict | None:
     """Wait (backoff) after a host error during a wait; once the deadline passed return a ``transient`` failure."""
     if time.monotonic() >= deadline:
@@ -358,7 +370,7 @@ def _host_error_failure(
             ),
             FailureKind.TRANSIENT,
         )
-    _sleep_until(backoff.next(), deadline)
+    _sleep_until(backoff.next(), deadline, ctx)
     return None
 
 
@@ -449,6 +461,7 @@ def _wait_before_merge(
     reader: _RequiredChecksReader | None = None,
     timeout_s: int | None = None,
     expected_head: str = "",
+    ctx: dict | None = None,
 ) -> tuple[dict | None, PullRequest | None]:
     """Wait (until ``deadline`` on the monotonic clock) until the head being merged has no blocker.
 
@@ -473,7 +486,7 @@ def _wait_before_merge(
             try:
                 pr = provider.get_pr(repo, pr_number)
             except _HOST_ERRORS as e:
-                failure = _host_error_failure(e, pr_number, timeout_s, deadline, backoff)
+                failure = _host_error_failure(e, pr_number, timeout_s, deadline, backoff, ctx)
                 if failure is not None:
                     return failure, None
                 continue
@@ -486,7 +499,7 @@ def _wait_before_merge(
         try:
             checks = _checks_for_head(reader.read(), pr.head_sha)
         except _HOST_ERRORS as e:
-            failure = _host_error_failure(e, pr_number, timeout_s, deadline, backoff)
+            failure = _host_error_failure(e, pr_number, timeout_s, deadline, backoff, ctx)
             if failure is not None:
                 return failure, pr
             pr = None
@@ -513,7 +526,7 @@ def _wait_before_merge(
             return None, pr
         if time.monotonic() >= deadline:
             return _wait_timeout_failure(pr_number, timeout_s, blocker), pr
-        _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline)
+        _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline, ctx)
         pr = None
 
 
@@ -595,7 +608,7 @@ class _BranchUpdate:
                 why = t("steps.pr_merge.update_rejected", status=e.code)
                 raise _UpdateBranchError(_conflict(self.repo, self.pr_number, why)) from e
             raise
-        pr = wait_for_updated_pr(self.provider, self.repo, self.pr_number, old_sha)
+        pr = wait_for_updated_pr(self.provider, self.repo, self.pr_number, old_sha, ctx=self._ctx)
         if pr is None:
             raise _UpdateBranchError(
                 failed(
@@ -687,13 +700,13 @@ class _BranchUpdate:
                 return None
             if time.monotonic() >= deadline:
                 raise _UpdateBranchError(_wait_timeout_failure(self.pr_number, self.checks_timeout_s, blocker))
-            _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline)
+            _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline, self._ctx)
             current = None
 
     def _host_error(self, e: Exception, backoff: _HostErrorBackoff) -> dict | None:
         """Retry after a host error inside the update wait; ``transient`` once the deadline passed."""
         assert self._deadline is not None
-        return _host_error_failure(e, self.pr_number, self.checks_timeout_s, self._deadline, backoff)
+        return _host_error_failure(e, self.pr_number, self.checks_timeout_s, self._deadline, backoff, self._ctx)
 
     def _ensure_own_head(self, pr: PullRequest) -> None:
         """A head other than the one update-branch created was pushed by someone else: never merge it."""
@@ -755,7 +768,7 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
     pr_number = int(raw)
     emit = emit or (lambda _line: None)
     approval_head = approved_head(ctx, pr_number)
-    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number), approval_head)
+    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number), approval_head, ctx=ctx)
     res = _merge(merge, provider, repo, pr_number, step, method, queue_mode, ctx)
     if res.get("ok") and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED and step.get(DELETE_BRANCH_KEY, True):
         res["summary"] += _delete_work_branch(ctx, provider, repo, pr_number, emit)
@@ -901,11 +914,13 @@ def _merge_directly(
             reader,
             checks_timeout_s,
             expected_head=approval_head,
+            ctx=ctx,
         )
         merge._read = last_pr  # the freshest read (None after a failed poll read): never enqueue a stale head
         if wait_failure is not None:
             return wait_failure
     while True:
+        _ensure_not_canceled(ctx)
         if approval_head and sha:
             try:
                 current = provider.get_pr(repo, pr_number)
@@ -943,7 +958,7 @@ def _merge_directly(
                 # Inside the timeout: re-read the PR and its required checks before retrying — a check
                 # that turned red fails here at once, green (or unreadable) retries the merge, still
                 # pending/missing waits out the rest of the deadline in `_wait_before_merge`.
-                _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline)
+                _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline, ctx)
                 wait_failure, last_pr = _wait_before_merge(
                     provider,
                     repo,
@@ -953,6 +968,7 @@ def _merge_directly(
                     reader,
                     checks_timeout_s,
                     expected_head=approval_head if sha == approval_head else "",
+                    ctx=ctx,
                 )
                 merge._read = last_pr
                 if wait_failure is not None:
@@ -1086,10 +1102,12 @@ class _QueueMerge:
         emit: Emit,
         expected_head: str = "",
         approved_head: str = "",
+        ctx: dict | None = None,
     ):
         self.provider, self.repo, self.pr_number, self.step, self.emit = provider, repo, pr_number, step, emit
-        self.expected_head = expected_head  # the trigger's/approved head ("" = the head the host reports now)
+        self.expected_head = expected_head  # the trigger's head ("" = the head the host reports now)
         self.approved_head = approved_head  # an approval binds the queue to exactly this head (#620)
+        self._ctx = ctx
         self._read: PullRequest | None = None  # the PR as `before_direct_merge` read it (unchanged since)
 
     def required(self) -> dict:
@@ -1216,6 +1234,7 @@ class _QueueMerge:
             return failed(t("steps.pr_merge.queue_no_head", pr_number=n), FailureKind.UNKNOWN)
         if (failure := self._head_moved_failure(pr.head_sha)) is not None:
             return failure
+        _ensure_not_canceled(self._ctx)
         try:
             entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
         except EnqueueRejected as e:
