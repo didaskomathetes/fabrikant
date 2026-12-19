@@ -120,6 +120,16 @@ def test_optional_values(needs_helm):
         ("env.FABRIKANT_AUTH=none", "set by the chart"),
         ("image.digest=latest", "image/digest"),
         ("dispatcher.enabled=true,env.FABRIKANT_EXECUTION=inprocess", "set by the chart"),
+        # The keys reference `existingSecret`: without one they would be silently dropped and the
+        # run Job pods would fail at run time — the render fails instead.
+        ("dispatcher.enabled=true,dispatcher.runJobSecretKeys={FABRIKANT_SECRET_KEY}", "requires existingSecret"),
+        # Each key becomes a pod env name: it must be a valid env name, and the database URL is
+        # reserved for the chart's own reference (a duplicate env name would silently win).
+        ("dispatcher.enabled=true,existingSecret=ops,dispatcher.runJobSecretKeys={my.key}", "runJobSecretKeys"),
+        (
+            "dispatcher.enabled=true,existingSecret=ops,dispatcher.runJobSecretKeys={FABRIKANT_DB_URL}",
+            "runJobSecretKeys",
+        ),
     ],
 )
 def test_unsafe_or_incomplete_values_are_rejected(needs_helm, setting: str, message: str):
@@ -552,6 +562,42 @@ def test_run_job_secret_env_references_the_external_database(needs_helm):
     assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "dburl"}}
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
         {"name": "FABRIKANT_DB_URL", "secret": "db", "key": "dburl"}
+    ]
+
+
+def test_run_job_secret_keys_carry_the_existing_secret_keys(needs_helm):
+    """`dispatcher.runJobSecretKeys`: the keys of `existingSecret` the run Job pods also carry — the runs
+    execute agent steps that resolve their LLM connections from the store (Fernet-encrypted with
+    `FABRIKANT_SECRET_KEY`) and host steps that resolve the GitHub tokens from the env file
+    `FABRIKANT_ENV_FILE` names. Each key becomes a pod `secretKeyRef` under its own name (never a Secret
+    value, never an RBAC Secret rule); the chart creates no Secret for them."""
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true,existingSecret=ops-secrets,dispatcher.runJobSecretKeys={FABRIKANT_SECRET_KEY}",
+    )
+    assert {o["metadata"]["name"] for o in objects if o["kind"] == "Secret"} == {"fabrikant-postgresql"}
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"},
+        {"name": "FABRIKANT_SECRET_KEY", "secret": "ops-secrets", "key": "FABRIKANT_SECRET_KEY"},
+    ]
+    # The server keeps the full secret via envFrom; the run Job pods only the listed keys.
+    _, server_container, _ = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    assert server_container["envFrom"] == [{"secretRef": {"name": "ops-secrets"}}]
+
+
+def test_run_job_secret_keys_default_empty(needs_helm):
+    """The default is empty: the run Job pods carry only the database URL. An `existingSecret` without
+    `dispatcher.runJobSecretKeys` (and a 0.3.x values file without the section) changes nothing."""
+    objects = _render_all("--set", "dispatcher.enabled=true,existingSecret=ops-secrets")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
+    ]
+    objects = _render_all("--set", "dispatcher.enabled=true,dispatcher.runJobSecretKeys=null")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
     ]
 
 
