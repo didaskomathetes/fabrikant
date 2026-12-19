@@ -58,6 +58,15 @@ def test_relative_prompt_prefers_data_dir_over_package(tmp_path, monkeypatch):
     assert spec_sources.resolve_relative("prompts/relay/session.prompt.md", None) == mine
 
 
+def test_dockerfile_build_stage_copies_hatch_hook_and_scripts():
+    dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(encoding="utf-8")
+    build_stage = dockerfile.split("\nFROM ", 2)[1]
+    assert "COPY hatch_build.py ./" in build_stage
+    assert "COPY scripts ./scripts" in build_stage
+    assert build_stage.index("COPY hatch_build.py ./") < build_stage.index("python -m build --wheel")
+    assert build_stage.index("COPY scripts ./scripts") < build_stage.index("python -m build --wheel")
+
+
 def test_cwd_with_fabrikant_env_is_the_home(tmp_path):
     work = tmp_path / "work"
     work.mkdir()

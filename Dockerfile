@@ -12,6 +12,8 @@ WORKDIR /src
 RUN pip install --no-cache-dir build
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY hatch_build.py ./
+COPY scripts ./scripts
 RUN python -m build --wheel --outdir /dist
 
 FROM python:${PYTHON_VERSION}-slim

@@ -52,7 +52,7 @@ def main() -> None:
     except ValueError as exc:
         sys.exit(str(exc))
     for name in sorted(names):
-        script = config.SCRIPTS_DIR / name
+        script = config.shipped_scripts_dir() / name
         if not script.is_file():
             sys.exit(f"{name}: referenced by a bundled template but not installed ({script})")
         runner = RUNNERS.get(script.suffix)
