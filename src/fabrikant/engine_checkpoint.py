@@ -12,14 +12,16 @@ avoid a circular import) and otherwise only explicit parameters.
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import subprocess
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from . import agent_state, checkpoint, config, pauseartifacts, pushtarget, retry_chains, runartifacts
+from . import agent_state, checkpoint, config, gitops, pauseartifacts, pushtarget, retry_chains, runartifacts
 from .decisions.model import DecisionRequest
 from .decisions.runlink import run_vars
+from .failures import GitError
 from .gitops import run_worktree_path
 from .i18n import t as _t
 from .pushpolicy import PushPolicy
@@ -400,14 +402,20 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     record = rn.record
     errors: dict[str, str] = {}
     try:
+        pause_saved = False
         if paused:
-            _eng()._save_pause_artifacts(rn)
+            pause_saved = _eng()._save_pause_artifacts(rn)
         if not rn.worktree:
             errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
         else:
             errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
             if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
                 errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+        if paused and pause_saved and _owns_workspace(rn) and rn.worktree and rn.base is not None:
+            # Free the run's local branch while the worktree stays (issue #709): another run on the same PR branch
+            # can then check it out; the pause workspace stored above keeps the branch name for the resume.
+            with contextlib.suppress(OSError, subprocess.SubprocessError, GitError):
+                gitops.release_worktree_branch(rn.base)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.
         # Also on pause (protected via `needs_approval`) and on exceptions — otherwise the

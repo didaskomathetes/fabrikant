@@ -132,7 +132,11 @@ that margin if you lower the grace period.
 Each run works in its own git worktree (`<WORKTREES_DIR>/<project>/<run_id>`; `FABRIKANT_WORKTREES`, default
 `~/.local/state/fabrikant/worktrees/<installation>` — deliberately outside the checkout so IDEs don't index the
 run checkouts, ADR 0047 addendum), which is cleaned up at the end (or on reject, and after a crash on the next
-server start); a run in `needs_approval` keeps it for the resume. `max_parallel` (project spec, default 3) limits
+server start); a run in `needs_approval` keeps it for the resume, but detaches its local branch (HEAD at the same
+commit, including uncommitted changes) so another run can check out, commit and push that branch. Resuming
+re-attaches the branch when it is free again; if another worktree still holds it, the resume stays detached at the
+saved commit and a later merge step still sees the moved PR head ([ADR 0106](adr/0106-paused-run-releases-branch.md)).
+`max_parallel` (project spec, default 3) limits
 concurrent runs per project; specs without `repo:` run without isolation in `root` and are therefore fixed at
 `max_parallel: 1`. Trigger runs over the limit are dropped, manual/chat runs and approved resumes are queued
 (ADR 0015) and wait for a free slot. `worktree: false` loops (ADR 0020) don't occupy a slot. At most one active
