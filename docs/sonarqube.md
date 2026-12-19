@@ -104,8 +104,10 @@ If the project ships its own scan script (own `sonar-project.properties`, linter
 
 `bash scripts/sonar-scan.sh --pr <n> [--post] [--base main]` runs the **native PR analysis** (community branch
 plugin) of the current workdir (PR head): the scan uploads under the main project key with `sonar.pullrequest.*`,
-the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
-HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
+the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` stamped for the
+current worktree tree (`SONAR_COVERAGE_TREE`, or a stamp file via `SONAR_COVERAGE_STAMP`) is reused in any scan
+mode; a stale or absent stamp runs the tests (a producer step writes the stamp with `sonar-scan.sh --tree-hash`).
+Standalone PR scans without a stamp still reuse a `coverage.xml` newer than the HEAD commit. Instead of the gate, `scripts/sonar-pr-report.py`
 writes a deterministic Markdown report to stdout: the PR's open findings **on the diff** — total, per severity,
 the most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser
 (the base of every link in the report is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS

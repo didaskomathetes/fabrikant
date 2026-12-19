@@ -1,0 +1,30 @@
+# Coverage as a step artifact: the test step emits coverage.xml and a tree stamp, the quality step
+# consumes both so sonar-scan.sh reuses the report when the tree is unchanged (no second test run).
+name: coverage-check
+root: .
+loops:
+  quality:
+    description: "Test coverage handed from the test step to the Sonar scan"
+    steps:
+      - name: test
+        type: shell
+        sandboxed: true
+        cmd: >-
+          uv run pytest --cov=src --cov-report=xml:coverage.xml &&
+          SONAR_COVERAGE_STAMP=.fabrikant/coverage.tree bash scripts/sonar-scan.sh --tree-hash
+        artifacts:
+          - {kind: coverage, path: coverage.xml}
+          - {kind: coverage-tree, path: .fabrikant/coverage.tree}
+      - name: ship
+        type: git
+        commit:
+          add: [":/"]
+          message: "test: coverage report"
+      - name: quality
+        type: shell
+        inputs:
+          - {kind: coverage, path: coverage.xml}
+          - {kind: coverage-tree, path: .fabrikant/coverage.tree}
+        env:
+          SONAR_COVERAGE_STAMP: .fabrikant/coverage.tree
+        cmd: bash scripts/sonar-scan.sh
