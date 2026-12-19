@@ -25,6 +25,7 @@ from fabrikant.hosting import (
     get_provider,
     spec_context,
 )
+from fabrikant.hosting import github as github_mod
 from fabrikant.hosting import gitlab as gitlab_mod
 from fabrikant.hosting import registry as registry_mod
 
@@ -1834,3 +1835,48 @@ class TestGitHubRequiredSignals:
             protection={"required_conversation_resolution": {"enabled": False}},
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+
+
+class TestGitHubQueryConstants:
+    """Every module-level GraphQL document must be a balanced document (#815).
+
+    An unbalanced document is rejected by the host with a parse error; since the
+    pr_merge wait treats a failed checks read as a host error, one bad constant
+    fails every merge wait until the deadline. The brace scan is dependency-free
+    and catches exactly this bug class — the required-checks query shipped
+    unbalanced from introduction and only broke at runtime. Documents are found
+    by their content (query/mutation/subscription or a bare selection set), not
+    by a name suffix, so a constant named like anything else is still scanned."""
+
+    _GRAPHQL_STARTS = ("query", "mutation", "subscription")
+
+    @staticmethod
+    def _module_graphql_documents(module) -> dict[str, str]:
+        """Every module-level string assignment that looks like a GraphQL document."""
+        documents: dict[str, str] = {}
+        for name in sorted(vars(module)):
+            value = getattr(module, name)
+            if not isinstance(value, str):
+                continue
+            stripped = value.lstrip()
+            if stripped.startswith(TestGitHubQueryConstants._GRAPHQL_STARTS) or stripped.startswith("{"):
+                documents[name] = value
+        return documents
+
+    def test_query_constants_have_balanced_braces(self):
+        documents = self._module_graphql_documents(github_mod)
+        assert "_REQUIRED_CHECKS_QUERY" in documents, "the scan lost its target — no required-checks query found"
+        for name, document in documents.items():
+            depth = 0
+            for char in document:
+                if char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    assert depth >= 0, f"{name}: a closing brace appears before its opener"
+            assert depth == 0, f"{name}: unbalanced braces — the host rejects the document with a parse error"
+
+    def test_scan_finds_every_document_including_mutations(self):
+        documents = self._module_graphql_documents(github_mod)
+        assert "_ENQUEUE_MUTATION" in documents, "the enqueue mutation must be scanned too"
+        assert len(documents) >= 5, f"expected all GraphQL constants of the module, found {sorted(documents)}"

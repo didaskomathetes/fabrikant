@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from . import runartifacts
+from .config import HARNESS_DIR, HARNESS_PRIVATE_DIR
 from .i18n import t
 
 ARTIFACTS_KEY = "artifacts"
@@ -142,11 +143,14 @@ def _top_and_relative(workdir: str, paths: Iterable[str]) -> tuple[str, list[str
 
 
 def tree_hash(workdir: str, exclude_paths: Iterable[str] = ()) -> str:
-    """Git tree hash of the workdir's current state (tracked + untracked, minus ignored and artifacts).
+    """Git tree hash of the workdir's current state (tracked + untracked, minus ignored, artifacts and harness).
 
-    Uses a temporary index, so the worktree's index and HEAD stay untouched. A commit made between two
-    steps with no content change keeps the same hash; a code change changes it."""
+    The harness exchange/private directories (``config.HARNESS_DIR``, ``config.HARNESS_PRIVATE_DIR``) carry
+    per-step state and sandbox exchange files; they never belong to the scanned worktree. Uses a temporary
+    index, so the worktree's index and HEAD stay untouched. A commit made between two steps with no content
+    change keeps the same hash; a code change changes it."""
     top, excluded = _top_and_relative(workdir, exclude_paths)
+    excluded = [*excluded, HARNESS_DIR, HARNESS_PRIVATE_DIR]
     with tempfile.TemporaryDirectory(prefix="fabrikant-tree-") as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         _git(top, "read-tree", "HEAD", env=env)
@@ -272,8 +276,6 @@ def load_inputs(project: str, run_id: str, workdir: str, entries: list[StepArtif
 
 def _harness_root(workdir: str) -> Path:
     """The harness directory at the worktree root (carried through the sandbox exchange)."""
-    from .config import HARNESS_DIR
-
     top, _ = _top_and_relative(workdir, [])
     return Path(top) / HARNESS_DIR
 
@@ -309,8 +311,6 @@ def sandbox_command(
 
     Outputs are copied in an EXIT trap, preserving the command's exit code even when it fails. The
     staged files travel back inside the harness directory (the exchange carries it regardless of ignores)."""
-    from .config import HARNESS_DIR
-
     rel = f"{HARNESS_DIR}/step-exchange/{token}"
     setup = []
     for staged, path in input_pairs:

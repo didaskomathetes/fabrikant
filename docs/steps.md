@@ -59,20 +59,39 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 ## Step artifacts (`artifacts:` / `inputs:`)
 
-A shell step can hand files to later steps of the same run through the run-artifacts port (ADR 0082):
+A shell step can hand files to later steps of the same run through the run-artifacts port (ADR 0082).
+The coverage example: `test` emits `coverage.xml` plus a tree stamp, `ship` commits the unchanged tree,
+and `quality` receives both before `sonar-scan.sh` reuses the report instead of running the tests again:
 
 ```yaml
-- name: test
-  type: shell
-  sandboxed: true
-  cmd: uv run pytest --cov --cov-report=xml
-  artifacts:
-    - {kind: coverage, path: coverage.xml}
-- name: quality
-  type: shell
-  cmd: scripts/sonar-scan.sh
-  inputs:
-    - {kind: coverage, path: coverage.xml}
+name: coverage-check
+root: .
+loops:
+  quality:
+    description: "Test coverage handed from the test step to the Sonar scan"
+    steps:
+      - name: test
+        type: shell
+        sandboxed: true
+        cmd: >-
+          uv run pytest --cov=src --cov-report=xml:coverage.xml &&
+          SONAR_COVERAGE_STAMP=.fabrikant/coverage.tree bash scripts/sonar-scan.sh --tree-hash
+        artifacts:
+          - {kind: coverage, path: coverage.xml}
+          - {kind: coverage-tree, path: .fabrikant/coverage.tree}
+      - name: ship
+        type: git
+        commit:
+          add: [":/"]
+          message: "test: coverage report"
+      - name: quality
+        type: shell
+        inputs:
+          - {kind: coverage, path: coverage.xml}
+          - {kind: coverage-tree, path: .fabrikant/coverage.tree}
+        env:
+          SONAR_COVERAGE_STAMP: .fabrikant/coverage.tree
+        cmd: bash scripts/sonar-scan.sh
 ```
 
 - `artifacts: [{kind, path}]` — after a successful step each listed file is stored under its free `kind`
@@ -87,6 +106,13 @@ A shell step can hand files to later steps of the same run through the run-artif
   step workdir, same containment rules as `artifacts`) **only if** its stored tree hash equals the current
   worktree tree hash. Otherwise the file is left absent and the run log says why (never stale data).
   Committing the unchanged tree between steps keeps the hash; a code change invalidates it.
+- **Consumers of the coverage artifact:** `sonar-scan.sh` reuses `coverage.xml` when the report is stamped
+  for the current worktree tree via `SONAR_COVERAGE_TREE` (hash in the environment) or
+  `SONAR_COVERAGE_STAMP` (path to a file holding the hash). `sonar-scan.sh --tree-hash` prints the hash and,
+  when `SONAR_COVERAGE_STAMP` is set, writes it to that file (creating parent directories). An absent or
+  stale stamp runs the tests instead; the same script also writes the current tree hash back to
+  `SONAR_COVERAGE_STAMP` after a successful test run. A full runnable spec lives in
+  `src/fabrikant/examples/coverage-artifacts.fabrikant.yaml`.
 
 ## Step images (`image:`)
 

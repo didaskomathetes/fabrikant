@@ -183,7 +183,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
   repository(owner: $owner, name: $name) {{
     pullRequest(number: $number) {{
       merged
-      mergeQueueEntry {{ state position }}
+      mergeQueueEntry {{ state position headCommit {{ oid }} }}
       timelineItems(last: {_TIMELINE_WINDOW}, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT,
                                                PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {{
         nodes {{ __typename ... on RemovedFromMergeQueueEvent {{ reason }} }}
@@ -210,7 +210,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 _ENQUEUE_MUTATION = """
 mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
-    mergeQueueEntry { state position }
+    mergeQueueEntry { state position headCommit { oid } }
   }
 }
 """
@@ -232,7 +232,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
         __typename
         ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
         ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
-      }} }} }} }} }}
+      }} }} }} }} }} }}
     }}
   }}
 }}
@@ -380,7 +380,13 @@ def _entry_from(raw: Any) -> MergeQueueEntry | None:
     if not isinstance(raw, dict) or not raw.get("state"):
         return None
     position = raw.get("position")
-    return MergeQueueEntry(state=str(raw["state"]), position=position if type(position) is int else None)
+    commit = raw.get("headCommit")
+    head_sha = str(commit.get("oid") or "") if isinstance(commit, dict) else ""
+    return MergeQueueEntry(
+        state=str(raw["state"]),
+        position=position if type(position) is int else None,
+        head_sha=head_sha,
+    )
 
 
 def _merge_queue_from(raw: Any) -> MergeQueue | None:
