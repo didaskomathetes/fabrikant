@@ -17,7 +17,7 @@ kept on `helm uninstall`; delete them yourself to drop the data.
 {{- else }}
 Database: the external PostgreSQL from Secret {{ .Values.database.existingSecret }} (certificate verified).
 {{- end }}
-{{- if .Values.dispatcher.enabled }}
+{{- if (.Values.dispatcher).enabled }}
 Dispatcher: deploy/{{ include "fabrikant.fullname" . }}-dispatcher claims queued runs and starts them (the server
 only enqueues them). It has no Service and no inbound traffic; its Role in this namespace lets it create, watch and
 delete the run Jobs and read pods, nothing else (#653).
@@ -28,9 +28,9 @@ the run Job account — bind it in the step namespace below.
 {{- end }}
 {{ if .Values.sandbox.kubernetes.enabled }}
 Agents and sandboxed shell steps run in pods in namespace {{ .Values.sandbox.kubernetes.namespace }}. Install the step
-namespace chart there and bind the account that creates the pods in the run Jobs ({{ ternary (printf "the run Job account %s" (include "fabrikant.runJobServiceAccountName" .)) "this server" .Values.dispatcher.enabled }}):
-  --set 'executor.serviceAccounts[0].name={{ ternary (include "fabrikant.runJobServiceAccountName" .) (include "fabrikant.serviceAccountName" .) .Values.dispatcher.enabled }}' --set 'executor.serviceAccounts[0].namespace={{ .Release.Namespace }}'
-{{- if .Values.dispatcher.enabled }}
+namespace chart there and bind the account that creates the pods in the run Jobs ({{ ternary (printf "the run Job account %s" (include "fabrikant.runJobServiceAccountName" .)) "this server" (default false (.Values.dispatcher).enabled) }}):
+  --set 'executor.serviceAccounts[0].name={{ ternary (include "fabrikant.runJobServiceAccountName" .) (include "fabrikant.serviceAccountName" .) (default false (.Values.dispatcher).enabled) }}' --set 'executor.serviceAccounts[0].namespace={{ .Release.Namespace }}'
+{{- if (.Values.dispatcher).enabled }}
 Other shell steps still run inside the dispatcher pod; the checks still run inside the server pod.
 {{- else }}
 Other shell steps and checks still run inside the server pod.
