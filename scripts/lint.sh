@@ -2,10 +2,15 @@
 # Static checks of the factory — one source for CI (.github/workflows/fabrikant-ci.yml), the lint gate of
 # develop/refactor (`lint_cmd` in projects/fabrikant.fabrikant.yaml) and the Sonar reports (scripts/sonar-scan.sh).
 #
-#   bash scripts/lint.sh                 Gate: ruff check + ruff format --check + pyright + bandit (medium and up) +
+#   bash scripts/lint.sh [--project DIR] [--reports DIR [--strict]]
+#                                        Gate: ruff check + ruff format --check + pyright + bandit (medium and up) +
 #                                        generated docs up to date.
 #                                        Runs all checks, exit 1 if any is red.
-#   bash scripts/lint.sh --reports DIR   Sonar reports to DIR (findings are not an error, exit 0):
+#                                        --project DIR (or LINT_PROJECT_DIR) selects the project to lint;
+#                                        default: the script's own checkout. All paths and report dirs
+#                                        are resolved against that project, so a trusted lint.sh can
+#                                        lint a writable PR checkout from a read-only helper mount.
+#   bash scripts/lint.sh [--project DIR] --reports DIR   Sonar reports to DIR (findings are not an error, exit 0):
 #                                          ruff.json            → sonar.python.ruff.reportPaths
 #                                          bandit.json          → sonar.python.bandit.reportPaths
 #                                          external-issues.json → sonar.externalIssuesReportPaths
@@ -24,22 +29,39 @@ set -euo pipefail
 EX_FINDINGS=1
 EX_CONFIG=78
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+log() { echo "[lint] $*"; }
+
+usage() { echo "Usage: lint.sh [--project DIR] [--reports DIR [--strict]]"; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+project="${LINT_PROJECT_DIR:-$SCRIPT_DIR/..}"
+reports=""
+strict=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project)
+      [ $# -ge 2 ] || { log "ERROR: --project expects a directory"; usage; exit "$EX_CONFIG"; }
+      project="$2"; shift 2 ;;
+    --reports)
+      [ $# -ge 2 ] || { log "ERROR: --reports expects a directory"; usage; exit "$EX_CONFIG"; }
+      reports="$2"; shift 2 ;;
+    --strict) strict=1; shift ;;
+    *) log "ERROR: unknown option: $1"; usage; exit "$EX_CONFIG" ;;
+  esac
+done
+
+if ! project="$(cd "$project" 2>/dev/null && pwd)"; then
+  log "ERROR: project directory not found: $project"
+  exit "$EX_CONFIG"
+fi
+cd "$project"
 RUFF_PATHS=(src tests scripts)
 REPORT_RUFF_PATHS=(src tests scripts)  # only what Sonar indexes ([tool.sonar] sources + test), otherwise "unresolved file" warnings
 BANDIT_PATHS=(src)
 BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 
-log() { echo "[lint] $*"; }
-
-if [ "${1:-}" = "--reports" ]; then
-  dir="${2:?Usage: lint.sh --reports DIR [--strict]}"
-  strict=""
-  case "${3:-}" in
-    "") ;;
-    --strict) strict=1 ;;
-    *) log "ERROR: unknown option: $3 (usage: lint.sh --reports DIR [--strict])"; exit "$EX_CONFIG" ;;
-  esac
+if [ -n "$reports" ]; then
+  dir="$reports"
   mkdir -p "$dir"
   failed=0
   # Exit 1 = findings (expected); anything above = tool/configuration error.
@@ -92,7 +114,7 @@ if [ "${1:-}" = "--reports" ]; then
   for linter in shellcheck hadolint actionlint; do
     [ ! -s "$dir/$linter.json" ] || CONV_ARGS+=("--$linter" "$dir/$linter.json")
   done
-  if [ "$failed" -eq 0 ] && ! python3 scripts/sonar_issues.py "$dir/external-issues.json" "${CONV_ARGS[@]}"; then
+  if [ "$failed" -eq 0 ] && ! python3 "$SCRIPT_DIR/sonar_issues.py" "$dir/external-issues.json" "${CONV_ARGS[@]}"; then
     log "ERROR: sonar_issues"; failed=1
   fi
   if [ "$failed" -ne 0 ]; then exit "$EX_CONFIG"; fi

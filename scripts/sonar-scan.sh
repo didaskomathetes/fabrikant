@@ -38,8 +38,10 @@
 #                         set empty = not passed (the project's sonar-project.properties applies)
 #   SONAR_JS_COVERAGE_PATHS  JavaScript LCOV reports for Sonar, comma/wildcards (default: coverage-js.lcov
 #                         when SONAR_COVERAGE_PATHS is non-empty); set empty = not passed
-#   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default for fabrikant:
-#                         scripts/lint.sh --reports; for foreign projects (SONAR_PROJECT_DIR) empty = no import).
+#   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default:
+#                         <fabrikant>/scripts/lint.sh --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR",
+#                         also when SONAR_PROJECT_DIR differs from the script's own checkout; set empty = no import).
+#                         The default command also receives SONAR_PROJECT_DIR, LINT_PROJECT_DIR and FABRIKANT_DIR.
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
 #                         bandit.json → sonar.python.bandit.reportPaths, external-issues.json (generic issue
 #                         format: pyright, shellcheck, hadolint, actionlint via scripts/sonar_issues.py)
@@ -158,10 +160,11 @@ TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
 # JavaScript coverage from the browser tests: read next to the Python report when coverage is configured.
 JS_COVERAGE_PATHS="${SONAR_JS_COVERAGE_PATHS-${COVERAGE_PATHS:+coverage-js.lcov}}"
-DEFAULT_LINT_CMD=""
-# Single quotes are the point: LINT_CMD's executor expands $SONAR_LINT_DIR later, not this shell.
+# The trusted lint.sh next to this script lints the scanned project (which may be a read-only
+# helper mount's PR checkout elsewhere); single quotes are the point: LINT_CMD's executor expands
+# $SONAR_LINT_DIR later, while SONAR_PROJECT_DIR/FABRIKANT_DIR are passed in its environment.
 # shellcheck disable=SC2016
-[ "$PROJECT_DIR" = "$FABRIKANT_DIR" ] && DEFAULT_LINT_CMD='bash scripts/lint.sh --reports "$SONAR_LINT_DIR"'
+DEFAULT_LINT_CMD='bash "$FABRIKANT_DIR/scripts/lint.sh" --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR"'
 LINT_CMD="${SONAR_LINT_CMD-$DEFAULT_LINT_CMD}"  # set empty = no analyzer reports
 LINT_DIR="${SONAR_LINT_DIR:-.fabrikant/sonar/lint}"
 # Report file (from SONAR_LINT_CMD) → scanner parameter that imports it.
@@ -429,7 +432,8 @@ if [ -n "$LINT_CMD" ]; then
   mkdir -p "$LINT_DIR"
   log "Analyzer reports ($LINT_CMD) …"
   rc=0
-  env "${SECRET_ENV_UNSET[@]}" SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
+  env "${SECRET_ENV_UNSET[@]}" SONAR_LINT_DIR="$LINT_DIR" SONAR_PROJECT_DIR="$PROJECT_DIR" \
+    LINT_PROJECT_DIR="$PROJECT_DIR" FABRIKANT_DIR="$FABRIKANT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
   if [ "$rc" -ne 0 ]; then
     log "ERROR: analyzer reports failed (exit $rc)"
     # 126/127 (tool missing) and signals unchanged; otherwise setup error — findings themselves are not an exit ≠ 0.

@@ -1047,33 +1047,128 @@ def test_lint_failure_maps_to_kind(tmp_path, green_server, lint_exit, expected):
     assert "analyzer reports failed" in p.stdout
 
 
-def test_other_project_has_no_default_lint_cmd(tmp_path, green_server):
-    """Without SONAR_LINT_CMD no fabrikant lint runs for foreign projects (their tools/config are missing there)."""
+def test_foreign_project_can_opt_out_of_default_lint_cmd(tmp_path, green_server):
+    """Empty SONAR_LINT_CMD still skips analyzer reports for projects that do not use fabrikant's linters."""
     project = tmp_path / "proj"
     project.mkdir()
     bindir = _bindir_with(tmp_path, scanner="exit 1")
-    env = {
+    env: dict[str, str | None] = {
         "SONAR_PROJECT_DIR": str(project),
         "SONAR_TEST_CMD": "true",
         "SONAR_SCANNER": "scanner",
-        "SONAR_LINT_CMD": None,
+        "SONAR_LINT_CMD": "",
     }
     p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, extra_env=env)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     assert "Analyzer reports" not in p.stdout
 
 
+_TEST_LINT_SH = """#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project) project="$2"; shift 2 ;;
+    --reports) dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\\n%s\\n%s\\n%s\\n' "$project" "$PWD" "$SONAR_PROJECT_DIR" "$LINT_PROJECT_DIR" > "$LINT_CALL_FILE"
+mkdir -p "$dir"
+echo "[]" > "$dir/ruff.json"
+"""
+
+
 def test_fabrikant_default_lint_cmd_runs_lint_reports(tmp_path, green_server):
-    """Without SONAR_LINT_CMD the fabrikant scan calls `scripts/lint.sh --reports <SONAR_LINT_DIR>` in the project."""
+    """Without SONAR_LINT_CMD the scan calls the trusted lint.sh with --project and --reports in the project."""
     scripts = tmp_path / "fab" / "scripts"
     scripts.mkdir(parents=True)
     script = scripts / "sonar-scan.sh"
     _copy_scan_script(script)
-    (scripts / "lint.sh").write_text('[ "$1" = --reports ] && echo "[]" > "$2/ruff.json"\n')
+    (scripts / "lint.sh").write_text(_TEST_LINT_SH)
     out = tmp_path / "scanner-call"
+    call = tmp_path / "lint-call"
     bindir = _bindir_with(tmp_path, scanner=f'echo "$*" > "{out}"; exit 1')
-    env = {"SONAR_LINT_CMD": None, "SONAR_TEST_CMD": "true", "SONAR_SCANNER": "scanner", "SONAR_COVERAGE_PATHS": ""}
+    env = {
+        "SONAR_LINT_CMD": None,
+        "SONAR_TEST_CMD": "true",
+        "SONAR_SCANNER": "scanner",
+        "SONAR_COVERAGE_PATHS": "",
+        "LINT_CALL_FILE": str(call),
+    }
     p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, script=script, extra_env=env)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload error
     assert out.read_text().split() == ["-Dsonar.python.ruff.reportPaths=.fabrikant/sonar/lint/ruff.json"]
     assert (tmp_path / "fab" / ".fabrikant" / "sonar" / "lint" / "ruff.json").exists()
+    assert call.read_text().splitlines() == [str(tmp_path / "fab")] * 4
+
+
+def test_cli_pr_default_lint_stage_is_not_marked_not_run(tmp_path):
+    """--pr with SONAR_PROJECT_DIR runs the trusted default analyzer stage and does not pass --no-lint."""
+    scripts = tmp_path / "fab" / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "sonar-scan.sh"
+    _copy_scan_script(script)
+    (scripts / "lint.sh").write_text(_TEST_LINT_SH)
+    project = tmp_path / "pr"
+    project.mkdir()
+    lint_call = tmp_path / "lint-call"
+    report_args = tmp_path / "report-args"
+    uv = (
+        'case "$*" in '
+        f'*sonar-pr-report.py*) printf "%s\\n" "$*" > "{report_args}"; exit 0;; '
+        '*"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0;; '
+        "*) exit 0;; esac"
+    )
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *rev-parse*) echo {PR_HEAD_SHA};; *) exit 1;; esac',
+        uv=uv,
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            script=script,
+            args=["--pr", "449"],
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_LINT_CMD": None,
+                "SONAR_TEST_CMD": "true",
+                "SONAR_COVERAGE_PATHS": "",
+                "LINT_CALL_FILE": str(lint_call),
+            },
+        )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert lint_call.read_text().splitlines() == [str(project)] * 4
+    assert "--no-lint" not in report_args.read_text()
+
+
+def test_default_lint_cmd_targets_a_different_sonar_project_dir(tmp_path, green_server):
+    """SONAR_PROJECT_DIR outside the script's checkout still gets the trusted analyzer stage by default."""
+    scripts = tmp_path / "fab" / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "sonar-scan.sh"
+    _copy_scan_script(script)
+    (scripts / "lint.sh").write_text(_TEST_LINT_SH)
+    project = tmp_path / "pr-checkout"
+    project.mkdir()
+    call = tmp_path / "lint-call"
+    out = tmp_path / "scanner-call"
+    bindir = _bindir_with(tmp_path, scanner=f'echo "$*" > "{out}"; exit 1')
+    env = {
+        "SONAR_PROJECT_DIR": str(project),
+        "SONAR_LINT_CMD": None,
+        "SONAR_TEST_CMD": "true",
+        "SONAR_SCANNER": "scanner",
+        "SONAR_COVERAGE_PATHS": "",
+        "LINT_CALL_FILE": str(call),
+    }
+    p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, script=script, extra_env=env)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload error
+    assert call.read_text().splitlines() == [str(project)] * 4
+    assert "-Dsonar.python.ruff.reportPaths=.fabrikant/sonar/lint/ruff.json" in out.read_text().split()
+    assert (project / ".fabrikant" / "sonar" / "lint" / "ruff.json").is_file()
+    assert not (tmp_path / "fab" / ".fabrikant").exists()

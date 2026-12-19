@@ -45,7 +45,13 @@ def _isolated_path(tmp_path: Path) -> Path:
 
 
 def _run(
-    tmp_path: Path, uv: str, *args: str, tools: dict[str, str] | None = None, missing: tuple[str, ...] = ()
+    tmp_path: Path,
+    uv: str,
+    *args: str,
+    tools: dict[str, str] | None = None,
+    missing: tuple[str, ...] = (),
+    cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     """Run lint.sh with a `uv` stub and linter stubs; `missing` linters are absent from PATH altogether."""
     bindir = tmp_path / "bin"
@@ -60,8 +66,20 @@ def _run(
         tool.write_text(f"#!/bin/sh\n{body}\n")
         tool.chmod(0o755)
     rest = _isolated_path(tmp_path) if missing else os.environ["PATH"]
-    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{rest}"}
-    return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
+    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{rest}", **(extra_env or {})}
+    return subprocess.run(["bash", str(SCRIPT), *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=60)
+
+
+def _checkout(tmp_path: Path) -> Path:
+    """A minimal git project to lint from somewhere else (no scripts/sonar_issues.py of its own)."""
+    project = tmp_path / "checkout"
+    (project / "src").mkdir(parents=True)
+    (project / "src" / "a.py").write_text("x = 1\n")
+    (project / "scripts").mkdir()
+    (project / "scripts" / "x.sh").write_text("#!/bin/sh\n")
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    return project
 
 
 def test_gate_green(tmp_path):
@@ -162,3 +180,51 @@ def test_reports_mode_rejects_unknown_option(tmp_path):
     p = _run(tmp_path, _PYRIGHT_EMPTY_UV, "--reports", str(tmp_path / "r"), "--bogus")
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
     assert "unknown option: --bogus" in p.stdout
+
+
+def test_project_option_lints_another_checkout_and_keeps_reports_there(tmp_path):
+    """A trusted lint.sh outside the project lints --project and resolves relative reports against it."""
+    project = _checkout(tmp_path)
+    cwd_log = tmp_path / "cwd.log"
+    uv = f'printf "%s\\n" "$PWD" >> "{cwd_log}"\ncase "$*" in *pyright*) echo \'{{}}\';; esac'
+    p = _run(tmp_path, uv, "--project", str(project), "--reports", "reports", cwd=tmp_path)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (project / "reports" / "external-issues.json").is_file()
+    assert not (tmp_path / "reports").exists()
+    assert {line for line in cwd_log.read_text().splitlines()} == {str(project)}
+
+
+def test_lint_project_dir_env_selects_the_project(tmp_path):
+    project = _checkout(tmp_path)
+    p = _run(tmp_path, "exit 0", extra_env={"LINT_PROJECT_DIR": str(project)})
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "all checks green" in p.stdout
+
+
+def test_project_option_overrides_env_and_option_can_follow_reports(tmp_path):
+    project = _checkout(tmp_path)
+    out = tmp_path / "out"
+    p = _run(
+        tmp_path,
+        _PYRIGHT_EMPTY_UV,
+        "--reports",
+        str(out),
+        "--project",
+        str(project),
+        extra_env={"LINT_PROJECT_DIR": str(tmp_path / "missing")},
+    )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (out / "external-issues.json").is_file()
+
+
+def test_missing_project_directory_is_config(tmp_path):
+    p = _run(tmp_path, "exit 0", "--project", str(tmp_path / "nope"))
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert "project directory not found" in p.stdout
+
+
+@pytest.mark.parametrize("option", ["--project", "--reports"])
+def test_missing_option_value_is_config(tmp_path, option):
+    p = _run(tmp_path, "exit 0", option)
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert f"{option} expects a directory" in p.stdout
