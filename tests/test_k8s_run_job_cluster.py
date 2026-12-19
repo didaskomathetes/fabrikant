@@ -22,13 +22,14 @@ from conftest import K8S_CONTEXT_ENV, K8S_IMAGE_ENV, K8S_NAMESPACE_ENV, K8S_REQU
 
 from fabrikant.k8s import manifests
 from fabrikant.k8s.request import run_label
+from fabrikant.runmodel import TERMINAL_RUN_STATUSES
 
 APP_NAMESPACE_ENV = "FABRIKANT_TEST_K8S_APP_NAMESPACE"
 APP_RELEASE_ENV = "FABRIKANT_TEST_K8S_APP_RELEASE"
 APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
 PROJECT = "develop-job"
 ANSWER = "answer = 42"
-TERMINAL = {"pass", "error", "failed", "canceled", "interrupted", "needs_approval"}
+TERMINAL = {status.value for status in TERMINAL_RUN_STATUSES}
 
 
 def _kubectl(*args: str, namespace: str = "", input_text: str | None = None, check: bool = True):
@@ -207,16 +208,19 @@ def test_develop_run_passes_as_a_run_job():
 
         seen_jobs: set[str] = set()
         seen_while_running: set[str] = set()
+        last_jobs: set[str] = set()
         record: dict = {}
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
-            jobs = _job_names(namespace, run_id)
-            seen_jobs.update(jobs)
             status, record = _http(f"{base}/api/run/{run_id}?project={PROJECT}", token=token)
             assert status == 200, record
             run_status = str(record.get("status") or "")
-            if jobs and run_status not in TERMINAL:
-                seen_while_running.update(jobs)
+            jobs = set(_job_names(namespace, run_id))
+            if jobs:
+                last_jobs = jobs
+                seen_jobs.update(jobs)
+            if run_status not in TERMINAL and last_jobs:
+                seen_while_running.update(last_jobs)
             if run_status in TERMINAL:
                 break
             time.sleep(0.2)

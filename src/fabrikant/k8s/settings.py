@@ -380,7 +380,7 @@ def _run_job_volume(raw: str) -> RunJobVolume | None:
         raise invalid
     if ".." in mount_path.split("/"):
         raise invalid
-    return RunJobVolume(claim, mount_path)
+    return RunJobVolume(claim.strip(), mount_path)
 
 
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
