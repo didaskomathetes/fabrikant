@@ -206,10 +206,11 @@ configuration: the token appears neither in the remote URL nor in the process li
 ## Execution mode (ADR 0102)
 
 `FABRIKANT_EXECUTION=inprocess` (the default) keeps execution in the server process. Set
-`FABRIKANT_EXECUTION=dispatcher` to make the server only enqueue run requests (manual runs, triggers,
-approved resumes and retries) as `queued` records in the run store; run `fabrikant dispatch` in a separate
-process to claim and execute them. The UI and API keep reading run state from the database, and stopping the
-server does not stop a dispatcher-executed run.
+`FABRIKANT_EXECUTION=dispatcher` to make the server only enqueue run requests (manual runs from the UI, API
+and chat, `fabrikant run` from the CLI, triggers, approved resumes and retries) as `queued` records in the run
+store; run `fabrikant dispatch` in a separate process to claim and execute them. The CLI prints the queued
+run's id and never executes the run in its own process. The UI and API keep reading run state from the
+database, and stopping the server does not stop a dispatcher-executed run.
 
 ## GitLab
 
