@@ -785,6 +785,7 @@ MESSAGES: dict[str, str] = {
     "steps.extra_context.or_false": " (oder false)",
     "steps.extra_context.extra_context_not_available": "  ⚠ extra_context {v1} nicht verfügbar: {e}",
     "steps.git.detach_needs_existing_branch": "git: detach braucht einen Branch, der auf origin existiert: {branch!r}",
+    "steps.git.branch_held_by_worktree": "git: Branch {branch!r} ist in einem anderen Worktree ausgecheckt ({worktree}) — der veraltete lokale Branch kann nicht zurückgesetzt werden; entferne oder setze diesen Worktree zuerst fort",
     "steps.git.no_op": "kein-op",
     "steps.git.blocked_change_s_outside_commit": "BLOCKED: {v1} Änderung(en) außerhalb von commit.add nicht gestaged: {v2}",
     "steps.http.http_expected": "HTTP {status} (erwartet {want})",
