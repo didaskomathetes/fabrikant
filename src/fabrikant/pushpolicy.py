@@ -58,7 +58,7 @@ from .gitauth import origin_url
 from .gitenv import hardened_git_env
 from .i18n import t
 from .pathglob import can_match, covered
-from .secrets import _redact, secret_shapes
+from .secrets import _redact, redact_text, secret_shapes
 
 PROTECTED_PATHS_KEY = "protected_paths"
 PUSH_IDENTITY_KEY = "push_identity"
@@ -70,6 +70,8 @@ RESERVED_IDENTITIES = frozenset({"builder", "reviewer"})
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree: base of a history without a parent
 #: A workflow path probed against the decide globs: any rule covering it needs `workflows: write` on the push app.
 WORKFLOWS_PROBE = ".github/workflows/ci.yml"
+#: Conservative load-time scope: any decide glob under it may cover a workflow file the probe path does not.
+GITHUB_DIR = ".github/"
 GIT_TIMEOUT_S = 300
 #: Diff options of every patch a push decision or secret scan reads: no colour, no external diff or textconv driver,
 #: no rename detection (the header paths must be the paths that change), full blob ids.
@@ -136,9 +138,12 @@ class PushPolicy:
 
     @property
     def needs_workflows(self) -> bool:
-        """Whether a ``decide`` rule can cover workflow files (then the push identity needs ``workflows: write``)."""
+        """Whether a ``decide`` rule can cover workflow files (then the push identity needs ``workflows: write``).
+
+        Conservative for load-time warnings: any decide glob under ``.github/`` counts, so a rule naming a workflow
+        file other than the probe is not missed. A request checks its actual paths instead."""
         globs = [g for r in self.rules if r.action is PolicyAction.DECIDE for g in r.paths]
-        return bool(globs) and covered(WORKFLOWS_PROBE, globs)
+        return bool(globs) and (covered(WORKFLOWS_PROBE, globs) or any(g.startswith(GITHUB_DIR) for g in globs))
 
     def matched(self, paths: Iterable[str], action: PolicyAction) -> tuple[str, ...]:
         """The ``paths`` covered by a rule with ``action``."""
@@ -293,31 +298,36 @@ def validate(spec: Mapping[str, object], *, remote: str | None = None) -> list[s
     return [] if host is not None else [t("pushpolicy.decide_needs_capability")]
 
 
-def push_identity_warnings(spec: Mapping[str, object], *, remote: str | None = None) -> list[str]:
+def push_identity_warnings(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> list[str]:
     """Check a spec's push identity against ``remote`` (its code host, when set): the app installation must reach
-    the repository with ``contents: write`` and, when a ``decide`` rule covers workflow paths, ``workflows: write``.
+    the repository with ``contents: write`` and, when the push touches workflow files, ``workflows: write``.
 
-    Returns warnings (never errors): loading a spec reports a missing installation/permission so the operator
-    sees it before a run, while the push request itself refuses clearly before a human is asked."""
+    ``workflows``: whether the actual change touches workflow files; ``None`` uses the policy's conservative
+    load-time probe. Returns warnings (never errors): loading a spec reports a missing installation/permission so
+    the operator sees it before a run, while the push request itself refuses clearly before a human is asked."""
     policy = PushPolicy.from_spec(spec)
     if not policy.decides or not policy.identity or not remote:
         return []
     from .hosting import HostingError, signed_push_host
 
-    needed = "contents: write, workflows: write" if policy.needs_workflows else "contents: write"
+    needs_workflows = policy.needs_workflows if workflows is None else workflows
+    needed = "contents: write, workflows: write" if needs_workflows else "contents: write"
+    repo = redact_text(remote)
     try:
         host = signed_push_host(dict(spec), remote)
     except HostingError as e:
         return [
-            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=remote, error=e, needs=needed)
+            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
         ]
     if host is None:
         return []
     try:
-        host.check_push_identity(remote, policy.identity, workflows=policy.needs_workflows)
+        host.check_push_identity(remote, policy.identity, workflows=needs_workflows)
     except (HostingError, RuntimeError, OSError) as e:
         return [
-            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=remote, error=e, needs=needed)
+            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
         ]
     return []
 

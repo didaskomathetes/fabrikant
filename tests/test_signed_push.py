@@ -10,7 +10,7 @@ import pytest
 from helpers import http_error
 from test_apicommit import commit, git, remote  # noqa: F401  (fixture)
 
-from fabrikant import ghapp, gitops, hosting, specs
+from fabrikant import ghapp, gitops, hosting, pushpolicy, specs
 from fabrikant.apicommit import ApiPusher
 from fabrikant.failures import GitError
 from fabrikant.hosting import (
@@ -21,6 +21,7 @@ from fabrikant.hosting import (
     PushCredential,
     SignedPush,
 )
+from fabrikant.hosting.base import _PUSH_WORKFLOWS
 from fabrikant.hosting.github import PUSH_PERMISSIONS, PUSH_PERMISSIONS_NO_WORKFLOWS
 
 
@@ -131,7 +132,7 @@ def test_default_check_push_identity_uses_a_scoped_credential():
             self.calls = []
 
         def scoped_push_credential(self, repo, identity):
-            self.calls.append((repo, identity))
+            self.calls.append((repo, identity, _PUSH_WORKFLOWS.get()))
             return PushCredential(identity=identity, repo="acme/app", token="ghs_token")
 
         def push_commit(self, root, repo, branch, commit, *, base, create, credential):
@@ -139,7 +140,12 @@ def test_default_check_push_identity_uses_a_scoped_credential():
 
     host = FakePush()
     host.check_push_identity("https://github.com/acme/app.git", "pusher", workflows=True)
-    assert host.calls == [("https://github.com/acme/app.git", "pusher")]
+    host.check_push_identity("https://github.com/acme/app.git", "pusher", workflows=False)
+    assert host.calls == [
+        ("https://github.com/acme/app.git", "pusher", True),
+        ("https://github.com/acme/app.git", "pusher", False),
+    ]
+    assert _PUSH_WORKFLOWS.get() is None
 
 
 def test_load_warns_about_a_push_identity_without_the_repository(tmp_path, monkeypatch):
@@ -161,7 +167,12 @@ def test_load_warns_about_a_push_identity_without_the_repository(tmp_path, monke
         "push_identity": "workflow_pusher",
         "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
     }
-    monkeypatch.setattr(specs, "origin_url", lambda root: "https://github.com/acme/app.git")
+    remotes = []
+    monkeypatch.setattr(
+        specs,
+        "origin_url",
+        lambda root, *, push=False: remotes.append(push) or "https://github.com/acme/app.git",
+    )
 
     (warning,) = specs.push_identity_warnings(spec)
     assert "workflow_pusher" in warning and "acme/app" in warning and message in warning
@@ -171,6 +182,34 @@ def test_load_warns_about_a_push_identity_without_the_repository(tmp_path, monke
     no_workflow = {**spec, "protected_paths": [{"paths": ["docs/"], "action": "decide"}]}
     assert specs.push_identity_warnings(no_workflow) == []
     assert seen[-1]["permissions"] == PUSH_PERMISSIONS_NO_WORKFLOWS
+    assert remotes and all(remotes)  # the push URL, not the fetch URL
+
+
+@pytest.mark.parametrize("pattern", [".github/workflows/release.yml", ".github/workflows/*.yaml", ".github/other/"])
+def test_load_time_workflow_probe_is_conservative(pattern):
+    policy = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": [pattern], "action": "decide"}]})
+    assert policy.needs_workflows
+    no_workflow = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": ["docs/"], "action": "decide"}]})
+    assert not no_workflow.needs_workflows
+
+
+def test_push_identity_warning_redacts_credentials_in_the_remote_url(tmp_path, monkeypatch):
+    error = HostingError("installation cannot reach the repository")
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", lambda *a, **k: (_ for _ in ()).throw(error))
+    remote_url = "https://builder:super-secret-password@github.com/acme/app.git"
+    monkeypatch.setattr(specs, "origin_url", lambda root, *, push=False: remote_url)
+    spec = {
+        "name": "p",
+        "root": str(tmp_path),
+        "hosting": "github",
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = specs.push_identity_warnings(spec)
+
+    assert "super-secret-password" not in warning
+    assert "builder:[REDACTED]@github.com/acme/app.git" in warning
 
 
 def test_github_push_commit_refuses_a_credential_for_another_repo(tmp_path):

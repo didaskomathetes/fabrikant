@@ -400,10 +400,13 @@ def request_push(
 
     ``blocks``: the run waits on the request (git step); ``False`` for a request the run does not wait on (the
     pr_review fixer fails its round and an approval still pushes)."""
+    from ..hosting.base import push_needs_workflows
     from .service import create  # service imports the kinds
 
     proj = Project.load(project)
-    problems = pushpolicy.push_identity_warnings(proj.spec, remote=proj.remote)
+    problems = pushpolicy.push_identity_warnings(
+        proj.spec, remote=proj.remote, workflows=push_needs_workflows(needs.plan.net)
+    )
     if problems:
         raise RequestInvalid(problems[0])
     subject, context = subject_from_plan(needs)

@@ -665,7 +665,7 @@ def push_identity_warnings(spec: dict) -> list[str]:
     root = spec.get("root")
     if not isinstance(root, str) or not Path(root).is_dir():
         return []
-    return pushpolicy.push_identity_warnings(spec, remote=origin_url(Path(root)))
+    return pushpolicy.push_identity_warnings(spec, remote=origin_url(Path(root), push=True))
 
 
 def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:

@@ -662,7 +662,8 @@ class SignedPush(ABC):
         """Check that the push ``identity``'s installation reaches ``repo`` with ``contents: write`` and, when
         ``workflows``, ``workflows: write``. Raises :class:`HostingConfigError`/`:class:`HostingError` naming what
         is missing. Default: mint a credential and discard it."""
-        self.scoped_push_credential(repo, identity)
+        with push_permissions_context(workflows=workflows):
+            self.scoped_push_credential(repo, identity)
 
     @abstractmethod
     def push_commit(

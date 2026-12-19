@@ -1306,6 +1306,43 @@ def test_a_run_without_installation_access_fails_before_the_push_request(host, p
 
 
 @pytest.mark.usefixtures("runs_dir")
+@pytest.mark.parametrize(
+    ("rules", "work", "workflows"),
+    [
+        (
+            "push_identity: workflow_pusher\nprotected_paths:\n"
+            "  - {paths: [.github/workflows/ci.yml], action: decide}\n"
+            "  - {paths: [docs/], action: decide}\n",
+            "mkdir -p docs && echo hi > docs/readme.md",
+            False,
+        ),
+        (
+            "push_identity: workflow_pusher\nprotected_paths:\n"
+            "  - {paths: [.github/workflows/release.yml], action: decide}\n",
+            "mkdir -p .github/workflows && echo on > .github/workflows/release.yml",
+            True,
+        ),
+    ],
+)
+def test_request_push_checks_the_identity_for_the_actual_workflow_paths(
+    host, projects_dir, monkeypatch, rules, work, workflows
+):
+    repo, _origin, _fake, _minted = host
+    _spec(projects_dir, repo, work=work, rules=rules)
+    calls = []
+
+    def check(_self, _repo, _identity, *, workflows=False):
+        calls.append(workflows)
+
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", check)
+
+    rec = run_loop("dp", "s")
+
+    assert rec["status"] == "needs_approval"
+    assert calls[-1] == workflows
+
+
+@pytest.mark.usefixtures("runs_dir")
 def test_a_mint_failure_at_approval_records_githubs_message(host, projects_dir, monkeypatch, tmp_path):
     repo, _origin, _fake, _minted = host
     _spec(projects_dir, repo)
