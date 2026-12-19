@@ -122,9 +122,11 @@ class K8sJobLauncher:
         *,
         cluster: Any = None,
         api: Any = None,
+        sleep: Callable[[float], None] | None = None,
         **_: Any,
     ) -> None:
         self._settings = settings or K8sSettings.from_env()
+        self._sleep = sleep or time.sleep
         target = cluster_ if cluster_ is not None else cluster if cluster is not None else api
         if target is None:
             from .runtime import runtime_api
@@ -203,7 +205,7 @@ class K8sJobLauncher:
                     return
                 delay = min(delay, remaining)
             if delay > 0:
-                time.sleep(delay)
+                self._sleep(delay)
 
         def grow() -> None:
             nonlocal backoff

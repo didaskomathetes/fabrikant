@@ -54,6 +54,8 @@ RUN_JOB_ARGS = ["run-job"]
 #: Mount point of the database CA Secret of a run Job pod (mirrors the chart's ``PGSSLROOTCERT`` path).
 RUN_JOB_CA_DIR = "/etc/fabrikant/db-ca"
 RUN_JOB_CA_VOLUME = "db-ca"
+#: Name of the data PersistentVolumeClaim volume of a run Job pod (mounted when configured).
+RUN_JOB_DATA_VOLUME = "data"
 
 CONTAINER = "sandbox"
 GATE = "isolation-gate"
@@ -289,7 +291,8 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     environment by default) and the configured plain environment variables, so the orchestrator can
     start executions of its own. Configured secret environment variables are included only as
     ``secretKeyRef`` references, never as values; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
-    mounts the database CA certificate read-only.
+    mounts the database CA certificate read-only, and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_volume`
+    mounts the shared data PersistentVolumeClaim.
 
     Raises:
         SettingsError: ``settings.run_job_image`` is empty."""
@@ -326,9 +329,16 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     }
     if settings.run_job_image_pull_secrets:
         pod_spec["imagePullSecrets"] = [{"name": name} for name in settings.run_job_image_pull_secrets]
+    volume_mounts: list[dict[str, Any]] = []
+    volumes: list[dict[str, Any]] = []
+    if settings.run_job_volume:
+        volume_mounts.append({"name": RUN_JOB_DATA_VOLUME, "mountPath": settings.run_job_volume.mount_path})
+        volumes.append(
+            {"name": RUN_JOB_DATA_VOLUME, "persistentVolumeClaim": {"claimName": settings.run_job_volume.claim}}
+        )
     if settings.run_job_ca:
-        container["volumeMounts"] = [{"name": RUN_JOB_CA_VOLUME, "mountPath": RUN_JOB_CA_DIR, "readOnly": True}]
-        pod_spec["volumes"] = [
+        volume_mounts.append({"name": RUN_JOB_CA_VOLUME, "mountPath": RUN_JOB_CA_DIR, "readOnly": True})
+        volumes.append(
             {
                 "name": RUN_JOB_CA_VOLUME,
                 "secret": {
@@ -336,7 +346,10 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
                     "items": [{"key": settings.run_job_ca.key, "path": "ca.crt"}],
                 },
             }
-        ]
+        )
+    if volume_mounts:
+        container["volumeMounts"] = volume_mounts
+        pod_spec["volumes"] = volumes
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",

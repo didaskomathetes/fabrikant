@@ -58,7 +58,7 @@ from .gitauth import origin_url
 from .gitenv import hardened_git_env
 from .i18n import t
 from .pathglob import can_match, covered
-from .secrets import _redact, secret_shapes
+from .secrets import _redact, redact_text, secret_shapes
 
 PROTECTED_PATHS_KEY = "protected_paths"
 PUSH_IDENTITY_KEY = "push_identity"
@@ -71,6 +71,10 @@ WORKFLOWS_PERMISSION = "workflows"
 IDENTITY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 RESERVED_IDENTITIES = frozenset({"builder", "reviewer"})
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree: base of a history without a parent
+#: A workflow path probed against the decide globs: any rule covering it needs `workflows: write` on the push app.
+WORKFLOWS_PROBE = ".github/workflows/ci.yml"
+#: Conservative load-time scope: any decide glob under it may cover a workflow file the probe path does not.
+GITHUB_DIR = ".github/"
 GIT_TIMEOUT_S = 300
 #: Diff options of every patch a push decision or secret scan reads: no colour, no external diff or textconv driver,
 #: no rename detection (the header paths must be the paths that change), full blob ids.
@@ -134,6 +138,15 @@ class PushPolicy:
     def decides(self) -> bool:
         """Whether a rule turns pushes into decision requests (needs a push identity and the host capability)."""
         return any(r.action is PolicyAction.DECIDE for r in self.rules)
+
+    @property
+    def needs_workflows(self) -> bool:
+        """Whether a ``decide`` rule can cover workflow files (then the push identity needs ``workflows: write``).
+
+        Conservative for load-time warnings: any decide glob under ``.github/`` counts, so a rule naming a workflow
+        file other than the probe is not missed. A request checks its actual paths instead."""
+        globs = [g for r in self.rules if r.action is PolicyAction.DECIDE for g in r.paths]
+        return bool(globs) and (covered(WORKFLOWS_PROBE, globs) or any(g.startswith(GITHUB_DIR) for g in globs))
 
     def matched(self, paths: Iterable[str], action: PolicyAction) -> tuple[str, ...]:
         """The ``paths`` covered by a rule with ``action``."""
@@ -301,6 +314,60 @@ def validate(spec: Mapping[str, object], *, remote: str | None = None) -> list[s
     except HostingError as e:
         return [t("pushpolicy.decide_host_unknown", error=e)]
     return [] if host is not None else [t("pushpolicy.decide_needs_capability")]
+
+
+class PushIdentityError(RuntimeError):
+    """The push identity's installation cannot reach the project repository with the permissions it needs."""
+
+
+def _push_identity_problem(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> str | None:
+    """The push-identity installation problem for ``spec``/``remote``, or ``None`` when all is well.
+
+    ``workflows``: whether the actual change touches workflow files; ``None`` uses the policy's conservative
+    load-time probe."""
+    policy = PushPolicy.from_spec(spec)
+    if not policy.decides or not policy.identity or not remote:
+        return None
+    from .hosting import HostingError, signed_push_host
+
+    needs_workflows = policy.needs_workflows if workflows is None else workflows
+    needed = "contents: write, workflows: write" if needs_workflows else "contents: write"
+    repo = redact_text(remote)
+    try:
+        host = signed_push_host(dict(spec), remote)
+    except HostingError as e:
+        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+    if host is None:
+        return None
+    try:
+        host.check_push_identity(remote, policy.identity, workflows=needs_workflows)
+    except (HostingError, RuntimeError, OSError) as e:
+        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+    return None
+
+
+def check_push_identity(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> None:
+    """Raise :class:`PushIdentityError` if the push identity's installation does not reach ``remote`` with
+    ``contents: write`` (and ``workflows: write`` when the push touches workflow files).
+
+    This is the request-path check: it refuses a request clearly before a human is asked. Load and startup paths
+    use the warning-only :func:`push_identity_warnings` wrapper instead."""
+    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    if problem is not None:
+        raise PushIdentityError(problem)
+
+
+def push_identity_warnings(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> list[str]:
+    """Warning-only wrapper around :func:`check_push_identity`: the installation problems as messages, never
+    raising. Loading a spec reports a missing installation/permission so the operator sees it before a run."""
+    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    return [] if problem is None else [problem]
 
 
 # ── what a push sends ────────────────────────────────────────────────────────
