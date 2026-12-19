@@ -131,6 +131,7 @@ def test_a_head_created_by_update_branch_keeps_the_approval(project):
 
     assert retry["status"] == "pass"
     assert len(_requests()) == 1
+    assert retry["vars"]["pr_approved_head_sha"] == B  # the edge-reached head, not the pre-update head
 
 
 def test_a_foreign_commit_before_update_branch_still_invalidates_the_approval(project):
@@ -199,6 +200,7 @@ def test_a_head_reached_by_chained_update_branch_merges_keeps_the_approval(proje
 
     assert retry["status"] == "pass"
     assert len(_requests()) == 1
+    assert retry["vars"]["pr_approved_head_sha"] == C
 
 
 def test_a_retry_without_a_predecessor_record_opens_a_fresh_request(project):
@@ -320,6 +322,24 @@ def test_a_tier_gate_is_reused_on_a_retry_for_the_same_head(project):
     assert retry["status"] == "pass"
     assert len(_requests()) == 1
     assert all(s.get("name") != "tier-approval" and s.get("status") != "waiting" for s in retry["steps"])
+
+
+def test_a_manual_gate_on_a_pr_reads_and_binds_the_head_when_it_opens(project, monkeypatch):
+    class _Provider:
+        def get_pr(self, repo, number):
+            assert (repo, number) == ("o/r", 42)
+            return type("PR", (), {"head_sha": A})()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    rec = run_loop(PROJECT, "pr_gated", trigger="manual", initial_vars={"pr_number": "42"}, run_id="m1")
+
+    assert rec["status"] == "needs_approval"
+    subject = service.get(rec["approval"]["decision_request"]).subject
+    assert subject["head_sha"] == A and subject["approved_head_sha"] == A
+    assert subject["pr"] == "https://github.com/o/r/pull/42"
+    _respond(rec["approval"]["decision_request"], "approve")
+    approved = get_run("m1", PROJECT)
+    assert approved is not None and approved["vars"]["pr_approved_head_sha"] == A
 
 
 def test_the_approved_head_is_bound_in_the_run_after_the_gate(project):

@@ -1,6 +1,6 @@
 # ADR 0105: Bind PR merges to the head a run gate approved
 
-- Status: Accepted
+- Status: Proposed (pending the maintainer's decision)
 - Date: 2026-12-19
 - Issue: #620
 

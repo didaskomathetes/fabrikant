@@ -1197,6 +1197,9 @@ class _QueueMerge:
         if status.merged:
             return self._passed(t("steps.pr_merge.queue_merged", pr_number=n), VERDICT_MERGED)
         if status.entry is not None:
+            for actual in (status.entry.head_sha, pr.head_sha):
+                if (failure := self._head_moved_failure(actual)) is not None:
+                    return failure
             text = t("steps.pr_merge.queue_already", pr_number=n, position=_position(status.entry.position))
             return self._passed(f"{text} [{status.entry.state}]{notes}", VERDICT_QUEUED)
         if status.removed_reason:
@@ -1207,18 +1210,8 @@ class _QueueMerge:
             )
         if not pr.head_sha:
             return failed(t("steps.pr_merge.queue_no_head", pr_number=n), FailureKind.UNKNOWN)
-        if self.expected_head and self.expected_head != pr.head_sha:
-            if self.approved_head:
-                return _approval_stale_failure(n, self.expected_head, pr.head_sha)
-            return failed(
-                t(
-                    "steps.pr_merge.queue_head_moved",
-                    pr_number=n,
-                    expected=self.expected_head[:12],
-                    head=pr.head_sha[:12],
-                ),
-                FailureKind.OUTCOME,
-            )
+        if (failure := self._head_moved_failure(pr.head_sha)) is not None:
+            return failure
         try:
             entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
         except EnqueueRejected as e:
@@ -1229,6 +1222,23 @@ class _QueueMerge:
             return _host_failure(e, n)
         text = t("steps.pr_merge.queue_queued", pr_number=n, position=_position(entry.position))
         return self._passed(f"{text}{notes} {pr.url}".rstrip(), VERDICT_QUEUED)
+
+    def _head_moved_failure(self, actual: str) -> dict | None:
+        """A failure when ``actual`` is a known head other than the bound one (``None``: no binding or no head)."""
+        expected = self.expected_head or self.approved_head
+        if not expected or not actual or expected == actual:
+            return None
+        if self.approved_head:
+            return _approval_stale_failure(self.pr_number, expected, actual)
+        return failed(
+            t(
+                "steps.pr_merge.queue_head_moved",
+                pr_number=self.pr_number,
+                expected=expected[:12],
+                head=actual[:12],
+            ),
+            FailureKind.OUTCOME,
+        )
 
     def _notes(self, queue: MergeQueue) -> str:
         """What the queue overrides in the step definition: warnings in the run log, notes in the summary."""

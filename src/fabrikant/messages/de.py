@@ -1149,6 +1149,7 @@ MESSAGES: dict[str, str] = {
     "engine.decided_while_pausing": "Entscheidungsanfrage {id} wurde entschieden ({status}), während der Run pausierte — der Run wird geweckt",
     "engine.gate_request_orphan_failed": "Gate-Anfrage {id} konnte nicht zurückgezogen werden: {error}",
     "engine.gate_request_orphaned": "die Pause des Runs an diesem Gate konnte nicht geschrieben werden: kein Run wartet auf diese Anfrage",
+    "engine.approval_head_lookup_failed": "PR-Head von {repo}#{number} konnte für das Gate nicht gelesen werden: {error}",
     "engine.decision_received": "Entscheidungsanfrage {id}: {status} (von {by})",
     "engine.gate_approval_reused": "Gate passiert mit der früheren Freigabe {id} (von {by}): der geprüfte PR-Head ist unverändert",
     "engine.decision_still_pending": "⏸ wartet weiter auf Entscheidungsanfrage {id}: nur ihre Antwort setzt den Run fort",

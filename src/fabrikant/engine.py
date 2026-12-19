@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -498,6 +498,29 @@ def _retry_update_branch_edges(rn: _Run) -> list[tuple[str, str]]:
     return edges
 
 
+def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
+    """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
+
+    A manual run started with only ``pr_number`` has no ``pr_head_sha`` in its context. Reading the head when the
+    gate opens keeps the approval bound to the head the approver saw; a failed read warns and leaves the approval
+    unbound rather than failing the run."""
+    if approval.head_sha or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return approval
+    number = str(rn.ctx.get("pr_number") or "").strip()
+    if not number.isdigit():
+        return approval
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    repo = retry_chains.trigger_repo(rn.spec, loop_name, "on_pr")
+    if not repo:
+        return approval
+    try:
+        head = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).head_sha or "").strip()
+    except Exception as e:  # noqa: BLE001 — best effort like the manual issue context: the gate still opens
+        rn.emit(_t("engine.approval_head_lookup_failed", repo=repo, number=number, error=e), Level.WARNING)
+        return approval
+    return replace(approval, head_sha=head) if head else approval
+
+
 def _reused_gate_approval(
     rn: _Run, approval: ApprovalRequest, *, step_index: int | None, when: Mapping[str, Any] | None
 ) -> DecisionRequest | None:
@@ -527,9 +550,13 @@ def _bind_approved_head(ctx: dict, subject: Mapping[str, Any]) -> None:
         ctx.pop(APPROVED_HEAD_CTX, None)
 
 
-def _apply_reused_approval(rn: _Run, req: DecisionRequest) -> None:
-    """Pass a gate on a retry with its earlier approval (no pause and no new decision request, #745)."""
-    _bind_approved_head(rn.ctx, req.subject)
+def _apply_reused_approval(rn: _Run, req: DecisionRequest, approval: ApprovalRequest) -> None:
+    """Pass a gate on a retry with its earlier approval (no pause and no new decision request, #745).
+
+    The head bound is the current gate's head (reached through the run's update-branch edges, ADR 0104/0105),
+    not the earlier request's pre-update head."""
+    head = approval.head_sha or str(req.subject.get("head_sha") or "")
+    _bind_approved_head(rn.ctx, {"head_sha": head})
     rn.ctx.update(run_vars(req))
     rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
     rn.emit(_t("engine.gate_approval_reused", id=req.id, by=req.decided_by or "-"))
@@ -929,8 +956,9 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         if res.get("needs_approval"):
             approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
             approval = approval.merged(res.get("approval"))
+            approval = _resolve_gate_head(rn, approval)
             if (reused := _reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
-                _apply_reused_approval(rn, reused)
+                _apply_reused_approval(rn, reused, approval)
                 res = _dispatch_step(rn.ctx, eff, rn.emit)
                 dur = round(time.time() - t0, 2)
                 agent_session = res.get("agent_session")
@@ -1006,8 +1034,9 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
     if not pol["requires_approval"] or gate_satisfied or any(s.get("approval") for s in loop["steps"]):
         return None
     approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
+    approval = _resolve_gate_head(rn, approval)
     if (reused := _reused_gate_approval(rn, approval, step_index=None, when=None)) is not None:
-        _apply_reused_approval(rn, reused)
+        _apply_reused_approval(rn, reused, approval)
         return None
     rn.record["steps"].append(
         {
@@ -1320,9 +1349,10 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 run_ctx=rn.ctx,
                 condition=condition,
             )
+            approval = _resolve_gate_head(rn, approval)
             when = step.get("approval_when") if condition else None
             if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
-                _apply_reused_approval(rn, reused)
+                _apply_reused_approval(rn, reused, approval)
             else:
                 _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
                 return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)

@@ -168,8 +168,11 @@ def _as_pr(head: str, *, mergeable: bool = True) -> PullRequest:
 
 
 class _QueueStub:
+    def __init__(self, entry=None):
+        self.entry = entry
+
     def merge_queue_status(self, repo, number):
-        return MergeQueueStatus(merged=False, entry=None, removed_reason="")
+        return MergeQueueStatus(merged=False, entry=self.entry, removed_reason="")
 
     def enqueue_pr(self, repo, number, *, expected_head_sha):
         raise AssertionError("a stale approval must never be enqueued")
@@ -181,6 +184,40 @@ def test_queue_enqueue_uses_the_approved_head_and_reports_a_moved_head_as_stale(
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert "approval stale (head moved" in res["summary"]
     assert B[:12] in res["summary"] and A[:12] in res["summary"]
+
+
+def test_existing_queue_entry_with_another_head_is_approval_stale():
+    from fabrikant.hosting import MergeQueueEntry
+
+    qm = pr_merge._QueueMerge(
+        _QueueStub(MergeQueueEntry("QUEUED", 1, B)),  # type: ignore[arg-type]
+        "o/r",
+        7,
+        {},
+        lambda _l: None,
+        expected_head=A,
+        approved_head=A,
+    )
+    res = qm.enqueue(_as_pr(A), MergeQueue())
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "approval stale (head moved" in res["summary"]
+    assert A[:12] in res["summary"] and B[:12] in res["summary"]
+
+
+def test_existing_queue_entry_with_the_approved_head_stays_queued():
+    from fabrikant.hosting import MergeQueueEntry
+
+    qm = pr_merge._QueueMerge(
+        _QueueStub(MergeQueueEntry("QUEUED", 1, A)),  # type: ignore[arg-type]
+        "o/r",
+        7,
+        {},
+        lambda _l: None,
+        expected_head=A,
+        approved_head=A,
+    )
+    res = qm.enqueue(_as_pr(A), MergeQueue())
+    assert res["ok"] is True and res["verdict"] == pr_merge.VERDICT_QUEUED
 
 
 def test_trigger_head_prefers_the_approved_head():

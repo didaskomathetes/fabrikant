@@ -193,6 +193,17 @@ def test_approval_context_on_pr_shows_pr_link_and_title():
     assert "pr: ADR-Amendment: Retry — https://github.com/o/r/pull/295" in ctx.lines()
 
 
+def test_pr_link_from_manual_pr_number_and_project_repo():
+    assert _pr_link({"github": "o/r"}, "manual", {"pr_number": "7"}) == "https://github.com/o/r/pull/7"
+
+
+def test_approval_context_manual_pr_number_records_the_head():
+    run_ctx = {"pr_number": "7", "pr_head_sha": "a" * 40}
+    ctx = _approval_context({"github": "o/r"}, "manual", reason="step", run_ctx=run_ctx)
+    assert ctx.pr == "https://github.com/o/r/pull/7"
+    assert ctx.head_sha == "a" * 40
+
+
 def test_approval_context_without_pr_ignores_stray_pr_title():
     ctx = _approval_context({}, "manual", reason="tier", tier=1, run_ctx={"pr_title": "t"})
     assert "pr" not in ctx.to_dict()
