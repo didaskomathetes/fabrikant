@@ -481,6 +481,13 @@ def test_build_report_no_coverage_says_not_measured(mod, monkeypatch, tmp_path):
             {"metric": "new_violations", "value": "2"},
         ],
     )
+    monkeypatch.setattr(
+        mod,
+        "fetch_gate",
+        lambda *a, **k: mod.GateStatus(
+            status="ERROR", conditions=(mod.GateCondition("new_coverage", "0.0", "LT", "80"),)
+        ),
+    )
     called = []
     monkeypatch.setattr(mod, "diff_coverage", lambda *a: called.append(a) or (50.0, {}))
     cov = tmp_path / "coverage.xml"
@@ -492,6 +499,8 @@ def test_build_report_no_coverage_says_not_measured(mod, monkeypatch, tmp_path):
     assert "Coverage of changed lines" not in body
     assert "| Coverage of new code |" not in body and "| Coverage |" not in body
     assert "| New violations | 2 |" in body  # non-coverage metrics stay
+    assert "- Quality gate: **failed** (coverage not measured by this scan)" in body
+    assert "new_coverage" not in body
 
 
 def test_build_report_javascript_coverage_sets_scope_line(mod, monkeypatch, tmp_path):
@@ -868,6 +877,35 @@ def test_render_gate_failed_with_conditions_and_warning(mod):
     warning = mod.QualityReport(pr=7, sha=SHA, gate=mod.GateStatus(status="WARN")).render()
     assert "- Quality gate: **warning**" in warning
     assert "- Quality gate: **not computed**" in mod.QualityReport(pr=7, sha=SHA).render()
+
+
+def test_render_gate_without_coverage_omits_coverage_conditions(mod):
+    """--no-coverage must not report coverage gate conditions it explicitly did not measure."""
+    both = mod.QualityReport(
+        pr=7,
+        sha=SHA,
+        coverage_measured=False,
+        gate=mod.GateStatus(
+            status="ERROR",
+            conditions=(
+                mod.GateCondition("new_coverage", "0.0", "LT", "80"),
+                mod.GateCondition("coverage", "0.0", "LT", "80"),
+                mod.GateCondition("new_violations", "1"),
+            ),
+        ),
+    ).render()
+    assert "- Quality gate: **failed** — failed conditions:" in both
+    assert "  - `new_violations`: 1" in both
+    assert "`new_coverage`" not in both and "`coverage`" not in both
+    assert "| Coverage |" not in both and "| Coverage of new code |" not in both
+    only_coverage = mod.QualityReport(
+        pr=7,
+        sha=SHA,
+        coverage_measured=False,
+        gate=mod.GateStatus(status="ERROR", conditions=(mod.GateCondition("new_coverage", "0.0", "LT", "80"),)),
+    ).render()
+    assert "- Quality gate: **failed** (coverage not measured by this scan)" in only_coverage
+    assert "new_coverage" not in only_coverage and "failed conditions" not in only_coverage
 
 
 def _custom_git(mod, monkeypatch, diff):
