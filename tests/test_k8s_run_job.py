@@ -15,9 +15,11 @@ from fabrikant.k8s.settings import (
     RUN_JOB_ENV_VAR,
     RUN_JOB_NAMESPACE_VAR,
     RUN_JOB_SECRET_ENV_VAR,
+    RUN_JOB_VOLUME_VAR,
     CaCertRef,
     K8sSettings,
     PlainEnv,
+    RunJobVolume,
     SecretEnvRef,
     SettingsError,
 )
@@ -264,12 +266,14 @@ def test_settings_read_the_run_jobs_namespace_env_and_ca():
             "FABRIKANT_K8S_RUN_JOB_NAMESPACE": "run-ns",
             RUN_JOB_ENV_VAR: json.dumps([{"name": "PGSSLMODE", "value": "verify-full"}]),
             RUN_JOB_CA_VAR: json.dumps({"secret": "db-ca", "key": "ca.crt"}),
+            RUN_JOB_VOLUME_VAR: json.dumps({"claim": " fabrikant-data ", "mountPath": "/data"}),
         }
     )
     assert settings.run_jobs_namespace == "run-ns"
     assert settings.run_job_env == (PlainEnv("PGSSLMODE", "verify-full"),)
     assert settings.run_job_ca == CaCertRef("db-ca", "ca.crt")
-    # Empty settings: the run Jobs live in the client's namespace, no plain env, no CA mount.
+    assert settings.run_job_volume == RunJobVolume("fabrikant-data", "/data")
+    # Empty settings: the run Jobs live in the client's namespace, no plain env, no CA or data mount.
     plain = K8sSettings.from_env(
         {
             "FABRIKANT_K8S_NAMESPACE": "steps",
@@ -278,7 +282,7 @@ def test_settings_read_the_run_jobs_namespace_env_and_ca():
         }
     )
     assert plain.run_jobs_namespace == "steps"
-    assert plain.run_job_env == () and plain.run_job_ca is None
+    assert plain.run_job_env == () and plain.run_job_ca is None and plain.run_job_volume is None
 
 
 @pytest.mark.parametrize("value", ["run ns", "run_ns", "-run", "run-"])
@@ -341,6 +345,34 @@ def test_invalid_run_job_ca_is_refused(raw):
         )
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[]",
+        '{"claim": "fabrikant-data"}',
+        '{"claim": "fabrikant-data", "mountPath": "/data", "extra": "x"}',
+        '{"claim": "", "mountPath": "/data"}',
+        '{"claim": "  ", "mountPath": "/data"}',
+        '{"claim": 1, "mountPath": "/data"}',
+        '{"claim": "fabrikant-data", "mountPath": "data"}',
+        '{"claim": "fabrikant-data", "mountPath": "/"}',
+        '{"claim": "fabrikant-data", "mountPath": "/data/../etc"}',
+        '{"claim": "fabrikant-data", "mountPath": 1}',
+    ],
+)
+def test_invalid_run_job_volume_is_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_VOLUME_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_VOLUME_VAR: raw,
+            }
+        )
+
+
 def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():
     """The orchestrator starts the run's executions like the server does: it needs the client's variables
     (cluster access, the FABRIKANT_K8S_* settings) and the sandbox selection — not the host's other env."""
@@ -387,6 +419,27 @@ def test_manifest_mounts_the_database_ca_certificate_read_only():
     plain = manifests.run_job(_settings(), _request(), host={})
     assert "volumes" not in plain["spec"]["template"]["spec"]
     assert "volumeMounts" not in plain["spec"]["template"]["spec"]["containers"][0]
+
+
+def test_manifest_mounts_the_data_claim_alongside_the_database_ca():
+    settings = _settings(
+        run_job_volume=RunJobVolume("fabrikant-data", "/data"),
+        run_job_ca=CaCertRef("db-ca", "ca.crt"),
+    )
+    manifest = manifests.run_job(settings, _request(), host={})
+    spec = manifest["spec"]["template"]["spec"]
+    container = spec["containers"][0]
+    assert container["volumeMounts"] == [
+        {"name": manifests.RUN_JOB_DATA_VOLUME, "mountPath": "/data"},
+        {"name": manifests.RUN_JOB_CA_VOLUME, "mountPath": manifests.RUN_JOB_CA_DIR, "readOnly": True},
+    ]
+    assert spec["volumes"] == [
+        {"name": manifests.RUN_JOB_DATA_VOLUME, "persistentVolumeClaim": {"claimName": "fabrikant-data"}},
+        {
+            "name": manifests.RUN_JOB_CA_VOLUME,
+            "secret": {"secretName": "db-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]},
+        },
+    ]
 
 
 def test_invalid_run_job_ttl_is_refused():
