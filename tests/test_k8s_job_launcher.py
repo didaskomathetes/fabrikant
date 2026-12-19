@@ -11,14 +11,14 @@ from typing import Any, cast
 import pytest
 from helpers import put_run
 
-from fabrikant import run_lease
+from fabrikant import cancellation, run_lease
 from fabrikant.k8s import cluster, job_launcher
 from fabrikant.k8s.job_launcher import K8sJobLauncher, job_ended
 from fabrikant.k8s.settings import K8sSettings
 from fabrikant.launcher import RunHandle, RunLauncher, create_launcher, known_launchers
 from fabrikant.launcher.inprocess import run_request as run_loop_request
 from fabrikant.runrequest import RUN_REQUEST_ENV, RunRequest
-from fabrikant.runstore import STORE
+from fabrikant.runstore import STORE, RunStoreError
 
 
 def _request(project: str = "p", run_id: str = "r1") -> RunRequest:
@@ -660,14 +660,15 @@ def test_killed_canceled_job_books_canceled_and_never_retries(projects_dir, tmp_
 def test_cancel_records_request_and_deletes_job_after_grace(monkeypatch):
     import time
 
+    project, run_id = "p-cancel-grace", "r-cancel-grace"
     monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 0.02)
     fake = FakeCluster()
     launcher = K8sJobLauncher(_settings(), cast(Any, fake))
-    handle = launcher.start(_request("p", "r-cancel-grace"))
+    handle = launcher.start(_request(project, run_id))
     job_name = next(iter(fake.jobs))
-    put_run("p", {"id": "r-cancel-grace", "project": "p", "loop": "s", "status": "running"})
+    put_run(project, {"id": run_id, "project": project, "loop": "s", "status": "running"})
     assert launcher.cancel(handle) is True
-    stored = STORE.get_record("r-cancel-grace", "p")
+    stored = STORE.get_record(run_id, project)
     assert stored is not None and stored.get("cancel_requested_at")
     deadline = time.monotonic() + 2
     while job_name not in fake.deleted and time.monotonic() < deadline:
@@ -676,33 +677,57 @@ def test_cancel_records_request_and_deletes_job_after_grace(monkeypatch):
     outcome = launcher.wait(handle, 5)
     assert outcome is not None and outcome.status == "canceled"
     assert launcher.cancel(handle) is False  # terminal now
-    assert launcher.cancel(RunHandle("missing", "p", "k8s-job")) is False
+    assert launcher.cancel(RunHandle("missing", project, "k8s-job")) is False
 
 
 def test_cancel_waits_for_just_started_record_and_handles_delete_error(monkeypatch):
-    import time
-
-    monkeypatch.setattr(job_launcher, "_CANCEL_RECORD_WAIT_S", 0.3)
+    project, run_id = "p-cancel-wait", "r-cancel-wait"
     monkeypatch.setattr(job_launcher, "_CANCEL_GRACE_S", 0.0)
-    # Warm the store first: on PostgreSQL the first access creates the schema and migrates it, which
-    # can take longer than the shortened wait budget below.
-    assert STORE.get_record("r-cancel-wait", "p") is None
-    fake = FakeCluster()
-    fake.delete_error = cluster.ClusterUnavailable("delete failed")
+    # Warm the store first: on PostgreSQL the first access creates the schema and migrates it.
+    assert STORE.get_record(run_id, project) is None
+    delete_attempted = threading.Event()
+
+    class _FailingDeleteCluster(FakeCluster):
+        def delete_job(self, name):
+            delete_attempted.set()
+            raise cluster.ClusterUnavailable("delete failed")
+
+    fake = _FailingDeleteCluster()
     launcher = K8sJobLauncher(_settings(), cast(Any, fake))
-    handle = launcher.start(_request("p", "r-cancel-wait"))
+    handle = launcher.start(_request(project, run_id))
+
+    record_missing = threading.Event()
+    record_written = threading.Event()
+    real_request_cancel = cancellation.request_cancel
+
+    def request_cancel(proj, rid, **kw):
+        try:
+            return real_request_cancel(proj, rid, **kw)
+        except (RunStoreError, ValueError):
+            record_missing.set()  # record not written yet: let the writer seed it, then retry
+            raise
 
     def write_record():
-        time.sleep(0.05)
-        put_run("p", {"id": "r-cancel-wait", "project": "p", "loop": "s", "status": "running"})
+        assert record_missing.wait(10)
+        put_run(project, {"id": run_id, "project": project, "loop": "s", "status": "running"})
+        record_written.set()
 
-    import threading
-
-    threading.Thread(target=write_record, daemon=True).start()
-    assert launcher.cancel(handle) is True
-    assert (STORE.get_record("r-cancel-wait", "p") or {}).get("cancel_requested_at")
+    monkeypatch.setattr(cancellation, "request_cancel", request_cancel)
+    writer = threading.Thread(target=write_record, name="write-cancel-record")
+    writer.start()
+    try:
+        assert launcher.cancel(handle) is True
+    finally:
+        writer.join(10)
+    assert not writer.is_alive()
+    assert record_written.is_set()
+    assert (STORE.get_record(run_id, project) or {}).get("cancel_requested_at")
     # The cleanup thread fails to delete; the Job stays active until it ends.
-    time.sleep(0.05)
+    assert delete_attempted.wait(10)
+    for thread in threading.enumerate():
+        if thread.name == f"fabrikant-k8s-cancel-{run_id}":
+            thread.join(10)
+            assert not thread.is_alive()
     assert not fake.deleted
 
 
@@ -913,23 +938,36 @@ def test_not_found_foreign_handle_does_not_book_running_record():
 
 
 def test_cancel_gives_up_when_active_run_ends_while_waiting(monkeypatch):
-    import time
-
-    monkeypatch.setattr(job_launcher, "_CANCEL_RECORD_WAIT_S", 0.2)
+    project, run_id = "p-cancel-end", "r-cancel-end"
     fake = FakeCluster()
     launcher = K8sJobLauncher(_settings(), cast(Any, fake))
-    handle = launcher.start(_request("p", "r-cancel-end"))
-    entry = launcher._active[("p", "r-cancel-end")]
+    handle = launcher.start(_request(project, run_id))
+    entry = launcher._active[(project, run_id)]
+
+    record_missing = threading.Event()
+    real_request_cancel = cancellation.request_cancel
+
+    def request_cancel(proj, rid, **kw):
+        try:
+            return real_request_cancel(proj, rid, **kw)
+        except (RunStoreError, ValueError):
+            record_missing.set()
+            raise
+
+    monkeypatch.setattr(cancellation, "request_cancel", request_cancel)
 
     def finish_entry():
-        time.sleep(0.02)
+        assert record_missing.wait(10)
         entry.finished.set()
 
-    thread = threading.Thread(target=finish_entry, daemon=True)
+    thread = threading.Thread(target=finish_entry, name="finish-cancel-entry")
     thread.start()
-    assert launcher.cancel(handle) is False
-    thread.join(2)
-    assert launcher._active[("p", "r-cancel-end")] is entry
+    try:
+        assert launcher.cancel(handle) is False
+    finally:
+        thread.join(10)
+    assert not thread.is_alive()
+    assert launcher._active[(project, run_id)] is entry
 
 
 def test_cancel_cleanup_skips_ended_gone_missing_and_finishing_jobs(monkeypatch):
