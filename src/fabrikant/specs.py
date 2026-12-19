@@ -569,6 +569,7 @@ IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
 _logged_identity_warnings: set[str] = set()
+_checked_push_identities: set[tuple[str, str, str, str]] = set()
 
 
 def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
@@ -658,12 +659,22 @@ def _image_ignored_by_unsandboxed_agent(st: dict) -> bool:
     )
 
 
-def identity_warnings(spec: dict) -> list[str]:
+def push_identity_warnings(spec: dict) -> list[str]:
+    """Check a spec's push identity installation against its repository when it has a ``decide`` rule
+    (:func:`fabrikant.pushpolicy.push_identity_warnings`); a warning, never a validation error."""
+    root = spec.get("root")
+    if not isinstance(root, str) or not Path(root).is_dir():
+        return []
+    return pushpolicy.push_identity_warnings(spec, remote=origin_url(Path(root), push=True))
+
+
+def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     """Deprecated step-level ``protected`` key (protected branches are a project setting now:
     ``protected_branches``); push branch templates with variables a trigger does not provide
     (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
-    (:func:`_host_image_warnings`). Warnings only, never validation errors.
+    (:func:`_host_image_warnings`); a push identity whose installation does not reach the project repository
+    with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -679,6 +690,8 @@ def identity_warnings(spec: dict) -> list[str]:
                 )
     if not sandbox.sandbox_enabled():
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
+    if check_push:
+        found += push_identity_warnings(spec)
     return found + _host_image_warnings(spec)
 
 
@@ -699,9 +712,15 @@ def _host_image_warnings(spec: dict) -> list[str]:
 def _log_identity_warnings(projects: dict[str, dict]) -> None:
     """Log :func:`identity_warnings` once per process: specs are reloaded on every tick and request.
 
+    A push identity's installation is asked at most once per (project, identity, root, rules) per process.
     Logged (stderr), not printed: stdout carries the protocol of ``fabrikant mcp``."""
     for name, spec in projects.items():
-        for warning in identity_warnings(spec):
+        policy = pushpolicy.PushPolicy.from_spec(spec)
+        key = (name, policy.identity, str(spec.get("root") or ""), repr(policy.to_json()))
+        check_push = key not in _checked_push_identities
+        if check_push:
+            _checked_push_identities.add(key)
+        for warning in identity_warnings(spec, check_push=check_push):
             msg = f"{name}: {warning}"
             if msg not in _logged_identity_warnings:
                 _logged_identity_warnings.add(msg)
