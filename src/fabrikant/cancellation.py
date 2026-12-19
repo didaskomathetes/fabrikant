@@ -86,6 +86,14 @@ def requested(project: str, run_id: str) -> bool:
     return bool(token and token.check())
 
 
+def _requested_now(project: str, run_id: str) -> bool:
+    """Fresh cancel-request check: reads the store when the run's token is active (no poll throttle)."""
+    token = current(project, run_id)
+    if token is not None:
+        return token.check(force=True)
+    return requested(project, run_id)
+
+
 def wait(
     delay: float,
     *,
@@ -97,21 +105,35 @@ def wait(
 
     In-process polls in a step call this instead of ``time.sleep`` so a cancel request is seen
     at least every :data:`POLL_INTERVAL_S` and ends the wait at once by raising :class:`RunCanceled`.
-    Without project/run context (plain unit tests) it is an ordinary bounded sleep."""
+    The request is read fresh from the store before sleeping and after every poll interval. Without
+    an active run token (plain unit tests, no run context) it is an ordinary bounded sleep."""
     has_run = bool(project and run_id)
-    if has_run and requested(str(project), str(run_id)):
+    project_s, run_id_s = (str(project), str(run_id)) if has_run else ("", "")
+    token = current(project_s, run_id_s) if has_run else None
+    if has_run and _requested_now(project_s, run_id_s):
         raise RunCanceled()
     end = time.monotonic() + max(0.0, delay)
     if deadline is not None:
         end = min(end, deadline)
+    if token is None:
+        pause = max(0.0, delay)
+        if deadline is not None:
+            pause = min(pause, max(0.0, deadline - time.monotonic()))
+        if pause > 0:
+            time.sleep(pause)
+        return
     while True:
         now = time.monotonic()
         if now >= end:
             return
         interval = POLL_INTERVAL_S if POLL_INTERVAL_S > 0 else end - now
-        time.sleep(min(end - now, interval))
-        if has_run and requested(str(project), str(run_id)):
+        chunk = min(end - now, interval)
+        time.sleep(chunk)
+        if _requested_now(project_s, run_id_s):
             raise RunCanceled()
+        # A monkeypatched/no-op sleep must not spin until the wall-clock deadline.
+        if chunk > 0 and time.monotonic() - now < chunk * 0.5:
+            return
 
 
 @contextmanager

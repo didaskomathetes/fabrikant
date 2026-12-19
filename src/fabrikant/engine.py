@@ -1350,6 +1350,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         return None
     paused = _tier_gate(rn, loop)
     if paused is None and record["status"] != RunStatus.REJECTED.value:  # a rejected tier gate ended the run
+        if _cancel_requested(rn):
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         record["status"] = "pass"
     return paused
 

@@ -294,6 +294,14 @@ def _sleep_until(delay: float, deadline: float | None, ctx: dict | None = None) 
     cancellation.wait(delay, project=project or None, run_id=run_id or None, deadline=deadline)
 
 
+def _ensure_not_canceled(ctx: dict | None) -> None:
+    """Fresh cancel check immediately before a host side effect (merge/enqueue): cancel wins."""
+    project = str(ctx.get("project") or "") if ctx else ""
+    run_id = str(ctx.get("run_id") or "") if ctx else ""
+    if project and run_id:
+        cancellation.wait(0, project=project, run_id=run_id)
+
+
 def _wait_timeout_failure(pr_number: int, timeout_s: int | None, blocker: str) -> dict:
     """The step result when the checks wait runs out with ``blocker`` still present (retryable, ADR 0036)."""
     return failed(
@@ -704,7 +712,7 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
         return failed(t("steps.pr_merge.pr_merge_pr_number_cannot", raw=raw), FailureKind.UNKNOWN)
     pr_number = int(raw)
     emit = emit or (lambda _line: None)
-    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number))
+    merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number), ctx=ctx)
     res = _merge(merge, provider, repo, pr_number, step, method, queue_mode, ctx)
     if res.get("ok") and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED and step.get(DELETE_BRANCH_KEY, True):
         res["summary"] += _delete_work_branch(ctx, provider, repo, pr_number, emit)
@@ -846,6 +854,7 @@ def _merge_directly(
         if wait_failure is not None:
             return wait_failure
     while True:
+        _ensure_not_canceled(ctx)
         try:
             res = provider.merge_pr(repo, pr_number, method=method, sha=sha)
         except HostingRefused as e:
@@ -997,9 +1006,19 @@ def _host_failure(e: Exception, pr_number: int) -> dict:
 class _QueueMerge:
     """The merge-queue path of one ``pr_merge`` step: detect the queue, then enqueue or report the queue's state."""
 
-    def __init__(self, provider: Provider, repo: str, pr_number: int, step: dict, emit: Emit, expected_head: str = ""):
+    def __init__(
+        self,
+        provider: Provider,
+        repo: str,
+        pr_number: int,
+        step: dict,
+        emit: Emit,
+        expected_head: str = "",
+        ctx: dict | None = None,
+    ):
         self.provider, self.repo, self.pr_number, self.step, self.emit = provider, repo, pr_number, step, emit
         self.expected_head = expected_head  # the trigger's head ("" = the head the host reports now)
+        self._ctx = ctx
         self._read: PullRequest | None = None  # the PR as `before_direct_merge` read it (unchanged since)
 
     def required(self) -> dict:
@@ -1131,6 +1150,7 @@ class _QueueMerge:
                 ),
                 FailureKind.OUTCOME,
             )
+        _ensure_not_canceled(self._ctx)
         try:
             entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
         except EnqueueRejected as e:
