@@ -1,4 +1,4 @@
-# ADR 0105: A paused run releases its local branch
+# ADR 0106: A paused run releases its local branch
 
 - Status: Proposed
 - Date: 2026-12-19
