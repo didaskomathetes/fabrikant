@@ -134,7 +134,9 @@ count), coverage of the changed lines (`diff-cover`), PR key figures (without co
 measured); a scan without a coverage report (e.g. `SONAR_TEST_CMD=true`) or without an analyzer stage
 (`SONAR_LINT_CMD=`) gets `--no-coverage` / `--no-lint` from `sonar-scan.sh` (its own state, never inferred from
 files or log text): without measured coverage there is one note that the PR scan does not measure coverage (no
-coverage rows), and the analyzer line says "not run"; last line `<!-- fabrikant-quality sha=<head> -->`.
+coverage rows) and coverage conditions (`new_coverage`, `coverage`) are omitted from the gate's failed
+conditions (if only they failed, the gate line says coverage was not measured by this scan), and the analyzer line
+says "not run"; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
 comment. Logs go to stderr.

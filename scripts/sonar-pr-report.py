@@ -11,7 +11,10 @@ plugin) succeeded: the scan uploads under the main project key tagged with
         [--no-coverage] [--no-lint]
 
 - Quality gate of the PR analysis (`api/qualitygates/project_status` + `pullRequest`): passed,
-  failed with its failed conditions, or not computed.
+  failed with its failed conditions, or not computed. Without measured coverage (`--no-coverage`),
+  coverage conditions (`new_coverage`, `coverage`) are omitted so the gate line does not
+  contradict the report's own "coverage not measured" note; if only coverage conditions failed,
+  the gate line is labelled as not measuring coverage.
 - SonarQube analysis membership per changed file: `[tool.sonar] sources` and `test` of
   pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
@@ -87,6 +90,7 @@ MAX_LISTED_AREAS = 10  # most-affected files shown in the areas summary
 MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under the deep link)
 # Shown instead of coverage rows when the PR scan measured no coverage (--no-coverage or no report).
 COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
+GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -279,10 +283,19 @@ class QualityReport:
     def _render_gate(self) -> list[str]:
         if self.gate.status not in GATE_LABELS:
             return ["- Quality gate: **not computed**"]
+        # A scan without measured coverage must not report coverage conditions the gate
+        # evaluated on empty readings (Sonar's "Coverage on New Code" can turn 0.0).
+        conditions = tuple(
+            condition
+            for condition in self.gate.conditions
+            if self.coverage_measured or condition.metric_key not in COVERAGE_METRICS
+        )
         line = f"- Quality gate: **{GATE_LABELS[self.gate.status]}**"
-        if self.gate.status == "ERROR" and self.gate.conditions:
+        if self.gate.status == "ERROR" and conditions:
             line += " — failed conditions:"
-            return [line, *(f"  - {condition.line()}" for condition in self.gate.conditions)]
+            return [line, *(f"  - {condition.line()}" for condition in conditions)]
+        if self.gate.status == "ERROR" and not self.coverage_measured and self.gate.conditions:
+            return [f"{line} ({GATE_COVERAGE_NOT_MEASURED})"]
         return [line]
 
     def _render_changed_files(self) -> list[str]:
