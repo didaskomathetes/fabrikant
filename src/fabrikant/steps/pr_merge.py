@@ -148,6 +148,35 @@ def update_branch_edges(raw: object) -> list[tuple[str, str]]:
     return out
 
 
+def verify_update_branch_head(provider: Provider, repo: str, pr_number: int, old_sha: str, new_sha: str) -> bool | None:
+    """Whether ``new_sha`` is the merge commit the host's update-branch made from ``old_sha``.
+
+    ``True``: a merge commit whose first parent is ``old_sha``; ``False``: the observed head is not that commit (e.g. a
+    foreign push during the wait); ``None``: the host cannot report commit parents, so no update-branch edge may be
+    recorded (the next attempt must treat the head as moved)."""
+    if not old_sha or not new_sha or old_sha == new_sha:
+        return False
+    get_parents = getattr(provider, "commit_parents", None)
+    if get_parents is not None:
+        try:
+            parents = list(get_parents(repo, new_sha) or [])
+        except HostingNotSupported:
+            pass
+        else:
+            return len(parents) >= 2 and parents[0] == old_sha
+    get_commits = getattr(provider, "pr_commits", None)
+    if get_commits is None:
+        return None
+    try:
+        commits = list(get_commits(repo, pr_number) or [])
+    except HostingNotSupported:
+        return None
+    match = next((c for c in commits if c.sha == new_sha), None)
+    if match is None:
+        return False
+    return len(match.parents) >= 2 and match.parents[0] == old_sha
+
+
 _MERGEABLE_STATE_DIRTY = "dirty"  # GitHub's `mergeable_state` for a branch that conflicts with its base
 # GitHub's `mergeable_state` while required checks/approvals on the head are still outstanding
 # ("blocked") or mergeability is still being computed ("unknown"): the merge API would refuse (HTTP 405).
@@ -528,7 +557,20 @@ class _BranchUpdate:
                     FailureKind.TRANSIENT,
                 )
             )
-        if self._ctx is not None:
+        own = verify_update_branch_head(self.provider, self.repo, self.pr_number, old_sha, pr.head_sha)
+        if own is False:
+            raise _UpdateBranchError(
+                failed(
+                    t(
+                        "steps.pr_merge.update_head_unexpected",
+                        pr_number=self.pr_number,
+                        old=old_sha[:12],
+                        head=(pr.head_sha or "?")[:12],
+                    ),
+                    FailureKind.OUTCOME,
+                )
+            )
+        if own is True and self._ctx is not None:
             record_update_branch(self._ctx, old_sha, pr.head_sha)
         self.head = pr.head_sha  # the first new head: the commit update-branch created
         return pr

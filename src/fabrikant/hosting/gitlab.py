@@ -501,6 +501,12 @@ class GitLabProvider(Provider):
     def _commit(self, pid: str, raw: dict) -> dict:
         return self._request("GET", f"/projects/{pid}/repository/commits/{raw['id']}") or raw
 
+    def commit_parents(self, ref, sha):
+        pid = self._pid(ref)
+        path = f"/projects/{pid}/repository/commits/{urllib.parse.quote(sha, safe='')}"
+        raw = self._request("GET", path) or {}
+        return [str(p) for p in raw.get("parent_ids") or []]
+
     def authenticated_login(self):
         return str((self._request("GET", "/user") or {}).get("username", ""))
 

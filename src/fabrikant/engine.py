@@ -995,6 +995,10 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
     # `approval_when` may remain unmet (ADR 0017).
     if not pol["requires_approval"] or gate_satisfied or any(s.get("approval") for s in loop["steps"]):
         return None
+    approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
+    if (reused := _reused_gate_approval(rn, approval, step_index=None, when=None)) is not None:
+        _apply_reused_approval(rn, reused)
+        return None
     rn.record["steps"].append(
         {
             "name": step_run.TIER_STEP,
@@ -1003,10 +1007,6 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
             "summary": _t("engine.tier_approval_required", v1=pol["tier"]),
         }
     )
-    approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
-    if (reused := _reused_gate_approval(rn, approval, step_index=None, when=None)) is not None:
-        _apply_reused_approval(rn, reused)
-        return None
     msg = _t("engine.tier_pause_approval_required_fabrikant", v1=pol["tier"], v2=rn.run_id, v3=rn.project)
     return _pause_for_approval(rn, step_run.TIER_STEP, approval, msg)
 

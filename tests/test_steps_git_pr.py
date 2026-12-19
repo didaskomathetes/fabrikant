@@ -406,9 +406,10 @@ class _ReuseHost:
     from ``reads`` (the last one repeats), ``compare`` reports ``behind_by``; ``update_error`` makes update-branch
     fail; ``queued`` puts the PR into the merge queue (``None``: host without merge queues)."""
 
-    def __init__(self, reads, *, behind_by=3, update_error=None, queued: bool | None = False):
+    def __init__(self, reads, *, behind_by=3, update_error=None, queued: bool | None = False, parents=None):
         self.reads, self.behind_by, self.update_error, self.queued = list(reads), behind_by, update_error, queued
         self.updates: list[str | None] = []
+        self.parents = parents
 
     def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
         return [_pr()]
@@ -431,6 +432,11 @@ class _ReuseHost:
         self.updates.append(expected_head_sha)
         if self.update_error is not None:
             raise self.update_error
+
+    def commit_parents(self, ref, sha):
+        if self.parents is not None:
+            return list(self.parents)
+        return [str(self.updates[-1]), "base"] if self.updates else []
 
 
 def _run_reuse(monkeypatch, tmp_path, host, ctx=None):
@@ -457,6 +463,7 @@ def test_pr_reused_pr_behind_base_updates_and_records_new_head(monkeypatch, tmp_
     assert host.updates == [_OLD_HEAD]  # bound to the head read
     assert ctx["pr_number"] == "42"
     assert ctx[pr_merge.VERIFIED_HEAD_CTX] == _NEW_HEAD  # pr_merge's queue binding sees the updated head
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == [(_OLD_HEAD, _NEW_HEAD)]
 
 
 def test_pr_reused_pr_update_keeps_foreign_head_unrecorded(monkeypatch, tmp_path):
@@ -466,6 +473,20 @@ def test_pr_reused_pr_update_keeps_foreign_head_unrecorded(monkeypatch, tmp_path
     res, ctx = _run_reuse(monkeypatch, tmp_path, host, ctx)
     assert res["ok"] is True and host.updates == [_OLD_HEAD]
     assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
+
+
+def test_pr_reused_pr_update_foreign_push_during_wait_records_no_edge(monkeypatch, tmp_path):
+    """A foreign head observed while waiting for update-branch is not the update merge: neither verified nor an edge."""
+    foreign = "foreign999"
+    host = _ReuseHost(
+        [_pr(mergeable=True, state="behind"), _pr(head=foreign, mergeable=True)], parents=["other", "base"]
+    )
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True and host.updates == [_OLD_HEAD]
+    assert foreign[:12] in res["summary"]
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
 
 
 def _git_out(repo, *args) -> str:

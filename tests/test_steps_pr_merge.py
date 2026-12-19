@@ -174,22 +174,34 @@ def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None, checks=N
     # (GraphQL; the PR must not be updated if it is queued): that read takes the first PR of the sequence
     seq = [pr_seq[0], *pr_seq]
     rollups = list(checks or [_rollup("")])
+    pending_old = ""
+    parents: dict[str, list[str]] = {}
 
     def _api(method, url, token, payload=None, accept=None):
+        nonlocal pending_old
         if url.endswith("/graphql"):
             if "statusCheckRollup" in payload["query"]:
                 calls.append(("GRAPHQL", "required_checks", None))
                 return rollups.pop(0) if len(rollups) > 1 else rollups[0]
             return {"data": {"repository": {"mergeQueue": None}}}  # no merge queue
         calls.append((method, url.split("/repos/o/r")[1], payload))
+        if "/commits/" in url:
+            sha = url.rsplit("/", 1)[1]
+            return {"sha": sha, "parents": [{"sha": p} for p in parents.get(sha, [])]}
         if url.endswith("/update-branch"):
             if update_exc:
                 raise update_exc
+            pending_old = str((payload or {}).get("expected_head_sha") or "")
             return {"message": "Updating pull request branch."}
         if "/compare/" in url:
             return {"behind_by": behind_by}
         if method == "GET":
-            return seq.pop(0) if len(seq) > 1 else seq[0]
+            pr = seq.pop(0) if len(seq) > 1 else seq[0]
+            head = str((pr.get("head") or {}).get("sha") or "")
+            if pending_old and head and head != pending_old:
+                parents[head] = [pending_old, "base"]
+                pending_old = ""
+            return pr
         if merge_exc is not None:
             raise merge_exc
         return {"merged": True}
@@ -249,8 +261,10 @@ def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 0})
     assert res["ok"] is True
     upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
-    # one poll finds the new head, then straight to the merge — no check-wait polls in between
-    assert calls[upd + 1] == ("GET", "/pulls/7", None) and calls[upd + 2][1].endswith("/merge")
+    merge = next(i for i, c in enumerate(calls) if c[1].endswith("/merge"))
+    # one poll finds the new head, verify it is the update merge, then straight to the merge — no check-wait polls
+    assert calls[upd + 1] == ("GET", "/pulls/7", None)
+    assert calls[upd + 2] == ("GET", f"/commits/{NEW}", None) and merge == upd + 3
 
 
 def test_update_branch_checks_never_settle_merge_405_is_outcome(monkeypatch):
@@ -883,6 +897,9 @@ class _UpdateHost(_ChecksHost):
             raw={"mergeable_state": "clean"},
         )
 
+    def commit_parents(self, repo, sha):
+        return [OLD, "base"] if sha == NEW else []
+
     def get_pr(self, repo, number):
         self.get_calls += 1
         if not self.behind and self.get_calls >= 4 and self.read_errors:
@@ -956,3 +973,66 @@ def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):
         update._wait_for_checks(host.pr)
     assert exc.value.failure["failure_kind"] == "transient"
     assert "behind" in exc.value.failure["summary"]
+
+
+class _UpdateEdgeHost(_ChecksHost):
+    """Fake provider for `_BranchUpdate._update`: update-branch reports ``new`` and ``parents`` are what the host
+    reports for that commit."""
+
+    def __init__(self, new, parents):
+        super().__init__(
+            pr=PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", mergeable=True, raw={})
+        )
+        self.new, self.parents = new, parents
+        self.updated = False
+
+    def update_branch(self, repo, number, *, expected_head_sha=None):
+        self.updated = True
+
+    def get_pr(self, repo, number):
+        head = self.new if self.updated else OLD
+        return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", head, "main", mergeable=True, raw={})
+
+    def commit_parents(self, repo, sha):
+        return list(self.parents)
+
+
+def test_update_branch_update_records_edge_only_for_the_own_merge_commit(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx: dict = {}
+    host = _UpdateEdgeHost(NEW, [OLD, "base"])
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 0, ctx=ctx)  # type: ignore[reportArgumentType]
+
+    pr = update._update(OLD)
+
+    assert pr.head_sha == NEW and update.head == NEW
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == [(OLD, NEW)]
+
+
+def test_update_branch_foreign_head_during_update_wait_records_no_edge(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx: dict = {}
+    foreign = "foreign333"
+    host = _UpdateEdgeHost(foreign, ["other", "base"])
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 0, ctx=ctx)  # type: ignore[reportArgumentType]
+
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._update(OLD)
+
+    assert exc.value.failure["failure_kind"] == "outcome"
+    assert foreign[:12] in exc.value.failure["summary"]
+    assert update.head == ""
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
+
+
+def test_update_branch_single_parent_push_records_no_edge(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx: dict = {}
+    host = _UpdateEdgeHost(NEW, [OLD])
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 0, ctx=ctx)  # type: ignore[reportArgumentType]
+
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._update(OLD)
+
+    assert exc.value.failure["failure_kind"] == "outcome"
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []

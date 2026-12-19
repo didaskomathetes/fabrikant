@@ -53,7 +53,13 @@ from ..i18n import t
 from ..runmodel import FailureKind
 from ..validation import validate_branch_name
 from .git import _git
-from .pr_merge import VERIFIED_HEAD_CTX, conflicts_with_base, record_update_branch, wait_for_updated_pr
+from .pr_merge import (
+    VERIFIED_HEAD_CTX,
+    conflicts_with_base,
+    record_update_branch,
+    verify_update_branch_head,
+    wait_for_updated_pr,
+)
 
 # update-branch answers 422 for a real merge conflict and for a stale expected_head_sha.
 _UPDATE_REJECTED_STATUS = 422
@@ -155,9 +161,12 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, bra
     updated = wait_for_updated_pr(provider, repo, number, head)
     if updated is None:
         raise _UpdateNotObserved
+    own = verify_update_branch_head(provider, repo, number, head, updated.head_sha)
+    if own is False:
+        return t("steps.pr.pr_reused_pr_update_head_moved", head=(updated.head_sha or "?")[:12])
     if worktree is not None:
         _fast_forward(ctx, worktree, branch, updated.head_sha)
-    _record_updated_head(ctx, head, updated.head_sha)
+    _record_updated_head(ctx, head, updated.head_sha, record_edge=own is True)
     return t("steps.pr.pr_reused_pr_update_branch", head=updated.head_sha[:12])
 
 
@@ -188,14 +197,16 @@ def _in_merge_queue(provider: Provider, repo: str, number: int) -> bool:
         return False
 
 
-def _record_updated_head(ctx: dict, old_head: str, new_head: str) -> None:
+def _record_updated_head(ctx: dict, old_head: str, new_head: str, *, record_edge: bool = True) -> None:
     """The head update-branch made from ``old_head`` is this run's head for later steps (``pr_merge``'s queue binding,
     reviews) — unless the run was bound to another head (e.g. the trigger's), which a push by someone else replaced:
-    that push is never laundered into a head of this run."""
+    that push is never laundered into a head of this run. ``record_edge``: only a verified update-branch merge may
+    become an approval-reuse edge (ADR 0104)."""
     bound = str(ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
     if not bound or bound == old_head:
         ctx[VERIFIED_HEAD_CTX] = new_head
-        record_update_branch(ctx, old_head, new_head)
+        if record_edge:
+            record_update_branch(ctx, old_head, new_head)
 
 
 def _find_open_pr(provider: Provider, repo_cfg: str, head_branch: str) -> PullRequest | None:

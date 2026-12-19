@@ -433,6 +433,10 @@ class Provider(ABC):
         """All commits of a pull/merge request, oldest first. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: pr_commits")
 
+    def commit_parents(self, ref: str, sha: str) -> list[str]:
+        """Parent SHAs of commit ``sha``, first parent first. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: commit_parents")
+
     def authenticated_login(self) -> str:
         """Login of the account the credentials belong to. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: authenticated_login")

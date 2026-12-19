@@ -319,3 +319,4 @@ def test_a_tier_gate_is_reused_on_a_retry_for_the_same_head(project):
 
     assert retry["status"] == "pass"
     assert len(_requests()) == 1
+    assert all(s.get("name") != "tier-approval" and s.get("status") != "waiting" for s in retry["steps"])
