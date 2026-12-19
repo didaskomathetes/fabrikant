@@ -95,12 +95,17 @@ def _approval_context(
     The optional step field `approval_reason` (template, e.g. "{reasoning}" from
     a previous llm step) provides the domain rationale ('why')."""
     pr = _pr_link(spec, trigger, run_ctx)
+    head_sha = ""
+    if pr:
+        # The reviewed head: a head the run updated itself (update-branch) replaces the trigger's.
+        head_sha = str((run_ctx or {}).get("pr_verified_head_sha") or (run_ctx or {}).get("pr_head_sha") or "")
     req = ApprovalRequest(
         reason=reason,
         condition=condition,
         issue=_issue_link(spec, trigger),
         pr=pr,
         pr_title=str((run_ctx or {}).get("pr_title") or "") if pr else "",
+        head_sha=head_sha,
     )
     if step is not None:
         req = replace(

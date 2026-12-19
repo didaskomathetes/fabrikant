@@ -5,6 +5,7 @@ import pytest
 
 from fabrikant import issue_context
 from fabrikant.hosting import Issue
+from fabrikant.issue_context import neutralize_slice_refs
 from fabrikant.steps import llm as llm_step
 from fabrikant.steps.agent import _step_agent
 from fabrikant.steps.extra_context import KEY, unresolved_issue_vars_failure
@@ -58,6 +59,22 @@ def test_explicit_vars_win_and_repo_falls_back_to_spec(provider):
 def test_nothing_fetched_for_trigger_runs_or_without_a_number(provider, trigger, ctx):
     _fill(ctx, trigger)
     assert provider.asked == []
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("#165.6 Kubernetes run Job manifest", "165.6 Kubernetes run Job manifest"),
+        ("#141.1", "141.1"),
+        ("Slice #165.6 and #165.7 done", "Slice 165.6 and 165.7 done"),
+        ("Fix crash on #165", "Fix crash on #165"),  # plain issue reference stays untouched
+        ("Version 1.2", "Version 1.2"),
+    ],
+)
+def test_neutralize_slice_refs(title, expected):
+    assert neutralize_slice_refs(title) == expected
+    issue = Issue(8, title, "", "open", [], "")
+    assert issue_context.issue_vars(issue)["issue_title"] == expected
 
 
 def test_failed_lookup_warns_and_continues(monkeypatch):
