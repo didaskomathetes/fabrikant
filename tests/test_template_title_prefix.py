@@ -46,3 +46,15 @@ def test_prefix_can_follow_the_issue_label(template, projects_dir, tmp_path):
 
     assert substitute(title, values) == "fix: Crash on empty config (auto)"
     assert substitute(message, values) == "fix: Crash on empty config (Issue #7, auto)"
+
+
+@pytest.mark.parametrize("template", DEFAULTS)
+def test_slice_issue_title_does_not_close_the_parent(template, projects_dir, tmp_path):
+    """Issue #719: `fix: #165.6 …` would make GitHub close parent #165 when the slice merges."""
+    title, message = _titles(template, projects_dir, tmp_path, title_prefix="{issue_commit_type}")
+    values = issue_vars(Issue(8, "#165.6 Kubernetes run Job manifest", "", "open", ["bug"], ""))
+
+    rendered = substitute(title, values)
+    assert rendered == "fix: 165.6 Kubernetes run Job manifest (auto)"
+    assert "#165" not in rendered
+    assert "#165" not in substitute(message, values)

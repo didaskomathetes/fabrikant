@@ -833,6 +833,40 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
     assert rec["failure_kind"] == "interrupted"  # ADR 0035: Dead-Man's-Switch → interrupted
 
 
+def _run_start_event(run_id: str, seq: int, ts: str) -> None:
+    """Seed a ``run_start`` session-log event for a stored run (as a start/resume does)."""
+    STORE.backend().session_log.event(run_id, seq, ts, "run_start", "", "", "", '{"loop": "l", "trigger": "approve"}')
+
+
+def test_stale_runs_leaves_resumed_run_alone_when_resumed_execution_is_young(runs_dir):
+    """#711: time paused at a gate does not count; age is measured from the latest run_start (resume)."""
+    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    _run_start_event("r1", 1, started)
+    _run_start_event("r1", 2, datetime.fromtimestamp(time.time() - 45 * 60, tz=UTC).isoformat())
+    _FakeSched()._check_stale_runs()
+    assert stored_run("r1", "p")["status"] == "running"
+
+
+def test_stale_runs_reaps_resumed_run_whose_resumed_execution_exceeded_limit(runs_dir, monkeypatch):
+    """#711: a resumed run still stuck longer than the limit since its latest start is reaped as today."""
+    from fabrikant import metrics
+
+    started = datetime.fromtimestamp(time.time() - 16 * 3600, tz=UTC).isoformat()
+    resumed = datetime.fromtimestamp(time.time() - 7 * 3600, tz=UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    _run_start_event("r1", 1, started)
+    _run_start_event("r1", 2, resumed)
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+    before = metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale")
+    _FakeSched()._check_stale_runs()
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "error"
+    assert rec["error"] == t("runs.stale_error", hours="6")
+    assert rec["failure_kind"] == "interrupted"
+    assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
+
+
 def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, monkeypatch):
     """The dead man's switch increments the reaper KPI (production wiring)."""
     from datetime import datetime
