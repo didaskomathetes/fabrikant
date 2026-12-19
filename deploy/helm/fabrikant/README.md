@@ -202,6 +202,22 @@ bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. Wit
 verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
 data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
 
+The run Job pods resolve the runs' LLM connections from the store, and the connection secrets are
+Fernet-encrypted with `FABRIKANT_SECRET_KEY` — without that key the runs cannot decrypt them. Host steps
+(merge, push) likewise resolve the GitHub tokens from the env file `FABRIKANT_ENV_FILE` names, and the
+reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`. List the keys of `existingSecret` the run Job pods
+should also carry in `dispatcher.runJobSecretKeys` (e.g. `["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE",
+"FABRIKANT_REVIEWER_LOGIN"]`); each becomes a pod `secretKeyRef` under its own name, never a Secret value or
+an RBAC Secret rule. The default is empty, so the run Job pods carry only the database URL. The keys must be
+valid env names and `FABRIKANT_DB_URL` is reserved for the database reference (the schema rejects both).
+
+Trust note: the run Job pods are the runs' own orchestrators. Listing `FABRIKANT_SECRET_KEY` lets them
+decrypt every connection secret in the store — the same master key the dispatcher and server carry, and
+what the agent steps need to resolve their run's connection. A deployment that cannot give the runs the
+master key cannot run agent steps in dispatcher mode. The listed keys must exist in `existingSecret` —
+Helm cannot check the Secret's contents, and a missing key leaves the run Job pod in
+`CreateContainerConfigError`.
+
 ## Local k3d cluster
 
 [`values-k3d.yaml`](values-k3d.yaml) assumes a cluster with the registry `k3d-fabrikant-registry.localhost:5111`
