@@ -27,11 +27,25 @@ GITHUB_HOST = "github.com"
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
-# Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).
+# Helper scripts packaged in the wheel (`src/fabrikant/scripts/` plus the repository's `scripts/` copied in
+# at build time, ADR 0105), run on the host or in the agent container (`{fabrikant_scripts}`).
 SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
+
+
+def shipped_scripts_dirs() -> tuple[Path, ...]:
+    """Directories whose helper scripts ship with this fabrikant version, in priority order.
+
+    Installed wheel: only the package's ``scripts/``. In a source checkout the package directory holds
+    ``pr-status.py`` (the full copy) while the repository's ``scripts/`` holds the rest (packed into the
+    wheel at build time); the package copy wins on a name clash. Monkeypatching ``SCRIPTS_DIR`` replaces
+    the list, so tests can exercise custom packaged copies without the checkout leaking in."""
+    dirs = [SCRIPTS_DIR]
+    if SCRIPTS_DIR == PACKAGE_DIR / "scripts" and is_source_checkout(_CHECKOUT_ROOT):
+        dirs.append(_CHECKOUT_ROOT / "scripts")
+    return tuple(dirs)
 
 
 def user_home() -> Path:

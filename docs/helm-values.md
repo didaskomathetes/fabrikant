@@ -14,7 +14,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | Value | Type | Default | Constraints | Description |
 |---|---|---|---|---|
 | *(root)* | object |  | type `"object"`; $schema `"https://json-schema.org/draft-07/schema#"` | — |
-| `image` | object |  | type `"object"` | — |
+| `image` | object |  | type `"object"` | Ship the running fabrikant version and its packaged helper scripts (`fabrikant/scripts/`): `scripts/...` references to shipped helpers use this image's copy, so upgrades apply without copying files into spec dirs (ADR 0105). |
 | `auth` | object |  | type `"object"` | — |
 | `postgresql` | object |  | type `"object"` | The run store's database (Kubernetes execution ADR (0075), decision 10). By default the chart deploys one PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra. |
 | `postgresql.persistence` | object |  | — | — |
@@ -34,12 +34,12 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `service` | object |  | — | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
-| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. |
+| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. Spec directories under it may keep deployment-owned helper scripts; a same-named copy of a shipped helper is superseded by the image's packaged copy and reported as drift by `fabrikant validate` when it differs (ADR 0105). |
 | `tmp` | object |  | — | Writable /tmp; the root filesystem is read-only. |
 | `resources` | object |  | — | Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps): size the limits for your loops, not just for the server. |
 | `resources.requests` | object |  | — | — |
 | `resources.limits` | object |  | — | — |
-| `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | type `"string"`; min length `1` | — |
+| `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | type `"string"`; min length `1` | Ship the running fabrikant version and its packaged helper scripts (`fabrikant/scripts/`): `scripts/...` references to shipped helpers use this image's copy, so upgrades apply without copying files into spec dirs (ADR 0105). |
 | `image.tag` | string | `""` | type `"string"` | Empty: the chart's appVersion. |
 | `image.digest` | string | `""` | type `"string"`; pattern `^(sha256:[a-f0-9]{64})?$` | `sha256:...`; wins over `tag`. |
 | `image.pullPolicy` | string | `"IfNotPresent"` | one of `"Always"`, `"IfNotPresent"`, `"Never"` | Kubernetes image pull policy of the server container. |

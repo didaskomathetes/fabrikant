@@ -499,3 +499,150 @@ def test_fabrikant_data_from_env_file(tmp_path):
         check=True,
     )
     assert out.stdout.strip() == str(data / "projects")
+
+
+# ---------------------------------------------------------------- Packaged helper scripts (ADR 0105)
+def _packaged(tmp_path, monkeypatch, **files):
+    """Point the packaged scripts at a temp directory (no checkout fallback)."""
+    packaged = tmp_path / "packaged"
+    for name, content in files.items():
+        path = packaged / "scripts" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    monkeypatch.setattr(config, "SCRIPTS_DIR", packaged / "scripts")
+    return packaged / "scripts"
+
+
+def test_packaged_script_wins_over_old_spec_directory_copy(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    old = spec.parent / "scripts" / "scan.sh"
+    old.parent.mkdir(parents=True)
+    old.write_text("old\n")
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path / "home")
+    assert spec_sources.resolve_relative("scripts/scan.sh", spec) == packaged / "scan.sh"
+    resolved = spec_sources.resolve_script_references("bash scripts/scan.sh", spec)
+    assert resolved.command == f"bash {packaged / 'scan.sh'}"
+    assert resolved.rewrites[0].resolved == str(packaged / "scan.sh")
+
+
+def test_deployment_owned_script_in_spec_directory_is_kept(tmp_path, monkeypatch):
+    _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    custom = spec.parent / "scripts" / "custom.sh"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("echo custom\n")
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path / "home")
+    assert spec_sources.resolve_relative("scripts/custom.sh", spec) == custom
+    assert spec_sources.resolve_helper_paths(["custom.sh"], spec) == [str(custom)]
+    assert spec_sources.resolve_relative("scripts/missing.sh", spec) == tmp_path / "home" / "scripts" / "missing.sh"
+
+
+def test_shipped_script_path_refuses_escapes_and_absolute(tmp_path, monkeypatch):
+    _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    assert spec_sources.shipped_script_path("scripts/../secret") is None
+    assert spec_sources.shipped_script_path("/etc/passwd") is None
+    assert spec_sources.shipped_script_path("prompts/p.md") is None
+    assert spec_sources.shipped_script_path("scripts/missing.sh") is None
+    assert spec_sources.shipped_script_path("scripts") is None
+
+
+def test_shipped_scripts_dirs_adds_checkout_and_respects_monkeypatch(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    (checkout / "src" / "fabrikant").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text("")
+    (checkout / "scripts").mkdir()
+    original = config.PACKAGE_DIR / "scripts"
+    monkeypatch.setattr(config, "SCRIPTS_DIR", original)
+    monkeypatch.setattr(config, "_CHECKOUT_ROOT", checkout)
+    assert config.shipped_scripts_dirs() == (original, checkout / "scripts")
+    custom = tmp_path / "custom"
+    monkeypatch.setattr(config, "SCRIPTS_DIR", custom)
+    assert config.shipped_scripts_dirs() == (custom,)
+
+    no_checkout = tmp_path / "plain"
+    no_checkout.mkdir()
+    monkeypatch.setattr(config, "SCRIPTS_DIR", original)
+    monkeypatch.setattr(config, "_CHECKOUT_ROOT", no_checkout)
+    assert config.shipped_scripts_dirs() == (original,)
+
+
+def test_is_shipped_script_matches_files_in_packaged_directories(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    assert spec_sources.is_shipped_script(packaged / "scan.sh")
+    other = tmp_path / "other.sh"
+    other.write_text("x")
+    assert not spec_sources.is_shipped_script(other)
+
+
+def test_script_drift_warnings_report_differing_packaged_copy(tmp_path, monkeypatch):
+    packaged = _packaged(
+        tmp_path,
+        monkeypatch,
+        **{"scan.sh": "new\n", "sub/helper.py": "new\n", "same.sh": "same\n"},
+    )
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    scripts = spec.parent / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "scan.sh").write_text("old\n")
+    (scripts / "sub").mkdir()
+    (scripts / "sub" / "helper.py").write_text("old\n")
+    (scripts / "same.sh").write_text("same\n")
+    (scripts / "custom.sh").write_text("custom\n")
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 2
+    assert any("scripts/scan.sh" in w and str(packaged / "scan.sh") in w for w in warnings)
+    assert any("scripts/sub/helper.py" in w for w in warnings)
+
+
+def test_script_drift_warnings_absent_when_no_scripts_or_unreadable_diff(tmp_path, monkeypatch):
+    _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    assert spec_sources.script_drift_warnings(spec) == []
+    scripts = spec.parent / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "scan.sh").write_text("old\n")
+    assert spec_sources._content_differs(tmp_path, scripts / "scan.sh") is False
+
+
+def test_packaged_script_resolution_reports_worktree_difference(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    work = tmp_path / "work"
+    (work / "scripts").mkdir(parents=True)
+    (work / "scripts" / "scan.sh").write_text("old\n")
+    result = spec_sources.resolve_script_references("bash scripts/scan.sh", spec, workdir=work)
+    assert result.command == f"bash {packaged / 'scan.sh'}"
+    assert result.rewrites[0].worktree == str(work / "scripts" / "scan.sh")
+    assert result.rewrites[0].worktree_differs is True
+
+
+def test_drift_warning_is_reported_by_validate_and_spec_loading(tmp_path, monkeypatch, projects_dir, capsys, caplog):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = projects_dir / "p.fabrikant.yaml"
+    spec.write_text(_spec_text(tmp_path))
+    scripts = projects_dir / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "scan.sh").write_text("old\n")
+    monkeypatch.setattr(specs, "_logged_identity_warnings", set())
+    with caplog.at_level("WARNING"):
+        specs.load_projects()
+    assert any("scripts/scan.sh" in rec.getMessage() for rec in caplog.records)
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_validate(argparse.Namespace(specs=[], offline=False))
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "⚠ p:" in out and "scripts/scan.sh" in out and str(packaged / "scan.sh") in out
+
+
+def test_packaged_scripts_are_not_copied_into_the_spec_snapshot(tmp_path, monkeypatch):
+    from fabrikant import spec_snapshot
+
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    spec.parent.mkdir(parents=True)
+    data = {"name": "p", "root": str(tmp_path), **yaml.safe_load(_spec_text(tmp_path))}
+    data["loops"]["l1"]["steps"].append({"type": "shell", "cmd": "bash scripts/scan.sh"})
+    snapshot = spec_snapshot.build_snapshot(data)
+    assert "scripts/scan.sh" not in snapshot["files"]
+    assert packaged / "scan.sh" == spec_sources.shipped_script_path("scripts/scan.sh")
