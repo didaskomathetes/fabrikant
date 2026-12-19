@@ -29,6 +29,11 @@ release namespace, where the dispatcher's Role lives — whatever the step names
 {{- $dbRef := dict "name" "FABRIKANT_DB_URL" "secret" $dbSecret "key" (include "fabrikant.dbUrlKey" .) }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" (list $dbRef | toJson) }}
 {{- end }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_VOLUME" (dict
+  "claim" (include "fabrikant.claimName" .)
+  "mountPath" .Values.persistence.mountPath | toJson) }}
+{{- /* The run Job pods also need the data volume: the run's specs, clones and bare origin live there. */ -}}
+{{- $runJobEnv := list (dict "name" "FABRIKANT_HOME" "value" .Values.persistence.mountPath) }}
 {{- $external := and (not .Values.postgresql.enabled) $dbSecret }}
 {{- if $external }}
 {{- $caCert := ternary "/etc/fabrikant/db-ca/ca.crt" "system" (not (empty .Values.database.tls.caSecret)) }}
@@ -36,14 +41,14 @@ release namespace, where the dispatcher's Role lives — whatever the step names
 {{- $_ := set $managed "PGSSLROOTCERT" $caCert }}
 {{- /* The run Job pods reach the same external database: they verify its certificate the same way
 (FABRIKANT_K8S_RUN_JOB_ENV), with the CA Secret mounted into the pod when there is one. */ -}}
-{{- $runJobEnv := list
+{{- $runJobEnv = concat $runJobEnv (list
   (dict "name" "PGSSLMODE" "value" "verify-full")
-  (dict "name" "PGSSLROOTCERT" "value" $caCert) }}
-{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
+  (dict "name" "PGSSLROOTCERT" "value" $caCert)) }}
 {{- with .Values.database.tls.caSecret }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_CA" (dict "secret" . "key" $.Values.database.tls.caKey | toJson) }}
 {{- end }}
 {{- end }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
 {{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) }}
 {{- if ne (((.Values.dispatcher).serviceAccount).create) false }}
 apiVersion: v1

@@ -192,10 +192,11 @@ Jobs are created in the release namespace (where the Role lives) and run the cha
 with `env.FABRIKANT_K8S_RUN_JOB_IMAGE` if you keep the orchestrator elsewhere, and name the pull Secrets of
 a private registry with `env.FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` (the run Job pods do not inherit the
 chart's `imagePullSecrets`). Their pods run under their own
-ServiceAccount (`dispatcher.runJobServiceAccount.*`) and create the execution pods in the step namespace —
+ServiceAccount (`dispatcher.runJobServiceAccount.*`), mount the chart's data volume at
+`persistence.mountPath` as their `FABRIKANT_HOME`, and create the execution pods in the step namespace —
 bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
 verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
-data volume is ReadWriteOnce, so the server and dispatcher pods must land on one node.
+data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
 
 ## Local k3d cluster
 

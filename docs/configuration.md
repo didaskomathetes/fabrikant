@@ -139,6 +139,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUN_JOB_NAMESPACE` | — | Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`) |
 | `FABRIKANT_K8S_RUN_JOB_ENV` | — | Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod |
 | `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |
+| `FABRIKANT_K8S_RUN_JOB_VOLUME` | — | Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
@@ -394,11 +395,14 @@ permission: a pushed workflow runs with the repository's CI credentials before a
 `push_identity: <name>`, a second GitHub App configured like the others: `<NAME>_APP_ID` (client ID or app ID),
 `<NAME>_APP_KEY_FILE` (PEM key) and `<NAME>_INSTALLATION_ID` in `fabrikant.env` or the server environment
 (`builder` and `reviewer` are refused as names). Create the app with the repository permissions **Contents: read and
-write**, **Workflows: read and write** and **Metadata: read**, no events, and install it on **only the target
-repository**. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to that
-repository and those permissions, and keeps it in the server process only (never in a file, an environment
-variable, a step or an agent). The code-host capability is `SignedPush` (ADR 0076 ports); hosts without it (GitLab
-today) cannot use `decide`.
+write** (and **Workflows: read and write** when a `decide` rule covers workflow files) and **Metadata: read**, no
+events, and install it on the target repository. Loading the spec, starting the server and creating a `git_push`
+request check that the installation reaches the repository with those permissions: a missing installation or
+permission is a warning at load and an `environment` error before the request names the identity, the repository
+and what is missing. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to
+the repository and the permissions the patch needs, and keeps it in the server process only (never in a file, an
+environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
+`SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
