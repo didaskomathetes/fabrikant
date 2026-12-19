@@ -204,7 +204,7 @@ def cmd_validate(args):
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
-            for warning in identity_warnings(spec):
+            for warning in identity_warnings(spec, check_push=not args.offline):
                 print(f"  ⚠ {name}: {warning}")
             if not args.offline:
                 _warn_connection_refs(name, spec)

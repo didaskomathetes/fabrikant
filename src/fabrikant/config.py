@@ -883,6 +883,11 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "CA certificate",
     ),
     EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_VOLUME",
+        _X,
+        "Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod",
+    ),
+    EnvVar(
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",

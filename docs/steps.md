@@ -385,14 +385,23 @@ root); a glob that can never match a repository path fails validation.
   request stays `approved` and is retried in the background with backoff, then the run is woken.
 - **Requirements:** a `decide` rule needs `push_identity` and a code host that can push as a separate identity
   (GitHub; [configuration](configuration.md#github-identity-and-commits)); otherwise the spec fails when it is
-  loaded. Decision requests need the SQL run store.
+  loaded. While loading a spec, on server start and before a `git_push` request is made, fabrikant checks that the
+  push identity's app installation reaches the project repository with `contents: write` and, when a `decide` rule
+  covers workflow files, `workflows: write`: a missing installation or permission is a warning at load and a clear
+  `environment` error before the request, naming the identity, the repository and what is missing. A failed token
+  mint during an approved push records GitHub's own message in the request's result. Decision requests need the SQL
+  run store.
 
 The check is enforced for pushes in the server process (`git` steps, `pr_review` fixes, request effects), from the
 project spec and the run record. Child processes (relay, `python -m fabrikant.push`) get the rules, the run's bound
 branch and `protected_branches` through the environment variable `FABRIKANT_PROTECTED_PATHS`, which the process
 itself controls: there the check is cooperative, not an enforcement boundary. Pushes that bypass fabrikant
 (a shell step running `git push` with the builder token) are not checked; the code host covers only workflow files
-(the everyday identity has no right to push them). One push path for every push is issue #338.
+(the everyday identity has no right to push them). An agent step also checks its own change before the next
+step: a change under `.github/workflows/` without a `decide` rule routed through a configured `push_identity`
+fails the step early as `outcome` (before lint/test); a push the code host refuses for the missing `workflows`
+permission is `environment`, with the refused path and permission in the summary. One push path for every push is
+issue #338.
 
 **Locking** (ADR 0020, ADR 0028): each run of a loop works in its own git worktree and occupies one of the
 project's `max_parallel` slots ([worktrees](operations.md#parallel-runs-and-worktrees-adr-0028)). A loop with

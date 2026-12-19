@@ -69,6 +69,19 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set e
 
 After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restart deploy/fabrikant`.
 
+## Upgrading from 0.3.x (0.4.0)
+
+0.4.0 adds the top-level `dispatcher` and `chatMcp` values sections (both off by default). Helm's
+`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so those
+sections are missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
+values defaults are absent too. Across chart versions, prefer
+[`--reset-then-reuse-values`](https://helm.sh/docs/helm/helm_upgrade/#options) (Helm 3.14+), which merges
+the stored values over the new chart's defaults, over `--reuse-values`:
+
+```bash
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reset-then-reuse-values
+```
+
 ## Values
 
 Every value with type, default and description: [Helm values](../../../docs/helm-values.md) (generated).
@@ -183,10 +196,11 @@ Jobs are created in the release namespace (where the Role lives) and run the cha
 with `env.FABRIKANT_K8S_RUN_JOB_IMAGE` if you keep the orchestrator elsewhere, and name the pull Secrets of
 a private registry with `env.FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` (the run Job pods do not inherit the
 chart's `imagePullSecrets`). Their pods run under their own
-ServiceAccount (`dispatcher.runJobServiceAccount.*`) and create the execution pods in the step namespace —
+ServiceAccount (`dispatcher.runJobServiceAccount.*`), mount the chart's data volume at
+`persistence.mountPath` as their `FABRIKANT_HOME`, and create the execution pods in the step namespace —
 bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
 verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
-data volume is ReadWriteOnce, so the server and dispatcher pods must land on one node.
+data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
 
 ## Local k3d cluster
 

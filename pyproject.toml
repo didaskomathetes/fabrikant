@@ -106,6 +106,7 @@ dev = [
     "kubernetes>=37",
     # Transitive (torch/huggingface-hub): pin to the CVE-free release so pip-audit stays green.
     "filelock>=4.3.0",
+    "pytest-timeout>=2.4.0",
 ]
 
 [tool.sonar]
@@ -180,6 +181,11 @@ ignore = [
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+# Per-test timeout (pytest-timeout): a hung test fails as a normal test failure within 480 s, well below the
+# 1800 s test-step budget, so the develop loop's fix round can act. Signal method lets the rest of the run continue.
+# Override on the command line with `--timeout=<seconds>` (e.g. for a quick deliberately-hung test).
+timeout = 480
+timeout_method = "signal"
 # A plain `pytest` skips the slow tiers (browser, perf); a later `-m` on the command line replaces this one, so CI and
 # `pytest -m browser` / `-m perf` are unchanged.
 addopts = "-q -m \"not browser and not perf\""
