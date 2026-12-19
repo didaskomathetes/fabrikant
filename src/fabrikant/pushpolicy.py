@@ -68,6 +68,8 @@ POLICY_ENV = "FABRIKANT_PROTECTED_PATHS"
 IDENTITY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 RESERVED_IDENTITIES = frozenset({"builder", "reviewer"})
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree: base of a history without a parent
+#: A workflow path probed against the decide globs: any rule covering it needs `workflows: write` on the push app.
+WORKFLOWS_PROBE = ".github/workflows/ci.yml"
 GIT_TIMEOUT_S = 300
 #: Diff options of every patch a push decision or secret scan reads: no colour, no external diff or textconv driver,
 #: no rename detection (the header paths must be the paths that change), full blob ids.
@@ -131,6 +133,12 @@ class PushPolicy:
     def decides(self) -> bool:
         """Whether a rule turns pushes into decision requests (needs a push identity and the host capability)."""
         return any(r.action is PolicyAction.DECIDE for r in self.rules)
+
+    @property
+    def needs_workflows(self) -> bool:
+        """Whether a ``decide`` rule can cover workflow files (then the push identity needs ``workflows: write``)."""
+        globs = [g for r in self.rules if r.action is PolicyAction.DECIDE for g in r.paths]
+        return bool(globs) and covered(WORKFLOWS_PROBE, globs)
 
     def matched(self, paths: Iterable[str], action: PolicyAction) -> tuple[str, ...]:
         """The ``paths`` covered by a rule with ``action``."""
@@ -283,6 +291,35 @@ def validate(spec: Mapping[str, object], *, remote: str | None = None) -> list[s
     except HostingError as e:
         return [t("pushpolicy.decide_host_unknown", error=e)]
     return [] if host is not None else [t("pushpolicy.decide_needs_capability")]
+
+
+def push_identity_warnings(spec: Mapping[str, object], *, remote: str | None = None) -> list[str]:
+    """Check a spec's push identity against ``remote`` (its code host, when set): the app installation must reach
+    the repository with ``contents: write`` and, when a ``decide`` rule covers workflow paths, ``workflows: write``.
+
+    Returns warnings (never errors): loading a spec reports a missing installation/permission so the operator
+    sees it before a run, while the push request itself refuses clearly before a human is asked."""
+    policy = PushPolicy.from_spec(spec)
+    if not policy.decides or not policy.identity or not remote:
+        return []
+    from .hosting import HostingError, signed_push_host
+
+    needed = "contents: write, workflows: write" if policy.needs_workflows else "contents: write"
+    try:
+        host = signed_push_host(dict(spec), remote)
+    except HostingError as e:
+        return [
+            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=remote, error=e, needs=needed)
+        ]
+    if host is None:
+        return []
+    try:
+        host.check_push_identity(remote, policy.identity, workflows=policy.needs_workflows)
+    except (HostingError, RuntimeError, OSError) as e:
+        return [
+            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=remote, error=e, needs=needed)
+        ]
+    return []
 
 
 # ── what a push sends ────────────────────────────────────────────────────────

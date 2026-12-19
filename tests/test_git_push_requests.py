@@ -8,6 +8,7 @@ respond. The code host is :class:`test_apicommit.FakeGitHub` on a bare repositor
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -18,22 +19,24 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from helpers import http_error
 from test_apicommit import FakeGitHub
 
-from fabrikant import apicommit, chat, config, gitops, pushpolicy, specs
+from fabrikant import apicommit, chat, config, ghapp, gitops, pushpolicy, specs
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import git_push, owner, service, staleness, store
 from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid, StaleCheckFailed
 from fabrikant.decisions.owner import EffectOwner
 from fabrikant.engine import run_loop
 from fabrikant.failures import GitError
-from fabrikant.hosting import GitHubProvider, PushCredential, RepoRef
+from fabrikant.hosting import GitHubProvider, HostingError, PushCredential, RepoRef
 from fabrikant.relay.workspace import Workspace, branch_name
 from fabrikant.runmodel import DecisionStatus
 from fabrikant.runs import get_run
 from fabrikant.steps import git as git_step
 
 WORKFLOW = ".github/workflows/ci.yml"
+REAL_SCOPED_PUSH_CREDENTIAL = GitHubProvider.scoped_push_credential
 OPERATOR = Actor.human("ann", "operator")
 S = DecisionStatus
 
@@ -78,6 +81,7 @@ def host(tmp_path, monkeypatch):
         return PushCredential(identity=identity, repo="o/r", token="ghs_minted_push_token")
 
     monkeypatch.setattr(GitHubProvider, "scoped_push_credential", mint)
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", lambda *a, **k: None)
     return repo, origin, fake, minted
 
 
@@ -1276,3 +1280,52 @@ def test_a_permanent_error_at_approval_still_fails(host, projects_dir, monkeypat
     decided = service.respond(request_id, "approve", actor=OPERATOR, wake=_resume, retry=lambda: retries.append("r"))
 
     assert decided.status is S.FAILED and "no app" in (decided.result or "") and retries == []
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_run_without_installation_access_fails_before_the_push_request(host, projects_dir, monkeypatch):
+    repo, _origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    reason = (
+        "push identity 'workflow_pusher' for repository o/r (needs contents: write, workflows: write): "
+        "GitHub App workflow_pusher: There is at least one repository that does not exist or is not "
+        "accessible to the parent installation"
+    )
+    monkeypatch.setattr(
+        GitHubProvider, "check_push_identity", lambda *a, **k: (_ for _ in ()).throw(HostingError(reason))
+    )
+
+    rec = run_loop("dp", "s")
+
+    assert rec["status"] == "fail" and rec["failure_kind"] == "environment"
+    push = next(s for s in rec["steps"] if s["name"] == "push")
+    assert push["status"] == "fail" and push["failure_kind"] == "environment"
+    assert "workflow_pusher" in push["summary"] and "o/r" in push["summary"]
+    assert "not accessible to the parent installation" in push["summary"]
+    assert store.decision_store().list(store.Query(limit=50)).items == []
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_mint_failure_at_approval_records_githubs_message(host, projects_dir, monkeypatch, tmp_path):
+    repo, _origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    key = tmp_path / "key.pem"
+    key.write_text("dummy")
+    monkeypatch.setenv("WORKFLOW_PUSHER_APP_ID", "1")
+    monkeypatch.setenv("WORKFLOW_PUSHER_APP_KEY_FILE", str(key))
+    monkeypatch.setenv("WORKFLOW_PUSHER_INSTALLATION_ID", "7")
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+    message = "There is at least one repository that does not exist or is not accessible to the parent installation"
+
+    def refused(*a, **k):
+        raise http_error(422, body=json.dumps({"message": message}).encode())
+
+    monkeypatch.setattr(gitops, "_gh_api", refused)
+    monkeypatch.setattr(GitHubProvider, "scoped_push_credential", REAL_SCOPED_PUSH_CREDENTIAL)
+
+    decided = service.respond(request_id, "approve", actor=OPERATOR, wake=_resume)
+
+    assert decided.status is S.FAILED
+    assert message in (decided.result or "") and "422" not in (decided.result or "")
