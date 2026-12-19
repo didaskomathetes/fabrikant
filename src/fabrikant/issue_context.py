@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import re
+
 from .context import ISSUE_VAR_NAMES
 from .hosting import Issue, get_provider
 from .i18n import t as _t
 
 # Triggers of runs a person starts; their variables come from the caller, not from the scheduler.
 MANUAL_TRIGGERS = frozenset({"manual", "cli", "mcp"})
+
+# Dotted slice/task references like #165.6 (parent issue + slice number).
+_SLICE_REF_RE = re.compile(r"#(\d+(?:\.\d+)+)\b")
+
+
+def neutralize_slice_refs(text: str) -> str:
+    """Drop the ``#`` from dotted slice references (``#165.6`` → ``165.6``).
+
+    Slice issues are titled ``#<parent>.<n> …``. In a generated PR title or commit
+    subject a closing-keyword prefix (``fix:``) directly before ``#165.6`` makes
+    GitHub read ``#165`` and close the still-open parent issue on merge. Rendering
+    the slice number without ``#`` keeps it readable and matches no issue reference.
+    """
+    return _SLICE_REF_RE.sub(r"\1", text)
+
 
 # Conventional Commits type per issue label, the larger version bump first (it wins).
 _COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("hotfix", "fix"), ("documentation", "docs"))
@@ -21,10 +38,14 @@ def _issue_commit_type(labels: list | None) -> str:
 
 
 def issue_vars(issue: Issue) -> dict:
-    """Trigger variables of an on_issue run from an issue (untrusted!)."""
+    """Trigger variables of an on_issue run from an issue (untrusted!).
+
+    ``issue_title`` drops the ``#`` from dotted slice references so generated titles
+    and commit subjects cannot close the parent issue through a closing keyword.
+    """
     return {
         "issue_number": issue.number,
-        "issue_title": issue.title,
+        "issue_title": neutralize_slice_refs(issue.title),
         "issue_body": issue.body,
         "issue_commit_type": _issue_commit_type(issue.labels),  # fixed set, safe in titles
     }
