@@ -657,7 +657,7 @@ MESSAGES: dict[str, str] = {
     "spec_expand.vars_is_a_reserved_runtime": "vars: {k!r} ist eine reservierte Laufzeit-Variable",
     "spec_yaml.duplicate_key": "Doppelter YAML-Schlüssel {key!r}: zuerst in Zeile {first}, wiederholt in Zeile {line} — der frühere Wert würde stillschweigend verworfen",
     "spec_sources.no_spec_found": "Keine Spec gefunden: {spec}",
-    "spec_sources.script_drift_warning": "Hilfsskript {script} im Spec-Verzeichnis unterscheidet sich von der Paketkopie ({packaged}); die Paketkopie wird verwendet",
+    "spec_sources.script_drift_warning": "Hilfsskript {script} unterscheidet sich von der Paketkopie ({packaged}); die Paketkopie wird verwendet",
     "specs.unknown_available": "{where}: {label} '{value}' unbekannt (verfügbar: {v4})",
     "specs.spec_must_be_a_mapping": "Spec muss ein Mapping sein: {path}",
     "specs.unknown_project": "unbekanntes Projekt: {name}",

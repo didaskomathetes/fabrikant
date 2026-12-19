@@ -190,21 +190,51 @@ def _packaged_scripts() -> dict[str, Path]:
     return packaged
 
 
-def script_drift_warnings(spec_path: str | Path) -> list[str]:
-    """Warnings for spec-directory helper scripts that differ from the packaged copy of this version.
+_warned_tool_script_drift: set[str] = set()
 
-    Only same-named packaged scripts are compared: a deployment's own script (a name not shipped with
-    fabrikant) is intentional and never reported. The packaged copy is the one :func:`resolve_relative`
-    runs; the warning names the spec-directory file and packaged source so the operator can update or
-    remove the stale copy. An unreadable file is not claimed to differ."""
-    spec_scripts = Path(spec_path).parent / "scripts"
-    if not spec_scripts.is_dir():
-        return []
+
+def script_drift_warnings(spec_path: str | Path) -> list[str]:
+    """Warnings for local helper scripts that differ from the packaged copy of this version.
+
+    Checks the spec directory's ``scripts/`` plus the installation's ``FABRIKANT_HOME/scripts`` and
+    ``FABRIKANT_DATA/scripts``, because a packaged helper wins over same-named files there too
+    (:func:`resolve_relative`). Installation-level copies are reported once per process. Only
+    same-named packaged scripts are compared: a deployment's own script (a name not shipped with
+    fabrikant) is intentional and never reported; shipped script directories themselves are skipped
+    (a source checkout's repository ``scripts/`` lives under ``FABRIKANT_HOME``). The warning names the
+    local file and packaged source so the operator can update or remove the stale copy. An unreadable
+    file is not claimed to differ."""
+    packaged_scripts = _packaged_scripts()
+    local_dirs = (
+        (Path(spec_path).parent / "scripts", False),
+        (config.FABRIKANT_HOME / "scripts", True),
+        (config.DATA_DIR / "scripts", True),
+    )
     warnings: list[str] = []
-    for rel, packaged in sorted(_packaged_scripts().items()):
-        local = spec_scripts / rel
-        if local.is_file() and _content_differs(packaged, local):
-            warnings.append(t("spec_sources.script_drift_warning", script=f"scripts/{rel}", packaged=packaged))
+    seen_dirs: set[Path] = set()
+    seen_files: set[Path] = set()
+    for scripts_dir, once_per_process in local_dirs:
+        if not scripts_dir.is_dir():
+            continue
+        resolved_dir = scripts_dir.resolve()
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        for rel, packaged in sorted(packaged_scripts.items()):
+            local = scripts_dir / rel
+            if not local.is_file() or is_shipped_script(local):
+                continue
+            resolved = local.resolve()
+            if resolved in seen_files:
+                continue
+            if not _content_differs(packaged, local):
+                continue
+            if once_per_process:
+                if str(resolved) in _warned_tool_script_drift:
+                    continue
+                _warned_tool_script_drift.add(str(resolved))
+            seen_files.add(resolved)
+            warnings.append(t("spec_sources.script_drift_warning", script=local, packaged=packaged))
     return warnings
 
 

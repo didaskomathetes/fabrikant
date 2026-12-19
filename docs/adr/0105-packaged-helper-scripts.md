@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-19
 - Issue: #713
+- Amends: ADR 0047 (decision 2 and the 2026-12-06 addendum — resolution order for shipped helper scripts)
 
 ## Context
 

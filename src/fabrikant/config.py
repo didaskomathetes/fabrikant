@@ -48,6 +48,18 @@ def shipped_scripts_dirs() -> tuple[Path, ...]:
     return tuple(dirs)
 
 
+def shipped_scripts_dir() -> Path:
+    """Single directory that contains all helper scripts shipped with this fabrikant version.
+
+    Installed wheel: the package's ``scripts/``. Source checkout: the repository's ``scripts/`` (all
+    helpers plus the ``pr-status.py`` shim that runs the packaged canonical copy). Monkeypatching
+    ``SCRIPTS_DIR`` keeps that directory, so tests can substitute custom packaged copies."""
+    dirs = list(shipped_scripts_dirs())
+    if len(dirs) > 1:
+        return dirs[-1]
+    return dirs[0]
+
+
 def user_home() -> Path:
     """The user's home directory, or a clear error if there is none.
 

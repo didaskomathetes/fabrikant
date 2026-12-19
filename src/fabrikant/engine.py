@@ -731,9 +731,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             "run_id": rn.run_id,
             # Installation home. An installed wheel has no helper scripts here (see `fabrikant_scripts`).
             "fabrikant_home": str(config.FABRIKANT_HOME),
-            # Packaged helper scripts (e.g. pr-status.py): specs and prompts of other projects call them
-            # from their own worktree, in a checkout as well as with an installed wheel.
-            "fabrikant_scripts": str(config.SCRIPTS_DIR),
+            # Helper scripts shipped with this version (e.g. pr-status.py, lint.sh): specs and prompts of
+            # other projects call them from their own worktree, in a checkout as well as with an installed wheel.
+            "fabrikant_scripts": str(config.shipped_scripts_dir()),
             "log": rn.log,
         }
     )

@@ -556,15 +556,18 @@ def test_shipped_scripts_dirs_adds_checkout_and_respects_monkeypatch(tmp_path, m
     monkeypatch.setattr(config, "SCRIPTS_DIR", original)
     monkeypatch.setattr(config, "_CHECKOUT_ROOT", checkout)
     assert config.shipped_scripts_dirs() == (original, checkout / "scripts")
+    assert config.shipped_scripts_dir() == checkout / "scripts"
     custom = tmp_path / "custom"
     monkeypatch.setattr(config, "SCRIPTS_DIR", custom)
     assert config.shipped_scripts_dirs() == (custom,)
+    assert config.shipped_scripts_dir() == custom
 
     no_checkout = tmp_path / "plain"
     no_checkout.mkdir()
     monkeypatch.setattr(config, "SCRIPTS_DIR", original)
     monkeypatch.setattr(config, "_CHECKOUT_ROOT", no_checkout)
     assert config.shipped_scripts_dirs() == (original,)
+    assert config.shipped_scripts_dir() == original
 
 
 def test_is_shipped_script_matches_files_in_packaged_directories(tmp_path, monkeypatch):
@@ -646,3 +649,31 @@ def test_packaged_scripts_are_not_copied_into_the_spec_snapshot(tmp_path, monkey
     snapshot = spec_snapshot.build_snapshot(data)
     assert "scripts/scan.sh" not in snapshot["files"]
     assert packaged / "scan.sh" == spec_sources.shipped_script_path("scripts/scan.sh")
+
+
+def test_script_drift_warnings_check_home_and_data_dirs_once_per_process(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    home, data = tmp_path / "home", tmp_path / "data"
+    for root in (home, data):
+        scripts = root / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "scan.sh").write_text("old\n")
+    monkeypatch.setattr(config, "FABRIKANT_HOME", home)
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    monkeypatch.setattr(spec_sources, "_warned_tool_script_drift", set())
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 2
+    assert any(str(home / "scripts" / "scan.sh") in w and str(packaged / "scan.sh") in w for w in warnings)
+    assert any(str(data / "scripts" / "scan.sh") in w and str(packaged / "scan.sh") in w for w in warnings)
+    assert spec_sources.script_drift_warnings(spec) == []
+
+
+def test_checkout_scripts_dir_is_not_reported_as_local_drift(tmp_path, monkeypatch):
+    """In a source checkout FABRIKANT_HOME/scripts is the shipped repository scripts/ directory."""
+    repo = Path(__file__).resolve().parent.parent
+    monkeypatch.setattr(config, "SCRIPTS_DIR", config.PACKAGE_DIR / "scripts")
+    monkeypatch.setattr(config, "_CHECKOUT_ROOT", repo)
+    monkeypatch.setattr(config, "FABRIKANT_HOME", repo)
+    monkeypatch.setattr(config, "DATA_DIR", repo)
+    assert spec_sources.script_drift_warnings(tmp_path / "proj" / "x.fabrikant.yaml") == []
