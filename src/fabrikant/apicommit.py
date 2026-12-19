@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import contextlib
+import io
 import re
 import subprocess
 import sys
@@ -176,15 +176,19 @@ class ApiPusher:
         try:
             return gitops._gh_api(method, f"{gitops.GITHUB_API}/repos/{self.repo}{path}", self.token, payload)
         except urllib.error.HTTPError as e:
-            if e.code == 403:
-                body = ""
-                with contextlib.suppress(Exception):
-                    body = e.read().decode(errors="replace")
-                if refusal := git_permission_refusal(body):
-                    refused, permission = refusal
-                    msg = t("pushpolicy.missing_permission", permission=permission, path=refused)
-                    raise GitError(msg, body) from e
-            raise
+            if e.code != 403:
+                raise
+            try:
+                raw = e.read()
+            except Exception:
+                raise e from None
+            body = raw.decode(errors="replace")
+            if refusal := git_permission_refusal(body):
+                refused, permission = refusal
+                msg = t("pushpolicy.missing_permission", permission=permission, path=refused)
+                raise GitError(msg, body) from e
+            # Re-raise with a fresh body so later consumers can still read the response.
+            raise urllib.error.HTTPError(e.filename, e.code, e.msg, e.headers, io.BytesIO(raw)) from e
 
     def _ref_path(self, branch: str) -> str:
         return "/git/refs/heads/" + urllib.parse.quote(branch, safe="/")

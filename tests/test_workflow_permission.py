@@ -65,6 +65,16 @@ def test_workflow_paths_are_unwritable_unless_routed_through_push_identity():
         {"protected_paths": [{"paths": [".github/workflows/"], "action": "block"}]}
     )
     assert block_workflow.unwritable_workflow_paths([WORKFLOW]) == (WORKFLOW,)
+    block_wins = pushpolicy.PushPolicy.from_spec(
+        {
+            "push_identity": "p",
+            "protected_paths": [
+                {"paths": [".github/workflows/"], "action": "decide"},
+                {"paths": [WORKFLOW], "action": "block"},
+            ],
+        }
+    )
+    assert block_wins.unwritable_workflow_paths([WORKFLOW, ".github/workflows/other.yml"]) == (WORKFLOW,)
 
 
 def test_push_refused_for_missing_workflows_permission_is_environment_with_path_and_permission(tmp_path):
@@ -161,6 +171,7 @@ def test_api_push_non_refusal_403_stays_http_error(remote, monkeypatch):  # noqa
     with spec_context({}), pytest.raises(urllib.error.HTTPError) as exc:
         gitops_commit_via_api(repo)
     assert exc.value.code == 403
+    assert b"Resource not accessible by integration" in exc.value.read()
 
 
 def test_api_push_refusal_body_read_error_reraises_original(remote, monkeypatch):  # noqa: F811
@@ -241,6 +252,74 @@ def test_workflow_change_routed_to_push_identity_keeps_todays_behaviour(runs_dir
 
     assert rec["status"] == "pass", rec
     assert (root / "lint-ran.gz").exists() and (root / "test-ran.gz").exists()
+
+
+def test_changed_paths_excludes_published_commits_brought_in(tmp_path):
+    repo, _origin = _repo(tmp_path, "main")
+    base = pushpolicy.worktree_head(repo)
+    assert base is not None
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / WORKFLOW).write_text("on: push\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "human workflow")
+    git(repo, "push", "-q", "origin", "main")
+    git(repo, "checkout", "-q", "-b", "feat", base)
+    (repo / "own.txt").write_text("own\n")
+    git(repo, "add", "own.txt")
+    git(repo, "commit", "-q", "-m", "own")
+    git(repo, "fetch", "-q", "origin")
+    git(repo, "merge", "-q", "--no-edit", "origin/main")
+
+    assert pushpolicy.changed_paths(repo, base) == ("own.txt",)
+    (repo / WORKFLOW).write_text("on: [push, pull_request]\n")
+    assert pushpolicy.changed_paths(repo, base) == (WORKFLOW, "own.txt")
+
+
+def test_changed_paths_excludes_fast_forwarded_published_commit(tmp_path):
+    repo, _origin = _repo(tmp_path, "main")
+    base = pushpolicy.worktree_head(repo)
+    assert base is not None
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / WORKFLOW).write_text("on: push\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "human workflow")
+    git(repo, "push", "-q", "origin", "main")
+    git(repo, "checkout", "-q", "-b", "feat", base)
+    git(repo, "fetch", "-q", "origin")
+    git(repo, "merge", "-q", "--ff-only", "origin/main")
+
+    assert pushpolicy.changed_paths(repo, base) == ()
+    (repo / "own.txt").write_text("own\n")
+    assert pushpolicy.changed_paths(repo, base) == ("own.txt",)
+
+
+def test_changed_paths_from_subpath_lists_repo_relative_untracked(tmp_path):
+    repo, _origin = _repo(tmp_path)
+    base = pushpolicy.worktree_head(repo)
+    assert base is not None
+    sub = repo / "sub"
+    sub.mkdir()
+    (sub / "own.txt").write_text("own\n")
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / WORKFLOW).write_text("on: push\n")
+
+    assert pushpolicy.changed_paths(sub, base) == (WORKFLOW, "sub/own.txt")
+    with spec_context({}):
+        assert pushpolicy.unwritable_change(sub, base) == ((WORKFLOW,), "workflows")
+
+
+def test_early_check_infers_other_host_from_remote(tmp_path):
+    repo, _origin = _repo(tmp_path)
+    head = pushpolicy.worktree_head(repo)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / WORKFLOW).write_text("on: push\n")
+    with spec_context({}):
+        assert pushpolicy.unwritable_change(repo, head) == ((WORKFLOW,), "workflows")
+    git(repo, "remote", "set-url", "origin", "https://gitlab.example.com/o/r.git")
+    with spec_context({}):
+        assert pushpolicy.unwritable_change(repo, head) is None
+    with spec_context({"hosting": "github"}):
+        assert pushpolicy.unwritable_change(repo, head) == ((WORKFLOW,), "workflows")
 
 
 def test_agent_early_check_skips_other_hosts_and_non_git_dirs(tmp_path, monkeypatch):
