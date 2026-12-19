@@ -238,10 +238,12 @@ class MergeQueueEntry:
     """A pull request's place in a merge queue.
 
     ``state`` is the host's entry state (GitHub ``MergeQueueEntryState``: ``QUEUED``, ``AWAITING_CHECKS``,
-    ``MERGEABLE``, ``UNMERGEABLE``, ``LOCKED``); ``position`` counts from 1, ``None`` when not reported."""
+    ``MERGEABLE``, ``UNMERGEABLE``, ``LOCKED``); ``position`` counts from 1, ``None`` when not reported;
+    ``head_sha`` is the commit the queue holds for the entry (``""`` when the host does not report it)."""
 
     state: str
     position: int | None = None
+    head_sha: str = ""
 
 
 @dataclass(frozen=True)

@@ -89,15 +89,55 @@ def default_name(path: Path) -> str:
     return path.stem.removesuffix(".fabrikant")
 
 
+def _script_relative(path: Path) -> Path | None:
+    """Path under the packaged scripts directory for a safe relative ``scripts/...`` reference, else None."""
+    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "scripts":
+        return None
+    rel = Path(*path.parts[1:])
+    return rel if rel.parts else None
+
+
+def shipped_script_path(rel: str | Path) -> Path | None:
+    """Packaged copy of a ``scripts/...`` path of the running fabrikant version, or None.
+
+    Searches :func:`fabrikant.config.shipped_scripts_dirs` in priority order (in a source checkout the
+    package's canonical ``pr-status.py`` wins over the repository shim). Only safe relative script paths
+    are looked up; missing or escaping paths return None."""
+    script = _script_relative(Path(rel))
+    if script is None:
+        return None
+    for directory in config.shipped_scripts_dirs():
+        candidate = directory / script
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def is_shipped_script(path: str | Path) -> bool:
+    """True if ``path`` is one of the packaged helper scripts of this version."""
+    resolved = Path(path).resolve()
+    return any(
+        resolved.is_relative_to(directory.resolve())
+        for directory in config.shipped_scripts_dirs()
+        if directory.is_dir()
+    )
+
+
 def resolve_relative(raw: str | Path, spec_path: str | Path | None) -> Path:
     """Resolve a relative path (e.g. `prompt_file`).
 
-    Order: relative to the spec, `FABRIKANT_HOME`, `FABRIKANT_DATA`, then the assets bundled in the package
-    (`prompts/relay/…`). Absolute paths stay unchanged. If no candidate exists, the
-    FABRIKANT_HOME path is returned (error message as before)."""
+    A ``scripts/...`` reference that names a helper shipped with the running version resolves to its
+    packaged copy first, so upgrades take effect over an old same-named copy in the spec directory;
+    the spec directory stays authoritative for deployment-added script names (drift is reported by
+    :func:`script_drift_warnings`). Other paths and unresolved script names: relative to the spec,
+    `FABRIKANT_HOME`, `FABRIKANT_DATA`, then the assets bundled in the package (`prompts/relay/…`).
+    Absolute paths stay unchanged. If no candidate exists, the FABRIKANT_HOME path is returned
+    (error message as before)."""
     p = Path(raw)
     if p.is_absolute():
         return p
+    if (shipped := shipped_script_path(p)) is not None:
+        return shipped
     candidates = [config.FABRIKANT_HOME / p, config.DATA_DIR / p, config.PACKAGE_DIR / p]
     if spec_path:
         candidates.insert(0, Path(spec_path).parent / p)
@@ -135,6 +175,67 @@ def _content_differs(first: Path, second: Path) -> bool:
         return first.read_bytes() != second.read_bytes()
     except OSError:
         return False
+
+
+def _packaged_scripts() -> dict[str, Path]:
+    """Relative paths (``scripts/<name>``) of the packaged helpers → their source file, packaged copies winning."""
+    packaged: dict[str, Path] = {}
+    for directory in config.shipped_scripts_dirs():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.suffix == ".pyc" or "__pycache__" in path.parts:
+                continue
+            packaged.setdefault(path.relative_to(directory).as_posix(), path)
+    return packaged
+
+
+_warned_tool_script_drift: set[str] = set()
+
+
+def script_drift_warnings(spec_path: str | Path) -> list[str]:
+    """Warnings for local helper scripts that differ from the packaged copy of this version.
+
+    Checks the spec directory's ``scripts/`` plus the installation's ``FABRIKANT_HOME/scripts`` and
+    ``FABRIKANT_DATA/scripts``, because a packaged helper wins over same-named files there too
+    (:func:`resolve_relative`). Installation-level copies are reported once per process. Only
+    same-named packaged scripts are compared: a deployment's own script (a name not shipped with
+    fabrikant) is intentional and never reported; shipped script directories themselves are skipped
+    (a source checkout's repository ``scripts/`` lives under ``FABRIKANT_HOME``). The warning names the
+    local file and packaged source so the operator can update or remove the stale copy. An unreadable
+    file is not claimed to differ."""
+    packaged_scripts = _packaged_scripts()
+    local_dirs = (
+        (Path(spec_path).parent / "scripts", False),
+        (config.FABRIKANT_HOME / "scripts", True),
+        (config.DATA_DIR / "scripts", True),
+    )
+    warnings: list[str] = []
+    seen_dirs: set[Path] = set()
+    seen_files: set[Path] = set()
+    for scripts_dir, once_per_process in local_dirs:
+        if not scripts_dir.is_dir():
+            continue
+        resolved_dir = scripts_dir.resolve()
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        for rel, packaged in sorted(packaged_scripts.items()):
+            local = scripts_dir / rel
+            if not local.is_file() or is_shipped_script(local):
+                continue
+            resolved = local.resolve()
+            if resolved in seen_files:
+                continue
+            if not _content_differs(packaged, local):
+                continue
+            if once_per_process:
+                if str(resolved) in _warned_tool_script_drift:
+                    continue
+                _warned_tool_script_drift.add(str(resolved))
+            seen_files.add(resolved)
+            warnings.append(t("spec_sources.script_drift_warning", script=local, packaged=packaged))
+    return warnings
 
 
 def resolve_script_references(

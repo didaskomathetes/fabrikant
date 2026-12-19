@@ -264,14 +264,15 @@ def test_render_docker_cmd_mounts_helper_scripts_read_only_at_host_path():
 def test_sandbox_config_from_env_points_helper_scripts_at_fabrikant_home(tmp_path, monkeypatch):
     (tmp_path / "scripts").mkdir()
     monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)
-    expected = (str(config.SCRIPTS_DIR), str(tmp_path / "scripts"))  # both directories are mounted
+    expected = tuple(dict.fromkeys([*(str(p) for p in config.shipped_scripts_dirs()), str(tmp_path / "scripts")]))
     assert sandbox.SandboxConfig.from_env({}).helper_scripts == expected
 
 
 def test_sandbox_config_without_helper_scripts_dir_mounts_nothing(tmp_path, monkeypatch):
     """No `scripts/` under FABRIKANT_HOME (installed wheel): no `-v`, docker would create the directory."""
     monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)
-    monkeypatch.setattr(sandbox, "SCRIPTS_DIR", tmp_path / "missing")
+    monkeypatch.setattr(config, "SCRIPTS_DIR", tmp_path / "missing")
+    monkeypatch.setattr(config, "_CHECKOUT_ROOT", tmp_path)  # installed-wheel layout: no checkout scripts/
     cfg = sandbox.SandboxConfig.from_env({})
     assert cfg.helper_scripts == ()
     cmd = sandbox.render_docker_cmd(cfg, "s", ["codex"], _EX, {"PATH": "/usr/bin"})
@@ -293,9 +294,10 @@ def test_render_docker_cmd_mounts_helper_scripts_read_only():
 
 
 def test_config_from_env_mounts_packaged_scripts_only_if_present(monkeypatch, tmp_path):
-    monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)  # no checkout scripts/
+    monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)  # no FABRIKANT_HOME scripts/
+    monkeypatch.setattr(config, "_CHECKOUT_ROOT", tmp_path)  # installed-wheel layout: no checkout scripts/
     assert sandbox.SandboxConfig.from_env({}).helper_scripts == (str(config.SCRIPTS_DIR),)
-    monkeypatch.setattr(sandbox, "SCRIPTS_DIR", tmp_path / "missing")
+    monkeypatch.setattr(config, "SCRIPTS_DIR", tmp_path / "missing")
     assert sandbox.SandboxConfig.from_env({}).helper_scripts == ()
 
 

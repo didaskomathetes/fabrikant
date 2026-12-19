@@ -61,7 +61,7 @@ from typing import Any
 
 from . import config
 from .i18n import t
-from .spec_sources import _SCRIPT_PATH_RE, helper_rel_candidates, resolve_relative
+from .spec_sources import _SCRIPT_PATH_RE, helper_rel_candidates, is_shipped_script, resolve_relative
 
 SNAPSHOT_VERSION = 1
 #: Name of the spec file a restored snapshot is written as (JSON — valid YAML for ``load_spec``).
@@ -201,7 +201,7 @@ class _Collector:
         ``kind`` is ``"prompt"`` or ``"script"``. A missing prompt file is an error here (refused at load,
         in validate and at run start); a missing ``scripts/...`` reference is worktree-relative and silently
         skipped (documented limit)."""
-        if _under(resolved, config.PACKAGE_DIR) is not None and resolved.is_file():
+        if (_under(resolved, config.PACKAGE_DIR) is not None or is_shipped_script(resolved)) and resolved.is_file():
             return None  # bundled with the code (relay prompts, packaged helpers) — ships with the job image
         if not resolved.is_file():
             if kind == "prompt":

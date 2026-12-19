@@ -673,8 +673,10 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     ``protected_branches``); push branch templates with variables a trigger does not provide
     (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
-    (:func:`_host_image_warnings`); a push identity whose installation does not reach the project repository
-    with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never validation errors.
+    (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
+    (:func:`fabrikant.spec_sources.script_drift_warnings`); a push identity whose installation does not reach the
+    project repository with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never
+    validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -690,6 +692,8 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
                 )
     if not sandbox.sandbox_enabled():
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
+    if isinstance(path := spec.get("_path"), str) and path:
+        found += spec_sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
     return found + _host_image_warnings(spec)
