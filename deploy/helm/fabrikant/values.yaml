@@ -133,6 +133,18 @@ dispatcher:
     name: ""
     # Annotations of the ServiceAccount (e.g. a cloud IAM role).
     annotations: {}
+  # Key names of `existingSecret` the run Job pods also carry (as secretKeyRefs, env name = key name).
+  # The runs execute agent steps that resolve their LLM connections from the store — those secrets are
+  # Fernet-encrypted with `FABRIKANT_SECRET_KEY` — and host steps (merge, push) resolve the GitHub tokens
+  # from the env file `FABRIKANT_ENV_FILE` names; the reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`.
+  # A dispatcher deployment that runs these steps names the keys it needs, e.g.
+  # ["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE", "FABRIKANT_REVIEWER_LOGIN"]. Empty: the run Job pods
+  # carry only the database URL. The keys must exist in `existingSecret` (Helm cannot check the Secret's
+  # contents; a missing key leaves the run Job pod in CreateContainerConfigError). Trust note: the run
+  # Job pods are the runs' own orchestrators — listing `FABRIKANT_SECRET_KEY` lets them decrypt every
+  # connection secret in the store (the same key the dispatcher/server carry), which is what the agent
+  # steps need to resolve their connection.
+  runJobSecretKeys: []
 
 # The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that
 # serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the
