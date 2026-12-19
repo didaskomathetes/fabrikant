@@ -376,7 +376,10 @@ def _run_job_volume(raw: str) -> RunJobVolume | None:
     claim, mount_path = data["claim"], data["mountPath"]
     if not isinstance(claim, str) or not claim.strip():
         raise invalid
-    if not isinstance(mount_path, str) or not mount_path.startswith("/") or mount_path == "/":
+    if not isinstance(mount_path, str):
+        raise invalid
+    mount_path = mount_path.strip()
+    if not mount_path.startswith("/") or mount_path == "/":
         raise invalid
     if ".." in mount_path.split("/"):
         raise invalid

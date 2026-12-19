@@ -30,9 +30,17 @@ APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
 PROJECT = "develop-job"
 ANSWER = "answer = 42"
 TERMINAL = {status.value for status in TERMINAL_RUN_STATUSES}
+SERVER_PORT = 8321
+DATA_MOUNT_PATH = "/data"
+HEALTH_DEADLINE_SECONDS = 30
+HEALTH_POLL_INTERVAL_SECONDS = 0.25
+RUN_DEADLINE_SECONDS = 180
+RUN_POLL_INTERVAL_SECONDS = 0.2
 
 
-def _kubectl(*args: str, namespace: str = "", input_text: str | None = None, check: bool = True):
+def _kubectl(
+    *args: str, namespace: str = "", input_text: str | None = None, check: bool = True
+) -> subprocess.CompletedProcess[str]:
     cmd = ["kubectl"]
     context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
     if context:
@@ -55,7 +63,7 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _http(url: str, method: str = "GET", body: dict | None = None, token: str = ""):
+def _http(url: str, method: str = "GET", body: dict | None = None, token: str = "") -> tuple[int, dict]:
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode() if body is not None else None,
@@ -77,7 +85,7 @@ def _http(url: str, method: str = "GET", body: dict | None = None, token: str = 
 def _project_script() -> str:
     spec = {
         "name": PROJECT,
-        "root": f"/data/repos/{PROJECT}",
+        "root": f"{DATA_MOUNT_PATH}/repos/{PROJECT}",
         "repo": {"branch": "main"},
         "loops": {
             "develop": {
@@ -109,26 +117,26 @@ def _project_script() -> str:
         },
     }
     return f"""set -eu
-rm -rf /data/repos/{PROJECT} /data/repos/{PROJECT}-origin.git /data/projects/{PROJECT}.fabrikant.yaml
-mkdir -p /data/projects /data/repos
-git init -q --bare -b main /data/repos/{PROJECT}-origin.git
-mkdir -p /data/repos/{PROJECT}
-cd /data/repos/{PROJECT}
+rm -rf {DATA_MOUNT_PATH}/repos/{PROJECT} {DATA_MOUNT_PATH}/repos/{PROJECT}-origin.git {DATA_MOUNT_PATH}/projects/{PROJECT}.fabrikant.yaml
+mkdir -p {DATA_MOUNT_PATH}/projects {DATA_MOUNT_PATH}/repos
+git init -q --bare -b main {DATA_MOUNT_PATH}/repos/{PROJECT}-origin.git
+mkdir -p {DATA_MOUNT_PATH}/repos/{PROJECT}
+cd {DATA_MOUNT_PATH}/repos/{PROJECT}
 git init -q -b main
 git config user.name t
 git config user.email t@t
 git config commit.gpgsign false
-git remote add origin /data/repos/{PROJECT}-origin.git
+git remote add origin {DATA_MOUNT_PATH}/repos/{PROJECT}-origin.git
 cat > README.md <<'EOF'
 readme
 EOF
 cat > app.py <<'EOF'
 answer = 0
 EOF
-cat > /data/projects/builder.md <<'EOF'
+cat > {DATA_MOUNT_PATH}/projects/builder.md <<'EOF'
 You are the developer. Make the answer right.
 EOF
-cat > /data/projects/{PROJECT}.fabrikant.yaml <<'EOF'
+cat > {DATA_MOUNT_PATH}/projects/{PROJECT}.fabrikant.yaml <<'EOF'
 {json.dumps(spec)}
 EOF
 git add -A
@@ -138,6 +146,8 @@ git push -q origin HEAD:main
 
 
 def _fullname(release: str) -> str:
+    # Mirrors the default nameOverride/fullnameOverride case of `fabrikant.fullname`
+    # (deploy/helm/fabrikant/templates/_helpers.tpl); keep the two in sync.
     return release if "fabrikant" in release else f"{release}-fabrikant"
 
 
@@ -184,11 +194,11 @@ def test_develop_run_passes_as_a_run_job():
     context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
     if context:
         cmd += ["--context", context]
-    cmd += ["-n", namespace, "port-forward", f"svc/{fullname}", f"{port}:8321"]
+    cmd += ["-n", namespace, "port-forward", f"svc/{fullname}", f"{port}:{SERVER_PORT}"]
     forward = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
     base = f"http://127.0.0.1:{port}"
     try:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
         while time.monotonic() < deadline:
             if forward.poll() is not None:
                 pytest.fail("kubectl port-forward to the fabrikant server exited")
@@ -198,7 +208,7 @@ def test_develop_run_passes_as_a_run_job():
                     break
             except OSError:
                 pass
-            time.sleep(0.25)
+            time.sleep(HEALTH_POLL_INTERVAL_SECONDS)
         else:
             pytest.fail("manager API did not become reachable through port-forward")
 
@@ -210,7 +220,7 @@ def test_develop_run_passes_as_a_run_job():
         seen_while_running: set[str] = set()
         last_jobs: set[str] = set()
         record: dict = {}
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
         while time.monotonic() < deadline:
             status, record = _http(f"{base}/api/run/{run_id}?project={PROJECT}", token=token)
             assert status == 200, record
@@ -223,7 +233,7 @@ def test_develop_run_passes_as_a_run_job():
                 seen_while_running.update(last_jobs)
             if run_status in TERMINAL:
                 break
-            time.sleep(0.2)
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
         else:
             pytest.fail(f"run {run_id} did not reach a terminal status: {record}")
 
