@@ -400,8 +400,15 @@ def request_push(
 
     ``blocks``: the run waits on the request (git step); ``False`` for a request the run does not wait on (the
     pr_review fixer fails its round and an approval still pushes)."""
+    from ..hosting.base import push_needs_workflows
     from .service import create  # service imports the kinds
 
+    proj = Project.load(project)
+    problems = pushpolicy.push_identity_warnings(
+        proj.spec, remote=proj.remote, workflows=push_needs_workflows(needs.plan.net)
+    )
+    if problems:
+        raise RequestInvalid(problems[0])
     subject, context = subject_from_plan(needs)
     return create(
         KIND, subject, actor=actor, source=source, project=project, run_id=run_id, context=context, blocks=blocks
@@ -574,7 +581,10 @@ class GitPush(Kind):
             run_tree = git(proj.top, "rev-parse", f"{head}^{{tree}}").strip()
             if run_tree != tree:
                 raise RuntimeError(t("git_push.tree_mismatch", tree=tree[:12], run=run_tree[:12], head=head[:12]))
-        credential = host.scoped_push_credential(proj.remote, proj.policy.identity)
+        from ..hosting.base import push_needs_workflows, push_permissions_context
+
+        with push_permissions_context(workflows=push_needs_workflows(applied.changes)):
+            credential = host.scoped_push_credential(proj.remote, proj.policy.identity)
         sha = host.push_commit(
             proj.top,
             proj.remote,

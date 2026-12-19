@@ -755,6 +755,9 @@ def serve(port: int | None = None, host: str | None = None):
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
         _logger.warning(warning)
+    from .specs import load_projects  # logs spec warnings, including push-identity installation checks
+
+    load_projects()
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]

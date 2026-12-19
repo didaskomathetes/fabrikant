@@ -19,6 +19,9 @@ the raw provider payload in :attr:`raw` for the rare field that has no common na
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -433,6 +436,10 @@ class Provider(ABC):
         """All commits of a pull/merge request, oldest first. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: pr_commits")
 
+    def commit_parents(self, ref: str, sha: str) -> list[str]:
+        """Parent SHAs of commit ``sha``, first parent first. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: commit_parents")
+
     def authenticated_login(self) -> str:
         """Login of the account the credentials belong to. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: authenticated_login")
@@ -623,6 +630,25 @@ class PushCredential:
     token: str = field(repr=False)
 
 
+_PUSH_WORKFLOWS: ContextVar[bool | None] = ContextVar("fabrikant_push_workflows", default=None)
+
+
+@contextmanager
+def push_permissions_context(*, workflows: bool) -> Iterator[None]:
+    """Within the block, a push credential asks only for the permissions the push needs (``contents: write``,
+    plus ``workflows: write`` when the patch touches workflow files)."""
+    token = _PUSH_WORKFLOWS.set(workflows)
+    try:
+        yield
+    finally:
+        _PUSH_WORKFLOWS.reset(token)
+
+
+def push_needs_workflows(paths: Any) -> bool:
+    """Whether any changed path lies under ``.github/workflows/``."""
+    return any(str(p).startswith(".github/workflows/") for p in paths)
+
+
 class SignedPush(ABC):
     """Code-host capability: push one reviewed commit as a separate push identity (ADR proposal 0078).
 
@@ -635,6 +661,13 @@ class SignedPush(ABC):
         """Mint a credential for the configured push ``identity`` that may write the contents of ``repo`` (CI
         configuration included) and nothing else. Raises :class:`HostingConfigError` naming what is missing when
         the identity is not configured."""
+
+    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
+        """Check that the push ``identity``'s installation reaches ``repo`` with ``contents: write`` and, when
+        ``workflows``, ``workflows: write``. Raises :class:`HostingConfigError`/`:class:`HostingError` naming what
+        is missing. Default: mint a credential and discard it."""
+        with push_permissions_context(workflows=workflows):
+            self.scoped_push_credential(repo, identity)
 
     @abstractmethod
     def push_commit(

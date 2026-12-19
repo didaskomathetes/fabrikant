@@ -1,4 +1,4 @@
-{{- if .Values.dispatcher.enabled }}
+{{- if (.Values.dispatcher).enabled }}
 {{- /* The dispatcher (ADR 0102): claims queued run records from the store and starts them. It serves no
 HTTP and opens no port; its NetworkPolicy denies all ingress. Its RBAC (the Job launcher's, #653) is a
 namespace Role of its own in dispatcher-rbac.yaml. */ -}}
@@ -50,14 +50,14 @@ release namespace, where the dispatcher's Role lives — whatever the step names
 {{- end }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
 {{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) }}
-{{- if .Values.dispatcher.serviceAccount.create }}
+{{- if ne (((.Values.dispatcher).serviceAccount).create) false }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "fabrikant.dispatcherServiceAccountName" . }}
   labels:
     {{- include "fabrikant.labels" . | nindent 4 }}
-  {{- with .Values.dispatcher.serviceAccount.annotations }}
+  {{- with ((.Values.dispatcher).serviceAccount).annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -66,14 +66,14 @@ metadata:
 {{- /* The run Job's identity (#653): the run Job pods create the execution pods in the step namespace —
 the fabrikant-steps chart binds this account there via `executor.serviceAccounts` (nothing else, no RBAC
 of its own in this namespace). The token stays mounted: the pods need it for that. */ -}}
-{{- if .Values.dispatcher.runJobServiceAccount.create }}
+{{- if ne (((.Values.dispatcher).runJobServiceAccount).create) false }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "fabrikant.runJobServiceAccountName" . }}
   labels:
     {{- include "fabrikant.labels" . | nindent 4 }}
-  {{- with .Values.dispatcher.runJobServiceAccount.annotations }}
+  {{- with ((.Values.dispatcher).runJobServiceAccount).annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

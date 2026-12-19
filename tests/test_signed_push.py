@@ -3,16 +3,26 @@ minted per push; GitLab lacks it; the push itself is one signed commit, fast-for
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from helpers import http_error
 from test_apicommit import commit, git, remote  # noqa: F401  (fixture)
 
-from fabrikant import ghapp, gitops, hosting
+from fabrikant import ghapp, gitops, hosting, pushpolicy, specs
 from fabrikant.apicommit import ApiPusher
 from fabrikant.failures import GitError
-from fabrikant.hosting import GitHubProvider, GitLabProvider, HostingConfigError, PushCredential, SignedPush
-from fabrikant.hosting.github import PUSH_PERMISSIONS
+from fabrikant.hosting import (
+    GitHubProvider,
+    GitLabProvider,
+    HostingConfigError,
+    HostingError,
+    PushCredential,
+    SignedPush,
+)
+from fabrikant.hosting.base import _PUSH_WORKFLOWS
+from fabrikant.hosting.github import PUSH_PERMISSIONS, PUSH_PERMISSIONS_NO_WORKFLOWS
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +76,140 @@ def test_github_credential_names_missing_configuration(monkeypatch):
         monkeypatch.delenv(f"WORKFLOW_PUSHER_{suffix}", raising=False)
     with pytest.raises(HostingConfigError, match="WORKFLOW_PUSHER_APP_ID"):
         GitHubProvider().scoped_push_credential("acme/app", "workflow_pusher")
+
+
+def test_github_check_identity_asks_for_the_needed_permissions(tmp_path, monkeypatch):
+    _identity_env(tmp_path, monkeypatch)
+    seen = []
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+
+    def fake_api(method, url, token, payload=None, accept=None, *, scheme="token"):
+        seen.append((url, payload))
+        return {"token": "ghs_scoped_token_value"}
+
+    monkeypatch.setattr(gitops, "_gh_api", fake_api)
+    GitHubProvider().check_push_identity("https://github.com/acme/app.git", "workflow_pusher")
+    GitHubProvider().check_push_identity("https://github.com/acme/app.git", "workflow_pusher", workflows=True)
+
+    assert seen[0][1]["permissions"] == PUSH_PERMISSIONS_NO_WORKFLOWS
+    assert seen[1][1]["permissions"] == PUSH_PERMISSIONS
+
+
+def test_github_mint_error_reports_github_message(tmp_path, monkeypatch):
+    _identity_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+    message = "There is at least one repository that does not exist or is not accessible to the parent installation"
+
+    body = json.dumps({"message": message}).encode()
+
+    def refused(method, url, token, payload=None, accept=None, *, scheme="token"):
+        raise http_error(422, body=body)
+
+    monkeypatch.setattr(gitops, "_gh_api", refused)
+    with pytest.raises(HostingError, match=message):
+        GitHubProvider().check_push_identity("https://github.com/acme/app.git", "workflow_pusher", workflows=True)
+    with pytest.raises(RuntimeError, match=message):
+        ghapp.mint_installation_token(ghapp.AppIdentity.from_env("workflow_pusher"), lambda *a: refused(*a))
+
+
+def test_mint_error_falls_back_to_the_http_status(tmp_path, monkeypatch):
+    _identity_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+    with pytest.raises(RuntimeError, match="HTTP Error 500"):
+        ghapp.mint_installation_token(
+            ghapp.AppIdentity.from_env("workflow_pusher"), lambda *a: (_ for _ in ()).throw(http_error(500))
+        )
+    with pytest.raises(RuntimeError, match="HTTP Error 502"):
+        ghapp.mint_installation_token(
+            ghapp.AppIdentity.from_env("workflow_pusher"),
+            lambda *a: (_ for _ in ()).throw(http_error(502, body=b"not json")),
+        )
+
+
+def test_default_check_push_identity_uses_a_scoped_credential():
+    class FakePush(SignedPush):
+        def __init__(self):
+            self.calls = []
+
+        def scoped_push_credential(self, repo, identity):
+            self.calls.append((repo, identity, _PUSH_WORKFLOWS.get()))
+            return PushCredential(identity=identity, repo="acme/app", token="ghs_token")
+
+        def push_commit(self, root, repo, branch, commit, *, base, create, credential):
+            raise NotImplementedError
+
+    host = FakePush()
+    host.check_push_identity("https://github.com/acme/app.git", "pusher", workflows=True)
+    host.check_push_identity("https://github.com/acme/app.git", "pusher", workflows=False)
+    assert host.calls == [
+        ("https://github.com/acme/app.git", "pusher", True),
+        ("https://github.com/acme/app.git", "pusher", False),
+    ]
+    assert _PUSH_WORKFLOWS.get() is None
+
+
+def test_load_warns_about_a_push_identity_without_the_repository(tmp_path, monkeypatch):
+    _identity_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
+    message = "There is at least one repository that does not exist or is not accessible to the parent installation"
+    seen = []
+
+    def fake_api(method, url, token, payload=None, accept=None, *, scheme="token"):
+        seen.append(payload or {})
+        if "workflows" in (payload or {}).get("permissions", {}):
+            raise http_error(422, body=json.dumps({"message": message}).encode())
+        return {"token": "ghs_token"}
+
+    monkeypatch.setattr(gitops, "_gh_api", fake_api)
+    spec = {
+        "name": "p",
+        "root": str(tmp_path),
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+    remotes = []
+    monkeypatch.setattr(
+        specs,
+        "origin_url",
+        lambda root, *, push=False: remotes.append(push) or "https://github.com/acme/app.git",
+    )
+
+    (warning,) = specs.push_identity_warnings(spec)
+    assert "workflow_pusher" in warning and "acme/app" in warning and message in warning
+    assert "workflows: write" in warning
+    assert seen[0]["permissions"] == PUSH_PERMISSIONS
+
+    no_workflow = {**spec, "protected_paths": [{"paths": ["docs/"], "action": "decide"}]}
+    assert specs.push_identity_warnings(no_workflow) == []
+    assert seen[-1]["permissions"] == PUSH_PERMISSIONS_NO_WORKFLOWS
+    assert remotes and all(remotes)  # the push URL, not the fetch URL
+
+
+@pytest.mark.parametrize("pattern", [".github/workflows/release.yml", ".github/workflows/*.yaml", ".github/other/"])
+def test_load_time_workflow_probe_is_conservative(pattern):
+    policy = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": [pattern], "action": "decide"}]})
+    assert policy.needs_workflows
+    no_workflow = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": ["docs/"], "action": "decide"}]})
+    assert not no_workflow.needs_workflows
+
+
+def test_push_identity_warning_redacts_credentials_in_the_remote_url(tmp_path, monkeypatch):
+    error = HostingError("installation cannot reach the repository")
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", lambda *a, **k: (_ for _ in ()).throw(error))
+    remote_url = "https://builder:super-secret-password@github.com/acme/app.git"
+    monkeypatch.setattr(specs, "origin_url", lambda root, *, push=False: remote_url)
+    spec = {
+        "name": "p",
+        "root": str(tmp_path),
+        "hosting": "github",
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = specs.push_identity_warnings(spec)
+
+    assert "super-secret-password" not in warning
+    assert "builder:[REDACTED]@github.com/acme/app.git" in warning
 
 
 def test_github_push_commit_refuses_a_credential_for_another_repo(tmp_path):
