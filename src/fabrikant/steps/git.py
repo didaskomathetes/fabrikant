@@ -345,4 +345,6 @@ def _step_git(ctx: dict, step: dict) -> dict:
             res = request_push_decision(ctx, needs, wait=True)
             res["summary"] = SUMMARY_SEPARATOR.join([*summary_parts, res["summary"]])
             return res
+        except GitError as e:  # host refusal (e.g. missing `workflows` permission), network, red/green gate
+            return failed(str(e), e.failure, output="")
     return {"ok": True, "summary": SUMMARY_SEPARATOR.join(summary_parts) or t("steps.git.no_op")}

@@ -1067,6 +1067,8 @@ MESSAGES: dict[str, str] = {
     "pushtarget.several_branches": "loop {loop}: a run pushes to one branch, but its pushing steps name different branches ({steps}) — split the loop, or let every pushing step use the same git branch",
     "pushtarget.other_branch": "push of {branch} refused: this run pushes only to its bound branch {bound}",
     "pushtarget.unbound": "push of {branch} refused: this run has no push branch (its loop names none, or the branch template did not resolve at run start)",
+    "pushpolicy.unwritable_change": "change touches {paths}, which the push identity cannot write without the '{permission}' permission — drop the change, or use an identity with the permission / a human",
+    "pushpolicy.missing_permission": "push refused: missing '{permission}' permission for {path}",
     "pushpolicy.decision_without_decide_path": "push of {branch} as the push identity refused: its patch touches no decide path (the push identity is used only where the policy asks for a decision)",
     "pushpolicy.squash_without_base": "push of {branch}: the pending commits have no base on the remote to squash onto — nothing pushed",
     "pushpolicy.squash_not_fast_forward": "push of {branch}: the remote branch is not an ancestor of the local one, so the pending commits cannot be squashed — nothing pushed",

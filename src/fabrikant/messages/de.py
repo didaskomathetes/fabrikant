@@ -1067,6 +1067,8 @@ MESSAGES: dict[str, str] = {
     "pushtarget.several_branches": "Loop {loop}: ein Run pusht auf einen Branch, seine pushenden Steps nennen aber verschiedene ({steps}) — Loop aufteilen oder alle pushenden Steps denselben git-Branch nutzen lassen",
     "pushtarget.other_branch": "Push von {branch} abgelehnt: dieser Run pusht nur auf seinen gebundenen Branch {bound}",
     "pushtarget.unbound": "Push von {branch} abgelehnt: dieser Run hat keinen Push-Branch (sein Loop nennt keinen, oder das Branch-Template war beim Start nicht auflösbar)",
+    "pushpolicy.unwritable_change": "Änderung berührt {paths}, die die Push-Identität ohne die Berechtigung '{permission}' nicht schreiben kann — Änderung verwerfen oder eine Identität mit der Berechtigung / einen Menschen nutzen",
+    "pushpolicy.missing_permission": "Push abgelehnt: fehlende Berechtigung '{permission}' für {path}",
     "pushpolicy.decision_without_decide_path": "Push von {branch} als Push-Identität abgelehnt: der Patch berührt keinen decide-Pfad (die Push-Identität wird nur genutzt, wo die Policy eine Entscheidung verlangt)",
     "pushpolicy.squash_without_base": "Push von {branch}: die ausstehenden Commits haben keine Basis auf dem Remote zum Zusammenfassen — nichts gepusht",
     "pushpolicy.squash_not_fast_forward": "Push von {branch}: der Remote-Branch ist kein Vorfahr des lokalen, die ausstehenden Commits lassen sich nicht zusammenfassen — nichts gepusht",
