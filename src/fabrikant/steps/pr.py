@@ -58,7 +58,13 @@ from ..issue_context import neutralize_slice_refs
 from ..runmodel import FailureKind
 from ..validation import validate_branch_name
 from .git import _git
-from .pr_merge import VERIFIED_HEAD_CTX, conflicts_with_base, wait_for_updated_pr
+from .pr_merge import (
+    VERIFIED_HEAD_CTX,
+    conflicts_with_base,
+    record_update_branch,
+    verify_update_branch_head,
+    wait_for_updated_pr,
+)
 
 # update-branch answers 422 for a real merge conflict and for a stale expected_head_sha.
 _UPDATE_REJECTED_STATUS = 422
@@ -86,7 +92,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     labels = normalize_labels(step.get("labels") or [])
     existing = _find_open_pr(provider, repo_cfg, head_branch)
     if existing is not None:
-        _export_pr(ctx, existing)
+        _export_pr(ctx, existing, with_head=False)  # list entries may carry a stale head; get_pr below is authoritative
         _label(provider, repo_cfg, existing.number, labels)
         summary = t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch)
         try:
@@ -112,14 +118,18 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     return {"ok": True, "summary": f"PR #{pr.number} {pr.url}"}
 
 
-def _export_pr(ctx: dict, pr: PullRequest) -> None:
+def _export_pr(ctx: dict, pr: PullRequest, *, with_head: bool = True) -> None:
     """PR data for subsequent steps (pr_review, pr_merge, human_gate) into the ctx:
-    ``pr_number``, ``pr_url`` and ``pr_title`` (approval context, ADR 0011)."""
+    ``pr_number``, ``pr_url``, ``pr_title`` (approval context, ADR 0011) and, when ``with_head``
+    is set, ``pr_head_sha``. A reused PR's list entry can carry a stale head, so that path exports
+    the authoritative head from its full read in :func:`_bring_up_to_base` instead."""
     ctx["pr_number"] = str(pr.number)
     if pr.url:
         ctx["pr_url"] = pr.url
     if pr.title:
         ctx["pr_title"] = pr.title
+    if with_head and pr.head_sha:
+        ctx["pr_head_sha"] = pr.head_sha
 
 
 def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, branch: str) -> str:
@@ -132,6 +142,9 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, bra
     ``update-branch`` but did not report the new head in time, and :class:`HostingNotSupported` for a host without
     one of the operations; other host errors propagate (the engine classifies them)."""
     pr = provider.get_pr(repo, number)  # list responses often lack mergeable/mergeable_state
+    # The full read is authoritative (the list head may be stale); never overwrite a trigger-bound head.
+    if pr.head_sha and not str(ctx.get("pr_head_sha") or "").strip():
+        ctx["pr_head_sha"] = pr.head_sha
     if conflicts_with_base(pr):
         return t("steps.pr.pr_reused_pr_conflicts_with_base")  # update-branch would be rejected (422)
     head = pr.head_sha
@@ -153,9 +166,12 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, bra
     updated = wait_for_updated_pr(provider, repo, number, head)
     if updated is None:
         raise _UpdateNotObserved
+    own = verify_update_branch_head(provider, repo, number, head, updated.head_sha)
+    if own is False:
+        return t("steps.pr.pr_reused_pr_update_head_moved", head=(updated.head_sha or "?")[:12])
     if worktree is not None:
         _fast_forward(ctx, worktree, branch, updated.head_sha)
-    _record_updated_head(ctx, head, updated.head_sha)
+    _record_updated_head(ctx, head, updated.head_sha, record_edge=own is True)
     return t("steps.pr.pr_reused_pr_update_branch", head=updated.head_sha[:12])
 
 
@@ -186,13 +202,16 @@ def _in_merge_queue(provider: Provider, repo: str, number: int) -> bool:
         return False
 
 
-def _record_updated_head(ctx: dict, old_head: str, new_head: str) -> None:
+def _record_updated_head(ctx: dict, old_head: str, new_head: str, *, record_edge: bool = True) -> None:
     """The head update-branch made from ``old_head`` is this run's head for later steps (``pr_merge``'s queue binding,
     reviews) — unless the run was bound to another head (e.g. the trigger's), which a push by someone else replaced:
-    that push is never laundered into a head of this run."""
+    that push is never laundered into a head of this run. ``record_edge``: only a verified update-branch merge may
+    become an approval-reuse edge (ADR 0104)."""
     bound = str(ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
     if not bound or bound == old_head:
         ctx[VERIFIED_HEAD_CTX] = new_head
+        if record_edge:
+            record_update_branch(ctx, old_head, new_head)
 
 
 def _find_open_pr(provider: Provider, repo_cfg: str, head_branch: str) -> PullRequest | None:
