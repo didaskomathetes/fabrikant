@@ -77,6 +77,30 @@ def test_workflow_paths_are_unwritable_unless_routed_through_push_identity():
     assert block_wins.unwritable_workflow_paths([WORKFLOW, ".github/workflows/other.yml"]) == (WORKFLOW,)
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (REFUSAL, (WORKFLOW, "workflows")),
+        (
+            "error: refusing to allow an OAuth App to update workflow "
+            "'docs/ci/my workflow.yml' without 'workflows' permission",
+            ("docs/ci/my workflow.yml", "workflows"),
+        ),
+        (
+            "refusing to allow a GitHub App to update workflow .github/workflows/x.yml without contents permission",
+            (".github/workflows/x.yml", "contents"),
+        ),
+        ("fatal: something odd", None),
+    ],
+)
+def test_git_permission_refusal_parses_refused_path_and_permission(text, expected):
+    from fabrikant.failures import classify_git_output, git_permission_refusal
+
+    assert git_permission_refusal(text) == expected
+    if expected:
+        assert classify_git_output(text) is FailureKind.ENVIRONMENT
+
+
 def test_push_refused_for_missing_workflows_permission_is_environment_with_path_and_permission(tmp_path):
     repo, origin = _repo(tmp_path, "feat")
     hook = origin / "hooks" / "pre-receive"

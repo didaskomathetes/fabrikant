@@ -286,7 +286,8 @@ def classify_agent_output(text: str) -> Failure:
 
 # A push the host refuses because the identity lacks a permission (GitHub: workflow files without `workflows`).
 _GIT_WORKFLOW_REFUSAL = re.compile(
-    r"refusing to allow .*? to (?:create|update)(?: or (?:create|update))? workflow ['\"`]?(?P<path>[^'\"`\s]+)['\"`]?"
+    r"refusing to allow .*? to (?:create|update)(?: or (?:create|update))? workflow "
+    r"(?:['\"`](?P<quoted>[^'\"`]+)['\"`]|(?P<bare>[^'\"`\s]+))"
     r" without ['\"`]?(?P<permission>\w+)['\"`]? permission",
     re.IGNORECASE,
 )
@@ -305,7 +306,8 @@ def git_permission_refusal(text: str) -> tuple[str, str] | None:
     GitHub's workflow refusal names the workflow path and the ``workflows`` permission; the location is used for a
     readable step summary and its class is ``environment`` (ADR 0035)."""
     m = _GIT_WORKFLOW_REFUSAL.search(text or "")
-    return (m.group("path"), m.group("permission")) if m else None
+    path = (m.group("quoted") or m.group("bare")) if m else None
+    return (path, m.group("permission")) if m and path else None
 
 
 _GIT_TRANSIENT = re.compile(
@@ -318,7 +320,7 @@ _GIT_TRANSIENT = re.compile(
 
 def classify_git_output(text: str) -> FailureKind:
     """Fallback for ``git`` stderr (exit code is almost always 128): network → ``transient``, auth → ``environment``."""
-    if _GIT_ENVIRONMENT.search(text or ""):
+    if git_permission_refusal(text) or _GIT_ENVIRONMENT.search(text or ""):
         return _F.ENVIRONMENT
     if _GIT_TRANSIENT.search(text or ""):
         return _F.TRANSIENT
