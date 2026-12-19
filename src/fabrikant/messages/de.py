@@ -81,6 +81,7 @@ MESSAGES: dict[str, str] = {
     "cli.var_format": "Fehler: --var erwartet K=V, ist '{kv}'",
     "cli.eval_baseline_unreadable": "⚠ eval: Baseline-Run nicht lesbar, Start ohne dessen Issue/PR (kein Dedup/exclusive_group dafür)",
     "cli.run_limit": "⚠ {project}: Limit paralleler Runs erreicht, {loop} läuft bereits oder ein Loop derselben exclusive_group läuft für dieses Issue/diesen PR.",
+    "cli.run_queued": "✔ {project}/{loop} ({run_id}) in die Warteschlange gelegt — der Dispatcher startet den Run; verfolgen mit `fabrikant runs show {run_id}`.",
     "cli.run_limit_resume": "⚠ {project}: Limit paralleler Runs erreicht, {loop} läuft bereits oder wartet auf Freigabe, oder ein Loop derselben exclusive_group läuft für dieses Issue/diesen PR.",
     "cli.run_not_found_short": "✖ Run {run_id} nicht gefunden",
     "cli.approve_recorded": "✔ Freigabe für {run_id} gespeichert — ein laufender Server setzt den Run fort (--wait folgt dem Run)",
