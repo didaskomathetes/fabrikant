@@ -180,6 +180,14 @@ def test_reports_mode_rejects_unknown_option(tmp_path):
     p = _run(tmp_path, _PYRIGHT_EMPTY_UV, "--reports", str(tmp_path / "r"), "--bogus")
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
     assert "unknown option: --bogus" in p.stdout
+    assert "Usage:" in p.stderr and "Usage:" not in p.stdout
+
+
+def test_strict_without_reports_is_config(tmp_path):
+    p = _run(tmp_path, "exit 0", "--strict")
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert "--strict requires --reports" in p.stdout
+    assert "Usage:" in p.stderr
 
 
 def test_project_option_lints_another_checkout_and_keeps_reports_there(tmp_path):
@@ -196,9 +204,12 @@ def test_project_option_lints_another_checkout_and_keeps_reports_there(tmp_path)
 
 def test_lint_project_dir_env_selects_the_project(tmp_path):
     project = _checkout(tmp_path)
-    p = _run(tmp_path, "exit 0", extra_env={"LINT_PROJECT_DIR": str(project)})
+    cwd_log = tmp_path / "cwd.log"
+    uv = f'printf "%s\\n" "$PWD" >> "{cwd_log}"'
+    p = _run(tmp_path, uv, extra_env={"LINT_PROJECT_DIR": str(project)})
     assert p.returncode == 0, p.stdout + p.stderr
     assert "all checks green" in p.stdout
+    assert set(cwd_log.read_text().splitlines()) == {str(project)}
 
 
 def test_project_option_overrides_env_and_option_can_follow_reports(tmp_path):
@@ -218,9 +229,10 @@ def test_project_option_overrides_env_and_option_can_follow_reports(tmp_path):
 
 
 def test_missing_project_directory_is_config(tmp_path):
-    p = _run(tmp_path, "exit 0", "--project", str(tmp_path / "nope"))
+    missing = tmp_path / "nope"
+    p = _run(tmp_path, "exit 0", "--project", str(missing))
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
-    assert "project directory not found" in p.stdout
+    assert f"ERROR: project directory not found: {missing}" in p.stdout
 
 
 @pytest.mark.parametrize("option", ["--project", "--reports"])

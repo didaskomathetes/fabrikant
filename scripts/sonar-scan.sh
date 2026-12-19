@@ -41,7 +41,9 @@
 #   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default:
 #                         <fabrikant>/scripts/lint.sh --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR",
 #                         also when SONAR_PROJECT_DIR differs from the script's own checkout; set empty = no import).
-#                         The default command also receives SONAR_PROJECT_DIR, LINT_PROJECT_DIR and FABRIKANT_DIR.
+#                         Every command receives SONAR_PROJECT_DIR, SONAR_LINT_DIR and FABRIKANT_DIR; the default
+#                         command also receives LINT_PROJECT_DIR (= SONAR_PROJECT_DIR). A custom command keeps the
+#                         caller's own LINT_PROJECT_DIR.
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
 #                         bandit.json → sonar.python.bandit.reportPaths, external-issues.json (generic issue
 #                         format: pyright, shellcheck, hadolint, actionlint via scripts/sonar_issues.py)
@@ -432,10 +434,11 @@ if [ -n "$LINT_CMD" ]; then
   mkdir -p "$LINT_DIR"
   log "Analyzer reports ($LINT_CMD) …"
   rc=0
-  env "${SECRET_ENV_UNSET[@]}" SONAR_LINT_DIR="$LINT_DIR" SONAR_PROJECT_DIR="$PROJECT_DIR" \
-    LINT_PROJECT_DIR="$PROJECT_DIR" FABRIKANT_DIR="$FABRIKANT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
+  lint_env=(SONAR_LINT_DIR="$LINT_DIR" SONAR_PROJECT_DIR="$PROJECT_DIR" FABRIKANT_DIR="$FABRIKANT_DIR")
+  if [ "$LINT_CMD" = "$DEFAULT_LINT_CMD" ]; then lint_env+=(LINT_PROJECT_DIR="$PROJECT_DIR"); fi
+  env "${SECRET_ENV_UNSET[@]}" "${lint_env[@]}" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    log "ERROR: analyzer reports failed (exit $rc)"
+    log "ERROR: analyzer reports failed (exit $rc) — set SONAR_LINT_CMD=\"\" to skip the analyzer stage"
     # 126/127 (tool missing) and signals unchanged; otherwise setup error — findings themselves are not an exit ≠ 0.
     if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then exit "$rc"; fi
     exit "$EX_CONFIG"

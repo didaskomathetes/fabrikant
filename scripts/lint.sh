@@ -31,7 +31,7 @@ EX_CONFIG=78
 
 log() { echo "[lint] $*"; }
 
-usage() { echo "Usage: lint.sh [--project DIR] [--reports DIR [--strict]]"; }
+usage() { echo "Usage: lint.sh [--project DIR] [--reports DIR [--strict]]" >&2; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project="${LINT_PROJECT_DIR:-$SCRIPT_DIR/..}"
@@ -50,10 +50,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if ! project="$(cd "$project" 2>/dev/null && pwd)"; then
+if [ -n "$strict" ] && [ -z "$reports" ]; then
+  log "ERROR: --strict requires --reports"
+  usage
+  exit "$EX_CONFIG"
+fi
+
+if ! resolved="$(cd "$project" 2>/dev/null && pwd)"; then
   log "ERROR: project directory not found: $project"
   exit "$EX_CONFIG"
 fi
+project="$resolved"
 cd "$project"
 RUFF_PATHS=(src tests scripts)
 REPORT_RUFF_PATHS=(src tests scripts)  # only what Sonar indexes ([tool.sonar] sources + test), otherwise "unresolved file" warnings

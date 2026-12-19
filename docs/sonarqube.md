@@ -31,8 +31,8 @@ tests, which collect JavaScript coverage of `src/fabrikant/web/*.js` (`coverage-
 
 `SONAR_REPORT_FILE=<path>` additionally writes the result (gate, metrics, open issues) as JSON, even when the gate
 is red. A sandboxed shell step running `scripts/sonar-scan.sh` lists its companions in `helpers:`
-(`scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`, `scripts/sonar-pr-report.py`,
-`scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
+(`scripts/lint.sh`, `scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`,
+`scripts/sonar-pr-report.py`, `scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
 
 **Analyzer reports:** before the scan, `scripts/lint.sh --reports .fabrikant/sonar/lint` writes the findings of
 Ruff, Bandit (SAST) and Pyright; Sonar shows them as external issues (they count as new issues for the quality
@@ -42,6 +42,9 @@ rule IDs `<tool>:<rule>`, e.g. `pyright:reportOptionalMemberAccess`; it also con
 `--shellcheck`). `--skip-rule <tool>:<rule>` (repeatable) drops a rule whose findings the scan environment makes
 meaningless, e.g. `pyright:reportMissingImports` when a foreign project's `SONAR_LINT_CMD` runs pyright against a
 pinned interpreter without the project's packages; the ID needs the tool prefix.
+**Non-fabrikant projects:** the default analyzer stage calls `scripts/lint.sh` for fabrikant-shaped checkouts
+(`src`/`tests`/`scripts` plus the ruff/pyright config); on a repo without them it exits 78 and aborts the scan.
+Set `SONAR_LINT_CMD=` (empty) to skip the analyzer stage for such projects.
 Report findings don't fail the scan — the gate for that is plain `scripts/lint.sh` (CI, the `lint` step of
 develop/refactor). "New code" of a branch/PR is computed against the analysis of the target branch, which is why
 `sonar-scan` runs daily on `main`. For a PR the scanner computes the changed lines against the PR base; it would

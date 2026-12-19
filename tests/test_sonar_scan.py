@@ -1045,6 +1045,19 @@ def test_lint_failure_maps_to_kind(tmp_path, green_server, lint_exit, expected):
     )
     assert p.returncode == expected, p.stdout + p.stderr
     assert "analyzer reports failed" in p.stdout
+    assert 'SONAR_LINT_CMD=""' in p.stdout
+
+
+def test_custom_lint_cmd_keeps_callers_lint_project_dir(tmp_path, green_server):
+    """LINT_PROJECT_DIR is passed only to the default lint.sh command, never overwriting a custom caller's."""
+    out = tmp_path / "lint-project-dir"
+    cmd = f'printf "%s" "${{LINT_PROJECT_DIR-unset}}" > "{out}"'
+    _scan_args(
+        tmp_path,
+        green_server,
+        {"SONAR_LINT_CMD": cmd, "SONAR_LINT_DIR": str(tmp_path / "lint"), "LINT_PROJECT_DIR": "/caller/dir"},
+    )
+    assert out.read_text() == "/caller/dir"
 
 
 def test_foreign_project_can_opt_out_of_default_lint_cmd(tmp_path, green_server):
