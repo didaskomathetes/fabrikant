@@ -47,6 +47,7 @@ RESERVED_VARS = frozenset(
         "pr_head_ref",
         "pr_head_sha",
         "pr_verified_head_sha",  # steps.pr_merge.VERIFIED_HEAD_CTX
+        "pr_update_branch_edges",  # steps.pr_merge.UPDATE_BRANCH_EDGES_CTX
         "pr_updated_at",
         "branch",
         "head",

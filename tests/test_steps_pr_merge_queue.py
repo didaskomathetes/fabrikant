@@ -59,6 +59,7 @@ class QueueHost(BaseProvider):
         self.move_head_on_get = False  # a push lands between reading the PR and enqueueing
         self.pr_merged = False  # the PR is already merged (e.g. by the merge queue)
         self.reject_enqueue = False  # the host refuses every enqueue (e.g. the queue rule was removed)
+        self._update_from = ""
 
     def parse_repo(self, ref):
         owner, _, name = ref.partition("/")
@@ -106,6 +107,10 @@ class QueueHost(BaseProvider):
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         self.calls.append("update_branch")
+        self._update_from = expected_head_sha or self.head
+
+    def commit_parents(self, ref, sha):
+        return [self._update_from, "base"] if self._update_from and sha == self.head else []
 
     def merge_queue(self, ref, branch):
         self.calls.append("merge_queue")

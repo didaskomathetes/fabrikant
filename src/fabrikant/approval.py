@@ -17,7 +17,19 @@ from .i18n import t
 # (the UI in web/app.js formatApproval keeps the same order). Labels: i18n `approval.<field>`.
 _TEXT_FIELDS = ("kind", "condition", "why", "what")
 
-_STR_FIELDS = ("reason", "kind", "step", "condition", "why", "what", "issue", "pr", "pr_title", "decision_request")
+_STR_FIELDS = (
+    "reason",
+    "kind",
+    "step",
+    "condition",
+    "why",
+    "what",
+    "issue",
+    "pr",
+    "pr_title",
+    "head_sha",
+    "decision_request",
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,8 @@ class ApprovalRequest:
     issue:       link to the triggering GitHub issue.
     pr:          link to the run's PR (on_pr trigger or `pr_url` from the pr step).
     pr_title:    title of this PR — tells the approver WHAT it is about (e.g. which ADR).
+    head_sha:    the PR head the gate was decided for (empty for a gate not bound to a PR); a retry after a
+                 transient failure reuses the approval while the reviewed content is unchanged (#745).
     tier:        tier of the loop at the tier gate.
     decision_request:
                  id of the decision request the run waits on (ADR proposal 0078, decision 6): the request, not the
@@ -52,6 +66,7 @@ class ApprovalRequest:
     issue: str = ""
     pr: str = ""
     pr_title: str = ""
+    head_sha: str = ""
     tier: int | None = None
     decision_request: str = ""
 

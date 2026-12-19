@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -78,6 +78,7 @@ _TEXT_FIELDS = {
     "issue": URL_MAX_CHARS,
     "pr": URL_MAX_CHARS,
     "pr_title": SHORT_MAX_CHARS,
+    "head_sha": SHORT_MAX_CHARS,
 }
 FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier"})
 REQUIRED = ("run_id", "loop", "step")
@@ -121,6 +122,7 @@ def subject_for(
         "issue": approval.issue,
         "pr": approval.pr,
         "pr_title": approval.pr_title,
+        "head_sha": approval.head_sha,
     }
     if step_index is not None:
         subject["step_index"] = step_index
@@ -470,6 +472,86 @@ def earlier_rejection(
             break
     found = newest[1] if newest else None
     return found if found is not None and found.status is DecisionStatus.REJECTED else None
+
+
+#: Subject fields that identify one run gate across attempts (not the run id or the reviewed head).
+_GATE_IDENTITY = ("loop", "trigger_key", "gate", "step", "step_index", "condition", "when", "values", "tier")
+
+
+def _gate_identity(subject: Mapping[str, Any]) -> dict[str, Any]:
+    """The gate a subject asks about, without the run and the reviewed content."""
+    return {key: subject.get(key) for key in _GATE_IDENTITY if subject.get(key) is not None}
+
+
+def _reaches(approved: str, current: str, edges: Iterable[tuple[str, str]]) -> bool:
+    """Whether ``current`` is ``approved`` or reachable from it through update-branch merges only."""
+    if current == approved:
+        return True
+    seen, pending = {approved}, [approved]
+    while pending:
+        head = pending.pop()
+        for old, new in edges:
+            if old == head and new not in seen:
+                if new == current:
+                    return True
+                seen.add(new)
+                pending.append(new)
+    return False
+
+
+def reusable_approval(
+    project: str,
+    subject: Mapping[str, Any],
+    *,
+    run_id: str,
+    started: str,
+    edges: Iterable[tuple[str, str]] = (),
+) -> DecisionRequest | None:
+    """The earlier approved run-gate decision a retry of the same PR and reviewed content may reuse (#745).
+
+    Looks up the newest settled ``step_run`` decision of the same loop, trigger key and gate before this run
+    started. Only an ``APPLIED`` (approved) decision is returned, and only when it is bound to the same PR and
+    head; a head reached from the approved one through the run's own update-branch merges counts as unchanged.
+    A missing head, a moved head or a newest rejection returns ``None`` (today's behaviour: the gate pauses and
+    opens a request)."""
+    approved_head = str(subject.get("head_sha") or "")
+    if not approved_head:
+        return None
+    began = _parse(started)
+    if began is None:
+        return None
+    identity = _gate_identity(subject)
+    ds = _store.decision_store()
+    newest: tuple[datetime, DecisionRequest] | None = None
+    cursor = None
+    statuses = tuple(s for s in DecisionStatus if s not in (DecisionStatus.PENDING, DecisionStatus.APPROVED))
+    for _ in range(LOOKUP_PAGES):
+        q = _store.Query(
+            statuses=statuses, kind=KIND, project=project, newest_first=True, limit=_store.MAX_PAGE, cursor=cursor
+        )
+        page = ds.list(q)
+        for req in page.items:
+            decided = _parse(req.decided_at or "")
+            s = req.subject
+            if (
+                req.run_id == run_id
+                or decided is None
+                or decided >= began
+                or _gate_identity(s) != identity
+                or s.get("pr") != subject.get("pr")
+            ):
+                continue
+            if newest is None or decided > newest[0]:
+                newest = (decided, req)
+        if not (cursor := page.next_cursor):
+            break
+    if newest is None:
+        return None
+    req = newest[1]
+    if req.status is not DecisionStatus.APPLIED:
+        return None
+    approved = str(req.subject.get("head_sha") or "")
+    return req if approved and _reaches(approved, approved_head, edges) else None
 
 
 register_kind(StepRun())
