@@ -5,7 +5,7 @@
   "FABRIKANT_PORT" (.Values.containerPort | toString)
   "FABRIKANT_AUTH" .Values.auth.mode
   "FABRIKANT_COOKIE_SECURE" (ternary "1" "0" .Values.auth.cookieSecure) -}}
-{{- if .Values.dispatcher.enabled }}
+{{- if (.Values.dispatcher).enabled }}
 {{- /* ADR 0102: with the dispatcher on, the server only enqueues runs and never executes them, so the
 sandbox runtime env belongs to the dispatcher (dispatcher.yaml), not to this token-less server. */ -}}
 {{- $managed = merge $managed (dict "FABRIKANT_EXECUTION" "dispatcher") }}
@@ -51,7 +51,7 @@ spec:
       serviceAccountName: {{ include "fabrikant.serviceAccountName" . }}
       # The token is needed only to create execution pods (Kubernetes sandbox runtime); in dispatcher mode
       # (ADR 0102) the server never executes runs, so it needs no Kubernetes API access.
-      automountServiceAccountToken: {{ and .Values.sandbox.kubernetes.enabled (not .Values.dispatcher.enabled) }}
+      automountServiceAccountToken: {{ and .Values.sandbox.kubernetes.enabled (not ((.Values.dispatcher).enabled)) }}
       # Service links would inject e.g. FABRIKANT_PORT=tcp://... for a Service named `fabrikant`.
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -135,9 +135,9 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.containerPort }}
-            {{- if .Values.chatMcp.enabled }}
+            {{- if (.Values.chatMcp).enabled }}
             - name: chat-mcp
-              containerPort: {{ .Values.chatMcp.port }}
+              containerPort: {{ include "fabrikant.chatMcpPort" . }}
             {{- end }}
           # /api/health is public with every auth mode, and GET requests have no Host/Origin check.
           startupProbe:
