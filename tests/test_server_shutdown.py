@@ -46,6 +46,25 @@ def test_serve_primes_the_secret_snapshot(monkeypatch):
     assert calls == [1]
 
 
+def test_serve_runs_the_identity_check_before_binding(monkeypatch):
+    from fabrikant import specs
+
+    events: list[str] = []
+
+    class Bound(_InterruptedServer):
+        def __init__(self, *_a, **_k):
+            events.append("bind")
+            super().__init__()
+
+    monkeypatch.setattr(server, "ThreadingHTTPServer", Bound)
+    monkeypatch.setattr(server, "Scheduler", _IdleScheduler)
+    monkeypatch.setattr(server, "_exit_on_signals", lambda: None)
+    monkeypatch.setattr(procs, "kill_all", lambda: 0)
+    monkeypatch.setattr(specs, "_log_identity_warnings", lambda projects: events.append("identity"))
+    server.serve(port=0, host="127.0.0.1")
+    assert events.index("identity") < events.index("bind")
+
+
 def test_serve_kills_process_groups_on_exit(monkeypatch):
     killed = []
     monkeypatch.setattr(server, "ThreadingHTTPServer", _InterruptedServer)

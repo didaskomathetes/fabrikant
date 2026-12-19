@@ -298,18 +298,20 @@ def validate(spec: Mapping[str, object], *, remote: str | None = None) -> list[s
     return [] if host is not None else [t("pushpolicy.decide_needs_capability")]
 
 
-def push_identity_warnings(
+class PushIdentityError(RuntimeError):
+    """The push identity's installation cannot reach the project repository with the permissions it needs."""
+
+
+def _push_identity_problem(
     spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
-) -> list[str]:
-    """Check a spec's push identity against ``remote`` (its code host, when set): the app installation must reach
-    the repository with ``contents: write`` and, when the push touches workflow files, ``workflows: write``.
+) -> str | None:
+    """The push-identity installation problem for ``spec``/``remote``, or ``None`` when all is well.
 
     ``workflows``: whether the actual change touches workflow files; ``None`` uses the policy's conservative
-    load-time probe. Returns warnings (never errors): loading a spec reports a missing installation/permission so
-    the operator sees it before a run, while the push request itself refuses clearly before a human is asked."""
+    load-time probe."""
     policy = PushPolicy.from_spec(spec)
     if not policy.decides or not policy.identity or not remote:
-        return []
+        return None
     from .hosting import HostingError, signed_push_host
 
     needs_workflows = policy.needs_workflows if workflows is None else workflows
@@ -318,18 +320,36 @@ def push_identity_warnings(
     try:
         host = signed_push_host(dict(spec), remote)
     except HostingError as e:
-        return [
-            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
-        ]
+        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
     if host is None:
-        return []
+        return None
     try:
         host.check_push_identity(remote, policy.identity, workflows=needs_workflows)
     except (HostingError, RuntimeError, OSError) as e:
-        return [
-            t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
-        ]
-    return []
+        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+    return None
+
+
+def check_push_identity(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> None:
+    """Raise :class:`PushIdentityError` if the push identity's installation does not reach ``remote`` with
+    ``contents: write`` (and ``workflows: write`` when the push touches workflow files).
+
+    This is the request-path check: it refuses a request clearly before a human is asked. Load and startup paths
+    use the warning-only :func:`push_identity_warnings` wrapper instead."""
+    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    if problem is not None:
+        raise PushIdentityError(problem)
+
+
+def push_identity_warnings(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> list[str]:
+    """Warning-only wrapper around :func:`check_push_identity`: the installation problems as messages, never
+    raising. Loading a spec reports a missing installation/permission so the operator sees it before a run."""
+    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    return [] if problem is None else [problem]
 
 
 # ── what a push sends ────────────────────────────────────────────────────────
