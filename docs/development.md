@@ -10,6 +10,13 @@ uv sync                 # venv + dependencies (runtime + dev)
 uv run pytest           # unit/integration tests
 uv run pytest -m "not browser and not perf" -n auto --dist worksteal   # parallel (pytest-xdist), much faster
 uv run ruff format .    # format
+```
+
+Tests have a per-test timeout of 480 s (`timeout` in `pyproject.toml`, pytest-timeout): a hung test fails as a
+normal test failure and the run continues, well below the develop loop's 1800 s test-step budget. Override it for
+one run with `uv run pytest --timeout=60`.
+
+```bash
 bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), generated docs up to date
 ```
 
@@ -20,7 +27,7 @@ reference is regenerated with `python scripts/generate-spec-reference.py` (check
 
 The suite targets Linux, as CI does. On macOS some tests cannot pass on the host: the fake kubelet in
 `tests/test_k8s_runtime.py` writes more than the 8 KiB a macOS socketpair buffers before anything reads it, so those
-tests hang (on the host, `uv run --with pytest-timeout pytest --timeout 60` turns the hang into a failure), and parts of
+tests hang (on the host, `uv run pytest --timeout 60` turns the hang into a failure), and parts of
 `tests/test_sonar_scan.py` and `tests/test_sandbox.py` fail. Run the suite in a Linux container instead, with podman
 or Docker:
 
