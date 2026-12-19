@@ -204,7 +204,9 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
 
 def test_render_without_data_and_with_overflow(mod):
     empty = mod.QualityReport(pr=1, sha=SHA).render()
-    assert "**–**" in empty and "| – | – |" in empty
+    assert "**–**" in empty
+    assert f"- {mod.NO_MEASURES}" in empty
+    assert "### Metrics (PR analysis)" not in empty
     assert "- Quality gate: **not computed**" in empty
     assert "- Analyzers on changed lines: none ran on the changed files" in empty
     assert "SonarQube findings" not in empty  # findings not fetched → no section
@@ -315,6 +317,35 @@ def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
     mod.fetch_issues("h", "t", KEY, 7)
     mod.fetch_measures("h", "t", KEY, 7)
     assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
+
+
+def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
+    """A failed measures call leaves no measures instead of aborting the report."""
+
+    def _fail(*args):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(mod, "sonar_get", _fail)
+    assert mod.fetch_measures("h", "t", KEY, 7) == {}
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: {"component": None})
+    assert mod.fetch_measures("h", "t", KEY, 7) == {}
+
+
+def test_render_no_measures_states_it_explicitly(mod):
+    """None of the expected metrics (or only unknown/coverage ones when unmeasured) → explicit line."""
+    for measures, coverage_measured in (
+        ({}, True),
+        ({"ignored": "1"}, True),
+        ({"coverage": "0.0", "new_coverage": "0.0"}, False),
+    ):
+        body = mod.QualityReport(pr=7, sha=SHA, measures=measures, coverage_measured=coverage_measured).render()
+        assert f"- {mod.NO_MEASURES}" in body
+        assert "### Metrics (PR analysis)" not in body
+        assert "| – | – |" not in body
+    normal = mod.QualityReport(pr=7, sha=SHA, measures={"new_violations": "0"}).render()
+    assert "### Metrics (PR analysis)" in normal
+    assert "| New violations | 0 |" in normal
+    assert mod.NO_MEASURES not in normal
 
 
 def test_fetch_issues_stops_at_page_cap(mod, monkeypatch):
