@@ -15,6 +15,10 @@ Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a per
   ends running runs (they are marked as failed) and all login sessions.
 - A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, keys, specs, registered
   repositories, worktrees, and the git/CLI configuration.
+- Packaged helper scripts from the running image (`fabrikant/scripts/`): `scripts/...` references that name a
+  shipped helper use the image's copy, so `helm upgrade` updates them; deployment-owned spec-directory scripts
+  with other names stay authoritative, and stale same-named copies get a drift warning in `fabrikant validate`
+  ([packaged helper scripts](../../../docs/operations.md#packaged-helper-scripts-adr-0107)).
 - A PostgreSQL database for the run store (Kubernetes execution ADR (0075), decision 10), see
   [Database](#database).
 - A pod that passes the `restricted` Pod Security Standard: uid/gid 10001, read-only root filesystem (writable:

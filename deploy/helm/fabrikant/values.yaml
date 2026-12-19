@@ -1,5 +1,8 @@
 # Defaults of the fabrikant chart. See README.md. No secrets belong in a values file: use `existingSecret`.
 
+# Ship the running fabrikant version and its packaged helper scripts (`fabrikant/scripts/`): `scripts/...`
+# references to shipped helpers use this image's copy, so upgrades apply without copying files into spec dirs
+# (ADR 0107).
 image:
   repository: ghcr.io/didaskomathetes/fabrikant
   # Empty: the chart's appVersion.
@@ -175,7 +178,9 @@ ingress:
     secretName: ""
 
 # FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs,
-# registered repositories and their worktrees.
+# registered repositories and their worktrees. Spec directories under it may keep deployment-owned helper scripts;
+# a same-named copy of a shipped helper is superseded by the image's packaged copy and reported as drift by
+# `fabrikant validate` when it differs (ADR 0107).
 persistence:
   # Mount path of the data volume (FABRIKANT_HOME and HOME).
   mountPath: /data
