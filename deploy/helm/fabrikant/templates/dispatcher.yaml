@@ -25,9 +25,27 @@ release namespace, where the dispatcher's Role lives — whatever the step names
 {{- /* The run Jobs run `fabrikant run-job`: the chart's own image, unless the operator names another. */ -}}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_IMAGE" (include "fabrikant.image" .) }}
 {{- end }}
+{{- $secretRefs := list }}
 {{- if $dbSecret }}
-{{- $dbRef := dict "name" "FABRIKANT_DB_URL" "secret" $dbSecret "key" (include "fabrikant.dbUrlKey" .) }}
-{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" (list $dbRef | toJson) }}
+{{- $secretRefs = concat $secretRefs (list (dict "name" "FABRIKANT_DB_URL" "secret" $dbSecret "key" (include "fabrikant.dbUrlKey" .))) }}
+{{- end }}
+{{- /* The keys of `existingSecret` the run Job pods also carry (`dispatcher.runJobSecretKeys`): the run
+executes agent steps that resolve their LLM connections from the store (their secrets are
+Fernet-encrypted with `FABRIKANT_SECRET_KEY`) and host steps that resolve the GitHub tokens from the
+env file `FABRIKANT_ENV_FILE` names. Each listed key becomes a secretKeyRef of the pod spec under its
+own name (never a value, never an RBAC Secret rule — the same contract as the database URL above).
+Without an `existingSecret` there is nothing to reference: the keys would be silently dropped and the
+run Job pods would fail at run time, so the render fails instead. */ -}}
+{{- if and (not $.Values.existingSecret) (($.Values.dispatcher).runJobSecretKeys) }}
+{{- fail "dispatcher.runJobSecretKeys requires existingSecret" }}
+{{- end }}
+{{- if $.Values.existingSecret }}
+{{- range $key := ((($.Values.dispatcher).runJobSecretKeys) | default list) }}
+{{- $secretRefs = concat $secretRefs (list (dict "name" $key "secret" $.Values.existingSecret "key" $key)) }}
+{{- end }}
+{{- end }}
+{{- if $secretRefs }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" ($secretRefs | toJson) }}
 {{- end }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_VOLUME" (dict
   "claim" (include "fabrikant.claimName" .)

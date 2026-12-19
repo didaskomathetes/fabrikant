@@ -340,6 +340,7 @@
   "helm/fabrikant/database/urlKey": {"types": ["string"]},
   "helm/fabrikant/dispatcher": {"types": ["object"]},
   "helm/fabrikant/dispatcher/enabled": {"types": ["boolean"]},
+  "helm/fabrikant/dispatcher/runJobSecretKeys": {"types": ["array"]},
   "helm/fabrikant/dispatcher/runJobServiceAccount": {"types": ["object"]},
   "helm/fabrikant/dispatcher/runJobServiceAccount/annotations": {"types": ["object"]},
   "helm/fabrikant/dispatcher/runJobServiceAccount/create": {"types": ["boolean"]},
