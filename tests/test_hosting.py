@@ -1144,6 +1144,7 @@ class TestBaseProvider:
             lambda: p.list_comments("o/n", 1),
             lambda: p.list_prs("o/n"),
             lambda: p.update_branch("o/n", 1),
+            lambda: p.commit_parents("o/n", "a"),
             lambda: p.pr_files("o/n", 1),
             lambda: p.pr_diff("o/n", 1),
             lambda: p.post_review("o/n", 1, event="APPROVE"),
@@ -1377,6 +1378,36 @@ def test_port_defaults_for_commits():
     # pr_commits is not implemented by the GitHub adapter (port default → HostingNotSupported).
     with pytest.raises(HostingNotSupported):
         GitHubProvider().pr_commits("o/r", 1)
+
+
+def test_github_commit_parents(monkeypatch):
+    from fabrikant.hosting.github import GitHubProvider
+
+    seen: list[tuple[str, str]] = []
+
+    def fake_api(self, method, path, payload=None):
+        seen.append((method, path))
+        return {"sha": "new", "parents": [{"sha": "old"}, {"sha": "base"}]}
+
+    monkeypatch.setattr(GitHubProvider, "_api", fake_api)
+
+    assert GitHubProvider().commit_parents("o/r", "new") == ["old", "base"]
+    assert seen == [("GET", "/repos/o/r/commits/new")]
+
+
+def test_gitlab_commit_parents(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    seen: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        seen.append(path)
+        return {"id": "new", "parent_ids": ["old", "base"]}
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+
+    assert GitLabProvider().commit_parents("o/r", "new") == ["old", "base"]
+    assert seen == ["/projects/o%2Fr/repository/commits/new"]
 
 
 def test_subprocess_env_hands_the_provider_selection_on():

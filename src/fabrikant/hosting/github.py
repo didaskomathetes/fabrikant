@@ -556,6 +556,11 @@ class GitHubProvider(Provider, SignedPush):
         payload = {"expected_head_sha": expected_head_sha} if expected_head_sha else {}
         self._api("PUT", f"/repos/{ref}/pulls/{number}/update-branch", payload)
 
+    def commit_parents(self, ref, sha):
+        res = self._api("GET", f"/repos/{ref}/commits/{urllib.parse.quote(sha, safe='')}")
+        parents = res.get("parents") if isinstance(res, dict) else None
+        return [str(p["sha"]) for p in parents or [] if isinstance(p, dict) and p.get("sha")]
+
     # -- merge queue -----------------------------------------------------------
     def merge_queue(self, ref, branch):
         repo = self._graphql(_MERGE_QUEUE_QUERY, self._repo_vars(ref) | {"branch": branch}).get("repository")
