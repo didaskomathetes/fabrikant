@@ -81,9 +81,14 @@ isolate() {
   echo "FABRIKANT_TEST_K8S_PROXY_URL=http://${ip}:${port}"
 }
 
-# Static hostPath volumes for the chart's data claim and PostgreSQL volumeClaimTemplate (kind has no default
-# storage provisioner). The directories live in the (single-node) kind node and are world-writable for the
-# non-root server/PostgreSQL users.
+# Static hostPath volumes backing the chart's two claims (kind has no default storage provisioner):
+# - the data claim, named by the `fabrikant.claimName` helper (deploy/helm/fabrikant/templates/_helpers.tpl,
+#   rendered in templates/pvc.yaml): default `<fullname>-data`;
+# - the PostgreSQL StatefulSet's `volumeClaimTemplate` named `data` (templates/postgresql.yaml), which Kubernetes
+#   turns into PVC `<template>-<statefulset>-0`: `data-<fullname>-postgresql-0`.
+# A rename in either chart source would only surface here as a helm --wait timeout.
+# The directories live in the (single-node) kind node and are world-writable for the non-root server/PostgreSQL
+# users.
 app_volumes() {
   local cluster="$1" namespace="$2" fullname="$3"
   local ctx="kind-${cluster}"
@@ -135,6 +140,8 @@ app() {
   kubectl --context "$ctx" -n "$namespace" create secret generic "${release}-e2e-env" \
     --from-literal=FABRIKANT_TOKEN="$token" --dry-run=client -o yaml | kubectl --context "$ctx" apply -f - >/dev/null
   local fullname="$release"
+  # Mirrors the default nameOverride/fullnameOverride case of `fabrikant.fullname`
+  # (deploy/helm/fabrikant/templates/_helpers.tpl); keep the two in sync.
   case "$release" in *fabrikant*) ;; *) fullname="${release}-fabrikant" ;; esac
   app_volumes "$cluster" "$namespace" "$fullname"
   local run_sa="${fullname}-run-job"

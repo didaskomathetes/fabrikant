@@ -266,7 +266,7 @@ def test_settings_read_the_run_jobs_namespace_env_and_ca():
             "FABRIKANT_K8S_RUN_JOB_NAMESPACE": "run-ns",
             RUN_JOB_ENV_VAR: json.dumps([{"name": "PGSSLMODE", "value": "verify-full"}]),
             RUN_JOB_CA_VAR: json.dumps({"secret": "db-ca", "key": "ca.crt"}),
-            RUN_JOB_VOLUME_VAR: json.dumps({"claim": " fabrikant-data ", "mountPath": "/data"}),
+            RUN_JOB_VOLUME_VAR: json.dumps({"claim": " fabrikant-data ", "mountPath": " /data "}),
         }
     )
     assert settings.run_jobs_namespace == "run-ns"
