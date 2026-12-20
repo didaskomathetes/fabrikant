@@ -171,6 +171,7 @@ from .runs import (
 from .runstore import STORE, PreconditionError, RunStoreError
 from .secrets import _redact, _runtime_secrets
 from .sessionlog import SessionLog
+from .spec_env import missing_env_message, missing_env_references, run_env_names
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
 from .steprecords import ExtraRecord, append_extra, effective_status
@@ -1620,6 +1621,9 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     loop = (spec.get("loops") or {}).get(loop_name)
     if not loop:
         raise SetupError(_t("engine.unknown_loop_available", loop_name=loop_name, v2=list(spec.get("loops") or {})))
+    missing_env = missing_env_references(spec, run_env_names(spec=spec), loop_name=loop_name)
+    if missing_env:
+        raise SetupError(missing_env_message(missing_env))
 
     # Fix the id up front: the liveness lease must exist before the record says `running`, so a
     # starting server never reaps this run while it is alive (run_lease).

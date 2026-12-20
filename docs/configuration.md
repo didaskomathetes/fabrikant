@@ -213,6 +213,18 @@ store; run `fabrikant dispatch` in a separate process to claim and execute them.
 run's id and never executes the run in its own process. The UI and API keep reading run state from the
 database, and stopping the server does not stop a dispatcher-executed run.
 
+## Environment variables in step commands
+
+A shell step command that reads `${VAR}` (or the guarded `${VAR:?message}`) needs `VAR` in the run
+environment. In-process runs inherit the process environment; run-Job pods in dispatcher mode receive only the
+run-Job env lists (`FABRIKANT_K8S_RUN_JOB_ENV` and `FABRIKANT_K8S_RUN_JOB_SECRET_ENV`) plus built-ins, not the
+server's `envFrom` environment. Therefore every env variable a spec step references must be listed for the
+run-Job pods: with the Helm chart, add its key to `existingSecret` and to `dispatcher.runJobSecretKeys` (or to
+`FABRIKANT_AGENT_ENV_EXTRA` for sandboxed agent env extras, which the chart forwards automatically).
+`fabrikant validate` reports missing names as warnings, and the dispatcher refuses to create the run-Job pod
+(naming the missing variables) before any run work starts; an in-process run fails at setup for the same
+reason.
+
 ## GitLab
 
 fabrikant talks to GitHub or to a GitLab (gitlab.com or self-managed) through its hosting provider (ADR 0062). For

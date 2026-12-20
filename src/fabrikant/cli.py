@@ -25,6 +25,7 @@ from . import (
     sandbox,
     scaffold,
     secrets,
+    spec_env,
     spec_snapshot,
     spec_sources,
     specschema,
@@ -207,6 +208,9 @@ def cmd_validate(args):
                 print(t("cli.unknown_spec_key", name=name, key=key))
             for warning in identity_warnings(spec, check_push=not args.offline):
                 print(f"  ⚠ {name}: {warning}")
+            missing = spec_env.missing_env_references(spec, spec_env.configured_run_env_names(spec=spec))
+            if missing:
+                print(f"  ⚠ {name}: {spec_env.missing_env_message(missing, hint=False)}")
             if not args.offline:
                 _warn_connection_refs(name, spec)
     sys.exit(0 if ok else 1)
