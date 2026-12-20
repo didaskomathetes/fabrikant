@@ -1,7 +1,7 @@
 # ADR 0093: Code-host tokens are minted per step, scoped to the run's repository and the step's permissions, and revoked when the step ends; agents get no write token
 
 **Status:** Proposed (2026-12-16, revised 2026-12-17 after review, revised 2026-12-20: host-agnostic credential
-contract; part of the credentials design in #477, questions 3 and 5 for code-host tokens)
+contract and GitLab mapping; part of the credentials design in #477, questions 3 and 5 for code-host tokens)
 **Affects:** ADR 0010 (dual identity), ADR 0050 (agent env allowlist), ADR 0054 (sandbox; amendment 2026-12-02
 `allow_agent_token`), ADR 0071 (agent results are data), ADR 0076 (code-host port), ADR 0078 (push identity,
 protected paths), ADR 0091 (observability), ADR 0095 (gateway and run tokens; accepted 2026-12-17, server side
@@ -116,8 +116,9 @@ provider maps that vocabulary onto its native permission model and declares the 
 - `issues.read`, `issues.write`: read or write issues;
 - `workflows.write`: write CI workflow files.
 
-The table recasts the step sets in that vocabulary, with the GitHub mapping as the example; `metadata: read` is
-implied by every GitHub installation token.
+The first table recasts the step sets in that vocabulary, with the GitHub mapping as the example; `metadata: read`
+is implied by every GitHub installation token. The second table gives the parallel GitLab mapping for a project
+access token: scope set and minimum member role for the bot user (grounding below).
 
 | Step | Capabilities | GitHub mapping |
 |---|---|---|
@@ -132,6 +133,35 @@ implied by every GitHub installation token.
 | push of an approved `git_push` decision (ADR 0078) | `repo.write`; `workflows.write` only when the approved patch changes `.github/workflows/` | `contents: write`; `workflows: write` only then (implemented, see below) |
 | `shell` with `github_identity` (host) | `host_permissions:` in the spec — **required**, no default | mapped by the provider |
 | `agent`, `shell` with `sandboxed: true` | none by default; see section 3 | none |
+
+| Step | GitLab mapping (project access token scopes @ minimum role) | Notes and flags |
+|---|---|---|
+| `git` with `push` | `write_repository` + `api` @ Developer (Maintainer if the bound branch is protected) | Two scopes instead of GitHub's one `contents: write`. |
+| `pr` (open, edit) | `read_api` + `api` + `read_repository` @ Developer | Degraded narrowing: `api` is all-or-nothing. |
+| `pr` (reused PR, update-branch) | `write_repository` + `api` @ Developer | Adapter gap: `update_branch` is `HostingNotSupported` on GitLab (no API equivalent), so the step fails on GitLab regardless of token. |
+| `pr_review` (`dev`, reading) | `read_api` + `read_repository` @ Reporter | The one step a read-only token could fully serve. |
+| `pr_review` (`reviewer`, posting) | `read_api` + `api` + `read_repository` @ Reporter/Developer | GitLab reviews are notes; approval is `POST .../approve`. |
+| `pr_merge` | `write_repository` + `api` @ Maintainer (merge to protected default branch) | `checks.read`/`statuses.read` unhonored: no adapter implementation (`required_checks` is `HostingNotSupported`), so merge gating falls back to GitLab's own `detailed_merge_status`. No GitLab analogue of `administration: read`. |
+| `issue` (list) | `read_api` @ Guest/Reporter | — |
+| `issue` (create, edit, label, block, close) | `api` @ Reporter+ | "block" (issue dependencies) is `HostingNotSupported` on GitLab. |
+| push of an approved `git_push` decision (ADR 0078) | `write_repository` + `api` @ Developer | `workflows.write` degrades to `repo.write` (no distinct GitLab scope; CI config is a repo file) — the ADR 0078 protection must become a patch-path policy for `.gitlab-ci.yml`, not a token permission. |
+| `shell` with `github_identity` (host) | Mapped by the provider: GitLab accepts the same scope names (`api`, `read_api`, `read_repository`, `write_repository`) | There is no per-resource vocabulary to map onto. |
+| `agent`, `shell` with `sandboxed: true` | None by default — unchanged | Sections 3 and 6's static-token rule already confines GitLab's single token to host steps. |
+
+**GitLab capability grounding.** Two verified GitLab scope facts shape every row:
+
+- `write_repository` — "Uses Git-over-HTTP. Does not support API authentication." Therefore `pr.write` and every
+  API mutation map to `api`, never to `write_repository`.
+- `api` — "Grants complete read and write access to the API", but for group and project access tokens it does
+  **not** include Git-over-HTTP (GitLab `access_token_scopes` footnote 1: only personal access tokens get the
+  Git-over-HTTP clause). A project token doing `git push` therefore needs `write_repository` in addition to `api`;
+  a working fabrikant project token is `api` + `read_repository`/`write_repository`.
+- There is no per-resource scope and no installation-permission subset: the finest distinction GitLab offers is
+  `read_api` (GET only), `api` (everything), and `read_repository` + `write_repository` (git transport), with the
+  creator's role capping what the token may do (`user/permissions`). Permission narrowing per step is therefore
+  impossible on GitLab; the declared capability set can only be recorded for audit, not granted.
+
+GitLab docs: `access_token_scopes`, `project_access_tokens`, `rest/authentication`, `user/permissions`.
 
 `pr` calls `provider.update_branch` (`steps/pr.py`) on the reused-PR path; GitHub requires write access to the head
 repository's contents for that call (a GitHub App "must also have permissions to write the contents of the head
@@ -170,6 +200,16 @@ an approved `git_push` decision request (ADR 0078) whose patch changes a path un
 effect sets the flag from `push_needs_workflows(applied.changes)` (`decisions/git_push.py`). The everyday `dev`
 identity is expected not to have the `workflows` permission at all (an app configuration, not checked by code).
 This keeps the human approval of ADR 0078 as the only way a workflow file is pushed.
+
+**GitLab degradation verdicts.** Applying the rule above:
+
+- `checks.read`, `statuses.read`: GitLab has the API surface (pipelines, commit statuses) but `gitlab.py` implements
+  none (`required_checks` → `HostingNotSupported`). A step requiring them therefore fails at load on GitLab unless
+  and until the adapter implements a pipelines-based read; today's `pr_merge` runs without them (best effort,
+  recorded note) and gates on GitLab's own `detailed_merge_status`.
+- `workflows.write`: GitLab has no distinct scope; it degrades to `repo.write` with a recorded note. The ADR 0078
+  "only a human approves a workflow push" guarantee must then be re-expressed as a protected-path policy for
+  `.gitlab-ci.yml`, since the token cannot be narrowed away from CI files.
 
 ### 3. Agents and sandboxed steps get no code-host token by default
 
@@ -317,8 +357,10 @@ session's run token never outlives the attempt's code-host token.
   `Provider.with_credential` binds in-process steps without changing `ProviderFactory` or the entry-point
   contract.
 - (−) Coarse-scope hosts lose the blast-radius-in-permission reduction: a GitLab project access token is
-  project-scoped, so the space reduction still holds, but its permissions (`api`) are all-or-nothing rather than
-  per step.
+  project-scoped, so the space reduction still holds, but its scopes are `api` + repository scopes, not separable
+  by repository/PR/issue. Permission reduction per step is impossible; the declared capability set can only be
+  recorded for audit. Because `api` excludes Git-over-HTTP for project tokens and `write_repository` excludes API
+  calls, the minimum working project token is `api` + `read_repository` + `write_repository`.
 - (−) GitLab minting adds a Maintainer+ user PAT as a crown jewel: it is a stored secret more powerful than
   anything it mints, so it falls under section 1's never-write-to-file/log/checkpoint discipline and needs its own
   rotation and revocation story (Open question 4).
@@ -370,8 +412,9 @@ session's run token never outlives the attempt's code-host token.
    secret more powerful than anything it mints — so it becomes a crown jewel under section 1's
    never-write-to-file/log/checkpoint discipline; where it lives and how it is rotated and revoked is a separate
    rotation/revocation question. Project access tokens are project-scoped, so the blast-radius-in-space reduction
-   holds, but their scope is coarse (project tokens are `api`-scoped, not separable by repository/PR/issue), so
-   blast-radius-in-permission degrades to all-or-nothing (a recorded consequence). A token can revoke itself
+   holds, but their scope is coarse (project tokens are `api` + repository scopes, not separable by
+   repository/PR/issue), so blast-radius-in-permission degrades to all-or-nothing (a recorded consequence). A token
+   can revoke itself
    (`DELETE /personal_access_tokens/self`) or be revoked by id (`DELETE /projects/:id/access_tokens/:token_id`).
    GitLab CI job tokens are correctly excluded: they exist only inside a GitLab CI job, are short-lived and bound
    to that pipeline/project, and cannot be minted or used by fabrikant's host steps outside GitLab CI.
