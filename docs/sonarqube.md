@@ -131,6 +131,7 @@ the plugin scopes the analysis to the PR's changes — no separate project per P
 current worktree tree (`SONAR_COVERAGE_TREE`, or a stamp file via `SONAR_COVERAGE_STAMP`) is reused in any scan
 mode; a stale or absent stamp runs the tests (a producer step writes the stamp with `SONAR_COVERAGE_STAMP=<file> bash scripts/sonar-scan.sh --tree-hash`).
 Standalone PR scans without a stamp still reuse a `coverage.xml` newer than the HEAD commit. Instead of the gate, `scripts/sonar-pr-report.py`
+— resolved from the trusted fabrikant mount next to `sonar-scan.sh` (the running version, never the PR checkout; ADR 0107) —
 writes a deterministic Markdown report to stdout: the PR analysis's quality gate (passed, failed with its
 failed conditions, or not computed), per changed file whether SonarQube analysed it (`[tool.sonar] sources` and
 `test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), the PR's open
@@ -152,7 +153,8 @@ conditions (if only they failed, the gate line says coverage was not measured by
 says "not run"; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
-comment. Logs go to stderr.
+comment. Logs go to stderr. A renderer or posting failure ends the scan non-zero with an explicit `NO report was posted` message (distinct from the
+successful `PR report posted` / `PR report generated` logs); the step summary never reads as a plain pass without that note.
 
 Where the scan cannot run next to the server (kubernetes: the review `extra_context` `cmd` executes in the server
 pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
