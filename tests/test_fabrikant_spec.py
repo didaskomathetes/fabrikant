@@ -555,6 +555,21 @@ def test_adr_index_is_untrusted_context():
         assert not entry.get("trusted"), loop
 
 
+def test_review_context_maps_gh_token_for_gh_based_contexts():
+    """Issue #839: run-Job pods carry COPILOT_GITHUB_TOKEN but not GH_TOKEN; the gh-based review
+    contexts map it per command (the `:?` form survives `{var}` substitution) and fetch head-bound."""
+    steps = {st["name"]: st for st in _spec()["loops"]["develop"]["steps"]}
+    entries = {entry["name"]: entry for entry in steps["review"]["extra_context"]}
+    prefix = 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}"'
+    for name in ("linked_issues", "quality_report"):
+        assert entries[name]["cmd"].startswith(prefix + " "), name
+    quality = entries["quality_report"]
+    assert quality["trusted"] is True
+    assert quality["timeout"] == 360
+    assert "sonar-pr-fetch.py" in quality["cmd"] and "--wait 300" in quality["cmd"]
+    assert "pr-status.py" in entries["linked_issues"]["cmd"]
+
+
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
 PROMPT_FILES = sorted(PROMPTS.glob("*.md"))
 # Any `-m` option on a line that calls pytest (double/single quotes, reordered flags, `-m=...`).
