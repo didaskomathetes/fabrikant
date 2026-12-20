@@ -52,6 +52,10 @@ def test_release_worktree_branch_detaches_and_keeps_changes(tmp_path):
     assert (wt / "dirty.txt").read_text() == "dirty"
     assert gitops.release_worktree_branch(wt) == ""  # already detached
     assert gitops.release_worktree_branch(tmp_path / "not-git") == ""
+    assert gitops.worktree_branch(tmp_path / "not-git") == ""
+    assert gitops.worktree_branch(wt) == ""  # detached
+    _git(wt, "checkout", "-q", "feat/7")
+    assert gitops.worktree_branch(wt) == "feat/7"
 
 
 def _spec(projects_dir, repo, name: str, steps: list[str]) -> None:
@@ -167,7 +171,7 @@ def test_resumed_run_merge_reports_the_head_moved_by_the_second_run(runs_dir, pr
     merge = next(step for step in resumed["steps"] if step["name"] == "merge")
     assert merge["status"] == "fail" and merge["failure_kind"] == "outcome"
     expected = t(
-        "steps.pr_merge.queue_head_moved",
+        "steps.pr_merge.approval_stale",
         pr_number=7,
         expected=head_one[:12],
         head=head_two[:12],
@@ -189,9 +193,70 @@ def test_restore_with_the_branch_held_by_another_worktree_stays_detached(tmp_pat
     assert gitops.release_worktree_branch(work) == "feat/7"
     holder = tmp_path / "holder"
     _git(repo, "worktree", "add", "-q", str(holder), "feat/7")
+    # Advance the holder so a resetting restore (`checkout -B`) would visibly move it; the saved head differs.
+    (holder / "holder.txt").write_text("holder")
+    _git(holder, "add", ".")
+    _git(holder, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "holder")
+    holder_head = _git(holder, "rev-parse", "HEAD")
+    assert holder_head != head
 
-    assert pauseartifacts.restore_workspace("proj", "run-1", work, store) is True
+    messages: list[str] = []
+    assert pauseartifacts.restore_workspace("proj", "run-1", work, store, emit=messages.append) is True
     assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
     assert _git(work, "rev-parse", "HEAD") == head
     assert _git(holder, "rev-parse", "--abbrev-ref", "HEAD") == "feat/7"
+    assert _git(holder, "rev-parse", "HEAD") == holder_head
     assert (work / "w.txt").read_text() == "w"
+    assert messages and "feat/7" in messages[0] and "⚠" in messages[0]
+    assert _git(repo, "for-each-ref", "--format=%(refname)", "refs/fabrikant/branch-backup") == ""
+
+
+def test_restore_preserves_displaced_branch_tip_under_backup_ref(tmp_path):
+    repo, _origin = _repo(tmp_path)
+    work = tmp_path / "work"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/7", str(work), "main")
+    (work / "w.txt").write_text("w")
+    _git(work, "add", ".")
+    _git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work")
+    head = _git(work, "rev-parse", "HEAD")
+    store = DirectoryStore(tmp_path / "artifacts")
+    store.put("proj", "run-1", ArtifactKind.WORKSPACE_BUNDLE, pauseartifacts.workspace_bundle("proj", "run-1", work))
+
+    assert gitops.release_worktree_branch(work) == "feat/7"
+    other = tmp_path / "other"
+    _git(repo, "worktree", "add", "-q", str(other), "feat/7")
+    (other / "other.txt").write_text("other")
+    _git(other, "add", ".")
+    _git(other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "other")
+    advanced = _git(other, "rev-parse", "HEAD")
+    assert advanced != head
+    _git(repo, "worktree", "remove", "--force", str(other))
+
+    assert pauseartifacts.restore_workspace("proj", "run-1", work, store) is True
+    assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "feat/7"
+    assert _git(work, "rev-parse", "HEAD") == head
+    assert _git(repo, "rev-parse", f"refs/fabrikant/branch-backup/run-1/{advanced}") == advanced
+
+
+def test_pause_branch_release_failure_is_logged(runs_dir, projects_dir, tmp_path, monkeypatch):
+    repo, _origin = _repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+    _spec(
+        projects_dir,
+        repo,
+        "develop",
+        [
+            "{name: prepare, type: git, branch: feat/7, base: main}",
+            "{name: gate, type: shell, cmd: 'true', approval: true}",
+        ],
+    )
+
+    def boom(_base):
+        raise gitops.GitError("release failed", "release failed")
+
+    monkeypatch.setattr(gitops, "release_worktree_branch", boom)
+    paused = run_loop("develop", "s")
+    assert paused["status"] == "needs_approval", paused
+    log = (runs_dir / "develop" / f"{paused['id']}.log").read_text()
+    assert t("engine.pause_branch_release_failed", branch="feat/7", error="release failed") in log

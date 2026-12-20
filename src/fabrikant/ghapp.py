@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import time
+import urllib.error
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,6 +104,17 @@ def token_request(repositories: list[str] | None = None, permissions: Mapping[st
     return body
 
 
+def _http_error_message(error: urllib.error.HTTPError) -> str:
+    """GitHub's own error message from an HTTP error body, else the HTTP status line."""
+    try:
+        raw = error.read().decode("utf-8", errors="replace")
+        body = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError):
+        body = {}
+    message = str(body.get("message") or "").strip() if isinstance(body, dict) else ""
+    return message or str(error)
+
+
 def mint_installation_token(
     identity: AppIdentity,
     http: HttpCall,
@@ -112,10 +124,14 @@ def mint_installation_token(
 ) -> str:
     """A fresh installation token (valid 1h) for ``identity``; ``http`` performs the REST call with the app JWT.
 
-    Raises :class:`RuntimeError` if the response carries no token."""
+    Raises :class:`RuntimeError` with GitHub's message (not only the HTTP status) on a refused request, or if
+    the response carries no token."""
     jwt = make_jwt(identity.app_id, identity.key_file)
     url = f"{GITHUB_API}/app/installations/{identity.installation_id}/access_tokens"
-    res = http("POST", url, jwt, token_request(repositories, permissions))
+    try:
+        res = http("POST", url, jwt, token_request(repositories, permissions))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"GitHub App {identity.name}: {_http_error_message(e)}") from e
     token = str(res.get("token") or "")
     if not token:
         raise RuntimeError(f"GitHub App {identity.name}: no token in the installation-token response")

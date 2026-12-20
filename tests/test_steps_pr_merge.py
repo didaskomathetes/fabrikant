@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from helpers import http_error
 
-from fabrikant import gitops
+from fabrikant import cancellation, gitops
 from fabrikant.hosting import CompareResult, GitHubProvider, HostingNotSupported, PullRequest, RequiredChecks
 from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
@@ -560,6 +560,30 @@ def test_wait_before_merge_skips_merged_or_unmergeable_pr(monkeypatch):
     host = _ChecksHost(pr=merged_pr)
     res = _run_checks_host(monkeypatch, host, {"queue": "never"})
     assert res["ok"] is True and host.merge_calls == 1 and host.check_calls == 0
+
+
+def test_wait_before_merge_cancel_raises_without_merging(monkeypatch):
+    """A cancel request during the required-checks wait ends the step at once: no merge call (issue #660)."""
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    monkeypatch.setattr(cancellation, "requested", lambda project, run_id: True)
+    with pytest.raises(cancellation.RunCanceled):
+        pr_merge._step_pr_merge(
+            {"pr_number": "7", "project": "p", "run_id": "r1"},
+            {"repo": "o/r", "update_branch_checks_timeout": 3600, "queue": "never"},
+        )
+    assert host.merge_calls == 0
+
+
+def test_update_branch_mergeability_wait_cancel_raises(monkeypatch):
+    """A cancel request while waiting for the head/mergeability after update-branch stops at once (issue #660)."""
+    host = _ChecksHost(
+        pr=PullRequest(7, "t", "", "open", [], "https://host/o/r/pull/7", "f", OLD, "main", mergeable=None)
+    )
+    monkeypatch.setattr(cancellation, "requested", lambda project, run_id: True)
+    with pytest.raises(cancellation.RunCanceled):
+        pr_merge.wait_for_updated_pr(host, "o/r", 7, OLD, ctx={"project": "p", "run_id": "r1"})  # type: ignore[reportArgumentType]
+    assert host.merge_calls == 0
 
 
 def test_wait_before_merge_deadline_fails_transient(monkeypatch):

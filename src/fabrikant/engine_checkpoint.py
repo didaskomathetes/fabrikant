@@ -12,7 +12,6 @@ avoid a circular import) and otherwise only explicit parameters.
 
 from __future__ import annotations
 
-import contextlib
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -24,6 +23,7 @@ from .decisions.runlink import run_vars
 from .failures import GitError
 from .gitops import run_worktree_path
 from .i18n import t as _t
+from .observability import Level
 from .pushpolicy import PushPolicy
 from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus
 from .runstore import STORE, RunStoreError
@@ -219,7 +219,7 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     if _owns_workspace(rn):
         try:
             restored = pauseartifacts.restore_workspace(
-                rn.project, rn.run_id, rn.base, store, expected_digest=workspace_digest
+                rn.project, rn.run_id, rn.base, store, expected_digest=workspace_digest, emit=rn.emit
             )
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
             rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
@@ -414,8 +414,13 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
         if paused and pause_saved and _owns_workspace(rn) and rn.worktree and rn.base is not None:
             # Free the run's local branch while the worktree stays (issue #709): another run on the same PR branch
             # can then check it out; the pause workspace stored above keeps the branch name for the resume.
-            with contextlib.suppress(OSError, subprocess.SubprocessError, GitError):
+            # A failed release is logged with the branch and error: the branch stays held otherwise.
+            branch = ""
+            try:
+                branch = gitops.worktree_branch(rn.base)
                 gitops.release_worktree_branch(rn.base)
+            except (OSError, subprocess.SubprocessError, GitError) as e:
+                rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.
         # Also on pause (protected via `needs_approval`) and on exceptions — otherwise the

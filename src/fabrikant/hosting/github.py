@@ -183,7 +183,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
   repository(owner: $owner, name: $name) {{
     pullRequest(number: $number) {{
       merged
-      mergeQueueEntry {{ state position }}
+      mergeQueueEntry {{ state position headCommit {{ oid }} }}
       timelineItems(last: {_TIMELINE_WINDOW}, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT,
                                                PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {{
         nodes {{ __typename ... on RemovedFromMergeQueueEvent {{ reason }} }}
@@ -210,7 +210,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 _ENQUEUE_MUTATION = """
 mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
-    mergeQueueEntry { state position }
+    mergeQueueEntry { state position headCommit { oid } }
   }
 }
 """
@@ -232,7 +232,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
         __typename
         ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
         ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
-      }} }} }} }} }}
+      }} }} }} }} }} }}
     }}
   }}
 }}
@@ -380,7 +380,13 @@ def _entry_from(raw: Any) -> MergeQueueEntry | None:
     if not isinstance(raw, dict) or not raw.get("state"):
         return None
     position = raw.get("position")
-    return MergeQueueEntry(state=str(raw["state"]), position=position if type(position) is int else None)
+    commit = raw.get("headCommit")
+    head_sha = str(commit.get("oid") or "") if isinstance(commit, dict) else ""
+    return MergeQueueEntry(
+        state=str(raw["state"]),
+        position=position if type(position) is int else None,
+        head_sha=head_sha,
+    )
 
 
 def _merge_queue_from(raw: Any) -> MergeQueue | None:
@@ -421,6 +427,13 @@ def _status_from(pr: dict) -> MergeQueueStatus:
 
 # What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
 PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
+PUSH_PERMISSIONS_NO_WORKFLOWS = {"contents": "write", "metadata": "read"}
+
+
+def push_permissions(workflows: bool) -> dict[str, str]:
+    """The installation-token permissions of a push identity: contents write, plus workflows write for workflow
+    paths."""
+    return dict(PUSH_PERMISSIONS if workflows else PUSH_PERMISSIONS_NO_WORKFLOWS)
 
 
 def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
@@ -794,16 +807,37 @@ class GitHubProvider(Provider, SignedPush):
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
     # -- signed push as a separate identity (ADR proposal 0078) -------------
-    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+    def _app_identity(self, identity: str):
         from .. import ghapp  # stdlib-only module, imported where used
-        from ..secrets import register_secret
 
         try:
-            app = ghapp.AppIdentity.from_env(identity)
+            return ghapp.AppIdentity.from_env(identity)
         except LookupError as e:
             raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+
+    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
+        from .. import ghapp
+        from ..secrets import register_secret
+
+        app = self._app_identity(identity)
         ref = self.parse_repo(repo)
-        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=PUSH_PERMISSIONS)
+        permissions = push_permissions(workflows)
+        try:
+            token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
+        except RuntimeError as e:
+            raise HostingError(str(e)) from e
+        register_secret(token)  # masked in every log line from here on, like the scoped push credential
+
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        from .. import ghapp
+        from ..secrets import register_secret
+        from .base import _PUSH_WORKFLOWS
+
+        app = self._app_identity(identity)
+        ref = self.parse_repo(repo)
+        workflows = _PUSH_WORKFLOWS.get()
+        permissions = PUSH_PERMISSIONS if workflows is None else push_permissions(workflows)
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
         register_secret(token)  # masked in every log line from here on
         return PushCredential(identity=identity, repo=ref.slug, token=token)
 

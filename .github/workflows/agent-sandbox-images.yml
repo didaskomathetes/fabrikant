@@ -1,0 +1,32 @@
+name: Agent sandbox images
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/agent-sandbox/**'
+      - 'deploy/agent-sandbox-godot/**'
+      - '.github/workflows/agent-sandbox-images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE_IMAGE: fabrikant-ci/agent-sandbox:local
+      GODOT_IMAGE: fabrikant-ci/agent-sandbox-godot:local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the agent sandbox
+        run: docker build --tag "$BASE_IMAGE" deploy/agent-sandbox
+      - name: Check the bundled agent CLIs
+        run: docker run --rm --network none "$BASE_IMAGE"
+      - name: Build the Godot sandbox from the tested base
+        run: docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" --tag "$GODOT_IMAGE" deploy/agent-sandbox-godot
+      - name: Check Godot and its agent module
+        run: docker run --rm --network none "$GODOT_IMAGE"

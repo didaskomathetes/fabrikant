@@ -133,6 +133,20 @@ def test_worktree_lease_heartbeat_and_release(tmp_path, monkeypatch):
     assert not gitops.lease_path(wt).exists()
 
 
+def test_wait_for_lease_release_waits_for_active_lease(tmp_path):
+    wt = _wt(tmp_path)
+    lease = gitops.WorktreeLease(wt)
+    lease.start()
+    done = threading.Event()
+    results: list[bool] = []
+    threading.Thread(target=lambda: (results.append(gitops.wait_for_lease_release(wt, timeout=1)), done.set())).start()
+    assert not done.wait(0.05)
+    lease.release()
+    assert done.wait(1)
+    assert results == [True]
+    assert gitops.wait_for_lease_release(wt, timeout=0) is True
+
+
 def test_release_waits_for_inflight_heartbeat(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORKTREE_LEASE_HEARTBEAT_S", 0.01)
     wt = _wt(tmp_path)
@@ -293,6 +307,45 @@ def test_cleanup_claims_lease_before_removal(orphan_env, monkeypatch, alive):
     gitops.cleanup_orphaned_worktrees()
     assert seen and not any(seen)  # claim: lease gone before `remove_worktree` is called
     assert gitops.lease_path(proj / "live").exists()
+
+
+def test_build_ctx_resume_waits_for_active_worktree_lease(tmp_path, monkeypatch):
+    """A resume racing a pause transition waits for its worktree lease release before restoring (#709)."""
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    wt = gitops.run_worktree_path("proj", "r1")
+    pause_lease = gitops.WorktreeLease(wt)
+    pause_lease.start()
+    entered = threading.Event()
+    done = threading.Event()
+
+    def fake_ensure(spec, run_id):
+        entered.set()
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(engine, "ensure_worktree", fake_ensure)
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: False)
+    rn = types.SimpleNamespace(
+        spec={"repo": {"branch": "main"}},
+        worktree=True,
+        project="proj",
+        run_id="r1",
+        lease=None,
+        record={},
+        ctx={},
+        emit=print,
+    )
+
+    def resume():
+        with pytest.raises(RuntimeError, match="stop"):
+            engine._build_ctx(rn, "develop", "", True, None)  # type: ignore[reportArgumentType]
+        done.set()
+
+    threading.Thread(target=resume).start()
+    assert not entered.wait(0.05)
+    pause_lease.release()
+    assert entered.wait(1)
+    assert done.wait(1)
+    rn.lease.release()
 
 
 def test_build_ctx_writes_lease_before_worktree(tmp_path, monkeypatch):

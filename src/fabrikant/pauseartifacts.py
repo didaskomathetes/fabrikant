@@ -43,6 +43,7 @@ from .runartifacts import (
 )
 
 _PAUSE_REF_PREFIX = "refs/fabrikant/pause/"
+_BRANCH_BACKUP_REF_PREFIX = "refs/fabrikant/branch-backup/"
 GIT_ERRORS = (GitError, OSError, subprocess.SubprocessError)
 _META = ".fabrikant-pause-meta.json"
 
@@ -257,8 +258,11 @@ def restore_workspace(
     store: ArtifactStore,
     *,
     expected_digest: str = "",
+    emit: Callable[[str], None] | None = None,
 ) -> bool:
-    """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data."""
+    """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data.
+
+    ``emit`` receives a warning when re-attaching the saved branch fails (the restore then stays detached)."""
     try:
         raw = store.get(project, run_id, ArtifactKind.WORKSPACE_BUNDLE)
     except ArtifactNotFound:
@@ -290,11 +294,31 @@ def restore_workspace(
                     # on the same PR, issue #709). Then stay detached at the saved commit instead of failing the
                     # restore; a later merge step still notices the PR head moved on the code host.
                     git(root, "checkout", "-q", "--detach", rev)
+                    backup = ""
+                    backup_existed = False
+                    moved = False
                     try:
+                        target = git(root, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()
+                        tip = git(
+                            root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", ok_codes=(0, 1)
+                        ).strip()
+                        if tip and tip != target:
+                            # Keep a displaced tip (e.g. commits another run made on the released branch) under
+                            # a backup ref before `branch -f` rewinds the local branch to the saved commit.
+                            backup = f"{_BRANCH_BACKUP_REF_PREFIX}{run_id}/{tip}"
+                            backup_existed = bool(
+                                git(root, "rev-parse", "--verify", "--quiet", backup, ok_codes=(0, 1)).strip()
+                            )
+                            git(root, "update-ref", backup, tip)
                         git(root, "branch", "-f", branch, rev)
+                        moved = True
                         git(root, "checkout", "-q", branch)
-                    except GIT_ERRORS:
-                        pass
+                    except GIT_ERRORS as e:
+                        if backup and not backup_existed and not moved:
+                            with contextlib.suppress(*GIT_ERRORS):
+                                git(root, "update-ref", "-d", backup)
+                        if emit is not None:
+                            emit(t("pauseartifacts.branch_reattach_failed", branch=branch, error=e))
                 else:
                     git(root, "checkout", "-q", "--detach", rev)
             finally:

@@ -27,11 +27,37 @@ GITHUB_HOST = "github.com"
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
-# Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).
+# Helper scripts packaged in the wheel (`src/fabrikant/scripts/` plus the repository's `scripts/` copied in
+# at build time, ADR 0107), run on the host or in the agent container (`{fabrikant_scripts}`).
 SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
+
+
+def shipped_scripts_dirs() -> tuple[Path, ...]:
+    """Directories whose helper scripts ship with this fabrikant version, in priority order.
+
+    Installed wheel: only the package's ``scripts/``. In a source checkout the package directory holds
+    ``pr-status.py`` (the full copy) while the repository's ``scripts/`` holds the rest (packed into the
+    wheel at build time); the package copy wins on a name clash. Monkeypatching ``SCRIPTS_DIR`` replaces
+    the list, so tests can exercise custom packaged copies without the checkout leaking in."""
+    dirs = [SCRIPTS_DIR]
+    if SCRIPTS_DIR == PACKAGE_DIR / "scripts" and is_source_checkout(_CHECKOUT_ROOT):
+        dirs.append(_CHECKOUT_ROOT / "scripts")
+    return tuple(dirs)
+
+
+def shipped_scripts_dir() -> Path:
+    """Single directory that contains all helper scripts shipped with this fabrikant version.
+
+    Installed wheel: the package's ``scripts/``. Source checkout: the repository's ``scripts/`` (all
+    helpers plus the ``pr-status.py`` shim that runs the packaged canonical copy). Monkeypatching
+    ``SCRIPTS_DIR`` keeps that directory, so tests can substitute custom packaged copies."""
+    dirs = list(shipped_scripts_dirs())
+    if len(dirs) > 1:
+        return dirs[-1]
+    return dirs[0]
 
 
 def user_home() -> Path:
@@ -855,6 +881,11 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database "
         "CA certificate",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_VOLUME",
+        _X,
+        "Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod",
     ),
     EnvVar(
         "FABRIKANT_RUN_REQUEST",

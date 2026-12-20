@@ -1,4 +1,4 @@
-{{- if .Values.dispatcher.enabled }}
+{{- if (.Values.dispatcher).enabled }}
 {{- /* RBAC of the dispatcher's Job launcher (#653, ADR 0075): least privilege in the run namespace — the
 namespace the dispatcher and its run Jobs live in. A namespace Role, never a ClusterRole, and no Secrets:
 the run Job pods carry the database URL as a secretKeyRef of their pod spec, which the kubelet resolves

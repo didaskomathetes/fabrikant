@@ -1,6 +1,6 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation); references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-19 by ADR 0106: a paused run releases its local branch and re-attaches on resume
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation); references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amendment proposed 2026-12-19 by ADR 0106: a paused run releases its local branch and re-attaches on resume (pending the maintainer's decision)
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
 **Amendment 2026-12-08:** loop-level `max_parallel` for loops that must not run more than n times at once across all issues/PRs (issue #387).
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
@@ -193,3 +193,11 @@ limit by default). It mirrors the project slots:
   `waiting`); the schedule view shows it next to the project slots.
 - **Process-local**, like slots, dedup and `exclusive_group`: the guarantee holds only within one fabrikant process
   (issue #86).
+
+## Amendment 2026-12-19 (proposed): a paused run releases its local branch
+
+Proposed by ADR 0106 (#709), pending the maintainer's decision: a run paused at a gate detaches its worktree HEAD
+at the same commit after the pause artifacts are saved, releasing its local branch so another run can check out,
+commit and push the same PR branch. Resume re-attaches the branch when free (keeping a displaced local tip under a
+backup ref) or stays detached at the saved commit when another worktree holds it. A resumed merge step reports a PR
+head moved by another run as approval stale (ADR 0105).
