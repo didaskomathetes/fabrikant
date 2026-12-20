@@ -160,8 +160,9 @@ def missing_env_message(missing: Iterable[EnvReference], *, hint: bool = True) -
     items = list(missing)
     names = ", ".join(dict.fromkeys(ref.name for ref in items))
     details = "; ".join(f"{ref.name} ({ref.where})" for ref in items)
-    key = "spec_env.missing_with_hint" if hint else "spec_env.missing"
-    return t(key, names=names, details=details)
+    if hint:
+        return t("spec_env.missing_with_hint", names=names, details=details)
+    return t("spec_env.missing", names=names, details=details)
 
 
 def configured_run_env_names(
@@ -173,14 +174,9 @@ def configured_run_env_names(
     run-Job env lists, secret references and built-ins, never the server's own environment.
     Otherwise runs execute in-process and see the process environment."""
     env = os.environ if environ is None else environ
-    from . import config
+    from .launcher.registry import configured_job_env_names
 
-    if config.configured_launcher() == "k8s-job":
-        from .k8s.settings import K8sSettings, run_job_env_names
-
-        try:
-            settings = K8sSettings.from_env(env)
-        except ValueError:
-            return run_env_names(env, spec)
-        return set(run_job_env_names(settings, env)) | set(base_env_names()) | spec_env_names(spec)
-    return run_env_names(env, spec)
+    job_names = configured_job_env_names(env)
+    if job_names is None:
+        return run_env_names(env, spec)
+    return set(job_names) | set(base_env_names()) | spec_env_names(spec)

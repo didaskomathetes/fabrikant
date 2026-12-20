@@ -457,6 +457,18 @@ def run_job_env_names(settings: K8sSettings, host: Mapping[str, str] | None = No
     return names
 
 
+def configured_run_job_env_names(environ: Mapping[str, str] | None = None) -> set[str] | None:
+    """Environment names a run Job pod receives for the ``K8sSettings`` in ``environ``.
+
+    ``None`` when the settings are invalid, so callers fall back to the local environment."""
+    env = os.environ if environ is None else environ
+    try:
+        settings = K8sSettings.from_env(env)
+    except SettingsError:
+        return None
+    return run_job_env_names(settings, env)
+
+
 @dataclass(frozen=True)
 class ClientProcessEnv:
     """The client process's environment, in two parts that never mix.
