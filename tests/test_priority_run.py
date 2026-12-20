@@ -106,10 +106,23 @@ def test_start_priority_run_failure_marks_queued_record_error(held, runs_dir, mo
 
 def test_start_priority_run_thread_start_fails_cleans_up(held, runs_dir, monkeypatch):
     monkeypatch.setattr(engine.threading, "Thread", _FailingThread)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(engine.EnqueueError):
         engine.start_priority_run("prio", "l", "manual", run_id="r1")
     assert not runs.has_priority_waiter("prio")
     assert runs.get_run("r1", "prio")["status"] == "error"
+
+
+def test_start_priority_run_unexpected_runtime_error_from_store_propagates(held, runs_dir, monkeypatch):
+    """A RuntimeError from the queued-record callback is a bug, not a worker-start failure."""
+
+    def boom(*a, **k):
+        raise RuntimeError("store bug")
+
+    monkeypatch.setattr(engine, "_write_queued_record", boom)
+    with pytest.raises(RuntimeError, match="store bug") as exc:
+        engine.start_priority_run("prio", "l", "manual", run_id="r1")
+    assert not isinstance(exc.value, engine.EnqueueError)
+    assert not runs.has_priority_waiter("prio")
 
 
 def test_requeue_queued_runs(held, runs_dir, monkeypatch):

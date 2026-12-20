@@ -10,8 +10,9 @@ import os
 import pytest
 from helpers import put_run, stored_run
 
-from fabrikant import cli, config, retry_chains
+from fabrikant import cli, config, engine_worker, retry_chains
 from fabrikant import runs as runs_mod
+from fabrikant.engine import EnqueueError
 from fabrikant.messages import de as messages_de
 from fabrikant.messages import en as messages_en
 from fabrikant.runstore import RunStoreError
@@ -266,22 +267,91 @@ def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir
         assert e.value.code == 1
         assert str(error) in capsys.readouterr().out
 
-    attempt(RuntimeError("worker start failed"))
+    attempt(EnqueueError("worker start failed"))
     attempt(RunStoreError("store down"))
     assert runs_mod.list_runs("p", limit=None) == []  # the CLI itself persisted nothing
 
 
-def test_cmd_run_enqueue_lets_programming_errors_surface(projects_dir, tmp_path, runs_dir, monkeypatch):
-    """A TypeError from the enqueue call is a bug, not a run failure: it must not become a CLI error."""
+def _store_that_fails_after_write(monkeypatch, after=None):
+    """Wrap the store so write() commits, optionally runs ``after(project, run_id, record)``,
+    and then reports a RunStoreError — the reachable partial-failure state."""
+    real = engine_worker.STORE
+
+    class WriteThenFail:
+        def write(self, project, run_id, record, **kwargs):
+            written = real.write(project, run_id, record, **kwargs)
+            if after is not None:
+                after(project, run_id, written)
+            raise RunStoreError("store write reported failure after commit")
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    monkeypatch.setattr(engine_worker, "STORE", WriteThenFail())
+
+
+def test_cmd_run_enqueue_partial_failure_reports_persisted_run(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """Record persisted, then the store reports a failure: the run exists and stays claimable,
+    so the CLI reports its actual queued status with its id instead of a failure."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+    _store_that_fails_after_write(monkeypatch)
+
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    rec = runs_mod.list_runs("p", limit=None)[0]
+    assert rec["status"] == "queued"
+    assert rec["id"] in out
+    assert "queued" in out and "Warteschlange" in out
+
+
+def test_cmd_run_enqueue_partial_failure_reports_actual_status(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """The dispatcher may claim or finish the record before the CLI reads it back: the output
+    reports the store's actual status, not a stale queued or failed state."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
 
-    def boom(*a, **k):
-        raise TypeError("bad call")
+    def claim(project, run_id, _record):
+        rec = stored_run(run_id, project)
+        put_run(project, {**rec, "status": "running"})
 
-    monkeypatch.setattr(cli, "start_priority_run", boom)
-    with pytest.raises(TypeError):
+    _store_that_fails_after_write(monkeypatch, after=claim)
+    with pytest.raises(SystemExit) as e:
         cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    rec = runs_mod.list_runs("p", limit=None)[0]
+    assert rec["status"] == "running"
+    assert rec["id"] in out
+    assert "running" in out
+
+
+def test_report_enqueue_error_failed_record_exits_1(projects_dir, runs_dir, capsys):
+    """A persisted record in a failed status still reports the enqueue error and exits 1."""
+    _write_run(runs_dir, "p", "r1", status="error")
+    with pytest.raises(SystemExit) as e:
+        cli._report_enqueue_error("p", "l", "r1", RunStoreError("store down"))
+    assert e.value.code == 1
+    out = capsys.readouterr().out
+    assert "r1" in out and "error" in out and "store down" in out
+
+
+def test_cmd_run_enqueue_lets_programming_errors_surface(projects_dir, tmp_path, runs_dir, monkeypatch):
+    """A TypeError or unexpected RuntimeError from the enqueue call is a bug, not a run failure:
+    it must not become a CLI error."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+
+    for error in (TypeError("bad call"), RuntimeError("engine bug")):
+
+        def boom(*a, _error=error, **k):
+            raise _error
+
+        monkeypatch.setattr(cli, "start_priority_run", boom)
+        with pytest.raises(type(error)):
+            cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
 
 
 # ---------------------------------------------------------------- runs
