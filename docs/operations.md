@@ -51,6 +51,24 @@ them as `error`/`interrupted`; auto-retry kicks in if configured, ADR 0036). `ne
 GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
 [configuration.md](configuration.md#github-identity-and-commits).
 
+## Packaged helper scripts (ADR 0107)
+
+The helper scripts in the repository's `scripts/` are packaged into the `fabrikant` wheel as
+`fabrikant/scripts/`, so the Docker image and the Helm chart's image ship the scripts of their own version. A
+spec `scripts/...` reference whose name fabrikant ships resolves to that packaged copy before the spec
+directory: after upgrading the Python package, replacing the Docker image or running `helm upgrade`, loops use
+the new helpers without copying anything into spec directories. Under the Kubernetes sandbox runtime the
+execution pods and run Jobs run the server image (unless `env.FABRIKANT_K8S_RUN_JOB_IMAGE` overrides it — keep
+an override on the same fabrikant version so its helpers match).
+
+Scripts a deployment adds under its own names (not shipped with fabrikant) keep resolving from the spec
+directory and are never overwritten. A same-named local copy of a shipped script is left on disk but no longer
+runs; when its content differs from the packaged copy, `fabrikant validate` and server spec loading report a
+drift warning naming both files. Delete the stale copy to silence it (or update it if the deployment keeps its
+own copy in source control). A local copy that is the repository's compatibility shim (the thin wrapper that
+locates and runs the packaged canonical helper) is treated as up to date, so syncing the repository's `scripts/`
+directory does not warn permanently. `$PWD/scripts/...` still runs the project worktree's own copy deliberately.
+
 ## Kubernetes
 
 The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/README.md). Runs then execute inside
@@ -132,7 +150,15 @@ that margin if you lower the grace period.
 Each run works in its own git worktree (`<WORKTREES_DIR>/<project>/<run_id>`; `FABRIKANT_WORKTREES`, default
 `~/.local/state/fabrikant/worktrees/<installation>` — deliberately outside the checkout so IDEs don't index the
 run checkouts, ADR 0047 addendum), which is cleaned up at the end (or on reject, and after a crash on the next
-server start); a run in `needs_approval` keeps it for the resume. `max_parallel` (project spec, default 3) limits
+server start); a run in `needs_approval` keeps it for the resume, but detaches its local branch (HEAD at the same
+commit, including uncommitted changes) so another run can check out, commit and push that branch. Resuming
+re-attaches the branch when it is free again; if another worktree still holds it, the resume stays detached at the
+saved commit and a later merge step still sees the moved PR head ([ADR 0106](adr/0106-paused-run-releases-branch.md)).
+If the released branch was advanced before the resume and is free again, re-attaching rewinds it to the saved
+commit; the displaced tip is kept in the shared repo under `refs/fabrikant/branch-backup/<run_id>/<sha>`. List
+these refs with `git for-each-ref refs/fabrikant/branch-backup` in the project checkout; delete one with
+`git update-ref -d <ref>` once nothing needs the displaced commits.
+`max_parallel` (project spec, default 3) limits
 concurrent runs per project; specs without `repo:` run without isolation in `root` and are therefore fixed at
 `max_parallel: 1`. Trigger runs over the limit are dropped, manual/chat runs and approved resumes are queued
 (ADR 0015) and wait for a free slot. `worktree: false` loops (ADR 0020) don't occupy a slot. At most one active

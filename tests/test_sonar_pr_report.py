@@ -69,24 +69,28 @@ def test_parse_changed_lines(mod):
 
 
 # ---------------------------------------------------------------- Filter + sorting
-def test_issues_filtered_to_changed_lines_and_sorted(mod):
+def test_issues_keep_all_pr_analysis_issues_and_mark_changed_lines(mod):
+    """PR analysis issues are all kept (including function-level findings on a `def` line outside
+    the diff hunks); issues on changed lines are marked; unlocatable/foreign items are dropped."""
     changed = {"fabrikant/src/a.py": {4, 5, 12}}
     raw = [
         _issue("src/a.py", 12, "MINOR"),
         _issue("src/a.py", 5, "CRITICAL", rule="python:S2"),
         _issue("src/a.py", 4, "CRITICAL", rule="python:S1"),
-        _issue("src/a.py", 7),  # unchanged
+        _issue("src/a.py", 7, rule="python:S3776"),  # function-level finding outside the diff
         _issue("src/b.py", 4),  # file without new lines
         {"component": f"{KEY}:src/a.py", "severity": "MAJOR"},  # file-level issue without a line
         {"component": "other:src/a.py", "line": 4},  # foreign key
         _issue("src/a.py", 12, "WEIRD", message="a\nb"),
     ]
     issues = mod.issues_on_changed_lines(raw, KEY, "fabrikant/", changed)
-    assert [(i.severity, i.line, i.rule) for i in issues] == [
-        ("CRITICAL", 4, "python:S1"),
-        ("CRITICAL", 5, "python:S2"),
-        ("MINOR", 12, "python:S1"),
-        ("WEIRD", 12, "python:S1"),
+    assert [(i.severity, i.line, i.rule, i.on_changed_line) for i in issues] == [
+        ("CRITICAL", 4, "python:S1", True),
+        ("CRITICAL", 5, "python:S2", True),
+        ("MAJOR", 7, "python:S3776", False),
+        ("MAJOR", 4, "python:S1", False),
+        ("MINOR", 12, "python:S1", True),
+        ("WEIRD", 12, "python:S1", True),
     ]
     assert issues[-1].message == "a b"
 
@@ -194,9 +198,7 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
     assert "Coverage of changed lines: **67 %**" in body
     assert body.index("fabrikant/src/a.py` lines 5, 6") < body.index("fabrikant/src/b.py` lines 9")
     assert "| New violations | 0 |" in body and "| Coverage | 81.0 |" in body
-    assert (
-        "- Open issues on the diff (changed lines of analysed files): **1** — [issues browser](http://sonar/x)" in body
-    )
+    assert "- Open issues in the PR analysis: **1** — [issues browser](http://sonar/x)" in body
     assert "[MAJOR/CODE_SMELL] `fabrikant/src/a.py:4` too complex (python:S1)" in body
     assert "- Analyzers on changed lines: ruff format **0**, shellcheck **1**" in body
     assert "[MAJOR/BUG] `fabrikant/scripts/lint.sh:5` quote it (shellcheck:SC2086)" in body
@@ -204,7 +206,9 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
 
 def test_render_without_data_and_with_overflow(mod):
     empty = mod.QualityReport(pr=1, sha=SHA).render()
-    assert "**–**" in empty and "| – | – |" in empty
+    assert "**–**" in empty
+    assert f"- {mod.NO_MEASURES}" in empty
+    assert "### Metrics (PR analysis)" not in empty
     assert "- Quality gate: **not computed**" in empty
     assert "- Analyzers on changed lines: none ran on the changed files" in empty
     assert "SonarQube findings" not in empty  # findings not fetched → no section
@@ -243,9 +247,9 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
     )
     body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
     assert body == mod.QualityReport(pr=7, sha=SHA, findings=findings).render()  # deterministic
-    assert "### SonarQube findings (PR #7, changed lines)" in body
+    assert "### SonarQube findings (PR #7)" in body
     assert (
-        "- Open issues on the diff (changed lines of analysed files): **160** — "
+        "- Open issues in the PR analysis: **160** — "
         "[issues browser](http://sonar/project/issues?id=fabrikant%3Afabrikant)" in body
     )
     assert "- By severity: BLOCKER 0 · CRITICAL 5 · MAJOR 78 · MINOR 0 · INFO 0" in body
@@ -264,8 +268,8 @@ def test_render_findings_without_severities_omits_the_line(mod):
     """Defensive: empty severities (summarize_findings only produces that with total=0) → total + link still render, no severity line."""
     findings = mod.FindingsSummary(total=3, url="http://sonar/x")
     body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
-    assert "### SonarQube findings (PR #7, changed lines)" in body
-    assert "- Open issues on the diff (changed lines of analysed files): **3**" in body
+    assert "### SonarQube findings (PR #7)" in body
+    assert "- Open issues in the PR analysis: **3**" in body
     assert "By severity" not in body
     assert "Areas with the most findings" not in body and "Most severe findings" not in body  # nothing to show
 
@@ -315,6 +319,35 @@ def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
     mod.fetch_issues("h", "t", KEY, 7)
     mod.fetch_measures("h", "t", KEY, 7)
     assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
+
+
+def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
+    """A failed measures call leaves no measures instead of aborting the report."""
+
+    def _fail(*args):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(mod, "sonar_get", _fail)
+    assert mod.fetch_measures("h", "t", KEY, 7) == {}
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: {"component": None})
+    assert mod.fetch_measures("h", "t", KEY, 7) == {}
+
+
+def test_render_no_measures_states_it_explicitly(mod):
+    """None of the expected metrics (or only unknown/coverage ones when unmeasured) → explicit line."""
+    for measures, coverage_measured in (
+        ({}, True),
+        ({"ignored": "1"}, True),
+        ({"coverage": "0.0", "new_coverage": "0.0"}, False),
+    ):
+        body = mod.QualityReport(pr=7, sha=SHA, measures=measures, coverage_measured=coverage_measured).render()
+        assert f"- {mod.NO_MEASURES}" in body
+        assert "### Metrics (PR analysis)" not in body
+        assert "| – | – |" not in body
+    normal = mod.QualityReport(pr=7, sha=SHA, measures={"new_violations": "0"}).render()
+    assert "### Metrics (PR analysis)" in normal
+    assert "| New violations | 0 |" in normal
+    assert mod.NO_MEASURES not in normal
 
 
 def test_fetch_issues_stops_at_page_cap(mod, monkeypatch):
@@ -384,9 +417,11 @@ def test_build_report_scopes_findings_to_the_pr(mod, monkeypatch):
     issue_params = [params for path, params in calls if path == "/api/issues/search"]
     assert issue_params and all(params.get("pullRequest") == 7 for params in issue_params)
     assert report.sha == "HEAD-SHA"
-    assert report.findings.total == 1  # src/a.py:4 is a changed line; src/other.py:99 is not in the diff
-    assert report.findings.severities == {"CRITICAL": 1}
+    assert report.findings.total == 2  # both PR-analysis issues, also the one outside the diff hunks
+    assert report.findings.on_changed_lines == 1
+    assert report.findings.severities == {"CRITICAL": 1, "MAJOR": 1}
     assert report.findings.listed[0].path == "fabrikant/src/a.py"
+    assert report.findings.listed[1].path == "fabrikant/src/other.py"
 
 
 def _pr_report_namespace(**overrides) -> argparse.Namespace:
@@ -459,7 +494,7 @@ def test_build_report_empty_public_url_has_no_links(mod, monkeypatch):
     report = mod.build_report(_pr_report_namespace(), "http://sonar.internal", "t", link_base="")
     assert report.findings.url == ""
     body = report.render()
-    assert "- Open issues on the diff (changed lines of analysed files): **1**" in body
+    assert "- Open issues in the PR analysis: **1** (1 on changed lines)" in body
     assert "](http" not in body and "sonar.internal" not in body
 
 
@@ -721,7 +756,7 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
     assert "`fabrikant/scripts/lint.sh:4`" in out
     assert "### SonarQube findings" in out
     assert (
-        "- Open issues on the diff (changed lines of analysed files): **1** — "
+        "- Open issues in the PR analysis: **1** (1 on changed lines) — "
         "[issues browser](http://sonar.test/project/issues?id=fabrikant%3Afabrikant)" in out
     )
     assert "- Areas with the most findings:" in out
@@ -767,7 +802,7 @@ def test_main_public_url_and_flags(mod, monkeypatch, capsys):
     assert mod.main(args) == 0
     out = capsys.readouterr().out
     assert (
-        "- Open issues on the diff (changed lines of analysed files): **0** — "
+        "- Open issues in the PR analysis: **0** — "
         "[issues browser](https://sonar.example/project/issues?id=fabrikant%3Afabrikant)" in out
     )
     assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in out
@@ -782,7 +817,7 @@ def test_main_empty_public_url_has_no_links(mod, monkeypatch, tmp_path, capsys):
     args = ["--pr", "7", "--project-key", KEY, "--coverage", str(tmp_path / "nope.xml")]
     assert mod.main(args) == 0
     out = capsys.readouterr().out
-    assert "- Open issues on the diff (changed lines of analysed files): **0**" in out
+    assert "- Open issues in the PR analysis: **0**" in out
     assert "](http" not in out
 
 
@@ -1004,13 +1039,14 @@ diff --git a/fabrikant/scripts/x.sh b/fabrikant/scripts/x.sh
         ("fabrikant/src/a.py", True),
     ]
     assert issue_params and issue_params[0]["pullRequest"] == 7
-    assert report.findings.total == 2
-    assert report.findings.severities == {"CRITICAL": 1, "MAJOR": 1}
+    assert report.findings.total == 4
+    assert report.findings.severities == {"CRITICAL": 1, "MAJOR": 3}
+    assert report.findings.on_changed_lines == 2
     body = report.render()
     assert "- `fabrikant/scripts/x.sh`: not analysed by SonarQube" in body
     assert "- `fabrikant/src/a.py`: analysed by SonarQube" in body
-    assert "- Open issues on the diff (changed lines of analysed files): **2**" in body
-    assert "scripts/x.sh:2" not in body
+    assert "- Open issues in the PR analysis: **4** (2 on changed lines)" in body
+    assert "`fabrikant/scripts/x.sh:2`" in body  # all PR-analysis issues stay in the report
     assert "- Quality gate: **failed**" in body
     assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in body
     assert "Coverage of new code" not in body and "| Coverage |" not in body
@@ -1044,7 +1080,7 @@ def test_build_report_includes_sonar_test_sources(mod, monkeypatch):
     assert report.findings.total == 1
     body = report.render()
     assert "- `fabrikant/tests/test_a.py`: analysed by SonarQube" in body
-    assert "- Open issues on the diff (changed lines of analysed files): **1**" in body
+    assert "- Open issues in the PR analysis: **1** (1 on changed lines)" in body
     assert "`fabrikant/tests/test_a.py:2`" in body
     assert "SonarQube analysed none of the changed files" not in body
 

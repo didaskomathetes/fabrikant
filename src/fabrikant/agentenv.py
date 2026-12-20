@@ -49,9 +49,9 @@ COPILOT_AUTH_VARS: tuple[str, ...] = ("COPILOT_GITHUB_TOKEN",)
 EXTRA_ALLOWLIST_VAR = "FABRIKANT_AGENT_ENV_EXTRA"
 
 
-def extra_allowlist_names() -> frozenset[str]:
+def extra_allowlist_names(environ: Mapping[str, str] | None = None) -> frozenset[str]:
     """Additional allowlist names from `FABRIKANT_AGENT_ENV_EXTRA` (comma-separated, exact)."""
-    raw = os.environ.get(EXTRA_ALLOWLIST_VAR, "")
+    raw = (os.environ if environ is None else environ).get(EXTRA_ALLOWLIST_VAR, "")
     return frozenset(n.strip() for n in raw.split(",") if n.strip())
 
 

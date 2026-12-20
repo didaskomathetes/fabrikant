@@ -58,16 +58,23 @@ from .gitauth import origin_url
 from .gitenv import hardened_git_env
 from .i18n import t
 from .pathglob import can_match, covered
-from .secrets import _redact, secret_shapes
+from .secrets import _redact, redact_text, secret_shapes
 
 PROTECTED_PATHS_KEY = "protected_paths"
 PUSH_IDENTITY_KEY = "push_identity"
 POLICY_ENV = "FABRIKANT_PROTECTED_PATHS"
+#: GitHub workflow files need the App permission ``workflows``; the everyday builder identity lacks it.
+GITHUB_WORKFLOWS_GLOB = ".github/workflows/"
+WORKFLOWS_PERMISSION = "workflows"
 # Identity names: also the key prefix of their configuration (`<NAME>_APP_ID`, …). The everyday identities are
 # refused: the policy exists so that they never need the right to push protected paths.
 IDENTITY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 RESERVED_IDENTITIES = frozenset({"builder", "reviewer"})
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree: base of a history without a parent
+#: A workflow path probed against the decide globs: any rule covering it needs `workflows: write` on the push app.
+WORKFLOWS_PROBE = ".github/workflows/ci.yml"
+#: Conservative load-time scope: any decide glob under it may cover a workflow file the probe path does not.
+GITHUB_DIR = ".github/"
 GIT_TIMEOUT_S = 300
 #: Diff options of every patch a push decision or secret scan reads: no colour, no external diff or textconv driver,
 #: no rename detection (the header paths must be the paths that change), full blob ids.
@@ -132,10 +139,34 @@ class PushPolicy:
         """Whether a rule turns pushes into decision requests (needs a push identity and the host capability)."""
         return any(r.action is PolicyAction.DECIDE for r in self.rules)
 
+    @property
+    def needs_workflows(self) -> bool:
+        """Whether a ``decide`` rule can cover workflow files (then the push identity needs ``workflows: write``).
+
+        Conservative for load-time warnings: any decide glob under ``.github/`` counts, so a rule naming a workflow
+        file other than the probe is not missed. A request checks its actual paths instead."""
+        globs = [g for r in self.rules if r.action is PolicyAction.DECIDE for g in r.paths]
+        return bool(globs) and (covered(WORKFLOWS_PROBE, globs) or any(g.startswith(GITHUB_DIR) for g in globs))
+
     def matched(self, paths: Iterable[str], action: PolicyAction) -> tuple[str, ...]:
         """The ``paths`` covered by a rule with ``action``."""
         globs = [g for r in self.rules if r.action is action for g in r.paths]
         return tuple(sorted(p for p in paths if covered(p, globs))) if globs else ()
+
+    def unwritable_workflow_paths(self, paths: Iterable[str]) -> tuple[str, ...]:
+        """GitHub workflow ``paths`` the everyday push identity cannot write (missing ``workflows`` permission).
+
+        A workflow path is writable when a ``decide`` rule routes it through a configured ``push_identity`` (that
+        identity is the one configured with the ``workflows`` permission, ADR proposal 0078) and no ``block`` rule
+        also matches it: :func:`evaluate` gives ``block`` precedence."""
+        candidates = sorted(p for p in paths if covered(p, (GITHUB_WORKFLOWS_GLOB,)))
+        if not candidates:
+            return ()
+        if self.identity and self.decides:
+            blocked = set(self.matched(candidates, PolicyAction.BLOCK))
+            routed = set(self.matched(candidates, PolicyAction.DECIDE)) - blocked
+            candidates = [p for p in candidates if p not in routed]
+        return tuple(candidates)
 
     def to_json(self) -> list[dict[str, object]]:
         return [{"paths": list(r.paths), "action": str(r.action)} for r in self.rules]
@@ -283,6 +314,60 @@ def validate(spec: Mapping[str, object], *, remote: str | None = None) -> list[s
     except HostingError as e:
         return [t("pushpolicy.decide_host_unknown", error=e)]
     return [] if host is not None else [t("pushpolicy.decide_needs_capability")]
+
+
+class PushIdentityError(RuntimeError):
+    """The push identity's installation cannot reach the project repository with the permissions it needs."""
+
+
+def _push_identity_problem(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> str | None:
+    """The push-identity installation problem for ``spec``/``remote``, or ``None`` when all is well.
+
+    ``workflows``: whether the actual change touches workflow files; ``None`` uses the policy's conservative
+    load-time probe."""
+    policy = PushPolicy.from_spec(spec)
+    if not policy.decides or not policy.identity or not remote:
+        return None
+    from .hosting import HostingError, signed_push_host
+
+    needs_workflows = policy.needs_workflows if workflows is None else workflows
+    needed = "contents: write, workflows: write" if needs_workflows else "contents: write"
+    repo = redact_text(remote)
+    try:
+        host = signed_push_host(dict(spec), remote)
+    except HostingError as e:
+        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+    if host is None:
+        return None
+    try:
+        host.check_push_identity(remote, policy.identity, workflows=needs_workflows)
+    except (HostingError, RuntimeError, OSError) as e:
+        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+    return None
+
+
+def check_push_identity(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> None:
+    """Raise :class:`PushIdentityError` if the push identity's installation does not reach ``remote`` with
+    ``contents: write`` (and ``workflows: write`` when the push touches workflow files).
+
+    This is the request-path check: it refuses a request clearly before a human is asked. Load and startup paths
+    use the warning-only :func:`push_identity_warnings` wrapper instead."""
+    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    if problem is not None:
+        raise PushIdentityError(problem)
+
+
+def push_identity_warnings(
+    spec: Mapping[str, object], *, remote: str | None = None, workflows: bool | None = None
+) -> list[str]:
+    """Warning-only wrapper around :func:`check_push_identity`: the installation problems as messages, never
+    raising. Loading a spec reports a missing installation/permission so the operator sees it before a run."""
+    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    return [] if problem is None else [problem]
 
 
 # ── what a push sends ────────────────────────────────────────────────────────
@@ -433,6 +518,93 @@ def _synced(root: Path, branch: str) -> bool:
         return p.returncode == 0
     with gitops.repo_lock(root):
         return gitops.sync_tracking_ref(root, branch)
+
+
+# ── early check of the agent's change ────────────────────────────────────────
+
+
+def _git_output(root: Path, *args: str) -> str | None:
+    """``git -C root <args>`` stdout, or ``None`` if it fails; the early agent check must not fail a step when git
+    is unavailable or the command fails."""
+    try:
+        return git(root, *args)
+    except (GitError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def worktree_head(root: Path) -> str | None:
+    """The worktree's ``HEAD`` commit, or ``None`` outside a git worktree (or on an unborn branch)."""
+    # A path without a `.git` marker (directory or linked-worktree file) in itself or an ancestor is outside
+    # git: skip spawning git, e.g. for scratch workdirs and fake subprocesses in tests.
+    if not any((p / ".git").exists() for p in (root, *root.parents)):
+        return None
+    head = _git_output(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head is None:
+        return None
+    return head.strip() or None
+
+
+def _published_in_head(root: Path, base: str, head: str) -> tuple[str, ...]:
+    """The maximal published commits (reachable from ``origin`` refs) in ``base..head``, order-agnostic."""
+    added = git(root, "rev-list", f"{base}..{head}").split()
+    if not added:
+        return ()
+    published = set(git(root, "rev-list", f"--remotes={gitops.ORIGIN}", "--not", base).split())
+    common = [c for c in added if c in published]
+    if not common:
+        return ()
+    independent = set(git(root, "merge-base", "--independent", *common).split())
+    return tuple(c for c in common if c in independent)
+
+
+def changed_paths(root: Path, base: str | None) -> tuple[str, ...]:
+    """Paths changed in ``root`` since commit ``base`` (working tree and commits after it) plus untracked files.
+
+    Published commits the run merged in (or fast-forwarded/replayed onto) are not its change: they are part of
+    the own base tree, like :func:`plan_push` models it. The listing is repo-root-relative, also from a subpath
+    workdir (``-- :/``). It compares the worktree with ``base``, so uncommitted changes that predate ``base`` are
+    attributed to the caller's change (callers run on a clean worktree)."""
+    if not base:
+        return ()
+    resolved = _git_output(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    if resolved is None:
+        return ()
+    base_commit = resolved.strip()
+    own = base_commit
+    head = worktree_head(root)
+    if head and head != base_commit:
+        try:
+            merged = _published_in_head(root, base_commit, head)
+            own = own_base_tree(root, base_commit, merged)
+        except (GitError, subprocess.TimeoutExpired):
+            own = base_commit
+    tracked = _git_output(root, "diff", "-z", "--name-only", "--no-renames", own, "--", ":/")
+    untracked = _git_output(root, "ls-files", "-z", "--others", "--exclude-standard", "--full-name", "--", ":/")
+    if tracked is None or untracked is None:
+        return ()
+    return tuple(sorted({*_names(tracked), *_names(untracked)}))
+
+
+def unwritable_change(root: Path, base: str | None) -> tuple[tuple[str, ...], str] | None:
+    """A change in ``root`` since ``base`` that the project's push identity cannot write: ``(paths, permission)``.
+
+    A project hosted elsewhere (explicit ``hosting:`` or the origin remote's host) has no GitHub workflow
+    permission check. Only paths the policy routes through a ``push_identity`` with the permission are allowed."""
+    paths = changed_paths(root, base)
+    if not paths:
+        return None
+    from .hosting import GITHUB_HOST, current_spec, repo_host
+    from .hosting.select import HOSTING_KEY
+
+    spec = current_spec()
+    hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()
+    if not hosting:
+        host = repo_host(_git_output(root, "remote", "get-url", gitops.ORIGIN) or "")
+        hosting = "github" if host in (None, GITHUB_HOST) else host
+    if hosting != "github":
+        return None
+    missing = PushPolicy.from_spec(spec).unwritable_workflow_paths(paths)
+    return (missing, WORKFLOWS_PERMISSION) if missing else None
 
 
 # ── the policy ───────────────────────────────────────────────────────────────

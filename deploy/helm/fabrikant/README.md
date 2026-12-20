@@ -15,6 +15,10 @@ Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a per
   ends running runs (they are marked as failed) and all login sessions.
 - A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, keys, specs, registered
   repositories, worktrees, and the git/CLI configuration.
+- Packaged helper scripts from the running image (`fabrikant/scripts/`): `scripts/...` references that name a
+  shipped helper use the image's copy, so `helm upgrade` updates them; deployment-owned spec-directory scripts
+  with other names stay authoritative, and stale same-named copies get a drift warning in `fabrikant validate`
+  ([packaged helper scripts](../../../docs/operations.md#packaged-helper-scripts-adr-0107)).
 - A PostgreSQL database for the run store (Kubernetes execution ADR (0075), decision 10), see
   [Database](#database).
 - A pod that passes the `restricted` Pod Security Standard: uid/gid 10001, read-only root filesystem (writable:
@@ -64,6 +68,19 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set e
 ```
 
 After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restart deploy/fabrikant`.
+
+## Upgrading from 0.3.x (0.4.0)
+
+0.4.0 adds the top-level `dispatcher` and `chatMcp` values sections (both off by default). Helm's
+`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so those
+sections are missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
+values defaults are absent too. Across chart versions, prefer
+[`--reset-then-reuse-values`](https://helm.sh/docs/helm/helm_upgrade/#options) (Helm 3.14+), which merges
+the stored values over the new chart's defaults, over `--reuse-values`:
+
+```bash
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reset-then-reuse-values
+```
 
 ## Values
 
@@ -179,10 +196,29 @@ Jobs are created in the release namespace (where the Role lives) and run the cha
 with `env.FABRIKANT_K8S_RUN_JOB_IMAGE` if you keep the orchestrator elsewhere, and name the pull Secrets of
 a private registry with `env.FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` (the run Job pods do not inherit the
 chart's `imagePullSecrets`). Their pods run under their own
-ServiceAccount (`dispatcher.runJobServiceAccount.*`) and create the execution pods in the step namespace —
+ServiceAccount (`dispatcher.runJobServiceAccount.*`), mount the chart's data volume at
+`persistence.mountPath` as their `FABRIKANT_HOME`, and create the execution pods in the step namespace —
 bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
 verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
-data volume is ReadWriteOnce, so the server and dispatcher pods must land on one node.
+data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
+
+The run Job pods resolve the runs' LLM connections from the store, and the connection secrets are
+Fernet-encrypted with `FABRIKANT_SECRET_KEY` — without that key the runs cannot decrypt them. Host steps
+(merge, push) likewise resolve the GitHub tokens from the env file `FABRIKANT_ENV_FILE` names, and the
+reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`. The chart names `existingSecret` to the dispatcher, which forwards the variables named by
+`FABRIKANT_AGENT_ENV_EXTRA` (and the list itself) to the run Job pods as `secretKeyRef`s automatically.
+List further fixed keys of `existingSecret` the run Job pods
+should also carry in `dispatcher.runJobSecretKeys` (e.g. `["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE",
+"FABRIKANT_REVIEWER_LOGIN"]`); each becomes a pod `secretKeyRef` under its own name, never a Secret value or
+an RBAC Secret rule. The default is empty, so the run Job pods carry only the database URL. The keys must be
+valid env names and `FABRIKANT_DB_URL` is reserved for the database reference (the schema rejects both).
+
+Trust note: the run Job pods are the runs' own orchestrators. Listing `FABRIKANT_SECRET_KEY` lets them
+decrypt every connection secret in the store — the same master key the dispatcher and server carry, and
+what the agent steps need to resolve their run's connection. A deployment that cannot give the runs the
+master key cannot run agent steps in dispatcher mode. The listed keys must exist in `existingSecret` —
+Helm cannot check the Secret's contents, and a missing key leaves the run Job pod in
+`CreateContainerConfigError`.
 
 ## Local k3d cluster
 
@@ -198,3 +234,48 @@ helm --kube-context k3d-fabrikant upgrade --install fabrikant deploy/helm/fabrik
 
 A new push under the same tag changes nothing in the release; restart the pod with
 `kubectl --context k3d-fabrikant -n fabrikant rollout restart deploy/fabrikant`.
+
+### Run Job end-to-end scenario
+
+The CI `kubernetes` job's gate-free `develop` run Job scenario
+(`tests/test_k8s_run_job_cluster.py`) can also be run locally on a k3d cluster from
+this section. The server and dispatcher run in the release namespace, the dispatcher starts the run as a run
+Job there, and the execution pods stay in the step namespace. Build and push both the fabrikant image and the
+stand-in sandbox image:
+
+```bash
+registry=k3d-fabrikant-registry.localhost:5111
+docker build -t localhost:5111/fabrikant:dev .
+docker build -t localhost:5111/fabrikant-sandbox-stub:dev tests/sandbox_stub
+docker push localhost:5111/fabrikant:dev && docker push localhost:5111/fabrikant-sandbox-stub:dev
+for ns in fabrikant-test fabrikant-test-open fabrikant; do
+  kubectl --context k3d-fabrikant create namespace "$ns"
+  kubectl --context k3d-fabrikant label namespace "$ns" pod-security.kubernetes.io/enforce=restricted
+done
+helm --kube-context k3d-fabrikant install steps deploy/helm/fabrikant-steps -n fabrikant-test --wait \
+  --set installation=test --set "image.repository=$registry/fabrikant" --set image.tag=dev \
+  --set 'executor.serviceAccounts[0].name=fabrikant-run-job' \
+  --set 'executor.serviceAccounts[0].namespace=fabrikant'
+helm --kube-context k3d-fabrikant test steps -n fabrikant-test --logs
+kubectl --context k3d-fabrikant -n fabrikant create secret generic fabrikant-e2e-env \
+  --from-literal=FABRIKANT_TOKEN=e2e-token
+helm --kube-context k3d-fabrikant upgrade --install fabrikant deploy/helm/fabrikant -n fabrikant --wait \
+  --set "image.repository=$registry/fabrikant" --set image.tag=dev \
+  --set existingSecret=fabrikant-e2e-env --set dispatcher.enabled=true \
+  --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace=fabrikant-test \
+  --set sandbox.kubernetes.installation=test \
+  --set sandbox.kubernetes.image="$registry/fabrikant-sandbox-stub:dev" \
+  --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev"
+FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
+  FABRIKANT_TEST_K8S_IMAGE="$registry/fabrikant-sandbox-stub:dev" \
+  FABRIKANT_TEST_K8S_GATE_IMAGE="$registry/fabrikant:dev" \
+  FABRIKANT_TEST_K8S_PROXY_URL=http://steps-fabrikant-steps-egress-proxy.fabrikant-test.svc:8888 \
+  FABRIKANT_TEST_K8S_CONTEXT=k3d-fabrikant \
+  FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+  FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest tests/test_k8s_run_job_cluster.py
+```
+
+The test writes a gate-free `develop` project into the server's data volume, starts it through
+`POST /api/runs`, and waits for the terminal `pass` run record while observing the run Job in the cluster.
+Keep the `FABRIKANT_TEST_K8S_REQUIRED` behaviour in mind: without it a missing cluster or setting skips the
+test instead of failing.

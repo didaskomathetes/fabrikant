@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
+  The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
+
 - Explicit `helpers:` step key for sandboxed shell steps (ADR 0103): a template-only list of
   companion script paths resolved like `scripts/...` command references (bare names live under
   `scripts/`, `./name` at the spec root; substituted values never add mounts and absolute or `..`
@@ -51,6 +54,20 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Compatibility shims for packaged helpers no longer produce a permanent script-drift warning in
+  `fabrikant validate` (ADR 0107, #824).
+- Run Job pods take over the server's sandbox limits (`FABRIKANT_SANDBOX_MEMORY`, `_CPUS`, `_PIDS_LIMIT`, `_USER`,
+  `_WORK_SIZE`, `_TMP_SIZE`): their execution pods no longer fall back to the defaults, where a 1g `/tmp` got
+  test steps evicted mid-run (#828).
+- A run paused at a gate releases its local branch while keeping its worktree and changes: HEAD is detached at the
+  same commit, so another run can check out, commit and push the same PR branch. Resuming re-attaches the branch
+  when free (or stays detached at the saved commit when another worktree holds it), and a resumed merge step still
+  reports a PR head moved by the other run (#709).
+- PR merges are bound to the head the run's gate approved (#620, ADR 0105): a gate records the approved PR
+  number and head (`pr_approved_head_number`, `pr_approved_head_sha`), and `pr_merge` merges or enqueues only that
+  head (or the update-branch commit the step made from it), failing `outcome` as "approval stale (head moved
+  X → Y)" on a foreign push. A gate whose PR head cannot be read when it opens fails closed (retryable) instead
+  of opening unbound. This also covers manual runs started with only `pr_number` or `pr_url`.
 - A gate step fixed by a fix round now shows its final `pass` outcome in `fabrikant runs show` and the
   typed run record (`parse_run`): the read model resolves a stored fail → fix → retry-pass sequence to the
   deciding retry's status and summary, while the gate's own record keeps its original failure/output (#767).

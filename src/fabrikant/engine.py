@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -87,10 +87,13 @@ from .engine_intent import (
     _issue_intent,
     _issue_link,
     _pr_link,
+    _pr_number_from_url,
     _step_intent,
     _trigger_link,
 )
 from .engine_worker import (
+    EnqueueError,
+    WorkerStartError,
     _claim_trigger_run,
     _claim_trigger_run_checked,
     _fail_queued_record,
@@ -132,6 +135,7 @@ from .failures import (
     Failure,
     FailureKind,
     SetupError,
+    StepFailure,
     classify_exception,
     failed,
     from_result,
@@ -143,8 +147,10 @@ from .gitops import (
     _worktree_sync_check,
     cleanup_run_worktree,
     ensure_worktree,
+    lease_path,
     project_github,
     run_worktree_path,
+    wait_for_lease_release,
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
@@ -192,7 +198,12 @@ from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
 from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
-from .steps.pr_merge import UPDATE_BRANCH_EDGES_CTX, update_branch_edges
+from .steps.pr_merge import (
+    APPROVED_HEAD_CTX,
+    APPROVED_HEAD_NUMBER_CTX,
+    UPDATE_BRANCH_EDGES_CTX,
+    update_branch_edges,
+)
 
 # Thread-local depth of the launcher runner: the public run_loop routes through the
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
@@ -266,6 +277,7 @@ __all__ = [
     "_persist",
     "_persist_vars",
     "_pr_link",
+    "_pr_number_from_url",
     "_produces_changes",
     "_queued_guard",
     "_queued_triggers",
@@ -290,6 +302,8 @@ __all__ = [
     "_trigger_link",
     "_write_queued_record",
     "cleanup_rejected_run",
+    "EnqueueError",
+    "WorkerStartError",
     "end_rejected_gate",
     "inflight_trigger_event",
     "pool_status",
@@ -498,6 +512,43 @@ def _retry_update_branch_edges(rn: _Run) -> list[tuple[str, str]]:
     return edges
 
 
+def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
+    """PR number of a run gate: ``pr_number`` from the context, else the web URL (``pr_url`` or its PR link)."""
+    number = str(ctx.get("pr_number") or "").strip()
+    if number.isdigit():
+        return number
+    return _pr_number_from_url(link) or _pr_number_from_url(ctx.get("pr_url"))
+
+
+def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
+    """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
+
+    A manual run started with only ``pr_number`` or ``pr_url`` has no ``pr_head_sha`` in its context. Reading the
+    head when the gate opens keeps the approval bound to the head the approver saw. The lookup fails closed (a
+    retryable run failure): a gate never opens unbound, so a push during the approval wait cannot be merged under
+    the old approval."""
+    if approval.head_sha or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return approval
+    number = _gate_pr_number(rn.ctx, approval.pr)
+    if not number.isdigit():
+        return approval
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    repo = retry_chains.trigger_repo(rn.spec, loop_name, "on_pr")
+    if not repo:
+        return approval
+    try:
+        head = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).head_sha or "").strip()
+    except Exception as e:  # noqa: BLE001 — any host read error fails closed, like a gate whose request failed
+        message = _t("engine.approval_head_lookup_failed", repo=repo, number=number, error=e)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT) from e
+    if not head:
+        message = _t("engine.approval_head_lookup_missing", repo=repo, number=number)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT)
+    return replace(approval, head_sha=head)
+
+
 def _reused_gate_approval(
     rn: _Run, approval: ApprovalRequest, *, step_index: int | None, when: Mapping[str, Any] | None
 ) -> DecisionRequest | None:
@@ -518,8 +569,25 @@ def _reused_gate_approval(
         return None
 
 
-def _apply_reused_approval(rn: _Run, req: DecisionRequest) -> None:
-    """Pass a gate on a retry with its earlier approval (no pause and no new decision request, #745)."""
+def _bind_approved_head(ctx: dict, subject: Mapping[str, Any]) -> None:
+    """Record the PR number and head a run gate was approved for, so ``pr_merge`` merges exactly that head (#620)."""
+    head = str(subject.get("head_sha") or subject.get("approved_head_sha") or "").strip()
+    number = _pr_number_from_url(subject.get("pr")) or _gate_pr_number(ctx)
+    if head and number.isdigit():
+        ctx[APPROVED_HEAD_CTX] = head
+        ctx[APPROVED_HEAD_NUMBER_CTX] = number
+    else:
+        ctx.pop(APPROVED_HEAD_CTX, None)
+        ctx.pop(APPROVED_HEAD_NUMBER_CTX, None)
+
+
+def _apply_reused_approval(rn: _Run, req: DecisionRequest, approval: ApprovalRequest) -> None:
+    """Pass a gate on a retry with its earlier approval (no pause and no new decision request, #745).
+
+    The head bound is the current gate's head (reached through the run's update-branch edges, ADR 0104/0105),
+    not the earlier request's pre-update head."""
+    head = approval.head_sha or str(req.subject.get("head_sha") or "")
+    _bind_approved_head(rn.ctx, {"head_sha": head, "pr": approval.pr or req.subject.get("pr") or ""})
     rn.ctx.update(run_vars(req))
     rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
     rn.emit(_t("engine.gate_approval_reused", id=req.id, by=req.decided_by or "-"))
@@ -673,6 +741,32 @@ def _resume_point(steps: list[dict]) -> int:
     return next((i for i, s in enumerate(steps) if effective_status(s) != StepStatus.PASS), 0)
 
 
+class _PauseTransitionPending(Exception):
+    """A resume met an in-process pause transition still holding the worktree lease (#709)."""
+
+
+def _wait_for_pause_transition(rn: _Run, worktree_path: Path, *, resume: bool) -> None:
+    """Wait for an in-process pause transition to release ``worktree_path`` before a resume restores it (#709).
+
+    The pause writes ``needs_approval`` before releasing the branch and its worktree lease; a resume in the same
+    process must wait until that transition ended. The wait is bounded by ``config.WORKTREE_LEASE_TIMEOUT_S``.
+    On timeout the resume is deferred: emit a warning naming the run and raise :class:`_PauseTransitionPending`,
+    so the run returns to its gate with its worktree and pause artifacts kept for another try."""
+    if not resume:
+        return
+    timeout = config.WORKTREE_LEASE_TIMEOUT_S
+    if wait_for_lease_release(worktree_path, timeout=timeout):
+        return
+    message = _t(
+        "engine.worktree_lease_wait_timeout",
+        run_id=rn.run_id,
+        lease=lease_path(worktree_path),
+        timeout=f"{timeout:g}",
+    )
+    rn.emit(message, Level.WARNING)
+    raise _PauseTransitionPending(message)
+
+
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
     """Build the variable context (worktree, resume vars, env, trigger vars)."""
     spec = rn.spec
@@ -680,7 +774,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     if rn.worktree:
         if spec.get("repo"):
             # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
-            rn.lease = WorktreeLease(run_worktree_path(rn.project, rn.run_id))
+            worktree_path = run_worktree_path(rn.project, rn.run_id)
+            _wait_for_pause_transition(rn, worktree_path, resume=resume)
+            rn.lease = WorktreeLease(worktree_path)
             rn.lease.start()
         base = ensure_worktree(spec, rn.run_id)
         rn.base = base
@@ -731,9 +827,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             "run_id": rn.run_id,
             # Installation home. An installed wheel has no helper scripts here (see `fabrikant_scripts`).
             "fabrikant_home": str(config.FABRIKANT_HOME),
-            # Packaged helper scripts (e.g. pr-status.py): specs and prompts of other projects call them
-            # from their own worktree, in a checkout as well as with an installed wheel.
-            "fabrikant_scripts": str(config.SCRIPTS_DIR),
+            # Helper scripts shipped with this version (e.g. pr-status.py, lint.sh): specs and prompts of
+            # other projects call them from their own worktree, in a checkout as well as with an installed wheel.
+            "fabrikant_scripts": str(config.shipped_scripts_dir()),
             "log": rn.log,
         }
     )
@@ -919,8 +1015,9 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         if res.get("needs_approval"):
             approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
             approval = approval.merged(res.get("approval"))
+            approval = _resolve_gate_head(rn, approval)
             if (reused := _reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
-                _apply_reused_approval(rn, reused)
+                _apply_reused_approval(rn, reused, approval)
                 res = _dispatch_step(rn.ctx, eff, rn.emit)
                 dur = round(time.time() - t0, 2)
                 agent_session = res.get("agent_session")
@@ -996,8 +1093,9 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
     if not pol["requires_approval"] or gate_satisfied or any(s.get("approval") for s in loop["steps"]):
         return None
     approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
+    approval = _resolve_gate_head(rn, approval)
     if (reused := _reused_gate_approval(rn, approval, step_index=None, when=None)) is not None:
-        _apply_reused_approval(rn, reused)
+        _apply_reused_approval(rn, reused, approval)
         return None
     rn.record["steps"].append(
         {
@@ -1071,6 +1169,7 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         rn.ctx[DECISION_CTX] = req  # _not_granted reports who decided
         return _Grant.END
     if req.kind == step_run.KIND:
+        _bind_approved_head(rn.ctx, req.subject)
         rn.record["approved_by"] = req.decided_by
         if req.note:
             nonce = _gate_nonce(rn)
@@ -1309,9 +1408,10 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 run_ctx=rn.ctx,
                 condition=condition,
             )
+            approval = _resolve_gate_head(rn, approval)
             when = step.get("approval_when") if condition else None
             if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
-                _apply_reused_approval(rn, reused)
+                _apply_reused_approval(rn, reused, approval)
             else:
                 _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
                 return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
@@ -1350,6 +1450,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         return None
     paused = _tier_gate(rn, loop)
     if paused is None and record["status"] != RunStatus.REJECTED.value:  # a rejected tier gate ended the run
+        if _cancel_requested(rn):
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         record["status"] = "pass"
     return paused
 
@@ -1657,6 +1762,19 @@ def _run_loop(
             _finish_workdir(rn, paused=True)
             _wake_if_decided(rn, paused)
             return paused
+    except _PauseTransitionPending:
+        # The resume raced the pausing run's worktree lease past its timeout (#709). Return the run to its
+        # gate and keep the worktree and pause artifacts — the resume can be retried once the lease is free.
+        record["status"] = RunStatus.NEEDS_APPROVAL.value
+        try:
+            _persist(project_name, run_id, record)
+        except PreconditionError as e:
+            emit(_t("engine.run_record_not_written_run", e=e))
+            current = get_run(run_id, project_name) or record
+            log.finish(current["status"])
+            emit(f"■ {str(current['status']).upper()} — {loop_name}")
+            return current
+        return record
     except Exception as e:
         record["status"] = "error"
         record["error"] = str(e)

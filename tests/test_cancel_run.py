@@ -17,12 +17,14 @@ from test_engine_worktree import _setup
 from fabrikant import cancellation, cli, dashboard, engine, kpis, procs, retry_chains
 from fabrikant.decisions import service as decisions_service
 from fabrikant.engine import run_loop
+from fabrikant.hosting import PullRequest, RequiredChecks
 from fabrikant.launcher import InProcessLauncher
 from fabrikant.retry import RetryPolicy
 from fabrikant.runmodel import DecisionStatus, FailureKind, Run, RunStatus
 from fabrikant.runstore import STORE, RunStoreError
 from fabrikant.steps import agent as agent_step
 from fabrikant.steps import notify as notify_step
+from fabrikant.steps import pr_merge as pr_merge_step
 from fabrikant.steps import shell as shell_step
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
@@ -58,24 +60,26 @@ def test_launcher_stop_calls_registered_callback_and_forgets_it():
 
 
 def test_active_token_polls_request_and_stops_through_launcher(monkeypatch):
+    project, run_id = "p-active-token", "r-active-token"
     monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.0)
-    put_run("p", {"id": "r1", "status": "running", "loop": "l"})
+    put_run(project, {"id": run_id, "status": "running", "loop": "l"})
     launcher = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
-    with cancellation.active("p", "r1", launcher=launcher) as token:
-        assert cancellation.requested("p", "r1") is False
-        rec = cancellation.request_cancel("p", "r1", actor="ann")
+    with cancellation.active(project, run_id, launcher=launcher) as token:
+        assert cancellation.requested(project, run_id) is False
+        rec = cancellation.request_cancel(project, run_id, actor="ann")
         assert rec["status"] == "running"
-        assert cancellation.current("p", "r1") is token
-        assert cancellation.requested("p", "r1") is True
+        assert cancellation.current(project, run_id) is token
+        assert cancellation.requested(project, run_id) is True
         assert token.event.is_set()
-        assert launcher.stop("r1") is True  # registered stop stays available
-    assert cancellation.current("p", "r1") is None
-    assert launcher.stop("r1") is False  # unregistered at context exit
+        assert launcher.stop(run_id) is True  # registered stop stays available
+    assert cancellation.current(project, run_id) is None
+    assert launcher.stop(run_id) is False  # unregistered at context exit
 
 
 def test_cancel_token_throttles_store_polling(monkeypatch):
-    put_run("p", {"id": "r1", "status": "running", "loop": "l"})
-    token = cancellation.CancelToken("p", "r1")
+    project, run_id = "p-token-throttle", "r-token-throttle"
+    put_run(project, {"id": run_id, "status": "running", "loop": "l"})
+    token = cancellation.CancelToken(project, run_id)
     calls = []
     orig = cancellation.STORE.get_record
     proxy = SimpleNamespace(get_record=lambda *a, **k: calls.append(a) or orig(*a, **k))
@@ -183,6 +187,70 @@ def test_engine_cancels_a_running_shell_execution(runs_dir, projects_dir, tmp_pa
     assert "before-cancel" in log
 
 
+def test_engine_cancels_pr_merge_check_wait_without_merging(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """Issue #660: a cancel request during `pr_merge`'s check wait ends the run `canceled` within one poll
+    interval and the merge API is never called."""
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        "cancel_merge",
+        "- name: merge\n  type: pr_merge\n  repo: o/r\n  pr: '7'\n  queue: never\n",
+    )
+    old = "a" * 40
+    polled = threading.Event()
+    host_calls = {"merge": 0}
+
+    class _Host:
+        def get_pr(self, repo, number):
+            return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", old, "main", raw={})
+
+        def required_checks(self, repo, number):
+            polled.set()
+            return RequiredChecks(head_sha=old, pending=("test",))
+
+        def merge_pr(self, repo, number, *, method="squash", sha=None):
+            host_calls["merge"] += 1
+            raise AssertionError("merge API must not be called after cancel")
+
+    monkeypatch.setattr(pr_merge_step, "get_provider", lambda repo: _Host())
+    monkeypatch.setattr(pr_merge_step, "_UPDATE_CHECKS_POLL_INTERVAL_S", 5)
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
+    run_id = "20261217T000000Z-cancel_merge"
+    result = {}
+
+    def work():
+        result["rec"] = run_loop("cancel_merge", "s", run_id=run_id)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    assert polled.wait(timeout=5), "pr_merge did not reach the check wait"
+    t0 = time.monotonic()
+    cancellation.request_cancel("cancel_merge", run_id, actor="ann")
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "cancel did not stop the pr_merge check wait"
+    assert time.monotonic() - t0 < 2
+    stored = stored_run(run_id, "cancel_merge")
+    assert stored["status"] == "canceled"
+    assert [(s["name"], s["status"]) for s in stored["steps"]] == [("merge", "canceled")]
+    assert host_calls["merge"] == 0
+
+
+def test_cancellation_wait_polls_and_raises(monkeypatch):
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.02)
+    put_run("p", {"id": "r-wait", "status": "running", "loop": "l"})
+    with cancellation.active("p", "r-wait"):
+        thread = threading.Thread(target=lambda: (time.sleep(0.05), cancellation.request_cancel("p", "r-wait")))
+        thread.start()
+        with pytest.raises(cancellation.RunCanceled):
+            cancellation.wait(5, project="p", run_id="r-wait")
+        thread.join(timeout=2)
+    cancellation.wait(0)  # no run context, no sleep
+    cancellation.wait(0.01, project="p", run_id="missing")  # inactive token: plain bounded sleep
+    cancellation.wait(0.01, deadline=time.monotonic() - 1)  # deadline already passed
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.0)
+    cancellation.wait(0.01)  # zero poll interval still sleeps the delay once
+
+
 def test_request_cancel_queued_books_canceled_and_run_never_starts(runs_dir, projects_dir, tmp_path):
     marker = tmp_path / "ran"
     _write_spec(projects_dir, tmp_path, "cancel_queued", f"- name: w\n  type: shell\n  cmd: touch {marker}\n")
@@ -276,14 +344,15 @@ def test_agent_step_cancel_cancels_backend_and_flushes_transcript(monkeypatch, t
 
 
 def test_cli_cancel_records_request_without_running_loop(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
-    put_run("p", {"id": "r1", "project": "p", "loop": "s", "status": "queued"})
+    project, run_id = "p-cli-cancel", "r-cli-cancel"
+    put_run(project, {"id": run_id, "project": project, "loop": "s", "status": "queued"})
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("CLI must not execute the loop"))
-    cli.cmd_cancel(SimpleNamespace(run_id="r1", project=None, note="operator abort"))
-    rec = stored_run("r1", "p")
+    cli.cmd_cancel(SimpleNamespace(run_id=run_id, project=None, note="operator abort"))
+    rec = stored_run(run_id, project)
     assert rec["status"] == "canceled"
     assert rec["cancel_requested_at"]
     assert rec["cancel_requested_note"] == "operator abort"
-    assert "r1" in capsys.readouterr().out
+    assert run_id in capsys.readouterr().out
 
 
 def test_canceled_run_is_never_retried_and_triggers_no_alert(monkeypatch):
@@ -344,13 +413,14 @@ def test_cancel_token_stop_and_store_error(monkeypatch):
 
 
 def test_request_cancel_paused_clears_checkpoint_and_records_cleanup_error(monkeypatch):
-    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
+    project, run_id = "p-paused-cleanup", "r-paused-cleanup"
+    put_run(project, {"id": run_id, "project": project, "loop": "l", "status": "needs_approval"})
     monkeypatch.setattr("fabrikant.engine_checkpoint._drop_run_checkpoint", lambda *a: True)
     monkeypatch.setattr(
         "fabrikant.engine_checkpoint.cleanup_rejected_run",
         lambda *a: {"worktree_cleanup_error": "busy"},
     )
-    rec = cancellation.request_cancel("p", "r1", actor="ann")
+    rec = cancellation.request_cancel(project, run_id, actor="ann")
     assert rec["status"] == "canceled"
     assert rec["worktree_cleanup_error"] == "busy"
     assert rec["checkpoint_store"] == "" and rec["checkpoint_sha"] == ""
@@ -363,12 +433,13 @@ def test_cli_cancel_not_found_and_terminal_run_fail(runs_dir, projects_dir, monk
     assert ei.value.code == 1
     assert "missing" in capsys.readouterr().out
 
-    put_run("p", {"id": "r1", "project": "p", "loop": "s", "status": "pass"})
+    project, run_id = "p-cli-terminal", "r-cli-terminal"
+    put_run(project, {"id": run_id, "project": project, "loop": "s", "status": "pass"})
     with pytest.raises(SystemExit) as ei:
-        cli.cmd_cancel(SimpleNamespace(run_id="r1", project="p"))
+        cli.cmd_cancel(SimpleNamespace(run_id=run_id, project=project))
     assert ei.value.code == 1
     err = capsys.readouterr().out
-    assert "r1" in err
+    assert run_id in err
 
 
 def test_mark_stale_returns_decided_request_unchanged(monkeypatch):
@@ -560,10 +631,11 @@ def test_init_record_copies_previous_cancel_request_fields(runs_dir, projects_di
 
 
 def test_cancel_requested_helper_branches(monkeypatch):
-    rn: Any = SimpleNamespace(project="p", run_id="r-branch", record={})
+    project, run_id = "p-helper-branch", "r-branch"
+    rn: Any = SimpleNamespace(project=project, run_id=run_id, record={})
     monkeypatch.setattr(cancellation, "current", lambda *a: None)
-    put_run("p", {"id": "r-branch", "project": "p", "loop": "l", "status": "running"})
-    cancellation.request_cancel("p", "r-branch", actor="ann")
+    put_run(project, {"id": run_id, "project": project, "loop": "l", "status": "running"})
+    cancellation.request_cancel(project, run_id, actor="ann")
     assert engine._cancel_requested(rn) is True
     assert rn.record["cancel_requested_by"] == "ann"
 

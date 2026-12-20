@@ -114,9 +114,6 @@ should mark a new ADR's number as provisional and leave the numbering to the loo
 
 ## Known gaps to work around
 
-- A run paused at a gate keeps its pull request branch checked out; another run on that branch fails at checkout
-  ([#709](https://github.com/didaskomathetes/fabrikant/issues/709)). Reject the paused gate (on the maintainer's word)
-  and merge through a fresh merge run later.
 - The stale-run watchdog counts time paused at a gate
   ([#711](https://github.com/didaskomathetes/fabrikant/issues/711)): a run approved after hours can be reaped right
   after it resumes. Prefer a fresh merge run for pull requests whose develop run waited long.

@@ -12,6 +12,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from typing import NoReturn
 
 from . import (
     api_tokens,
@@ -44,7 +45,7 @@ from .decisions import human_input, step_run
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import request_link, waiting_on
-from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker
+from .engine import EnqueueError, end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -204,7 +205,7 @@ def cmd_validate(args):
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
-            for warning in identity_warnings(spec):
+            for warning in identity_warnings(spec, check_push=not args.offline):
                 print(f"  ⚠ {name}: {warning}")
             if not args.offline:
                 _warn_connection_refs(name, spec)
@@ -276,6 +277,65 @@ def _cli_actor() -> str:
         return f"cli:{uid}"
 
 
+def _report_enqueue_error(project: str, loop: str, run_id: str, error: Exception) -> NoReturn:
+    """Report a documented enqueue failure (worker start or store write) and exit.
+
+    If the record was nevertheless persisted — a store error after the commit, or the
+    dispatcher already claimed/finished the run — report the record's actual status with
+    its id instead of claiming failure for a run the store holds. Only a record in a
+    failed status makes the command fail.
+    """
+    rec = get_run(run_id, project)
+    if rec:
+        status = str(rec.get("status", ""))
+        if status == RunStatus.QUEUED.value:
+            print(
+                t(
+                    "cli.run_queued_after_error",
+                    project=project,
+                    loop=loop,
+                    run_id=run_id,
+                    status=status,
+                    error=error,
+                )
+            )
+            sys.exit(0)
+        print(
+            t(
+                "cli.run_persisted_after_error",
+                project=project,
+                loop=loop,
+                run_id=run_id,
+                status=status,
+                error=error,
+            )
+        )
+        sys.exit(1 if status in FAILED_RUN_STATUSES else 0)
+    print(t("cli.error", error=error))
+    sys.exit(1)
+
+
+def _enqueue_dispatcher_run(args, vars: dict) -> NoReturn:
+    """Dispatcher mode (ADR 0102): the CLI only enqueues; `fabrikant dispatch` claims and executes."""
+    run_id = f"{config.now_id()}-{args.loop}"
+    try:
+        start_priority_run(
+            args.project,
+            args.loop,
+            "cli",
+            run_id=run_id,
+            note=args.note or "",
+            initial_vars=vars or None,
+            actor=_cli_actor(),
+        )
+    except (EnqueueError, RunStoreError) as e:
+        # The documented failures of the enqueue path (worker start, store write); anything
+        # else is a programming error and must surface as a traceback, not a CLI error.
+        _report_enqueue_error(args.project, args.loop, run_id, e)
+    print(t("cli.run_queued", project=args.project, loop=args.loop, run_id=run_id))
+    sys.exit(0)
+
+
 def cmd_run(args):
     vars = {}
     for kv in args.var:
@@ -294,6 +354,11 @@ def cmd_run(args):
     if blocked:
         print(t("cli.error", error=blocked))
         sys.exit(1)
+    if config.execution_is_dispatcher():
+        # Dispatcher mode (ADR 0102): like every other start path the CLI only enqueues — the
+        # dispatcher claims the record and executes it (the run-slot claim happens there, not here).
+        # Executing in this process would bypass the dispatcher and run without its sandbox env.
+        _enqueue_dispatcher_run(args, vars)
     claim = claim_run(args.project, args.loop, vars or None)
     if claim is None:
         print(t("cli.run_limit", project=args.project, loop=args.loop))

@@ -97,7 +97,7 @@ import re
 import time
 from dataclasses import dataclass
 
-from .. import pushtarget
+from .. import cancellation, pushtarget
 from ..apicommit import push_branch
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
@@ -632,16 +632,18 @@ def _resolve_pr_number(ctx: dict, step: dict, repo: str, provider: Provider) -> 
     raise ValueError(t("steps.pr_review.pr_review_pr_number_cannot", raw=raw, branch=branch))
 
 
-def _wait_for_head(provider: Provider, repo: str, pr_number: int, sha: str) -> bool:
-    """Polls the PR until the host reports ``sha`` as head. False = timeout."""
+def _wait_for_head(provider: Provider, repo: str, pr_number: int, sha: str, ctx: dict | None = None) -> bool:
+    """Polls the PR until the host reports ``sha`` as head. False = timeout; cancel-aware (ADR 0098)."""
     deadline = time.monotonic() + _HEAD_SYNC_TIMEOUT_S
+    project = str(ctx.get("project") or "") if ctx else ""
+    run_id = str(ctx.get("run_id") or "") if ctx else ""
     while True:
         pr = provider.get_pr(repo, pr_number)
         if pr.head_sha == sha:
             return True
         if time.monotonic() >= deadline:
             return False
-        time.sleep(_HEAD_SYNC_INTERVAL_S)
+        cancellation.wait(_HEAD_SYNC_INTERVAL_S, project=project or None, run_id=run_id or None, deadline=deadline)
 
 
 def _review_base_template(step: dict, ctx: dict, emit) -> str:
@@ -807,7 +809,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     previous: list[dict] = []  # findings of the previous round (convergence, ADR 0039)
 
     for round_i in range(max_rounds + 1):
-        if pushed_sha and not _wait_for_head(dev_provider, repo, pr_number, pushed_sha):
+        if pushed_sha and not _wait_for_head(dev_provider, repo, pr_number, pushed_sha, ctx):
             return failed(
                 t(
                     "steps.pr_review.pr_review_github_does_not",

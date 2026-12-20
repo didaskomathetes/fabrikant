@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 from . import config, httpsafe, netretry
-from .failures import GitError, SetupError
+from .failures import GitError, GitPermissionRefused, SetupError, git_permission_refusal
 from .filelock import locked
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -263,11 +263,20 @@ def _git_remote(repo_root: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -
     token = _gh_token_safe()
     token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
     if token_env is None:
-        raise GitError(f"git {verb} failed: {_redact(p.stderr.strip())}", p.stderr)
+        raise _remote_git_error(verb, "", p)
     p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
     if p2.returncode not in ok_codes:
-        raise GitError(f"git {verb} (token) failed: {_redact(p2.stderr.strip())}", p2.stderr)
+        raise _remote_git_error(verb, " (token)", p2)
     return p2
+
+
+def _remote_git_error(verb: str, suffix: str, p: subprocess.CompletedProcess[str]) -> GitError:
+    """Failed remote git command as :class:`GitError`; a missing-permission push refusal names the path and permission."""
+    if p.stderr and (refusal := git_permission_refusal(p.stderr)):
+        path, permission = refusal
+        msg = t("pushpolicy.missing_permission", permission=permission, path=path)
+        return GitPermissionRefused(msg, p.stderr)
+    return GitError(f"git {verb}{suffix} failed: {_redact(p.stderr.strip())}", p.stderr)
 
 
 def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
@@ -336,6 +345,38 @@ def repo_toplevel(path: Path) -> Path | None:
     """Top of the checkout (repo or worktree) containing ``path`` (e.g. above a ``repo.subpath``); None outside git."""
     top = _git_out(path, "rev-parse", "--show-toplevel") if path.is_dir() else None
     return Path(top) if top else None
+
+
+def _branch_at_top(top: Path) -> str:
+    ref = _git_out(top, "symbolic-ref", "--quiet", "HEAD")
+    if not ref or not ref.startswith("refs/heads/"):
+        return ""
+    return ref.removeprefix("refs/heads/")
+
+
+def worktree_branch(workdir: Path) -> str:
+    """The local branch ``workdir`` has checked out (``""`` if detached or not a git checkout)."""
+    top = repo_toplevel(workdir)
+    return _branch_at_top(top) if top is not None else ""
+
+
+def release_worktree_branch(workdir: Path, *, branch: str | None = None) -> str:
+    """Release the local branch a run worktree holds: detach HEAD at the same commit (working tree unchanged).
+
+    A branch can be checked out in one worktree only. A paused run keeps its worktree, so detaching on pause frees
+    the branch for another run; the saved pause workspace records the branch for the resume to re-attach (issue #709).
+    ``branch`` may carry an already-read branch name to avoid reading HEAD twice. Returns the released branch name
+    (``""`` if ``workdir`` is not a git checkout or already detached)."""
+    top = repo_toplevel(workdir)
+    if top is None:
+        return ""
+    if branch is None:
+        branch = _branch_at_top(top)
+    if not branch:
+        return ""
+    with repo_lock(top):  # shared repo: not parallel to worktree add/fetch (issue #460)
+        _git_local(top, "checkout", "--quiet", "--detach")
+    return branch
 
 
 def drop_merged_branch(repo_root: Path, branch: str) -> None:
@@ -430,7 +471,7 @@ def lease_lock(wt: Path) -> contextlib.AbstractContextManager[None]:
     Makes "check lease → claim (remove lease)" atomic with respect to creating/renewing a
     lease. The removal of the worktree itself runs outside (under `repo_lock`) so
     this lock is never held across the `repo_lock` acquisition (ADR 0028).
-    Host-local (flock); multiple hosts/instances: #280. Not reentrant."""
+    Host-local (flock); multiple hosts/instances: issue #86, design in ADR 0084. Not reentrant."""
     return locked(wt.parent)
 
 
@@ -537,6 +578,42 @@ class LeaseHeldError(RuntimeError):
     """`HeartbeatLease.start(exclusive=True)`: another live process already holds the lease."""
 
 
+# In-process registries of active `HeartbeatLease` tokens per anchor path, so a resume can wait for a pausing
+# run to finish releasing its worktree branch before it restores and re-attaches the same worktree (#709).
+_active_leases: dict[str, set[str]] = {}
+_active_leases_cond = threading.Condition()
+
+
+def _lease_key(wt: Path) -> str:
+    return str(Path(wt).absolute())
+
+
+def _register_active_lease(wt: Path, token: str) -> None:
+    with _active_leases_cond:
+        _active_leases.setdefault(_lease_key(wt), set()).add(token)
+
+
+def _unregister_active_lease(wt: Path, token: str) -> None:
+    key = _lease_key(wt)
+    with _active_leases_cond:
+        tokens = _active_leases.get(key)
+        if tokens is not None:
+            tokens.discard(token)
+            if not tokens:
+                _active_leases.pop(key, None)
+        _active_leases_cond.notify_all()
+
+
+def wait_for_lease_release(wt: Path, timeout: float | None = None) -> bool:
+    """Wait until no `HeartbeatLease` in this process holds ``wt`` (``timeout`` None: no limit).
+
+    A pause writes ``needs_approval`` before it releases the branch and the worktree lease; a resume in the same
+    process must wait for that transition instead of racing its branch release (#709)."""
+    key = _lease_key(wt)
+    with _active_leases_cond:
+        return _active_leases_cond.wait_for(lambda: not _active_leases.get(key), timeout)
+
+
 class HeartbeatLease:
     """Holds a lease file next to ``anchor`` via heartbeat thread until `release()` (ADR 0028).
 
@@ -560,7 +637,12 @@ class HeartbeatLease:
             if exclusive and lease_held_by_other(self._wt):
                 raise LeaseHeldError(t("gitops.lease_held_by_other", path=lease_path(self._wt)))
             write_lease(self._wt, self._token)
-        self._thread.start()
+        _register_active_lease(self._wt, self._token)
+        try:
+            self._thread.start()
+        except BaseException:
+            _unregister_active_lease(self._wt, self._token)
+            raise
 
     def _renew(self) -> bool:
         """Renews the lease as long as it belongs to us; False if it was removed or taken over.
@@ -588,8 +670,11 @@ class HeartbeatLease:
             # Wait in case a file-system access is still running; otherwise
             # the heartbeat could write the lease again after removal.
             self._thread.join()
-        with lease_lock(self._wt):
-            release_lease(self._wt, self._token)
+        try:
+            with lease_lock(self._wt):
+                release_lease(self._wt, self._token)
+        finally:
+            _unregister_active_lease(self._wt, self._token)
 
 
 # Name of the worktree use (ADR 0028); same class as the run-liveness lease.

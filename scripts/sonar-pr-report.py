@@ -19,19 +19,19 @@ plugin) succeeded: the scan uploads under the main project key tagged with
   pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
   metrics table and findings).
-- The PR's open findings on the changed lines of analysed files (`api/issues/search` +
-  `pullRequest`): total, per severity, the most severe findings, and the most affected
-  areas — each area lists its findings at `file:line` (truncated at `MAX_LISTED_PER_AREA`) —
-  so the builder knows the severity and location of every shown finding — plus a deep link
-  into SonarQube. Findings outside the PR's diff are deliberately NOT reported (the
-  project's backlog belongs to the sonar-main loop, not to a PR report).
+- The PR's open findings (`api/issues/search` + `pullRequest`): every open issue of the
+  PR analysis, including issues on lines outside the diff (e.g. function-level rules that
+  report on the `def` line); issues on changed lines are marked. Total, per severity, the
+  most severe findings, and the most affected areas — each area lists its findings at
+  `file:line` (truncated at `MAX_LISTED_PER_AREA`) — plus a deep link into SonarQube.
 - Analyzers on the changed lines: `ruff format` (live) plus
   `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Only
   analyzers that ran and apply to the changed files are named, each with its finding count.
   Sonar discards the external findings for files it does not index (scripts/, Dockerfiles,
   workflows) — the report keeps them, because the builder needs them.
 - PR metrics (`api/measures/component` + `pullRequest`) without coverage rows when coverage
-  was not measured.
+  was not measured; if the analysis returns none of the expected metrics (or the call fails),
+  the report says so explicitly instead of omitting the table.
 - Coverage of the changed lines via `diff-cover` (JSON report), only when measured.
 
 Output: Markdown to stdout, last line `<!-- fabrikant-quality sha=<head> -->`.
@@ -62,7 +62,7 @@ import tempfile
 import tomllib
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling module, also when loaded by path (tests)
@@ -91,6 +91,8 @@ MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under
 # Shown instead of coverage rows when the PR scan measured no coverage (--no-coverage or no report).
 COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
 GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
+# Shown instead of the metrics table when the PR analysis returned none of the expected metrics.
+NO_MEASURES = "PR analysis computed no measures — the scan could not scope findings to the diff"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -169,7 +171,11 @@ def in_sonar_sources(path: str, sources: tuple[str, ...]) -> bool:
 # ---------------------------------------------------------------- Model
 @dataclass(frozen=True)
 class Issue:
-    """Sonar issue on a changed line (path relative to the repo root)."""
+    """Sonar issue of the PR analysis (path relative to the repo root).
+
+    `on_changed_line` marks issues on a changed line of the PR diff; issues outside the
+    diff (function-level rules reporting on a `def` line) are still part of the PR analysis
+    and stay in the report."""
 
     path: str
     line: int
@@ -177,6 +183,7 @@ class Issue:
     type: str
     rule: str
     message: str
+    on_changed_line: bool = False
 
     def sort_key(self) -> tuple:
         rank = SEVERITY_ORDER.index(self.severity) if self.severity in SEVERITY_ORDER else len(SEVERITY_ORDER)
@@ -220,6 +227,7 @@ class FindingsSummary:
     more_areas: int = 0  # areas beyond `areas`
     listed: list[Issue] = field(default_factory=list)  # most severe first (capped)
     omitted: int = 0  # findings beyond `listed`
+    on_changed_lines: int = 0  # findings whose line is a changed line of the PR diff
 
 
 @dataclass(frozen=True)
@@ -312,7 +320,6 @@ class QualityReport:
         return lines
 
     def _render_metrics(self) -> list[str]:
-        lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
         rows = []
         for metric in METRICS:
             if metric not in self.measures:
@@ -320,7 +327,10 @@ class QualityReport:
             if metric in COVERAGE_METRICS and not self.coverage_measured:
                 continue
             rows.append((METRIC_LABELS.get(metric, metric), self.measures[metric]))
-        lines += [f"| {label} | {value} |" for label, value in rows] or ["| – | – |"]
+        if not rows:
+            return ["", f"- {NO_MEASURES}"]
+        lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
+        lines += [f"| {label} | {value} |" for label, value in rows]
         return lines
 
     def _render_analyzers(self) -> list[str]:
@@ -337,53 +347,66 @@ class QualityReport:
             lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
         return lines
 
+    def _render_coverage(self) -> list[str]:
+        if not self.coverage_measured:
+            return [f"- Coverage: {COVERAGE_NOT_MEASURED}"]
+        cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
+        lines = [f"- Coverage of changed lines: **{cov}**"]
+        lines.append(
+            "- Coverage covers Python and UI JavaScript."
+            if self.javascript_coverage
+            else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
+        )
+        for path, nums in sorted(self.uncovered.items()):
+            lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
+        return lines
+
+    def _render_finding_areas(self, found: FindingsSummary) -> list[str]:
+        if not found.areas:
+            return []
+        lines = ["- Areas with the most findings:"]
+        for area in found.areas:
+            rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
+            lines.append(f"  - `{area.path}`: {area.count}{rule}:")
+            for issue in area.findings[:MAX_LISTED_PER_AREA]:
+                lines.append(issue.list_item("    "))
+            extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
+            if extra:
+                lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
+        if found.more_areas:
+            lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
+        return lines
+
+    def _render_findings(self) -> list[str]:
+        found = self.findings
+        if found is None:
+            return []
+        # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
+        link = f" — [issues browser]({found.url})" if found.url else ""
+        changed = f" ({found.on_changed_lines} on changed lines)" if found.on_changed_lines else ""
+        lines = ["", f"### SonarQube findings (PR #{self.pr})", ""]
+        lines.append(f"- Open issues in the PR analysis: **{found.total}**{changed}{link}")
+        if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
+            severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
+            lines.append(f"- By severity: {severity_line}")
+        lines += self._render_finding_areas(found)
+        if found.listed:
+            lines.append("- Most severe findings:")
+            for issue in found.listed:
+                lines.append(issue.list_item("  "))
+            if found.omitted:
+                lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+        return lines
+
     def render(self) -> str:
         lines = [f"## Quality report PR #{self.pr} (`{self.sha[:7]}`, SonarQube + diff-cover, advisory)", ""]
         lines += self._render_gate()
-        if self.coverage_measured:
-            cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
-            lines.append(f"- Coverage of changed lines: **{cov}**")
-            lines.append(
-                "- Coverage covers Python and UI JavaScript."
-                if self.javascript_coverage
-                else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
-            )
-            for path, nums in sorted(self.uncovered.items()):
-                lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
-        else:
-            lines.append(f"- Coverage: {COVERAGE_NOT_MEASURED}")
-        changed_lines = self._render_changed_files()
-        lines += changed_lines
+        lines += self._render_coverage()
+        lines += self._render_changed_files()
         no_analysed = bool(self.changed_files) and all(not f.analysed for f in self.changed_files)
         if not no_analysed:
             lines += self._render_metrics()
-            if self.findings is not None:
-                found = self.findings
-                lines += ["", f"### SonarQube findings (PR #{self.pr}, changed lines)", ""]
-                # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
-                link = f" — [issues browser]({found.url})" if found.url else ""
-                lines.append(f"- Open issues on the diff (changed lines of analysed files): **{found.total}**{link}")
-                severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
-                if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
-                    lines.append(f"- By severity: {severity_line}")
-                if found.areas:
-                    lines.append("- Areas with the most findings:")
-                    for area in found.areas:
-                        rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
-                        lines.append(f"  - `{area.path}`: {area.count}{rule}:")
-                        for issue in area.findings[:MAX_LISTED_PER_AREA]:
-                            lines.append(issue.list_item("    "))
-                        extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
-                        if extra:
-                            lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
-                    if found.more_areas:
-                        lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
-                if found.listed:
-                    lines.append("- Most severe findings:")
-                    for issue in found.listed:
-                        lines.append(issue.list_item("  "))
-                    if found.omitted:
-                        lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+            lines += self._render_findings()
         lines += self._render_analyzers()
         lines += ["", f"{MARKER_PREFIX} sha={self.sha} -->"]
         return "\n".join(lines)
@@ -420,11 +443,18 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
     """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
-    PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values."""
+    PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values.
+    Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
     params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
-    data = sonar_get(host, token, "/api/measures/component", params)
+    try:
+        data = sonar_get(host, token, "/api/measures/component", params)
+    except (OSError, ValueError):
+        return {}
+    component = data.get("component") if isinstance(data, dict) else None
+    if not isinstance(component, dict):
+        return {}
     measures: dict[str, str] = {}
-    for measure in (data.get("component") or {}).get("measures") or []:
+    for measure in component.get("measures") or []:
         # PR-scoped report: the period value is the PR's one — prefer it when both are present
         # (the component value can carry the project-wide number).
         period = measure.get("period")
@@ -480,6 +510,7 @@ def summarize_findings(issues: list[Issue], url: str) -> FindingsSummary:
         more_areas=max(0, len(areas) - MAX_LISTED_AREAS),
         listed=issues[:MAX_LISTED_FINDINGS],
         omitted=max(0, len(issues) - MAX_LISTED_FINDINGS),
+        on_changed_lines=sum(1 for issue in issues if issue.on_changed_line),
     )
 
 
@@ -502,9 +533,17 @@ def _issue_of(item: dict, key: str, prefix: str) -> Issue | None:
 
 
 def issues_on_changed_lines(raw: list[dict], key: str, prefix: str, changed: dict[str, set[int]]) -> list[Issue]:
-    """Sonar issues → only those on changed lines, stably sorted."""
-    found = [issue for issue in (_issue_of(item, key, prefix) for item in raw) if issue is not None]
-    return sorted((issue for issue in found if issue.line in changed.get(issue.path, set())), key=Issue.sort_key)
+    """Sonar PR-analysis issues → every locatable issue, stably sorted.
+
+    Issues on a changed line are marked with `on_changed_line`; none are dropped because
+    Sonar's PR analysis already scopes the response to the PR's new code (a function-level
+    rule may report on a `def` line outside the diff hunks)."""
+    found = []
+    for item in raw:
+        issue = _issue_of(item, key, prefix)
+        if issue is not None:
+            found.append(replace(issue, on_changed_line=issue.line in changed.get(issue.path, set())))
+    return sorted(found, key=Issue.sort_key)
 
 
 def finding_areas(findings: list[Issue]) -> list[FindingArea]:

@@ -1,4 +1,4 @@
-{{- if .Values.dispatcher.enabled }}
+{{- if (.Values.dispatcher).enabled }}
 {{- /* The dispatcher (ADR 0102): claims queued run records from the store and starts them. It serves no
 HTTP and opens no port; its NetworkPolicy denies all ingress. Its RBAC (the Job launcher's, #653) is a
 namespace Role of its own in dispatcher-rbac.yaml. */ -}}
@@ -25,10 +25,38 @@ release namespace, where the dispatcher's Role lives — whatever the step names
 {{- /* The run Jobs run `fabrikant run-job`: the chart's own image, unless the operator names another. */ -}}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_IMAGE" (include "fabrikant.image" .) }}
 {{- end }}
+{{- $secretRefs := list }}
 {{- if $dbSecret }}
-{{- $dbRef := dict "name" "FABRIKANT_DB_URL" "secret" $dbSecret "key" (include "fabrikant.dbUrlKey" .) }}
-{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" (list $dbRef | toJson) }}
+{{- $secretRefs = concat $secretRefs (list (dict "name" "FABRIKANT_DB_URL" "secret" $dbSecret "key" (include "fabrikant.dbUrlKey" .))) }}
 {{- end }}
+{{- /* The keys of `existingSecret` the run Job pods also carry (`dispatcher.runJobSecretKeys`): the run
+executes agent steps that resolve their LLM connections from the store (their secrets are
+Fernet-encrypted with `FABRIKANT_SECRET_KEY`) and host steps that resolve the GitHub tokens from the
+env file `FABRIKANT_ENV_FILE` names. Each listed key becomes a secretKeyRef of the pod spec under its
+own name (never a value, never an RBAC Secret rule — the same contract as the database URL above).
+Without an `existingSecret` there is nothing to reference: the keys would be silently dropped and the
+run Job pods would fail at run time, so the render fails instead. */ -}}
+{{- if and (not $.Values.existingSecret) (($.Values.dispatcher).runJobSecretKeys) }}
+{{- fail "dispatcher.runJobSecretKeys requires existingSecret" }}
+{{- end }}
+{{- if $.Values.existingSecret }}
+{{- range $key := ((($.Values.dispatcher).runJobSecretKeys) | default list) }}
+{{- $secretRefs = concat $secretRefs (list (dict "name" $key "secret" $.Values.existingSecret "key" $key)) }}
+{{- end }}
+{{- end }}
+{{- if $secretRefs }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" ($secretRefs | toJson) }}
+{{- end }}
+{{- /* The Secret the dispatcher references for the variables named by FABRIKANT_AGENT_ENV_EXTRA:
+the run Job pods then carry those extras as secretKeyRefs without an operator-maintained key list. */ -}}
+{{- with $.Values.existingSecret }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_NAME" . }}
+{{- end }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_VOLUME" (dict
+  "claim" (include "fabrikant.claimName" .)
+  "mountPath" .Values.persistence.mountPath | toJson) }}
+{{- /* The run Job pods also need the data volume: the run's specs, clones and bare origin live there. */ -}}
+{{- $runJobEnv := list (dict "name" "FABRIKANT_HOME" "value" .Values.persistence.mountPath) }}
 {{- $external := and (not .Values.postgresql.enabled) $dbSecret }}
 {{- if $external }}
 {{- $caCert := ternary "/etc/fabrikant/db-ca/ca.crt" "system" (not (empty .Values.database.tls.caSecret)) }}
@@ -36,23 +64,23 @@ release namespace, where the dispatcher's Role lives — whatever the step names
 {{- $_ := set $managed "PGSSLROOTCERT" $caCert }}
 {{- /* The run Job pods reach the same external database: they verify its certificate the same way
 (FABRIKANT_K8S_RUN_JOB_ENV), with the CA Secret mounted into the pod when there is one. */ -}}
-{{- $runJobEnv := list
+{{- $runJobEnv = concat $runJobEnv (list
   (dict "name" "PGSSLMODE" "value" "verify-full")
-  (dict "name" "PGSSLROOTCERT" "value" $caCert) }}
-{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
+  (dict "name" "PGSSLROOTCERT" "value" $caCert)) }}
 {{- with .Values.database.tls.caSecret }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_CA" (dict "secret" . "key" $.Values.database.tls.caKey | toJson) }}
 {{- end }}
 {{- end }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
 {{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) }}
-{{- if .Values.dispatcher.serviceAccount.create }}
+{{- if ne (((.Values.dispatcher).serviceAccount).create) false }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "fabrikant.dispatcherServiceAccountName" . }}
   labels:
     {{- include "fabrikant.labels" . | nindent 4 }}
-  {{- with .Values.dispatcher.serviceAccount.annotations }}
+  {{- with ((.Values.dispatcher).serviceAccount).annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -61,14 +89,14 @@ metadata:
 {{- /* The run Job's identity (#653): the run Job pods create the execution pods in the step namespace —
 the fabrikant-steps chart binds this account there via `executor.serviceAccounts` (nothing else, no RBAC
 of its own in this namespace). The token stays mounted: the pods need it for that. */ -}}
-{{- if .Values.dispatcher.runJobServiceAccount.create }}
+{{- if ne (((.Values.dispatcher).runJobServiceAccount).create) false }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "fabrikant.runJobServiceAccountName" . }}
   labels:
     {{- include "fabrikant.labels" . | nindent 4 }}
-  {{- with .Values.dispatcher.runJobServiceAccount.annotations }}
+  {{- with ((.Values.dispatcher).runJobServiceAccount).annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

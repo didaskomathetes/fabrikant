@@ -14,7 +14,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | Value | Type | Default | Constraints | Description |
 |---|---|---|---|---|
 | *(root)* | object |  | type `"object"`; $schema `"https://json-schema.org/draft-07/schema#"` | — |
-| `image` | object |  | type `"object"` | — |
+| `image` | object |  | type `"object"` | Ship the running fabrikant version and its packaged helper scripts (`fabrikant/scripts/`): `scripts/...` references to shipped helpers use this image's copy, so upgrades apply without copying files into spec dirs (ADR 0107). |
 | `auth` | object |  | type `"object"` | — |
 | `postgresql` | object |  | type `"object"` | The run store's database (Kubernetes execution ADR (0075), decision 10). By default the chart deploys one PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra. |
 | `postgresql.persistence` | object |  | — | — |
@@ -34,12 +34,12 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `service` | object |  | — | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
-| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. |
+| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. Spec directories under it may keep deployment-owned helper scripts; a same-named copy of a shipped helper is superseded by the image's packaged copy and reported as drift by `fabrikant validate` when it differs; the repository compatibility shim that only runs the packaged copy is treated as up to date (ADR 0107). |
 | `tmp` | object |  | — | Writable /tmp; the root filesystem is read-only. |
 | `resources` | object |  | — | Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps): size the limits for your loops, not just for the server. |
 | `resources.requests` | object |  | — | — |
 | `resources.limits` | object |  | — | — |
-| `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | type `"string"`; min length `1` | — |
+| `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | type `"string"`; min length `1` | Ship the running fabrikant version and its packaged helper scripts (`fabrikant/scripts/`): `scripts/...` references to shipped helpers use this image's copy, so upgrades apply without copying files into spec dirs (ADR 0107). |
 | `image.tag` | string | `""` | type `"string"` | Empty: the chart's appVersion. |
 | `image.digest` | string | `""` | type `"string"`; pattern `^(sha256:[a-f0-9]{64})?$` | `sha256:...`; wins over `tag`. |
 | `image.pullPolicy` | string | `"IfNotPresent"` | one of `"Always"`, `"IfNotPresent"`, `"Never"` | Kubernetes image pull policy of the server container. |
@@ -84,6 +84,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `dispatcher.runJobServiceAccount.create` | boolean | `true` | type `"boolean"` | Create the ServiceAccount; `false` uses an existing one named by `name`. |
 | `dispatcher.runJobServiceAccount.name` | string | `""` | type `"string"` | Empty: the release's full name plus `-run-job`. |
 | `dispatcher.runJobServiceAccount.annotations` | object | `{}` | type `"object"` | Annotations of the ServiceAccount (e.g. a cloud IAM role). |
+| `dispatcher.runJobSecretKeys` | list | `[]` | type `"array"`; items `{"minLength": 1, "not": {"const": "FABRIKANT_DB_URL"}, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "type": "string"}`; uniqueItems `true` | The chart also names `existingSecret` in FABRIKANT_K8S_RUN_JOB_SECRET_NAME: the dispatcher then forwards the variables named by FABRIKANT_AGENT_ENV_EXTRA (and the list itself) to the run Job pods as secretKeyRefs without listing them here. `runJobSecretKeys` remains for fixed extras the deployment needs. Key names of `existingSecret` the run Job pods also carry (as secretKeyRefs, env name = key name). The runs execute agent steps that resolve their LLM connections from the store — those secrets are Fernet-encrypted with `FABRIKANT_SECRET_KEY` — and host steps (merge, push) resolve the GitHub tokens from the env file `FABRIKANT_ENV_FILE` names; the reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`. A dispatcher deployment that runs these steps names the keys it needs, e.g. ["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE", "FABRIKANT_REVIEWER_LOGIN"]. Empty: the run Job pods carry only the database URL. The keys must exist in `existingSecret` (Helm cannot check the Secret's contents; a missing key leaves the run Job pod in CreateContainerConfigError). Trust note: the run Job pods are the runs' own orchestrators — listing `FABRIKANT_SECRET_KEY` lets them decrypt every connection secret in the store (the same key the dispatcher/server carry), which is what the agent steps need to resolve their connection. |
 | `chatMcp.enabled` | boolean | `false` | type `"boolean"` | Open the listener, its Service and the NetworkPolicy that lets only the chat proxy reach it. |
 | `chatMcp.port` | integer | `8766` | type `"integer"`; min `1`; max `65535` | Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service. |
 | `chatMcp.chatProxyPodSelector.fabrikant\.dev/component` | string | `"chat-egress-proxy"` | — | The step namespace's chat proxy pods, the only peers of the listener. |

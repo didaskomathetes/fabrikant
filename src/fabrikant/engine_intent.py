@@ -37,9 +37,27 @@ def _issue_link(spec: dict, trigger: str) -> str:
 
 def _pr_link(spec: dict, trigger: str, run_ctx: dict | None) -> str:
     """Link to the run's PR: `pr_url` from the run variables (on_pr scheduler,
-    pr step), otherwise from the on_pr trigger + spec repo (older runs without `pr_url`)."""
-    url = str((run_ctx or {}).get("pr_url") or "")
-    return url or _trigger_link(spec, trigger, "pr", "pull")
+    pr step), otherwise from the on_pr trigger + spec repo (older runs without `pr_url`),
+    else from a `pr_number` variable + the project repo (manual run on a PR)."""
+    ctx = run_ctx or {}
+    url = str(ctx.get("pr_url") or "")
+    if url:
+        return url
+    link = _trigger_link(spec, trigger, "pr", "pull")
+    if link:
+        return link
+    number = str(ctx.get("pr_number") or "").strip()
+    repo = spec.get("github")
+    return f"https://github.com/{repo}/pull/{number}" if number.isdigit() and repo else ""
+
+
+_PR_URL_NUMBER_RE = re.compile(r"/(?:pull|merge_requests)/(\d+)(?:[/?#]|$)")
+
+
+def _pr_number_from_url(url: object) -> str:
+    """PR/MR number from a web URL (GitHub ``/pull/N`` or GitLab ``/-/merge_requests/N``); "" if none."""
+    match = _PR_URL_NUMBER_RE.search(str(url or ""))
+    return match.group(1) if match else ""
 
 
 def _format_permissions(perms: list[dict | str] | None) -> list[str]:
@@ -94,11 +112,12 @@ def _approval_context(
     run_ctx resolves {variables} in the 'what' text (e.g. {issue_number} → 42).
     The optional step field `approval_reason` (template, e.g. "{reasoning}" from
     a previous llm step) provides the domain rationale ('why')."""
+    ctx = run_ctx or {}
     pr = _pr_link(spec, trigger, run_ctx)
     head_sha = ""
-    if pr:
+    if pr or str(ctx.get("pr_number") or "").strip():
         # The reviewed head: a head the run updated itself (update-branch) replaces the trigger's.
-        head_sha = str((run_ctx or {}).get("pr_verified_head_sha") or (run_ctx or {}).get("pr_head_sha") or "")
+        head_sha = str(ctx.get("pr_verified_head_sha") or ctx.get("pr_head_sha") or "")
     req = ApprovalRequest(
         reason=reason,
         condition=condition,

@@ -61,6 +61,16 @@
         "runJobServiceAccount": {
           "type": "object",
           "properties": {"create": {"type": "boolean"}, "name": {"type": "string"}, "annotations": {"type": "object"}}
+        },
+        "runJobSecretKeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "not": {"const": "FABRIKANT_DB_URL"}
+          },
+          "uniqueItems": true
         }
       }
     },

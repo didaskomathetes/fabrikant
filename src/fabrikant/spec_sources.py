@@ -10,6 +10,7 @@ Order (first hit wins, name duplicates are reported by `fabrikant validate`):
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -89,15 +90,55 @@ def default_name(path: Path) -> str:
     return path.stem.removesuffix(".fabrikant")
 
 
+def _script_relative(path: Path) -> Path | None:
+    """Path under the packaged scripts directory for a safe relative ``scripts/...`` reference, else None."""
+    if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "scripts":
+        return None
+    rel = Path(*path.parts[1:])
+    return rel if rel.parts else None
+
+
+def shipped_script_path(rel: str | Path) -> Path | None:
+    """Packaged copy of a ``scripts/...`` path of the running fabrikant version, or None.
+
+    Searches :func:`fabrikant.config.shipped_scripts_dirs` in priority order (in a source checkout the
+    package's canonical ``pr-status.py`` wins over the repository shim). Only safe relative script paths
+    are looked up; missing or escaping paths return None."""
+    script = _script_relative(Path(rel))
+    if script is None:
+        return None
+    for directory in config.shipped_scripts_dirs():
+        candidate = directory / script
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def is_shipped_script(path: str | Path) -> bool:
+    """True if ``path`` is one of the packaged helper scripts of this version."""
+    resolved = Path(path).resolve()
+    return any(
+        resolved.is_relative_to(directory.resolve())
+        for directory in config.shipped_scripts_dirs()
+        if directory.is_dir()
+    )
+
+
 def resolve_relative(raw: str | Path, spec_path: str | Path | None) -> Path:
     """Resolve a relative path (e.g. `prompt_file`).
 
-    Order: relative to the spec, `FABRIKANT_HOME`, `FABRIKANT_DATA`, then the assets bundled in the package
-    (`prompts/relay/…`). Absolute paths stay unchanged. If no candidate exists, the
-    FABRIKANT_HOME path is returned (error message as before)."""
+    A ``scripts/...`` reference that names a helper shipped with the running version resolves to its
+    packaged copy first, so upgrades take effect over an old same-named copy in the spec directory;
+    the spec directory stays authoritative for deployment-added script names (drift is reported by
+    :func:`script_drift_warnings`). Other paths and unresolved script names: relative to the spec,
+    `FABRIKANT_HOME`, `FABRIKANT_DATA`, then the assets bundled in the package (`prompts/relay/…`).
+    Absolute paths stay unchanged. If no candidate exists, the FABRIKANT_HOME path is returned
+    (error message as before)."""
     p = Path(raw)
     if p.is_absolute():
         return p
+    if (shipped := shipped_script_path(p)) is not None:
+        return shipped
     candidates = [config.FABRIKANT_HOME / p, config.DATA_DIR / p, config.PACKAGE_DIR / p]
     if spec_path:
         candidates.insert(0, Path(spec_path).parent / p)
@@ -135,6 +176,167 @@ def _content_differs(first: Path, second: Path) -> bool:
         return first.read_bytes() != second.read_bytes()
     except OSError:
         return False
+
+
+_SHIM_MARKER = "Compatibility shim: the helper lives in the package"
+_SHIM_RUNNER = 'runpy.run_path(str(PACKAGED_SCRIPT), run_name="__main__")'
+_SHIM_IMPORT_MODULES = frozenset({"os", "runpy", "sys"})
+_SHIM_ASSIGNMENTS = frozenset({"CHECKOUT", "PACKAGED_SCRIPT", "MIN_PYTHON", "EX_CONFIG"})
+_SHIM_FUNCTIONS = frozenset({"checkout_python", "main"})
+_MAIN_GUARD_DUMP = ast.dump(ast.parse('if __name__ == "__main__":\n    main(sys.argv[1:])\n').body[0])
+_RUNNER_DUMP = ast.dump(ast.parse(_SHIM_RUNNER, mode="eval").body)
+
+
+def _shim_locator(rel: str) -> str:
+    """The ``PACKAGED_SCRIPT`` assignment a repository compatibility shim has for packaged path ``rel``."""
+    target = " / ".join(f'"{part}"' for part in Path(rel).parts)
+    return f'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / {target}'
+
+
+def _is_shim_shape(tree: ast.Module) -> bool:
+    """True if the module's top level is only the compatibility shim's own code, no appended extras."""
+    seen_assignments: set[str] = set()
+    seen_functions: set[str] = set()
+    seen_main_guard = False
+    for index, stmt in enumerate(tree.body):
+        if (
+            index == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if isinstance(stmt, ast.Import):
+            if not all(alias.name in _SHIM_IMPORT_MODULES and alias.asname is None for alias in stmt.names):
+                return False
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            names = [(alias.name, alias.asname) for alias in stmt.names]
+            if stmt.level != 0 or stmt.module != "pathlib" or names != [("Path", None)]:
+                return False
+            continue
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                return False
+            name = stmt.targets[0].id
+            if name not in _SHIM_ASSIGNMENTS or name in seen_assignments:
+                return False
+            seen_assignments.add(name)
+            continue
+        if isinstance(stmt, ast.FunctionDef):
+            if stmt.name not in _SHIM_FUNCTIONS or stmt.name in seen_functions or stmt.decorator_list:
+                return False
+            seen_functions.add(stmt.name)
+            continue
+        if isinstance(stmt, ast.If):
+            if seen_main_guard or ast.dump(stmt) != _MAIN_GUARD_DUMP:
+                return False
+            seen_main_guard = True
+            continue
+        if isinstance(stmt, ast.Expr) and ast.dump(stmt.value) == _RUNNER_DUMP:
+            continue
+        return False
+    return True
+
+
+def _is_packaged_shim(local: Path, rel: str) -> bool:
+    """True if ``local`` is the repository's compatibility shim that runs packaged ``rel``.
+
+    Parses the module and checks the effective ``PACKAGED_SCRIPT`` assignment and runpy call
+    rather than matching substrings (a commented-out old locator or appended code does not
+    qualify). A real local copy that differs from both the packaged script and the shim stays
+    reported."""
+    try:
+        source = local.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return False
+    if _SHIM_MARKER not in (ast.get_docstring(tree) or ""):
+        return False
+    if not _is_shim_shape(tree):
+        return False
+    expected_value = ast.parse(_shim_locator(rel)).body[0]
+    assert isinstance(expected_value, ast.Assign)
+    assignments = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "PACKAGED_SCRIPT" for target in stmt.targets)
+    ]
+    if len(assignments) != 1 or ast.dump(assignments[0].value) != ast.dump(expected_value.value):
+        return False
+    stores = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "PACKAGED_SCRIPT"
+    ]
+    if len(stores) != 1:
+        return False
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.dump(node) == _RUNNER_DUMP]
+    return len(calls) == 1
+
+
+def _packaged_scripts() -> dict[str, Path]:
+    """Relative paths (``scripts/<name>``) of the packaged helpers → their source file, packaged copies winning."""
+    packaged: dict[str, Path] = {}
+    for directory in config.shipped_scripts_dirs():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.suffix == ".pyc" or "__pycache__" in path.parts:
+                continue
+            packaged.setdefault(path.relative_to(directory).as_posix(), path)
+    return packaged
+
+
+_warned_tool_script_drift: set[str] = set()
+
+
+def script_drift_warnings(spec_path: str | Path) -> list[str]:
+    """Warnings for local helper scripts that differ from the packaged copy of this version.
+
+    Checks the spec directory's ``scripts/`` plus the installation's ``FABRIKANT_HOME/scripts`` and
+    ``FABRIKANT_DATA/scripts``, because a packaged helper wins over same-named files there too
+    (:func:`resolve_relative`). Installation-level copies are reported once per process. Only
+    same-named packaged scripts are compared: a deployment's own script (a name not shipped with
+    fabrikant) is intentional and never reported; shipped script directories themselves are skipped
+    (a source checkout's repository ``scripts/`` lives under ``FABRIKANT_HOME``). A local compatibility
+    shim that locates and runs the same packaged helper is treated as up to date, so a synced repository
+    ``scripts/`` does not warn permanently (ADR 0107). The warning names the local file and packaged
+    source so the operator can update or remove the stale copy. An unreadable file is not claimed to
+    differ."""
+    packaged_scripts = _packaged_scripts()
+    local_dirs = (
+        (Path(spec_path).parent / "scripts", False),
+        (config.FABRIKANT_HOME / "scripts", True),
+        (config.DATA_DIR / "scripts", True),
+    )
+    warnings: list[str] = []
+    seen_dirs: set[Path] = set()
+    seen_files: set[Path] = set()
+    for scripts_dir, once_per_process in local_dirs:
+        if not scripts_dir.is_dir():
+            continue
+        resolved_dir = scripts_dir.resolve()
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        for rel, packaged in sorted(packaged_scripts.items()):
+            local = scripts_dir / rel
+            if not local.is_file() or is_shipped_script(local):
+                continue
+            resolved = local.resolve()
+            if resolved in seen_files:
+                continue
+            if not _content_differs(packaged, local) or _is_packaged_shim(local, rel):
+                continue
+            if once_per_process:
+                if str(resolved) in _warned_tool_script_drift:
+                    continue
+                _warned_tool_script_drift.add(str(resolved))
+            seen_files.add(resolved)
+            warnings.append(t("spec_sources.script_drift_warning", script=local, packaged=packaged))
+    return warnings
 
 
 def resolve_script_references(

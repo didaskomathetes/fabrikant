@@ -31,8 +31,8 @@ tests, which collect JavaScript coverage of `src/fabrikant/web/*.js` (`coverage-
 
 `SONAR_REPORT_FILE=<path>` additionally writes the result (gate, metrics, open issues) as JSON, even when the gate
 is red. A sandboxed shell step running `scripts/sonar-scan.sh` lists its companions in `helpers:`
-(`scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`, `scripts/sonar-pr-report.py`,
-`scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
+(`scripts/lint.sh`, `scripts/sonar_probe.py`, `scripts/sonar_issues.py`, `scripts/sonar_report.py`,
+`scripts/sonar-pr-report.py`, `scripts/sonar-pr-cleanup.py`) so they are mounted next to the script.
 
 **Analyzer reports:** before the scan, `scripts/lint.sh --reports .fabrikant/sonar/lint` writes the findings of
 Ruff, Bandit (SAST) and Pyright; Sonar shows them as external issues (they count as new issues for the quality
@@ -42,6 +42,10 @@ rule IDs `<tool>:<rule>`, e.g. `pyright:reportOptionalMemberAccess`; it also con
 `--shellcheck`). `--skip-rule <tool>:<rule>` (repeatable) drops a rule whose findings the scan environment makes
 meaningless, e.g. `pyright:reportMissingImports` when a foreign project's `SONAR_LINT_CMD` runs pyright against a
 pinned interpreter without the project's packages; the ID needs the tool prefix.
+**Non-fabrikant projects:** the default analyzer stage runs `scripts/lint.sh --project` on the checkout. On a
+repo where the fabrikant linters are not available (no `uv` project with ruff/pyright/bandit) the run fails
+and the scan aborts with exit 78. A repo that has them is analyzed like fabrikant's own.
+Set `SONAR_LINT_CMD=` (empty) to skip the analyzer stage for such projects.
 Report findings don't fail the scan — the gate for that is plain `scripts/lint.sh` (CI, the `lint` step of
 develop/refactor). "New code" of a branch/PR is computed against the analysis of the target branch, which is why
 `sonar-scan` runs daily on `main`. For a PR the scanner computes the changed lines against the PR base; it would
@@ -95,10 +99,17 @@ with **Checks: Read & write**; without it the check run fails and the comment is
 `SONAR_SCANNER` (`{fabrikant_home}/.venv/bin/pysonar` if the project doesn't have pysonar as a dependency),
 `SONAR_SCANNER_ARGS` (`-Dsonar.…`, replaces `[tool.sonar]`), `SONAR_TEST_CMD` + `SONAR_COVERAGE_PATHS`,
 `SONAR_PUBLIC_URL` (base of the links in the PR report; unset = `SONAR_HOST_URL`, empty = no links),
-`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; without it, no
-import for foreign projects). The generic report merges pyright, shellcheck, hadolint and actionlint
-(`scripts/lint.sh --reports` → `scripts/sonar_issues.py`). A missing shellcheck, hadolint or actionlint is skipped
-with a warning and the other analyzers still report; `lint.sh --reports DIR --strict` makes it an error (exit 78).
+`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; the default runs
+the script's own `scripts/lint.sh --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR"` against the scanned
+project, also when that differs from the script's checkout; set it empty to skip the analyzer stage). The generic
+report merges pyright, shellcheck, hadolint and actionlint (`scripts/lint.sh --reports` → `scripts/sonar_issues.py`).
+A missing shellcheck, hadolint or actionlint is skipped with a warning and the other analyzers still report;
+`lint.sh --reports DIR --strict` makes it an error (exit 78). `scripts/lint.sh` lints its own checkout by default;
+`--project DIR` / `LINT_PROJECT_DIR` selects another project, with all lint paths and relative report dirs resolved
+against it. This is how a deployment gets analyzer findings into PR reports from the trusted spec-directory helper:
+the helper is mounted read-only, so pointing it at the writable PR checkout (via `--project`, or the default above
+when `SONAR_PROJECT_DIR` is the PR worktree) keeps every report and tool cache out of the helper directory and lets
+Sonar import ruff, bandit, pyright, shellcheck, hadolint and actionlint from PR scans.
 For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
 (`--all` = whole matrix, otherwise only packages affected by the diff) writes `D/coverage-<n>.xml`. If pytest dies
 from a signal (e.g. SIGSEGV), the entry is rerun once; if it still crashes and nothing is red, the script exits
@@ -116,13 +127,17 @@ If the project ships its own scan script (own `sonar-project.properties`, linter
 
 `bash scripts/sonar-scan.sh --pr <n> [--post] [--base main]` runs the **native PR analysis** (community branch
 plugin) of the current workdir (PR head): the scan uploads under the main project key with `sonar.pullrequest.*`,
-the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
-HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
+the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` stamped for the
+current worktree tree (`SONAR_COVERAGE_TREE`, or a stamp file via `SONAR_COVERAGE_STAMP`) is reused in any scan
+mode; a stale or absent stamp runs the tests (a producer step writes the stamp with `SONAR_COVERAGE_STAMP=<file> bash scripts/sonar-scan.sh --tree-hash`).
+Standalone PR scans without a stamp still reuse a `coverage.xml` newer than the HEAD commit. Instead of the gate, `scripts/sonar-pr-report.py`
+— resolved from the trusted fabrikant mount next to `sonar-scan.sh` (the running version, never the PR checkout; ADR 0107) —
 writes a deterministic Markdown report to stdout: the PR analysis's quality gate (passed, failed with its
 failed conditions, or not computed), per changed file whether SonarQube analysed it (`[tool.sonar] sources` and
-`test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), the PR's open
-findings **on the changed lines of analysed files** — total, per severity, the most affected areas with their
-findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
+`test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), every open
+finding of the PR analysis (including findings on lines outside the diff hunks, e.g. function-level rules on
+the `def` line; findings on changed lines are counted and listed with the others) — total, per severity, the
+most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
 is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS name no PR reader can open, while the API
 calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no links at all;
 (the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
@@ -139,12 +154,18 @@ conditions (if only they failed, the gate line says coverage was not measured by
 says "not run"; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
-comment. Logs go to stderr.
+comment. Logs go to stderr. A renderer or posting failure ends the scan non-zero with an explicit `NO report was posted` message (distinct from the
+successful `PR report posted` / `PR report generated` logs); the step summary never reads as a plain pass without that note.
 
 Where the scan cannot run next to the server (kubernetes: the review `extra_context` `cmd` executes in the server
 pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
 `gh` instead — the pod needs only `gh` + GitHub auth:
 `{name: quality, trusted: true, cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300", timeout: 360}`.
+This is the default `quality_report` context of the bundled `review-pr` template and the pattern for a
+deployment whose review step reads a quality comment posted by a separate quality step.
+`scripts/sonar-pr-quality.sh --pr <n>` wraps `sonar-scan.sh --pr <n> --post` for a quality step: the scan stays
+advisory, but on failure its last line says `quality: no report made …` with the scan's actual error (never an
+empty `quality: cause:`), and no report is posted for the head.
 `--wait` polls until the (external) scan posted the report for the PR's current head (`sha=` in the marker); a
 missing or outdated report is a note, not an error. Because the body is trusted context, only the comment of the
 posting account counts, never a foreign one quoting the marker: `--author <login>`, otherwise

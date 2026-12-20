@@ -386,7 +386,7 @@ loops:
         - *agents_md
         - {name: linked_issues, cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'}
         - {name: adr_index, file: docs/adr/README.md}
-        - {name: quality, cmd: "bash $PWD/scripts/sonar-scan.sh --pr {pr_number} --post", trusted: true, timeout: 1800}
+        - {name: quality, cmd: "bash $PWD/scripts/sonar-pr-quality.sh --pr {pr_number}", trusted: true, timeout: 1800}
     # Safeguard ADR numbers deterministically (ADR 0032): rename new ADRs whose number is
     # already taken on main (the new number also skips open PRs; their
     # collisions are caught by the merge-check gate), then verify. Before lint/test so the

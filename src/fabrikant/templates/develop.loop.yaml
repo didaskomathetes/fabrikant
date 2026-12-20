@@ -1,5 +1,7 @@
 # Loop template `develop` (dual-identity, ADR 0010): triggered issue → branch → agent →
 # lint/test → PR → LLM review → human gate (critical changes only) → merge.
+# `.github/workflows/` changes need an identity with GitHub's `workflows` permission (a
+# `protected_paths` decide rule + `push_identity`) or a human; otherwise `changes` fails early.
 # Usage (ADR 0047):  develop: {use: develop, with: {prompt_file: ..., lint_cmd: ..., ...}}
 # `params`: defaults; `null` = required (via `with:` or spec `vars:`). Unknown {name}
 # stay runtime variables of the engine. More steps: `insert: [{after: <step>, steps: [...]}]`.

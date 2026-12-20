@@ -21,6 +21,12 @@ then `fabrikant validate`.
 
 Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs sandboxed before `lint` and before every review fix push: put formatter fixes and generators there.
 
+The builder identity has no GitHub `workflows` permission, so a change under `.github/workflows/` fails the agent step
+early as `outcome` (before lint/test); a push refused by the host for the missing permission is classified as
+`environment` with the refused path in the summary. Let `develop` change workflows only with a `protected_paths`
+`decide` rule for `.github/workflows/` and a `push_identity` app that has the `workflows` permission (ADR proposal
+0078), or let a human make the change.
+
 ## The templates
 
 | Template | Use case | Required params | Merges automatically? |
@@ -40,10 +46,15 @@ ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and 
 verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
 non-gating, so look for it in the run log if PRs are never escalated.
 
-By default the review also sees the linked issue's acceptance criteria, the latest `fabrikant-quality`
-report and the ADR index: the `review_context` param ships with two `cmd` entries that run the same helper
-script on the host (`linked-issues`, `quality-report`; GitHub-only, otherwise a log warning) and a `file`
-entry (`docs/adr/README.md`); all reach the prompt as untrusted data. Operators can replace the param with
+By default the review also sees the linked issue's acceptance criteria, the PR's quality report and the ADR
+index: the `review_context` param ships with two `cmd` entries and a `file` entry (`docs/adr/README.md`).
+`linked_issues` runs `pr-status.py linked-issues` and stays untrusted; `quality_report` runs
+`sonar-pr-fetch.py --pr {pr_number} --repo "{repo}" --wait 300` (timeout 360 s), which returns only the
+trusted posting account's comment whose marker `sha=` matches the PR's current head — otherwise it reports
+that no quality report exists for this head — and is marked `trusted: true`. The quality step posts the
+report with `sonar-pr-quality.sh --pr <n>` (a wrapper around `sonar-scan.sh --pr <n> --post`): the scan stays
+advisory, but on failure its last line says `quality: no report made …` with the scan's actual error and no
+report is posted for the head. GitHub-only (otherwise a log warning). Operators can replace the param with
 their own entries or empty it.
 
 Templates carry no version numbers: they are versioned by the repository history.

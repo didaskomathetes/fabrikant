@@ -7,6 +7,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .. import cancellation, config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
@@ -72,6 +73,10 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     opencode: endpoint/model from step or FABRIKANT_AGENT_ENDPOINT / FABRIKANT_AGENT_MODEL.
     Prompt: step['prompt'] (inline) or step['prompt_file'] (file, relative to the spec,
     fallback fabrikant root — ADR 0047; {vars} are substituted).
+
+    The early workflow-permission check compares the worktree with its HEAD at step start: it assumes a
+    clean worktree (the git step commits the previous step's changes); pre-existing changes count as this
+    step's change. Session memory proposals are taken before that early return, so a failed check drops none.
     """
     prompt = (step.get("prompt") or "").strip()
     if not prompt and step.get("prompt_file"):
@@ -88,10 +93,19 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     with_memory = _memory_offered(ctx, step)
     if with_memory:
         prompt += memory_proposals.prepare(workdir)
+    workdir_path = Path(workdir)
+    base_head = pushpolicy.worktree_head(workdir_path)
     with memory_gateway.session(str(ctx.get("run_id") or "") if with_memory else ""):
         res = _run_agent(ctx, step, emit, prompt)
     if with_memory:
         memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
+    if res.get("ok", True) and (unwritable := pushpolicy.unwritable_change(workdir_path, base_head)):
+        paths, permission = unwritable
+        return failed(
+            _t("pushpolicy.unwritable_change", paths=", ".join(paths), permission=permission),
+            FailureKind.OUTCOME,
+            output="\n".join(paths),
+        )
     return res
 
 
@@ -570,6 +584,32 @@ def _record_cost(lg, step_name: str, usage: dict, last: dict | None = None) -> N
                 )
 
 
+def _cancel_and_flush_agent(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    lg,
+    sname: str,
+    emitted_n: int,
+    recorded_n: int,
+    tool_counter: _ToolCallCounter,
+    last: dict,
+) -> None:
+    """Stop the backend session and flush its transcript/partial output before RunCanceled (ADR 0081/0098)."""
+    with contextlib.suppress(Exception):
+        be.cancel(sid, workdir)
+    with contextlib.suppress(Exception):
+        messages = be.transcript(sid, workdir)
+        _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+        if lg is not None:
+            _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+    with contextlib.suppress(Exception):
+        partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
+        if isinstance(partial, dict) and partial:
+            _emit_failure_evidence(emit, {**last, **partial})
+
+
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
     """Agent step via a pluggable backend (opencode, copilot, …).
 
@@ -634,8 +674,25 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     sname = step.get("name", "agent")
     sid = None
     carry: dict = {}  # consumption of discarded attempts
+    c_project, c_run = ctx.get("project"), ctx.get("run_id")
+    cancel_requested = (
+        (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
+        if c_project and c_run
+        else None
+    )
+
+    def _wait(delay: float) -> None:
+        """Cancel-aware wait (ADR 0098): raises RunCanceled when the run is cancelled meanwhile."""
+        cancellation.wait(
+            delay,
+            project=str(c_project) if c_project else None,
+            run_id=str(c_run) if c_run else None,
+        )
+
     try:
         for attempt in range(max_retries + 1):
+            if attempt > 0 and c_project and c_run:
+                _wait(0)  # never start a retry session after a cancel request
             t0 = time.time()
             sid = be.create_task(workdir, f"fabrikant-{ctx['run_id']}-{sname}", step.get("permissions"))
             emit(
@@ -657,25 +714,12 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             err_streak = 0  # consecutive poll errors (for backoff)
             progress = _Progress(started=t0)
             poll_interval = _POLL_INTERVAL_MIN_S
-            c_project, c_run = ctx.get("project"), ctx.get("run_id")
-            cancel_requested = (
-                (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
-                if c_project and c_run
-                else None
-            )
+
             while time.time() < t0 + timeout:
                 if cancel_requested is not None and cancel_requested():
-                    with contextlib.suppress(Exception):
-                        be.cancel(sid, workdir)
-                    with contextlib.suppress(Exception):
-                        messages = be.transcript(sid, workdir)
-                        _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
-                        if lg is not None:
-                            _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
-                    with contextlib.suppress(Exception):
-                        partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
-                        if isinstance(partial, dict) and partial:
-                            _emit_failure_evidence(emit, {**last, **partial})
+                    _cancel_and_flush_agent(
+                        be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                    )
                     raise cancellation.RunCanceled()
                 try:
                     last = be.poll(sid, workdir)
@@ -716,7 +760,13 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                             err_streak=err_streak,
                         )
                     )
-                    time.sleep(min(30, 5 * err_streak))
+                    try:
+                        _wait(min(30, 5 * err_streak))
+                    except cancellation.RunCanceled:
+                        _cancel_and_flush_agent(
+                            be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                        )
+                        raise
                     continue
                 err_streak = 0
                 last_err = ""
@@ -725,9 +775,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 if last["status"] == "failed":
                     be.cancel(sid, workdir)
                     messages = be.transcript(sid, workdir)
-                    _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+                    emitted_n = _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
                     if lg is not None:
-                        _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+                        recorded_n = _record_agent_messages(
+                            lg, messages, recorded_n, sname, flush=True, counter=tool_counter
+                        )
                     # Transient error / prose-only ending + attempts left → restart. The
                     # builder keeps its worktree, so a fresh session (like pr_review's
                     # verdict retry, #287) can continue after a session that "failed" only
@@ -758,12 +810,24 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                         else:
                             emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
                         carry = _agent_usage(last, backend_name, model, carry, billing)
-                        time.sleep(wait)
+                        try:
+                            _wait(wait)
+                        except cancellation.RunCanceled:
+                            _cancel_and_flush_agent(
+                                be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                            )
+                            raise
                         break  # → next for iteration (new session)
                     usage = _agent_usage(last, backend_name, model, carry, billing)
                     _record_cost(lg, sname, usage, last)
                     return _session_failed(last, sid, usage, emit)
-                time.sleep(poll_interval)
+                try:
+                    _wait(poll_interval)
+                except cancellation.RunCanceled:
+                    _cancel_and_flush_agent(
+                        be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                    )
+                    raise
                 poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
             else:
                 # Timeout (while condition false) — no retry: restarting a hanging

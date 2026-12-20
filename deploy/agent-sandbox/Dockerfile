@@ -87,6 +87,9 @@ ENV DISABLE_AUTOUPDATER=1 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     OPENCODE_DISABLE_MODELS_FETCH=1
 
+# A numeric uid has no passwd home. Use the same writable directory as the runtime.
+ENV HOME=/home/agent
+
 # Default user; fabrikant overrides it with `-u` (host uid or 10001).
 USER 10001:10001
 WORKDIR /work
