@@ -1069,6 +1069,7 @@ MESSAGES: dict[str, str] = {
     "pushpolicy.decide_host_unknown": "protected_paths: the code host of the project cannot be determined: {error}",
     "pushpolicy.decide_needs_capability": "protected_paths: a decide rule needs a code host that pushes as a separate identity (SignedPush); this project's host does not offer it — use block, or a host that does (GitHub)",
     "pushpolicy.identity_installation_problem": "push identity {identity!r} for repository {repo} (needs {needs}): {error}",
+    "pushpolicy.identity_check_failed": "push identity {identity!r}: installation check failed: {error}",
     "pushpolicy.needs_decision": "push of {branch} touches protected paths ({paths}): it needs a human decision — nothing pushed",
     "pushpolicy.blocked": "push of {branch} refused: it touches blocked paths ({paths}) — nothing pushed",
     "branchprotection.invalid": "{key} must be a list of non-empty branch names or globs",

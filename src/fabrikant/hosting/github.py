@@ -19,7 +19,7 @@ import contextlib
 import re
 import urllib.error
 import urllib.parse
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import gitops
 from ..failures import classify_http, is_auth_rejection
@@ -45,6 +45,9 @@ from .base import (
     SignedPush,
 )
 from .registry import register_provider
+
+if TYPE_CHECKING:
+    from .. import ghapp
 
 # ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they fall through to ``_GITHUB_URL``.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
@@ -807,7 +810,8 @@ class GitHubProvider(Provider, SignedPush):
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
     # -- signed push as a separate identity (ADR proposal 0078) -------------
-    def _app_identity(self, identity: str):
+    def _app_identity(self, identity: str) -> ghapp.AppIdentity:
+        """The configured GitHub App of push ``identity``; :class:`HostingConfigError` names missing settings."""
         from .. import ghapp  # stdlib-only module, imported where used
 
         try:
@@ -831,11 +835,11 @@ class GitHubProvider(Provider, SignedPush):
     def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
         from .. import ghapp
         from ..secrets import register_secret
-        from .base import _PUSH_WORKFLOWS
+        from .base import current_push_workflows
 
         app = self._app_identity(identity)
         ref = self.parse_repo(repo)
-        workflows = _PUSH_WORKFLOWS.get()
+        workflows = current_push_workflows()
         permissions = PUSH_PERMISSIONS if workflows is None else push_permissions(workflows)
         token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
         register_secret(token)  # masked in every log line from here on

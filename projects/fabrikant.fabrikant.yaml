@@ -371,10 +371,9 @@ loops:
       test_cmd: uv run pytest -m "not browser and not perf" -n 4 --dist worksteal --cov=src --cov-report=xml:coverage.xml
       adr_paths: [docs/adr]  # PR paths are repo-relative
       builder_context: [*agents_md]
-      # Review + fix round (builder). quality: native Sonar PR analysis (community branch
-      # plugin) of the PR head — report (PR-scoped Sonar issues + external linter findings
-      # and lint on changed lines, diff coverage) as a PR comment + prompt context;
-      # re-runs every round (advisory, README "sonar-scan PR mode"). agents_md stays: the
+      # Review + fix round (builder). quality_report: the trusted, head-bound report comment
+      # (posted by the quality step) as prompt context; gh runs with GH_TOKEN mapped from
+      # COPILOT_GITHUB_TOKEN (run-Job pods carry only the latter). agents_md stays: the
       # same context also goes to the fix round (builder claude_code), which does not load
       # AGENTS.md itself.
       # Review criteria of the standalone review-pr loop (§1.1 of the 2026-12-15 audit): the
@@ -384,9 +383,9 @@ loops:
       # both are editable.
       review_context:
         - *agents_md
-        - {name: linked_issues, cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'}
+        - {name: linked_issues, cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'}
         - {name: adr_index, file: docs/adr/README.md}
-        - {name: quality, cmd: "bash $PWD/scripts/sonar-pr-quality.sh --pr {pr_number}", trusted: true, timeout: 1800}
+        - {name: quality_report, cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --repo "{repo}" --wait 300', trusted: true, timeout: 360}
     # Safeguard ADR numbers deterministically (ADR 0032): rename new ADRs whose number is
     # already taken on main (the new number also skips open PRs; their
     # collisions are caught by the merge-check gate), then verify. Before lint/test so the
