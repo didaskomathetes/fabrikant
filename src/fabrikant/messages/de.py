@@ -1166,6 +1166,8 @@ MESSAGES: dict[str, str] = {
     "engine.gate_request_orphaned": "die Pause des Runs an diesem Gate konnte nicht geschrieben werden: kein Run wartet auf diese Anfrage",
     "engine.approval_head_lookup_failed": "PR-Head von {repo}#{number} konnte für das Gate nicht gelesen werden: {error} — das Gate bleibt geschlossen",
     "engine.approval_head_lookup_missing": "der Host meldet keinen Head-Commit für {repo}#{number} für das Gate — das Gate bleibt geschlossen",
+    "engine.approval_head_number_unresolved": "die PR-Nummer von {pr} für das Gate kann nicht ermittelt werden — das Gate bleibt geschlossen",
+    "engine.approval_head_repo_unresolved": "das Repository von PR #{number} für das Gate kann nicht ermittelt werden — das Gate bleibt geschlossen",
     "engine.decision_received": "Entscheidungsanfrage {id}: {status} (von {by})",
     "engine.gate_approval_reused": "Gate passiert mit der früheren Freigabe {id} (von {by}): der geprüfte PR-Head ist unverändert",
     "engine.decision_still_pending": "⏸ wartet weiter auf Entscheidungsanfrage {id}: nur ihre Antwort setzt den Run fort",

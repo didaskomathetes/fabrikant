@@ -49,9 +49,10 @@ Approved head (issue #620): when an earlier run gate approved this PR, the engin
 ``pr_approved_head_sha`` together with its PR number in ``pr_approved_head_number``. The step merges exactly that
 head (``merge_pr(sha=...)``), updates the branch from it (``update_branch(expected_head_sha=...)``) and binds
 the merge queue to it in place of the trigger's ``pr_head_sha``. The update-branch commit made by the step from
-the approved head stays acceptable; any other head (a push during the approval wait, a foreign push during the
-checks wait, a moved head before the merge API) is an ``outcome`` failure reported as "approval stale (head
-moved X → Y)".
+the approved head stays acceptable, as does a head reached from it through the run's own update-branch edges
+(``pr_update_branch_edges``, e.g. a ``pr`` step updating the branch after the gate); any other head (a push during
+the approval wait, a foreign push during the checks wait, a moved head before the merge API) is an ``outcome``
+failure reported as "approval stale (head moved X → Y)".
 
 `queue: auto | always | never` (default `auto`): merge queues (issue #399). When the base branch requires a merge
 queue, the step adds the PR to the queue (`enqueue_pr`, bound to the head it read) instead of merging, and passes with
@@ -153,13 +154,31 @@ def record_update_branch(ctx: dict, old_head: str, new_head: str) -> None:
     ctx[UPDATE_BRANCH_EDGES_CTX] = ",".join(edges)
 
 
+def advance_update_branch_head(head: str, raw_edges: object) -> str:
+    """``head`` advanced through this run's own update-branch edges (ADR 0105 decision 3).
+
+    A head reached from the approved head through recorded ``old>new`` update-branch edges stays acceptable (a ``pr``
+    step updating the branch after the gate, or a reused retry approval). Any other head is not advanced."""
+    current = head
+    edges = dict(update_branch_edges(raw_edges))
+    seen = {current}
+    while current and current in edges and edges[current] not in seen:
+        current = edges[current]
+        seen.add(current)
+    return current
+
+
 def approved_head(ctx: dict | None, pr_number: int | str) -> str:
-    """The approved head bound to ``pr_number`` in the run context ("" if none or bound to another PR)."""
+    """The approved head bound to ``pr_number`` in the run context ("" if none or bound to another PR).
+
+    The returned head is advanced through the run's own update-branch edges, so a ``pr`` step that updated the branch
+    after the gate (or a retry reuse across those edges) merges the edge-reached head (ADR 0105)."""
     ctx = ctx or {}
     bound = str(ctx.get(APPROVED_HEAD_NUMBER_CTX) or "").strip()
     if not bound or bound != str(pr_number):
         return ""
-    return str(ctx.get(APPROVED_HEAD_CTX) or "").strip()
+    head = str(ctx.get(APPROVED_HEAD_CTX) or "").strip()
+    return advance_update_branch_head(head, ctx.get(UPDATE_BRANCH_EDGES_CTX))
 
 
 def _approval_stale_failure(pr_number: int, expected: str, actual: str) -> dict:

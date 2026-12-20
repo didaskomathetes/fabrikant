@@ -197,7 +197,7 @@ def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, mon
     assert rec2["status"] == "pass"
     merge = next(s for s in rec2["steps"] if s["name"] == "merge")
     assert merge["status"] == "pass"
-    assert calls["merge"] == [("tok-dev", {"merge_method": "squash"})]
+    assert calls["merge"] == [("tok-dev", {"merge_method": "squash", "sha": FIXED_SHA})]
 
 
 def test_develop_flow_fix_round_uses_builder(runs_dir, projects_dir, tmp_path, monkeypatch):
