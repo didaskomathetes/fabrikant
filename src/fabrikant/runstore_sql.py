@@ -1383,6 +1383,17 @@ class SqlSessionLog:
         with self._store.read_tx() as conn:
             return [tuple(r) for r in conn.execute(stmt)]
 
+    def tail_events(self, run_id: str, kinds: Sequence[str], limit: int) -> list[tuple[str, str]]:
+        """Newest ``limit`` events of ``kinds`` of a run, newest first: ``(kind, step_name)``."""
+        stmt = (
+            select(run_events.c.kind, run_events.c.step_name)
+            .where(run_events.c.run_id == run_id, run_events.c.kind.in_(kinds))
+            .order_by(run_events.c.seq.desc())
+            .limit(limit)
+        )
+        with self._store.read_tx() as conn:
+            return [(str(r[0]), str(r[1] or "")) for r in conn.execute(stmt)]
+
     def dump(self, run_id: str) -> dict:
         """Complete session log of a run as a JSON-capable dict
         (``events``/``checkpoints``/``artifacts``, one dict per row)."""

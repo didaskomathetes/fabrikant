@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
+from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
@@ -438,6 +439,34 @@ def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
             env[name] = value
     env.update({k: v for k, v in host.items() if k.startswith(IMAGE_NAME_ENV_PREFIX)})
     return env
+
+
+def run_job_env_names(settings: K8sSettings, host: Mapping[str, str] | None = None) -> set[str]:
+    """Environment variable names a run Job pod receives from ``settings`` and ``host``.
+
+    Mirrors :func:`fabrikant.k8s.manifests.run_job`: the request, client/sandbox variables, the
+    configured plain env list, the configured secret references and the forwarded agent env extras.
+    The pod does not inherit the server's other environment variables (including ``envFrom``)."""
+    host = os.environ if host is None else host
+    names = {RUN_REQUEST_ENV, *run_job_env(host)}
+    names.update(item.name for item in settings.run_job_env)
+    names.update(ref.name for ref in settings.run_job_secret_env)
+    if settings.run_job_secret_name:
+        names.add(EXTRA_ALLOWLIST_VAR)
+        names.update(extra_allowlist_names(host))
+    return names
+
+
+def configured_run_job_env_names(environ: Mapping[str, str] | None = None) -> set[str] | None:
+    """Environment names a run Job pod receives for the ``K8sSettings`` in ``environ``.
+
+    ``None`` when the settings are invalid, so callers fall back to the local environment."""
+    env = os.environ if environ is None else environ
+    try:
+        settings = K8sSettings.from_env(env)
+    except SettingsError:
+        return None
+    return run_job_env_names(settings, env)
 
 
 @dataclass(frozen=True)

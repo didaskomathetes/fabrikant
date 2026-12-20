@@ -13,9 +13,10 @@ requirements define their own parameters.
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
+from .. import config
 from ..i18n import t
 from .inprocess import InProcessLauncher
 from .port import RunLauncher
@@ -47,3 +48,14 @@ def create_launcher(name: str, **kwargs: Any) -> RunLauncher:
     if factory is None:
         raise ValueError(t("launcher.registry.unknown_substrate", name=name, available=", ".join(known_launchers())))
     return factory(**kwargs)
+
+
+def configured_job_env_names(environ: Mapping[str, str]) -> set[str] | None:
+    """Environment names the configured launcher gives its run Jobs; ``None`` when runs execute in-process.
+
+    The Kubernetes Job adapter derives them from its settings, imported lazily so the core never
+    imports ``fabrikant.k8s``."""
+    if config.configured_launcher() != "k8s-job":
+        return None
+    settings = importlib.import_module("fabrikant.k8s.settings")
+    return settings.configured_run_job_env_names(environ)

@@ -767,7 +767,8 @@ def reap_orphaned_runs() -> list[str]:
         # Via the store: precondition `running` — a run that has meanwhile a
         # different status is not overwritten (PreconditionError → skip).
         try:
-            r = STORE.reap(project, run_id, error=t("runs.restart_error"))
+            error = sessionlog.interrupted_error(t("runs.restart_error"), run_id)
+            r = STORE.reap(project, run_id, error=error)
         except (RunStoreError, OSError):
             continue
         run_lease.forget(project, run_id)  # the dead owner's store lease row goes with the run
