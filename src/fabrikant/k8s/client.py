@@ -176,8 +176,10 @@ def execute(
         build_input(req, stdin, archive)
         kube.create_pod(manifests.execution_pod(settings, req))
         failed = True  # until the command finished successfully: capture diagnostics before deleting the pod
+        started = False  # only after _started succeeded can a vanished pod be an exec-session loss
         try:
             kube.wait_pod(name, _started, settings.startup_timeout)
+            started = True
             with archive.open("rb") as f:
                 pod.upload(f, archive.stat().st_size, _EXTRACT)
             archive.unlink()
@@ -196,8 +198,8 @@ def execute(
             failed = code != 0
             return code
         except cluster.ClusterError as e:
-            cause = _pod_termination(kube, name)
-            if cause:
+            # A refusal before start (isolation gate, image/config failure) is a deterministic runtime error.
+            if started and (cause := _pod_termination(kube, name)):
                 raise cluster.ClusterExecLost(t("k8s.client.pod_terminated", cause=cause, error=e)) from e
             raise
         finally:
@@ -266,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         req = PodRequest.from_json(argv[0])
         settings = K8sSettings.from_env(env.client)
         return execute(req, settings, _read_stdin(), env.execution, sinks)
-    except (cluster.ClusterExecLost, cluster.ClusterNotFound) as e:
+    except cluster.ClusterExecLost as e:
         sys.stderr.write(f"fabrikant k8s: {t('k8s.client.exec_lost', error=_describe(e))}\n")
         return EX_UNAVAILABLE
     except _UNAVAILABLE_ERRORS as e:

@@ -461,19 +461,18 @@ def test_client_runtime_failure_exits_125_without_result(monkeypatch, capsys):
     assert "FABRIKANT_K8S_NAMESPACE" in capsys.readouterr().err
 
 
-def test_a_gone_execution_pod_exits_unavailable(monkeypatch, capsys):
-    """A deleted execution pod is a runtime-unavailable condition (transient), not a command outcome."""
+def test_a_create_time_not_found_exits_runtime(monkeypatch, capsys):
+    """A 404 before the exec (e.g. unknown namespace or context) is a runtime error a retry cannot heal."""
     for key, value in _BASE_ENV.items():
         monkeypatch.setenv(key, value)
 
     def boom(*a):
-        raise cluster.ClusterNotFound("pod fab-exec-x was deleted")
+        raise cluster.ClusterNotFound("namespace ns not found")
 
     monkeypatch.setattr(client, "execute", boom)
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
-    assert client.main([_req().to_json()]) == EX_UNAVAILABLE
-    err = capsys.readouterr().err
-    assert "ClusterNotFound" in err and "pod fab-exec-x was deleted" in err
+    assert client.main([_req().to_json()]) == client.EX_RUNTIME
+    assert "namespace ns not found" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1180,6 +1179,44 @@ def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatc
     assert "ClusterExecLost" in err and "Evicted" in err and "EmptyDir" in err
     low = err.lower()
     assert ("exec session" in low or "exec-sitzung" in low) and "runtime" in low
+
+
+def test_a_gate_refusal_before_start_exits_runtime_not_unavailable(tmp_path, monkeypatch, capsys):
+    """The isolation gate refuses the pod before exec: deterministic EX_RUNTIME, not a lost exec session."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _GateRefused(_FakeCluster):
+        def wait_pod(self, name, decide, timeout, clock=time.monotonic):
+            pod = NS(
+                status=NS(
+                    phase="Failed",
+                    reason=None,
+                    init_container_statuses=[
+                        NS(
+                            name="init",
+                            state=NS(
+                                terminated=NS(exit_code=1, reason="Error", message="network isolation check failed"),
+                                waiting=None,
+                                running=None,
+                            ),
+                        )
+                    ],
+                    container_statuses=[],
+                )
+            )
+            return decide(pod)
+
+    fake = _GateRefused(None)
+    fake.install(monkeypatch)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == client.EX_RUNTIME
+    assert "network isolation check failed" in capsys.readouterr().err
 
 
 def test_execute_treats_a_deleted_pod_as_a_lost_exec_session(tmp_path, monkeypatch):
