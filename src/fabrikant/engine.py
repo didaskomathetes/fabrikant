@@ -171,6 +171,7 @@ from .runs import (
 from .runstore import STORE, PreconditionError, RunStoreError
 from .secrets import _redact, _runtime_secrets
 from .sessionlog import SessionLog
+from .spec_env import missing_env_message, missing_env_references, run_env_names
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
 from .steprecords import ExtraRecord, append_extra, effective_status
@@ -1524,6 +1525,50 @@ def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None
     return [_t("engine.config_changed_scope_run_follows", held_scope=held_scope, current=current)]
 
 
+def _load_resume_snapshot(project_name: str, resume_id: str) -> dict | None:
+    """Restore the stored spec snapshot of ``resume_id``, or ``None`` when none was stored."""
+    stored = STORE.get_spec_snapshot(resume_id)
+    if stored is None:
+        return None
+    dest = runs_dir_for(project_name) / f"{resume_id}.spec-snapshot"
+    try:
+        return restore_snapshot(stored, dest)
+    except ValueError as e:
+        raise SetupError(str(e)) from e
+
+
+def _resolve_run_spec(project_name: str, loop_name: str, resume_id: str | None) -> tuple[dict, dict | None, bool]:
+    """Load the spec for a run: the stored snapshot for a resume, else the current spec (and snapshot it)."""
+    snapshot: dict | None = None
+    restored_snapshot = False
+    spec: dict | None = None
+    if resume_id:
+        spec = _load_resume_snapshot(project_name, resume_id)
+        restored_snapshot = spec is not None
+    if spec is None:
+        spec = load_projects().get(project_name)
+        if not spec:
+            raise SetupError(_t("engine.unknown_project", project_name=project_name))
+        if spec.get("_error"):
+            raise SetupError(_t("engine.broken_spec", error=spec["_error"]))
+        if not resume_id:
+            try:
+                # Only this loop's references must be snapshotable here: load already refused a missing
+                # prompt in any loop (the _error check above), so the loop scoping covers a file that
+                # disappeared between load and snapshot (the rest is snapshotted best effort).
+                snapshot = build_snapshot(spec, loop_name=loop_name)
+            except ValueError as e:
+                raise SetupError(str(e)) from e
+    return spec, snapshot, restored_snapshot
+
+
+def _check_run_env(spec: dict, loop_name: str) -> None:
+    """Refuse a run whose loop references env vars the in-process run env does not provide."""
+    missing_env = missing_env_references(spec, run_env_names(spec=spec), loop_name=loop_name)
+    if missing_env:
+        raise SetupError(missing_env_message(missing_env))
+
+
 def run_loop(  # nosec B107 # empty default: no lease token, not a password
     project_name: str,
     loop_name: str,
@@ -1591,35 +1636,11 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     # fetch it FIRST, before the current spec is even loaded, so a deleted, renamed or meanwhile-invalid
     # spec cannot block the resume. Only a run started before snapshots existed (none stored) falls
     # back to the current spec.
-    snapshot: dict | None = None
-    restored_snapshot = False
-    spec: dict | None = None
-    if resume_id:
-        stored = STORE.get_spec_snapshot(resume_id)
-        if stored is not None:
-            dest = runs_dir_for(project_name) / f"{resume_id}.spec-snapshot"
-            try:
-                spec = restore_snapshot(stored, dest)
-            except ValueError as e:
-                raise SetupError(str(e)) from e
-            restored_snapshot = True
-    if spec is None:
-        spec = load_projects().get(project_name)
-        if not spec:
-            raise SetupError(_t("engine.unknown_project", project_name=project_name))
-        if spec.get("_error"):
-            raise SetupError(_t("engine.broken_spec", error=spec["_error"]))
-        if not resume_id:
-            try:
-                # Only this loop's references must be snapshotable here: load already refused a missing
-                # prompt in any loop (the _error check above), so the loop scoping covers a file that
-                # disappeared between load and snapshot (the rest is snapshotted best effort).
-                snapshot = build_snapshot(spec, loop_name=loop_name)
-            except ValueError as e:
-                raise SetupError(str(e)) from e
+    spec, snapshot, restored_snapshot = _resolve_run_spec(project_name, loop_name, resume_id)
     loop = (spec.get("loops") or {}).get(loop_name)
     if not loop:
         raise SetupError(_t("engine.unknown_loop_available", loop_name=loop_name, v2=list(spec.get("loops") or {})))
+    _check_run_env(spec, loop_name)
 
     # Fix the id up front: the liveness lease must exist before the record says `running`, so a
     # starting server never reaps this run while it is alive (run_lease).

@@ -742,6 +742,8 @@ MESSAGES: dict[str, str] = {
     "specs.must_not_contain_lock_key": "{what} {value!r}: must not contain {v3!r} (lock key)",
     "specs.must_be_an_absolute_path": "{v1} must be an absolute path (is {gef!r})",
     "specs.spec_invalid": "Spec invalid:\n  ",
+    "spec_env.missing": "command references environment variable(s) {names} the run environment does not provide: {details}",
+    "spec_env.missing_with_hint": "run environment is missing environment variable(s) referenced by the spec: {names} ({details}); list them for the run-Job pods (FABRIKANT_K8S_RUN_JOB_SECRET_ENV, the chart's dispatcher.runJobSecretKeys, or FABRIKANT_AGENT_ENV_EXTRA for sandboxed agent env extras)",
     "specs.loop_trigger_on_pr_states": "loop {lname} trigger {i}: on_pr states must be a non-empty list from {v3} (is {states!r})",
     "specs.loop_trigger_on_pr_reconcile": "loop {lname} trigger {i}: on_pr reconcile must be true/false or one of {v3} (is {rec!r})",
     "specs.project_defined_more_than_once": "Project {name!r} defined more than once: {v2} (wins) shadows {f}",
