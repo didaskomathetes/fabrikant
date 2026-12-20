@@ -292,6 +292,40 @@ def _reattach_branch(
                 emit(t("pauseartifacts.branch_reattach_failed", branch=branch, error=e), Level.WARNING)
 
 
+def _published_head(root: Path, branch: str) -> str:
+    """The commit origin's tracking ref puts on ``branch`` (``""``: the branch is not published or unknown here)."""
+    if not branch:
+        return ""
+    try:
+        return git(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{ORIGIN}/{branch}^{{commit}}").strip()
+    except GIT_ERRORS:
+        return ""
+
+
+def _resume_target(root: Path, branch: str, rev: str) -> str:
+    """The commit the resume re-attaches ``branch`` to when origin has the branch published (issue #850).
+
+    A pause can hold a re-commit of the change the branch already carries on origin (same tree, different SHA):
+    resetting the local branch to it makes local and remote diverge by SHA with the same tree, and every later
+    squash push refuses on its ancestor check. So the saved ``rev`` stands when it descends from the remote head;
+    the remote head wins when ``rev`` carries the same tree (no second commit of the same change); any other
+    divergence keeps ``rev`` — the push then refuses with the divergence diagnostics (``pushpolicy.squash…``)."""
+    remote = _published_head(root, branch)
+    if not remote or remote == rev:
+        return rev
+    try:
+        git(root, "merge-base", "--is-ancestor", remote, rev)
+        return rev  # the saved history descends from the remote head: the squash push's ancestor check holds
+    except GIT_ERRORS:
+        pass
+    try:
+        tree = git(root, "rev-parse", f"{rev}^{{tree}}").strip()
+        remote_tree = git(root, "rev-parse", f"{remote}^{{tree}}").strip()
+    except GIT_ERRORS:
+        return rev
+    return remote if tree == remote_tree else rev
+
+
 def restore_workspace(
     project: str,
     run_id: str,
@@ -304,7 +338,8 @@ def restore_workspace(
     """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data.
 
     ``emit`` receives a warning at ``Level.WARNING`` when re-attaching the saved branch fails (the restore then
-    stays detached)."""
+    stays detached). On a branch origin already carries, the saved commit stands only if it descends from the
+    remote head; a re-commit of the published change (same tree, different SHA, #850) yields to the remote head."""
     try:
         raw = store.get(project, run_id, ArtifactKind.WORKSPACE_BUNDLE)
     except ArtifactNotFound:
@@ -330,6 +365,7 @@ def restore_workspace(
                 rev = ref
             else:
                 rev = head
+            rev = _resume_target(root, branch, rev)  # a published branch stays on (a descendant of) the remote head
             try:
                 # `checkout -B` resets the branch even when another worktree holds it on older git; detach
                 # first and let `branch -f` refuse while another worktree checks the branch out (a second run

@@ -1085,7 +1085,7 @@ MESSAGES: dict[str, str] = {
     "pushpolicy.missing_permission": "push refused: missing '{permission}' permission for {path}",
     "pushpolicy.decision_without_decide_path": "push of {branch} as the push identity refused: its patch touches no decide path (the push identity is used only where the policy asks for a decision)",
     "pushpolicy.squash_without_base": "push of {branch}: the pending commits have no base on the remote to squash onto — nothing pushed",
-    "pushpolicy.squash_not_fast_forward": "push of {branch}: the remote branch is not an ancestor of the local one, so the pending commits cannot be squashed — nothing pushed",
+    "pushpolicy.squash_not_fast_forward": "push of {branch}: the remote head {base} is not an ancestor of the local head {head} (merge-base {merge_base}), so the pending commits cannot be squashed — nothing pushed",
     "pushpolicy.needs_squash": "push of {branch} refused: its history touches protected paths its net patch does not ({paths}); squash the commits — nothing pushed",
     "runartifacts.invalid_ids": "run artifacts: invalid project, run id or kind ({project!r}, {run_id!r}, {kind!r})",
     "runartifacts.agent_state_invalid": "invalid agent state: {error}",
