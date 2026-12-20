@@ -234,3 +234,48 @@ helm --kube-context k3d-fabrikant upgrade --install fabrikant deploy/helm/fabrik
 
 A new push under the same tag changes nothing in the release; restart the pod with
 `kubectl --context k3d-fabrikant -n fabrikant rollout restart deploy/fabrikant`.
+
+### Run Job end-to-end scenario
+
+The CI `kubernetes` job's gate-free `develop` run Job scenario
+(`tests/test_k8s_run_job_cluster.py`) can also be run locally on a k3d cluster from
+this section. The server and dispatcher run in the release namespace, the dispatcher starts the run as a run
+Job there, and the execution pods stay in the step namespace. Build and push both the fabrikant image and the
+stand-in sandbox image:
+
+```bash
+registry=k3d-fabrikant-registry.localhost:5111
+docker build -t localhost:5111/fabrikant:dev .
+docker build -t localhost:5111/fabrikant-sandbox-stub:dev tests/sandbox_stub
+docker push localhost:5111/fabrikant:dev && docker push localhost:5111/fabrikant-sandbox-stub:dev
+for ns in fabrikant-test fabrikant-test-open fabrikant; do
+  kubectl --context k3d-fabrikant create namespace "$ns"
+  kubectl --context k3d-fabrikant label namespace "$ns" pod-security.kubernetes.io/enforce=restricted
+done
+helm --kube-context k3d-fabrikant install steps deploy/helm/fabrikant-steps -n fabrikant-test --wait \
+  --set installation=test --set "image.repository=$registry/fabrikant" --set image.tag=dev \
+  --set 'executor.serviceAccounts[0].name=fabrikant-run-job' \
+  --set 'executor.serviceAccounts[0].namespace=fabrikant'
+helm --kube-context k3d-fabrikant test steps -n fabrikant-test --logs
+kubectl --context k3d-fabrikant -n fabrikant create secret generic fabrikant-e2e-env \
+  --from-literal=FABRIKANT_TOKEN=e2e-token
+helm --kube-context k3d-fabrikant upgrade --install fabrikant deploy/helm/fabrikant -n fabrikant --wait \
+  --set "image.repository=$registry/fabrikant" --set image.tag=dev \
+  --set existingSecret=fabrikant-e2e-env --set dispatcher.enabled=true \
+  --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace=fabrikant-test \
+  --set sandbox.kubernetes.installation=test \
+  --set sandbox.kubernetes.image="$registry/fabrikant-sandbox-stub:dev" \
+  --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev"
+FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
+  FABRIKANT_TEST_K8S_IMAGE="$registry/fabrikant-sandbox-stub:dev" \
+  FABRIKANT_TEST_K8S_GATE_IMAGE="$registry/fabrikant:dev" \
+  FABRIKANT_TEST_K8S_PROXY_URL=http://steps-fabrikant-steps-egress-proxy.fabrikant-test.svc:8888 \
+  FABRIKANT_TEST_K8S_CONTEXT=k3d-fabrikant \
+  FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+  FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest tests/test_k8s_run_job_cluster.py
+```
+
+The test writes a gate-free `develop` project into the server's data volume, starts it through
+`POST /api/runs`, and waits for the terminal `pass` run record while observing the run Job in the cluster.
+Keep the `FABRIKANT_TEST_K8S_REQUIRED` behaviour in mind: without it a missing cluster or setting skips the
+test instead of failing.

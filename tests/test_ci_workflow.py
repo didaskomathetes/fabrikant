@@ -103,6 +103,22 @@ def test_workflow_at_repo_root_where_github_discovers_it():
     assert REPO_ROOT == ROOT  # workflow sits directly at the repo root (no monorepo subdirectory)
 
 
+def test_kubernetes_job_installs_the_chart_for_the_run_job_scenario():
+    """The kind job installs the server and dispatcher next to the step namespace and runs the scenario."""
+    kubernetes = _load()["jobs"]["kubernetes"]
+    env = kubernetes["env"]
+    assert env["FABRIKANT_TEST_K8S_NAMESPACE"] == "fabrikant-test"
+    assert env["FABRIKANT_TEST_K8S_OPEN_NAMESPACE"] == "fabrikant-test-open"
+    assert env["FABRIKANT_TEST_K8S_APP_NAMESPACE"] == "fabrikant"
+    assert env["FABRIKANT_TEST_K8S_APP_RELEASE"] == "fabrikant"
+    assert env["FABRIKANT_TEST_K8S_APP_TOKEN"]
+    runs = [s.get("run", "") for s in kubernetes["steps"]]
+    install = next(r for r in runs if "kind-cluster.sh app" in r)
+    assert "kind-cluster.sh isolate" in next(r for r in runs if "isolate" in r)
+    assert "FABRIKANT_TEST_K8S_APP_TOKEN" in install and '>> "$GITHUB_ENV"' in install
+    assert any('-m "k8s and not perf"' in r for r in runs)
+
+
 def test_quality_gates_present():
     """Coverage gate, JS lint and dependency audit run in CI (AGENTS.md)."""
     runs = [s.get("run", "") for s in _steps(_load())]

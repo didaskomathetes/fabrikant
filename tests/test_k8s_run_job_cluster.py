@@ -151,6 +151,43 @@ def _fullname(release: str) -> str:
     return release if "fabrikant" in release else f"{release}-fabrikant"
 
 
+@pytest.mark.parametrize(
+    ("release", "expected"),
+    [("fabrikant", "fabrikant"), ("ops", "ops-fabrikant"), ("ops-fabrikant", "ops-fabrikant")],
+)
+def test_fullname_mirrors_the_chart_release_naming(release: str, expected: str):
+    assert _fullname(release) == expected
+
+
+def _clear_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (APP_NAMESPACE_ENV, APP_RELEASE_ENV, APP_TOKEN_ENV, K8S_REQUIRED_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(K8S_NAMESPACE_ENV, "fabrikant-test")
+    monkeypatch.setenv(K8S_IMAGE_ENV, "fabrikant-sandbox-stub:ci")
+
+
+def test_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    with pytest.raises(pytest.skip.Exception):
+        test_develop_run_passes_as_a_run_job()
+
+
+def test_run_job_scenario_fails_when_required_but_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    monkeypatch.setenv(K8S_REQUIRED_ENV, "1")
+    with pytest.raises(pytest.fail.Exception, match="not configured"):
+        test_develop_run_passes_as_a_run_job()
+
+
+def test_run_job_scenario_refuses_the_step_namespace_as_run_namespace(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    monkeypatch.setenv(APP_NAMESPACE_ENV, "fabrikant-test")
+    monkeypatch.setenv(APP_RELEASE_ENV, "fabrikant")
+    monkeypatch.setenv(APP_TOKEN_ENV, "e2e-token")
+    with pytest.raises(AssertionError, match="must sit outside the step namespace"):
+        test_develop_run_passes_as_a_run_job()
+
+
 def _job_names(namespace: str, run_id: str) -> list[str]:
     result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
     if result.returncode != 0:
@@ -184,6 +221,13 @@ def test_develop_run_passes_as_a_run_job():
     assert namespace and release and token  # narrowed above
 
     fullname = _fullname(release)
+    step_namespace = os.environ.get(K8S_NAMESPACE_ENV, "").strip()
+    assert step_namespace and step_namespace != namespace, (
+        f"the server and run Jobs ({namespace}) must sit outside the step namespace ({step_namespace})"
+    )
+    deployments = _kubectl("get", "deployments", "-o", "name", namespace=namespace).stdout.split()
+    assert f"deployment.apps/{fullname}" in deployments, f"server Deployment missing: {deployments}"
+    assert f"deployment.apps/{fullname}-dispatcher" in deployments, f"dispatcher Deployment missing: {deployments}"
     setup = _kubectl(
         "exec", "-i", f"deploy/{fullname}", "--", "sh", "-eu", "-s", namespace=namespace, input_text=_project_script()
     )
