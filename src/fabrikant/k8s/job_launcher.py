@@ -143,7 +143,12 @@ class K8sJobLauncher:
         self._closed = False
 
     def _check_spec_env(self, request: RunRequest) -> None:
-        """Refuse a run Job whose loop references env vars its pod will not receive (before any run work)."""
+        """Refuse a run Job whose loop references env vars its pod will not receive (before any run work).
+
+        Resumes use the spec snapshot stored at start, not the current spec; the pod's engine checks
+        that snapshot at setup."""
+        if request.resume_id:
+            return
         from ..specs import load_project
 
         spec = load_project(request.project)

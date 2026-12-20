@@ -48,6 +48,29 @@ def test_extract_required_brace_references():
     ]
 
 
+def test_extract_ignores_single_quoted_and_escaped_references():
+    step = {
+        "type": "shell",
+        "cmd": 'echo \'${NOT_A_VAR}\' \\${ALSO_NOT} "\\${NOR_THIS}" "${REAL}"',
+    }
+    assert [r.name for r in spec_env.referenced_env(_spec([step]))] == ["REAL"]
+
+
+def test_extract_assignment_only_provides_after_its_command_segment():
+    spec = _spec(
+        [
+            {"type": "shell", "cmd": 'export TOKEN="${TOKEN:?}"'},
+            {"type": "shell", "cmd": "echo ${MISSING:?}; MISSING=x"},
+            {"type": "shell", "cmd": "TOKEN=x; echo ${TOKEN} '${LITERAL}'"},
+        ]
+    )
+    refs = spec_env.referenced_env(spec)
+    assert [(r.name, r.where) for r in refs] == [
+        ("TOKEN", "loop l step 0"),
+        ("MISSING", "loop l step 1"),
+    ]
+
+
 def test_extract_dedupes_same_command_and_skips_assignments_and_step_env():
     step = {
         "type": "shell",
@@ -86,7 +109,8 @@ def test_extract_ignores_malformed_spec_shapes():
 
 
 def test_builtins_and_spec_env_names():
-    assert {"FABRIKANT_RUN_ID", "PATH", "HOME"} <= spec_env.base_env_names()
+    assert spec_env.base_env_names({"PATH": "/bin", "HOME": "/h"}) == frozenset({"FABRIKANT_RUN_ID", "PATH", "HOME"})
+    assert "TMPDIR" not in spec_env.base_env_names({"PATH": "/bin"})
     assert spec_env.spec_env_names(None) == set()
     assert spec_env.spec_env_names({"github_env_file": "/x"}) == {
         "FABRIKANT_ENV_FILE",
@@ -94,6 +118,19 @@ def test_builtins_and_spec_env_names():
         "FABRIKANT_COMMIT_VIA",
     }
     assert spec_env.spec_env_names({"commit_via": "api"}) == {"FABRIKANT_COMMIT_VIA"}
+    assert spec_env.spec_env_names(
+        {
+            "protected_paths": [{"paths": ["x"], "action": "block"}],
+            "hosting": "gitlab",
+            "gitlab_host": "gitlab.example.com",
+            "gitlab_base_url": "https://gitlab.example.com",
+        }
+    ) == {
+        "FABRIKANT_PROTECTED_PATHS",
+        "FABRIKANT_HOSTING",
+        "FABRIKANT_GITLAB_HOST",
+        "FABRIKANT_GITLAB_BASE_URL",
+    }
 
 
 def test_missing_env_references_and_message():
@@ -108,8 +145,9 @@ def test_missing_env_references_and_message():
 
 
 def test_run_env_names_include_process_and_builtins():
-    names = spec_env.run_env_names({"MY_VAR": "1"}, {"github_env_file": "/x"})
+    names = spec_env.run_env_names({"MY_VAR": "1", "PATH": "/bin"}, {"github_env_file": "/x"})
     assert {"MY_VAR", "FABRIKANT_RUN_ID", "PATH", "FABRIKANT_ENV_FILE"} <= names
+    assert "TMPDIR" not in names
     assert "FABRIKANT_ENV_FILE" not in spec_env.run_env_names({}, None)
 
 
@@ -119,6 +157,8 @@ def test_configured_run_env_names_in_k8s_mode_uses_run_job_lists_only(monkeypatc
         "FABRIKANT_K8S_NAMESPACE": "ns",
         "FABRIKANT_K8S_INSTALLATION": "inst",
         "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+        "PATH": "/usr/bin",
+        "HOME": "/root",
         "SERVER_ONLY_SECRET": "x",
         RUN_JOB_ENV_VAR: json.dumps([{"name": "PLAIN_VAR", "value": "1"}]),
         RUN_JOB_SECRET_ENV_VAR: json.dumps([{"name": "SECRET_VAR", "secret": "s", "key": "k"}]),
@@ -126,6 +166,7 @@ def test_configured_run_env_names_in_k8s_mode_uses_run_job_lists_only(monkeypatc
     names = spec_env.configured_run_env_names(env, _spec([]))
     assert {"PLAIN_VAR", "SECRET_VAR", "PATH", "FABRIKANT_RUN_ID"} <= names
     assert "SERVER_ONLY_SECRET" not in names
+    assert "TMPDIR" not in names
 
 
 def test_configured_run_env_names_in_k8s_mode_forwards_agent_extras_and_falls_back_on_bad_settings(monkeypatch):
@@ -228,6 +269,33 @@ def test_dispatcher_skips_env_check_for_unknown_or_broken_project(projects_dir):
     fake = _FakeCluster()
     launcher = K8sJobLauncher(_job_settings(), fake)
     launcher.start(RunRequest(project="unknown", loop="l", trigger="manual", run_id="r-u"))
+    assert len(fake.created) == 1
+
+
+def test_dispatcher_does_not_check_current_spec_for_resume(projects_dir, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "envp.fabrikant.yaml").write_text(
+        f"name: envp\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: 'echo ${{NEW_SECRET}}'}}\n"
+    )
+    fake = _FakeCluster()
+    launcher = K8sJobLauncher(_job_settings(), fake)
+    request = RunRequest(project="envp", loop="l", trigger="manual", run_id="r-resume", resume_id="r-resume")
+    launcher.start(request)
+    assert len(fake.created) == 1
+
+
+def test_dispatcher_accepts_engine_injected_spec_env(projects_dir, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "envp.fabrikant.yaml").write_text(
+        f"name: envp\nroot: {root}\nprotected_paths:\n  - {{paths: [x], action: block}}\n"
+        "loops:\n  l:\n    steps:\n"
+        "      - {type: shell, cmd: 'echo ${FABRIKANT_PROTECTED_PATHS}'}\n"
+    )
+    fake = _FakeCluster()
+    launcher = K8sJobLauncher(_job_settings(), fake)
+    launcher.start(RunRequest(project="envp", loop="l", trigger="manual", run_id="r-env"))
     assert len(fake.created) == 1
 
 

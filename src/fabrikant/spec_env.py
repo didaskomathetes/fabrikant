@@ -5,9 +5,10 @@ run environment (the process environment in-process, or the run-Job env lists / 
 in dispatcher mode). Shell references that require a value (``${VAR}``, ``${VAR:?message}``,
 ``${VAR?message}``) are collected from step ``cmd`` strings (including ``verify`` checks) and
 ``pr_review`` ``fix_checks``; fallback forms such as ``${VAR:-default}`` are ignored because the
-shell supplies a value. A name the step defines itself (its ``env:`` mapping or an assignment in
-the same command), or that fabrikant injects for the step (``FABRIKANT_RUN_ID``, the agent env
-allowlist, a ``github_identity`` token), never counts as missing.
+shell supplies a value. Literal references in single quotes and backslash-escaped ``$`` are ignored.
+A name the step defines itself (its ``env:`` mapping or a preceding assignment in the same command),
+or that fabrikant injects for the step (``FABRIKANT_RUN_ID``, the agent env, spec-dependent engine
+variables, a ``github_identity`` token), never counts as missing.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import agentenv
 from .gitops import (
     COMMIT_VIA_VAR,
     ENV_FILE_VAR,
@@ -29,13 +29,22 @@ from .gitops import (
     SPEC_COMMIT_VIA_KEY,
     SPEC_ENV_FILE_KEY,
 )
+from .hosting.gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
+from .hosting.select import GITLAB_BASE_URL_ENV, HOSTING_ENV, HOSTING_KEY
 from .i18n import t
+from .pushpolicy import POLICY_ENV, PROTECTED_PATHS_KEY
 
 #: ``${NAME}``, ``${NAME:?message}`` and ``${NAME?message}`` — required references only.
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?\?[^}]*)?\}")
 #: A variable assignment in the command itself (``NAME=value`` or ``export NAME=value``).
 _ASSIGN_RE = re.compile(r"(?:^|[;&|()\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
 _PROJECT_ENV_VARS = (ENV_FILE_VAR, PROJECT_ENV_FILE_VAR, COMMIT_VIA_VAR)
+_HOSTING_SPEC_VARS = {
+    HOSTING_KEY: HOSTING_ENV,
+    GITLAB_HOST_KEY: GITLAB_HOST_ENV,
+    GITLAB_BASE_URL_KEY: GITLAB_BASE_URL_ENV,
+}
+_SEPARATORS = frozenset(";&|\n()")
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,27 +59,17 @@ class MissingEnvError(ValueError):
     """The spec references environment variables the run environment does not provide."""
 
 
-def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
-    """``(location, step)`` for every step, including nested ``verify.checks``."""
-    if not isinstance(steps, list):
-        return
-    for i, step in enumerate(steps):
-        if isinstance(step, dict):
-            where = f"{prefix} {i}"
-            yield where, step
-            yield from _walk_steps(step.get("checks"), f"{where}: verify-Check")
-
-
 def _iter_steps(spec: Mapping[str, Any], loop_name: str | None) -> Iterator[tuple[str, dict]]:
-    """Steps of one loop (or every loop) with their location."""
+    """Steps of one loop (or every loop) with their location, using the spec walker."""
     loops = spec.get("loops")
     if not isinstance(loops, Mapping):
         return
-    for lname, ldef in loops.items():
-        if loop_name is not None and lname != loop_name:
-            continue
-        if isinstance(ldef, Mapping):
-            yield from _walk_steps(ldef.get("steps"), f"loop {lname} step")
+    from .specs import _walk_spec_steps
+
+    prefix = f"loop {loop_name} " if loop_name is not None else ""
+    for where, step in _walk_spec_steps(dict(spec)):
+        if not prefix or where.startswith(prefix):
+            yield where, step
 
 
 def _run_id_env() -> str:
@@ -91,14 +90,72 @@ def _step_provided(step: Mapping[str, Any]) -> set[str]:
     return names
 
 
+def _next_quote(quote: str, ch: str) -> str:
+    """The quote state after ``ch``: closes ``quote`` when it matches, else unchanged."""
+    return "" if quote and ch == quote else quote
+
+
+def _blank_escape(expandable: list[str], plain: list[str], i: int) -> None:
+    """Blank the backslash at ``i`` and the character it escapes in both masks."""
+    expandable[i] = plain[i] = " "
+    if i + 1 < len(expandable):
+        expandable[i + 1] = plain[i + 1] = " "
+
+
+def _shell_masks(command: str) -> tuple[str, str]:
+    """Same-length views of ``command``: expandable text (single quotes and escaped chars blanked) and
+    unquoted text (double-quoted content blanked too), so regexes keep their original positions."""
+    expandable = list(command)
+    plain = list(command)
+    quote = ""
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            expandable[i] = plain[i] = " "
+            quote = _next_quote(quote, ch)
+            i += 1
+            continue
+        if ch == "\\":
+            _blank_escape(expandable, plain, i)
+            i += 2
+            continue
+        if quote == '"':
+            plain[i] = " "
+            quote = _next_quote(quote, ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            expandable[i] = plain[i] = " "
+        i += 1
+    return "".join(expandable), "".join(plain)
+
+
+def _assigned_before(
+    pos: int,
+    name: str,
+    assignments: list[tuple[int, int, str]],
+    separators: list[int],
+) -> bool:
+    """Whether an earlier command segment assigned ``name`` before the reference at ``pos``."""
+    return any(
+        assigned == name and start < pos and any(end <= separator < pos for separator in separators)
+        for start, end, assigned in assignments
+    )
+
+
 def _command_references(command: str, where: str) -> list[EnvReference]:
-    """Required env references in one shell command, minus variables the command assigns itself."""
-    assigned = set(_ASSIGN_RE.findall(command))
+    """Required env references in one shell command, minus variables an earlier command segment assigns."""
+    expandable, plain = _shell_masks(command)
+    separators = [i for i, ch in enumerate(plain) if ch in _SEPARATORS]
+    assignments = [(m.start(), m.end(), m.group(1)) for m in _ASSIGN_RE.finditer(plain)]
     found: list[EnvReference] = []
     seen: set[str] = set()
-    for match in _ENV_REF_RE.finditer(command):
+    for match in _ENV_REF_RE.finditer(expandable):
         name = match.group(1)
-        if name in assigned or name in seen:
+        if name in seen or _assigned_before(match.start(), name, assignments, separators):
             continue
         seen.add(name)
         found.append(EnvReference(name, where))
@@ -121,9 +178,10 @@ def referenced_env(spec: Mapping[str, Any], *, loop_name: str | None = None) -> 
     return refs
 
 
-def base_env_names() -> frozenset[str]:
-    """Variables the run environment always provides: agent allowlist and the step run id."""
-    return frozenset({_run_id_env(), *agentenv.AGENT_ENV_ALLOWLIST})
+def base_env_names(environ: Mapping[str, str] | Iterable[str] | None = None) -> frozenset[str]:
+    """Variables the actual environment provides plus the step run id."""
+    env = os.environ if environ is None else environ
+    return frozenset({_run_id_env(), *env})
 
 
 def spec_env_names(spec: Mapping[str, Any] | None) -> set[str]:
@@ -135,13 +193,18 @@ def spec_env_names(spec: Mapping[str, Any] | None) -> set[str]:
         names.update(_PROJECT_ENV_VARS)
     if spec.get(SPEC_COMMIT_VIA_KEY):
         names.add("FABRIKANT_COMMIT_VIA")
+    if spec.get(PROTECTED_PATHS_KEY):
+        names.add(POLICY_ENV)
+    for key, var in _HOSTING_SPEC_VARS.items():
+        if str(spec.get(key) or "").strip():
+            names.add(var)
     return names
 
 
 def run_env_names(environ: Mapping[str, str] | None = None, spec: Mapping[str, Any] | None = None) -> set[str]:
     """Names provided by the local/in-process run environment (process env plus built-ins)."""
     env = os.environ if environ is None else environ
-    return set(env) | set(base_env_names()) | spec_env_names(spec)
+    return set(base_env_names(env)) | spec_env_names(spec)
 
 
 def missing_env_references(
@@ -151,7 +214,7 @@ def missing_env_references(
     loop_name: str | None = None,
 ) -> list[EnvReference]:
     """References of ``spec`` whose name is absent from ``available`` (plus derived spec vars)."""
-    names = set(available) | set(base_env_names()) | spec_env_names(spec)
+    names = set(base_env_names(available)) | spec_env_names(spec)
     return [ref for ref in referenced_env(spec, loop_name=loop_name) if ref.name not in names]
 
 
@@ -179,4 +242,4 @@ def configured_run_env_names(
     job_names = configured_job_env_names(env)
     if job_names is None:
         return run_env_names(env, spec)
-    return set(job_names) | set(base_env_names()) | spec_env_names(spec)
+    return set(base_env_names(job_names)) | spec_env_names(spec)
