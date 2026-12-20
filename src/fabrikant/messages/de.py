@@ -1007,7 +1007,6 @@ MESSAGES: dict[str, str] = {
     "k8s.cluster.read_failed": "Lesen von {path} aus dem Pod fehlgeschlagen (Exit {code})",
     "k8s.cluster.too_large": "{path} aus dem Pod ist größer als {limit} Bytes",
     "k8s.cluster.exec_no_status": "Exec-Stream ohne Exit-Status beendet (Verbindung verloren oder Container weg)",
-    "k8s.cluster.exec_failed": "Exec im Pod fehlgeschlagen: {message}",
     "k8s.cluster.exec_lost": "die Exec-Sitzung im Pod ging verloren (Runtime-Fehler): {message}",
     "k8s.client.cannot_start": "Ausführungs-Pod kann nicht starten: {reason}",
     "k8s.client.pod_ended": "Ausführungs-Pod vorzeitig beendet ({phase}): {reason}",
