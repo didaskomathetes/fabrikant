@@ -1,8 +1,9 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation); references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-20: a paused run releases its local branch and re-attaches on resume (ADR 0106)
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation; references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-20: a paused run releases its local branch and re-attaches on resume)
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
 **Amendment 2026-12-08:** loop-level `max_parallel` for loops that must not run more than n times at once across all issues/PRs (issue #387).
+**Amendment 2026-12-20:** a paused run releases its local branch and re-attaches it on resume (ADR 0106, issue #709).
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
 **Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
 ADR 0020 (`worktree: false` loops occupy no slot instead of having their own lock).
@@ -20,17 +21,19 @@ poll runs that did not get the lock were dropped.
 ## Overview
 
 Each run gets its own worktree with a lease file; the lease is heartbeated while the
-run is alive and removed only after the agent state merge and the worktree cleanup.
+run is alive and removed only after the agent state merge and the worktree cleanup (on pause: after the
+branch release, ADR 0106).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Created: run start (worktree + lease)
+    [*] --> Created: run start (lease, then worktree detached at origin/<branch>)
     Created --> Running: heartbeat (every 30 s)
-    Running --> Paused: needs_approval (worktree kept)
-    Paused --> Running: approval (resume, same worktree)
-    Running --> Merged: run end (pass / fail / error)
-    Paused --> Merged: reject
-    Merged --> Removed: agent state merge + worktree cleanup
+    Running --> Paused: needs_approval (agent state merge, pause artifacts saved, branch released, lease released; worktree kept)
+    Paused --> Running: approval (wait for lease release, new lease, restore workspace, re-attach branch or stay detached)
+    Paused --> Paused: resume deferred (lease wait timed out)
+    Running --> Ended: run end (pass / fail / error)
+    Paused --> Ended: reject
+    Ended --> Removed: agent state merge + worktree cleanup
     Removed --> [*]
     Running --> Orphaned: crash / kill
     Orphaned --> Removed: server start (lease expired)
@@ -39,8 +42,10 @@ stateDiagram-v2
 ## Decision
 
 - **Worktree per run:** `<WORKTREES_DIR>/<project>/<run_id>`, detached at
-  `origin/<branch>`, created at run start. A resume after approval uses the
-  existing worktree unchanged (no fetch/reset). Specs without `repo:`
+  `origin/<branch>`, created at run start. A resume after approval reuses the
+  existing worktree (no fetch/reset to `origin/<branch>`): the saved pause workspace is restored into it
+  (ADR 0075) and the local branch re-attached when free, else the run stays detached at the saved commit
+  (ADR 0106). Specs without `repo:`
   keep working directly in `root` (no isolation, no cleanup), see “Specs without `repo:`”.
 - **Cleanup:** At run end (pass/fail/error) and on reject the worktree is
   removed; a run in `needs_approval` keeps it. At server start,
@@ -78,7 +83,8 @@ stateDiagram-v2
   parallelism additionally — for real parallelism it must be > 1.
 - More disk space and `git fetch` load (one worktree per run); concurrent runs
   of the same project must not check out the same branch (branch names per
-  issue/run; dedup covers the normal case).
+  issue/run; dedup covers the normal case). A paused run does not hold its branch: it detaches on pause and
+  re-attaches on resume (ADR 0106).
 - The slot counter is process-local: `fabrikant approve` (CLI) does not count against a
   running server. The agent state, in contrast, is locked across processes.
 - Other files in `state/` (e.g. `reply-<n>.md`, `review-<n>.json`) are
@@ -91,7 +97,9 @@ Every run worktree has a lease file `<WORKTREES_DIR>/<project>/<run_id>.lease`
 (JSON: `pid`, `heartbeat`, `token`; outside the git tree). It is written before the
 worktree is created, renewed by a heartbeat thread every `config.WORKTREE_LEASE_HEARTBEAT_S` (30 s),
 and deleted only after agent state merge and worktree cleanup (run end, pause) or on
-worktree removal. The heartbeat renews only its own lease (token); if the lease is
+worktree removal. On pause the order is: agent state merge, branch release (ADR 0106), lease release; a resume in
+the same process waits for that lease release (bounded by `config.WORKTREE_LEASE_TIMEOUT_S`) before it restores
+the worktree. The heartbeat renews only its own lease (token); if the lease is
 gone or has been taken over, it does not recreate it. Writing/renewing/deleting the lease run
 under a project-wide `flock` (`gitops.lease_lock`, `<WORKTREES_DIR>/<project>.lock`);
 the lock is host-local, multiple instances/hosts are handled by issue #86. In cleanup, only the
