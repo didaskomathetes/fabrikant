@@ -106,6 +106,18 @@ def _http(url: str, method: str = "GET", body: dict | None = None, token: str = 
         return e.code, json.loads(raw) if raw else {}
 
 
+def _http_text(url: str, token: str = "") -> tuple[int, str]:
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {token}"} if token else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+
 def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
     sleep = hold_seconds or 2
     test_cmd = f'test "$(cat app.py)" = "{ANSWER}" && sleep {sleep} && echo test-ok'
@@ -274,6 +286,41 @@ def _read_record(base: str, token: str, project: str, run_id: str) -> dict:
     return record
 
 
+def _read_run_log(base: str, token: str, project: str, run_id: str) -> str:
+    status, text = _http_text(f"{base}/api/run/{run_id}/log?project={project}", token=token)
+    if status == 404:
+        return ""
+    assert status == 200, f"GET run log of {run_id} failed ({status}): {text}"
+    return text
+
+
+def _record_diagnostics(record: dict) -> str:
+    """Compact record fields for failure messages (the full record repr is truncated in CI logs)."""
+    steps = [
+        {
+            "name": step.get("name"),
+            "status": step.get("status"),
+            "failure_kind": step.get("failure_kind"),
+            "summary": step.get("summary"),
+        }
+        for step in record.get("steps", [])
+    ]
+    return json.dumps(
+        {
+            "id": record.get("id"),
+            "status": record.get("status"),
+            "failure_kind": record.get("failure_kind"),
+            "error": record.get("error"),
+            "steps": steps,
+        },
+        sort_keys=True,
+    )
+
+
+def _log_tail(text: str, lines: int = 20) -> str:
+    return "\n".join(text.splitlines()[-lines:])
+
+
 def test_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
     _clear_app_env(monkeypatch)
     with pytest.raises(pytest.skip.Exception):
@@ -435,22 +482,30 @@ def test_deleting_the_server_pod_does_not_stop_the_run():
         record: dict = {}
         deleted_pod = ""
         deleted_job = ""
+        log_text = ""
         deadline = time.monotonic() + RUN_DEADLINE_SECONDS
         while time.monotonic() < deadline:
             record = _read_record(base, token, SERVER_KILL_PROJECT, run_id)
             run_status = str(record.get("status") or "")
             jobs = _job_names(namespace, run_id)
             if run_status == "running" and jobs:
-                pods = _server_pod_names(namespace, release)
-                assert pods, f"server Pod missing in namespace {namespace}"
-                deleted_pod, deleted_job = pods[0], jobs[0]
-                _kubectl("delete", "pod", deleted_pod, namespace=namespace)
-                break
+                log_text = _read_run_log(base, token, SERVER_KILL_PROJECT, run_id)
+                # Delete only once the test step is in progress: the run Job pod then holds the run lease,
+                # so the replacement server Pod's startup reaper leaves the running record alone (#747, #858).
+                if "▶ test [shell]" in log_text:
+                    pods = _server_pod_names(namespace, release)
+                    assert pods, f"server Pod missing in namespace {namespace}"
+                    deleted_pod, deleted_job = pods[0], jobs[0]
+                    _kubectl("delete", "pod", deleted_pod, namespace=namespace)
+                    break
             if run_status in TERMINAL:
-                pytest.fail(f"run {run_id} ended before the server Pod could be deleted: {record}")
+                pytest.fail(f"run {run_id} ended before the server Pod could be deleted: {_record_diagnostics(record)}")
             time.sleep(RUN_POLL_INTERVAL_SECONDS)
         else:
-            pytest.fail(f"run {run_id} was not observed running with a run Job: {record}")
+            pytest.fail(
+                f"run {run_id} was not observed in its test step with a run Job: "
+                f"{_record_diagnostics(record)}\nrun log tail:\n{_log_tail(log_text)}"
+            )
         assert deleted_pod and deleted_job, f"the server Pod or the run Job of {run_id} was not found"
 
     replacement_pod = _wait_for_new_server_pod(namespace, release, deleted_pod)
@@ -467,9 +522,16 @@ def test_deleting_the_server_pod_does_not_stop_the_run():
             time.sleep(RUN_POLL_INTERVAL_SECONDS)
         else:
             pytest.fail(
-                f"run {run_id} did not reach a terminal status after deleting server Pod {deleted_pod}: {record}"
+                f"run {run_id} did not reach a terminal status after deleting server Pod {deleted_pod}: "
+                f"{_record_diagnostics(record)}"
             )
 
-        assert record.get("status") == "pass", record
-        assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}
-        assert all(s.get("status") in {"pass", "skipped"} for s in record.get("steps", [])), record
+        log_text = _read_run_log(base, token, SERVER_KILL_PROJECT, run_id)
+        assert record.get("status") == "pass", (
+            f"run {run_id} did not pass after deleting server Pod {deleted_pod}: "
+            f"{_record_diagnostics(record)}\nrun log tail:\n{_log_tail(log_text)}"
+        )
+        assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}, (
+            _record_diagnostics(record)
+        )
+        assert all(s.get("status") in {"pass", "skipped"} for s in record.get("steps", [])), _record_diagnostics(record)
