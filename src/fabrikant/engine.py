@@ -524,6 +524,26 @@ def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
     return raw if raw.isdigit() else ""
 
 
+def _gate_repo(spec: dict, loop_name: str) -> str:
+    """Repository a loop's PR gate belongs to: its trigger repo, else the project's ``github``, else a step repo.
+
+    A loop whose trigger is not ``on_pr`` (e.g. ``on_issue`` or a manually triggered loop) can still open, review
+    and merge a PR; the repo may only be configured on its triggers or repo-bearing steps (the develop template)."""
+    loop = (spec.get("loops") or {}).get(loop_name)
+    loop = loop if isinstance(loop, dict) else {}
+    triggers = [t for t in loop.get("triggers") or [] if isinstance(t, dict)]
+    for ttype in ("on_pr", ""):
+        for trig in triggers:
+            if (not ttype or trig.get("type") == ttype) and (repo := str(trig.get("repo") or "").strip()):
+                return repo
+    if repo := str(spec.get("github") or "").strip():
+        return repo
+    for step in loop.get("steps") or []:
+        if isinstance(step, dict) and (repo := str(with_default_repo(spec, step).get("repo") or "").strip()):
+            return repo
+    return ""
+
+
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
     """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
 
@@ -531,7 +551,8 @@ def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
     head when the gate opens keeps the approval bound to the head the approver saw. A PR gate fails closed (a
     retryable run failure) when its PR number or repository cannot be resolved or its head cannot be read: it never
     opens unbound, so a push during the approval wait cannot be merged under the old approval. A gate not tied to a
-    PR (no PR link, ``pr_url`` or ``pr_number``) stays unbound."""
+    PR (no PR link, ``pr_url`` or ``pr_number``) stays unbound; a bare ``pr_number`` on a spec with no repository
+    configuration also stays unbound (there is no PR link the gate could bind to)."""
     if approval.head_sha or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
         return approval
     link = str(approval.pr or rn.ctx.get("pr_url") or "").strip()
@@ -544,8 +565,10 @@ def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
         rn.emit(message, Level.ERROR)
         raise StepFailure(message, FailureKind.TRANSIENT)
     loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
-    repo = retry_chains.trigger_repo(rn.spec, loop_name, "on_pr")
+    repo = _gate_repo(rn.spec, loop_name)
     if not repo:
+        if not link:
+            return approval
         message = _t("engine.approval_head_repo_unresolved", number=number)
         rn.emit(message, Level.ERROR)
         raise StepFailure(message, FailureKind.TRANSIENT)
