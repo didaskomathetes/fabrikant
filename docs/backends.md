@@ -274,8 +274,10 @@ Can be enabled individually; see the ADRs.
   forwards while the command runs, and copies the result bundle back (sizes bounded while reading). The environment
   travels over the exec stream into a memory-backed volume and is deleted before the command starts: no credential
   in the argv, the pod spec, a Secret or on a disk. A pod that does not start within `FABRIKANT_K8S_STARTUP_TIMEOUT`
-  fails the step (class `environment`) independently of the step timeout; an unreachable Kubernetes API fails it as
-  `transient`. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
+  (or cannot start: image/config) fails the step (class `environment`) independently of the step timeout; an
+  unreachable Kubernetes API, a vanished/evicted execution pod or a lost exec session fails it as `transient`
+  (runtime unavailable) and the summary names the pod's termination reason and kubelet message (e.g. `Evicted` and
+  the EmptyDir limit) when the pod status is readable. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
   pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
   namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
