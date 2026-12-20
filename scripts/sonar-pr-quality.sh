@@ -24,6 +24,9 @@ while [ $# -gt 0 ]; do
 done
 
 out="$(mktemp)"; err="$(mktemp)"
+# SC2317 ("unreachable") is a false positive: `cleanup` runs via the trap below,
+# which shellcheck cannot see as an invocation.
+# shellcheck disable=SC2317
 cleanup() { rm -f "$out" "$err"; }
 trap cleanup EXIT
 
