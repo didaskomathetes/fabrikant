@@ -598,15 +598,17 @@ def test_script_drift_warnings_report_differing_packaged_copy(tmp_path, monkeypa
     assert any("scripts/sub/helper.py" in w for w in warnings)
 
 
-def test_script_drift_warnings_ignore_compatibility_shim_for_packaged_copy(tmp_path, monkeypatch):
-    packaged = _packaged(tmp_path, monkeypatch, **{"pr-status.py": "canonical\n"})
+@pytest.mark.parametrize("name", ["pr-status.py", "wait-ci.py"])
+def test_script_drift_warnings_ignore_compatibility_shim_for_packaged_copy(tmp_path, monkeypatch, name):
+    packaged = _packaged(tmp_path, monkeypatch, **{name: "canonical\n"})
     spec = tmp_path / "proj" / "x.fabrikant.yaml"
     scripts = spec.parent / "scripts"
     scripts.mkdir(parents=True)
-    shim = Path(__file__).resolve().parent.parent / "scripts" / "pr-status.py"
-    (scripts / "pr-status.py").write_text(shim.read_text())
-    assert (scripts / "pr-status.py").read_bytes() != (packaged / "pr-status.py").read_bytes()
+    shim = Path(__file__).resolve().parent.parent / "scripts" / name
+    (scripts / name).write_text(shim.read_text())
+    assert (scripts / name).read_bytes() != (packaged / name).read_bytes()
     assert spec_sources.script_drift_warnings(spec) == []
+    assert spec_sources._is_packaged_shim(scripts / name, name) is True
 
 
 def test_script_drift_warnings_report_stale_copy_that_is_neither_shim_nor_packaged(tmp_path, monkeypatch):
@@ -624,6 +626,22 @@ def test_script_drift_warnings_report_stale_copy_that_is_neither_shim_nor_packag
     assert len(warnings) == 1
     assert str(scripts / "pr-status.py") in warnings[0]
     assert str(packaged / "pr-status.py") in warnings[0]
+
+
+def test_is_packaged_shim_requires_matching_locator_and_runner(tmp_path):
+    rel = "sub/helper.py"
+    locator = spec_sources._shim_locator(rel)
+    path = tmp_path / "helper.py"
+    assert locator == 'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / "sub" / "helper.py"'
+    path.write_text(f"{spec_sources._SHIM_MARKER}\n{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is True
+    path.write_text(f"{spec_sources._SHIM_MARKER}\n{locator}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+    path.write_text(f"{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+    assert spec_sources._is_packaged_shim(tmp_path, rel) is False
+    path.write_bytes(b"\xff\xfe")
+    assert spec_sources._is_packaged_shim(path, rel) is False
 
 
 def test_script_drift_warnings_report_undecodable_local_copy(tmp_path, monkeypatch):

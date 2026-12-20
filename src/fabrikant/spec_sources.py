@@ -177,6 +177,29 @@ def _content_differs(first: Path, second: Path) -> bool:
         return False
 
 
+_SHIM_MARKER = "Compatibility shim: the helper lives in the package"
+_SHIM_RUNNER = 'runpy.run_path(str(PACKAGED_SCRIPT), run_name="__main__")'
+
+
+def _shim_locator(rel: str) -> str:
+    """The ``PACKAGED_SCRIPT`` assignment a repository compatibility shim has for packaged path ``rel``."""
+    target = " / ".join(f'"{part}"' for part in Path(rel).parts)
+    return f'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / {target}'
+
+
+def _is_packaged_shim(local: Path, rel: str) -> bool:
+    """True if ``local`` is the repository's compatibility shim that runs packaged ``rel``.
+
+    Recognizes the shim by its shape (marker, locator for the same packaged path, runpy
+    invocation) rather than a name allowlist; a real local copy that differs from both the
+    packaged script and the shim stays reported."""
+    try:
+        source = local.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return _SHIM_MARKER in source and _shim_locator(rel) in source and _SHIM_RUNNER in source
+
+
 def _packaged_scripts() -> dict[str, Path]:
     """Relative paths (``scripts/<name>``) of the packaged helpers → their source file, packaged copies winning."""
     packaged: dict[str, Path] = {}
@@ -201,9 +224,11 @@ def script_drift_warnings(spec_path: str | Path) -> list[str]:
     (:func:`resolve_relative`). Installation-level copies are reported once per process. Only
     same-named packaged scripts are compared: a deployment's own script (a name not shipped with
     fabrikant) is intentional and never reported; shipped script directories themselves are skipped
-    (a source checkout's repository ``scripts/`` lives under ``FABRIKANT_HOME``). The warning names the
-    local file and packaged source so the operator can update or remove the stale copy. An unreadable
-    file is not claimed to differ."""
+    (a source checkout's repository ``scripts/`` lives under ``FABRIKANT_HOME``). A local compatibility
+    shim that locates and runs the same packaged helper is treated as up to date, so a synced repository
+    ``scripts/`` does not warn permanently (ADR 0107). The warning names the local file and packaged
+    source so the operator can update or remove the stale copy. An unreadable file is not claimed to
+    differ."""
     packaged_scripts = _packaged_scripts()
     local_dirs = (
         (Path(spec_path).parent / "scripts", False),
@@ -227,7 +252,7 @@ def script_drift_warnings(spec_path: str | Path) -> list[str]:
             resolved = local.resolve()
             if resolved in seen_files:
                 continue
-            if not _content_differs(packaged, local):
+            if not _content_differs(packaged, local) or _is_packaged_shim(local, rel):
                 continue
             if once_per_process:
                 if str(resolved) in _warned_tool_script_drift:
