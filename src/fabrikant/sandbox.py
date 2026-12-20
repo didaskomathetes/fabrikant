@@ -36,7 +36,9 @@ steps the spec helpers named in their command):
      descend from the base commit (or from an anchor the caller named explicitly, #581,
      ADR 0054 amendment 2026-12-16), no path with a `.git` component, then the diff computed
      by the host via `git apply` into the worktree — result like an agent on the
-     host that does not commit. The agent's own commits are squashed in the process.
+     host that does not commit. The agent's own commits are squashed in the process;
+     merges the result made (e.g. the PR branch merging `origin/main`) are preserved as
+     `MERGE_HEAD` so the next commit keeps them as a merge (ADR 0054 amendment 2026-12-20).
 
 Locally ignored files stay outside — with one exception: the exchange directory
 `config.HARNESS_DIR` (brief, session plan, audit report) travels in both directions
@@ -827,12 +829,78 @@ def _result_history_is_sound(ex: Exchange, workdir: str) -> bool:
     )
 
 
+def _is_ancestor(workdir: str, ancestor: str, descendant: str) -> bool:
+    return _run_git(workdir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+
+def _is_published(workdir: str, commit: str) -> bool:
+    """Whether ``commit`` is reachable from a remote-tracking ref (published history)."""
+    return not _run_git(workdir, "rev-list", "-n", "1", commit, "--not", "--remotes").stdout.strip()
+
+
+def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
+    """Published commits the result merged in that the next host commit must keep as merge parents (oldest first).
+
+    Walks the result's first-parent chain through the new commits above the exchange base and its anchors,
+    collecting every published non-first parent of the merges along it. The walk stops at an ancestor of the
+    base/anchors, when the chain leaves their ancestry (a checked-out branch outside it), or at a published
+    commit (already on the remote). The synthetic base, unpublished parents, parents already contained in the
+    host ``HEAD`` (including ``HEAD`` itself) and duplicates are dropped."""
+    accepted = (ex.base, *ex.anchors)
+    head_proc = _run_git(workdir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head = head_proc.stdout.decode().strip() if head_proc.returncode == 0 else ""
+    current = _git(workdir, "rev-parse", "--verify", f"{ex.result_ref}^{{commit}}").stdout.decode().strip()
+    found: list[str] = []
+    seen: set[str] = set()
+    while not any(_is_ancestor(workdir, current, commit) for commit in accepted):
+        if not any(_is_ancestor(workdir, commit, current) for commit in accepted) or _is_published(workdir, current):
+            break
+        fields = _git(workdir, "rev-list", "--parents", "-n", "1", current).stdout.decode().split()
+        parents = fields[1:]
+        for parent in parents[1:]:
+            if parent == ex.base or parent in seen or not _is_published(workdir, parent):
+                continue
+            if head and _is_ancestor(workdir, parent, head):
+                continue
+            seen.add(parent)
+            found.append(parent)
+        if not parents:
+            break
+        current = parents[0]
+    found.reverse()
+    return tuple(found)
+
+
+_MERGE_STATE_FILES = ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE")
+
+
+def clear_merge_state(workdir: str | Path) -> None:
+    """Remove pending merge state left by a result (``MERGE_HEAD``, ``MERGE_MSG``, ``MERGE_MODE``)."""
+    git_dir = Path(_git(str(workdir), "rev-parse", "--absolute-git-dir").stdout.decode().strip())
+    for name in _MERGE_STATE_FILES:
+        (git_dir / name).unlink(missing_ok=True)
+
+
+def _record_merges(workdir: str, parents: tuple[str, ...]) -> None:
+    """Rewrite the host repository's merge state: ``parents`` in ``MERGE_HEAD`` (empty = clear it), no stale
+    ``MERGE_MSG``/``MERGE_MODE`` so the next ``git commit`` either creates a merge of exactly these parents or an
+    ordinary commit."""
+    clear_merge_state(workdir)
+    if parents:
+        git_dir = Path(_git(workdir, "rev-parse", "--absolute-git-dir").stdout.decode().strip())
+        (git_dir / "MERGE_HEAD").write_text("\n".join(parents) + "\n", encoding="ascii")
+
+
 def apply_result(ex: Exchange, workdir: str) -> bool:
     """Take over the container's result bundle into the worktree. False = no result.
+
+    A merge in the result is kept as merge state (``MERGE_HEAD``), so the next git commit records
+    the merge parents instead of squashing the merged-in commits into the run's own changes.
 
     Raises:
         SandboxError: bundle invalid/not a regular file, result descends neither from the base
             commit nor from an anchor, unsafe path or the diff cannot be applied."""
+    _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
@@ -864,6 +932,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
         raise SandboxError(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
     if patch:
         _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
+    _record_merges(workdir, _result_merge_parents(ex, workdir))
     return True
 
 
