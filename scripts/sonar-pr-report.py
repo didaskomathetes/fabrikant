@@ -347,54 +347,66 @@ class QualityReport:
             lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
         return lines
 
+    def _render_coverage(self) -> list[str]:
+        if not self.coverage_measured:
+            return [f"- Coverage: {COVERAGE_NOT_MEASURED}"]
+        cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
+        lines = [f"- Coverage of changed lines: **{cov}**"]
+        lines.append(
+            "- Coverage covers Python and UI JavaScript."
+            if self.javascript_coverage
+            else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
+        )
+        for path, nums in sorted(self.uncovered.items()):
+            lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
+        return lines
+
+    def _render_finding_areas(self, found: FindingsSummary) -> list[str]:
+        if not found.areas:
+            return []
+        lines = ["- Areas with the most findings:"]
+        for area in found.areas:
+            rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
+            lines.append(f"  - `{area.path}`: {area.count}{rule}:")
+            for issue in area.findings[:MAX_LISTED_PER_AREA]:
+                lines.append(issue.list_item("    "))
+            extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
+            if extra:
+                lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
+        if found.more_areas:
+            lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
+        return lines
+
+    def _render_findings(self) -> list[str]:
+        found = self.findings
+        if found is None:
+            return []
+        # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
+        link = f" — [issues browser]({found.url})" if found.url else ""
+        changed = f" ({found.on_changed_lines} on changed lines)" if found.on_changed_lines else ""
+        lines = ["", f"### SonarQube findings (PR #{self.pr})", ""]
+        lines.append(f"- Open issues in the PR analysis: **{found.total}**{changed}{link}")
+        if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
+            severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
+            lines.append(f"- By severity: {severity_line}")
+        lines += self._render_finding_areas(found)
+        if found.listed:
+            lines.append("- Most severe findings:")
+            for issue in found.listed:
+                lines.append(issue.list_item("  "))
+            if found.omitted:
+                lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+        return lines
+
     def render(self) -> str:
         lines = [f"## Quality report PR #{self.pr} (`{self.sha[:7]}`, SonarQube + diff-cover, advisory)", ""]
         lines += self._render_gate()
-        if self.coverage_measured:
-            cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
-            lines.append(f"- Coverage of changed lines: **{cov}**")
-            lines.append(
-                "- Coverage covers Python and UI JavaScript."
-                if self.javascript_coverage
-                else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
-            )
-            for path, nums in sorted(self.uncovered.items()):
-                lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
-        else:
-            lines.append(f"- Coverage: {COVERAGE_NOT_MEASURED}")
-        changed_lines = self._render_changed_files()
-        lines += changed_lines
+        lines += self._render_coverage()
+        lines += self._render_changed_files()
         no_analysed = bool(self.changed_files) and all(not f.analysed for f in self.changed_files)
         if not no_analysed:
             lines += self._render_metrics()
-            if self.findings is not None:
-                found = self.findings
-                lines += ["", f"### SonarQube findings (PR #{self.pr})", ""]
-                # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
-                link = f" — [issues browser]({found.url})" if found.url else ""
-                changed = f" ({found.on_changed_lines} on changed lines)" if found.on_changed_lines else ""
-                lines.append(f"- Open issues in the PR analysis: **{found.total}**{changed}{link}")
-                severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
-                if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
-                    lines.append(f"- By severity: {severity_line}")
-                if found.areas:
-                    lines.append("- Areas with the most findings:")
-                    for area in found.areas:
-                        rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
-                        lines.append(f"  - `{area.path}`: {area.count}{rule}:")
-                        for issue in area.findings[:MAX_LISTED_PER_AREA]:
-                            lines.append(issue.list_item("    "))
-                        extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
-                        if extra:
-                            lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
-                    if found.more_areas:
-                        lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
-                if found.listed:
-                    lines.append("- Most severe findings:")
-                    for issue in found.listed:
-                        lines.append(issue.list_item("  "))
-                    if found.omitted:
-                        lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+            lines += self._render_findings()
         lines += self._render_analyzers()
         lines += ["", f"{MARKER_PREFIX} sha={self.sha} -->"]
         return "\n".join(lines)
