@@ -67,6 +67,11 @@ All notable changes to fabrikant are documented here. The format follows
   same commit, so another run can check out, commit and push the same PR branch. Resuming re-attaches the branch
   when free (or stays detached at the saved commit when another worktree holds it), and a resumed merge step still
   reports a PR head moved by the other run (#709).
+- A run paused on a branch origin already carries no longer saves a same-tree re-commit of the published head as
+  its pause artifact: the published head (synced best effort, so a stale tracking ref cannot hide it) stands
+  instead, so the resumed branch does not diverge from the remote by SHA and its next push — which requires the
+  remote head as an ancestor — no longer refuses forever (#850). A squash refusal that still sees a divergence
+  names the local head, the remote head and the merge-base.
 - PR merges are bound to the head the run's gate approved (#620, ADR 0105): a gate records the approved PR
   number and head (`pr_approved_head_number`, `pr_approved_head_sha`), and `pr_merge` merges or enqueues only that
   head (or the update-branch commit the step made from it), failing `outcome` as "approval stale (head moved

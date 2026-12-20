@@ -765,7 +765,7 @@ def test_orphan_sweep_logs_store_errors_and_continues(monkeypatch, logs):
     assert "configured down" in logs()
 
 
-# ── resume on an already-published branch (issue #850) ───────────────────────
+# ── pause/resume on an already-published branch (issue #850) ──────────────────
 
 
 def _git_out(repo, *args: str, env: dict | None = None) -> str:
@@ -819,10 +819,11 @@ def _clone(dest: Path, origin: Path, *, identity: bool = True) -> Path:
     return dest
 
 
-def test_resume_on_a_published_branch_reuses_the_remote_head(tmp_path):
-    """#850: the pause artifact holds a re-commit of the change the branch already carries on origin (same tree,
-    different SHA). Resetting the branch to it would diverge from the remote by SHA with the same tree, and every
-    later squash push would refuse. The remote head wins instead, and the resumed run's work pushes after all."""
+def test_pause_resume_on_a_published_branch_reuses_the_remote_head(tmp_path):
+    """#850: the worktree branch stands on a re-commit of the change the branch already carries on origin (same
+    tree, different SHA). Saving the re-commit would diverge from the remote by SHA with the same tree, and every
+    later squash push would refuse. The pause saves the published head instead, so the resumed run's work pushes
+    after all."""
     from fabrikant import pushpolicy
 
     store = DirectoryStore(tmp_path / "artifacts")
@@ -831,10 +832,14 @@ def test_resume_on_a_published_branch_reuses_the_remote_head(tmp_path):
     _git_out(repo, "checkout", "-q", "-B", "work", recommit)
     store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
 
+    # the artifact carries the published head, not the re-commit: no second commit of the same change.
+    meta, bundle, _tar = pauseartifacts._parse_workspace(store.get("proj", "run-1", WORKSPACE))
+    assert meta["head"] == published and meta["branch"] == "work" and not bundle
+
     dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
     assert pauseartifacts.restore_workspace("proj", "run-1", dest, store) is True
 
-    # no second commit of the same change: the branch stands on the remote head, not on the re-commit.
+    # the resume re-attaches the branch at the saved commit — the published head.
     assert _git_out(dest, "rev-parse", "refs/heads/work") == published
     assert _git_out(dest, "rev-parse", "refs/remotes/origin/work") == published
     assert _git_out(dest, "rev-parse", "--abbrev-ref", "HEAD") == "work"
@@ -868,7 +873,7 @@ def test_resume_keeps_a_pause_commit_that_descends_from_the_remote_head(tmp_path
 
 def test_resume_keeps_a_diverged_pause_commit_with_different_content(tmp_path):
     """The pause commit carries a change the remote does not have (a different tree): keeping it stays the
-    behaviour — a real divergence is for the push to refuse (with its diagnostics), not for the resume to rewrite."""
+    behaviour — a real divergence is for the push to refuse (with its diagnostics), not for the pause to rewrite."""
     store = DirectoryStore(tmp_path / "artifacts")
     repo, _published, _recommit = _published_change_repo(tmp_path)
     _git_out(repo, "checkout", "-q", "-B", "work", "origin/main")
@@ -894,10 +899,9 @@ def test_resume_of_a_fully_published_head_keeps_it(tmp_path):
     assert _git_out(dest, "rev-parse", "refs/heads/work") == published
 
 
-def test_resume_target_keeps_the_saved_commit_when_trees_cannot_be_read(tmp_path, monkeypatch):
-    """A tree lookup that cannot run (a broken object store) never rewrites the resume target."""
+def test_saved_head_keeps_a_commit_when_trees_cannot_be_read(tmp_path, monkeypatch):
+    """A tree lookup that cannot run (a broken object store) never rewrites the saved head."""
     repo, _published, recommit = _published_change_repo(tmp_path)
-    _git_out(repo, "checkout", "-q", "-B", "work", recommit)
     real_git = pauseartifacts.git
 
     def fake_git(root, *args, **kw):
@@ -906,4 +910,20 @@ def test_resume_target_keeps_the_saved_commit_when_trees_cannot_be_read(tmp_path
         return real_git(root, *args, **kw)
 
     monkeypatch.setattr(pauseartifacts, "git", fake_git)
-    assert pauseartifacts._resume_target(repo, "work", recommit) == recommit
+    assert pauseartifacts._saved_head(repo, "work", recommit) == recommit
+
+
+def test_saved_head_syncs_a_missing_tracking_ref_before_yielding_to_the_remote(tmp_path):
+    """A pause can outlive the last fetch: the tracking ref may be missing while origin carries the branch.
+    The best-effort sync brings it back, so the published head is not hidden and the re-commit still yields."""
+    repo, published, recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "update-ref", "-d", "refs/remotes/origin/work")
+    assert pauseartifacts._saved_head(repo, "work", recommit) == published
+
+
+def test_saved_head_syncs_a_stale_tracking_ref_before_yielding_to_the_remote(tmp_path):
+    """Another run can push the branch after this repo's last fetch (ADR 0106): a stale tracking ref must not
+    hide the published head — the duplicate check compares against the synced head, not the stale one."""
+    repo, published, recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "update-ref", "refs/remotes/origin/work", _git_out(repo, "rev-parse", "main"))
+    assert pauseartifacts._saved_head(repo, "work", recommit) == published
