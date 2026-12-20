@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from .. import config, egress
+from ..envvars import RUN_ID_ENV
 from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
@@ -36,7 +37,6 @@ if TYPE_CHECKING:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 CLIENT_MODULE = "fabrikant.k8s.client"
-RUN_ID_ENV = "FABRIKANT_RUN_ID"  # mirrors fabrikant.steps.shell.RUN_ID_ENV (no import of the steps package here)
 # `stop` looks once more after this delay: a client killed while creating its pod may have sent the request
 # that creates it just before the first look (the pod would otherwise wait for its claim timeout). 0: no retry.
 STOP_RETRY_S = 5.0

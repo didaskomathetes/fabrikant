@@ -304,10 +304,11 @@ def test_cancel_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.M
         test_cancel_books_canceled_and_removes_the_run_job_and_its_pods()
 
 
-def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str]:
+def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str] | None:
+    """Names of the run's Job or Job pods; ``None`` when kubectl failed (not confirmed empty)."""
     result = _kubectl("get", kind, "-o", "json", namespace=namespace, check=False)
     if result.returncode != 0:
-        return []
+        return None
     objects = json.loads(result.stdout or "{}").get("items", [])
     wanted = run_label(run_id)
     return [
@@ -318,18 +319,19 @@ def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str]:
     ]
 
 
-def _job_names(namespace: str, run_id: str) -> list[str]:
+def _job_names(namespace: str, run_id: str) -> list[str] | None:
     return _run_object_names(namespace, run_id, "jobs")
 
 
-def _pod_names(namespace: str, run_id: str) -> list[str]:
+def _pod_names(namespace: str, run_id: str) -> list[str] | None:
     return _run_object_names(namespace, run_id, "pods")
 
 
-def _execution_pod_names(namespace: str, run_id: str) -> list[str]:
+def _execution_pod_names(namespace: str, run_id: str) -> list[str] | None:
+    """Names of the run's execution pods; ``None`` when kubectl failed (not confirmed empty)."""
     result = _kubectl("get", "pods", "-o", "json", namespace=namespace, check=False)
     if result.returncode != 0:
-        return []
+        return None
     objects = json.loads(result.stdout or "{}").get("items", [])
     wanted = run_label(run_id)
     names = []
@@ -358,7 +360,7 @@ def test_develop_run_passes_as_a_run_job():
         while time.monotonic() < deadline:
             record = _read_record(base, token, PROJECT, run_id)
             run_status = str(record.get("status") or "")
-            jobs = set(_job_names(namespace, run_id))
+            jobs = set(_job_names(namespace, run_id) or [])
             if jobs:
                 last_jobs = jobs
                 seen_jobs.update(jobs)
@@ -426,9 +428,9 @@ def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
         run_id = _start_run(base, token, CANCEL_PROJECT)
 
         record: dict = {}
-        job_name = ""
-        pod_names: list[str] = []
-        execution_pods: list[str] = []
+        observed_job = ""
+        observed_pods: list[str] = []
+        observed_execution_pods: list[str] = []
         deadline = time.monotonic() + RUN_DEADLINE_SECONDS
         while time.monotonic() < deadline:
             record = _read_record(base, token, CANCEL_PROJECT, run_id)
@@ -437,17 +439,17 @@ def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
             pods = _pod_names(namespace, run_id)
             run_execution_pods = _execution_pod_names(step_namespace, run_id)
             if run_status == "running" and jobs and pods and run_execution_pods:
-                job_name = jobs[0]
-                pod_names = pods
-                execution_pods = run_execution_pods
+                observed_job = jobs[0]
+                observed_pods = pods
+                observed_execution_pods = run_execution_pods
                 break
             if run_status in TERMINAL:
                 pytest.fail(f"run {run_id} ended before it could be canceled: {record}")
             time.sleep(RUN_POLL_INTERVAL_SECONDS)
         else:
             pytest.fail(f"run {run_id} was not observed running with a run Job, pod and execution pod: {record}")
-        assert job_name and pod_names, f"run Job or pod of {run_id} was not observed before cancel"
-        assert execution_pods, f"execution pod(s) of {run_id} were not observed before cancel"
+        assert observed_job and observed_pods, f"run Job or pod of {run_id} was not observed before cancel"
+        assert observed_execution_pods, f"execution pod(s) of {run_id} were not observed before cancel"
 
         canceled = _cancel_run(base, token, CANCEL_PROJECT, run_id)
         assert canceled.get("run_id") == run_id, canceled
@@ -465,14 +467,22 @@ def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
         assert "failure_kind" not in record, record
 
         deadline = time.monotonic() + RUN_DEADLINE_SECONDS
-        jobs = _job_names(namespace, run_id)
-        pods = _pod_names(namespace, run_id)
-        execution_pods = _execution_pod_names(step_namespace, run_id)
-        while time.monotonic() < deadline and (jobs or pods or execution_pods):
-            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        jobs: list[str] | None = None
+        pods: list[str] | None = None
+        execution_pods: list[str] | None = None
+        while time.monotonic() < deadline:
+            # All three must be confirmed empty: a failed kubectl returns None, never [].
             jobs = _job_names(namespace, run_id)
             pods = _pod_names(namespace, run_id)
             execution_pods = _execution_pod_names(step_namespace, run_id)
-        assert not jobs, f"run Job(s) of {run_id} remained after cancel: {jobs}"
-        assert not pods, f"pod(s) of run {run_id} remained after cancel: {pods}"
-        assert not execution_pods, f"execution pod(s) of run {run_id} remained after cancel: {execution_pods}"
+            if jobs == [] and pods == [] and execution_pods == []:
+                break
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(
+                f"run {run_id} objects remained or could not be observed after cancel: "
+                f"jobs={jobs}, pods={pods}, execution_pods={execution_pods}"
+            )
+        assert jobs == [], f"run Job(s) of {run_id} remained after cancel: {jobs}"
+        assert pods == [], f"pod(s) of run {run_id} remained after cancel: {pods}"
+        assert execution_pods == [], f"execution pod(s) of run {run_id} remained after cancel: {execution_pods}"

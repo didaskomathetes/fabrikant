@@ -15,10 +15,16 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
+from .runmodel import TERMINAL_RUN_STATUSES
 from .runstore import STORE, RunStoreError
 
 #: Minimum interval between two store lookups while an execution waits (seconds).
 POLL_INTERVAL_S = 0.5
+#: Retry interval while a just-started run has not written its run record yet (seconds).
+CANCEL_RECORD_POLL_S = 0.02
+#: How long a cancel waits for a just-started run to write its run record (seconds).
+CANCEL_RECORD_WAIT_S = 30.0
+_TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 
 
 class RunCanceled(Exception):
@@ -160,6 +166,51 @@ def active(
         with _tokens_lock:
             if _tokens.get((project, run_id)) is token:
                 _tokens.pop((project, run_id), None)
+
+
+def _load_record(project: str, run_id: str) -> dict | None:
+    """The stored run record, or ``None`` when it does not exist yet or cannot be read."""
+    try:
+        return STORE.get_record(run_id, project)
+    except (RunStoreError, OSError):
+        return None
+
+
+def ensure_cancel_requested(
+    project: str,
+    run_id: str,
+    *,
+    active: threading.Event | None = None,
+    deadline: float | None = None,
+) -> bool:
+    """Record a cancel request for a run (ADR 0098), retrying while a just-started run has no record.
+
+    An existing request keeps its requester's audit fields (the store is not written again).
+    Returns ``False`` for a terminal run, an unknown run without an active entry, or when
+    ``deadline`` passes before the record appears. ``active`` is the event that finishes when
+    the local run ends; it is waited on between retries."""
+    record = _load_record(project, run_id)
+    if record is not None and str(record.get("status") or "") in _TERMINAL:
+        return False
+    if record is not None and record.get("cancel_requested_at"):
+        return True
+    end = time.monotonic() + max(0.0, CANCEL_RECORD_WAIT_S) if deadline is None else deadline
+    while True:
+        try:
+            request_cancel(project, run_id, actor="launcher")
+            return True
+        except (RunStoreError, ValueError):
+            if active is None or active.is_set() or time.monotonic() >= end:
+                return False
+            active.wait(min(CANCEL_RECORD_POLL_S, max(0.0, end - time.monotonic())))
+            if active.is_set():
+                return False
+            current = _load_record(project, run_id)
+            if current is not None:
+                if str(current.get("status") or "") in _TERMINAL:
+                    return False
+                if current.get("cancel_requested_at"):
+                    return True
 
 
 def request_cancel(project: str, run_id: str, *, actor: str | None = None, note: str | None = None) -> dict:

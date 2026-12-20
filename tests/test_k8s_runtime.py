@@ -223,6 +223,7 @@ def test_execution_pod_labels_the_run_when_known():
     req = _req(run_id="r-run-label")
     pod = manifests.execution_pod(SETTINGS, req)
     assert pod["metadata"]["labels"][manifests.LABEL_RUN_ID] == run_label("r-run-label")
+    assert manifests.LABEL_RUN_ID not in manifests.execution_pod(SETTINGS, _req())["metadata"]["labels"]
 
 
 def test_tmp_volume_is_sized_by_tmp_size(tmp_path):

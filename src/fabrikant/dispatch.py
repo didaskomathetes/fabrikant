@@ -310,15 +310,17 @@ class Dispatcher:
             ):
                 continue
             cancel = getattr(self.launcher, "cancel", None)
+            if not callable(cancel):
+                continue
             with self._lock:
                 if entry.cancel_sent:
                     continue
                 entry.cancel_sent = True
-            if not callable(cancel):
-                continue
             try:
                 cancel(entry.handle)
             except Exception as e:  # noqa: BLE001 - one bad cancel must not stop the dispatcher
+                with self._lock:
+                    entry.cancel_sent = False  # retry on the next tick
                 _log.warning("%s", t("dispatch.cancel_failed", run_id=run_id, error=e))
 
     def run_once(self) -> int:

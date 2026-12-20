@@ -38,9 +38,9 @@ log = logging.getLogger(__name__)
 _TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 _WATCH_BACKOFF_S = 0.5  # initial pause after an empty watch or a failed read/watch
 _WATCH_BACKOFF_MAX_S = 30.0  # cap of the exponential backoff
-_CANCEL_POLL_S = 0.02  # retry interval while a just-started Job has not written its run record yet
-_CANCEL_RECORD_WAIT_S = 30.0  # how long cancel waits for a just-started run to write its record
+_CANCEL_RECORD_WAIT_S = cancellation.CANCEL_RECORD_WAIT_S
 _CANCEL_GRACE_S = 30.0  # wait for the Job to end on its own after a cancel request before deleting it
+_JOB_CLEANUP_FAILED = "k8s.launcher.job_cleanup_failed"
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -189,7 +189,7 @@ class K8sJobLauncher:
                     delete(job_name)
                     deleted = True
                 except Exception as e:  # noqa: BLE001 - shutting down; keep the Job tracked instead
-                    log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=job_name, error=e))
+                    log.warning("%s", t(_JOB_CLEANUP_FAILED, name=job_name, error=e))
             if not deleted:
                 with self._active_guard:
                     self._active[key] = entry
@@ -352,15 +352,18 @@ class K8sJobLauncher:
                 if self._active.get(key) is entry:
                     self._active.pop(key, None)
         if outcome.status == RunStatus.CANCELED.value:
-            # A canceled orchestrator can exit on its own before the grace-period cleanup runs; delete the
-            # finished Job here so it does not linger until ttlSecondsAfterFinished.
-            delete = getattr(self._cluster, "delete_job", None)
-            if delete is not None:
-                try:
-                    delete(job_name)
-                except Exception as e:  # noqa: BLE001 - best effort cleanup after a canceled outcome
-                    log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=job_name, error=e))
+            self._delete_finished_job(job_name)
         return outcome
+
+    def _delete_finished_job(self, job_name: str) -> None:
+        """Delete a finished canceled Job so it does not linger until ``ttlSecondsAfterFinished`` (best effort)."""
+        delete = getattr(self._cluster, "delete_job", None)
+        if delete is None:
+            return
+        try:
+            delete(job_name)
+        except Exception as e:  # noqa: BLE001 - best effort cleanup after a canceled outcome
+            log.warning("%s", t(_JOB_CLEANUP_FAILED, name=job_name, error=e))
 
     def _schedule_cancel_delete(self, handle: RunHandle, entry: _Job, key: tuple[str, str]) -> None:
         """Delete the Job if it is still alive after :data:`_CANCEL_GRACE_S` (best effort)."""
@@ -386,7 +389,7 @@ class K8sJobLauncher:
             try:
                 delete(entry.name)
             except Exception as e:  # noqa: BLE001 - best effort cancel cleanup
-                log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=entry.name, error=e))
+                log.warning("%s", t(_JOB_CLEANUP_FAILED, name=entry.name, error=e))
 
         threading.Thread(target=cleanup, daemon=True, name=f"fabrikant-k8s-cancel-{handle.run_id}").start()
 
@@ -403,26 +406,10 @@ class K8sJobLauncher:
         if local:
             with self._active_guard:
                 entry = self._active.get(key)
-        record = _load_record(handle.run_id, handle.project)
-        if record is not None and str(record.get("status") or "") in _TERMINAL:
-            return False
-        requested = bool(record and record.get("cancel_requested_at"))
         deadline = time.monotonic() + max(0.0, _CANCEL_RECORD_WAIT_S)
-        while not requested:
-            try:
-                cancellation.request_cancel(handle.project, handle.run_id, actor="launcher")
-                break
-            except (RunStoreError, ValueError):
-                if entry is None or entry.finished.is_set() or time.monotonic() >= deadline:
-                    return False
-                entry.finished.wait(min(_CANCEL_POLL_S, max(0.0, deadline - time.monotonic())))
-                if entry.finished.is_set():
-                    return False
-                current = _load_record(handle.run_id, handle.project)
-                if current is not None:
-                    if str(current.get("status") or "") in _TERMINAL:
-                        return False
-                    requested = bool(current.get("cancel_requested_at"))
+        active = entry.finished if entry is not None else None
+        if not cancellation.ensure_cancel_requested(handle.project, handle.run_id, active=active, deadline=deadline):
+            return False
         if entry is not None:
             self._schedule_cancel_delete(handle, entry, key)
         return True
@@ -532,7 +519,7 @@ class K8sJobLauncher:
                 delete(entry.name)
                 stopped = True
             except Exception as e:  # noqa: BLE001 - best effort stop by run id
-                log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=entry.name, error=e))
+                log.warning("%s", t(_JOB_CLEANUP_FAILED, name=entry.name, error=e))
         return stopped
 
     def shutdown(self, timeout: float = config.SYSTEM_LANE_DRAIN_S) -> bool:

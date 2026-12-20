@@ -424,6 +424,7 @@ class _BatchApi:
         self.list_response = list_response
         self.created = []
         self.deleted = []
+        self.delete_kwargs = []
 
     def create_namespaced_job(self, ns, manifest, **kw):
         if self.fail:
@@ -440,6 +441,7 @@ class _BatchApi:
         if self.fail_delete:
             raise self.fail_delete
         self.deleted.append((ns, name))
+        self.delete_kwargs.append(kw)
 
     def list_namespaced_job(self, *a, **k):
         if self.fail:
@@ -456,6 +458,7 @@ def test_cluster_job_methods_map_errors_and_watch_events(monkeypatch):
     assert created.metadata.name == "j" and c.read_job("j").metadata.resource_version == "7"
     c.delete_job("j")
     assert batch.deleted == [("ns", "j")]
+    assert batch.delete_kwargs[0]["propagation_policy"] == "Background"  # pods go with the Job
     cluster.Cluster(
         cast(Any, NS()), "ns", cast(Any, _BatchApi(fail_delete=ApiException(status=404, reason="gone")))
     ).delete_job("j")  # already gone is fine
@@ -1078,3 +1081,24 @@ def test_canceled_finish_deletes_the_run_job():
     assert outcome is not None and outcome.status == "canceled"
     assert job_name in fake.deleted
     assert not launcher._active
+
+    # A failed delete is best effort: the canceled booking still wins.
+    fake2 = FakeCluster()
+    fake2.delete_error = cluster.ClusterUnavailable("delete failed")
+    launcher2 = K8sJobLauncher(_settings(), cast(Any, fake2))
+    handle2 = launcher2.start(_request(project, "r-cancel-ended-err"))
+    job_name2 = next(iter(fake2.jobs))
+    put_run(
+        project,
+        {
+            "id": "r-cancel-ended-err",
+            "project": project,
+            "loop": "s",
+            "status": "running",
+            "cancel_requested_at": "2026-12-18T00:00:00",
+        },
+    )
+    fake2.jobs[job_name2] = _job(job_name2, "2", succeeded=1)
+    outcome2 = launcher2.wait(handle2, 5)
+    assert outcome2 is not None and outcome2.status == "canceled"
+    assert not launcher2._active

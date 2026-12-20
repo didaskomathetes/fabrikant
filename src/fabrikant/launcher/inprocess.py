@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .. import config
+from .. import cancellation, config
 from ..i18n import t as _t
 from ..runmodel import TERMINAL_RUN_STATUSES, RunStatus
 from .port import LauncherStatus, RunHandle, RunOutcome
@@ -46,10 +46,8 @@ class _Active:
 _TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 #: Polling interval of :meth:`InProcessLauncher.wait` while it watches the store (seconds).
 _WAIT_POLL_S = 0.05
-#: Retry interval of :meth:`InProcessLauncher.cancel` while a just-started run writes its record (seconds).
-_CANCEL_POLL_S = 0.02
 #: How long :meth:`InProcessLauncher.cancel` waits for a just-started run to write its record (seconds).
-_CANCEL_RECORD_WAIT_S = 30.0
+_CANCEL_RECORD_WAIT_S = cancellation.CANCEL_RECORD_WAIT_S
 
 
 def _load_record(run_id: str, project: str | None = None) -> dict[str, Any] | None:
@@ -282,34 +280,15 @@ class InProcessLauncher:
         (or the run finished) so an early cancel is not lost. An existing cancel
         request keeps its requester's audit fields. A terminal or unknown run
         returns False."""
-        from .. import cancellation
-        from ..runstore import RunStoreError
-
         local = handle.launcher == self.name
         entry: _Active | None = None
         if local:
             with self._active_guard:
                 entry = self._active.get((handle.project, handle.run_id))
-        record = _load_record(handle.run_id, handle.project)
-        if record is not None and str(record.get("status") or "") in _TERMINAL:
-            return False
-        requested = bool(record and record.get("cancel_requested_at"))
         deadline = time.monotonic() + _CANCEL_RECORD_WAIT_S
-        while not requested:
-            try:
-                cancellation.request_cancel(handle.project, handle.run_id, actor="launcher")
-                break
-            except (RunStoreError, ValueError):
-                if entry is None or entry.event.is_set() or time.monotonic() >= deadline:
-                    return False
-                entry.event.wait(_CANCEL_POLL_S)
-                if entry.event.is_set():
-                    return False
-                current = _load_record(handle.run_id, handle.project)
-                if current is not None:
-                    if str(current.get("status") or "") in _TERMINAL:
-                        return False
-                    requested = bool(current.get("cancel_requested_at"))
+        active = entry.event if entry is not None else None
+        if not cancellation.ensure_cancel_requested(handle.project, handle.run_id, active=active, deadline=deadline):
+            return False
         if local:
             token = cancellation.current(handle.project, handle.run_id)
             if token is not None:
