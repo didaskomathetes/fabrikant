@@ -54,6 +54,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Follow-ups to PR head binding (#809): a PR gate whose PR number or repository cannot be resolved fails closed too
+  (a `pr_url`-only run on a spec without `github` no longer opens unbound); gate PR resolution prefers the gate's own
+  PR link over the mutable `pr_number`; a cancel during the head read is no longer a transient error; `step_run` gate
+  subjects keep only `head_sha`; and `pr_merge` accepts a head reached through the run's own update-branch edges.
 - Compatibility shims for packaged helpers no longer produce a permanent script-drift warning in
   `fabrikant validate` (ADR 0107, #824).
 - Run Job pods take over the server's sandbox limits (`FABRIKANT_SANDBOX_MEMORY`, `_CPUS`, `_PIDS_LIMIT`, `_USER`,
