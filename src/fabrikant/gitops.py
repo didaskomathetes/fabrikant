@@ -471,7 +471,7 @@ def lease_lock(wt: Path) -> contextlib.AbstractContextManager[None]:
     Makes "check lease → claim (remove lease)" atomic with respect to creating/renewing a
     lease. The removal of the worktree itself runs outside (under `repo_lock`) so
     this lock is never held across the `repo_lock` acquisition (ADR 0028).
-    Host-local (flock); multiple hosts/instances: #280. Not reentrant."""
+    Host-local (flock); multiple hosts/instances: issue #86, design in ADR 0084. Not reentrant."""
     return locked(wt.parent)
 
 

@@ -70,7 +70,7 @@ stateDiagram-v2
   server start.
 - **Shared agent state:** `state/replied-comments.json` and
   `state/reviewed-prs.json` live canonically under `STATE_DIR/agent/<project>/`.
-  The run gets a copy in the worktree at start (and resume) (`<workdir>/state/`,
+  The run gets a copy in the worktree at start (a resume keeps it, see the 2026-11-28 corrections) (`<workdir>/state/`,
   agent prompts stay unchanged). At run end or on pause, only
   the **changes of the run** (new/changed/deleted keys compared with the
   snapshot) are merged into the shared state under a file lock (thread lock + `flock`)
@@ -102,7 +102,7 @@ the same process waits for that lease release (bounded by `config.WORKTREE_LEASE
 the worktree. The heartbeat renews only its own lease (token); if the lease is
 gone or has been taken over, it does not recreate it. Writing/renewing/deleting the lease run
 under a project-wide `flock` (`gitops.lease_lock`, `<WORKTREES_DIR>/<project>.lock`);
-the lock is host-local, multiple instances/hosts are handled by issue #86. In cleanup, only the
+the lock is host-local, multiple instances/hosts: issue #86 (closed), design in ADR 0084 (proposed). In cleanup, only the
 check + the claim (“check lease → remove lease”) run under `lease_lock`; the actual
 removal of the worktree (`remove_worktree`, under `repo_lock`) happens **outside** of
 `lease_lock`, so that `lease_lock` is never held across the acquisition of `repo_lock`
@@ -124,8 +124,9 @@ This way, a second process (server, `fabrikant run`/`approve`) no longer deletes
 running runs. **Still open** and not supported: slots (`max_parallel`),
 dedup and priority waiters (`runs.claim_run`) are process-local; parallel processes on
 the same project can exceed the slot limit and start the same trigger
-twice. Cross-process slots/dedup are a follow-up topic (issue #86). Limitation: the PID check
-only applies on the same host.
+twice. Cross-process slots/dedup are a follow-up topic (issue #86, closed; design in ADR 0084, proposed). Limitation:
+the PID check only applies on the same host. The run-liveness lease in the run store (`run_lease`, ADR 0075) lets
+the run reaper see live runs of other hosts; the worktree lease and its cleanup stay host-local.
 
 ## Specs without `repo:`
 
@@ -174,7 +175,7 @@ issue/PR (for example review and reply on one PR).
 - **`repo_lock` duration:** it can be held longer than ~600 s, because `git fetch` retries transient errors. The
   lease timeout does not depend on it.
 - **Lease storage:** leases remain files; the SQL run store (ADR 0034) does not replace them.
-- **Issue references:** cross-process slots and dedup are not covered by this ADR (issue #86).
+- **Issue references:** cross-process slots and dedup are not covered by this ADR (issue #86; design in ADR 0084).
 - **Sandbox:** the per-run agent sandbox (ADR 0054) works on its own clone and applies the result to the host
   worktree. Specs without `repo:` remain fixed at `max_parallel: 1`.
 
@@ -200,7 +201,7 @@ limit by default). It mirrors the project slots:
 - **Visibility:** `/api/schedule` lists each loop with its own limit under `queue.loops` (`limit`, `running`,
   `waiting`); the schedule view shows it next to the project slots.
 - **Process-local**, like slots, dedup and `exclusive_group`: the guarantee holds only within one fabrikant process
-  (issue #86).
+  (issue #86; design in ADR 0084).
 
 ## Amendment 2026-12-20: a paused run releases its local branch (ADR 0106)
 
