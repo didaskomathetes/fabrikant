@@ -626,6 +626,18 @@ def test_script_drift_warnings_report_stale_copy_that_is_neither_shim_nor_packag
     assert str(packaged / "pr-status.py") in warnings[0]
 
 
+def test_script_drift_warnings_report_undecodable_local_copy(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    local = spec.parent / "scripts" / "scan.sh"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"\xff\xfe\x00")
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 1
+    assert str(local) in warnings[0]
+    assert str(packaged / "scan.sh") in warnings[0]
+
+
 def test_script_drift_warnings_absent_when_no_scripts_or_unreadable_diff(tmp_path, monkeypatch):
     _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
     spec = tmp_path / "proj" / "x.fabrikant.yaml"
