@@ -43,6 +43,10 @@ class EnqueueError(RuntimeError):
     """
 
 
+class WorkerStartError(EnqueueError):
+    """The launcher could not start a worker for an enqueued run."""
+
+
 def _eng() -> Any:
     """The engine module, resolved lazily (it imports this module; tests/callers patch ``engine.*``)."""
     from . import engine
@@ -752,7 +756,7 @@ def _start_priority_run(
 
     try:
         spawn_priority_worker(name, lname, initial_vars, work=work, on_queued=on_queued, on_start_error=on_start_error)
-    except RuntimeError as e:
+    except WorkerStartError as e:
         # Documented enqueue failure (worker start); unexpected bugs stay distinct.
         raise EnqueueError(str(e)) from e
     return queued
@@ -776,7 +780,7 @@ def spawn_priority_worker(
     blockingly for the slot. `work(held)` catches its own errors; the
     claim is released afterwards in any case. If the thread does not start,
     the claim is released or the wait counter taken back,
-    `on_start_error()` is called and the RuntimeError is passed on.
+    `on_start_error()` is called and :class:`WorkerStartError` is raised.
     `exclude_run_id` (resume): the resumed run does not block its own
     claim (ADR 0043). Returns whether the run was queued."""
     scope = lock_key(project, loop)
@@ -811,14 +815,14 @@ def spawn_priority_worker(
 
     try:
         _eng()._get_launcher().submit_priority(target)
-    except RuntimeError:
+    except RuntimeError as e:
         if held is not None:
             held.release()
         else:
             _eng().mark_priority_waiter(scope, -1)
         if on_start_error:
             on_start_error()
-        raise
+        raise WorkerStartError(str(e)) from e
     return queued
 
 
