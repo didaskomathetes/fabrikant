@@ -14,7 +14,18 @@ from urllib.parse import urlsplit
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
-from ..sandbox import EGRESS_CHAT, ENABLE_VAR, IMAGE_NAME_ENV_PREFIX, IMAGE_VAR
+from ..sandbox import (
+    CPUS_VAR,
+    EGRESS_CHAT,
+    ENABLE_VAR,
+    IMAGE_NAME_ENV_PREFIX,
+    IMAGE_VAR,
+    MEMORY_VAR,
+    PIDS_LIMIT_VAR,
+    TMP_SIZE_VAR,
+    USER_VAR,
+    WORK_SIZE_VAR,
+)
 
 NAMESPACE_VAR = "FABRIKANT_K8S_NAMESPACE"
 CONTEXT_VAR = "FABRIKANT_K8S_CONTEXT"
@@ -392,13 +403,30 @@ def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in host.items() if k in CLIENT_ENV_NAMES or k.startswith(SETTINGS_PREFIX)}
 
 
+# The sandbox variables the run Job pod takes over from the server, by exact name: the selection of the
+# runtime and image, and the limits of the execution pods. Without the limits the orchestrator would start
+# its executions with the sandbox defaults, whatever the deployment configured (a 1g /tmp gets the test
+# step's pod evicted, #828).
+RUN_JOB_SANDBOX_VARS = (
+    ENABLE_VAR,
+    RUNTIME_VAR,
+    IMAGE_VAR,
+    MEMORY_VAR,
+    CPUS_VAR,
+    PIDS_LIMIT_VAR,
+    USER_VAR,
+    WORK_SIZE_VAR,
+    TMP_SIZE_VAR,
+)
+
+
 def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment of the run Job pod: the client's variables plus the sandbox selection of the runs
-    (:data:`~fabrikant.sandbox.ENABLE_VAR`, :data:`~fabrikant.execution.registry.RUNTIME_VAR`, the execution
-    image and its name references): the orchestrator starts the run's executions like the server does."""
+    """The environment of the run Job pod: the client's variables plus the sandbox settings of the runs
+    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references): the orchestrator starts the run's
+    executions like the server does, with the same selection and limits."""
     host = os.environ if host is None else host
     env = client_env(host)
-    for name in (ENABLE_VAR, RUNTIME_VAR, IMAGE_VAR):
+    for name in RUN_JOB_SANDBOX_VARS:
         value = host.get(name, "").strip()
         if value:
             env[name] = value
