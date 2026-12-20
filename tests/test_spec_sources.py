@@ -631,16 +631,38 @@ def test_script_drift_warnings_report_stale_copy_that_is_neither_shim_nor_packag
 def test_is_packaged_shim_requires_matching_locator_and_runner(tmp_path):
     rel = "sub/helper.py"
     locator = spec_sources._shim_locator(rel)
+    marker = f'"""{spec_sources._SHIM_MARKER}."""'
     path = tmp_path / "helper.py"
     assert locator == 'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / "sub" / "helper.py"'
-    path.write_text(f"{spec_sources._SHIM_MARKER}\n{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    path.write_text(f"{marker}\n{locator}\n{spec_sources._SHIM_RUNNER}\n")
     assert spec_sources._is_packaged_shim(path, rel) is True
-    path.write_text(f"{spec_sources._SHIM_MARKER}\n{locator}\n")
+    path.write_text(f"{marker}\n{locator}\n")
     assert spec_sources._is_packaged_shim(path, rel) is False
     path.write_text(f"{locator}\n{spec_sources._SHIM_RUNNER}\n")
     assert spec_sources._is_packaged_shim(path, rel) is False
     assert spec_sources._is_packaged_shim(tmp_path, rel) is False
     path.write_bytes(b"\xff\xfe")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+
+
+def test_is_packaged_shim_checks_effective_code_not_comments_or_appended_lines(tmp_path):
+    rel = "sub/helper.py"
+    locator = spec_sources._shim_locator(rel)
+    other = spec_sources._shim_locator("sub/other.py")
+    marker = f'"""{spec_sources._SHIM_MARKER}."""'
+    path = tmp_path / "helper.py"
+    # The old locator only survives in a comment: the effective assignment points elsewhere.
+    path.write_text(f"{marker}\n# {locator}\n{other}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+    # A comment containing the old locator next to the correct effective assignment is still a shim.
+    path.write_text(f"{marker}\n# {other}\n{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is True
+    # An appended line of code makes it differ from both the shim and the packaged copy.
+    shim = (Path(__file__).resolve().parent.parent / "scripts" / "pr-status.py").read_text()
+    path.write_text(shim + '\nprint("extra")\n')
+    assert spec_sources._is_packaged_shim(path, "pr-status.py") is False
+    # A commented-out runpy call does not make it a shim.
+    path.write_text(f"{marker}\n{locator}\n# {spec_sources._SHIM_RUNNER}\n")
     assert spec_sources._is_packaged_shim(path, rel) is False
 
 

@@ -54,6 +54,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Compatibility shims for packaged helpers no longer produce a permanent script-drift warning in
+  `fabrikant validate` (ADR 0107, #824).
 - PR merges are bound to the head the run's gate approved (#620, ADR 0105): a gate records the approved PR
   number and head (`pr_approved_head_number`, `pr_approved_head_sha`), and `pr_merge` merges or enqueues only that
   head (or the update-branch commit the step made from it), failing `outcome` as "approval stale (head moved

@@ -10,6 +10,7 @@ Order (first hit wins, name duplicates are reported by `fabrikant validate`):
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -179,6 +180,11 @@ def _content_differs(first: Path, second: Path) -> bool:
 
 _SHIM_MARKER = "Compatibility shim: the helper lives in the package"
 _SHIM_RUNNER = 'runpy.run_path(str(PACKAGED_SCRIPT), run_name="__main__")'
+_SHIM_IMPORT_MODULES = frozenset({"os", "runpy", "sys"})
+_SHIM_ASSIGNMENTS = frozenset({"CHECKOUT", "PACKAGED_SCRIPT", "MIN_PYTHON", "EX_CONFIG"})
+_SHIM_FUNCTIONS = frozenset({"checkout_python", "main"})
+_MAIN_GUARD_DUMP = ast.dump(ast.parse('if __name__ == "__main__":\n    main(sys.argv[1:])\n').body[0])
+_RUNNER_DUMP = ast.dump(ast.parse(_SHIM_RUNNER, mode="eval").body)
 
 
 def _shim_locator(rel: str) -> str:
@@ -187,17 +193,87 @@ def _shim_locator(rel: str) -> str:
     return f'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / {target}'
 
 
+def _is_shim_shape(tree: ast.Module) -> bool:
+    """True if the module's top level is only the compatibility shim's own code, no appended extras."""
+    seen_assignments: set[str] = set()
+    seen_functions: set[str] = set()
+    seen_main_guard = False
+    for index, stmt in enumerate(tree.body):
+        if (
+            index == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if isinstance(stmt, ast.Import):
+            if not all(alias.name in _SHIM_IMPORT_MODULES and alias.asname is None for alias in stmt.names):
+                return False
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            names = [(alias.name, alias.asname) for alias in stmt.names]
+            if stmt.level != 0 or stmt.module != "pathlib" or names != [("Path", None)]:
+                return False
+            continue
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                return False
+            name = stmt.targets[0].id
+            if name not in _SHIM_ASSIGNMENTS or name in seen_assignments:
+                return False
+            seen_assignments.add(name)
+            continue
+        if isinstance(stmt, ast.FunctionDef):
+            if stmt.name not in _SHIM_FUNCTIONS or stmt.name in seen_functions or stmt.decorator_list:
+                return False
+            seen_functions.add(stmt.name)
+            continue
+        if isinstance(stmt, ast.If):
+            if seen_main_guard or ast.dump(stmt) != _MAIN_GUARD_DUMP:
+                return False
+            seen_main_guard = True
+            continue
+        if isinstance(stmt, ast.Expr) and ast.dump(stmt.value) == _RUNNER_DUMP:
+            continue
+        return False
+    return True
+
+
 def _is_packaged_shim(local: Path, rel: str) -> bool:
     """True if ``local`` is the repository's compatibility shim that runs packaged ``rel``.
 
-    Recognizes the shim by its shape (marker, locator for the same packaged path, runpy
-    invocation) rather than a name allowlist; a real local copy that differs from both the
-    packaged script and the shim stays reported."""
+    Parses the module and checks the effective ``PACKAGED_SCRIPT`` assignment and runpy call
+    rather than matching substrings (a commented-out old locator or appended code does not
+    qualify). A real local copy that differs from both the packaged script and the shim stays
+    reported."""
     try:
         source = local.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        tree = ast.parse(source)
+    except (OSError, UnicodeDecodeError, SyntaxError):
         return False
-    return _SHIM_MARKER in source and _shim_locator(rel) in source and _SHIM_RUNNER in source
+    if _SHIM_MARKER not in (ast.get_docstring(tree) or ""):
+        return False
+    if not _is_shim_shape(tree):
+        return False
+    expected_value = ast.parse(_shim_locator(rel)).body[0]
+    assert isinstance(expected_value, ast.Assign)
+    assignments = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "PACKAGED_SCRIPT" for target in stmt.targets)
+    ]
+    if len(assignments) != 1 or ast.dump(assignments[0].value) != ast.dump(expected_value.value):
+        return False
+    stores = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "PACKAGED_SCRIPT"
+    ]
+    if len(stores) != 1:
+        return False
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.dump(node) == _RUNNER_DUMP]
+    return len(calls) == 1
 
 
 def _packaged_scripts() -> dict[str, Path]:
