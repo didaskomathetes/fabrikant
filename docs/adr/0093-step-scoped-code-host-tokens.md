@@ -39,8 +39,7 @@ permissions returned by `push_permissions(workflows)` (`hosting/github.py`): `PU
 `PushCredential` (identity, repository, token) that `push_commit` checks against the target repository. Today it
 is called in exactly one place, the effect of an approved `git_push` decision request (`decisions/git_push.py`),
 which sets `push_permissions_context(workflows=push_needs_workflows(applied.changes))` (`hosting/base.py`); the
-push policy only lets that identity push a patch that touches a `decide` path (`pushpolicy.py`). The everyday `dev`
-identity is expected not to have the `workflows` permission at all (an app configuration, not checked by code).
+push policy only lets that identity push a patch that touches a `decide` path (`pushpolicy.py`).
 
 **GitLab** has no minting today: one static token (`FABRIKANT_GITLAB_TOKEN`, or the file named by
 `FABRIKANT_GITLAB_TOKEN_FILE`, default `~/.config/gitlab/token`) serves every role; the dual identity collapses to
@@ -180,9 +179,6 @@ that protection forbids. A project that relies on classic protection adds `admin
 `pr_merge` steps (narrowing and widening rules below); the default leaves it out, because it also lets the token
 read every protection setting of the repository.
 
-The other steps that build a provider (`escalation`, `human_gate`, `notify` alert issues) get rows in the same
-table when they are implemented in stage 1; their sets are listed by what they call, not guessed here.
-
 A spec may narrow a step's set (`host_permissions:` with a subset), never widen it beyond the table, except for
 the permissions the table marks as optional. `host_permissions:` is the canonical, host-agnostic key;
 `github_permissions:` is kept as the GitHub-only spelling of the same narrowing (including the provider-specific
@@ -195,11 +191,9 @@ before it changes anything if the spec does not name its host (ADR 0076 decision
 degrades with a note recorded in validation and the run's audit.
 
 **`workflows.write` (implemented on GitHub).** No step-minted token carries `workflows: write` except the push of
-an approved `git_push` decision request (ADR 0078) whose patch changes a path under `.github/workflows/`:
-`push_permissions(workflows)` selects `PUSH_PERMISSIONS` or `PUSH_PERMISSIONS_NO_WORKFLOWS`, and the decision
-effect sets the flag from `push_needs_workflows(applied.changes)` (`decisions/git_push.py`). The everyday `dev`
-identity is expected not to have the `workflows` permission at all (an app configuration, not checked by code).
-This keeps the human approval of ADR 0078 as the only way a workflow file is pushed.
+an approved `git_push` decision whose patch changes `.github/workflows/` (mechanism: Context); this keeps ADR
+0078's human approval the only way a workflow file is pushed. The everyday `dev` identity is expected not to have
+the `workflows` permission at all (an app configuration, not checked by code).
 
 **GitLab degradation verdicts.** Applying the rule above:
 
@@ -300,6 +294,16 @@ policy: host steps only, unscoped. Minting for GitLab is Open question 4.
   of it. Today that policy is cooperative for subprocesses (`pushpolicy.py`: "not an enforcement boundary against
   a step that holds a write-capable token"); once no sandboxed step holds a write token, the in-process check is
   the boundary.
+- **CI-config injection.** A change that gets into a branch CI runs on — by editing `.github/workflows/` or
+  `.gitlab-ci.yml`, or by tricking an existing job into printing or sending the project's CI secrets — is not
+  covered by token scoping on either host: a *merged* malicious workflow runs with the secrets it is granted
+  (GitHub `workflows: write` narrows only which token may write the file, section 2), and GitLab has no CI
+  scope at all (`.gitlab-ci.yml` is an ordinary repo file, section 2). The controls that do work are outside
+  this ADR: the ADR 0078 pre-push human gate on a `decide` path (scope-independent, both hosts), remote
+  branch protection / CODEOWNERS with required reviewers on the CI paths, and least-privilege CI secrets.
+  On GitLab fabrikant neither sets nor verifies the host-side protection, so the 0078 gate is the primary
+  control and the branch-protection precondition is the operator's duty; the residual risk is who can push
+  to the protected branch.
 - **Reads are an exfiltration path.** A read token plus egress to the code host lets a prompt-injected agent read
   private issues and pull requests of the repository and send them out through any channel it can reach. This is
   why section 3 proposes no token by default and reads through the engine or the ADR 0095 gateway.
@@ -322,11 +326,8 @@ pauses and ends; under `per_run_or_project_mint` the code-host credential spans 
 attempt can run several sessions (a restart after a rejected result); none of them holds a code-host token under
 section 3.
 
-If the gateway later serves code-host reads (Open question 1), the gateway holds the code-host credential, minted
-per the provider's declared credential policy (section 6) — per step attempt on GitHub, per run or project where
-that policy applies — and the session's run token of ADR 0095 selects it. The two lifetimes then nest according to
-that policy: the gateway credential's lifetime bounds the session's run token, and under `per_attempt_mint` a
-session's run token never outlives the attempt's code-host token.
+If the gateway later serves code-host reads (Open question 1), it holds the code-host credential per section 6 and
+the lifetimes nest: the gateway credential's lifetime bounds the session's run token.
 
 ## Stages
 
@@ -338,13 +339,8 @@ session's run token never outlives the attempt's code-host token.
    remaining agent-driven GitHub work (the `reply-pr` loop: replies, thread resolution, follow-up issues) moves to
    agent results plus host steps (`pr-status.py post-replies`, `resolve-thread`, `issue`). No shipped loop template
    (`src/fabrikant/templates/`) sets `github_identity` or `allow_agent_token`, so the breakage is in project specs
-   that added them. Stage 2 breaks, in any spec:
-   - agent steps with `github_identity` and `allow_agent_token: true`, for example a PR review or PR reply agent
-     step that posts or pushes itself; they move to results plus host steps;
-   - sandboxed `shell` steps with `github_identity` and `allow_agent_token: true`; one that does not talk to the
-     code host only has to drop the two keys.
-   Host `shell` steps with `github_identity` break already in stage 1 until they declare `host_permissions:`
-   (`github_permissions:` is the GitHub-only spelling).
+   that added them. Specs that set `github_identity` with `allow_agent_token: true` break and move to results plus
+   host steps; host `shell` steps must declare `host_permissions:`.
 3. **Retire the shared role tokens.** The token-file refresh (`gh-token-refresh.py` and the deployment's cron)
    is removed for app identities; the token file only carries static tokens.
 
@@ -356,11 +352,10 @@ session's run token never outlives the attempt's code-host token.
   declare a `credential_policy`, `StepCredentialMinter` is an optional capability probed with `isinstance`, and
   `Provider.with_credential` binds in-process steps without changing `ProviderFactory` or the entry-point
   contract.
-- (−) Coarse-scope hosts lose the blast-radius-in-permission reduction: a GitLab project access token is
-  project-scoped, so the space reduction still holds, but its scopes are `api` + repository scopes, not separable
-  by repository/PR/issue. Permission reduction per step is impossible; the declared capability set can only be
-  recorded for audit. Because `api` excludes Git-over-HTTP for project tokens and `write_repository` excludes API
-  calls, the minimum working project token is `api` + `read_repository` + `write_repository`.
+- (−) Coarse-scope hosts lose the blast-radius-in-permission reduction (section 2): a GitLab project access token
+  is project-scoped, so the space reduction still holds, but its scopes are `api` + repository scopes, not
+  separable by repository/PR/issue. Permission reduction per step is impossible on GitLab; the declared capability
+  set can only be recorded for audit.
 - (−) GitLab minting adds a Maintainer+ user PAT as a crown jewel: it is a stored secret more powerful than
   anything it mints, so it falls under section 1's never-write-to-file/log/checkpoint discipline and needs its own
   rotation and revocation story (Open question 4).
@@ -402,19 +397,7 @@ session's run token never outlives the attempt's code-host token.
    right away (no shipped template uses it)?
 3. **Per step or per attempt** for steps that pause for approval: revoke at the pause and mint again on resume
    (this ADR), or keep the token across the pause?
-4. **GitLab:** which token type gives the same scope and lifetime, and who can mint and revoke it? Project access
-   tokens are created with `POST /projects/:id/access_tokens`, which needs a personal access token (a project
-   access token cannot create one) of a user who may manage the project's tokens (Maintainer or higher), and the
-   new token cannot exceed that user's role. Their `expires_at` is a date (`YYYY-MM-DD`), so the shortest lifetime
-   is about a day, not an hour. Because expiry is date-granular, per-attempt minting is wrong for GitLab (up to N
-   live tokens per run): the policy is `per_run_or_project_mint`, one token per run or project with revocation at
-   run end as the main bound (section 6). The minting PAT is a pre-existing Maintainer+ user PAT — a stored
-   secret more powerful than anything it mints — so it becomes a crown jewel under section 1's
-   never-write-to-file/log/checkpoint discipline; where it lives and how it is rotated and revoked is a separate
-   rotation/revocation question. Project access tokens are project-scoped, so the blast-radius-in-space reduction
-   holds, but their scope is coarse (project tokens are `api` + repository scopes, not separable by
-   repository/PR/issue), so blast-radius-in-permission degrades to all-or-nothing (a recorded consequence). A token
-   can revoke itself
-   (`DELETE /personal_access_tokens/self`) or be revoked by id (`DELETE /projects/:id/access_tokens/:token_id`).
-   GitLab CI job tokens are correctly excluded: they exist only inside a GitLab CI job, are short-lived and bound
-   to that pipeline/project, and cannot be minted or used by fabrikant's host steps outside GitLab CI.
+4. **GitLab:** which token type gives the same scope and lifetime as GitHub's, and who can mint and revoke it? The
+   minting PAT is a pre-existing Maintainer+ user PAT — a crown jewel under section 1's discipline (Consequences);
+   where it lives, how it is rotated and revoked is the open part. The policy consequences (date-granular expiry,
+   coarse scopes, revocation endpoints) are decided in section 6 and Consequences.
