@@ -375,7 +375,7 @@ MESSAGES: dict[str, str] = {
     "engine.pause_artifacts_restore_failed": "⚠ pause artifacts not restored: {error}",
     "engine.pause_artifacts_cleanup_failed": "⚠ pause artifacts cleanup failed for run {run_id}: {e}",
     "engine.pause_branch_release_failed": "⚠ could not release local branch {branch} on pause: {error}",
-    "engine.worktree_lease_wait_timeout": "⚠ worktree lease {lease} of run {run_id} was not released within {timeout}s — resume aborted",
+    "engine.worktree_lease_wait_timeout": "⚠ worktree lease {lease} of run {run_id} was not released within {timeout}s — resume deferred; it can be retried once the pausing run has released it",
     "engine.step_artifacts_dropped": "step artifacts of run {run_id} deleted ({count} kinds)",
     "engine.step_artifacts_cleanup_failed": "⚠ step artifact cleanup failed for run {run_id}: {e}",
     "engine.run_aborted": "✖ Run aborted: {e}",

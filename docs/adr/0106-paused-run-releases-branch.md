@@ -43,4 +43,5 @@ that branch, and resuming it afterwards must still work.
   transition ends). Another process cannot resume the run while that run lease is held; an in-process reentrant
   resume waits (bounded by `config.WORKTREE_LEASE_TIMEOUT_S`) for the pausing process's worktree lease release
   before restoring and re-attaching the branch, so the release cannot run after the restore. If the wait times out,
-  the resume fails visibly with a warning naming the run and the lease instead of hanging.
+  the resume is deferred with a warning naming the run and the lease; the run stays at its gate with its worktree
+  and pause artifacts kept, and the resume can be retried once the lease is free.

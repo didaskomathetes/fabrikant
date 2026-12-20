@@ -390,6 +390,22 @@ def end_rejected_gate(project: str, run: dict, req: DecisionRequest, emit: Calla
     return reject_run(project, run, req.decided_by, emit, decision=req)
 
 
+def _release_paused_branch(rn: _Run, pause_saved: bool) -> None:
+    """Free the paused run's local branch while its worktree stays (issue #709).
+
+    Runs only after the pause artifacts were saved and recorded, and only for a run-owned worktree: another run
+    on the same PR branch can then check it out, while the pause workspace keeps the branch name for the resume.
+    A failed release is logged with the branch and error: the branch stays held otherwise."""
+    if not (pause_saved and _owns_workspace(rn) and rn.worktree and rn.base is not None):
+        return
+    branch = ""
+    try:
+        branch = gitops.worktree_branch(rn.base)
+        gitops.release_worktree_branch(rn.base, branch=branch)
+    except (OSError, subprocess.SubprocessError, GitError) as e:
+        rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
+
+
 def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     """Run end or pause: clean up the workdir (ADR 0020/0028).
 
@@ -411,16 +427,7 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
             errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
             if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
                 errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
-        if paused and pause_saved and _owns_workspace(rn) and rn.worktree and rn.base is not None:
-            # Free the run's local branch while the worktree stays (issue #709): another run on the same PR branch
-            # can then check it out; the pause workspace stored above keeps the branch name for the resume.
-            # A failed release is logged with the branch and error: the branch stays held otherwise.
-            branch = ""
-            try:
-                branch = gitops.worktree_branch(rn.base)
-                gitops.release_worktree_branch(rn.base, branch=branch)
-            except (OSError, subprocess.SubprocessError, GitError) as e:
-                rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
+        _release_paused_branch(rn, pause_saved)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.
         # Also on pause (protected via `needs_approval`) and on exceptions — otherwise the

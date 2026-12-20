@@ -375,7 +375,7 @@ MESSAGES: dict[str, str] = {
     "engine.pause_artifacts_restore_failed": "⚠ Pause-Artefakte nicht wiederhergestellt: {error}",
     "engine.pause_artifacts_cleanup_failed": "⚠ Aufräumen der Pause-Artefakte von Run {run_id} fehlgeschlagen: {e}",
     "engine.pause_branch_release_failed": "⚠ lokaler Branch {branch} konnte beim Pausieren nicht freigegeben werden: {error}",
-    "engine.worktree_lease_wait_timeout": "⚠ Worktree-Lease {lease} von Run {run_id} wurde nicht innerhalb von {timeout}s freigegeben — Resume abgebrochen",
+    "engine.worktree_lease_wait_timeout": "⚠ Worktree-Lease {lease} von Run {run_id} wurde nicht innerhalb von {timeout}s freigegeben — Resume zurückgestellt; er kann erneut versucht werden, sobald der pausierende Run sie freigegeben hat",
     "engine.step_artifacts_dropped": "Schritt-Artefakte von Run {run_id} gelöscht ({count} Arten)",
     "engine.step_artifacts_cleanup_failed": "⚠ Aufräumen der Schritt-Artefakte von Run {run_id} fehlgeschlagen: {e}",
     "engine.run_aborted": "✖ Run abgebrochen: {e}",

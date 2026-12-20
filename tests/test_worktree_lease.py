@@ -11,7 +11,6 @@ import types
 import pytest
 
 from fabrikant import config, engine, filelock, gitops
-from fabrikant.failures import SetupError
 from fabrikant.i18n import t
 from fabrikant.observability import Level
 
@@ -149,6 +148,23 @@ def test_wait_for_lease_release_waits_for_active_lease(tmp_path):
     assert done.wait(1)
     assert results == [True]
     assert gitops.wait_for_lease_release(wt, timeout=0) is True
+
+
+def test_worktree_lease_start_failure_unregisters_active_lease(tmp_path, monkeypatch):
+    """If the heartbeat thread cannot start, the lease is no longer registered as active (#709)."""
+    wt = _wt(tmp_path)
+    lease = gitops.WorktreeLease(wt)
+
+    def fail_start():
+        raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(lease._thread, "start", fail_start)
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        lease.start()
+    assert gitops.wait_for_lease_release(wt, timeout=0) is True
+    assert gitops._lease_key(wt) not in gitops._active_leases
+    lease.release()  # idempotent cleanup of the lease file written before start failed
+    assert not gitops.lease_path(wt).exists()
 
 
 def test_release_waits_for_inflight_heartbeat(tmp_path, monkeypatch):
@@ -353,7 +369,7 @@ def test_build_ctx_resume_waits_for_active_worktree_lease(tmp_path, monkeypatch)
 
 
 def test_build_ctx_resume_times_out_waiting_for_worktree_lease(tmp_path, monkeypatch):
-    """A lease that is never released fails the resume visibly instead of hanging (#709)."""
+    """A lease that is never released defers the resume visibly instead of hanging (#709)."""
     monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
     monkeypatch.setattr(config, "WORKTREE_LEASE_TIMEOUT_S", 0.01)
     wt = gitops.run_worktree_path("proj", "r1")
@@ -378,7 +394,7 @@ def test_build_ctx_resume_times_out_waiting_for_worktree_lease(tmp_path, monkeyp
         timeout="0.01",
     )
     try:
-        with pytest.raises(SetupError, match="r1") as exc:
+        with pytest.raises(engine._PauseTransitionPending, match="r1") as exc:
             engine._build_ctx(rn, "develop", "", True, None)  # type: ignore[reportArgumentType]
     finally:
         pause_lease.release()

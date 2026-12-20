@@ -7,7 +7,7 @@ import subprocess
 
 from helpers import approve_gate
 
-from fabrikant import config, gitops, pauseartifacts
+from fabrikant import config, engine, gitops, pauseartifacts, runartifacts
 from fabrikant.engine import run_loop
 from fabrikant.failures import GitError
 from fabrikant.hosting import CompareResult, MergeQueue, MergeQueueStatus, PullRequest
@@ -244,6 +244,73 @@ def test_restore_preserves_displaced_branch_tip_under_backup_ref(tmp_path):
     assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "feat/7"
     assert _git(work, "rev-parse", "HEAD") == head
     assert _git(repo, "rev-parse", f"refs/fabrikant/branch-backup/run-1/{advanced}") == advanced
+
+
+def test_pause_branch_stays_attached_when_pause_artifacts_not_saved(runs_dir, projects_dir, tmp_path, monkeypatch):
+    repo, _origin = _repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+    _spec(
+        projects_dir,
+        repo,
+        "develop",
+        [
+            "{name: prepare, type: git, branch: feat/7, base: main}",
+            "{name: gate, type: shell, cmd: 'true', approval: true}",
+        ],
+    )
+    monkeypatch.setattr(engine, "_save_pause_artifacts", lambda rn: False)
+
+    paused = run_loop("develop", "s")
+
+    assert paused["status"] == "needs_approval", paused
+    wt = tmp_path / "wt" / "develop" / paused["id"]
+    assert _git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "feat/7"
+
+
+def test_resume_lease_timeout_keeps_paused_run_resumable(runs_dir, projects_dir, tmp_path, monkeypatch):
+    repo, _origin = _repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+    _spec(
+        projects_dir,
+        repo,
+        "develop",
+        [
+            "{name: prepare, type: git, branch: feat/7, base: main}",
+            "{name: gate, type: shell, cmd: 'true', approval: true}",
+            "{name: done, type: shell, cmd: 'true'}",
+        ],
+    )
+    paused = run_loop("develop", "s")
+    assert paused["status"] == "needs_approval", paused
+    wt = tmp_path / "wt" / "develop" / paused["id"]
+    store = runartifacts.configured_store()
+    assert wt.is_dir()
+    assert store.exists("develop", paused["id"], ArtifactKind.WORKSPACE_BUNDLE)
+
+    pause_lease = gitops.WorktreeLease(wt)
+    pause_lease.start()
+    monkeypatch.setattr(config, "WORKTREE_LEASE_TIMEOUT_S", 0.01)
+    approve_gate("develop", paused["id"])
+    try:
+        timed_out = run_loop("develop", "s", resume_id=paused["id"])
+    finally:
+        pause_lease.release()
+
+    assert timed_out["status"] == "needs_approval", timed_out
+    assert wt.is_dir()
+    assert store.exists("develop", paused["id"], ArtifactKind.WORKSPACE_BUNDLE)
+    expected = t(
+        "engine.worktree_lease_wait_timeout",
+        run_id=paused["id"],
+        lease=gitops.lease_path(wt),
+        timeout="0.01",
+    )
+    assert expected in (runs_dir / "develop" / f"{paused['id']}.log").read_text()
+
+    resumed = run_loop("develop", "s", resume_id=paused["id"])
+    assert resumed["status"] == "pass", resumed
 
 
 def test_pause_branch_release_failure_is_logged(runs_dir, projects_dir, tmp_path, monkeypatch):
