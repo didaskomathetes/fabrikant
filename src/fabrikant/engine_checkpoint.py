@@ -418,7 +418,7 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
             branch = ""
             try:
                 branch = gitops.worktree_branch(rn.base)
-                gitops.release_worktree_branch(rn.base)
+                gitops.release_worktree_branch(rn.base, branch=branch)
             except (OSError, subprocess.SubprocessError, GitError) as e:
                 rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
     finally:

@@ -360,16 +360,18 @@ def worktree_branch(workdir: Path) -> str:
     return _branch_at_top(top) if top is not None else ""
 
 
-def release_worktree_branch(workdir: Path) -> str:
+def release_worktree_branch(workdir: Path, *, branch: str | None = None) -> str:
     """Release the local branch a run worktree holds: detach HEAD at the same commit (working tree unchanged).
 
     A branch can be checked out in one worktree only. A paused run keeps its worktree, so detaching on pause frees
     the branch for another run; the saved pause workspace records the branch for the resume to re-attach (issue #709).
-    Returns the released branch name (``""`` if ``workdir`` is not a git checkout or already detached)."""
+    ``branch`` may carry an already-read branch name to avoid reading HEAD twice. Returns the released branch name
+    (``""`` if ``workdir`` is not a git checkout or already detached)."""
     top = repo_toplevel(workdir)
     if top is None:
         return ""
-    branch = _branch_at_top(top)
+    if branch is None:
+        branch = _branch_at_top(top)
     if not branch:
         return ""
     with repo_lock(top):  # shared repo: not parallel to worktree add/fetch (issue #460)

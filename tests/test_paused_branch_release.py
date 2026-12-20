@@ -9,8 +9,10 @@ from helpers import approve_gate
 
 from fabrikant import config, gitops, pauseartifacts
 from fabrikant.engine import run_loop
+from fabrikant.failures import GitError
 from fabrikant.hosting import CompareResult, MergeQueue, MergeQueueStatus, PullRequest
 from fabrikant.i18n import t
+from fabrikant.observability import Level
 from fabrikant.runartifacts import ArtifactKind, DirectoryStore
 from fabrikant.steps import pr as pr_step
 from fabrikant.steps import pr_merge
@@ -200,14 +202,20 @@ def test_restore_with_the_branch_held_by_another_worktree_stays_detached(tmp_pat
     holder_head = _git(holder, "rev-parse", "HEAD")
     assert holder_head != head
 
-    messages: list[str] = []
-    assert pauseartifacts.restore_workspace("proj", "run-1", work, store, emit=messages.append) is True
+    messages: list[tuple[str, Level]] = []
+    assert (
+        pauseartifacts.restore_workspace(
+            "proj", "run-1", work, store, emit=lambda msg, level: messages.append((msg, level))
+        )
+        is True
+    )
     assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
     assert _git(work, "rev-parse", "HEAD") == head
     assert _git(holder, "rev-parse", "--abbrev-ref", "HEAD") == "feat/7"
     assert _git(holder, "rev-parse", "HEAD") == holder_head
     assert (work / "w.txt").read_text() == "w"
-    assert messages and "feat/7" in messages[0] and "⚠" in messages[0]
+    assert messages and "feat/7" in messages[0][0] and "⚠" in messages[0][0]
+    assert messages[0][1] == Level.WARNING
     assert _git(repo, "for-each-ref", "--format=%(refname)", "refs/fabrikant/branch-backup") == ""
 
 
@@ -252,7 +260,7 @@ def test_pause_branch_release_failure_is_logged(runs_dir, projects_dir, tmp_path
         ],
     )
 
-    def boom(_base):
+    def boom(_base, *, branch=None):
         raise gitops.GitError("release failed", "release failed")
 
     monkeypatch.setattr(gitops, "release_worktree_branch", boom)
@@ -260,3 +268,104 @@ def test_pause_branch_release_failure_is_logged(runs_dir, projects_dir, tmp_path
     assert paused["status"] == "needs_approval", paused
     log = (runs_dir / "develop" / f"{paused['id']}.log").read_text()
     assert t("engine.pause_branch_release_failed", branch="feat/7", error="release failed") in log
+
+
+def test_pause_branch_release_warns_with_dash_when_branch_lookup_fails(runs_dir, projects_dir, tmp_path, monkeypatch):
+    repo, _origin = _repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
+    _spec(
+        projects_dir,
+        repo,
+        "develop",
+        [
+            "{name: prepare, type: git, branch: feat/7, base: main}",
+            "{name: gate, type: shell, cmd: 'true', approval: true}",
+        ],
+    )
+
+    def boom(_base):
+        raise gitops.GitError("lookup failed", "lookup failed")
+
+    monkeypatch.setattr(gitops, "worktree_branch", boom)
+    paused = run_loop("develop", "s")
+    assert paused["status"] == "needs_approval", paused
+    log = (runs_dir / "develop" / f"{paused['id']}.log").read_text()
+    assert t("engine.pause_branch_release_failed", branch="-", error="lookup failed") in log
+
+
+def _advanced_branch_repo(tmp_path):
+    """Repo with a free local branch ``feat/7`` advanced beyond ``main`` and a detached worktree at ``main``."""
+    repo, _origin = _repo(tmp_path)
+    work = tmp_path / "work"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/7", str(work), "main")
+    (work / "advanced.txt").write_text("advanced")
+    _git(work, "add", ".")
+    _git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "advanced")
+    advanced = _git(work, "rev-parse", "HEAD")
+    target = _git(repo, "rev-parse", "main")
+    _git(repo, "worktree", "remove", "--force", str(work))
+    detached = tmp_path / "detached"
+    _git(repo, "worktree", "add", "-q", "--detach", str(detached), "main")
+    return repo, detached, target, advanced
+
+
+def _failing_git(monkeypatch, failing_args: tuple[str, ...]):
+    real_git = pauseartifacts.git
+
+    def wrapper(root, *args, **kwargs):
+        if args[: len(failing_args)] == failing_args:
+            raise GitError("simulated git failure", "simulated git failure")
+        return real_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(pauseartifacts, "git", wrapper)
+
+
+def test_reattach_failed_branch_move_removes_new_backup_ref(tmp_path, monkeypatch):
+    repo, detached, target, advanced = _advanced_branch_repo(tmp_path)
+    _failing_git(monkeypatch, ("branch", "-f"))
+    messages: list[tuple[str, Level]] = []
+
+    pauseartifacts._reattach_branch(
+        detached, "run-1", "feat/7", target, lambda msg, level: messages.append((msg, level))
+    )
+
+    assert _git(detached, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert _git(detached, "rev-parse", "HEAD") == target
+    assert _git(repo, "rev-parse", "refs/heads/feat/7") == advanced
+    assert _git(repo, "for-each-ref", "--format=%(refname)", "refs/fabrikant/branch-backup") == ""
+    assert messages and messages[0][1] == Level.WARNING
+    assert "feat/7" in messages[0][0] and "⚠" in messages[0][0]
+
+
+def test_reattach_failed_branch_move_keeps_existing_backup_ref(tmp_path, monkeypatch):
+    repo, detached, target, advanced = _advanced_branch_repo(tmp_path)
+    backup = f"refs/fabrikant/branch-backup/run-1/{advanced}"
+    _git(repo, "update-ref", backup, advanced)
+    _failing_git(monkeypatch, ("branch", "-f"))
+    messages: list[tuple[str, Level]] = []
+
+    pauseartifacts._reattach_branch(
+        detached, "run-1", "feat/7", target, lambda msg, level: messages.append((msg, level))
+    )
+
+    assert _git(repo, "rev-parse", backup) == advanced
+    assert messages and messages[0][1] == Level.WARNING
+
+
+def test_reattach_moved_branch_keeps_backup_when_checkout_fails(tmp_path, monkeypatch):
+    repo, detached, target, advanced = _advanced_branch_repo(tmp_path)
+    backup = f"refs/fabrikant/branch-backup/run-1/{advanced}"
+    _failing_git(monkeypatch, ("checkout", "-q", "feat/7"))
+    messages: list[tuple[str, Level]] = []
+
+    pauseartifacts._reattach_branch(
+        detached, "run-1", "feat/7", target, lambda msg, level: messages.append((msg, level))
+    )
+
+    assert _git(repo, "rev-parse", "refs/heads/feat/7") == target
+    assert _git(repo, "rev-parse", backup) == advanced
+    assert _git(detached, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert _git(detached, "rev-parse", "HEAD") == target
+    assert messages and messages[0][1] == Level.WARNING
+    assert "feat/7" in messages[0][0] and "⚠" in messages[0][0]

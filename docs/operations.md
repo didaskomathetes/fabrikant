@@ -152,6 +152,10 @@ server start); a run in `needs_approval` keeps it for the resume, but detaches i
 commit, including uncommitted changes) so another run can check out, commit and push that branch. Resuming
 re-attaches the branch when it is free again; if another worktree still holds it, the resume stays detached at the
 saved commit and a later merge step still sees the moved PR head ([ADR 0106](adr/0106-paused-run-releases-branch.md)).
+If the released branch was advanced before the resume and is free again, re-attaching rewinds it to the saved
+commit; the displaced tip is kept in the shared repo under `refs/fabrikant/branch-backup/<run_id>/<sha>`. List
+these refs with `git for-each-ref refs/fabrikant/branch-backup` in the project checkout; delete one with
+`git update-ref -d <ref>` once nothing needs the displaced commits.
 `max_parallel` (project spec, default 3) limits
 concurrent runs per project; specs without `repo:` run without isolation in `root` and are therefore fixed at
 `max_parallel: 1`. Trigger runs over the limit are dropped, manual/chat runs and approved resumes are queued

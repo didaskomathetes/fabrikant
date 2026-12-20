@@ -23,7 +23,8 @@ that branch, and resuming it afterwards must still work.
    refusal to move a branch held by another worktree applies on every git version), a local branch tip that differs
    from the saved commit is preserved under a backup ref (`refs/fabrikant/branch-backup/<run_id>/<sha>`). If the
    branch is still held, the resume stays detached at the saved commit instead of failing. A failed branch release
-   on pause or re-attach on resume is logged as a warning naming the branch and the error.
+   on pause or re-attach on resume is logged as a warning naming the branch and the error. The restore's branch and
+   ref updates and checkout run under the shared repository lock, like the pause-side release.
 3. The paused run's merge step keeps reporting a PR head moved by another run as before: with ADR 0105 the gate's
    approval is bound to the approved head, so `pr_merge` fails the step as `steps.pr_merge.approval_stale`
    ("approval stale (head moved X → Y)") instead of merging the new head.
@@ -40,5 +41,6 @@ that branch, and resuming it afterwards must still work.
 - The pause/release race with a concurrent resume is bounded: the pause writes `needs_approval`, saves the pause
   artifacts, releases the branch and only then releases the worktree lease (keeping the run lease until the
   transition ends). Another process cannot resume the run while that run lease is held; an in-process reentrant
-  resume waits for the pausing process's worktree lease release before restoring and re-attaching the branch, so
-  the release cannot run after the restore.
+  resume waits (bounded by `config.WORKTREE_LEASE_TIMEOUT_S`) for the pausing process's worktree lease release
+  before restoring and re-attaching the branch, so the release cannot run after the restore. If the wait times out,
+  the resume fails visibly with a warning naming the run and the lease instead of hanging.

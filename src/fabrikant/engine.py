@@ -149,6 +149,9 @@ from .gitops import (
     run_worktree_path,
     wait_for_lease_release,
 )
+from .gitops import (
+    lease_path as worktree_lease_path,
+)
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
 from .memory import gateway as memory_gateway
@@ -743,12 +746,21 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     if rn.worktree:
         if spec.get("repo"):
             # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
-            lease_path = run_worktree_path(rn.project, rn.run_id)
+            worktree_path = run_worktree_path(rn.project, rn.run_id)
             if resume:
                 # A resume may race the pause transition that still holds this lease while releasing the branch
-                # (in-process reentrant resume): wait until the pause finished before restoring the worktree (#709).
-                wait_for_lease_release(lease_path)
-            rn.lease = WorktreeLease(lease_path)
+                # (in-process reentrant resume): wait (bounded) until the pause finished before restoring (#709).
+                timeout = config.WORKTREE_LEASE_TIMEOUT_S
+                if not wait_for_lease_release(worktree_path, timeout=timeout):
+                    message = _t(
+                        "engine.worktree_lease_wait_timeout",
+                        run_id=rn.run_id,
+                        lease=worktree_lease_path(worktree_path),
+                        timeout=f"{timeout:g}",
+                    )
+                    rn.emit(message, Level.WARNING)
+                    raise SetupError(message)
+            rn.lease = WorktreeLease(worktree_path)
             rn.lease.start()
         base = ensure_worktree(spec, rn.run_id)
         rn.base = base

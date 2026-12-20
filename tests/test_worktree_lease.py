@@ -11,6 +11,9 @@ import types
 import pytest
 
 from fabrikant import config, engine, filelock, gitops
+from fabrikant.failures import SetupError
+from fabrikant.i18n import t
+from fabrikant.observability import Level
 
 OTHER_PID = os.getpid() + 1
 
@@ -137,6 +140,7 @@ def test_wait_for_lease_release_waits_for_active_lease(tmp_path):
     wt = _wt(tmp_path)
     lease = gitops.WorktreeLease(wt)
     lease.start()
+    assert gitops.wait_for_lease_release(wt, timeout=0) is False
     done = threading.Event()
     results: list[bool] = []
     threading.Thread(target=lambda: (results.append(gitops.wait_for_lease_release(wt, timeout=1)), done.set())).start()
@@ -346,6 +350,40 @@ def test_build_ctx_resume_waits_for_active_worktree_lease(tmp_path, monkeypatch)
     assert entered.wait(1)
     assert done.wait(1)
     rn.lease.release()
+
+
+def test_build_ctx_resume_times_out_waiting_for_worktree_lease(tmp_path, monkeypatch):
+    """A lease that is never released fails the resume visibly instead of hanging (#709)."""
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "WORKTREE_LEASE_TIMEOUT_S", 0.01)
+    wt = gitops.run_worktree_path("proj", "r1")
+    pause_lease = gitops.WorktreeLease(wt)
+    pause_lease.start()
+    monkeypatch.setattr(engine, "ensure_worktree", lambda spec, run_id: pytest.fail("must not create a worktree"))
+    emitted: list[tuple[str, object]] = []
+    rn = types.SimpleNamespace(
+        spec={"repo": {"branch": "main"}},
+        worktree=True,
+        project="proj",
+        run_id="r1",
+        lease=None,
+        record={},
+        ctx={},
+        emit=lambda msg, level=None: emitted.append((msg, level)),
+    )
+    expected = t(
+        "engine.worktree_lease_wait_timeout",
+        run_id="r1",
+        lease=gitops.lease_path(wt),
+        timeout="0.01",
+    )
+    try:
+        with pytest.raises(SetupError, match="r1") as exc:
+            engine._build_ctx(rn, "develop", "", True, None)  # type: ignore[reportArgumentType]
+    finally:
+        pause_lease.release()
+    assert str(exc.value) == expected
+    assert emitted == [(expected, Level.WARNING)]
 
 
 def test_build_ctx_writes_lease_before_worktree(tmp_path, monkeypatch):
