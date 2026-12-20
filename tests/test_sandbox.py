@@ -12,8 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import config, egress, sandbox, token_refresh
+from fabrikant import config, egress, pushpolicy, sandbox, token_refresh
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
+from fabrikant.decisions import git_push
 
 _REAL_STOP_CONTAINER = sandbox.stop_container  # before the autouse mock
 _EX = sandbox.Exchange(tmpdir=Path("/x/ex"), base="abc", ref="refs/fabrikant/sandbox/sid123")
@@ -811,6 +812,86 @@ def test_amend_of_grafted_base_is_rejected(tmp_path):
         assert not (repo / "amended.txt").exists()
     finally:
         sandbox.discard_exchange(ex, str(repo))
+
+
+def test_result_merging_main_records_merge_parent_for_the_host_commit(repo, tmp_path):
+    """A sandbox result that merged main into the PR branch keeps the merge on the host commit: its second
+    parent is main, and the push policy judges only the run's own change after the merge."""
+    _sh(repo, "git", "checkout", "-q", "-b", "feat/x")
+    (repo / "pr.txt").write_text("pr\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "pr work")
+    pr = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    _sh(repo, "git", "checkout", "-q", "main")
+    (repo / ".github/workflows").mkdir(parents=True)
+    (repo / ".github/workflows/ci.yml").write_text("on: push\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "ci")
+    main = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", main)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/feat/x", pr)
+    _sh(repo, "git", "checkout", "-q", "feat/x")
+    ex = sandbox.prepare_exchange("sid-merge", str(repo), result_refs=(_PR_REF,))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        _sh(clone, "git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        _sh(clone, "git", "checkout", "-q", "-B", "feat/x", "origin/feat/x")
+        _sh(clone, "git", "merge", "-q", "--no-edit", "origin/main")
+        workflow = clone / ".github/workflows/ci.yml"
+        workflow.write_text(workflow.read_text() + "jobs: {}\n")
+        _bundle_container_result(ex, clone)
+        result_tree = _sh(clone, "git", "rev-parse", "HEAD^{tree}").strip()
+        assert sandbox.apply_result(ex, str(repo)) is True
+        assert _sh(repo, "git", "rev-parse", "HEAD").strip() == pr
+        assert (repo / ".git" / "MERGE_HEAD").read_text() == f"{main}\n"
+        _sh(repo, "git", "add", "-A")
+        _sh(repo, "git", "commit", "-q", "-m", "ci: add jobs")
+        head = _sh(repo, "git", "rev-parse", "HEAD").strip()
+        assert _sh(repo, "git", "rev-list", "--parents", "-n", "1", head).split() == [head, pr, main]
+        assert _sh(repo, "git", "rev-parse", "HEAD^{tree}").strip() == result_tree
+        assert not (repo / ".git" / "MERGE_HEAD").exists()
+        plan = pushpolicy.plan_push(repo, "feat/x", tracked=True)
+        assert plan.merged == (main,) and plan.net == (".github/workflows/ci.yml",)
+        needs = pushpolicy.PushNeedsDecision(plan, plan.net, pushpolicy.PushPolicy())
+        subject, _ = git_push.subject_from_plan(needs)
+        assert subject["base_sha"] == pr and subject["merged"] == [main]
+        changed = [ln for ln in subject["patch"].splitlines() if ln[:1] in "+-" and ln[:3] not in ("+++", "---")]
+        assert changed == ["+jobs: {}"]
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_result_merge_parents_are_deduped_filtered_and_ordered(repo, tmp_path):
+    tree = _sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    head = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    base = _sh(repo, "git", "commit-tree", tree, "-m", "base").strip()
+    anchor = _sh(repo, "git", "commit-tree", tree, "-p", head, "-m", "P").strip()
+    _sh(repo, "git", "checkout", "-q", "--detach", anchor)
+    m1 = _sh(repo, "git", "commit-tree", tree, "-p", anchor, "-m", "M1").strip()
+    m2 = _sh(repo, "git", "commit-tree", tree, "-p", m1, "-m", "M2").strip()
+    q1 = _sh(repo, "git", "commit-tree", tree, "-p", anchor, "-p", m1, "-p", base, "-p", anchor, "-m", "q1").strip()
+    q2 = _sh(repo, "git", "commit-tree", tree, "-p", q1, "-p", m2, "-p", m1, "-m", "q2").strip()
+    result = _sh(repo, "git", "commit-tree", tree, "-p", q2, "-m", "result").strip()
+    ex = sandbox.Exchange(tmpdir=tmp_path, base=base, ref="refs/fabrikant/sandbox/direct", anchors=(anchor,))
+    _sh(repo, "git", "update-ref", ex.result_ref, result)
+
+    assert sandbox._result_merge_parents(ex, str(repo)) == (m1, m2)
+    sandbox._record_merges(str(repo), (m1, m2))
+    assert (repo / ".git" / "MERGE_HEAD").read_text() == f"{m1}\n{m2}\n"
+
+
+def test_result_merge_parents_without_new_commits_or_merges_is_empty(repo, tmp_path):
+    tree = _sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    base = _sh(repo, "git", "commit-tree", tree, "-m", "base").strip()
+    anchor = _sh(repo, "git", "commit-tree", tree, "-p", _sh(repo, "git", "rev-parse", "HEAD").strip(), "-m", "P")
+    ex = sandbox.Exchange(tmpdir=tmp_path, base=base, ref="refs/fabrikant/sandbox/empty", anchors=(anchor.strip(),))
+    _sh(repo, "git", "update-ref", ex.result_ref, anchor.strip())
+    assert sandbox._result_merge_parents(ex, str(repo)) == ()  # no commits above the anchors
+
+    root = _sh(repo, "git", "commit-tree", tree, "-m", "root").strip()
+    ex_root = sandbox.Exchange(tmpdir=tmp_path, base=base, ref="refs/fabrikant/sandbox/root")
+    _sh(repo, "git", "update-ref", ex_root.result_ref, root)
+    assert sandbox._result_merge_parents(ex_root, str(repo)) == ()  # parentless result: nothing to merge
 
 
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])

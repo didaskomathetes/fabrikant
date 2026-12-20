@@ -54,6 +54,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sandboxed agent results that merge another branch (e.g. the default branch into a PR branch) keep the
+  merge instead of squashing it into the run's commit: the host commit gets the merge's parents, so the push
+  policy's `git_push` request contains only the round's own change (#832).
 - Compatibility shims for packaged helpers no longer produce a permanent script-drift warning in
   `fabrikant validate` (ADR 0107, #824).
 - Run Job pods take over the server's sandbox limits (`FABRIKANT_SANDBOX_MEMORY`, `_CPUS`, `_PIDS_LIMIT`, `_USER`,
