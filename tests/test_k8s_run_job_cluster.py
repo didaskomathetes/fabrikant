@@ -1,11 +1,13 @@
-"""End-to-end develop run as a run Job on a real cluster (ADR 0075 stage 3, #647).
+"""End-to-end runs as run Jobs on a real cluster (ADR 0075 stage 3, #647).
 
 The fabrikant chart installed by the CI ``kubernetes`` job (``scripts/kind-cluster.sh app``) runs the server
-and dispatcher in the release namespace with the Kubernetes sandbox runtime on; the dispatcher starts the run
+and dispatcher in the release namespace with the Kubernetes sandbox runtime on; the dispatcher starts each run
 as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
-sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
-server's HTTP API: a normal run must end as a terminal ``pass`` run record while its run Job exists in the
-cluster, and deleting a running run's Job must book its run record as ``interrupted``.
+sandbox image (agent CLIs) and gate-free develop loops (no GitHub calls), plus an in-cluster fake GitLab for
+the bundled ``human_gate`` template. The runs are started through the server's HTTP API: a normal run must end
+as a terminal ``pass`` run record while its run Job exists in the cluster, deleting a running run's Job must
+book its run record as ``interrupted``, and the bundled static approval (``approval: true``) and ``human_gate``
+templates must pause at the gate and resume in a new run Job after a human operator approves them.
 """
 
 from __future__ import annotations
@@ -23,7 +25,9 @@ from contextlib import contextmanager
 import pytest
 from conftest import K8S_CONTEXT_ENV, K8S_IMAGE_ENV, K8S_NAMESPACE_ENV, K8S_REQUIRED_ENV
 
+from fabrikant import auth
 from fabrikant.k8s import manifests
+from fabrikant.k8s.job_launcher import job_ended
 from fabrikant.k8s.request import run_label
 from fabrikant.runmodel import TERMINAL_RUN_STATUSES, FailureKind
 
@@ -32,6 +36,14 @@ APP_RELEASE_ENV = "FABRIKANT_TEST_K8S_APP_RELEASE"
 APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
 PROJECT = "develop-job"
 KILL_PROJECT = "develop-kill"
+APPROVAL_PROJECT = "approval-gate"
+HUMAN_GATE_PROJECT = "human-gate"
+APPROVAL_OPERATOR = "approval-operator"
+APPROVAL_PASSWORD = "approval-operator-pass"
+HUMAN_GATE_OPERATOR = "human-gate-operator"
+HUMAN_GATE_PASSWORD = "human-gate-operator-pass"
+FAKE_GITLAB_SERVICE = "human-gate-gitlab"
+GITLAB_TEST_TOKEN = "e2e-gitlab-token"  # nosec B105 # test credential, not a secret
 ANSWER = "answer = 42"
 # Keeps the killed run in its last step long enough to delete the Job while the run record is still running.
 KILL_SLEEP_SECONDS = 120
@@ -69,7 +81,13 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _http(url: str, method: str = "GET", body: dict | None = None, token: str = "") -> tuple[int, dict]:
+def _http_response(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    token: str = "",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict, dict[str, str]]:
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode() if body is not None else None,
@@ -77,53 +95,40 @@ def _http(url: str, method: str = "GET", body: dict | None = None, token: str = 
         headers={
             "Content-Type": "application/json",
             **({"Authorization": f"Bearer {token}"} if token else {}),
+            **(headers or {}),
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}
+            return resp.status, json.loads(raw) if raw else {}, {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as e:
         raw = e.read().decode()
-        return e.code, json.loads(raw) if raw else {}
+        return e.code, json.loads(raw) if raw else {}, {k.lower(): v for k, v in e.headers.items()}
 
 
-def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
-    sleep = hold_seconds or 2
-    test_cmd = f'test "$(cat app.py)" = "{ANSWER}" && sleep {sleep} && echo test-ok'
-    spec = {
+def _http(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    token: str = "",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
+    status, payload, _ = _http_response(url, method, body, token, headers)
+    return status, payload
+
+
+def _project_spec(name: str, steps: list[dict], *, extra: dict | None = None) -> dict:
+    return {
         "name": name,
         "root": f"{DATA_MOUNT_PATH}/repos/{name}",
         "repo": {"branch": "main"},
-        "loops": {
-            "develop": {
-                "steps": [
-                    {"name": "prepare", "type": "git", "branch": "fabrikant/auto/42", "base": "main"},
-                    {
-                        "name": "changes",
-                        "type": "agent",
-                        "backend": "claude_code",
-                        "model": "builder-model",
-                        "prompt_file": "builder.md",
-                    },
-                    {
-                        "name": "lint",
-                        "type": "shell",
-                        "cmd": f"grep -q '{ANSWER}' app.py && echo lint-ok",
-                        "sandboxed": True,
-                        "timeout": 300,
-                    },
-                    {
-                        "name": "test",
-                        "type": "shell",
-                        "cmd": test_cmd,
-                        "sandboxed": True,
-                        "timeout": 300,
-                    },
-                ]
-            }
-        },
+        **(extra or {}),
+        "loops": {"develop": {"steps": steps}},
     }
+
+
+def _project_setup_script(name: str, spec: dict) -> str:
     return f"""set -eu
 rm -rf {DATA_MOUNT_PATH}/repos/{name} {DATA_MOUNT_PATH}/repos/{name}-origin.git {DATA_MOUNT_PATH}/projects/{name}.fabrikant.yaml
 mkdir -p {DATA_MOUNT_PATH}/projects {DATA_MOUNT_PATH}/repos
@@ -151,6 +156,97 @@ git add -A
 git commit -q -m init
 git push -q origin HEAD:main
 """
+
+
+def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
+    sleep = hold_seconds or 2
+    test_cmd = f'test "$(cat app.py)" = "{ANSWER}" && sleep {sleep} && echo test-ok'
+    spec = _project_spec(
+        name,
+        [
+            {"name": "prepare", "type": "git", "branch": "fabrikant/auto/42", "base": "main"},
+            {
+                "name": "changes",
+                "type": "agent",
+                "backend": "claude_code",
+                "model": "builder-model",
+                "prompt_file": "builder.md",
+            },
+            {
+                "name": "lint",
+                "type": "shell",
+                "cmd": f"grep -q '{ANSWER}' app.py && echo lint-ok",
+                "sandboxed": True,
+                "timeout": 300,
+            },
+            {
+                "name": "test",
+                "type": "shell",
+                "cmd": test_cmd,
+                "sandboxed": True,
+                "timeout": 300,
+            },
+        ],
+    )
+    return _project_setup_script(name, spec)
+
+
+def _approval_spec(name: str = APPROVAL_PROJECT) -> dict:
+    return _project_spec(
+        name,
+        [
+            {"name": "prepare", "type": "git", "branch": "fabrikant/auto/42", "base": "main"},
+            {
+                "name": "work",
+                "type": "shell",
+                "cmd": f"mkdir -p docs/adr && printf '# ADR 0010\\n' > docs/adr/0010-x.md && printf '{ANSWER}\\n' > app.py",
+                "timeout": 300,
+            },
+            {"name": "gate", "type": "shell", "approval": True, "cmd": "echo gate-ok", "timeout": 300},
+            {
+                "name": "finish",
+                "type": "shell",
+                "cmd": (
+                    f'test "$(cat app.py)" = "{ANSWER}" && '
+                    'test "$(cat docs/adr/0010-x.md)" = "# ADR 0010" && echo finish-ok'
+                ),
+                "timeout": 300,
+            },
+        ],
+    )
+
+
+def _human_gate_spec(gitlab_url: str, name: str = HUMAN_GATE_PROJECT) -> dict:
+    return _project_spec(
+        name,
+        [
+            {"name": "prepare", "type": "git", "branch": "fabrikant/auto/42", "base": "main"},
+            {
+                "name": "work",
+                "type": "shell",
+                "cmd": f"mkdir -p docs/adr && printf '# ADR 0010\\n' > docs/adr/0010-x.md && printf '{ANSWER}\\n' > app.py",
+                "timeout": 300,
+            },
+            {
+                "name": "gate",
+                "type": "human_gate",
+                "repo": "o/r",
+                "pr": "7",
+                "llm": False,
+                "adr_paths": ["docs/adr"],
+            },
+            {
+                "name": "finish",
+                "type": "shell",
+                "cmd": (
+                    f'test "$(cat app.py)" = "{ANSWER}" && '
+                    'test "$(cat docs/adr/0010-x.md)" = "# ADR 0010" && echo finish-ok'
+                ),
+                "timeout": 300,
+            },
+        ],
+        extra={"hosting": "gitlab", "gitlab_base_url": gitlab_url},
+    )
 
 
 def _fullname(release: str) -> str:
@@ -202,11 +298,197 @@ def _app_target() -> tuple[str, str, str, str]:
     return namespace, release, token, fullname
 
 
-def _start_project(namespace: str, fullname: str, script: str) -> None:
-    setup = _kubectl(
-        "exec", "-i", f"deploy/{fullname}", "--", "sh", "-eu", "-s", namespace=namespace, input_text=script
+def _exec_server(namespace: str, fullname: str, script: str) -> None:
+    result = _kubectl(
+        "exec", "-i", f"deploy/{fullname}", "--", "sh", "-eu", "-s", namespace=namespace, input_text=script, check=False
     )
-    assert setup.returncode == 0, setup.stderr
+    assert result.returncode == 0, result.stderr
+
+
+def _start_project(namespace: str, fullname: str, script: str) -> None:
+    _exec_server(namespace, fullname, script)
+
+
+def _write_gitlab_token(namespace: str, fullname: str, token: str) -> None:
+    _exec_server(
+        namespace,
+        fullname,
+        f"set -eu\numask 077\nmkdir -p {DATA_MOUNT_PATH}/.config/gitlab\n"
+        f"printf '%s\\n' {json.dumps(token)} > {DATA_MOUNT_PATH}/.config/gitlab/token\n",
+    )
+
+
+def _create_operator(namespace: str, fullname: str, user: str, password: str) -> None:
+    """Create a local operator in the server pod; serialize the CLI's users.json write across test workers."""
+    quoted_user = json.dumps(user)
+    quoted_password = json.dumps(password)
+    lock = f"{DATA_MOUNT_PATH}/state/fabrikant-test-user.lock"
+    _exec_server(
+        namespace,
+        fullname,
+        f"""set -eu
+mkdir -p {DATA_MOUNT_PATH}/state
+lock={lock}
+waited=0
+until mkdir "$lock" 2>/dev/null; do
+  waited=$((waited + 1))
+  if [ "$waited" -ge 600 ]; then
+    echo "timed out waiting for the user store lock" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+trap 'rmdir "$lock" 2>/dev/null || true' 0 1 2 15
+if ! printf '%s\\n' {quoted_password} | fabrikant user add {quoted_user} operator --password-stdin; then
+  printf '%s\\n' {quoted_password} | fabrikant user passwd {quoted_user} --password-stdin
+fi
+""",
+    )
+
+
+def _fake_gitlab_script() -> str:
+    return f"""\
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+TOKEN = {GITLAB_TEST_TOKEN!r}
+DIFF = {{
+    "diffs": [
+        {{
+            "old_path": "docs/adr/0010-x.md",
+            "new_path": "docs/adr/0010-x.md",
+            "new_file": True,
+            "diff": "@@ -0,0 +1 @@\\n+# ADR 0010\\n",
+        }}
+    ]
+}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path == "/health":
+            self._send(200, {{"ok": True}})
+            return
+        if self.headers.get("PRIVATE-TOKEN", "") != TOKEN:
+            self._send(401, {{"message": "401 Unauthorized"}})
+            return
+        if path == "/api/v4/version":
+            self._send(200, {{"version": "17.0.0", "enterprise": False}})
+        elif path == "/api/v4/projects/o%2Fr/merge_requests/7/versions":
+            self._send(200, [{{"id": 1}}])
+        elif path == "/api/v4/projects/o%2Fr/merge_request_diffs/1":
+            self._send(200, DIFF)
+        else:
+            self._send(404, {{"message": "404 Not Found"}})
+
+    def log_message(self, *args):
+        return
+
+
+ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+"""
+
+
+def _fake_gitlab_manifest(image: str, image_pull_policy: str = "") -> list[dict]:
+    container: dict = {
+        "name": "gitlab",
+        "image": image,
+        "command": ["python", "-B", "-c", _fake_gitlab_script()],
+        "ports": [{"name": "http", "containerPort": 8080}],
+        "readinessProbe": {
+            "httpGet": {"path": "/health", "port": 8080},
+            "initialDelaySeconds": 1,
+            "periodSeconds": 2,
+        },
+        "securityContext": {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+    }
+    if image_pull_policy:
+        container["imagePullPolicy"] = image_pull_policy
+    deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": FAKE_GITLAB_SERVICE, "labels": {"app": FAKE_GITLAB_SERVICE}},
+        "spec": {
+            "replicas": 1,
+            "selector": {"matchLabels": {"app": FAKE_GITLAB_SERVICE}},
+            "template": {
+                "metadata": {"labels": {"app": FAKE_GITLAB_SERVICE}},
+                "spec": {
+                    "automountServiceAccountToken": False,
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "containers": [container],
+                },
+            },
+        },
+    }
+    service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": FAKE_GITLAB_SERVICE},
+        "spec": {
+            "selector": {"app": FAKE_GITLAB_SERVICE},
+            "ports": [{"name": "http", "port": 8080, "targetPort": 8080, "protocol": "TCP"}],
+        },
+    }
+    return [deployment, service]
+
+
+def _wait_deployment_available(namespace: str, name: str) -> None:
+    deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
+    last = ""
+    while time.monotonic() < deadline:
+        result = _kubectl("get", "deployment", name, "-o", "json", namespace=namespace, check=False)
+        if result.returncode == 0:
+            payload = json.loads(result.stdout or "{}")
+            conditions = (payload.get("status") or {}).get("conditions") or []
+            if any(c.get("type") == "Available" and c.get("status") == "True" for c in conditions):
+                return
+            last = result.stdout
+        else:
+            last = result.stderr
+        time.sleep(HEALTH_POLL_INTERVAL_SECONDS)
+    pytest.fail(f"deployment {name} did not become available in namespace {namespace}: {last}")
+
+
+@contextmanager
+def _fake_gitlab(namespace: str, fullname: str) -> Iterator[str]:
+    """Temporary restricted fake GitLab API in the release namespace; yields its API base URL."""
+    server = json.loads(_kubectl("get", "deployment", fullname, "-o", "json", namespace=namespace).stdout)
+    containers = server["spec"]["template"]["spec"]["containers"]
+    container = next((c for c in containers if c.get("name") == "server"), containers[0])
+    manifest = _fake_gitlab_manifest(str(container["image"]), str(container.get("imagePullPolicy") or ""))
+    _kubectl("apply", "-f", "-", namespace=namespace, input_text=json.dumps(manifest))
+    try:
+        _wait_deployment_available(namespace, FAKE_GITLAB_SERVICE)
+        yield f"http://{FAKE_GITLAB_SERVICE}.{namespace}.svc:8080/api/v4"
+    finally:
+        _kubectl(
+            "delete",
+            "deployment,service",
+            FAKE_GITLAB_SERVICE,
+            "--ignore-not-found",
+            namespace=namespace,
+            check=False,
+        )
 
 
 @contextmanager
@@ -256,6 +538,28 @@ def _read_record(base: str, token: str, project: str, run_id: str) -> dict:
     return record
 
 
+def _login(base: str, user: str, password: str) -> tuple[str, str]:
+    status, payload, headers = _http_response(f"{base}/api/login", "POST", {"user": user, "password": password})
+    assert status == 200, (status, payload)
+    csrf = str(payload.get("csrf") or "")
+    assert csrf, payload
+    cookie = headers.get("set-cookie", "").split(";", 1)[0].strip()
+    assert cookie.startswith(f"{auth.COOKIE_NAME}="), headers
+    return cookie, csrf
+
+
+def _approve(base: str, project: str, run_id: str, cookie: str, csrf: str) -> None:
+    status, payload, _ = _http_response(
+        f"{base}/api/approve",
+        "POST",
+        {"project": project, "run_id": run_id},
+        headers={"Cookie": cookie, auth.CSRF_HEADER: csrf},
+    )
+    assert status == 200, (status, payload)
+    assert payload.get("ok") is True, payload
+    assert payload.get("resumed") is True, payload
+
+
 def test_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
     _clear_app_env(monkeypatch)
     with pytest.raises(pytest.skip.Exception):
@@ -284,18 +588,154 @@ def test_kill_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.Mon
         test_deleting_the_run_job_books_the_run_interrupted()
 
 
-def _job_names(namespace: str, run_id: str) -> list[str]:
+def test_gate_run_job_scenarios_skip_when_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    with pytest.raises(pytest.skip.Exception):
+        test_approval_gate_pauses_and_resumes_as_a_run_job()
+    with pytest.raises(pytest.skip.Exception):
+        test_human_gate_pauses_and_resumes_as_a_run_job()
+
+
+def test_gate_scenario_specs_use_the_bundled_static_approval_and_human_gate_templates():
+    approval = _approval_spec()
+    approval_steps = approval["loops"]["develop"]["steps"]
+    assert [s["name"] for s in approval_steps] == ["prepare", "work", "gate", "finish"]
+    assert approval_steps[0] == {"name": "prepare", "type": "git", "branch": "fabrikant/auto/42", "base": "main"}
+    assert approval_steps[2]["type"] == "shell"
+    assert approval_steps[2]["approval"] is True
+
+    gitlab_url = "http://gitlab.example.svc:8080/api/v4"
+    human = _human_gate_spec(gitlab_url)
+    assert human["hosting"] == "gitlab"
+    assert human["gitlab_base_url"] == gitlab_url
+    human_steps = human["loops"]["develop"]["steps"]
+    assert [s["name"] for s in human_steps] == ["prepare", "work", "gate", "finish"]
+    gate = human_steps[2]
+    assert gate["type"] == "human_gate"
+    assert gate["repo"] == "o/r"
+    assert gate["pr"] == "7"
+    assert gate["llm"] is False
+    assert gate["adr_paths"] == ["docs/adr"]
+
+
+def test_fake_gitlab_manifest_is_restricted_and_uses_the_server_image():
+    compile(_fake_gitlab_script(), "<fake-gitlab>", "exec")
+    deployment, service = _fake_gitlab_manifest("fabrikant:dev", "IfNotPresent")
+    pod = deployment["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["securityContext"] == {
+        "runAsNonRoot": True,
+        "runAsUser": 10001,
+        "runAsGroup": 10001,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    container = pod["containers"][0]
+    assert container["image"] == "fabrikant:dev"
+    assert container["imagePullPolicy"] == "IfNotPresent"
+    assert container["command"][:2] == ["python", "-B"]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert container["readinessProbe"]["httpGet"]["path"] == "/health"
+    assert service["spec"]["ports"][0]["port"] == 8080
+
+
+def _run_jobs(namespace: str, run_id: str) -> list[dict]:
     result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
     if result.returncode != 0:
         return []
     objects = json.loads(result.stdout or "{}").get("items", [])
     wanted = run_label(run_id)
     return [
-        str(job["metadata"]["name"])
+        job
         for job in objects
         if (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_RUN_ID) == wanted
         and (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_COMPONENT) == manifests.RUN_JOB_COMPONENT
     ]
+
+
+def _job_names(namespace: str, run_id: str) -> list[str]:
+    return [str(job["metadata"]["name"]) for job in _run_jobs(namespace, run_id)]
+
+
+def _job_name(job: dict) -> str:
+    return str(job["metadata"]["name"])
+
+
+def _job_labels(job: dict) -> dict:
+    return job.get("metadata", {}).get("labels") or {}
+
+
+def _wait_for_gate_pause(base: str, token: str, project: str, run_id: str, namespace: str) -> tuple[dict, list[dict]]:
+    record: dict = {}
+    jobs: list[dict] = []
+    deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+    while time.monotonic() < deadline:
+        record = _read_record(base, token, project, run_id)
+        run_status = str(record.get("status") or "")
+        jobs = _run_jobs(namespace, run_id)
+        if (
+            run_status == "needs_approval"
+            and record.get("waiting_step") == "gate"
+            and jobs
+            and all(job_ended(job) for job in jobs)
+        ):
+            return record, jobs
+        if run_status in TERMINAL:
+            pytest.fail(f"run {run_id} ended before pausing at its gate: {record}")
+        time.sleep(RUN_POLL_INTERVAL_SECONDS)
+    pytest.fail(f"run {run_id} did not pause at its gate: {record}")
+
+
+def _wait_for_resumed_run(
+    base: str, token: str, project: str, run_id: str, namespace: str, initial_jobs: set[str]
+) -> tuple[dict, list[dict]]:
+    record: dict = {}
+    deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+    while time.monotonic() < deadline:
+        record = _read_record(base, token, project, run_id)
+        jobs = [job for job in _run_jobs(namespace, run_id) if _job_name(job) not in initial_jobs]
+        if str(record.get("status") or "") in TERMINAL:
+            return record, jobs
+        time.sleep(RUN_POLL_INTERVAL_SECONDS)
+    pytest.fail(f"run {run_id} did not reach a terminal status after approval: {record}")
+
+
+def _assert_gate_pause_then_resume(
+    *,
+    namespace: str,
+    base: str,
+    token: str,
+    project: str,
+    operator: str,
+    password: str,
+    gate_type: str,
+) -> dict:
+    run_id = _start_run(base, token, project)
+    paused, initial_jobs = _wait_for_gate_pause(base, token, project, run_id, namespace)
+    assert paused.get("status") == "needs_approval", paused
+    assert paused.get("waiting_step") == "gate", paused
+    gate_step = next((step for step in paused.get("steps", []) if step.get("name") == "gate"), {})
+    assert gate_step.get("type") == gate_type, paused
+    assert gate_step.get("status") == "waiting", paused
+    assert all(not _job_labels(job).get(manifests.LABEL_RUN_DISPATCH) for job in initial_jobs), initial_jobs
+    initial_names = {_job_name(job) for job in initial_jobs}
+
+    cookie, csrf = _login(base, operator, password)
+    _approve(base, project, run_id, cookie, csrf)
+
+    record, resume_jobs = _wait_for_resumed_run(base, token, project, run_id, namespace, initial_names)
+    assert record.get("status") == "pass", record
+    assert record.get("approved_by") == operator, record
+    assert resume_jobs, f"no resume run Job of {run_id} was created in namespace {namespace}"
+    assert all(_job_name(job) not in initial_names for job in resume_jobs), resume_jobs
+    assert all(_job_labels(job).get(manifests.LABEL_RUN_DISPATCH) for job in resume_jobs), resume_jobs
+    steps = record.get("steps", [])
+    assert {step.get("name") for step in steps} >= {"prepare", "work", "gate", "finish"}, record
+    assert all(step.get("status") in {"pass", "skipped"} for step in steps), record
+    return record
 
 
 @pytest.mark.k8s
@@ -369,3 +809,41 @@ def test_deleting_the_run_job_books_the_run_interrupted():
 
         assert record.get("status") == "error", record
         assert record.get("failure_kind") == FailureKind.INTERRUPTED.value, record
+
+
+@pytest.mark.k8s
+def test_approval_gate_pauses_and_resumes_as_a_run_job():
+    """The bundled static approval gate pauses the run and a human approval starts a resume Job that completes it."""
+    namespace, _, token, fullname = _app_target()
+    _start_project(namespace, fullname, _project_setup_script(APPROVAL_PROJECT, _approval_spec()))
+    _create_operator(namespace, fullname, APPROVAL_OPERATOR, APPROVAL_PASSWORD)
+    with _server_forward(namespace, fullname) as base:
+        _assert_gate_pause_then_resume(
+            namespace=namespace,
+            base=base,
+            token=token,
+            project=APPROVAL_PROJECT,
+            operator=APPROVAL_OPERATOR,
+            password=APPROVAL_PASSWORD,
+            gate_type="shell",
+        )
+
+
+@pytest.mark.k8s
+def test_human_gate_pauses_and_resumes_as_a_run_job():
+    """The bundled human_gate template pauses on a critical ADR diff and a human approval resumes in a new Job."""
+    namespace, _, token, fullname = _app_target()
+    _create_operator(namespace, fullname, HUMAN_GATE_OPERATOR, HUMAN_GATE_PASSWORD)
+    _write_gitlab_token(namespace, fullname, GITLAB_TEST_TOKEN)
+    with _fake_gitlab(namespace, fullname) as gitlab_url:
+        _start_project(namespace, fullname, _project_setup_script(HUMAN_GATE_PROJECT, _human_gate_spec(gitlab_url)))
+        with _server_forward(namespace, fullname) as base:
+            _assert_gate_pause_then_resume(
+                namespace=namespace,
+                base=base,
+                token=token,
+                project=HUMAN_GATE_PROJECT,
+                operator=HUMAN_GATE_OPERATOR,
+                password=HUMAN_GATE_PASSWORD,
+                gate_type="human_gate",
+            )

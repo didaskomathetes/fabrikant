@@ -51,9 +51,13 @@ to recheck the pinned inputs without publishing an image.
   The job also installs the fabrikant chart (`scripts/kind-cluster.sh app`) next to the step namespace: the
   server and dispatcher run in the release namespace (`fabrikant`) with `dispatcher.enabled` and the Kubernetes
   sandbox runtime on, so the server only enqueues and the dispatcher starts the run as a run Job there. The run
-  Job's ServiceAccount is bound in the step namespace. `tests/test_k8s_run_job_cluster.py` creates a gate-free
-  `develop` project in the server's data volume, starts it through `POST /api/runs`, and observes a terminal
-  `pass` run record while its run Job exists in the cluster (the agent CLI comes from the stub sandbox image).
+  Job's ServiceAccount is bound in the step namespace. `tests/test_k8s_run_job_cluster.py` creates gate-free
+  and gated projects in the server's data volume, starts them through `POST /api/runs`, and observes their run
+  Jobs in the cluster (the agent CLI comes from the stub sandbox image): a normal run ends as a terminal `pass`
+  run record while its run Job exists, deleting a running run's Job books the record as `interrupted`, and the
+  bundled static approval (`approval: true`) and `human_gate` templates pause at the gate and resume in a new
+  run Job after a local operator approves through the API. The `human_gate` scenario serves the GitLab API
+  stand-in in-cluster and writes a test token into the server's `/data/.config/gitlab/token`.
   Locally, against kind:
 
   ```bash

@@ -263,11 +263,10 @@ A new push under the same tag changes nothing in the release; restart the pod wi
 
 ### Run Job end-to-end scenario
 
-The CI `kubernetes` job's gate-free `develop` run Job scenario
-(`tests/test_k8s_run_job_cluster.py`) can also be run locally on a k3d cluster from
-this section. The server and dispatcher run in the release namespace, the dispatcher starts the run as a run
-Job there, and the execution pods stay in the step namespace. Build and push both the fabrikant image and the
-stand-in sandbox image:
+The CI `kubernetes` job's run Job scenarios (`tests/test_k8s_run_job_cluster.py`) can also be run locally on a
+k3d cluster from this section. The server and dispatcher run in the release namespace, the dispatcher starts
+each run as a run Job there, and the execution pods stay in the step namespace. Build and push both the
+fabrikant image and the stand-in sandbox image:
 
 ```bash
 registry=k3d-fabrikant-registry.localhost:5111
@@ -301,7 +300,11 @@ FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fa
   FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest tests/test_k8s_run_job_cluster.py
 ```
 
-The test writes a gate-free `develop` project into the server's data volume, starts it through
-`POST /api/runs`, and waits for the terminal `pass` run record while observing the run Job in the cluster.
+The tests write projects into the server's data volume and start them through `POST /api/runs`: a gate-free
+`develop` run waits for the terminal `pass` run record while observing its run Job in the cluster, deleting a
+running run's Job books the record as `interrupted`, and the bundled static approval (`approval: true`) and
+`human_gate` templates pause at the gate and resume in a new run Job after a local operator approves through
+the API. The `human_gate` test deploys a temporary fake GitLab Service in the release namespace, writes a test
+token to `/data/.config/gitlab/token` and creates its own operator through the server pod's `fabrikant` CLI.
 Keep the `FABRIKANT_TEST_K8S_REQUIRED` behaviour in mind: without it a missing cluster or setting skips the
-test instead of failing.
+tests instead of failing.
