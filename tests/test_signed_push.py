@@ -4,6 +4,7 @@ minted per push; GitLab lacks it; the push itself is one signed commit, fast-for
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from fabrikant.hosting import (
     PushCredential,
     SignedPush,
 )
-from fabrikant.hosting.base import _PUSH_WORKFLOWS
+from fabrikant.hosting.base import current_push_workflows
 from fabrikant.hosting.github import PUSH_PERMISSIONS, PUSH_PERMISSIONS_NO_WORKFLOWS
 
 
@@ -153,6 +154,7 @@ def test_github_scoped_credential_defaults_to_full_permissions_without_context(t
     from fabrikant.hosting.base import push_permissions_context
 
     with push_permissions_context(workflows=False):
+        assert current_push_workflows() is False
         GitHubProvider().scoped_push_credential("https://github.com/acme/app.git", "workflow_pusher")
     assert seen[-1]["permissions"] == PUSH_PERMISSIONS_NO_WORKFLOWS
 
@@ -163,7 +165,7 @@ def test_default_check_push_identity_uses_a_scoped_credential():
             self.calls = []
 
         def scoped_push_credential(self, repo, identity):
-            self.calls.append((repo, identity, _PUSH_WORKFLOWS.get()))
+            self.calls.append((repo, identity, current_push_workflows()))
             return PushCredential(identity=identity, repo="acme/app", token="ghs_token")
 
         def push_commit(self, root, repo, branch, commit, *, base, create, credential):
@@ -176,7 +178,7 @@ def test_default_check_push_identity_uses_a_scoped_credential():
         ("https://github.com/acme/app.git", "pusher", True),
         ("https://github.com/acme/app.git", "pusher", False),
     ]
-    assert _PUSH_WORKFLOWS.get() is None
+    assert current_push_workflows() is None
 
 
 def test_load_warns_about_a_push_identity_without_the_repository(tmp_path, monkeypatch):
@@ -268,6 +270,114 @@ def test_push_identity_warning_redacts_credentials_in_the_remote_url(tmp_path, m
 
     assert "super-secret-password" not in warning
     assert "builder:[REDACTED]@github.com/acme/app.git" in warning
+
+
+def test_warning_redacts_credentials_inside_the_probe_error(tmp_path, monkeypatch):
+    secret_url = "https://builder:super-secret-password@github.com/acme/app.git"
+    monkeypatch.setattr(
+        GitHubProvider,
+        "check_push_identity",
+        lambda *a, **k: (_ for _ in ()).throw(HostingError(f"cannot parse {secret_url}")),
+    )
+    spec = {
+        "root": str(tmp_path),
+        "hosting": "github",
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = pushpolicy.push_identity_warnings(spec, remote="https://github.com/acme/app.git")
+
+    assert "super-secret-password" not in warning
+    assert "builder:[REDACTED]@github.com" in warning
+
+
+def test_host_selection_error_redacts_credentials_inside_the_error(tmp_path, monkeypatch):
+    secret_url = "https://builder:super-secret-password@github.com/acme/app.git"
+    monkeypatch.setattr(
+        hosting,
+        "signed_push_host",
+        lambda *a, **k: (_ for _ in ()).throw(HostingError(f"cannot select host for {secret_url}")),
+    )
+    spec = {
+        "root": str(tmp_path),
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = pushpolicy.push_identity_warnings(spec, remote="https://github.com/acme/app.git")
+
+    assert "super-secret-password" not in warning
+    assert "builder:[REDACTED]@github.com" in warning
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("bad PEM"), subprocess.TimeoutExpired(["openssl"], 30)],
+    ids=["value-error", "timeout"],
+)
+def test_probe_known_unexpected_errors_become_warnings_and_identity_errors(error, tmp_path, monkeypatch):
+    monkeypatch.setattr(GitHubProvider, "check_push_identity", lambda *a, **k: (_ for _ in ()).throw(error))
+    spec = {
+        "root": str(tmp_path),
+        "hosting": "github",
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = pushpolicy.push_identity_warnings(spec, remote="https://github.com/acme/app.git")
+    assert str(error) in warning
+    with pytest.raises(pushpolicy.PushIdentityError, match="workflow_pusher"):
+        pushpolicy.check_push_identity(spec, remote="https://github.com/acme/app.git")
+
+
+def test_warning_only_probe_catches_any_unexpected_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        hosting,
+        "signed_push_host",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom with https://u:secret@host/x")),
+    )
+    spec = {
+        "root": str(tmp_path),
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = pushpolicy.push_identity_warnings(spec, remote="https://github.com/acme/app.git")
+
+    assert "installation check failed" in warning and "workflow_pusher" in warning
+    assert "secret" not in warning
+
+
+def test_load_check_skips_origin_lookup_without_a_push_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(specs, "origin_url", lambda *a, **k: pytest.fail("origin URL not needed"))
+
+    assert specs.push_identity_warnings({"root": str(tmp_path)}) == []
+
+
+def test_load_warning_when_origin_url_times_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        specs,
+        "origin_url",
+        lambda root, *, push=False: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 30)),
+    )
+    spec = {
+        "root": str(tmp_path),
+        "push_identity": "workflow_pusher",
+        "protected_paths": [{"paths": [".github/workflows/"], "action": "decide"}],
+    }
+
+    (warning,) = specs.push_identity_warnings(spec)
+
+    assert "installation check failed" in warning and "workflow_pusher" in warning
+    assert "timed out" in warning
+
+
+def test_push_needs_workflows_accepts_string_iterables():
+    from fabrikant.hosting.base import push_needs_workflows
+
+    assert push_needs_workflows((".github/workflows/ci.yml",))
+    assert not push_needs_workflows(iter(["docs/readme.md"]))
 
 
 def test_github_push_commit_refuses_a_credential_for_another_repo(tmp_path):

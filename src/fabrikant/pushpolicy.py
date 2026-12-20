@@ -338,13 +338,25 @@ def _push_identity_problem(
     try:
         host = signed_push_host(dict(spec), remote)
     except HostingError as e:
-        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+        return t(
+            "pushpolicy.identity_installation_problem",
+            identity=policy.identity,
+            repo=repo,
+            error=redact_text(str(e)),
+            needs=needed,
+        )
     if host is None:
         return None
     try:
         host.check_push_identity(remote, policy.identity, workflows=needs_workflows)
-    except (HostingError, RuntimeError, OSError) as e:
-        return t("pushpolicy.identity_installation_problem", identity=policy.identity, repo=repo, error=e, needs=needed)
+    except (HostingError, RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return t(
+            "pushpolicy.identity_installation_problem",
+            identity=policy.identity,
+            repo=repo,
+            error=redact_text(str(e)),
+            needs=needed,
+        )
     return None
 
 
@@ -366,7 +378,11 @@ def push_identity_warnings(
 ) -> list[str]:
     """Warning-only wrapper around :func:`check_push_identity`: the installation problems as messages, never
     raising. Loading a spec reports a missing installation/permission so the operator sees it before a run."""
-    problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    try:
+        problem = _push_identity_problem(spec, remote=remote, workflows=workflows)
+    except Exception as e:  # fail open: a warning-only check must never abort spec loading or startup
+        identity = PushPolicy.from_spec(spec).identity
+        return [t("pushpolicy.identity_check_failed", identity=identity, error=redact_text(str(e)))]
     return [] if problem is None else [problem]
 
 

@@ -1067,6 +1067,7 @@ MESSAGES: dict[str, str] = {
     "pushpolicy.decide_host_unknown": "protected_paths: der Code-Host des Projekts lässt sich nicht bestimmen: {error}",
     "pushpolicy.decide_needs_capability": "protected_paths: eine decide-Regel braucht einen Code-Host, der als eigene Identität pusht (SignedPush); der Host dieses Projekts bietet das nicht — block verwenden oder einen Host, der es kann (GitHub)",
     "pushpolicy.identity_installation_problem": "Push-Identität {identity!r} für Repository {repo} (braucht {needs}): {error}",
+    "pushpolicy.identity_check_failed": "Push-Identität {identity!r}: Installationsprüfung fehlgeschlagen: {error}",
     "pushpolicy.needs_decision": "Push von {branch} berührt geschützte Pfade ({paths}): er braucht eine menschliche Entscheidung — nichts gepusht",
     "pushpolicy.blocked": "Push von {branch} abgelehnt: er berührt gesperrte Pfade ({paths}) — nichts gepusht",
     "branchprotection.invalid": "{key} muss eine Liste nicht-leerer Branch-Namen oder Globs sein",

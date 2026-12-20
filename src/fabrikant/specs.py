@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
@@ -60,6 +61,7 @@ from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module 
     RESULT_BRANCHES_KEY,
     STEP_IMAGE_KEY,
 )
+from .secrets import redact_text
 from .spec_expand import expand_spec
 from .spec_yaml import load_yaml
 from .steps import extra_context
@@ -569,6 +571,10 @@ IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
 _logged_identity_warnings: set[str] = set()
+# Intended lifetime: the process. Each (project, identity, root, rules) is probed at most once so that a spec
+# reload on every tick/request does not re-check the installation. The key deliberately omits the remote URL,
+# the set is never pruned, and a key is recorded before the check runs: a changed remote or a fixed installation
+# is re-checked after a restart, not in-process (issue #791). Keep this cache small and non-authoritative.
 _checked_push_identities: set[tuple[str, str, str, str]] = set()
 
 
@@ -665,7 +671,14 @@ def push_identity_warnings(spec: dict) -> list[str]:
     root = spec.get("root")
     if not isinstance(root, str) or not Path(root).is_dir():
         return []
-    return pushpolicy.push_identity_warnings(spec, remote=origin_url(Path(root), push=True))
+    policy = pushpolicy.PushPolicy.from_spec(spec)
+    if not policy.decides or not policy.identity:
+        return []
+    try:
+        remote = origin_url(Path(root), push=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [_t("pushpolicy.identity_check_failed", identity=policy.identity, error=redact_text(str(e)))]
+    return pushpolicy.push_identity_warnings(spec, remote=remote)
 
 
 def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
