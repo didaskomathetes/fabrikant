@@ -38,13 +38,15 @@ RUN_JOB_MEMORY_REQUEST_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_REQUEST"
 RUN_JOB_CPU_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_LIMIT"
 RUN_JOB_MEMORY_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT"
 RUN_JOB_IMAGE_PULL_SECRETS_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS"
-RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"
+RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"  # nosec B105 # env var name, not a secret
 #: Namespace the run Jobs are created in (the run namespace, where the chart's Role lives); empty: `namespace`.
 RUN_JOB_NAMESPACE_VAR = "FABRIKANT_K8S_RUN_JOB_NAMESPACE"
 #: JSON list of `{name, value}` plain environment variables of the run Job pod (never Secret values).
 RUN_JOB_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_ENV"
 #: JSON `{secret, key}`: the Secret key mounted into the run Job pod as the database CA certificate.
 RUN_JOB_CA_VAR = "FABRIKANT_K8S_RUN_JOB_CA"
+#: JSON `{claim, mountPath}`: the PersistentVolumeClaim mounted into the run Job pod (the data volume).
+RUN_JOB_VOLUME_VAR = "FABRIKANT_K8S_RUN_JOB_VOLUME"
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -112,6 +114,14 @@ class CaCertRef:
     key: str
 
 
+@dataclass(frozen=True, slots=True)
+class RunJobVolume:
+    """A PersistentVolumeClaim mounted into the run Job pod (the shared data volume)."""
+
+    claim: str
+    mount_path: str
+
+
 @dataclass(frozen=True)
 class K8sSettings:
     """Where and how execution pods and run Jobs are created."""
@@ -145,6 +155,8 @@ class K8sSettings:
     run_job_env: tuple[PlainEnv, ...] = ()
     #: Secret key mounted into the run Job pod as the database CA certificate; ``None``: system CAs.
     run_job_ca: CaCertRef | None = None
+    #: PersistentVolumeClaim mounted into the run Job pod; ``None``: no data volume.
+    run_job_volume: RunJobVolume | None = None
 
     @property
     def isolated(self) -> bool:
@@ -192,6 +204,7 @@ class K8sSettings:
             raise SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_NAMESPACE_VAR, value=run_job_namespace))
         run_job_env = _plain_env(env.get(RUN_JOB_ENV_VAR, "").strip())
         run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
+        run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
@@ -207,6 +220,7 @@ class K8sSettings:
             run_job_namespace=run_job_namespace,
             run_job_env=run_job_env,
             run_job_ca=run_job_ca,
+            run_job_volume=run_job_volume,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             proxy_url=proxy_url,
@@ -346,6 +360,30 @@ def _ca_cert_ref(raw: str) -> CaCertRef | None:
     if not all(isinstance(value, str) and value for value in data.values()):
         raise invalid
     return CaCertRef(data["secret"], data["key"])
+
+
+def _run_job_volume(raw: str) -> RunJobVolume | None:
+    """Parse ``RUN_JOB_VOLUME_VAR``: JSON ``{claim, mountPath}`` of the mounted data PVC; empty: ``None``."""
+    if not raw:
+        return None
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_VOLUME_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, dict) or set(data) != {"claim", "mountPath"}:
+        raise invalid
+    claim, mount_path = data["claim"], data["mountPath"]
+    if not isinstance(claim, str) or not claim.strip():
+        raise invalid
+    if not isinstance(mount_path, str):
+        raise invalid
+    mount_path = mount_path.strip()
+    if not mount_path.startswith("/") or mount_path == "/":
+        raise invalid
+    if ".." in mount_path.split("/"):
+        raise invalid
+    return RunJobVolume(claim.strip(), mount_path)
 
 
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:

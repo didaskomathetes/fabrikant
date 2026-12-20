@@ -29,7 +29,7 @@ from ..runschema import run_memory_gaps, run_memory_proposals, run_memory_refs, 
 from .model import MemoryVersion
 
 #: Prefix of a run token: masked by :mod:`fabrikant.secrets` like the other ``fbk_`` tokens.
-TOKEN_PREFIX = "fbk_run_"
+TOKEN_PREFIX = "fbk_run_"  # nosec B105 # token prefix, not a secret
 TOKEN_BYTES = 32
 #: How long a run token lives at most; it is revoked when its session ends, this only bounds a lost revocation.
 TOKEN_TTL = timedelta(hours=24)

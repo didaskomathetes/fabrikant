@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 from . import config, httpsafe, netretry
-from .failures import GitError, SetupError
+from .failures import GitError, SetupError, git_permission_refusal
 from .filelock import locked
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -38,7 +38,7 @@ from .secrets import _redact
 DEFAULT_ENV_FILE = config.DEFAULT_ENV_FILE
 GH_TOKEN_ENV = {"dev": "GITHUB_TOKEN", "reviewer": "GITHUB_REVIEWER_TOKEN"}
 GITHUB_API = "https://api.github.com"
-GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105
+GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105 # env var name, not a secret
 ENV_FILE_VAR = "FABRIKANT_ENV_FILE"
 # Set by `github_env`: the identity of the agent env, so an isolated runtime can keep the token fresh (#573).
 GH_IDENTITY_VAR = "FABRIKANT_GH_IDENTITY"
@@ -263,11 +263,20 @@ def _git_remote(repo_root: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -
     token = _gh_token_safe()
     token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
     if token_env is None:
-        raise GitError(f"git {verb} failed: {_redact(p.stderr.strip())}", p.stderr)
+        raise _remote_git_error(verb, "", p)
     p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
     if p2.returncode not in ok_codes:
-        raise GitError(f"git {verb} (token) failed: {_redact(p2.stderr.strip())}", p2.stderr)
+        raise _remote_git_error(verb, " (token)", p2)
     return p2
+
+
+def _remote_git_error(verb: str, suffix: str, p: subprocess.CompletedProcess[str]) -> GitError:
+    """Failed remote git command as :class:`GitError`; a missing-permission push refusal names the path and permission."""
+    if p.stderr and (refusal := git_permission_refusal(p.stderr)):
+        path, permission = refusal
+        msg = f"git {verb}{suffix} failed: missing '{permission}' permission for {path}"
+        return GitError(msg, p.stderr)
+    return GitError(f"git {verb}{suffix} failed: {_redact(p.stderr.strip())}", p.stderr)
 
 
 def _git_fetch(repo_root: Path, ref: str | None = None) -> None:

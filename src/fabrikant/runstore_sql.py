@@ -1351,6 +1351,17 @@ class SqlSessionLog:
             data=data,
         )
 
+    def last_event_ts(self, run_id: str, kind: str) -> str | None:
+        """Timestamp of the latest event of ``kind`` of a run, or None when there is none."""
+        stmt = (
+            select(run_events.c.ts)
+            .where(run_events.c.run_id == run_id, run_events.c.kind == kind)
+            .order_by(run_events.c.seq.desc())
+            .limit(1)
+        )
+        with self._store.read_tx() as conn:
+            return conn.execute(stmt).scalar_one_or_none()
+
     def event_data(self, run_id: str, kind: str) -> list[str]:
         """``data`` of all events of ``kind`` of a run, in order."""
         stmt = (

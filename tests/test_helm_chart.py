@@ -120,6 +120,16 @@ def test_optional_values(needs_helm):
         ("env.FABRIKANT_AUTH=none", "set by the chart"),
         ("image.digest=latest", "image/digest"),
         ("dispatcher.enabled=true,env.FABRIKANT_EXECUTION=inprocess", "set by the chart"),
+        # The keys reference `existingSecret`: without one they would be silently dropped and the
+        # run Job pods would fail at run time — the render fails instead.
+        ("dispatcher.enabled=true,dispatcher.runJobSecretKeys={FABRIKANT_SECRET_KEY}", "requires existingSecret"),
+        # Each key becomes a pod env name: it must be a valid env name, and the database URL is
+        # reserved for the chart's own reference (a duplicate env name would silently win).
+        ("dispatcher.enabled=true,existingSecret=ops,dispatcher.runJobSecretKeys={my.key}", "runJobSecretKeys"),
+        (
+            "dispatcher.enabled=true,existingSecret=ops,dispatcher.runJobSecretKeys={FABRIKANT_DB_URL}",
+            "runJobSecretKeys",
+        ),
     ],
 )
 def test_unsafe_or_incomplete_values_are_rejected(needs_helm, setting: str, message: str):
@@ -282,6 +292,21 @@ def test_chat_mcp_listener_needs_authentication(needs_helm):
     assert result.returncode != 0
 
 
+def test_chat_mcp_listener_defaults_fields_missing_from_reused_values(needs_helm, tmp_path):
+    """With `--reuse-values` a new section can lack its nested fields: fall back to the chart's defaults."""
+    values = tmp_path / "values.yaml"
+    values.write_text("chatMcp:\n  enabled: true\n  port: null\n  chatProxyPodSelector: null\n")
+    by = {(o["kind"], o["metadata"]["name"]): o for o in _render_all("-f", str(values), "--set", K8S)}
+    assert by[("Service", "fabrikant-chat-mcp")]["spec"]["ports"][0]["port"] == 8766
+    _, container, env = _server({"Deployment": by[("Deployment", "fabrikant")]})
+    assert {"name": "chat-mcp", "containerPort": 8766} in container["ports"]
+    assert env["FABRIKANT_CHAT_MCP_LISTEN"] == "0.0.0.0:8766"
+    policy = by[("NetworkPolicy", "fabrikant-chat-mcp")]["spec"]
+    assert policy["ingress"][1]["from"][0]["podSelector"]["matchLabels"]["fabrikant.dev/component"] == (
+        "chat-egress-proxy"
+    )
+
+
 # ── the dispatcher Deployment (ADR 0102, #165.5) ──
 def _dispatcher(objects: list[dict]) -> dict:
     """The dispatcher Deployment; the chart renders it only when `dispatcher.enabled`."""
@@ -294,6 +319,60 @@ def test_dispatcher_is_off_by_default(needs_helm):
     assert not [o for o in objects if "dispatcher" in o["metadata"]["name"]]
     _, _, env = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
     assert "FABRIKANT_EXECUTION" not in env  # the server executes runs itself
+
+
+def test_renders_with_0_3_x_values_without_new_sections(needs_helm, tmp_path):
+    """A 0.3.x release has no `dispatcher` or `chatMcp` section, and `helm upgrade --reuse-values` drops the
+    new chart's defaults, so those sections are nil. The chart renders them as off, and the same values with
+    `dispatcher.enabled: true` still render the dispatcher objects."""
+    values = yaml.safe_load((CHART / "values.yaml").read_text())
+    for section in ("dispatcher", "chatMcp"):
+        values.pop(section)
+    old_values = tmp_path / "values-0.3.x.yaml"
+    old_values.write_text(yaml.safe_dump(values))
+    # `dispatcher=null,chatMcp=null` drops the new chart's defaults, as --reuse-values does.
+    result = _helm(
+        "template",
+        "fabrikant",
+        str(CHART),
+        "-f",
+        str(old_values),
+        "--set",
+        "dispatcher=null,chatMcp=null,sandbox.kubernetes.enabled=true,"
+        "sandbox.kubernetes.namespace=steps,sandbox.kubernetes.image=agent@sha256:1",
+    )
+    assert result.returncode == 0, result.stderr
+    objects = [o for o in yaml.safe_load_all(result.stdout) if o]
+    names = {o["metadata"]["name"] for o in objects}
+    assert not [n for n in names if "dispatcher" in n or "chat-mcp" in n]
+    result = _helm(
+        "template",
+        "fabrikant",
+        str(CHART),
+        "-f",
+        str(old_values),
+        "--set",
+        "dispatcher.enabled=true,sandbox.kubernetes.enabled=true,"
+        "sandbox.kubernetes.namespace=steps,sandbox.kubernetes.image=agent@sha256:1",
+    )
+    assert result.returncode == 0, result.stderr
+    rendered = {(o["kind"], o["metadata"]["name"]) for o in yaml.safe_load_all(result.stdout) if o}
+    assert ("Deployment", "fabrikant-dispatcher") in rendered
+    assert ("ServiceAccount", "fabrikant-dispatcher") in rendered
+    assert ("ServiceAccount", "fabrikant-run-job") in rendered
+    assert ("NetworkPolicy", "fabrikant-dispatcher") in rendered
+
+
+def test_dispatcher_defaults_accounts_when_reused_values_drop_them(needs_helm, tmp_path):
+    """With `--reuse-values` and `dispatcher.enabled=true`, the nested account defaults are missing too:
+    the chart still creates the dispatcher and run Job accounts unless explicitly disabled."""
+    values = tmp_path / "values.yaml"
+    values.write_text("dispatcher:\n  enabled: true\n  serviceAccount: null\n  runJobServiceAccount: null\n")
+    rendered = {(o["kind"], o["metadata"]["name"]) for o in _render_all("-f", str(values))}
+    assert ("Deployment", "fabrikant-dispatcher") in rendered
+    assert ("ServiceAccount", "fabrikant-dispatcher") in rendered
+    assert ("ServiceAccount", "fabrikant-run-job") in rendered
+    assert ("NetworkPolicy", "fabrikant-dispatcher") in rendered
 
 
 def test_dispatcher_has_no_service_no_ports_and_denied_ingress(needs_helm):
@@ -458,6 +537,11 @@ def test_run_job_service_account_and_environment(needs_helm):
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
         {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
     ]
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_VOLUME"]) == {
+        "claim": "fabrikant-data",
+        "mountPath": "/data",
+    }
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [{"name": "FABRIKANT_HOME", "value": "/data"}]
 
 
 def test_run_job_service_account_can_be_existing_or_renamed(needs_helm):
@@ -478,6 +562,42 @@ def test_run_job_secret_env_references_the_external_database(needs_helm):
     assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "dburl"}}
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
         {"name": "FABRIKANT_DB_URL", "secret": "db", "key": "dburl"}
+    ]
+
+
+def test_run_job_secret_keys_carry_the_existing_secret_keys(needs_helm):
+    """`dispatcher.runJobSecretKeys`: the keys of `existingSecret` the run Job pods also carry — the runs
+    execute agent steps that resolve their LLM connections from the store (Fernet-encrypted with
+    `FABRIKANT_SECRET_KEY`) and host steps that resolve the GitHub tokens from the env file
+    `FABRIKANT_ENV_FILE` names. Each key becomes a pod `secretKeyRef` under its own name (never a Secret
+    value, never an RBAC Secret rule); the chart creates no Secret for them."""
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true,existingSecret=ops-secrets,dispatcher.runJobSecretKeys={FABRIKANT_SECRET_KEY}",
+    )
+    assert {o["metadata"]["name"] for o in objects if o["kind"] == "Secret"} == {"fabrikant-postgresql"}
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"},
+        {"name": "FABRIKANT_SECRET_KEY", "secret": "ops-secrets", "key": "FABRIKANT_SECRET_KEY"},
+    ]
+    # The server keeps the full secret via envFrom; the run Job pods only the listed keys.
+    _, server_container, _ = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    assert server_container["envFrom"] == [{"secretRef": {"name": "ops-secrets"}}]
+
+
+def test_run_job_secret_keys_default_empty(needs_helm):
+    """The default is empty: the run Job pods carry only the database URL. An `existingSecret` without
+    `dispatcher.runJobSecretKeys` (and a 0.3.x values file without the section) changes nothing."""
+    objects = _render_all("--set", "dispatcher.enabled=true,existingSecret=ops-secrets")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
+    ]
+    objects = _render_all("--set", "dispatcher.enabled=true,dispatcher.runJobSecretKeys=null")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
     ]
 
 
@@ -529,6 +649,7 @@ def test_run_job_pods_verify_an_external_database(needs_helm, ca: str, ca_env):
     [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
     env = _env_of(container)
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [
+        {"name": "FABRIKANT_HOME", "value": "/data"},
         {"name": "PGSSLMODE", "value": "verify-full"},
         {"name": "PGSSLROOTCERT", "value": "/etc/fabrikant/db-ca/ca.crt" if ca else "system"},
     ]
@@ -551,6 +672,7 @@ def test_run_job_settings_are_set_by_the_chart(needs_helm):
         "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT",
         "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
         "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
+        "FABRIKANT_K8S_RUN_JOB_VOLUME",
     ):
         result = _helm(
             "template", "fabrikant", str(CHART), "--set", "dispatcher.enabled=true", "--set-string", f"env.{name}=x"

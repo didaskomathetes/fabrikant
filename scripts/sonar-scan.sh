@@ -7,11 +7,11 @@
 #   2. Load/create the scanner token (cache it; admin creds only for the first run)
 #   3. Wait for readiness (api/system/health → GREEN, auth via token)
 #   3b. For PR runs (SONAR_PR_HEAD_REF) check out the PR head in the worktree (detached)
-#   4. Tests + coverage report (SONAR_TEST_CMD → Cobertura XML)
+#   4. Tests + coverage reports (SONAR_TEST_CMD → Cobertura XML + JavaScript LCOV)
 #   4b. Analyzer reports (SONAR_LINT_CMD: ruff, bandit, pyright, shellcheck, hadolint, actionlint →
 #       external issues in Sonar)
 #   5. Run the scanner (pysonar reads [tool.sonar] from pyproject.toml, SONAR_SCANNER_ARGS add to it;
-#      coverage via sonar.python.coverage.reportPaths)
+#      coverage via sonar.python.coverage.reportPaths and sonar.javascript.lcov.reportPaths)
 #   6. Check the quality gate (wait for analysis completion, status must be OK)
 #   7. (main scan only, SONAR_PR empty) Clean up orphaned legacy PR projects (ADR 0053, advisory):
 #      `scripts/sonar-pr-cleanup.py` deletes `<PROJECT_KEY>:pr-<n>` projects from the time before
@@ -32,12 +32,25 @@
 #   SONAR_DOCKER          docker CLI for the compose bootstrap (default: docker); missing = no bootstrap
 #   SONAR_PROJECT_KEY     (default: fabrikant)
 #   SONAR_PROJECT_DIR     repo/directory to scan (default: <fabrikant>; relative = to the calling cwd)
-#   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant-pytest → coverage.xml);
-#                         exit 1/2 = tests red
+#   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant pytest → coverage.xml,
+#                         then browser tests → coverage-js.lcov); exit 1/2 = tests red
 #   SONAR_COVERAGE_PATHS  Cobertura reports for Sonar, comma/wildcards (default: coverage.xml);
 #                         set empty = not passed (the project's sonar-project.properties applies)
-#   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default for fabrikant:
-#                         scripts/lint.sh --reports; for foreign projects (SONAR_PROJECT_DIR) empty = no import).
+#   SONAR_COVERAGE_TREE   git tree hash the provided coverage report is stamped for (e.g. from the engine's
+#                         step artifact binding). Matches the current worktree → tests skipped; a stale stamp
+#                         never reuses data. Takes precedence over SONAR_COVERAGE_STAMP.
+#   SONAR_COVERAGE_STAMP  path to a stamp file holding that tree hash (written by a producer step with
+#                         `sonar-scan.sh --tree-hash`); read when SONAR_COVERAGE_TREE is empty. --tree-hash
+#                         and a test run both write the current tree hash there (creating the parent dir).
+#                         When given, a stale/missing stamp forces a test run instead of the mtime fallback.
+#   SONAR_JS_COVERAGE_PATHS  JavaScript LCOV reports for Sonar, comma/wildcards (default: coverage-js.lcov
+#                         when SONAR_COVERAGE_PATHS is non-empty); set empty = not passed
+#   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default:
+#                         <fabrikant>/scripts/lint.sh --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR",
+#                         also when SONAR_PROJECT_DIR differs from the script's own checkout; set empty = no import).
+#                         Every command receives SONAR_PROJECT_DIR, SONAR_LINT_DIR and FABRIKANT_DIR; the default
+#                         command also receives LINT_PROJECT_DIR (= SONAR_PROJECT_DIR). A custom command keeps the
+#                         caller's own LINT_PROJECT_DIR.
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
 #                         bandit.json → sonar.python.bandit.reportPaths, external-issues.json (generic issue
 #                         format: pyright, shellcheck, hadolint, actionlint via scripts/sonar_issues.py)
@@ -68,13 +81,17 @@
 # Examples:
 #   SONAR_BRANCH=auto bash scripts/sonar-scan.sh   # locally before pushing
 #   SONAR_PR=42 bash scripts/sonar-scan.sh         # review of PR #42 (first `gh pr checkout 42`)
+#   SONAR_COVERAGE_STAMP=.fabrikant/coverage.tree bash scripts/sonar-scan.sh --tree-hash
+#                                                  # print + write the worktree tree hash (producer stamp)
 #
 # PR mode (advisory, for extra_context in pr_review):
 #   sonar-scan.sh --pr <n> [--post] [--base <branch>]
 #   Native PR analysis (community branch plugin): scans the current workdir (PR head)
 #   under the main key with sonar.pullrequest.* — the plugin scopes the analysis to
 #   the PR's changes (no throwaway key; the main analysis stays untouched). A
-#   coverage.xml younger than the HEAD commit is reused. Instead of
+#   coverage.xml stamped for the current tree (SONAR_COVERAGE_TREE/SONAR_COVERAGE_STAMP)
+#   is reused; without a stamp, standalone PR scans still reuse a coverage.xml younger
+#   than the HEAD commit. Instead of
 #   the quality gate, scripts/sonar-pr-report.py writes the report to stdout
 #   (PR-scoped Sonar issues, external linter findings and lint + diff coverage —
 #   each only on the changed lines); --post additionally creates it as a PR
@@ -114,6 +131,34 @@ case "$(uname -s)" in
   *) file_mtime() { stat -c %Y "$1"; } ;;
 esac
 
+# Git tree hash of PROJECT_DIR's current worktree state (tracked + untracked, minus ignored, the
+# coverage report/stamp and harness exchange directories) using a temporary index — the same binding
+# the engine's step artifacts use (src/fabrikant/step_artifacts.py tree_hash). Never touches the
+# worktree's index or HEAD.
+current_tree_hash() {
+  local tmp idx excl stamp
+  tmp="$(mktemp -d)"
+  TMP_PATHS+=("$tmp")
+  idx="$tmp/index"
+  GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" read-tree HEAD
+  GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" add -A
+  # The harness dirs (config.HARNESS_DIR / HARNESS_PRIVATE_DIR) are force-added into the sandbox clone
+  # and carry the per-step step-exchange staging dir; they are not part of the scanned worktree.
+  excl=(
+    "$PROJECT_DIR/coverage.xml"
+    "$PROJECT_DIR/.fabrikant-session"
+    "$PROJECT_DIR/.fabrikant-harness"
+  )
+  stamp="${SONAR_COVERAGE_STAMP:-}"
+  if [ -n "$stamp" ]; then
+    case "$stamp" in /*) excl+=("$stamp") ;; *) excl+=("$PROJECT_DIR/$stamp") ;; esac
+  fi
+  for path in "${excl[@]}"; do
+    GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" rm -r -q --cached --ignore-unmatch -- "$path" >/dev/null 2>&1 || true
+  done
+  GIT_INDEX_FILE="$idx" git -C "$PROJECT_DIR" write-tree
+}
+
 FABRIKANT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # HTTP via the stdlib probe, not curl: the agent sandbox image is deliberately curl-free (ADR 0054).
 PROBE="$FABRIKANT_DIR/scripts/sonar_probe.py"
@@ -151,13 +196,16 @@ if [ -z "$PROJECT_KEY" ]; then
   echo "[sonar-scan] WARNING: project key not derivable from $PROJECT_DIR/pyproject.toml — falling back to 'fabrikant' (set SONAR_PROJECT_KEY)" >&2
   PROJECT_KEY="fabrikant"
 fi
-DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q'
+DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q && uv run pytest -m "browser and not perf" -n 4 --dist worksteal -q'
 TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
-DEFAULT_LINT_CMD=""
-# Single quotes are the point: LINT_CMD's executor expands $SONAR_LINT_DIR later, not this shell.
+# JavaScript coverage from the browser tests: read next to the Python report when coverage is configured.
+JS_COVERAGE_PATHS="${SONAR_JS_COVERAGE_PATHS-${COVERAGE_PATHS:+coverage-js.lcov}}"
+# The trusted lint.sh next to this script lints the scanned project (which may be a read-only
+# helper mount's PR checkout elsewhere); single quotes are the point: LINT_CMD's executor expands
+# $SONAR_LINT_DIR later, while SONAR_PROJECT_DIR/FABRIKANT_DIR are passed in its environment.
 # shellcheck disable=SC2016
-[ "$PROJECT_DIR" = "$FABRIKANT_DIR" ] && DEFAULT_LINT_CMD='bash scripts/lint.sh --reports "$SONAR_LINT_DIR"'
+DEFAULT_LINT_CMD='bash "$FABRIKANT_DIR/scripts/lint.sh" --project "$SONAR_PROJECT_DIR" --reports "$SONAR_LINT_DIR"'
 LINT_CMD="${SONAR_LINT_CMD-$DEFAULT_LINT_CMD}"  # set empty = no analyzer reports
 LINT_DIR="${SONAR_LINT_DIR:-.fabrikant/sonar/lint}"
 # Report file (from SONAR_LINT_CMD) → scanner parameter that imports it.
@@ -189,6 +237,7 @@ case "$PR" in "{"*) PR="" ;; esac
 CLI_PR=""
 POST=""
 BASE="main"
+TREE_HASH_ONLY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --pr)
@@ -198,12 +247,26 @@ while [ $# -gt 0 ]; do
     --base)
       [ $# -ge 2 ] || { echo "[sonar-scan] --base expects a branch name" >&2; exit 2; }
       BASE="$2"; shift 2 ;;
+    --tree-hash) TREE_HASH_ONLY=1; shift ;;
     *) echo "[sonar-scan] unknown option: $1" >&2; exit 2 ;;
   esac
 done
 if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
   echo "[sonar-scan] --pr expects a PR number (got: $CLI_PR)" >&2
   exit 2
+fi
+if [ -n "$TREE_HASH_ONLY" ]; then
+  tree="$(current_tree_hash)"
+  printf '%s\n' "$tree"
+  if [ -n "${SONAR_COVERAGE_STAMP:-}" ]; then
+    case "$SONAR_COVERAGE_STAMP" in
+      /*) stamp_file="$SONAR_COVERAGE_STAMP" ;;
+      *) stamp_file="$PROJECT_DIR/$SONAR_COVERAGE_STAMP" ;;
+    esac
+    mkdir -p "$(dirname "$stamp_file")"
+    printf '%s\n' "$tree" > "$stamp_file"
+  fi
+  exit 0
 fi
 
 # PR mode: stdout carries only the PR report → intermediate command output (server start,
@@ -368,12 +431,35 @@ fi
 #    new_coverage (default: >= 80 %). fabrikant default: perf tests excluded (as in CI), their
 #    wall-clock budget breaks under coverage instrumentation.
 cd "$PROJECT_DIR"
-# PR mode (advisory): a fresh coverage report (younger than HEAD) is reused —
-# the expensive test run is skipped, the scan only runs for the report. `git log` only in
-# PR mode (condition): in foreign project dirs without a git repo it would otherwise fail.
-if [ -n "$CLI_PR" ] && [ -f coverage.xml ] && [ "$(file_mtime coverage.xml)" -ge "$(git log -1 --format=%ct)" ]; then
+# A provided report is reused only when it is stamped for the current worktree tree (injected step
+# artifact or explicit producer stamp) — never on its word alone. A stale/missing stamp forces a test
+# run; without any stamp (standalone PR scan) a coverage.xml younger than HEAD is still reused.
+COVERAGE_TREE="${SONAR_COVERAGE_TREE:-}"
+if [ -z "$COVERAGE_TREE" ] && [ -n "${SONAR_COVERAGE_STAMP:-}" ]; then
+  if [ -f "$SONAR_COVERAGE_STAMP" ]; then
+    COVERAGE_TREE="$(tr -d '[:space:]' < "$SONAR_COVERAGE_STAMP")"
+  else
+    log "WARNING: coverage stamp file not found: $SONAR_COVERAGE_STAMP"
+  fi
+fi
+STAMP_PROVIDED=""
+if [ -n "$COVERAGE_TREE" ] || [ -n "${SONAR_COVERAGE_STAMP:-}" ]; then STAMP_PROVIDED=1; fi
+REUSE_COVERAGE=""
+if [ -n "$COVERAGE_TREE" ] && [ -f coverage.xml ]; then
+  current_tree="$(current_tree_hash 2>/dev/null || true)"
+  if [ -n "$current_tree" ] && [ "$current_tree" = "$COVERAGE_TREE" ]; then
+    REUSE_COVERAGE=1
+    log "Using provided coverage report (stamped for the current tree) — tests skipped"
+  else
+    log "WARNING: coverage report stamp does not match the current tree — ignoring stale report"
+    rm -f coverage.xml
+  fi
+elif [ -z "$STAMP_PROVIDED" ] && [ -n "$CLI_PR" ] && [ -f coverage.xml ] \
+  && [ "$(file_mtime coverage.xml)" -ge "$(git log -1 --format=%ct)" ]; then
+  REUSE_COVERAGE=1
   log "Using existing coverage report (newer than HEAD) — tests skipped"
-else
+fi
+if [ -z "$REUSE_COVERAGE" ]; then
   log "Tests + coverage report ($TEST_CMD) …"
   rc=0
   env "${SECRET_ENV_UNSET[@]}" bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?
@@ -388,6 +474,11 @@ else
       exit "$EX_CONFIG"
       ;;
   esac
+  # Stamp a freshly produced report for this tree, so a later scan can reuse it.
+  if [ -n "${SONAR_COVERAGE_STAMP:-}" ] && [ -f coverage.xml ]; then
+    mkdir -p "$(dirname "$SONAR_COVERAGE_STAMP")"
+    current_tree_hash > "$SONAR_COVERAGE_STAMP" 2>/dev/null || true
+  fi
 fi
 
 # No coverage file → Sonar reports 0 % only as an analysis warning; make it visible here. Not an error:
@@ -405,6 +496,18 @@ if [ -n "$COVERAGE_PATHS" ]; then
   [ -n "$cov_found" ] || log "WARNING: no coverage report for '$COVERAGE_PATHS' in $PROJECT_DIR"
   COVERAGE_PRODUCED="$cov_found"
 fi
+# JavaScript coverage (browser tests): same treatment, passed as the JS report path of the scanner.
+JS_COVERAGE_PRODUCED=""
+if [ -n "$JS_COVERAGE_PATHS" ]; then
+  COVERAGE_ARGS+=("-Dsonar.javascript.lcov.reportPaths=$JS_COVERAGE_PATHS")
+  IFS=',' read -ra js_patterns <<< "$JS_COVERAGE_PATHS"
+  js_found=""
+  for pattern in ${js_patterns[@]+"${js_patterns[@]}"}; do
+    if compgen -G "$pattern" >/dev/null; then js_found=1; fi
+  done
+  [ -n "$js_found" ] || log "WARNING: no JavaScript coverage report for '$JS_COVERAGE_PATHS' in $PROJECT_DIR"
+  JS_COVERAGE_PRODUCED="$js_found"
+fi
 
 # 4b) Analyzer reports (ruff/bandit/pyright) → external issues. Empty beforehand: no upload of stale reports.
 LINT_ARGS=()
@@ -413,9 +516,11 @@ if [ -n "$LINT_CMD" ]; then
   mkdir -p "$LINT_DIR"
   log "Analyzer reports ($LINT_CMD) …"
   rc=0
-  env "${SECRET_ENV_UNSET[@]}" SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
+  lint_env=(SONAR_LINT_DIR="$LINT_DIR" SONAR_PROJECT_DIR="$PROJECT_DIR" FABRIKANT_DIR="$FABRIKANT_DIR")
+  if [ "$LINT_CMD" = "$DEFAULT_LINT_CMD" ]; then lint_env+=(LINT_PROJECT_DIR="$PROJECT_DIR"); fi
+  env "${SECRET_ENV_UNSET[@]}" "${lint_env[@]}" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    log "ERROR: analyzer reports failed (exit $rc)"
+    log "ERROR: analyzer reports failed (exit $rc) — set SONAR_LINT_CMD=\"\" to skip the analyzer stage"
     # 126/127 (tool missing) and signals unchanged; otherwise setup error — findings themselves are not an exit ≠ 0.
     if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then exit "$rc"; fi
     exit "$EX_CONFIG"
@@ -498,16 +603,17 @@ if [ "$task_status" != "SUCCESS" ]; then
 fi
 
 # PR mode (advisory, CLI): report instead of gate. The report queries the native PR analysis
-# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — Sonar
-# discards external findings for files it does not index (scripts/, Dockerfiles, workflows).
+# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — the only
+# source for the tools Sonar has no analyzer for (shell, GitHub Actions; issue #756).
 if [ -n "$CLI_PR" ]; then
   git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE failed — using the local state"
   # Flags from the scan's own state (never inferred by the report from files/log text):
-  # no coverage report found for COVERAGE_PATHS → "not measured"; no analyzer stage → "not run".
+  # no coverage report found for COVERAGE_PATHS → one note, no coverage rows; no analyzer stage → "not run".
   REPORT_ARGS=()
   if [ -n "$COVERAGE_PATHS" ] && [ -z "$COVERAGE_PRODUCED" ]; then
     REPORT_ARGS+=(--no-coverage)
   fi
+  [ -n "$JS_COVERAGE_PRODUCED" ] && REPORT_ARGS+=(--javascript-coverage)
   [ -n "$LINT_CMD" ] || REPORT_ARGS+=(--no-lint)
   uv run python scripts/sonar-pr-report.py --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" \
     --lint-dir "$LINT_DIR" ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"} $POST
@@ -549,6 +655,7 @@ if [ -n "$REPORT_FILE" ]; then
   if [ -n "$COMMENT_FILE" ]; then
     report_args+=(--comment "$COMMENT_FILE" --link-base "${SONAR_LINK_BASE:?SONAR_LINK_BASE missing (needed for SONAR_COMMENT_FILE)}")
   fi
+  [ -n "$JS_COVERAGE_PRODUCED" ] && report_args+=(--javascript-coverage)
   python3 "$FABRIKANT_DIR/scripts/sonar_report.py" "${report_args[@]}"
   rm -rf "$RAW_DIR"
   log "Report written: $REPORT_FILE${COMMENT_FILE:+ + comment $COMMENT_FILE}"

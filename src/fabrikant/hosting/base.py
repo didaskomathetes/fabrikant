@@ -19,6 +19,9 @@ the raw provider payload in :attr:`raw` for the rare field that has no common na
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -235,10 +238,12 @@ class MergeQueueEntry:
     """A pull request's place in a merge queue.
 
     ``state`` is the host's entry state (GitHub ``MergeQueueEntryState``: ``QUEUED``, ``AWAITING_CHECKS``,
-    ``MERGEABLE``, ``UNMERGEABLE``, ``LOCKED``); ``position`` counts from 1, ``None`` when not reported."""
+    ``MERGEABLE``, ``UNMERGEABLE``, ``LOCKED``); ``position`` counts from 1, ``None`` when not reported;
+    ``head_sha`` is the commit the queue holds for the entry (``""`` when the host does not report it)."""
 
     state: str
     position: int | None = None
+    head_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -263,12 +268,20 @@ class RequiredChecks:
     ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on the head
     yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a required
     check that has not started yet is in ``missing`` (when the host can list the required contexts; a host that
-    cannot reports neither, as before)."""
+    cannot reports neither, as before).
+
+    Optional structured merge signals of the same head (empty/``None`` when the host does not report them):
+    ``review_decision`` is the host's review verdict (GitHub: ``APPROVED``, ``CHANGES_REQUESTED``,
+    ``REVIEW_REQUIRED``); ``unresolved_threads`` is the count of unresolved review threads (``None``: not reported);
+    ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved."""
 
     head_sha: str
     failed: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
+    review_decision: str = ""
+    unresolved_threads: int | None = None
+    requires_conversation_resolution: bool = False
 
 
 @dataclass
@@ -298,7 +311,7 @@ def repo_host(ref: str | None) -> str | None:
     if not ref:
         return None
     ref = ref.strip()
-    if ref.startswith(("http://", "https://")):
+    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
         return urlsplit(ref).netloc.lower() or None
     if ref.startswith("git@"):
         return ref.partition("@")[2].partition(":")[0].lower() or None
@@ -425,6 +438,10 @@ class Provider(ABC):
         """All commits of a pull/merge request, oldest first. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: pr_commits")
 
+    def commit_parents(self, ref: str, sha: str) -> list[str]:
+        """Parent SHAs of commit ``sha``, first parent first. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: commit_parents")
+
     def authenticated_login(self) -> str:
         """Login of the account the credentials belong to. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: authenticated_login")
@@ -508,10 +525,11 @@ class Provider(ABC):
         raise HostingNotSupported(f"{self.name}: enqueue_pr")
 
     def required_checks(self, ref: str, number: int) -> RequiredChecks:
-        """The state of the checks pull request ``number`` must pass on its current head before it merges.
+        """The required checks and optional merge signals of pull request ``number``'s current head.
 
-        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on the host's merge
-        answer)."""
+        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on what the host
+        reports in the PR itself, e.g. ``mergeable_state``). A host that can read checks but reports no review
+        signals leaves the review fields of :class:`RequiredChecks` at their defaults (unknown)."""
         raise HostingNotSupported(f"{self.name}: required_checks")
 
     @abstractmethod
@@ -614,6 +632,25 @@ class PushCredential:
     token: str = field(repr=False)
 
 
+_PUSH_WORKFLOWS: ContextVar[bool | None] = ContextVar("fabrikant_push_workflows", default=None)
+
+
+@contextmanager
+def push_permissions_context(*, workflows: bool) -> Iterator[None]:
+    """Within the block, a push credential asks only for the permissions the push needs (``contents: write``,
+    plus ``workflows: write`` when the patch touches workflow files)."""
+    token = _PUSH_WORKFLOWS.set(workflows)
+    try:
+        yield
+    finally:
+        _PUSH_WORKFLOWS.reset(token)
+
+
+def push_needs_workflows(paths: Any) -> bool:
+    """Whether any changed path lies under ``.github/workflows/``."""
+    return any(str(p).startswith(".github/workflows/") for p in paths)
+
+
 class SignedPush(ABC):
     """Code-host capability: push one reviewed commit as a separate push identity (ADR proposal 0078).
 
@@ -626,6 +663,13 @@ class SignedPush(ABC):
         """Mint a credential for the configured push ``identity`` that may write the contents of ``repo`` (CI
         configuration included) and nothing else. Raises :class:`HostingConfigError` naming what is missing when
         the identity is not configured."""
+
+    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
+        """Check that the push ``identity``'s installation reaches ``repo`` with ``contents: write`` and, when
+        ``workflows``, ``workflows: write``. Raises :class:`HostingConfigError`/`:class:`HostingError` naming what
+        is missing. Default: mint a credential and discard it."""
+        with push_permissions_context(workflows=workflows):
+            self.scoped_push_credential(repo, identity)
 
     @abstractmethod
     def push_commit(

@@ -10,18 +10,30 @@ plugin) succeeded: the scan uploads under the main project key tagged with
         [--base main] [--coverage coverage.xml] [--lint-dir DIR] [--repo owner/name] [--post] \
         [--no-coverage] [--no-lint]
 
-- The PR's open findings on the changed lines (`api/issues/search` + `pullRequest`):
-  total, per severity, the most severe findings, and the most affected areas — each area
-  lists its findings at `file:line` (truncated at `MAX_LISTED_PER_AREA`) — so the builder
-  knows the severity and location of every shown finding — plus a deep link into SonarQube.
-  Findings outside the PR's diff are deliberately NOT reported (the project's backlog
-  belongs to the sonar-main loop, not to a PR report).
-- Lint & external linters on the changed lines: `ruff format` (live) plus
-  `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Sonar
-  discards the external findings for files it does not index (scripts/, Dockerfiles,
+- Quality gate of the PR analysis (`api/qualitygates/project_status` + `pullRequest`): passed,
+  failed with its failed conditions, or not computed. Without measured coverage (`--no-coverage`),
+  coverage conditions (`new_coverage`, `coverage`) are omitted so the gate line does not
+  contradict the report's own "coverage not measured" note; if only coverage conditions failed,
+  the gate line is labelled as not measuring coverage.
+- SonarQube analysis membership per changed file: `[tool.sonar] sources` and `test` of
+  pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
+  "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
+  metrics table and findings).
+- The PR's open findings on the changed lines of analysed files (`api/issues/search` +
+  `pullRequest`): total, per severity, the most severe findings, and the most affected
+  areas — each area lists its findings at `file:line` (truncated at `MAX_LISTED_PER_AREA`) —
+  so the builder knows the severity and location of every shown finding — plus a deep link
+  into SonarQube. Findings outside the PR's diff are deliberately NOT reported (the
+  project's backlog belongs to the sonar-main loop, not to a PR report).
+- Analyzers on the changed lines: `ruff format` (live) plus
+  `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Only
+  analyzers that ran and apply to the changed files are named, each with its finding count.
+  Sonar discards the external findings for files it does not index (scripts/, Dockerfiles,
   workflows) — the report keeps them, because the builder needs them.
-- PR metrics (`api/measures/component` + `pullRequest`).
-- Coverage of the changed lines via `diff-cover` (JSON report).
+- PR metrics (`api/measures/component` + `pullRequest`) without coverage rows when coverage
+  was not measured; if the analysis returns none of the expected metrics (or the call fails),
+  the report says so explicitly instead of omitting the table.
+- Coverage of the changed lines via `diff-cover` (JSON report), only when measured.
 
 Output: Markdown to stdout, last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates the report as exactly one PR comment or updates the existing one: the
@@ -29,8 +41,8 @@ token's own marker comment, never a foreign one quoting the marker (lookup share
 `scripts/sonar-pr-fetch.py`: `scripts/quality_comment.py`; gh CLI, auth as in `scripts/pr-status.py`).
 `--no-coverage`/`--no-lint` tell the report that the scan ran no tests / no analyzer stage
 (set by `scripts/sonar-scan.sh` from its own state — never inferred here from files or log
-text): the coverage rows then say "not measured (no test run in this scan)" instead of 0,
-the analyzer line says "not run" instead of 0.
+text): without measured coverage there are no coverage rows, only one note that the PR scan
+does not measure coverage; without an analyzer stage the analyzer line says "not run".
 Env: `SONAR_HOST_URL` (Default http://127.0.0.1:9000) — the API host the scanner and the
 API calls use; `SONAR_PUBLIC_URL` — base of every link in the posted report (a cluster's
 `SONAR_HOST_URL` is a service DNS name no PR reader can open); unset = links from
@@ -41,12 +53,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -75,12 +89,23 @@ MAX_LISTED_ISSUES = 50
 MAX_LISTED_FINDINGS = 10  # truncate the listed findings (areas + the deep link cover the rest)
 MAX_LISTED_AREAS = 10  # most-affected files shown in the areas summary
 MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under the deep link)
-# Shown instead of a number when the scan supplied no coverage report / ran no analyzer stage
-# (sonar-scan.sh passes --no-coverage / --no-lint; a 0 would read as a measured result).
-COVERAGE_NOT_MEASURED = "not measured (no test run in this scan)"
+# Shown instead of coverage rows when the PR scan measured no coverage (--no-coverage or no report).
+COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
+GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
+# Shown instead of the metrics table when the PR analysis returned none of the expected metrics.
+NO_MEASURES = "PR analysis computed no measures — the scan could not scope findings to the diff"
 LINT_NOT_RUN = "not run"
-# Metrics that are coverage readings: 0.0 without a coverage report is an analysis default, not a result.
+# Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
+# Analyzer reports in the lint dir (existence = the analyzer ran in this scan).
+ANALYZER_REPORT_FILES = {
+    "pyright": "pyright.json",
+    "shellcheck": "shellcheck.json",
+    "hadolint": "hadolint.json",
+    "actionlint": "actionlint.json",
+}
+ANALYZER_ORDER = ("ruff format", "pyright", "shellcheck", "hadolint", "actionlint")
+GATE_LABELS = {"OK": "passed", "ERROR": "failed", "WARN": "warning"}
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -101,6 +126,47 @@ def parse_changed_lines(diff: str) -> dict[str, set[int]]:
             if count:  # a pure deletion hunk (+c,0) has no new lines
                 changed.setdefault(current, set()).update(range(start, start + count))
     return changed
+
+
+def project_relative(path: str, prefix: str) -> str:
+    """Repo-relative diff path → path relative to the Sonar project base."""
+    return path[len(prefix) :] if prefix and path.startswith(prefix) else path
+
+
+def _sonar_path_entries(raw: object) -> tuple[str, ...]:
+    """Comma-separated Sonar path property → cleaned path patterns (empty when unset)."""
+    return tuple(entry.strip().strip("/") for entry in str(raw).split(",") if entry.strip())
+
+
+def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
+    """`[tool.sonar] sources` and `test` of pyproject.toml (comma-separated); missing config = all files."""
+    path = pyproject or Path.cwd() / "pyproject.toml"
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return ("",)
+    sonar = data.get("tool", {}).get("sonar", {})
+    if not isinstance(sonar, dict):
+        return ("",)
+    sources = _sonar_path_entries(sonar.get("sources", ""))
+    if not sources:
+        return ("",)
+    return sources + _sonar_path_entries(sonar.get("test", ""))
+
+
+def in_sonar_sources(path: str, sources: tuple[str, ...]) -> bool:
+    """Whether a project-relative path lies in one of the configured SonarQube sources."""
+    for source in sources:
+        if not source:
+            return bool(path)
+        if any(char in source for char in "*?["):
+            # fnmatch's `*` also crosses `/`; PurePosixPath.match handles `**` patterns too.
+            if fnmatch.fnmatchcase(path, source) or Path(path).match(source):
+                return True
+        elif path == source or path.startswith(source + "/"):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- Model
@@ -159,6 +225,46 @@ class FindingsSummary:
     omitted: int = 0  # findings beyond `listed`
 
 
+@dataclass(frozen=True)
+class ChangedFile:
+    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources/test)."""
+
+    path: str
+    analysed: bool
+
+
+@dataclass(frozen=True)
+class AnalyzerResult:
+    """One analyzer that ran on this PR's changed files, with its finding count."""
+
+    name: str
+    findings: int
+
+
+@dataclass(frozen=True)
+class GateCondition:
+    """A failed condition of the PR analysis quality gate."""
+
+    metric_key: str
+    actual_value: str = ""
+    comparator: str = ""
+    threshold: str = ""
+
+    def line(self) -> str:
+        """Markdown list item for this condition."""
+        text = f"`{self.metric_key}`: {self.actual_value or '–'}"
+        limit = f"{self.comparator} {self.threshold}".strip()
+        return text + (f" (threshold: {limit})" if limit else "")
+
+
+@dataclass(frozen=True)
+class GateStatus:
+    """Quality gate of the PR analysis; `status` is None/unset when not computed."""
+
+    status: str | None = None
+    conditions: tuple[GateCondition, ...] = ()
+
+
 @dataclass
 class QualityReport:
     """Everything that goes into the PR comment; `render()` is deterministic."""
@@ -170,67 +276,120 @@ class QualityReport:
     findings: FindingsSummary | None = None  # the PR's open findings on the diff (None: not fetched)
     diff_coverage: float | None = None  # percent of the changed, measurable lines
     uncovered: dict[str, list[int]] = field(default_factory=dict)
-    coverage_measured: bool = True  # False: the scan ran no tests → coverage rows say "not measured"
+    coverage_measured: bool = True  # False: no coverage report → one note, no coverage rows
     lint_run: bool = True  # False: the analyzer stage was off → the analyzer line says "not run"
+    javascript_coverage: bool = False  # True when the scan supplied JavaScript coverage too
+    changed_files: list[ChangedFile] = field(default_factory=list)
+    analyzers: list[AnalyzerResult] = field(default_factory=list)
+    gate: GateStatus = field(default_factory=GateStatus)
+
+    def _render_gate(self) -> list[str]:
+        if self.gate.status not in GATE_LABELS:
+            return ["- Quality gate: **not computed**"]
+        # A scan without measured coverage must not report coverage conditions the gate
+        # evaluated on empty readings (Sonar's "Coverage on New Code" can turn 0.0).
+        conditions = tuple(
+            condition
+            for condition in self.gate.conditions
+            if self.coverage_measured or condition.metric_key not in COVERAGE_METRICS
+        )
+        line = f"- Quality gate: **{GATE_LABELS[self.gate.status]}**"
+        if self.gate.status == "ERROR" and conditions:
+            line += " — failed conditions:"
+            return [line, *(f"  - {condition.line()}" for condition in conditions)]
+        if self.gate.status == "ERROR" and not self.coverage_measured and self.gate.conditions:
+            return [f"{line} ({GATE_COVERAGE_NOT_MEASURED})"]
+        return [line]
+
+    def _render_changed_files(self) -> list[str]:
+        if not self.changed_files:
+            return []
+        unanalysed = [f.path for f in self.changed_files if not f.analysed]
+        if len(unanalysed) == len(self.changed_files):
+            listed = ", ".join(f"`{path}`" for path in unanalysed)
+            return [f"- SonarQube analysed none of the changed files — not analysed by SonarQube: {listed}"]
+        lines = ["", "### Changed files", ""]
+        for changed in self.changed_files:
+            status = "analysed by SonarQube" if changed.analysed else "not analysed by SonarQube"
+            lines.append(f"- `{changed.path}`: {status}")
+        return lines
+
+    def _render_metrics(self) -> list[str]:
+        rows = []
+        for metric in METRICS:
+            if metric not in self.measures:
+                continue
+            if metric in COVERAGE_METRICS and not self.coverage_measured:
+                continue
+            rows.append((METRIC_LABELS.get(metric, metric), self.measures[metric]))
+        if not rows:
+            return ["", f"- {NO_MEASURES}"]
+        lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
+        lines += [f"| {label} | {value} |" for label, value in rows]
+        return lines
+
+    def _render_analyzers(self) -> list[str]:
+        if not self.lint_run:
+            return [f"- Analyzers on changed lines: **{LINT_NOT_RUN}**"]
+        if self.analyzers:
+            summary = ", ".join(f"{a.name} **{a.findings}**" for a in self.analyzers)
+            lines = [f"- Analyzers on changed lines: {summary}"]
+        else:
+            lines = ["- Analyzers on changed lines: none ran on the changed files"]
+        for issue in self.lint_issues[:MAX_LISTED_ISSUES]:
+            lines.append(issue.list_item("  "))
+        if len(self.lint_issues) > MAX_LISTED_ISSUES:
+            lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
+        return lines
 
     def render(self) -> str:
         lines = [f"## Quality report PR #{self.pr} (`{self.sha[:7]}`, SonarQube + diff-cover, advisory)", ""]
-        if not self.coverage_measured:
-            cov = COVERAGE_NOT_MEASURED
-        else:
+        lines += self._render_gate()
+        if self.coverage_measured:
             cov = "–" if self.diff_coverage is None else f"{self.diff_coverage:.0f} %"
-        lines.append(f"- Coverage of changed lines: **{cov}**")
-        for path, nums in sorted(self.uncovered.items()):
-            lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
-        lines += ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
-        rows = [
-            (
-                METRIC_LABELS.get(m, m),
-                # A coverage metric without a coverage report is 0.0 by analysis default — never a result.
-                COVERAGE_NOT_MEASURED if m in COVERAGE_METRICS and not self.coverage_measured else self.measures[m],
+            lines.append(f"- Coverage of changed lines: **{cov}**")
+            lines.append(
+                "- Coverage covers Python and UI JavaScript."
+                if self.javascript_coverage
+                else "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)."
             )
-            for m in METRICS
-            if m in self.measures
-        ]
-        lines += [f"| {label} | {value} |" for label, value in rows] or ["| – | – |"]
-        if self.findings is not None:
-            found = self.findings
-            lines += ["", f"### SonarQube findings (PR #{self.pr}, changed lines)", ""]
-            # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
-            link = f" — [issues browser]({found.url})" if found.url else ""
-            lines.append(f"- Open issues on the diff: **{found.total}**{link} (project-wide — filter to the PR)")
-            severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
-            if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
-                lines.append(f"- By severity: {severity_line}")
-            if found.areas:
-                lines.append("- Areas with the most findings:")
-                for area in found.areas:
-                    rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
-                    lines.append(f"  - `{area.path}`: {area.count}{rule}:")
-                    for issue in area.findings[:MAX_LISTED_PER_AREA]:
-                        lines.append(issue.list_item("    "))
-                    extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
-                    if extra:
-                        lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
-                if found.more_areas:
-                    lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
-            if found.listed:
-                lines.append("- Most severe findings:")
-                for issue in found.listed:
-                    lines.append(issue.list_item("  "))
-                if found.omitted:
-                    lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
-        # The Sonar findings on the diff are the `findings` section above (same data, richer);
-        # only the lint/external findings (not in Sonar for unindexed files) get a flat list.
-        lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
-        if self.lint_run:
-            lines.append(f"- {lint_title} on changed lines: **{len(self.lint_issues)}**")
-            for issue in self.lint_issues[:MAX_LISTED_ISSUES]:
-                lines.append(issue.list_item("  "))
-            if len(self.lint_issues) > MAX_LISTED_ISSUES:
-                lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
+            for path, nums in sorted(self.uncovered.items()):
+                lines.append(f"  - uncovered: `{path}` lines {', '.join(map(str, nums))}")
         else:
-            lines.append(f"- {lint_title} on changed lines: **{LINT_NOT_RUN}**")
+            lines.append(f"- Coverage: {COVERAGE_NOT_MEASURED}")
+        changed_lines = self._render_changed_files()
+        lines += changed_lines
+        no_analysed = bool(self.changed_files) and all(not f.analysed for f in self.changed_files)
+        if not no_analysed:
+            lines += self._render_metrics()
+            if self.findings is not None:
+                found = self.findings
+                lines += ["", f"### SonarQube findings (PR #{self.pr}, changed lines)", ""]
+                # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
+                link = f" — [issues browser]({found.url})" if found.url else ""
+                lines.append(f"- Open issues on the diff (changed lines of analysed files): **{found.total}**{link}")
+                severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
+                if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
+                    lines.append(f"- By severity: {severity_line}")
+                if found.areas:
+                    lines.append("- Areas with the most findings:")
+                    for area in found.areas:
+                        rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
+                        lines.append(f"  - `{area.path}`: {area.count}{rule}:")
+                        for issue in area.findings[:MAX_LISTED_PER_AREA]:
+                            lines.append(issue.list_item("    "))
+                        extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
+                        if extra:
+                            lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
+                    if found.more_areas:
+                        lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
+                if found.listed:
+                    lines.append("- Most severe findings:")
+                    for issue in found.listed:
+                        lines.append(issue.list_item("  "))
+                    if found.omitted:
+                        lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+        lines += self._render_analyzers()
         lines += ["", f"{MARKER_PREFIX} sha={self.sha} -->"]
         return "\n".join(lines)
 
@@ -266,11 +425,18 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
     """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
-    PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values."""
+    PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values.
+    Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
     params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
-    data = sonar_get(host, token, "/api/measures/component", params)
+    try:
+        data = sonar_get(host, token, "/api/measures/component", params)
+    except (OSError, ValueError):
+        return {}
+    component = data.get("component") if isinstance(data, dict) else None
+    if not isinstance(component, dict):
+        return {}
     measures: dict[str, str] = {}
-    for measure in (data.get("component") or {}).get("measures") or []:
+    for measure in component.get("measures") or []:
         # PR-scoped report: the period value is the PR's one — prefer it when both are present
         # (the component value can carry the project-wide number).
         period = measure.get("period")
@@ -279,6 +445,33 @@ def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[s
             value = measure.get("value")
         measures[str(measure.get("metric", ""))] = str(value if value is not None else "")
     return measures
+
+
+def fetch_gate(host: str, token: str, key: str, pull_request: int) -> GateStatus:
+    """Quality gate of the PR analysis (`pullRequest` required); not computed when unavailable."""
+    try:
+        data = sonar_get(
+            host, token, "/api/qualitygates/project_status", {"projectKey": key, "pullRequest": pull_request}
+        )
+    except (OSError, ValueError):
+        return GateStatus()
+    project = data.get("projectStatus") if isinstance(data, dict) else None
+    if not isinstance(project, dict):
+        return GateStatus()
+    status = str(project.get("status", ""))
+    if status not in GATE_LABELS:
+        return GateStatus()
+    conditions = tuple(
+        GateCondition(
+            metric_key=str(item.get("metricKey", "")),
+            actual_value=str(item.get("actualValue", "")),
+            comparator=str(item.get("comparator", "")),
+            threshold=str(item.get("errorThreshold", "")),
+        )
+        for item in project.get("conditions") or []
+        if isinstance(item, dict) and item.get("status") == "ERROR"
+    )
+    return GateStatus(status=status, conditions=conditions)
 
 
 def summarize_findings(issues: list[Issue], url: str) -> FindingsSummary:
@@ -353,6 +546,14 @@ def finding_areas(findings: list[Issue]) -> list[FindingArea]:
 
 
 # ---------------------------------------------------------------- Lint
+class IssueList(list[Issue]):
+    """Findings of one tool, plus whether the tool actually ran (produced output)."""
+
+    def __init__(self, issues=(), *, ran: bool = True):
+        super().__init__(issues)
+        self.ran = ran
+
+
 def _run(cmd: list[str]) -> str:
     """Subprocess (advisory): stdout whether exit 0 or not, '' if the tool is missing."""
     try:
@@ -406,7 +607,8 @@ def lint_issues(changed: dict[str, set[int]], prefix: str) -> list[Issue]:
             return 0
 
     result = []
-    for diag in _json_values(_run(["ruff", "format", "--check", "--output-format", "json"])):
+    output = _run(["ruff", "format", "--check", "--output-format", "json"])
+    for diag in _json_values(output):
         path = rel(str(diag.get("filename", "")))
         if not path:
             continue
@@ -423,7 +625,7 @@ def lint_issues(changed: dict[str, set[int]], prefix: str) -> list[Issue]:
                     message=str(diag.get("message", "")).replace("\n", " "),
                 )
             )
-    return sorted(result, key=Issue.sort_key)
+    return IssueList(sorted(result, key=Issue.sort_key), ran=bool(output.strip()))
 
 
 def external_issues(lint_dir: Path, changed: dict[str, set[int]], prefix: str) -> list[Issue]:
@@ -464,6 +666,56 @@ def external_issues(lint_dir: Path, changed: dict[str, set[int]], prefix: str) -
             )
         )
     return sorted(result, key=Issue.sort_key)
+
+
+def _external_ran_engines(lint_dir: Path) -> set[str]:
+    """External analyzers that ran in this scan: report file exists or its rules are in the report."""
+    ran = {engine for engine, name in ANALYZER_REPORT_FILES.items() if (lint_dir / name).is_file()}
+    try:
+        data = json.loads((lint_dir / "external-issues.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ran
+    if isinstance(data, dict):
+        for rule in data.get("rules") or []:
+            if isinstance(rule, dict) and isinstance(rule.get("engineId"), str):
+                ran.add(rule["engineId"])
+    return ran
+
+
+def _analyzer_applies(name: str, path: str) -> bool:
+    """Whether an analyzer covers a project-relative changed file."""
+    if name in ("ruff format", "pyright"):
+        return path.endswith((".py", ".pyi"))
+    if name == "shellcheck":
+        return path.endswith(".sh")
+    if name == "hadolint":
+        return "Dockerfile" in path.rsplit("/", 1)[-1]
+    if name == "actionlint":
+        return path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))
+    return False
+
+
+def analyzer_results(
+    changed_paths: list[str],
+    prefix: str,
+    lint_issues_list: list[Issue],
+    ruff_ran: bool,
+    external_ran: set[str],
+) -> list[AnalyzerResult]:
+    """Only analyzers that ran and apply to changed files, each with its finding count."""
+    project_paths = [project_relative(path, prefix) for path in changed_paths]
+    results = []
+    for name in ANALYZER_ORDER:
+        applies = any(_analyzer_applies(name, path) for path in project_paths)
+        ran = ruff_ran if name == "ruff format" else name in external_ran
+        if not (applies and ran):
+            continue
+        if name == "ruff format":
+            count = sum(1 for issue in lint_issues_list if issue.rule == "ruff-format")
+        else:
+            count = sum(1 for issue in lint_issues_list if issue.rule.startswith(f"{name}:"))
+        results.append(AnalyzerResult(name=name, findings=count))
+    return results
 
 
 # ---------------------------------------------------------------- diff-cover
@@ -535,22 +787,43 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
     merge_base = _git("merge-base", compare_ref, "HEAD").strip()
     prefix = _git("rev-parse", "--show-prefix").strip()
     report = QualityReport(pr=args.pr, sha=_git("rev-parse", "HEAD").strip())
-    report.measures = fetch_measures(host, token, args.project_key, pull_request=args.pr)
-    pr_issues = issues_on_changed_lines(
-        fetch_issues(host, token, args.project_key, pull_request=args.pr), args.project_key, prefix, changed
-    )
-    base = host if link_base is None else link_base
-    report.findings = summarize_findings(
-        pr_issues,
-        f"{base.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}" if base else "",
-    )
+    sources = load_sonar_sources()
+    report.changed_files = [
+        ChangedFile(path=path, analysed=in_sonar_sources(project_relative(path, prefix), sources))
+        for path in sorted(changed)
+    ]
+    analysed_changed = {
+        path: lines for path, lines in changed.items() if in_sonar_sources(project_relative(path, prefix), sources)
+    }
+    report.gate = fetch_gate(host, token, args.project_key, pull_request=args.pr)
+    if analysed_changed or not changed:
+        report.measures = fetch_measures(host, token, args.project_key, pull_request=args.pr)
+        pr_issues = issues_on_changed_lines(
+            fetch_issues(host, token, args.project_key, pull_request=args.pr),
+            args.project_key,
+            prefix,
+            analysed_changed,
+        )
+        base = host if link_base is None else link_base
+        report.findings = summarize_findings(
+            pr_issues,
+            f"{base.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}" if base else "",
+        )
     report.lint_run = not getattr(args, "no_lint", False)
     if report.lint_run:
-        report.lint_issues = sorted(
-            lint_issues(changed, prefix) + external_issues(args.lint_dir, changed, prefix), key=Issue.sort_key
+        ruff_result = lint_issues(changed, prefix)
+        external_result = external_issues(args.lint_dir, changed, prefix)
+        report.lint_issues = sorted(list(ruff_result) + list(external_result), key=Issue.sort_key)
+        report.analyzers = analyzer_results(
+            list(changed),
+            prefix,
+            report.lint_issues,
+            ruff_ran=getattr(ruff_result, "ran", bool(ruff_result)),
+            external_ran=_external_ran_engines(args.lint_dir),
         )
-    report.coverage_measured = not getattr(args, "no_coverage", False)
-    if report.coverage_measured and args.coverage.is_file():
+    report.coverage_measured = not getattr(args, "no_coverage", False) and args.coverage.is_file()
+    report.javascript_coverage = bool(getattr(args, "javascript_coverage", False))
+    if report.coverage_measured:
         report.diff_coverage, report.uncovered = diff_coverage(args.coverage, merge_base)
     return report
 
@@ -573,12 +846,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--no-coverage",
         action="store_true",
-        help="the scan ran no tests (no coverage report) — coverage rows say 'not measured' instead of 0",
+        help="no coverage measured — one note instead of coverage rows",
     )
     ap.add_argument(
         "--no-lint",
         action="store_true",
-        help="the analyzer stage did not run — the analyzer line says 'not run' instead of 0",
+        help="the analyzer stage did not run — the analyzer line says 'not run'",
+    )
+    ap.add_argument(
+        "--javascript-coverage",
+        action="store_true",
+        help="a JavaScript coverage report was supplied too (otherwise the report says Python only)",
     )
     args = ap.parse_args(argv)
     # SONAR_PUBLIC_URL: base of the report's links (unset → the API host, empty → no links at all).

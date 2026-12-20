@@ -5,7 +5,9 @@
 
 `branch` reuses an existing work branch: with `track` (default) the remote branch is fetched first, so a
 re-triggered run continues the previous attempt even in a fresh clone (issue #323); a tracking ref whose
-remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetched first) if `base` is set,
+remote branch is gone is dropped, and a same-named local-only branch is stale (issue #808) and reset from the
+base instead of continued — unless another worktree has it checked out, which fails clearly. A new branch
+starts at `origin/<base>` (fetched first) if `base` is set,
 else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0082) is the start point of
 the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
 diverged from it; that step consumes it and turns the checkpoint's snapshot commit back into uncommitted changes.
@@ -168,6 +170,27 @@ def _origin_tracking_ref(branch: str) -> str:
     return f"refs/remotes/origin/{branch}"
 
 
+def _worktree_holding(ctx: dict, base: Path, branch: str) -> str | None:
+    """Path of another worktree that has ``branch`` checked out, or None (also when this worktree holds it).
+
+    A branch can be checked out in one worktree only: resetting a stale local branch another (e.g. paused) run
+    holds would fail on new git and silently reset it under that run on older git (issue #709/#808)."""
+    ref = f"refs/heads/{branch}"
+    current = Path(_git(ctx, base, "rev-parse", "--show-toplevel")).resolve()
+    holder: str | None = None
+    for line in _git(ctx, base, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            holder = line.removeprefix("worktree ")
+        elif (
+            line.startswith("branch ")
+            and holder is not None
+            and line.removeprefix("branch ") == ref
+            and Path(holder).resolve() != current
+        ):
+            return holder
+    return None
+
+
 def _origin_head(base: Path, branch: str) -> str | None:
     """The commit of `<branch>` on origin after syncing its tracking ref with the remote (issue #323); None if
     origin does not have it.
@@ -239,14 +262,19 @@ def _step_git(ctx: dict, step: dict) -> dict:
     branch = _substitute(step["branch"], ctx) if step.get("branch") else None
     if branch:
         validate_branch_name(branch)
-        # Start point priority: origin/<branch> (track, remote ref exists)
-        # → local branch (exists) → NEW branch: origin/<base> if given (issue #144), else HEAD.
+        # Start point priority: origin/<branch> (track, remote ref exists) → local branch (tracking disabled or
+        # no origin remote) → NEW branch: origin/<base> if given (issue #144), else HEAD. A local-only branch
+        # with an origin remote is stale (its remote branch was deleted, issue #808): reset it from the base.
+        local_ref = f"refs/heads/{branch}"
+        local_exists = _ref_exists(base, local_ref)
+        track = step.get("track", True) is not False
+        origin_sha = _origin_head(base, branch) if track else None
+        stale_local = local_exists and track and origin_sha is None and bool(origin_url(base))
         start_point = "HEAD"
-        if _ref_exists(base, f"refs/heads/{branch}"):
-            start_point = f"refs/heads/{branch}"
-        origin_sha = _origin_head(base, branch) if step.get("track", True) else None
         if origin_sha:
             start_point = _origin_tracking_ref(branch)
+        elif local_exists and not stale_local:
+            start_point = local_ref
         # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
         # git step with `branch:` never resets to it again.
         recovered = {} if step.get("detach") else checkpoint.consume(ctx)
@@ -264,6 +292,12 @@ def _step_git(ctx: dict, step: dict) -> dict:
             _git(ctx, base, "checkout", "--detach", origin_sha)
             summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
         else:
+            if stale_local and (holder := _worktree_holding(ctx, base, branch)):
+                return failed(
+                    t("steps.git.branch_held_by_worktree", branch=branch, worktree=holder),
+                    FailureKind.ENVIRONMENT,
+                    output="",
+                )
             options: list[str] = []
             note = CHECKPOINT_SUMMARY if checkpoint_sha else ""
             if start_point == "HEAD" and step.get("base"):
@@ -311,4 +345,6 @@ def _step_git(ctx: dict, step: dict) -> dict:
             res = request_push_decision(ctx, needs, wait=True)
             res["summary"] = SUMMARY_SEPARATOR.join([*summary_parts, res["summary"]])
             return res
+        except GitError as e:  # host refusal (e.g. missing `workflows` permission), network, red/green gate
+            return failed(str(e), e.failure, output="")
     return {"ok": True, "summary": SUMMARY_SEPARATOR.join(summary_parts) or t("steps.git.no_op")}

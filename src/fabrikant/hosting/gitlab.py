@@ -64,9 +64,9 @@ from .base import (
 )
 from .registry import register_provider
 
-DEFAULT_TOKEN_FILE = "~/.config/gitlab/token"
-TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"
-TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"
+DEFAULT_TOKEN_FILE = "~/.config/gitlab/token"  # nosec B105 # token path or env var name, not a secret
+TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"  # nosec B105 # token path or env var name, not a secret
+TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"  # nosec B105 # token path or env var name, not a secret
 
 # Host / base-URL resolution for the registry factory (ADR 0063).
 GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
@@ -408,7 +408,7 @@ class GitLabProvider(Provider):
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
         ref = (ref or "").strip()
-        if ref.startswith(("http://", "https://")):
+        if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
             parts = urllib.parse.urlsplit(ref)
             path = parts.path.strip("/")
             owner, _, name = path.partition("/")
@@ -500,6 +500,12 @@ class GitLabProvider(Provider):
 
     def _commit(self, pid: str, raw: dict) -> dict:
         return self._request("GET", f"/projects/{pid}/repository/commits/{raw['id']}") or raw
+
+    def commit_parents(self, ref, sha):
+        pid = self._pid(ref)
+        path = f"/projects/{pid}/repository/commits/{urllib.parse.quote(sha, safe='')}"
+        raw = self._request("GET", path) or {}
+        return [str(p) for p in raw.get("parent_ids") or []]
 
     def authenticated_login(self):
         return str((self._request("GET", "/user") or {}).get("username", ""))

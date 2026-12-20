@@ -121,8 +121,11 @@ should mark a new ADR's number as provisional and leave the numbering to the loo
   ([#711](https://github.com/didaskomathetes/fabrikant/issues/711)): a run approved after hours can be reaped right
   after it resumes. Prefer a fresh merge run for pull requests whose develop run waited long.
 - A run keeps the spec of its start: a spec fix does not reach runs that are already running or paused.
-- The merge step reads every "blocked" as "checks pending" and an approval does not survive a transient failure
-  ([#705](https://github.com/didaskomathetes/fabrikant/issues/705)).
+- The merge step classifies a blocker and reports it: pending checks/branch-behind/host errors wait with backoff and
+  fail `transient` at the deadline; red checks, unresolved review threads, changes requested, a missing/dismissed
+  review and conflicts fail `outcome` at once with the reason. An approved PR run gate survives a transient
+  retry while the reviewed head is unchanged (a head from the run's own update-branch counts as unchanged; any other
+  new commit asks again, #705/#745).
 - Approved project memories can be wrong; read new ones and correct them with an `update` or `expire`
   `memory_change` request ([memory](memory.md)).
 

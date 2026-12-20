@@ -38,6 +38,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The SonarQube analysis covers the infrastructure code too (#756): `[tool.sonar] sources`
+  spans `src`, `scripts`, `deploy` (the Helm charts), `.github` and the root `Dockerfile`/
+  `compose.yaml` — the Kubernetes/Docker/YAML rules report on the charts and Dockerfiles, and the
+  shellcheck/hadolint/actionlint findings of `scripts/lint.sh --reports` land as external issues
+  instead of being dropped on files outside `sources`. Files the test run does not measure stay out
+  of coverage (`sonar.coverage.exclusions`), so the coverage figure does not drop.
 - An agent step polls its session after 0.5 s and then doubles the pause up to 15 s, instead of always
   waiting 15 s: a short session ends its step sooner.
 - One-shot agent backends judge staleness by the time since the last output byte, not the session's age,
@@ -48,6 +54,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- PR merges are bound to the head the run's gate approved (#620, ADR 0105): a gate records the approved PR
+  number and head (`pr_approved_head_number`, `pr_approved_head_sha`), and `pr_merge` merges or enqueues only that
+  head (or the update-branch commit the step made from it), failing `outcome` as "approval stale (head moved
+  X → Y)" on a foreign push. A gate whose PR head cannot be read when it opens fails closed (retryable) instead
+  of opening unbound. This also covers manual runs started with only `pr_number` or `pr_url`.
+- A gate step fixed by a fix round now shows its final `pass` outcome in `fabrikant runs show` and the
+  typed run record (`parse_run`): the read model resolves a stored fail → fix → retry-pass sequence to the
+  deciding retry's status and summary, while the gate's own record keeps its original failure/output (#767).
 - `scripts/check-adr-numbers.py`: `fix`/`next` fail (exit 2, cause on stderr) when the open-PR lookup fails
   instead of warning and counting only the base, so a collision with a parallel open PR can no longer slip
   through a `fix && check` step (#707); `--no-prs` opts out. `fix` also refuses to renumber while a merge,

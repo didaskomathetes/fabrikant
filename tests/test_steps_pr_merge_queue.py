@@ -59,6 +59,7 @@ class QueueHost(BaseProvider):
         self.move_head_on_get = False  # a push lands between reading the PR and enqueueing
         self.pr_merged = False  # the PR is already merged (e.g. by the merge queue)
         self.reject_enqueue = False  # the host refuses every enqueue (e.g. the queue rule was removed)
+        self._update_from = ""
 
     def parse_repo(self, ref):
         owner, _, name = ref.partition("/")
@@ -106,6 +107,10 @@ class QueueHost(BaseProvider):
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         self.calls.append("update_branch")
+        self._update_from = expected_head_sha or self.head
+
+    def commit_parents(self, ref, sha):
+        return [self._update_from, "base"] if self._update_from and sha == self.head else []
 
     def merge_queue(self, ref, branch):
         self.calls.append("merge_queue")
@@ -160,9 +165,21 @@ def test_auto_confirms_a_pr_the_queue_merged_without_the_merge_api(monkeypatch):
     assert host.calls == ["get_pr"]
 
 
-def test_auto_failed_pr_read_merges_directly(monkeypatch):
+def test_auto_failed_pr_read_is_retried_then_merges_directly(monkeypatch):
+    """A host error on the PR read is retried with backoff inside the merge wait; once the read succeeds the
+    host with no merge queue merges directly."""
     host = QueueHost()
-    host.get_pr = lambda ref, number: (_ for _ in ()).throw(HostingRefused(502, "bad gateway"))
+    original = host.get_pr
+    remaining = {"fails": 1}
+
+    def flaky(ref, number):
+        if remaining["fails"]:
+            remaining["fails"] -= 1
+            raise HostingRefused(502, "bad gateway")
+        return original(ref, number)
+
+    host.get_pr = flaky
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
     assert _run(host, monkeypatch)["ok"] is True and host.merged
 
 
@@ -634,6 +651,10 @@ def test_github_merge_queue_graphql_error_is_a_host_error(monkeypatch):
             MergeQueueStatus(entry=MergeQueueEntry("AWAITING_CHECKS", 3)),
         ),
         (
+            _status(entry={"state": "AWAITING_CHECKS", "position": 3, "headCommit": {"oid": HEAD}}),
+            MergeQueueStatus(entry=MergeQueueEntry("AWAITING_CHECKS", 3, HEAD)),
+        ),
+        (
             _status(merged=True, last={"__typename": "RemovedFromMergeQueueEvent", "reason": "merged"}),
             MergeQueueStatus(merged=True),
         ),
@@ -657,6 +678,7 @@ def test_github_merge_queue_status(github, status, expected):
     (query,) = fake.graphql()
     assert query["variables"] == {"owner": "o", "name": "r", "number": 7}
     assert "REMOVED_FROM_MERGE_QUEUE_EVENT" in query["query"] and "PULL_REQUEST_COMMIT" in query["query"]
+    assert "headCommit { oid }" in query["query"]
 
 
 def _event(kind: str, reason: str | None = None) -> dict:

@@ -73,7 +73,27 @@ def test_shim_without_a_venv_explains_and_exits_ex_config(tmp_path, monkeypatch,
 def test_bundled_templates_reference_only_packaged_scripts():
     referenced = CHECK.referenced_helpers(CHECK.bundled_templates())
     assert "pr-status.py" in referenced
-    assert all((config.SCRIPTS_DIR / name).is_file() for name in referenced)
+    assert all((config.shipped_scripts_dir() / name).is_file() for name in referenced)
+
+
+def test_shipped_scripts_dir_contains_all_helpers_in_a_checkout():
+    assert config.shipped_scripts_dir() == SCRIPTS_DIR
+    assert (config.shipped_scripts_dir() / "lint.sh").is_file()
+    assert (config.shipped_scripts_dir() / "pr-status.py").is_file()
+
+
+def test_helper_check_finds_repository_helpers_in_a_source_checkout(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    (checkout / "src" / "fabrikant").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text("")
+    helper = checkout / "scripts" / "helper.py"
+    helper.parent.mkdir()
+    helper.write_text("print('ok')\n")
+    monkeypatch.setattr(config, "SCRIPTS_DIR", config.PACKAGE_DIR / "scripts")
+    monkeypatch.setattr(config, "_CHECKOUT_ROOT", checkout)
+    assert config.shipped_scripts_dir() == checkout / "scripts"
+    monkeypatch.setattr(CHECK, "referenced_helpers", lambda _templates: {"helper.py"})
+    CHECK.main()
 
 
 @pytest.mark.parametrize(

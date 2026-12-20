@@ -29,7 +29,8 @@ to recheck the pinned inputs without publishing an image.
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m "browser and not perf" -n 4 --dist worksteal` (collection fails for a test that is
-  both `browser` and `perf`). Blocking (no `continue-on-error`).
+  both `browser` and `perf`). Writes `coverage-js.lcov` (JavaScript coverage of the UI, merged from the
+  workers; `scripts/sonar-scan.sh` reads it). Blocking (no `continue-on-error`).
 - `classifier`: the `llm-guard` detector with the extra `injection-llm-guard` and the real model
   (`pytest -m classifier`). torch comes from PyTorch's CPU index, the rest at the locked versions; the model (about
   0.7 GB) is cached. Elsewhere the tests are skipped unless `FABRIKANT_TEST_CLASSIFIER` is set.
@@ -45,17 +46,73 @@ to recheck the pinned inputs without publishing an image.
   prove it from inside a pod, and a second namespace without the policies proves that the isolation gate refuses to
   start a pod there. The job builds the fabrikant image for the proxy configuration and the gate. The job sets
   `FABRIKANT_TEST_K8S_REQUIRED`, so a missing cluster fails the tests instead of skipping them (ADR 0075 decision
-  12.1). Making it a required check is a repository setting. Locally, against kind or any cluster:
+  12.1). Making it a required check is a repository setting.
+
+  The job also installs the fabrikant chart (`scripts/kind-cluster.sh app`) next to the step namespace: the
+  server and dispatcher run in the release namespace (`fabrikant`) with `dispatcher.enabled` and the Kubernetes
+  sandbox runtime on, so the server only enqueues and the dispatcher starts the run as a run Job there. The run
+  Job's ServiceAccount is bound in the step namespace. `tests/test_k8s_run_job_cluster.py` creates a gate-free
+  `develop` project in the server's data volume, starts it through `POST /api/runs`, and observes a terminal
+  `pass` run record while its run Job exists in the cluster (the agent CLI comes from the stub sandbox image).
+  Locally, against kind:
 
   ```bash
-  scripts/kind-cluster.sh up fabrikant-dev fabrikant-test fabrikant-sandbox-stub:latest fabrikant:dev
+  docker build -t fabrikant-sandbox-stub:dev tests/sandbox_stub
+  docker build -t fabrikant:dev .
+  scripts/kind-cluster.sh up fabrikant-dev fabrikant-test fabrikant-sandbox-stub:dev fabrikant:dev
   scripts/kind-cluster.sh isolate fabrikant-dev fabrikant-test fabrikant-test-open fabrikant:dev test
-  # prints FABRIKANT_TEST_K8S_PROXY_URL=...; without it and the gate image the tests run with isolation off
+  scripts/kind-cluster.sh app fabrikant-dev fabrikant fabrikant fabrikant-test fabrikant:dev \
+    fabrikant-sandbox-stub:dev test e2e-token
+  # isolate and app print FABRIKANT_TEST_K8S_* values; without the proxy URL and gate image the tests run with
+  # isolation off
   FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
-    FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:latest FABRIKANT_TEST_K8S_GATE_IMAGE=fabrikant:dev \
-    FABRIKANT_TEST_K8S_PROXY_URL=<printed> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev uv run pytest -m k8s
+    FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:dev FABRIKANT_TEST_K8S_GATE_IMAGE=fabrikant:dev \
+    FABRIKANT_TEST_K8S_PROXY_URL=<printed by isolate> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev \
+    FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+    FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest -m k8s
   scripts/kind-cluster.sh down fabrikant-dev
   ```
+
+  On a k3d cluster from the chart README's `Local k3d cluster` section, build and push both images to the local
+  registry (`localhost:5111` on the host; inside the cluster the same registry is
+  `k3d-fabrikant-registry.localhost:5111`), create the restricted namespaces and wire the charts by hand (the
+  script's `isolate` and `app` actions hardcode the kind context):
+
+  ```bash
+  registry=k3d-fabrikant-registry.localhost:5111
+  docker build -t localhost:5111/fabrikant:dev .
+  docker build -t localhost:5111/fabrikant-sandbox-stub:dev tests/sandbox_stub
+  docker push localhost:5111/fabrikant:dev && docker push localhost:5111/fabrikant-sandbox-stub:dev
+  for ns in fabrikant-test fabrikant-test-open fabrikant; do
+    kubectl --context k3d-fabrikant create namespace "$ns"
+    kubectl --context k3d-fabrikant label namespace "$ns" pod-security.kubernetes.io/enforce=restricted
+  done
+  helm --kube-context k3d-fabrikant install steps deploy/helm/fabrikant-steps -n fabrikant-test --wait \
+    --set installation=test --set "image.repository=$registry/fabrikant" --set image.tag=dev \
+    --set 'executor.serviceAccounts[0].name=fabrikant-run-job' \
+    --set 'executor.serviceAccounts[0].namespace=fabrikant'
+  helm --kube-context k3d-fabrikant test steps -n fabrikant-test --logs
+  kubectl --context k3d-fabrikant -n fabrikant create secret generic fabrikant-e2e-env \
+    --from-literal=FABRIKANT_TOKEN=e2e-token
+  helm --kube-context k3d-fabrikant upgrade --install fabrikant deploy/helm/fabrikant -n fabrikant --wait \
+    --set "image.repository=$registry/fabrikant" --set image.tag=dev \
+    --set existingSecret=fabrikant-e2e-env --set dispatcher.enabled=true \
+    --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace=fabrikant-test \
+    --set sandbox.kubernetes.installation=test \
+    --set sandbox.kubernetes.image="$registry/fabrikant-sandbox-stub:dev" \
+    --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev"
+  FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
+    FABRIKANT_TEST_K8S_IMAGE="$registry/fabrikant-sandbox-stub:dev" \
+    FABRIKANT_TEST_K8S_GATE_IMAGE="$registry/fabrikant:dev" \
+    FABRIKANT_TEST_K8S_PROXY_URL=http://steps-fabrikant-steps-egress-proxy.fabrikant-test.svc:8888 \
+    FABRIKANT_TEST_K8S_CONTEXT=k3d-fabrikant \
+    FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+    FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest -m k8s
+  ```
+
+  The scenario itself is `tests/test_k8s_run_job_cluster.py`; the full `-m k8s` selection also runs the runtime
+  contract, credential and isolation checks. To run only the run Job scenario locally, pass
+  `tests/test_k8s_run_job_cluster.py` instead of `-m k8s`.
 - `gitlab`: GitLab integration tests (`pytest -m gitlab`, `tests/test_gitlab_integration.py`: triggers, steps,
   `pr-status.py`, git push and the `develop` loop end to end with a stand-in agent) against a throwaway
   GitLab CE started by `scripts/gitlab-test-server.sh` (reusable workflow `.github/workflows/gitlab.yml`). It needs no external tokens: the script creates a short-lived token on the container. The job

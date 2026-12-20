@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 import pytest
 from helpers import http_error
 
-from fabrikant import gitops
-from fabrikant.hosting import GitHubProvider, HostingNotSupported, PullRequest, RequiredChecks
+from fabrikant import cancellation, gitops
+from fabrikant.hosting import CompareResult, GitHubProvider, HostingNotSupported, PullRequest, RequiredChecks
 from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
@@ -22,10 +23,12 @@ def _patch(monkeypatch, response=None, exc=None, pr=None):
 
     def _api(method, url, token, payload=None, accept=None):
         seen.update(method=method, url=url, token=token, payload=payload)
-        if exc is not None:
-            raise exc
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"pullRequest": {}}}}
         if method == "GET":
             return pr or OPEN_PR
+        if exc is not None:
+            raise exc
         return response or {}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
@@ -151,7 +154,7 @@ def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeabl
     return {"head": {"sha": head}, "base": {"ref": "main"}, "mergeable": mergeable, "mergeable_state": state}
 
 
-def _rollup(head, *contexts):
+def _rollup(head, *contexts) -> dict[str, Any]:
     """GraphQL answer of `required_checks`: the head commit with its check runs/statuses."""
     commit = {"oid": head, "statusCheckRollup": {"contexts": {"nodes": list(contexts)}}}
     return {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": commit}]}}}}}
@@ -171,22 +174,34 @@ def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None, checks=N
     # (GraphQL; the PR must not be updated if it is queued): that read takes the first PR of the sequence
     seq = [pr_seq[0], *pr_seq]
     rollups = list(checks or [_rollup("")])
+    pending_old = ""
+    parents: dict[str, list[str]] = {}
 
     def _api(method, url, token, payload=None, accept=None):
+        nonlocal pending_old
         if url.endswith("/graphql"):
             if "statusCheckRollup" in payload["query"]:
                 calls.append(("GRAPHQL", "required_checks", None))
                 return rollups.pop(0) if len(rollups) > 1 else rollups[0]
             return {"data": {"repository": {"mergeQueue": None}}}  # no merge queue
         calls.append((method, url.split("/repos/o/r")[1], payload))
+        if "/commits/" in url:
+            sha = url.rsplit("/", 1)[1]
+            return {"sha": sha, "parents": [{"sha": p} for p in parents.get(sha, [])]}
         if url.endswith("/update-branch"):
             if update_exc:
                 raise update_exc
+            pending_old = str((payload or {}).get("expected_head_sha") or "")
             return {"message": "Updating pull request branch."}
         if "/compare/" in url:
             return {"behind_by": behind_by}
         if method == "GET":
-            return seq.pop(0) if len(seq) > 1 else seq[0]
+            pr = seq.pop(0) if len(seq) > 1 else seq[0]
+            head = str((pr.get("head") or {}).get("sha") or "")
+            if pending_old and head and head != pending_old:
+                parents[head] = [pending_old, "base"]
+                pending_old = ""
+            return pr
         if merge_exc is not None:
             raise merge_exc
         return {"merged": True}
@@ -246,8 +261,10 @@ def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 0})
     assert res["ok"] is True
     upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
-    # one poll finds the new head, then straight to the merge — no check-wait polls in between
-    assert calls[upd + 1] == ("GET", "/pulls/7", None) and calls[upd + 2][1].endswith("/merge")
+    merge = next(i for i, c in enumerate(calls) if c[1].endswith("/merge"))
+    # one poll finds the new head, verify it is the update merge, then straight to the merge — no check-wait polls
+    assert calls[upd + 1] == ("GET", "/pulls/7", None)
+    assert calls[upd + 2] == ("GET", f"/commits/{NEW}", None) and merge == upd + 3
 
 
 def test_update_branch_checks_never_settle_merge_405_is_outcome(monkeypatch):
@@ -313,12 +330,12 @@ def test_update_branch_base_moved_during_wait_updates_again(monkeypatch):
 
 
 def test_update_branch_base_keeps_moving_is_bounded(monkeypatch):
-    """A base that moves on after every update: at most `_UPDATE_MAX_ROUNDS` updates, then a clear `outcome`."""
+    """A base that moves on after every update: at most `_UPDATE_MAX_ROUNDS` updates, then a `transient` failure."""
     heads = ["h1", "h2", "h3"]
     seq = [_pr(OLD)] + [_pr(h, True, "behind") for h in heads]
     calls = _patch_update(monkeypatch, pr_seq=seq)
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
-    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert res["ok"] is False and res["failure_kind"] == "transient"
     assert str(pr_merge._UPDATE_MAX_ROUNDS) in res["summary"]
     assert len(_updates(calls)) == pr_merge._UPDATE_MAX_ROUNDS == len(heads)
     assert not _merged(calls)
@@ -509,30 +526,17 @@ def test_405_retry_red_required_check_fails_fast(monkeypatch):
     assert host.merge_calls == 1 and host.check_calls == 2  # green wait, 405, red on the retry re-read
 
 
-def test_405_persistent_after_wait_consumed_timeout_is_outcome_at_deadline(monkeypatch):
-    """One timeout bounds the whole step: the pre-merge wait consumes it (checks never appear), the
-    merge then earns a persistent 405 — the step fails once the original timeout elapses, not after a
-    second full timeout of retries."""
-    err = http_error(
-        405,
-        "u",
-        "Method Not Allowed",
-        body=b'{"message": "2 of 7 required status checks are in progress"}',
-    )
-
-    class _Always405Host(_ChecksHost):
-        def merge_pr(self, repo, number, *, method="squash", sha=None):
-            self.merge_calls += 1
-            raise err
-
-    host = _Always405Host(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+def test_405_persistent_after_wait_consumed_timeout_is_transient_at_deadline(monkeypatch):
+    """One timeout bounds the whole step: pending checks consume it and the step fails `transient` once
+    the original timeout elapses (never merging anyway, never after a second full timeout of retries)."""
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
     monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
     monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0.05)
     start = time.monotonic()
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r", "update_branch_checks_timeout": 1})
     elapsed = time.monotonic() - start
-    assert res["ok"] is False and res["failure_kind"] == "outcome"
-    assert "HTTP 405" in res["summary"] and host.merge_calls >= 1
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert host.merge_calls == 0
     assert 0.9 <= elapsed < 1.8  # ~the one timeout (wait), not wait + a second retry timeout
 
 
@@ -558,15 +562,41 @@ def test_wait_before_merge_skips_merged_or_unmergeable_pr(monkeypatch):
     assert res["ok"] is True and host.merge_calls == 1 and host.check_calls == 0
 
 
-def test_wait_before_merge_deadline_merges_anyway(monkeypatch):
-    """Checks that never appear: the wait is bounded by the timeout, then the step merges anyway."""
+def test_wait_before_merge_cancel_raises_without_merging(monkeypatch):
+    """A cancel request during the required-checks wait ends the step at once: no merge call (issue #660)."""
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    monkeypatch.setattr(cancellation, "requested", lambda project, run_id: True)
+    with pytest.raises(cancellation.RunCanceled):
+        pr_merge._step_pr_merge(
+            {"pr_number": "7", "project": "p", "run_id": "r1"},
+            {"repo": "o/r", "update_branch_checks_timeout": 3600, "queue": "never"},
+        )
+    assert host.merge_calls == 0
+
+
+def test_update_branch_mergeability_wait_cancel_raises(monkeypatch):
+    """A cancel request while waiting for the head/mergeability after update-branch stops at once (issue #660)."""
+    host = _ChecksHost(
+        pr=PullRequest(7, "t", "", "open", [], "https://host/o/r/pull/7", "f", OLD, "main", mergeable=None)
+    )
+    monkeypatch.setattr(cancellation, "requested", lambda project, run_id: True)
+    with pytest.raises(cancellation.RunCanceled):
+        pr_merge.wait_for_updated_pr(host, "o/r", 7, OLD, ctx={"project": "p", "run_id": "r1"})  # type: ignore[reportArgumentType]
+    assert host.merge_calls == 0
+
+
+def test_wait_before_merge_deadline_fails_transient(monkeypatch):
+    """Checks that never appear: the wait is bounded by the timeout, then the step fails `transient` (retryable)."""
     host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
     res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 1})
-    assert res["ok"] is True and host.merge_calls == 1 and host.check_calls > 1
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert host.merge_calls == 0 and "test" in res["summary"]
 
 
-def test_wait_before_merge_poll_read_failure_merges_anyway(monkeypatch):
-    """A PR read that fails mid-wait ends the wait; the merge API decides (it answers for itself)."""
+def test_wait_before_merge_host_error_is_retried_then_times_out_transient(monkeypatch):
+    """A PR read that fails mid-wait is retried with backoff inside the step; at the deadline it fails `transient`."""
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
 
     class _FlakyHost(_ChecksHost):
         def __init__(self):
@@ -576,12 +606,13 @@ def test_wait_before_merge_poll_read_failure_merges_anyway(monkeypatch):
         def get_pr(self, repo, number):
             self.reads += 1
             if self.reads > 1:
-                raise HostingNotSupported("read gone")  # a _HOST_ERRORS-class read failure ends the wait
+                raise HostingNotSupported("read gone")
             return self.pr
 
     host = _FlakyHost()
-    res = _run_checks_host(monkeypatch, host)
-    assert res["ok"] is True and host.merge_calls == 1
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 1})
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert host.merge_calls == 0 and host.reads > 2
 
 
 def test_update_branch_not_behind_skips_update(monkeypatch):
@@ -679,3 +710,353 @@ def test_update_branch_unsupported_merges_without_it(monkeypatch):
 
     assert res["ok"] is True and merged == [4]
     assert "update-branch" in res["summary"]
+
+
+# ---------------------------------------------------------------- blocker classification (issue #705)
+def test_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch):
+    """Green required checks + unresolved threads on a base requiring conversation resolution: the step fails
+    `outcome` at once with the blocker and count named in the summary."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    host = _ChecksHost(
+        checks=[
+            RequiredChecks(
+                head_sha=OLD,
+                review_decision="APPROVED",
+                unresolved_threads=3,
+                requires_conversation_resolution=True,
+            )
+        ]
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "3 unresolved review threads" in res["summary"] and "PR #7" in res["summary"]
+    assert host.check_calls == 1 and host.merge_calls == 0
+
+
+def test_unresolved_review_threads_ignored_without_required_conversation_resolution(monkeypatch):
+    host = _ChecksHost(
+        checks=[RequiredChecks(head_sha=OLD, unresolved_threads=3, requires_conversation_resolution=False)]
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.merge_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("decision", "needle"),
+    [("CHANGES_REQUESTED", "changes requested"), ("REVIEW_REQUIRED", "required review")],
+)
+def test_review_decision_blocker_fails_outcome_at_once(monkeypatch, decision, needle):
+    """Changes requested and a missing/dismissed required review fail `outcome` at once with the reason."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, review_decision=decision)])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert needle in res["summary"] and "PR #7" in res["summary"]
+    assert host.check_calls == 1 and host.merge_calls == 0
+
+
+def test_review_blocker_also_fails_update_branch_wait(monkeypatch):
+    """A review blocker on the updated head fails `outcome` at once instead of waiting for the timeout."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    rollup = _rollup(NEW)
+    rollup["data"]["repository"]["pullRequest"]["reviewDecision"] = "CHANGES_REQUESTED"
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")], checks=[rollup])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "changes requested" in res["summary"]
+    assert not _merged(calls)
+
+
+def test_without_update_branch_conflict_fails_outcome_at_once(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    pr = PullRequest(
+        7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", mergeable=False, raw={"mergeable_state": "dirty"}
+    )
+    host = _ChecksHost(pr=pr)
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "merge conflict" in res["summary"]
+    assert host.merge_calls == 0
+
+
+def test_without_update_branch_behind_branch_keeps_waiting_until_up_to_date(monkeypatch):
+    def _pr_state(state):
+        return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": state})
+
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD)], prs=[_pr_state("behind"), _pr_state("clean")])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.merge_calls == 1
+
+
+def test_without_update_branch_behind_branch_times_out_transient(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def _pr_state(state):
+        return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": state})
+
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD)], pr=_pr_state("behind"))
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 1})
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "behind" in res["summary"] and host.merge_calls == 0
+
+
+def test_zero_timeout_merges_without_reading_checks_or_waiting(monkeypatch):
+    host = _ChecksHost(checks=[RequiredChecks(head_sha=OLD, missing=("test",))])
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 0})
+    assert res["ok"] is True and host.merge_calls == 1 and host.check_calls == 0
+
+
+def test_host_without_structured_signals_keeps_old_behaviour(monkeypatch):
+    """A duck-typed host that reports no required_checks and no mergeable_state merges at once (GitLab-like)."""
+
+    class _NoSignalsHost:
+        def __init__(self):
+            self.merge_calls = 0
+
+        def get_pr(self, repo, number):
+            return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={})
+
+        def merge_queue(self, repo, branch):
+            raise HostingNotSupported("no merge queues")
+
+        def merge_pr(self, repo, number, *, method="squash", sha=None):
+            self.merge_calls += 1
+            return PullRequest(7, "t", "", "closed", [], "https://host/m", "f", OLD, "main", raw={"merged": True})
+
+    host = _NoSignalsHost()
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.merge_calls == 1
+
+
+def test_host_error_on_check_read_is_retried_inside_wait(monkeypatch):
+    class _FlakyChecks(_ChecksHost):
+        def __init__(self):
+            super().__init__()
+            self.failures = [http_error(503, "u", "Service Unavailable", body=b"{}")]
+
+        def required_checks(self, repo, number):
+            self.check_calls += 1
+            if self.failures:
+                raise self.failures.pop(0)
+            return RequiredChecks(head_sha=OLD)
+
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
+    host = _FlakyChecks()
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.check_calls == 2 and host.merge_calls == 1
+
+
+def test_host_error_on_pr_read_is_retried_inside_wait(monkeypatch):
+    class _FlakyReads(_ChecksHost):
+        def __init__(self):
+            super().__init__(
+                checks=[
+                    RequiredChecks(head_sha=OLD, pending=("test",)),
+                    RequiredChecks(head_sha=OLD),
+                ]
+            )
+            self.reads = 0
+
+        def get_pr(self, repo, number):
+            self.reads += 1
+            if self.reads == 2:
+                raise HostingRefused(401, "credentials rejected (HTTP 401)")
+            return super().get_pr(repo, number)
+
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
+    host = _FlakyReads()
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.reads >= 3 and host.merge_calls == 1
+
+
+def test_host_error_detail_formats_http_and_generic_errors():
+    from fabrikant.hosting import HostingError
+
+    assert pr_merge._host_error_detail(HostingRefused(401, "x")) == "HTTP 401"
+    assert pr_merge._host_error_detail(http_error(429, "u", "Too Many Requests")) == "HTTP 429"
+    assert pr_merge._host_error_detail(HostingError("boom")) == "boom"
+
+
+class _UpdateHost(_ChecksHost):
+    """Fake update-branch host for the wait-error paths."""
+
+    def __init__(self, checks=(), read_errors=(), check_errors=()):
+        super().__init__(
+            checks=checks,
+            pr=PullRequest(
+                7,
+                "t",
+                "",
+                "open",
+                [],
+                "https://host/p/7",
+                "f",
+                OLD,
+                "main",
+                mergeable=True,
+                raw={"mergeable_state": "clean"},
+            ),
+        )
+        self.behind = True
+        self.read_errors = list(read_errors)
+        self.check_errors = list(check_errors)
+        self.get_calls = 0
+
+    def compare(self, repo, base, head):
+        return CompareResult(ahead_by=1, behind_by=1 if self.behind else 0)
+
+    def update_branch(self, repo, number, *, expected_head_sha=None):
+        self.behind = False
+        self.pr = PullRequest(
+            7,
+            "t",
+            "",
+            "open",
+            [],
+            "https://host/p/7",
+            "f",
+            NEW,
+            "main",
+            mergeable=True,
+            raw={"mergeable_state": "clean"},
+        )
+
+    def commit_parents(self, repo, sha):
+        return [OLD, "base"] if sha == NEW else []
+
+    def get_pr(self, repo, number):
+        self.get_calls += 1
+        if not self.behind and self.get_calls >= 4 and self.read_errors:
+            raise self.read_errors.pop(0)
+        return super().get_pr(repo, number)
+
+    def required_checks(self, repo, number):
+        if self.check_errors:
+            self.check_calls += 1
+            raise self.check_errors.pop(0)
+        return super().required_checks(repo, number)
+
+
+def test_update_branch_wait_retries_pr_read_error_inside_step(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
+    host = _UpdateHost(
+        checks=[RequiredChecks(head_sha=NEW, pending=("test",)), RequiredChecks(head_sha=NEW)],
+        read_errors=[HostingRefused(401, "credentials rejected (HTTP 401)")],
+    )
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.merge_calls == 1 and host.get_calls >= 5
+
+
+def test_update_branch_wait_retries_check_read_error_inside_step(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_HOST_ERROR_BACKOFF_S", 0.01)
+    host = _UpdateHost(
+        checks=[RequiredChecks(head_sha=NEW)],
+        check_errors=[http_error(503, "u", "Service Unavailable")],
+    )
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 3600})
+    assert res["ok"] is True and host.merge_calls == 1 and host.check_calls == 2
+
+
+def test_update_branch_pending_checks_at_deadline_fail_transient(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0.01)
+    host = _UpdateHost(checks=[RequiredChecks(head_sha=NEW, pending=("test",))])
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 1})
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "test" in res["summary"] and host.merge_calls == 0
+
+
+def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    host = _ChecksHost(
+        pr=PullRequest(
+            7,
+            "t",
+            "",
+            "open",
+            [],
+            "https://host/p/7",
+            "f",
+            OLD,
+            "main",
+            mergeable=True,
+            raw={"mergeable_state": "behind"},
+        )
+    )
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 1, deadline=time.monotonic() - 1)  # type: ignore[reportArgumentType]
+    update.head = OLD
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._wait_for_checks(host.pr)
+    assert exc.value.failure["failure_kind"] == "transient"
+    assert "behind" in exc.value.failure["summary"]
+
+
+class _UpdateEdgeHost(_ChecksHost):
+    """Fake provider for `_BranchUpdate._update`: update-branch reports ``new`` and ``parents`` are what the host
+    reports for that commit."""
+
+    def __init__(self, new, parents):
+        super().__init__(
+            pr=PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", mergeable=True, raw={})
+        )
+        self.new, self.parents = new, parents
+        self.updated = False
+
+    def update_branch(self, repo, number, *, expected_head_sha=None):
+        self.updated = True
+
+    def get_pr(self, repo, number):
+        head = self.new if self.updated else OLD
+        return PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", head, "main", mergeable=True, raw={})
+
+    def commit_parents(self, repo, sha):
+        return list(self.parents)
+
+
+def test_update_branch_update_records_edge_only_for_the_own_merge_commit(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx: dict = {}
+    host = _UpdateEdgeHost(NEW, [OLD, "base"])
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 0, ctx=ctx)  # type: ignore[reportArgumentType]
+
+    pr = update._update(OLD)
+
+    assert pr.head_sha == NEW and update.head == NEW
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == [(OLD, NEW)]
+
+
+def test_update_branch_foreign_head_during_update_wait_records_no_edge(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx: dict = {}
+    foreign = "foreign333"
+    host = _UpdateEdgeHost(foreign, ["other", "base"])
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 0, ctx=ctx)  # type: ignore[reportArgumentType]
+
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._update(OLD)
+
+    assert exc.value.failure["failure_kind"] == "outcome"
+    assert foreign[:12] in exc.value.failure["summary"]
+    assert update.head == ""
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
+
+
+def test_update_branch_single_parent_push_records_no_edge(monkeypatch):
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx: dict = {}
+    host = _UpdateEdgeHost(NEW, [OLD])
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 0, ctx=ctx)  # type: ignore[reportArgumentType]
+
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._update(OLD)
+
+    assert exc.value.failure["failure_kind"] == "outcome"
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, run_lease, schedule, slack, trigger_health
+from . import config, cron, metrics, pause, retry_chains, run_lease, schedule, sessionlog, slack, trigger_health
 from .decisions import spec_change, staleness
 from .engine import _safe_run, inflight_trigger_event, restart_cron_gate, start_priority_run
 from .gitops import project_github
@@ -1114,16 +1114,19 @@ class Scheduler(threading.Thread):
         """Dead-man's switch: runs in 'running' older than X h → error + alert; likewise a young run whose shared
         store lease row exists and has expired (its owner process is gone — e.g. a CLI resume that died with the
         CLI, #605): it is ``interrupted`` at once instead of after X h, so retry/reconcile can pick the work up.
+        Age counts from the latest ``run_start`` event (the last start or resume), so time paused at a gate or
+        queued never counts; without an event it falls back to the record's ``started`` (#711).
         A run with no store lease row is never assumed orphaned (file-lease-only mode / a foreign process on
         another host may still run it); it waits for the stale-age limit. A run a human asked to cancel
         (``cancel_requested_at``) is booked ``canceled``, never retried (#627)."""
         limit_h = float(os.environ.get("FABRIKANT_STALE_HOURS", "6"))
         now_ts = time.time()
-        projects: dict[str, dict] | None = None  # load once, only when a run is cleaned up
+        projects: dict[str, dict] | None = None  # load once, only when the run is cleaned up
         for r in STORE.load_records(status=RunStatus.RUNNING):
             try:
-                age_h = (now_ts - datetime.fromisoformat(r["started"]).timestamp()) / 3600
-            except Exception:
+                last_start = sessionlog.last_run_start(r["id"]) or r["started"]
+                age_h = (now_ts - datetime.fromisoformat(last_start).timestamp()) / 3600
+            except Exception:  # nosec B112 # malformed timestamp: skip the record
                 continue
             orphaned = (
                 age_h < limit_h

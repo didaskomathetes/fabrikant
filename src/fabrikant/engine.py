@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -87,6 +87,7 @@ from .engine_intent import (
     _issue_intent,
     _issue_link,
     _pr_link,
+    _pr_number_from_url,
     _step_intent,
     _trigger_link,
 )
@@ -132,6 +133,7 @@ from .failures import (
     Failure,
     FailureKind,
     SetupError,
+    StepFailure,
     classify_exception,
     failed,
     from_result,
@@ -192,6 +194,12 @@ from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
 from .steps.extra_context import effective_step, render_extra_context, with_human_decision
 from .steps.notify import alert_summary
+from .steps.pr_merge import (
+    APPROVED_HEAD_CTX,
+    APPROVED_HEAD_NUMBER_CTX,
+    UPDATE_BRANCH_EDGES_CTX,
+    update_branch_edges,
+)
 
 # Thread-local depth of the launcher runner: the public run_loop routes through the
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
@@ -265,6 +273,7 @@ __all__ = [
     "_persist",
     "_persist_vars",
     "_pr_link",
+    "_pr_number_from_url",
     "_produces_changes",
     "_queued_guard",
     "_queued_triggers",
@@ -463,15 +472,11 @@ def _wake_if_decided(rn: _Run, paused: dict) -> None:
         rn.emit(_t("engine.wake_failed", id=req.id, error=e), Level.WARNING)
 
 
-def _gate_request(
+def _gate_subject(
     rn: _Run, approval: ApprovalRequest, *, step_index: int | None, when: Mapping[str, Any] | None
-) -> ApprovalRequest:
-    """A run gate as a ``step_run`` decision request (ADR 0078, "Stage 2: ``step_run``"): the request holds what is
-    decided, the run's approval record only the reference. Not for a run that already waits on a request (a step's
-    own ``git_push``/``human_input``, a re-pause) or an escalation. A request that cannot be made fails the run (raises): a gate never opens because its request failed."""
-    if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
-        return approval
-    subject = step_run.subject_for(
+) -> dict[str, Any]:
+    """The subject of a run gate the engine is about to pause at (:func:`step_run.subject_for`)."""
+    return step_run.subject_for(
         approval,
         run_id=rn.run_id,
         loop=str(rn.record.get("loop") or ""),
@@ -481,6 +486,120 @@ def _gate_request(
         when=when,
         values={var: rn.ctx.get(var, "") for var in when} if when else None,
     )
+
+
+def _retry_update_branch_edges(rn: _Run) -> list[tuple[str, str]]:
+    """The update-branch edges of this retry chain (the current run and every attempt it retries)."""
+    edges = update_branch_edges(rn.ctx.get(UPDATE_BRANCH_EDGES_CTX))
+    seen: set[str] = set()
+    previous = str(rn.record.get("retry_of") or "")
+    while previous and previous not in seen and len(seen) < 64:
+        seen.add(previous)
+        try:
+            record = get_run(previous, rn.project)
+        except Exception:  # noqa: BLE001 — best effort: without the record the gate opens a fresh request
+            break
+        if not record:
+            break
+        edges.extend(update_branch_edges((record.get("vars") or {}).get(UPDATE_BRANCH_EDGES_CTX)))
+        previous = str(record.get("retry_of") or "")
+    return edges
+
+
+def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
+    """PR number of a run gate: ``pr_number`` from the context, else the web URL (``pr_url`` or its PR link)."""
+    number = str(ctx.get("pr_number") or "").strip()
+    if number.isdigit():
+        return number
+    return _pr_number_from_url(link) or _pr_number_from_url(ctx.get("pr_url"))
+
+
+def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
+    """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
+
+    A manual run started with only ``pr_number`` or ``pr_url`` has no ``pr_head_sha`` in its context. Reading the
+    head when the gate opens keeps the approval bound to the head the approver saw. The lookup fails closed (a
+    retryable run failure): a gate never opens unbound, so a push during the approval wait cannot be merged under
+    the old approval."""
+    if approval.head_sha or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return approval
+    number = _gate_pr_number(rn.ctx, approval.pr)
+    if not number.isdigit():
+        return approval
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    repo = retry_chains.trigger_repo(rn.spec, loop_name, "on_pr")
+    if not repo:
+        return approval
+    try:
+        head = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).head_sha or "").strip()
+    except Exception as e:  # noqa: BLE001 — any host read error fails closed, like a gate whose request failed
+        message = _t("engine.approval_head_lookup_failed", repo=repo, number=number, error=e)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT) from e
+    if not head:
+        message = _t("engine.approval_head_lookup_missing", repo=repo, number=number)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT)
+    return replace(approval, head_sha=head)
+
+
+def _reused_gate_approval(
+    rn: _Run, approval: ApprovalRequest, *, step_index: int | None, when: Mapping[str, Any] | None
+) -> DecisionRequest | None:
+    """The earlier approved gate decision a retry of the same PR and unchanged head may reuse (#745)."""
+    if not rn.record.get("retry_of") or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return None
+    try:
+        subject = _gate_subject(rn, approval, step_index=step_index, when=when)
+        return step_run.reusable_approval(
+            rn.project,
+            subject,
+            run_id=rn.run_id,
+            started=str(rn.record.get("started") or ""),
+            edges=_retry_update_branch_edges(rn),
+        )
+    except Exception as e:  # noqa: BLE001 — fail closed to today's behaviour: the gate opens a fresh request
+        rn.emit(_t("engine.gate_decision_unreadable", error=e), Level.WARNING)
+        return None
+
+
+def _bind_approved_head(ctx: dict, subject: Mapping[str, Any]) -> None:
+    """Record the PR number and head a run gate was approved for, so ``pr_merge`` merges exactly that head (#620)."""
+    head = str(subject.get("head_sha") or subject.get("approved_head_sha") or "").strip()
+    number = _pr_number_from_url(subject.get("pr")) or _gate_pr_number(ctx)
+    if head and number.isdigit():
+        ctx[APPROVED_HEAD_CTX] = head
+        ctx[APPROVED_HEAD_NUMBER_CTX] = number
+    else:
+        ctx.pop(APPROVED_HEAD_CTX, None)
+        ctx.pop(APPROVED_HEAD_NUMBER_CTX, None)
+
+
+def _apply_reused_approval(rn: _Run, req: DecisionRequest, approval: ApprovalRequest) -> None:
+    """Pass a gate on a retry with its earlier approval (no pause and no new decision request, #745).
+
+    The head bound is the current gate's head (reached through the run's update-branch edges, ADR 0104/0105),
+    not the earlier request's pre-update head."""
+    head = approval.head_sha or str(req.subject.get("head_sha") or "")
+    _bind_approved_head(rn.ctx, {"head_sha": head, "pr": approval.pr or req.subject.get("pr") or ""})
+    rn.ctx.update(run_vars(req))
+    rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
+    rn.emit(_t("engine.gate_approval_reused", id=req.id, by=req.decided_by or "-"))
+    rn.record["approved_by"] = req.decided_by
+    if req.note:
+        nonce = _gate_nonce(rn)
+        rn.ctx[GATE_DECISIONS_CTX] = (*rn.ctx.get(GATE_DECISIONS_CTX, ()), HumanAnswer(req, nonce))
+
+
+def _gate_request(
+    rn: _Run, approval: ApprovalRequest, *, step_index: int | None, when: Mapping[str, Any] | None
+) -> ApprovalRequest:
+    """A run gate as a ``step_run`` decision request (ADR 0078, "Stage 2: ``step_run``"): the request holds what is
+    decided, the run's approval record only the reference. Not for a run that already waits on a request (a step's
+    own ``git_push``/``human_input``, a re-pause) or an escalation. A request that cannot be made fails the run (raises): a gate never opens because its request failed."""
+    if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return approval
+    subject = _gate_subject(rn, approval, step_index=step_index, when=when)
     req = step_run.create_for_gate(rn.project, subject)
     return step_run.reference(req)
 
@@ -674,9 +793,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             "run_id": rn.run_id,
             # Installation home. An installed wheel has no helper scripts here (see `fabrikant_scripts`).
             "fabrikant_home": str(config.FABRIKANT_HOME),
-            # Packaged helper scripts (e.g. pr-status.py): specs and prompts of other projects call them
-            # from their own worktree, in a checkout as well as with an installed wheel.
-            "fabrikant_scripts": str(config.SCRIPTS_DIR),
+            # Helper scripts shipped with this version (e.g. pr-status.py, lint.sh): specs and prompts of
+            # other projects call them from their own worktree, in a checkout as well as with an installed wheel.
+            "fabrikant_scripts": str(config.shipped_scripts_dir()),
             "log": rn.log,
         }
     )
@@ -860,11 +979,20 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).
         if res.get("needs_approval"):
-            step_record.update(status="waiting")
             approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
             approval = approval.merged(res.get("approval"))
-            _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
-            return "waiting"
+            approval = _resolve_gate_head(rn, approval)
+            if (reused := _reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
+                _apply_reused_approval(rn, reused, approval)
+                res = _dispatch_step(rn.ctx, eff, rn.emit)
+                dur = round(time.time() - t0, 2)
+                agent_session = res.get("agent_session")
+                if agent_session and str(agent_session) not in rn.agent_sessions:
+                    rn.agent_sessions.append(str(agent_session))
+            if res.get("needs_approval"):
+                step_record.update(status="waiting")
+                _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
+                return "waiting"
         if (fixed := _gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
             return fixed
         # Structured additional data from step results into the run record.
@@ -930,6 +1058,11 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
     # `approval_when` may remain unmet (ADR 0017).
     if not pol["requires_approval"] or gate_satisfied or any(s.get("approval") for s in loop["steps"]):
         return None
+    approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
+    approval = _resolve_gate_head(rn, approval)
+    if (reused := _reused_gate_approval(rn, approval, step_index=None, when=None)) is not None:
+        _apply_reused_approval(rn, reused, approval)
+        return None
     rn.record["steps"].append(
         {
             "name": step_run.TIER_STEP,
@@ -938,7 +1071,6 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
             "summary": _t("engine.tier_approval_required", v1=pol["tier"]),
         }
     )
-    approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
     msg = _t("engine.tier_pause_approval_required_fabrikant", v1=pol["tier"], v2=rn.run_id, v3=rn.project)
     return _pause_for_approval(rn, step_run.TIER_STEP, approval, msg)
 
@@ -1003,6 +1135,7 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         rn.ctx[DECISION_CTX] = req  # _not_granted reports who decided
         return _Grant.END
     if req.kind == step_run.KIND:
+        _bind_approved_head(rn.ctx, req.subject)
         rn.record["approved_by"] = req.decided_by
         if req.note:
             nonce = _gate_nonce(rn)
@@ -1232,8 +1365,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         # On resume the paused step is deliberately executed again — without another gate.
         condition = None if resuming and i == start_i + 1 else _approval_condition(step, rn.ctx)
         if condition is not None:
-            # Gate: run pauses until someone approves (UI/chat/CLI)
-            _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
+            # Gate: run pauses until someone approves (UI/chat/CLI), unless a retry reuses the earlier approval.
             approval = _approval_context(
                 rn.spec,
                 rn.trigger,
@@ -1242,8 +1374,13 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 run_ctx=rn.ctx,
                 condition=condition,
             )
+            approval = _resolve_gate_head(rn, approval)
             when = step.get("approval_when") if condition else None
-            return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
+            if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
+                _apply_reused_approval(rn, reused, approval)
+            else:
+                _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
+                return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
         grant = _grant_decision(rn, sname, resumed=resuming and i == start_i + 1)
         if grant is not _Grant.GO:
             return _not_granted(rn, sname, grant)
@@ -1279,6 +1416,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         return None
     paused = _tier_gate(rn, loop)
     if paused is None and record["status"] != RunStatus.REJECTED.value:  # a rejected tier gate ended the run
+        if _cancel_requested(rn):
+            record["status"] = RunStatus.CANCELED.value
+            _copy_cancel_request_fields(rn.project, rn.run_id, record)
+            rn.emit(_t("engine.run_canceled"))
+            return None
         record["status"] = "pass"
     return paused
 
@@ -1348,7 +1490,7 @@ def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None
     return [_t("engine.config_changed_scope_run_follows", held_scope=held_scope, current=current)]
 
 
-def run_loop(
+def run_loop(  # nosec B107 # empty default: no lease token, not a password
     project_name: str,
     loop_name: str,
     trigger: str = "manual",

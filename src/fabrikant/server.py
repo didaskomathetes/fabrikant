@@ -130,7 +130,10 @@ class FabrikantHandler(
             return True  # CLI / curl / same-origin without Origin header
         try:
             host = self.headers.get("Host", "")
-            return origin.rstrip("/") in (f"http://{host}", f"https://{host}")
+            return origin.rstrip("/") in (
+                f"http://{host}",  # NOSONAR # local UI origin check (loopback HTTP server)
+                f"https://{host}",
+            )
         except Exception:
             return False
 
@@ -752,12 +755,16 @@ def serve(port: int | None = None, host: str | None = None):
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
         _logger.warning(warning)
+    from .specs import load_projects  # logs spec warnings, including push-identity installation checks
+
+    load_projects()
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]
         _logger.info(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
     if mcp_hosted.active():
-        _logger.info(t("server.mcp_hosted", url=f"http://{host}:{port}{mcp_hosted.PATH}"))
+        url = f"http://{host}:{port}{mcp_hosted.PATH}"  # NOSONAR # local loopback listener URL in log
+        _logger.info(t("server.mcp_hosted", url=url))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run

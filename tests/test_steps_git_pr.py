@@ -324,6 +324,23 @@ def test_pr_creates(monkeypatch, tmp_path):
     assert ctx["pr_url"] == "https://gh/pr/7"
 
 
+def test_pr_title_neutralizes_slice_reference(monkeypatch, tmp_path):
+    """Issue #719: a slice title after `fix:` must not close the parent issue on merge."""
+    repo = _make_repo(tmp_path)
+    seen = {}
+
+    def _fake(method, url, token, payload=None):
+        seen.update(payload=payload)
+        return {"number": 8, "html_url": "https://gh/pr/8"}
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(gitops, "_gh_api", _fake)
+    ctx = {**_ctx(repo), "issue_title": "#165.6 Kubernetes run Job manifest"}
+    res = pr._step_pr(ctx, {"repo": "o/r", "head": "dev", "title": "fix: {issue_title} (auto)"})
+    assert res["ok"] is True
+    assert seen["payload"]["title"] == "fix: 165.6 Kubernetes run Job manifest (auto)"
+
+
 def test_pr_head_and_base_substitute_variables(monkeypatch, tmp_path):
     # Regression (issue #70): `head: fabrikant/auto/{issue_number}` must be substituted,
     # otherwise the PR points at a non-existent branch.
@@ -406,9 +423,10 @@ class _ReuseHost:
     from ``reads`` (the last one repeats), ``compare`` reports ``behind_by``; ``update_error`` makes update-branch
     fail; ``queued`` puts the PR into the merge queue (``None``: host without merge queues)."""
 
-    def __init__(self, reads, *, behind_by=3, update_error=None, queued: bool | None = False):
+    def __init__(self, reads, *, behind_by=3, update_error=None, queued: bool | None = False, parents=None):
         self.reads, self.behind_by, self.update_error, self.queued = list(reads), behind_by, update_error, queued
         self.updates: list[str | None] = []
+        self.parents = parents
 
     def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
         return [_pr()]
@@ -431,6 +449,11 @@ class _ReuseHost:
         self.updates.append(expected_head_sha)
         if self.update_error is not None:
             raise self.update_error
+
+    def commit_parents(self, ref, sha):
+        if self.parents is not None:
+            return list(self.parents)
+        return [str(self.updates[-1]), "base"] if self.updates else []
 
 
 def _run_reuse(monkeypatch, tmp_path, host, ctx=None):
@@ -457,6 +480,7 @@ def test_pr_reused_pr_behind_base_updates_and_records_new_head(monkeypatch, tmp_
     assert host.updates == [_OLD_HEAD]  # bound to the head read
     assert ctx["pr_number"] == "42"
     assert ctx[pr_merge.VERIFIED_HEAD_CTX] == _NEW_HEAD  # pr_merge's queue binding sees the updated head
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == [(_OLD_HEAD, _NEW_HEAD)]
 
 
 def test_pr_reused_pr_update_keeps_foreign_head_unrecorded(monkeypatch, tmp_path):
@@ -466,6 +490,20 @@ def test_pr_reused_pr_update_keeps_foreign_head_unrecorded(monkeypatch, tmp_path
     res, ctx = _run_reuse(monkeypatch, tmp_path, host, ctx)
     assert res["ok"] is True and host.updates == [_OLD_HEAD]
     assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
+
+
+def test_pr_reused_pr_update_foreign_push_during_wait_records_no_edge(monkeypatch, tmp_path):
+    """A foreign head observed while waiting for update-branch is not the update merge: neither verified nor an edge."""
+    foreign = "foreign999"
+    host = _ReuseHost(
+        [_pr(mergeable=True, state="behind"), _pr(head=foreign, mergeable=True)], parents=["other", "base"]
+    )
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True and host.updates == [_OLD_HEAD]
+    assert foreign[:12] in res["summary"]
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+    assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
 
 
 def _git_out(repo, *args) -> str:
@@ -607,6 +645,24 @@ def test_pr_exports_title_for_approval_context(monkeypatch, tmp_path, existing):
     ctx = _ctx(repo)
     pr._step_pr(ctx, {"repo": "o/r", "head": "dev", "title": "New {run_id}"})
     assert ctx["pr_title"] == ("Old title" if existing else "New r1")
+
+
+def test_pr_created_exports_head_sha(monkeypatch, tmp_path):
+    """A newly created PR exports its head SHA for later gates and reviews."""
+    repo = _make_repo(tmp_path)
+    head = "abc123def456"
+
+    def _fake(method, url, token, payload=None):
+        if method == "GET":
+            return []
+        return {"number": 7, "html_url": "https://gh/pr/7", "head": {"sha": head}}
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(gitops, "_gh_api", _fake)
+    ctx = _ctx(repo)
+    res = pr._step_pr(ctx, {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert ctx["pr_head_sha"] == head
 
 
 def test_pr_creates_when_lookup_empty(monkeypatch, tmp_path):
@@ -864,13 +920,61 @@ def test_new_branch_starts_at_base_not_head(tmp_path):
     assert _sh(repo, "for-each-ref", "--format=%(upstream)", "refs/heads/fix/7") == ""
 
 
-def test_existing_branch_keeps_its_commits(tmp_path):
+def test_stale_local_branch_without_remote_starts_at_base(tmp_path):
+    """Issue #808: a local branch with no remote counterpart is stale (merged and deleted) — cut from base."""
     repo = _repo_with_release(tmp_path)
-    _sh(repo, "branch", "fix/7")  # e.g. left by an earlier run of the same issue
+    _sh(repo, "branch", "fix/7")  # e.g. left in the server cache by an earlier run of the same issue
+    stale = _sh(repo, "rev-parse", "fix/7")
+
+    res = git._step_git(_ctx(repo), {"branch": "fix/7", "base": "release/1.0"})
+
+    assert res["ok"] is True
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+    assert _sh(repo, "rev-parse", "fix/7") != stale
+    assert _sh(repo, "for-each-ref", "--format=%(upstream)", "refs/heads/fix/7") == ""
+
+
+def test_stale_local_branch_checked_out_here_is_reset_from_base(tmp_path):
+    """The stale branch held by this (and no other) worktree may be reset."""
+    repo = _repo_with_release(tmp_path)
+    _sh(repo, "checkout", "-q", "-b", "fix/7")
 
     git._step_git(_ctx(repo), {"branch": "fix/7", "base": "release/1.0"})
 
-    assert _sh(repo, "log", "-1", "--format=%s") == "unreleased"
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+
+
+def test_existing_remote_branch_wins_over_a_stale_local_branch(tmp_path):
+    """Reply rounds and retries: a remote branch that exists is continued even when a local ref exists."""
+    repo = _previous_attempt(tmp_path)
+    _sh(repo, "branch", "fabrikant/auto/7", "main")
+
+    git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "base": "main"})
+
+    assert _sh(repo, "log", "-1", "--format=%s") == "previous attempt"
+
+
+def test_stale_local_branch_held_by_another_worktree_fails_clearly(tmp_path):
+    """A paused run's worktree keeps its branch: never reset it under that run, never reuse the stale tip."""
+    repo = _make_repo(tmp_path)
+    paused = tmp_path / "paused"
+    _sh(repo, "worktree", "add", "-q", "-b", "fabrikant/auto/7", str(paused), "main")
+    (paused / "stale.txt").write_text("stale\n")
+    _sh(paused, "add", ".")
+    _sh(paused, "commit", "-q", "-m", "stale attempt")
+    stale = _sh(paused, "rev-parse", "HEAD")
+    run_wt = tmp_path / "run"
+    _sh(repo, "worktree", "add", "-q", "--detach", str(run_wt), "main")
+
+    res = git._step_git(_ctx(run_wt), {"branch": "fabrikant/auto/7", "base": "main"})
+
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "fabrikant/auto/7" in res["summary"]
+    assert str(paused.resolve()) in res["summary"]
+    assert _sh(repo, "rev-parse", "refs/heads/fabrikant/auto/7") == stale
+    assert _sh(paused, "rev-parse", "HEAD") == stale
+    assert _sh(run_wt, "rev-parse", "HEAD") == _sh(repo, "rev-parse", "main")
 
 
 def test_missing_base_branch_fails(tmp_path):

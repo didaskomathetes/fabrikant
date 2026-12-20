@@ -13,7 +13,7 @@ import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -99,7 +99,7 @@ def _run(
     uv: str | None = None,
     bindir: Path | None = None,
     script: Path = SCRIPT,
-    extra_env: dict[str, str | None] | None = None,
+    extra_env: Mapping[str, str | None] | None = None,
     args: list[str] | None = None,
     docker_on_path: bool = True,
 ) -> subprocess.CompletedProcess:
@@ -817,6 +817,132 @@ def test_other_project_uses_its_dir_test_cmd_scanner_and_args(tmp_path, green_se
         assert arg in call
 
 
+def test_javascript_coverage_report_is_passed_to_scanner(tmp_path, green_server):
+    """The browser tests' LCOV report is read next to the Python coverage report."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    args = _scan_args(
+        tmp_path,
+        green_server,
+        {
+            "SONAR_PROJECT_DIR": str(project),
+            "SONAR_TEST_CMD": "true",
+            "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+        },  # fmt: skip
+    )
+    assert "-Dsonar.javascript.lcov.reportPaths=coverage-js.lcov" in args
+    assert "-Dsonar.python.coverage.reportPaths=coverage.xml" in args
+
+
+def test_missing_javascript_coverage_report_warns(tmp_path, green_server):
+    args_file = tmp_path / "scan-args"
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=_UV_RECORD,
+        extra_env={
+            "SCAN_ARGS_FILE": str(args_file),
+            "SONAR_TEST_CMD": "true",
+            "SONAR_JS_COVERAGE_PATHS": "missing-js.lcov",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "-Dsonar.javascript.lcov.reportPaths=missing-js.lcov" in args_file.read_text()
+    assert "WARNING: no JavaScript coverage report" in p.stdout
+
+
+@pytest.mark.parametrize(("js_lcov", "expect_flag"), [(True, True), (False, False)])
+def test_report_file_script_gets_javascript_coverage_flag(tmp_path, js_lcov, expect_flag):
+    """Main-mode report script receives --javascript-coverage only when the LCOV exists."""
+    script = tmp_path / "fabrikant" / "scripts" / "sonar-scan.sh"
+    _copy_scan_script(script)
+    args_file = tmp_path / "report-args.json"
+    (script.parent / "sonar_report.py").write_text(
+        "import json, os, sys\nwith open(os.environ['REPORT_ARGS_FILE'], 'w') as f:\n    json.dump(sys.argv[1:], f)\n"
+    )
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage.xml").write_text("<coverage/>")
+    if js_lcov:
+        (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    bindir = _bindir_with(
+        tmp_path,
+        scanner='echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0',
+        git='case "$*" in *"rev-parse --show-prefix"*) echo "";; *) exit 0;; esac',
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            script=script,
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_TEST_CMD": "true",
+                "SONAR_COVERAGE_PATHS": "coverage.xml",
+                "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+                "SONAR_SCANNER": "scanner",
+                "SONAR_REPORT_FILE": str(tmp_path / "report.json"),
+                "SONAR_PROJECT_KEY": "fabrikant",
+                "REPORT_ARGS_FILE": str(args_file),
+            },
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert ("--javascript-coverage" in json.loads(args_file.read_text())) is expect_flag
+
+
+@pytest.mark.parametrize(("js_lcov", "expect_flag"), [(True, True), (False, False)])
+def test_cli_pr_report_script_gets_javascript_coverage_flag(tmp_path, js_lcov, expect_flag):
+    """PR-mode report script receives --javascript-coverage only when the LCOV exists."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    if js_lcov:
+        (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    args_file = tmp_path / "report-args"
+    uv = (
+        'case "$*" in '
+        '*sonar-pr-report.py*) printf "%s\\n" "$*" > "$REPORT_ARGS_FILE"; exit 0;; '
+        '*"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0;; '
+        "*) exit 0;; esac"
+    )
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *rev-parse*) echo {PR_HEAD_SHA};; *) exit 1;; esac',
+        uv=uv,
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            args=["--pr", "449"],
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_TEST_CMD": "true",
+                "SONAR_JS_COVERAGE_PATHS": "coverage-js.lcov",
+                "REPORT_ARGS_FILE": str(args_file),
+            },
+        )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert ("--javascript-coverage" in args_file.read_text()) is expect_flag
+
+
+def test_default_test_cmd_runs_python_and_browser_tests(tmp_path, green_server):
+    calls = tmp_path / "pytest-calls"
+    uv = f'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "browser and not perf" in logged
+
+
 def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):
     project = tmp_path / "proj"
     (project / "cov").mkdir(parents=True)
@@ -903,7 +1029,7 @@ def test_stale_lint_reports_are_removed_before_run(tmp_path, green_server):
     lint_dir.mkdir()
     (lint_dir / "bandit.json").write_text("{}")  # leftover from an earlier run
     args = _scan_args(tmp_path, green_server, {"SONAR_LINT_CMD": "true", "SONAR_LINT_DIR": str(lint_dir)})
-    assert "reportPaths" not in args.replace("coverage.reportPaths", "")
+    assert "reportPaths" not in args.replace("coverage.reportPaths", "").replace("javascript.lcov.reportPaths", "")
     assert not (lint_dir / "bandit.json").exists()
 
 
@@ -919,35 +1045,343 @@ def test_lint_failure_maps_to_kind(tmp_path, green_server, lint_exit, expected):
     )
     assert p.returncode == expected, p.stdout + p.stderr
     assert "analyzer reports failed" in p.stdout
+    assert 'SONAR_LINT_CMD=""' in p.stdout
 
 
-def test_other_project_has_no_default_lint_cmd(tmp_path, green_server):
-    """Without SONAR_LINT_CMD no fabrikant lint runs for foreign projects (their tools/config are missing there)."""
+def test_custom_lint_cmd_keeps_callers_lint_project_dir(tmp_path, green_server):
+    """LINT_PROJECT_DIR is passed only to the default lint.sh command, never overwriting a custom caller's."""
+    out = tmp_path / "lint-project-dir"
+    cmd = f'printf "%s" "${{LINT_PROJECT_DIR-unset}}" > "{out}"'
+    _scan_args(
+        tmp_path,
+        green_server,
+        {"SONAR_LINT_CMD": cmd, "SONAR_LINT_DIR": str(tmp_path / "lint"), "LINT_PROJECT_DIR": "/caller/dir"},
+    )
+    assert out.read_text() == "/caller/dir"
+
+
+def test_foreign_project_can_opt_out_of_default_lint_cmd(tmp_path, green_server):
+    """Empty SONAR_LINT_CMD still skips analyzer reports for projects that do not use fabrikant's linters."""
     project = tmp_path / "proj"
     project.mkdir()
     bindir = _bindir_with(tmp_path, scanner="exit 1")
-    env = {
+    env: dict[str, str | None] = {
         "SONAR_PROJECT_DIR": str(project),
         "SONAR_TEST_CMD": "true",
         "SONAR_SCANNER": "scanner",
-        "SONAR_LINT_CMD": None,
+        "SONAR_LINT_CMD": "",
     }
     p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, extra_env=env)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     assert "Analyzer reports" not in p.stdout
 
 
+_TEST_LINT_SH = """#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project) project="$2"; shift 2 ;;
+    --reports) dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\\n%s\\n%s\\n%s\\n' "$project" "$PWD" "$SONAR_PROJECT_DIR" "$LINT_PROJECT_DIR" > "$LINT_CALL_FILE"
+mkdir -p "$dir"
+echo "[]" > "$dir/ruff.json"
+"""
+
+
 def test_fabrikant_default_lint_cmd_runs_lint_reports(tmp_path, green_server):
-    """Without SONAR_LINT_CMD the fabrikant scan calls `scripts/lint.sh --reports <SONAR_LINT_DIR>` in the project."""
+    """Without SONAR_LINT_CMD the scan calls the trusted lint.sh with --project and --reports in the project."""
     scripts = tmp_path / "fab" / "scripts"
     scripts.mkdir(parents=True)
     script = scripts / "sonar-scan.sh"
     _copy_scan_script(script)
-    (scripts / "lint.sh").write_text('[ "$1" = --reports ] && echo "[]" > "$2/ruff.json"\n')
+    (scripts / "lint.sh").write_text(_TEST_LINT_SH)
     out = tmp_path / "scanner-call"
+    call = tmp_path / "lint-call"
     bindir = _bindir_with(tmp_path, scanner=f'echo "$*" > "{out}"; exit 1')
-    env = {"SONAR_LINT_CMD": None, "SONAR_TEST_CMD": "true", "SONAR_SCANNER": "scanner", "SONAR_COVERAGE_PATHS": ""}
+    env = {
+        "SONAR_LINT_CMD": None,
+        "SONAR_TEST_CMD": "true",
+        "SONAR_SCANNER": "scanner",
+        "SONAR_COVERAGE_PATHS": "",
+        "LINT_CALL_FILE": str(call),
+    }
     p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, script=script, extra_env=env)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload error
     assert out.read_text().split() == ["-Dsonar.python.ruff.reportPaths=.fabrikant/sonar/lint/ruff.json"]
     assert (tmp_path / "fab" / ".fabrikant" / "sonar" / "lint" / "ruff.json").exists()
+    assert call.read_text().splitlines() == [str(tmp_path / "fab")] * 4
+
+
+def test_cli_pr_default_lint_stage_is_not_marked_not_run(tmp_path):
+    """--pr with SONAR_PROJECT_DIR runs the trusted default analyzer stage and does not pass --no-lint."""
+    scripts = tmp_path / "fab" / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "sonar-scan.sh"
+    _copy_scan_script(script)
+    (scripts / "lint.sh").write_text(_TEST_LINT_SH)
+    project = tmp_path / "pr"
+    project.mkdir()
+    lint_call = tmp_path / "lint-call"
+    report_args = tmp_path / "report-args"
+    uv = (
+        'case "$*" in '
+        f'*sonar-pr-report.py*) printf "%s\\n" "$*" > "{report_args}"; exit 0;; '
+        '*"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0;; '
+        "*) exit 0;; esac"
+    )
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *rev-parse*) echo {PR_HEAD_SHA};; *) exit 1;; esac',
+        uv=uv,
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            script=script,
+            args=["--pr", "449"],
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_LINT_CMD": None,
+                "SONAR_TEST_CMD": "true",
+                "SONAR_COVERAGE_PATHS": "",
+                "LINT_CALL_FILE": str(lint_call),
+            },
+        )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert lint_call.read_text().splitlines() == [str(project)] * 4
+    assert "--no-lint" not in report_args.read_text()
+
+
+def test_default_lint_cmd_targets_a_different_sonar_project_dir(tmp_path, green_server):
+    """SONAR_PROJECT_DIR outside the script's checkout still gets the trusted analyzer stage by default."""
+    scripts = tmp_path / "fab" / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "sonar-scan.sh"
+    _copy_scan_script(script)
+    (scripts / "lint.sh").write_text(_TEST_LINT_SH)
+    project = tmp_path / "pr-checkout"
+    project.mkdir()
+    call = tmp_path / "lint-call"
+    out = tmp_path / "scanner-call"
+    bindir = _bindir_with(tmp_path, scanner=f'echo "$*" > "{out}"; exit 1')
+    env = {
+        "SONAR_PROJECT_DIR": str(project),
+        "SONAR_LINT_CMD": None,
+        "SONAR_TEST_CMD": "true",
+        "SONAR_SCANNER": "scanner",
+        "SONAR_COVERAGE_PATHS": "",
+        "LINT_CALL_FILE": str(call),
+    }
+    p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, script=script, extra_env=env)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload error
+    assert call.read_text().splitlines() == [str(project)] * 4
+    assert "-Dsonar.python.ruff.reportPaths=.fabrikant/sonar/lint/ruff.json" in out.read_text().split()
+    assert (project / ".fabrikant" / "sonar" / "lint" / "ruff.json").is_file()
+    assert not (tmp_path / "fab" / ".fabrikant").exists()
+
+
+# --- Coverage stamp: reuse only a report stamped for the current worktree tree --------------------------
+
+
+def _coverage_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    (repo / ".gitignore").write_text("coverage.xml\n.fabrikant/\n")
+    (repo / "main.py").write_text("print('v1')\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    return repo
+
+
+def _tree_hash(project: Path, stamp: str = ".fabrikant/coverage.tree") -> str:
+    env = {**os.environ, "SONAR_PROJECT_DIR": str(project), "SONAR_COVERAGE_STAMP": stamp}
+    p = subprocess.run(["bash", str(SCRIPT), "--tree-hash"], env=env, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stdout + p.stderr
+    return p.stdout.strip()
+
+
+def _scan_with_coverage(
+    tmp_path: Path, project: Path, extra_env: dict[str, str], url: str
+) -> subprocess.CompletedProcess:
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    _stub(bindir, "scanner", "exit 1")
+    env = {
+        "SONAR_PROJECT_DIR": str(project),
+        "SONAR_TEST_CMD": "echo ran > tests-ran; echo '<coverage/>' > coverage.xml",
+        "SONAR_SCANNER": "scanner",
+        **extra_env,
+    }
+    return _run(tmp_path, token="tok", host_url=url, bindir=bindir, extra_env=env)
+
+
+def test_tree_hash_flag_prints_artifact_binding_hash(tmp_path):
+    """`--tree-hash` matches the engine's tree_hash binding (tracked + untracked, minus report/stamp)."""
+    from fabrikant import step_artifacts
+
+    repo = _coverage_repo(tmp_path)
+    (repo / "extra.txt").write_text("untracked")
+    (repo / "coverage.xml").write_text("<coverage/>")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("anything")
+    assert _tree_hash(repo) == step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"])
+
+
+def test_tree_hash_flag_writes_stamp_file(tmp_path):
+    """`--tree-hash` creates the stamp (and its parent dir) when SONAR_COVERAGE_STAMP is set."""
+    repo = _coverage_repo(tmp_path)
+    tree = _tree_hash(repo, ".fabrikant/nested/coverage.tree")
+    stamp = repo / ".fabrikant" / "nested" / "coverage.tree"
+    assert stamp.read_text().strip() == tree
+
+
+def test_tree_hash_flag_ignores_harness_and_step_exchange_files(tmp_path):
+    """In the sandbox clone .fabrikant-session is force-added and step-exchange staged; neither may alter
+    the hash (the quality step must compute the same tree hash as the producer host/container)."""
+    from fabrikant import step_artifacts
+
+    repo = _coverage_repo(tmp_path)
+    base = _tree_hash(repo)
+    session = repo / ".fabrikant-session"
+    exchange = session / "step-exchange" / "tok"
+    (exchange / "out").mkdir(parents=True)
+    (exchange / "out" / "0").write_text("coverage")
+    (exchange / "in").mkdir(parents=True)
+    (exchange / "in" / "0").write_text("stamp")
+    (session / "BRIEF.md").write_text("brief")
+    _git(repo, "add", "-f", ".fabrikant-session")
+    _git(repo, "commit", "-qm", "sandbox base with carried harness")
+    private = repo / ".fabrikant-harness"
+    private.mkdir()
+    (private / "plan.json").write_text("{}")
+    (session / "BRIEF.md").write_text("changed after commit")
+    assert _tree_hash(repo) == base
+    assert step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"]) == base
+
+
+def test_provided_coverage_stamped_for_current_tree_is_reused(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text(_tree_hash(repo) + "\n")
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(stamp)}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # scanner stub after the reuse path
+    assert "stamped for the current tree" in p.stdout and "tests skipped" in p.stdout
+    assert not (repo / "tests-ran").exists()
+
+
+def test_provided_coverage_via_tree_env_is_reused(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    tree = _tree_hash(repo)
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_TREE": tree}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "stamped for the current tree" in p.stdout
+    assert not (repo / "tests-ran").exists()
+
+
+def test_stale_coverage_stamp_runs_tests_and_writes_fresh_stamp(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("stale")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("0" * 40)
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(stamp)}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "does not match the current tree" in p.stdout
+    assert (repo / "tests-ran").exists()  # stale data forced a test run
+    assert stamp.read_text().strip() == _tree_hash(repo)
+
+
+def test_code_change_after_stamp_runs_tests(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text(_tree_hash(repo))
+    (repo / "coverage.xml").write_text("<coverage/>")
+    (repo / "main.py").write_text("print('changed')\n")
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(stamp)}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "does not match the current tree" in p.stdout
+    assert (repo / "tests-ran").exists()
+
+
+def test_missing_stamp_file_runs_tests(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    p = _scan_with_coverage(tmp_path, repo, {"SONAR_COVERAGE_STAMP": str(repo / "missing.tree")}, green_server)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "coverage stamp file not found" in p.stdout
+    assert (repo / "tests-ran").exists()
+
+
+def test_stale_stamp_prevents_mtime_fallback_and_runs_tests(tmp_path, green_server):
+    """An explicit but stale stamp must not fall back to the standalone mtime-vs-HEAD reuse."""
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    stamp = repo / ".fabrikant" / "coverage.tree"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("0" * 40)
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *"log -1"*) echo 1;; *rev-parse*) echo {PR_HEAD_SHA};; esac',
+        scanner="exit 1",
+    )
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        bindir=bindir,
+        args=["--pr", "449"],
+        extra_env={
+            "SONAR_PROJECT_DIR": str(repo),
+            "SONAR_TEST_CMD": "echo '<coverage/>' > coverage.xml",
+            "SONAR_COVERAGE_STAMP": str(stamp),
+            "SONAR_SCANNER": "scanner",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "does not match the current tree" in p.stderr
+    assert "Tests + coverage report" in p.stderr
+    assert "newer than HEAD" not in p.stderr
+
+
+def test_standalone_pr_scan_still_reuses_coverage_newer_than_head(tmp_path, green_server):
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *"log -1"*) echo 1;; *rev-parse*) echo {PR_HEAD_SHA};; esac',
+        scanner="exit 1",
+    )
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        bindir=bindir,
+        args=["--pr", "449"],
+        extra_env={
+            "SONAR_PROJECT_DIR": str(repo),
+            "SONAR_TEST_CMD": "echo ran > tests-ran; exit 1",
+            "SONAR_COVERAGE_STAMP": None,
+            "SONAR_COVERAGE_TREE": None,
+            "SONAR_SCANNER": "scanner",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "newer than HEAD" in p.stderr and "tests skipped" in p.stderr
+    assert not (repo / "tests-ran").exists()

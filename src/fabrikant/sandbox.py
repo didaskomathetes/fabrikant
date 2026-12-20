@@ -67,8 +67,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import egress
-from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
+from . import config, egress
+from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 from .gitenv import hardened_git_env
 from .i18n import t
 
@@ -277,13 +277,13 @@ def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def _helper_script_dirs() -> tuple[str, ...]:
-    """The helper script directories to mount: the packaged ones (`{fabrikant_scripts}`) and
-    `FABRIKANT_HOME/scripts` (`{fabrikant_home}/scripts/…` in a checkout).
+    """The helper script directories to mount: every shipped scripts directory (`{fabrikant_scripts}`)
+    and `FABRIKANT_HOME/scripts` (`{fabrikant_home}/scripts/…` in a checkout).
 
     Only existing directories: `docker run -v` would create a missing source directory on the host
     (root-owned with a rootful daemon), e.g. under the `~/.local/share/fabrikant` home of an installed
     wheel, which has no `scripts/`."""
-    candidates = (SCRIPTS_DIR, FABRIKANT_HOME / HELPER_SCRIPTS_DIR)
+    candidates = (*config.shipped_scripts_dirs(), FABRIKANT_HOME / HELPER_SCRIPTS_DIR)
     return tuple(dict.fromkeys(str(path) for path in candidates if path.is_dir()))
 
 
@@ -959,7 +959,7 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108 # tmpfs in the agent container, not the host /tmp
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",

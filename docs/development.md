@@ -10,6 +10,13 @@ uv sync                 # venv + dependencies (runtime + dev)
 uv run pytest           # unit/integration tests
 uv run pytest -m "not browser and not perf" -n auto --dist worksteal   # parallel (pytest-xdist), much faster
 uv run ruff format .    # format
+```
+
+Tests have a per-test timeout of 480 s (`timeout` in `pyproject.toml`, pytest-timeout): a hung test fails as a
+normal test failure and the run continues, well below the develop loop's 1800 s test-step budget. Override it for
+one run with `uv run pytest --timeout=60`.
+
+```bash
 bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), generated docs up to date
 ```
 
@@ -20,7 +27,7 @@ reference is regenerated with `python scripts/generate-spec-reference.py` (check
 
 The suite targets Linux, as CI does. On macOS some tests cannot pass on the host: the fake kubelet in
 `tests/test_k8s_runtime.py` writes more than the 8 KiB a macOS socketpair buffers before anything reads it, so those
-tests hang (on the host, `uv run --with pytest-timeout pytest --timeout 60` turns the hang into a failure), and parts of
+tests hang (on the host, `uv run pytest --timeout 60` turns the hang into a failure), and parts of
 `tests/test_sonar_scan.py` and `tests/test_sandbox.py` fail. Run the suite in a Linux container instead, with podman
 or Docker:
 
@@ -72,7 +79,9 @@ FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
 
 **Browser tests (UI):** `tests/test_ui_browser.py` starts an isolated fabrikant server + Chromium (Playwright)
 and checks the interactive UI behavior (scrollbars, run modal, clickable loop specs, chat overlay). Once:
-`uv run playwright install chromium`. To skip: `uv run pytest` (addopts already excludes browser and perf).
+`uv run playwright install chromium`. They also collect Chromium's V8 coverage of `src/fabrikant/web/*.js` and
+write `coverage-js.lcov` (LCOV; merged across xdist workers). To skip: `uv run pytest` (addopts already excludes
+browser and perf).
 
 **CI:** see [ci.md](ci.md) (`.github/workflows/fabrikant-ci.yml`, PRs + pushes to `main`; jobs `test`,
 `postgres`, `sandbox`, `kubernetes`, `gitlab`, `browser`, `package` and `classifier`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:

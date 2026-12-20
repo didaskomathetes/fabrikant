@@ -791,7 +791,7 @@ def spawn_priority_worker(
             if on_start_error:
                 on_start_error()
             raise
-        assert acquired is not None  # blocking=True always returns a claim
+        assert acquired is not None  # blocking=True always returns a claim  # nosec B101 # internal invariant, not input validation
         try:
             work(acquired)
         finally:

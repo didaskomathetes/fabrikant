@@ -99,6 +99,8 @@ For repositories that require [Conventional Commits](https://www.conventionalcom
 of `develop` or `hotfix` to `"{issue_commit_type}"`. Each issue run then takes the type from the issue's labels:
 `enhancement` gives `feat`, `bug` or `hotfix` gives `fix`, `documentation` gives `docs`, anything else `chore`. With
 several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a breaking change by editing the title before the merge.
+Dotted slice references in an issue title (`#165.6 …`) are rendered without `#` (`165.6 …`) in generated PR titles and commit
+subjects so a closing-keyword prefix such as `fix:` cannot close the parent issue `#165` when the slice merges.
 
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 
@@ -257,6 +259,14 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 
 <!-- [[[end]]] -->
+
+**Workflow files (`develop`):** the builder identity deliberately has no GitHub `workflows` permission
+([configuration](configuration.md#github-identity-and-commits)). A change under `.github/workflows/` therefore fails
+the `changes` agent step early as `outcome` (before lint/test), and a push the host refuses for the missing permission
+is classified as `environment` with the refused path in the summary. To let `develop` change workflows, configure a
+`protected_paths` `decide` rule for `.github/workflows/` together with a `push_identity` app that has the `workflows`
+permission (ADR proposal 0078); otherwise let a human make the workflow change. Projects hosted elsewhere are not
+checked.
 
 ## Examples
 

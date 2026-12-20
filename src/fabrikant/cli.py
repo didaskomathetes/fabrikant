@@ -44,7 +44,7 @@ from .decisions import human_input, step_run
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import request_link, waiting_on
-from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker
+from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -204,7 +204,7 @@ def cmd_validate(args):
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
-            for warning in identity_warnings(spec):
+            for warning in identity_warnings(spec, check_push=not args.offline):
                 print(f"  ⚠ {name}: {warning}")
             if not args.offline:
                 _warn_connection_refs(name, spec)
@@ -294,6 +294,28 @@ def cmd_run(args):
     if blocked:
         print(t("cli.error", error=blocked))
         sys.exit(1)
+    if config.execution_is_dispatcher():
+        # Dispatcher mode (ADR 0102): like every other start path the CLI only enqueues — the
+        # dispatcher claims the record and executes it (the run-slot claim happens there, not here).
+        # Executing in this process would bypass the dispatcher and run without its sandbox env.
+        run_id = f"{config.now_id()}-{args.loop}"
+        try:
+            start_priority_run(
+                args.project,
+                args.loop,
+                "cli",
+                run_id=run_id,
+                note=args.note or "",
+                initial_vars=vars or None,
+                actor=_cli_actor(),
+            )
+        except (RuntimeError, RunStoreError) as e:
+            # The documented failures of the enqueue path (worker start, store write); anything
+            # else is a programming error and must surface as a traceback, not a CLI error.
+            print(t("cli.error", error=e))
+            sys.exit(1)
+        print(t("cli.run_queued", project=args.project, loop=args.loop, run_id=run_id))
+        sys.exit(0)
     claim = claim_run(args.project, args.loop, vars or None)
     if claim is None:
         print(t("cli.run_limit", project=args.project, loop=args.loop))
@@ -927,7 +949,7 @@ def cmd_token(args):
     """token create|list|revoke — per-user API tokens of the hosted MCP endpoint (ADR 0064). The local CLI is an
     admin (shell access to the store): it manages every user's tokens."""
     try:
-        if args.token_cmd == "create":
+        if args.token_cmd == "create":  # nosec B105 # subcommand name, not a password
             created = api_tokens.create(
                 args.user, name=args.name or "", expires_days=args.expires_days, created_by=_cli_actor()
             )
@@ -935,7 +957,7 @@ def cmd_token(args):
             # intentional: the new secret is printed once; only its hash is stored
             print(created.secret)
             print(t("cli.token_shown_once"), file=sys.stderr)
-        elif args.token_cmd == "list":
+        elif args.token_cmd == "list":  # nosec B105 # subcommand name, not a password
             _print_tokens(api_tokens.list_tokens(args.user))
         else:
             token = api_tokens.revoke(args.id, revoked_by=_cli_actor())

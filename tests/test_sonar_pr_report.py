@@ -181,6 +181,8 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
         measures={"coverage": "81.0", "new_violations": "0", "ignored": "x"},
         findings=mod.FindingsSummary(total=1, severities={"MAJOR": 1}, url="http://sonar/x", listed=[finding]),
         lint_issues=[mod.Issue("fabrikant/scripts/lint.sh", 5, "MAJOR", "BUG", "shellcheck:SC2086", "quote it")],
+        analyzers=[mod.AnalyzerResult("ruff format", 0), mod.AnalyzerResult("shellcheck", 1)],
+        gate=mod.GateStatus(status="OK"),
         diff_coverage=66.6,
         uncovered={"fabrikant/src/b.py": [9], "fabrikant/src/a.py": [5, 6]},
     )
@@ -188,23 +190,25 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
     assert body == report.render()
     assert body.splitlines()[-1] == f"<!-- fabrikant-quality sha={SHA} -->"
     assert mod.MARKER_RE.search(body).group(1) == SHA
+    assert "- Quality gate: **passed**" in body
     assert "Coverage of changed lines: **67 %**" in body
     assert body.index("fabrikant/src/a.py` lines 5, 6") < body.index("fabrikant/src/b.py` lines 9")
     assert "| New violations | 0 |" in body and "| Coverage | 81.0 |" in body
     assert (
-        "- Open issues on the diff: **1** — [issues browser](http://sonar/x) (project-wide — filter to the PR)" in body
+        "- Open issues on the diff (changed lines of analysed files): **1** — [issues browser](http://sonar/x)" in body
     )
     assert "[MAJOR/CODE_SMELL] `fabrikant/src/a.py:4` too complex (python:S1)" in body
-    assert (
-        "- Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint) on changed lines: **1**"
-        in body
-    )
+    assert "- Analyzers on changed lines: ruff format **0**, shellcheck **1**" in body
     assert "[MAJOR/BUG] `fabrikant/scripts/lint.sh:5` quote it (shellcheck:SC2086)" in body
 
 
 def test_render_without_data_and_with_overflow(mod):
     empty = mod.QualityReport(pr=1, sha=SHA).render()
-    assert "**–**" in empty and "| – | – |" in empty and "**0**" in empty
+    assert "**–**" in empty
+    assert f"- {mod.NO_MEASURES}" in empty
+    assert "### Metrics (PR analysis)" not in empty
+    assert "- Quality gate: **not computed**" in empty
+    assert "- Analyzers on changed lines: none ran on the changed files" in empty
     assert "SonarQube findings" not in empty  # findings not fetched → no section
     many = [mod.Issue("p", n, "INFO", "CODE_SMELL", "r", "m") for n in range(mod.MAX_LISTED_ISSUES + 3)]
     assert "… 3 more" in mod.QualityReport(pr=1, sha=SHA, lint_issues=many).render()
@@ -243,8 +247,8 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
     assert body == mod.QualityReport(pr=7, sha=SHA, findings=findings).render()  # deterministic
     assert "### SonarQube findings (PR #7, changed lines)" in body
     assert (
-        "- Open issues on the diff: **160** — [issues browser](http://sonar/project/issues?id=fabrikant%3Afabrikant) (project-wide — filter to the PR)"
-        in body
+        "- Open issues on the diff (changed lines of analysed files): **160** — "
+        "[issues browser](http://sonar/project/issues?id=fabrikant%3Afabrikant)" in body
     )
     assert "- By severity: BLOCKER 0 · CRITICAL 5 · MAJOR 78 · MINOR 0 · INFO 0" in body
     assert "- Areas with the most findings:" in body
@@ -263,7 +267,7 @@ def test_render_findings_without_severities_omits_the_line(mod):
     findings = mod.FindingsSummary(total=3, url="http://sonar/x")
     body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
     assert "### SonarQube findings (PR #7, changed lines)" in body
-    assert "- Open issues on the diff: **3**" in body
+    assert "- Open issues on the diff (changed lines of analysed files): **3**" in body
     assert "By severity" not in body
     assert "Areas with the most findings" not in body and "Most severe findings" not in body  # nothing to show
 
@@ -313,6 +317,35 @@ def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
     mod.fetch_issues("h", "t", KEY, 7)
     mod.fetch_measures("h", "t", KEY, 7)
     assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
+
+
+def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
+    """A failed measures call leaves no measures instead of aborting the report."""
+
+    def _fail(*args):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(mod, "sonar_get", _fail)
+    assert mod.fetch_measures("h", "t", KEY, 7) == {}
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: {"component": None})
+    assert mod.fetch_measures("h", "t", KEY, 7) == {}
+
+
+def test_render_no_measures_states_it_explicitly(mod):
+    """None of the expected metrics (or only unknown/coverage ones when unmeasured) → explicit line."""
+    for measures, coverage_measured in (
+        ({}, True),
+        ({"ignored": "1"}, True),
+        ({"coverage": "0.0", "new_coverage": "0.0"}, False),
+    ):
+        body = mod.QualityReport(pr=7, sha=SHA, measures=measures, coverage_measured=coverage_measured).render()
+        assert f"- {mod.NO_MEASURES}" in body
+        assert "### Metrics (PR analysis)" not in body
+        assert "| – | – |" not in body
+    normal = mod.QualityReport(pr=7, sha=SHA, measures={"new_violations": "0"}).render()
+    assert "### Metrics (PR analysis)" in normal
+    assert "| New violations | 0 |" in normal
+    assert mod.NO_MEASURES not in normal
 
 
 def test_fetch_issues_stops_at_page_cap(mod, monkeypatch):
@@ -372,6 +405,7 @@ def test_build_report_scopes_findings_to_the_pr(mod, monkeypatch):
 
     monkeypatch.setattr(mod, "sonar_get", _get)
     monkeypatch.setattr(mod, "_git", _git)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     args = argparse.Namespace(
@@ -417,6 +451,7 @@ def _mock_git_and_sonar(mod, monkeypatch, measures=None):
         return {"issues": [_issue("src/a.py", 4, "CRITICAL")]}
 
     monkeypatch.setattr(mod, "_git", _git)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
     monkeypatch.setattr(mod, "sonar_get", _get)
 
 
@@ -431,6 +466,7 @@ def test_build_report_links_use_public_url_but_api_stays_on_host(mod, monkeypatc
         return {"issues": [_issue("src/a.py", 4, "CRITICAL")]}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
     monkeypatch.setattr(
         mod,
         "_git",
@@ -454,7 +490,7 @@ def test_build_report_empty_public_url_has_no_links(mod, monkeypatch):
     report = mod.build_report(_pr_report_namespace(), "http://sonar.internal", "t", link_base="")
     assert report.findings.url == ""
     body = report.render()
-    assert "- Open issues on the diff: **1** (project-wide — filter to the PR)" in body
+    assert "- Open issues on the diff (changed lines of analysed files): **1**" in body
     assert "](http" not in body and "sonar.internal" not in body
 
 
@@ -476,6 +512,13 @@ def test_build_report_no_coverage_says_not_measured(mod, monkeypatch, tmp_path):
             {"metric": "new_violations", "value": "2"},
         ],
     )
+    monkeypatch.setattr(
+        mod,
+        "fetch_gate",
+        lambda *a, **k: mod.GateStatus(
+            status="ERROR", conditions=(mod.GateCondition("new_coverage", "0.0", "LT", "80"),)
+        ),
+    )
     called = []
     monkeypatch.setattr(mod, "diff_coverage", lambda *a: called.append(a) or (50.0, {}))
     cov = tmp_path / "coverage.xml"
@@ -483,10 +526,30 @@ def test_build_report_no_coverage_says_not_measured(mod, monkeypatch, tmp_path):
     report = mod.build_report(_pr_report_namespace(no_coverage=True, coverage=cov), "http://sonar", "t")
     assert report.coverage_measured is False and called == []  # not even run with an existing file
     body = report.render()
-    assert f"- Coverage of changed lines: **{mod.COVERAGE_NOT_MEASURED}**" in body
-    assert f"| Coverage of new code | {mod.COVERAGE_NOT_MEASURED} |" in body
-    assert f"| Coverage | {mod.COVERAGE_NOT_MEASURED} |" in body
+    assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in body
+    assert "Coverage of changed lines" not in body
+    assert "| Coverage of new code |" not in body and "| Coverage |" not in body
     assert "| New violations | 2 |" in body  # non-coverage metrics stay
+    assert "- Quality gate: **failed** (coverage not measured by this scan)" in body
+    assert "new_coverage" not in body
+
+
+def test_build_report_javascript_coverage_sets_scope_line(mod, monkeypatch, tmp_path):
+    """--javascript-coverage: the report scope line names JavaScript, otherwise Python only."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    monkeypatch.setattr(mod, "diff_coverage", lambda path, ref: (55.0, {}))
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    cov = tmp_path / "coverage.xml"
+    cov.write_text("<coverage/>")
+    js_report = mod.build_report(_pr_report_namespace(coverage=cov, javascript_coverage=True), "http://sonar", "t")
+    assert js_report.javascript_coverage is True
+    assert "- Coverage covers Python and UI JavaScript." in js_report.render()
+    py_report = mod.build_report(_pr_report_namespace(coverage=cov, javascript_coverage=False), "http://sonar", "t")
+    assert py_report.javascript_coverage is False
+    body = py_report.render()
+    assert "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)." in body
+    assert "Coverage covers Python and UI JavaScript." not in body
 
 
 def test_build_report_no_lint_says_not_run(mod, monkeypatch):
@@ -498,8 +561,7 @@ def test_build_report_no_lint_says_not_run(mod, monkeypatch):
     report = mod.build_report(_pr_report_namespace(no_lint=True), "http://sonar", "t")
     assert report.lint_run is False and report.lint_issues == [] and called == []
     body = report.render()
-    lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
-    assert f"- {lint_title} on changed lines: **{mod.LINT_NOT_RUN}**" in body
+    assert "- Analyzers on changed lines: **not run**" in body
     assert "on changed lines: **0**" not in body
 
 
@@ -521,7 +583,7 @@ def test_build_report_default_unchanged(mod, monkeypatch, tmp_path):
     body = report.render()
     assert "- Coverage of changed lines: **55 %**" in body
     assert "| Coverage | 81.0 |" in body
-    assert "on changed lines: **1**" in body
+    assert "- Analyzers on changed lines: ruff format **1**" in body
     assert "not measured" not in body and "not run" not in body
 
 
@@ -659,6 +721,8 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
         ("rev-parse", "HEAD"): SHA + "\n",
     }
     monkeypatch.setattr(mod, "_git", lambda *a: git[a])
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
+    monkeypatch.setattr(mod, "fetch_gate", lambda h, t, k, pull_request=None: mod.GateStatus(status="OK"))
     monkeypatch.setattr(mod, "fetch_measures", lambda h, t, k, pull_request=None: {"new_violations": "0"})
     monkeypatch.setattr(mod, "fetch_issues", lambda h, t, k, pull_request=None: [_issue("src/a.py", 4)])
     monkeypatch.setenv("SONAR_HOST_URL", "http://sonar.test")
@@ -681,17 +745,15 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
     assert mod.main(args) == 0
     out, err = capsys.readouterr()
     assert "Coverage of changed lines: **100 %**" in out
+    assert "- Quality gate: **passed**" in out
     assert "`fabrikant/src/a.py:4`" in out
     assert "| New violations | 0 |" in out
-    assert (
-        "- Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint) on changed lines: **2**"
-        in out
-    )
+    assert "- Analyzers on changed lines: ruff format **1**" in out
     assert "`fabrikant/scripts/lint.sh:4`" in out
     assert "### SonarQube findings" in out
     assert (
-        "- Open issues on the diff: **1** — [issues browser](http://sonar.test/project/issues?id=fabrikant%3Afabrikant) (project-wide — filter to the PR)"
-        in out
+        "- Open issues on the diff (changed lines of analysed files): **1** — "
+        "[issues browser](http://sonar.test/project/issues?id=fabrikant%3Afabrikant)" in out
     )
     assert "- Areas with the most findings:" in out
     assert "  - `fabrikant/src/a.py`: 1 (python:S1 ×1):" in out
@@ -704,18 +766,23 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
 
 def test_main_without_coverage_file(mod, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(mod, "_git", lambda *a: SHA if a == ("rev-parse", "HEAD") else "")
+    monkeypatch.setattr(mod, "fetch_gate", lambda h, t, k, pull_request=None: mod.GateStatus())
     monkeypatch.setattr(mod, "fetch_measures", lambda h, t, k, pull_request=None: {})
     monkeypatch.setattr(mod, "fetch_issues", lambda h, t, k, pull_request=None: [])
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     args = ["--pr", "7", "--project-key", KEY, "--coverage", str(tmp_path / "nope.xml"), "--lint-dir", str(tmp_path)]
     assert mod.main(args) == 0
-    assert "**–**" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in out
+    assert "Coverage of changed lines" not in out
 
 
 def _mock_report_inputs(mod, monkeypatch):
     """main() stand-ins: git state + empty fetches + no lint findings."""
     monkeypatch.setattr(mod, "_git", lambda *a: SHA if a == ("rev-parse", "HEAD") else "")
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
+    monkeypatch.setattr(mod, "fetch_gate", lambda h, t, k, pull_request=None: mod.GateStatus())
     monkeypatch.setattr(mod, "fetch_measures", lambda h, t, k, pull_request=None: {})
     monkeypatch.setattr(mod, "fetch_issues", lambda h, t, k, pull_request=None: [])
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
@@ -730,13 +797,12 @@ def test_main_public_url_and_flags(mod, monkeypatch, capsys):
     args = ["--pr", "7", "--project-key", KEY, "--no-coverage", "--no-lint"]
     assert mod.main(args) == 0
     out = capsys.readouterr().out
-    lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
     assert (
-        "- Open issues on the diff: **0** — [issues browser](https://sonar.example/project/issues?id=fabrikant%3Afabrikant)"
-        in out
+        "- Open issues on the diff (changed lines of analysed files): **0** — "
+        "[issues browser](https://sonar.example/project/issues?id=fabrikant%3Afabrikant)" in out
     )
-    assert f"- Coverage of changed lines: **{mod.COVERAGE_NOT_MEASURED}**" in out
-    assert f"- {lint_title} on changed lines: **{mod.LINT_NOT_RUN}**" in out
+    assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in out
+    assert "- Analyzers on changed lines: **not run**" in out
     assert "sonar.internal" not in out
 
 
@@ -747,5 +813,367 @@ def test_main_empty_public_url_has_no_links(mod, monkeypatch, tmp_path, capsys):
     args = ["--pr", "7", "--project-key", KEY, "--coverage", str(tmp_path / "nope.xml")]
     assert mod.main(args) == 0
     out = capsys.readouterr().out
-    assert "- Open issues on the diff: **0** (project-wide — filter to the PR)" in out
+    assert "- Open issues on the diff (changed lines of analysed files): **0**" in out
     assert "](http" not in out
+
+
+# ---------------------------------------------------------------- Source scope, gate, analyzers (#755)
+def test_load_sonar_sources_and_matching(mod, tmp_path):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[tool.sonar]\nsources = "src, lib/**"\ntest = "tests, integration"\n')
+    assert mod.load_sonar_sources(pyproject) == ("src", "lib/**", "tests", "integration")
+    pyproject.write_text('[tool.sonar]\nsources = "src"\n')
+    assert mod.load_sonar_sources(pyproject) == ("src",)
+    pyproject.write_text('[tool.sonar]\ntest = "tests"\n')
+    assert mod.load_sonar_sources(pyproject) == ("",)  # no sources = all files
+    pyproject.write_text('[tool.sonar]\nprojectKey = "x"\n')
+    assert mod.load_sonar_sources(pyproject) == ("",)  # no sources = match everything
+    pyproject.write_text("[tool]\nsonar = 1\n")
+    assert mod.load_sonar_sources(pyproject) == ("",)  # malformed section ≠ crash
+    pyproject.write_text("[tool.sonar\n")
+    assert mod.load_sonar_sources(pyproject) == ("",)
+    assert mod.load_sonar_sources(tmp_path / "missing.toml") == ("",)
+    assert mod.load_sonar_sources(Path(__file__)).count("") == 1  # no [tool.sonar] section
+    assert mod.in_sonar_sources("src/a.py", ("src", "lib/**"))
+    assert mod.in_sonar_sources("lib/sub/b.py", ("src", "lib/**"))
+    assert mod.in_sonar_sources("tests/test_a.py", ("src", "tests"))
+    assert not mod.in_sonar_sources("scripts/a.py", ("src",))
+    assert not mod.in_sonar_sources("srcx/a.py", ("src",))
+    assert mod.in_sonar_sources("src/a.py", ("**/*.py",))
+    assert mod.in_sonar_sources("a.py", ("*.py",))
+    assert not mod.in_sonar_sources("a.txt", ("*.py",))
+    assert mod.in_sonar_sources("anything", ("",))
+    assert not mod.in_sonar_sources("", ("",))
+    assert mod.project_relative("fabrikant/src/a.py", "fabrikant/") == "src/a.py"
+    assert mod.project_relative("src/a.py", "") == "src/a.py"
+
+
+def test_fetch_gate_states(mod, monkeypatch):
+    calls = []
+
+    def _get(host, token, path, params):
+        calls.append((path, params))
+        return response
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    response = {"projectStatus": {"status": "OK"}}
+    gate = mod.fetch_gate("h", "t", KEY, 7)
+    assert gate == mod.GateStatus(status="OK")
+    assert calls[-1] == ("/api/qualitygates/project_status", {"projectKey": KEY, "pullRequest": 7})
+    response = {
+        "projectStatus": {
+            "status": "ERROR",
+            "conditions": [
+                {
+                    "status": "ERROR",
+                    "metricKey": "new_coverage",
+                    "actualValue": "50.0",
+                    "comparator": "LT",
+                    "errorThreshold": "80",
+                },
+                {"status": "OK", "metricKey": "new_violations", "actualValue": "0"},
+            ],
+        }
+    }
+    gate = mod.fetch_gate("h", "t", KEY, 7)
+    assert gate.status == "ERROR"
+    assert gate.conditions == (mod.GateCondition("new_coverage", "50.0", "LT", "80"),)
+    for invalid in ({}, {"projectStatus": {"status": "NONE"}}, {"projectStatus": "x"}, []):
+        response = invalid
+        assert mod.fetch_gate("h", "t", KEY, 7) == mod.GateStatus()
+
+    def _boom(*args):
+        raise OSError("down")
+
+    monkeypatch.setattr(mod, "sonar_get", _boom)
+    assert mod.fetch_gate("h", "t", KEY, 7) == mod.GateStatus()
+
+
+def test_render_gate_failed_with_conditions_and_warning(mod):
+    failed = mod.QualityReport(
+        pr=7,
+        sha=SHA,
+        gate=mod.GateStatus(
+            status="ERROR",
+            conditions=(
+                mod.GateCondition("new_coverage", "50.0", "LT", "80"),
+                mod.GateCondition("new_violations", "1"),
+            ),
+        ),
+    ).render()
+    assert "- Quality gate: **failed** — failed conditions:" in failed
+    assert "  - `new_coverage`: 50.0 (threshold: LT 80)" in failed
+    assert "  - `new_violations`: 1" in failed
+    assert mod.GateCondition("x").line() == "`x`: –"
+    warning = mod.QualityReport(pr=7, sha=SHA, gate=mod.GateStatus(status="WARN")).render()
+    assert "- Quality gate: **warning**" in warning
+    assert "- Quality gate: **not computed**" in mod.QualityReport(pr=7, sha=SHA).render()
+
+
+def test_render_gate_without_coverage_omits_coverage_conditions(mod):
+    """--no-coverage must not report coverage gate conditions it explicitly did not measure."""
+    both = mod.QualityReport(
+        pr=7,
+        sha=SHA,
+        coverage_measured=False,
+        gate=mod.GateStatus(
+            status="ERROR",
+            conditions=(
+                mod.GateCondition("new_coverage", "0.0", "LT", "80"),
+                mod.GateCondition("coverage", "0.0", "LT", "80"),
+                mod.GateCondition("new_violations", "1"),
+            ),
+        ),
+    ).render()
+    assert "- Quality gate: **failed** — failed conditions:" in both
+    assert "  - `new_violations`: 1" in both
+    assert "`new_coverage`" not in both and "`coverage`" not in both
+    assert "| Coverage |" not in both and "| Coverage of new code |" not in both
+    only_coverage = mod.QualityReport(
+        pr=7,
+        sha=SHA,
+        coverage_measured=False,
+        gate=mod.GateStatus(status="ERROR", conditions=(mod.GateCondition("new_coverage", "0.0", "LT", "80"),)),
+    ).render()
+    assert "- Quality gate: **failed** (coverage not measured by this scan)" in only_coverage
+    assert "new_coverage" not in only_coverage and "failed conditions" not in only_coverage
+
+
+def _custom_git(mod, monkeypatch, diff):
+    def _git(*args):
+        if args[0] == "diff":
+            return diff
+        if args[0] == "merge-base":
+            return "base-sha"
+        if "--show-prefix" in args:
+            return "fabrikant/"
+        return "HEAD-SHA"
+
+    monkeypatch.setattr(mod, "_git", _git)
+
+
+def test_build_report_no_analysed_files_with_fake_sonar(mod, monkeypatch, tmp_path):
+    diff = """diff --git a/fabrikant/.github/workflows/fabrikant-ci.yml b/fabrikant/.github/workflows/fabrikant-ci.yml
+--- a/fabrikant/.github/workflows/fabrikant-ci.yml
++++ b/fabrikant/.github/workflows/fabrikant-ci.yml
+@@ -1,0 +2,1 @@
++x
+diff --git a/fabrikant/scripts/lint.sh b/fabrikant/scripts/lint.sh
+--- a/fabrikant/scripts/lint.sh
++++ b/fabrikant/scripts/lint.sh
+@@ -1,0 +2,1 @@
++y
+"""
+    _custom_git(mod, monkeypatch, diff)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
+    calls = []
+
+    def _get(host, token, path, params):
+        calls.append((path, params))
+        if path == "/api/qualitygates/project_status":
+            return {"projectStatus": {"status": "OK"}}
+        if path == "/api/measures/component":
+            return {"component": {"measures": [{"metric": "new_violations", "value": "0"}]}}
+        return {"issues": [_issue("scripts/lint.sh", 2)]}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: mod.IssueList([], ran=False))
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    report = mod.build_report(_pr_report_namespace(coverage=tmp_path / "missing.xml"), "http://sonar", "t")
+    assert [f.analysed for f in report.changed_files] == [False, False]
+    assert report.findings is None and report.measures == {}
+    assert all(path == "/api/qualitygates/project_status" for path, _ in calls)  # no issues/metrics fetched
+    body = report.render()
+    assert "SonarQube analysed none of the changed files" in body
+    assert (
+        "not analysed by SonarQube: `fabrikant/.github/workflows/fabrikant-ci.yml`, `fabrikant/scripts/lint.sh`" in body
+    )
+    assert "| New violations |" not in body and "| Coverage |" not in body
+    assert "Open issues" not in body
+    assert "**0**" not in body
+    assert "- Quality gate: **passed**" in body
+
+
+def test_build_report_mixed_analysed_and_unanalysed_files(mod, monkeypatch, tmp_path):
+    diff = """diff --git a/fabrikant/src/a.py b/fabrikant/src/a.py
+--- a/fabrikant/src/a.py
++++ b/fabrikant/src/a.py
+@@ -3,0 +4,2 @@
++x
++y
+diff --git a/fabrikant/scripts/x.sh b/fabrikant/scripts/x.sh
+--- a/fabrikant/scripts/x.sh
++++ b/fabrikant/scripts/x.sh
+@@ -1,0 +2,1 @@
++z
+"""
+    _custom_git(mod, monkeypatch, diff)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
+    issue_params = []
+
+    def _get(host, token, path, params):
+        if path == "/api/qualitygates/project_status":
+            return {"projectStatus": {"status": "ERROR", "conditions": []}}
+        if path == "/api/measures/component":
+            return {"component": {"measures": [{"metric": "new_violations", "value": "0"}]}}
+        issue_params.append(params)
+        return {
+            "issues": [
+                _issue("src/a.py", 4, "CRITICAL"),
+                _issue("src/a.py", 5, "MAJOR"),
+                _issue("src/a.py", 9, "MAJOR"),  # not a changed line
+                _issue("scripts/x.sh", 2, "MAJOR"),  # file not analysed
+            ]
+        }
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    report = mod.build_report(_pr_report_namespace(coverage=tmp_path / "missing.xml"), "http://sonar", "t")
+    assert [(f.path, f.analysed) for f in report.changed_files] == [
+        ("fabrikant/scripts/x.sh", False),
+        ("fabrikant/src/a.py", True),
+    ]
+    assert issue_params and issue_params[0]["pullRequest"] == 7
+    assert report.findings.total == 2
+    assert report.findings.severities == {"CRITICAL": 1, "MAJOR": 1}
+    body = report.render()
+    assert "- `fabrikant/scripts/x.sh`: not analysed by SonarQube" in body
+    assert "- `fabrikant/src/a.py`: analysed by SonarQube" in body
+    assert "- Open issues on the diff (changed lines of analysed files): **2**" in body
+    assert "scripts/x.sh:2" not in body
+    assert "- Quality gate: **failed**" in body
+    assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in body
+    assert "Coverage of new code" not in body and "| Coverage |" not in body
+
+
+def test_build_report_includes_sonar_test_sources(mod, monkeypatch):
+    diff = """diff --git a/fabrikant/tests/test_a.py b/fabrikant/tests/test_a.py
+--- a/fabrikant/tests/test_a.py
++++ b/fabrikant/tests/test_a.py
+@@ -1,0 +2,1 @@
++x
+"""
+    _custom_git(mod, monkeypatch, diff)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src", "tests"))
+    issue_params = []
+
+    def _get(host, token, path, params):
+        if path == "/api/qualitygates/project_status":
+            return {"projectStatus": {"status": "OK"}}
+        if path == "/api/measures/component":
+            return {"component": {"measures": []}}
+        issue_params.append(params)
+        return {"issues": [_issue("tests/test_a.py", 2, "CRITICAL")]}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: mod.IssueList([], ran=False))
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    report = mod.build_report(_pr_report_namespace(no_coverage=True), "http://sonar", "t")
+    assert [(f.path, f.analysed) for f in report.changed_files] == [("fabrikant/tests/test_a.py", True)]
+    assert issue_params and issue_params[0]["pullRequest"] == 7
+    assert report.findings.total == 1
+    body = report.render()
+    assert "- `fabrikant/tests/test_a.py`: analysed by SonarQube" in body
+    assert "- Open issues on the diff (changed lines of analysed files): **1**" in body
+    assert "`fabrikant/tests/test_a.py:2`" in body
+    assert "SonarQube analysed none of the changed files" not in body
+
+
+def test_build_report_lists_only_analyzers_that_ran(mod, monkeypatch, tmp_path):
+    diff = """diff --git a/fabrikant/scripts/x.sh b/fabrikant/scripts/x.sh
+--- a/fabrikant/scripts/x.sh
++++ b/fabrikant/scripts/x.sh
+@@ -1,0 +2,1 @@
++x
+diff --git a/fabrikant/.github/workflows/ci.yml b/fabrikant/.github/workflows/ci.yml
+--- a/fabrikant/.github/workflows/ci.yml
++++ b/fabrikant/.github/workflows/ci.yml
+@@ -1,0 +2,1 @@
++y
+"""
+    _custom_git(mod, monkeypatch, diff)
+    monkeypatch.setattr(mod, "load_sonar_sources", lambda: ("src",))
+    lint_dir = tmp_path / "lint"
+    lint_dir.mkdir()
+    (lint_dir / "shellcheck.json").write_text("{}")
+    (lint_dir / "actionlint.json").write_text("[]")
+    (lint_dir / "external-issues.json").write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {"id": "shellcheck:SC2086", "engineId": "shellcheck", "type": "BUG", "severity": "MAJOR"},
+                    {"id": "actionlint:expr", "engineId": "actionlint", "type": "BUG", "severity": "MAJOR"},
+                ],
+                "issues": [
+                    {
+                        "ruleId": "shellcheck:SC2086",
+                        "primaryLocation": {
+                            "message": "quote",
+                            "filePath": "scripts/x.sh",
+                            "textRange": {"startLine": 2},
+                        },
+                    },
+                    {
+                        "ruleId": "actionlint:expr",
+                        "primaryLocation": {
+                            "message": "bad expr",
+                            "filePath": ".github/workflows/ci.yml",
+                            "textRange": {"startLine": 2},
+                        },
+                    },
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: {})
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: mod.IssueList([], ran=False))
+    report = mod.build_report(_pr_report_namespace(lint_dir=lint_dir, no_coverage=True), "http://sonar", "t")
+    assert report.analyzers == [mod.AnalyzerResult("shellcheck", 1), mod.AnalyzerResult("actionlint", 1)]
+    assert len(report.lint_issues) == 2
+    body = report.render()
+    assert "- Analyzers on changed lines: shellcheck **1**, actionlint **1**" in body
+    for absent in ("ruff format", "pyright", "hadolint"):
+        assert absent not in body
+
+
+def test_external_ran_engines_and_ruff_ran(mod, tmp_path, monkeypatch):
+    (tmp_path / "pyright.json").write_text("{}")
+    (tmp_path / "external-issues.json").write_text(
+        json.dumps({"rules": [{"id": "actionlint:x", "engineId": "actionlint"}], "issues": []})
+    )
+    assert mod._external_ran_engines(tmp_path) == {"pyright", "actionlint"}
+    (tmp_path / "external-issues.json").write_text("not json")
+    assert mod._external_ran_engines(tmp_path) == {"pyright"}
+    (tmp_path / "external-issues.json").write_text("[]")
+    assert mod._external_ran_engines(tmp_path) == {"pyright"}
+    assert mod._external_ran_engines(tmp_path / "missing") == set()
+
+    assert mod._analyzer_applies("ruff format", "src/a.py")
+    assert mod._analyzer_applies("pyright", "src/a.pyi")
+    assert mod._analyzer_applies("shellcheck", "scripts/a.sh")
+    assert mod._analyzer_applies("hadolint", "deploy/Dockerfile.dev")
+    assert mod._analyzer_applies("actionlint", ".github/workflows/ci.yaml")
+    assert not mod._analyzer_applies("actionlint", "docs/ci.yml")
+    assert not mod._analyzer_applies("unknown", "src/a.py")
+
+    monkeypatch.setattr(mod, "_run", lambda cmd: "[]")
+    assert mod.lint_issues({"fabrikant/src/a.py": {4}}, "fabrikant/").ran is True
+    monkeypatch.setattr(mod, "_run", lambda cmd: "")
+    assert mod.lint_issues({"fabrikant/src/a.py": {4}}, "fabrikant/").ran is False
+
+
+def test_render_unmeasured_coverage_has_only_note(mod):
+    body = mod.QualityReport(
+        pr=7,
+        sha=SHA,
+        coverage_measured=False,
+        diff_coverage=10.0,
+        uncovered={"fabrikant/src/a.py": [4]},
+        measures={"new_coverage": "0.0", "coverage": "0.0", "new_violations": "3"},
+    ).render()
+    assert f"- Coverage: {mod.COVERAGE_NOT_MEASURED}" in body
+    assert "Coverage of changed lines" not in body
+    assert "uncovered:" not in body
+    assert "| Coverage of new code |" not in body and "| Coverage |" not in body
+    assert "| New violations | 3 |" in body
