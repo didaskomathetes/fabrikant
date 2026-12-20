@@ -1,6 +1,6 @@
 # ADR 0106: A paused run releases its local branch
 
-- Status: Proposed
+- Status: Accepted (2026-12-20: implemented in #798; proposed 2026-12-19)
 - Date: 2026-12-19
 - Issue: #709
 - Amends: ADR 0028
