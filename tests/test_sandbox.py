@@ -15,6 +15,7 @@ import pytest
 from fabrikant import config, egress, pushpolicy, sandbox, token_refresh
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 from fabrikant.decisions import git_push
+from fabrikant.steps.gate_fix import commit_round
 
 _REAL_STOP_CONTAINER = sandbox.stop_container  # before the autouse mock
 _EX = sandbox.Exchange(tmpdir=Path("/x/ex"), base="abc", ref="refs/fabrikant/sandbox/sid123")
@@ -857,6 +858,42 @@ def test_result_merging_main_records_merge_parent_for_the_host_commit(repo, tmp_
         assert subject["base_sha"] == pr and subject["merged"] == [main]
         changed = [ln for ln in subject["patch"].splitlines() if ln[:1] in "+-" and ln[:3] not in ("+++", "---")]
         assert changed == ["+jobs: {}"]
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_apply_result_merge_parent_then_gate_fix_commit_round_clears_merge_state(repo, tmp_path):
+    """A gate-fix session that merged a published branch leaves MERGE_HEAD from apply_result; commit_round
+    clears it before its partial `git commit -- <paths>`, which git refuses while a merge is in progress."""
+    _sh(repo, "git", "checkout", "-q", "-b", "feat/x")
+    (repo / "pr.txt").write_text("pr\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "pr work")
+    pr = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    _sh(repo, "git", "checkout", "-q", "main")
+    (repo / "main.txt").write_text("main\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "main work")
+    main = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", main)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/feat/x", pr)
+    _sh(repo, "git", "checkout", "-q", "feat/x")
+    ex = sandbox.prepare_exchange("sid-merge-gate-fix", str(repo), result_refs=(_PR_REF,))
+    try:
+        clone = _container_clone(ex, repo, tmp_path)
+        _sh(clone, "git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        _sh(clone, "git", "checkout", "-q", "-B", "feat/x", "origin/feat/x")
+        _sh(clone, "git", "merge", "-q", "--no-edit", "origin/main")
+        (clone / "fix.txt").write_text("fix\n")
+        _bundle_container_result(ex, clone)
+        assert sandbox.apply_result(ex, str(repo)) is True
+        assert (repo / ".git" / "MERGE_HEAD").read_text() == f"{main}\n"
+        changed, committed = commit_round({"workdir": str(repo)}, {"name": "test"}, "test", 1)
+        assert committed is True and {"fix.txt", "main.txt"} <= set(changed)
+        assert not (repo / ".git" / "MERGE_HEAD").exists()
+        head = _sh(repo, "git", "rev-parse", "HEAD").strip()
+        assert _sh(repo, "git", "rev-list", "--parents", "-n", "1", head).split() == [head, pr]
+        assert _sh(repo, "git", "show", "--format=", "--name-only", "HEAD").splitlines() == ["fix.txt", "main.txt"]
     finally:
         sandbox.discard_exchange(ex, str(repo))
 

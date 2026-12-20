@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import sandbox
 from ..context import _cap, _substitute, step_workdir
 from ..failures import FailureKind, failed, from_result
 from ..i18n import t
@@ -254,9 +255,13 @@ def commit_round(
     (the builder's pending work) stay uncommitted. A path already dirty before the session whose content
     the session changed is split: its pre-session version is committed first with the builder's commit
     message, then the round commit carries only the session's delta. Without ``before``, every dirty path
-    counts as changed. A session that changed nothing is a no-op (nothing to commit), never an error."""
+    counts as changed. A session that changed nothing is a no-op (nothing to commit), never an error.
+
+    A pending merge state from the session's result (``MERGE_HEAD``, ADR 0054) is cleared: the round
+    commits only paths with a partial ``git commit -- <paths>``, which git refuses during a merge."""
     base = Path(step_workdir(ctx, step))
     root = before.root if before is not None else _repo_root(ctx, base)
+    sandbox.clear_merge_state(root)
     prior = before.states if before is not None else {}
     current: dict[str, str] = {}
     current_entries: dict[str, FileState] = {}
