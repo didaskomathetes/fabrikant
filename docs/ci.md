@@ -8,6 +8,12 @@ publishing. The workflow runs on pull requests and pushes to `main`
 with Python 3.12, a uv cache keyed on `uv.lock`, actions pinned by commit SHA and `contents: read` permissions.
 Jobs run in the repository root (no `working-directory`).
 
+The separate [agent sandbox image workflow](../.github/workflows/agent-sandbox-images.yml) runs on PRs that change
+either agent sandbox build context or the workflow itself. It builds the production base image, runs its default
+command to check Git and the bundled agent CLIs, then builds the Godot image from that same local base and runs
+its default command. Both smoke tests run without network access or provider credentials. Run the workflow manually
+to recheck the pinned inputs without publishing an image.
+
 ## Jobs
 
 - `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), `scripts/lint.sh`

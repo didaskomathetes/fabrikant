@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
+  The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
+
 - Explicit `helpers:` step key for sandboxed shell steps (ADR 0103): a template-only list of
   companion script paths resolved like `scripts/...` command references (bare names live under
   `scripts/`, `./name` at the spec root; substituted values never add mounts and absolute or `..`
