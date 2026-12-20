@@ -422,6 +422,42 @@ def _pr_fire_kind(
     return "updated"
 
 
+def _stale_reason(orphaned: bool, limit_h: float) -> str:
+    """Reaper reason text for an orphaned (expired lease) or stale (> limit) run."""
+    if orphaned:
+        return _t("runs.orphaned_error")
+    return _t("runs.stale_error", hours=f"{limit_h:.0f}")
+
+
+def _book_canceled_request(r: dict) -> None:
+    """Book a stale run that has a cancel request as ``canceled`` (never retried, #627)."""
+    try:
+        booked = STORE.book_canceled(r["project"], r["id"])
+    except (RunStoreError, OSError):
+        return
+    run_lease.forget(r["project"], r["id"])
+    _logger.info("run %s had a cancel request — booked canceled", booked["id"])
+
+
+def _notify_reaped_run(
+    r: dict, orphaned: bool, age_h: float, projects: dict[str, dict] | None
+) -> dict[str, dict] | None:
+    """Record metrics, log, retry-chain end and alert of a reaped stale run; return the loaded projects."""
+    metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="orphaned" if orphaned else "stale")
+    if orphaned:
+        _logger.warning("orphaned run %s (%.1fh) → error", r["id"], age_h)
+    else:
+        _logger.warning("STALE RUN %s (%.1fh) → error", r["id"], age_h)
+    if projects is None:
+        projects = load_projects()
+    spec = projects.get(r["project"], {})
+    chain_info = retry_chains.on_run_finished_safe(spec, r["project"], r.get("loop", ""), r)
+    sent = _notify(spec, r, retry_state=chain_info.get("state"))
+    if sent:
+        _logger.info("%s", alert_summary(sent))
+    return projects
+
+
 class Scheduler(threading.Thread):
     """Ticks every 2 s; fires cron and on_file triggers."""
 
@@ -1136,14 +1172,9 @@ class Scheduler(threading.Thread):
             if age_h < limit_h and not orphaned:
                 continue
             if r.get("cancel_requested_at"):
-                try:
-                    r = STORE.book_canceled(r["project"], r["id"])
-                except (RunStoreError, OSError):
-                    continue
-                run_lease.forget(r["project"], r["id"])
-                _logger.info("run %s had a cancel request — booked canceled", r["id"])
+                _book_canceled_request(r)
                 continue
-            reason = _t("runs.orphaned_error") if orphaned else _t("runs.stale_error", hours=f"{limit_h:.0f}")
+            reason = _stale_reason(orphaned, limit_h)
             error = sessionlog.interrupted_error(reason, r["id"])
             # Via the store: precondition `running` — a run the engine has meanwhile
             # ended is not overwritten (PreconditionError → skip).
@@ -1152,15 +1183,4 @@ class Scheduler(threading.Thread):
             except (RunStoreError, OSError):
                 continue
             run_lease.forget(r["project"], r["id"])
-            metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="orphaned" if orphaned else "stale")
-            if orphaned:
-                _logger.warning("orphaned run %s (%.1fh) → error", r["id"], age_h)
-            else:
-                _logger.warning("STALE RUN %s (%.1fh) → error", r["id"], age_h)
-            if projects is None:
-                projects = load_projects()
-            spec = projects.get(r["project"], {})
-            chain_info = retry_chains.on_run_finished_safe(spec, r["project"], r.get("loop", ""), r)
-            sent = _notify(spec, r, retry_state=chain_info.get("state"))
-            if sent:
-                _logger.info("%s", alert_summary(sent))
+            projects = _notify_reaped_run(r, orphaned, age_h, projects)

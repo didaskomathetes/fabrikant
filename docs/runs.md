@@ -251,15 +251,16 @@ restarted — last completed step: develop; interrupted during step: test`). Run
 
 - **Where to look:** the server log warns `orphaned run <id> → error (restart)` at start; the UI history
   lists the run with the `interrupted` failure-class badge (filter `failure_kind: interrupted`);
-  `fabrikant runs show <run_id>` shows the record, steps and session log, and `fabrikant runs export <run_id>`
-  dumps record + session log as JSON; the raw log is `runs/<project>/<id>.log`.
+  `fabrikant runs show <run_id>` prints the run's status, steps and session-log counts, while
+  `fabrikant runs export <run_id>` dumps the full record + session log (step outputs, events, artifacts)
+  as JSON; the same events are in the UI **Trace** tab; the raw log is `runs/<project>/<id>.log`.
 - **Re-feed:** with a retry policy that includes `interrupted` (`retry.on`, ADR 0036) the chain retries
   automatically after its backoff (or use **retry now** in the UI's Shelved list). Otherwise start a fresh
   run of the same project and loop with the same trigger variables (`fabrikant run <project> <loop> --var
   issue_number=… --var issue_title=…`, or the UI/API), or `fabrikant replay <run-id>` to replay the finished
   run with its pinned inputs (steps run for real; side effects repeat). Interrupted runs do not resume
-  mid-step automatically — the last completed step in the error tells an operator where to pick up, and the
-  preceding step outputs in the session log (`fabrikant runs show`) provide its context.
+  mid-step automatically — the last completed step in the error tells an operator where to pick up, and
+  `fabrikant runs export <run-id>` (or the UI **Trace** tab) provides the preceding step outputs and events.
 
 ## Failure classes (ADR 0035)
 

@@ -259,18 +259,23 @@ def step_progress(session_id: str) -> StepProgress:
     """Step progress of a session from its ``step_start``/``step_done`` events (best effort).
 
     A ``step_done`` as the newest step event means the run was between steps; a ``step_start``
-    after the last ``step_done`` means the step was in flight when the process died. Read errors
-    and sessions without step events yield an empty :class:`StepProgress`."""
+    after the last ``step_done`` means the step was in flight when the process died. The newest
+    ``step_done`` is queried separately when the run died mid-step: a resumed run repeats the
+    paused step's ``step_start`` (two consecutive starts without a ``step_done`` between), which
+    would hide the previous completed step from a fixed-size tail. Read errors and sessions
+    without step events yield an empty :class:`StepProgress`."""
     try:
-        tail = _sql_log().tail_events(session_id, ("step_start", "step_done"), 2)
+        log = _sql_log()
+        tail = log.tail_events(session_id, ("step_start", "step_done"), 1)
+        if not tail:
+            return StepProgress()
+        kind, step = tail[0]
+        if kind == "step_done":
+            return StepProgress(last_completed_step=step)
+        done = log.tail_events(session_id, ("step_done",), 1)
     except Exception:
         return StepProgress()
-    if not tail:
-        return StepProgress()
-    kind, step = tail[0]
-    if kind == "step_done":
-        return StepProgress(last_completed_step=step)
-    last = next((name for k, name in tail[1:] if k == "step_done"), "")
+    last = done[0][1] if done else ""
     return StepProgress(last_completed_step=last, running_step=step)
 
 

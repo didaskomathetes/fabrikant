@@ -20,8 +20,17 @@ free — each concurrent run still adds its worker, run log and events to the sa
 Observed failure (#788): 7 concurrent runs (3 heavy develop/reply runs + 4 shell-only report scans started
 seconds earlier) exceeded the 2 Gi limit; the container was OOMKilled (exit 137) within ~15 s and every
 in-flight run was reaped as `error`/`interrupted` on restart. Keep concurrent runs at or below 3 on the 2 Gi
-profile. For more, raise `resources.limits.memory` (and the request) or move execution to the Kubernetes
-sandbox runtime with the dispatcher (see above), so agents run in their own pods.
+profile.
+
+The chart sets no concurrency cap of its own: `env` leaves `FABRIKANT_WORKERS` at its default 4 (trigger
+worker pool) and `FABRIKANT_SYSTEM_WORKERS` at its default 2 (a separate system-lane pool), and `max_parallel`
+(default 3) is per project (a loop's `max_parallel` can only lower it). A system-lane deployment or several
+projects can therefore exceed 3 concurrent runs. To hold at most 3 concurrent runs on the 2 Gi profile, cap
+the controls together so their total stays within 3 across all projects and lanes — e.g.
+`env: {FABRIKANT_WORKERS: "2", FABRIKANT_SYSTEM_WORKERS: "1"}` for the two trigger lanes and a project
+`max_parallel` (which manual/API/chat runs and approved resumes also occupy) that keeps the sum over all
+projects within 3. For more, raise `resources.limits.memory` (and the request) or move execution to the
+Kubernetes sandbox runtime with the dispatcher (see above), so agents run in their own pods.
 
 Interrupted runs keep their last completed step in the run record's error; the re-feed workflow is in
 [docs/runs.md](../../../docs/runs.md#interrupted-runs-and-re-feeding).

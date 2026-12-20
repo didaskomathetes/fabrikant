@@ -484,6 +484,19 @@ def test_step_progress_from_step_events_and_interrupted_error(monkeypatch):
     )
 
 
+def test_step_progress_keeps_last_completed_across_repeated_step_start():
+    """A resumed run repeats the paused step's step_start: the earlier step_done is still reported (#788)."""
+    lg = _session_log("s13")
+    lg.start()
+    lg.event("step_start", step_name="develop", step_type="agent")
+    lg.event("step_done", step_name="develop", step_type="agent", status="pass")
+    lg.event("step_start", step_name="test", step_type="shell")
+    lg.event("step_start", step_name="test", step_type="shell")  # resumed paused step
+    assert sessionlog.step_progress("s13") == sessionlog.StepProgress(
+        last_completed_step="develop", running_step="test"
+    )
+
+
 def test_step_progress_handles_broken_log(monkeypatch):
     class _BrokenLog:
         def tail_events(self, *args, **kwargs):
