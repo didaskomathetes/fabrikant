@@ -50,6 +50,8 @@ RUN_JOB_CPU_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_CPU_LIMIT"
 RUN_JOB_MEMORY_LIMIT_VAR = "FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT"
 RUN_JOB_IMAGE_PULL_SECRETS_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS"
 RUN_JOB_SECRET_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_ENV"  # nosec B105 # env var name, not a secret
+#: Secret whose keys back the agent env extras of run Job pods (the chart's `existingSecret`).
+RUN_JOB_SECRET_NAME_VAR = "FABRIKANT_K8S_RUN_JOB_SECRET_NAME"  # nosec B105 # env var name, not a secret
 #: Namespace the run Jobs are created in (the run namespace, where the chart's Role lives); empty: `namespace`.
 RUN_JOB_NAMESPACE_VAR = "FABRIKANT_K8S_RUN_JOB_NAMESPACE"
 #: JSON list of `{name, value}` plain environment variables of the run Job pod (never Secret values).
@@ -159,6 +161,9 @@ class K8sSettings:
     run_job_memory_limit: str = DEFAULT_RUN_JOB_MEMORY_LIMIT
     run_job_image_pull_secrets: tuple[str, ...] = ()
     run_job_secret_env: tuple[SecretEnvRef, ...] = ()
+    #: Secret whose keys become ``secretKeyRef`` env vars for `FABRIKANT_AGENT_ENV_EXTRA` names
+    #: (`None`/empty: the extras are not forwarded).
+    run_job_secret_name: str = ""
     #: Namespace the run Jobs are created in (the run namespace, where the chart's Role lives); empty:
     #: :attr:`namespace` (ADR 0075 §4: the orchestrator Job gets its Secrets in its own namespace).
     run_job_namespace: str = ""
@@ -228,6 +233,7 @@ class K8sSettings:
             run_job_memory_limit=env.get(RUN_JOB_MEMORY_LIMIT_VAR, "").strip() or DEFAULT_RUN_JOB_MEMORY_LIMIT,
             run_job_image_pull_secrets=pull_secrets,
             run_job_secret_env=secret_env,
+            run_job_secret_name=env.get(RUN_JOB_SECRET_NAME_VAR, "").strip(),
             run_job_namespace=run_job_namespace,
             run_job_env=run_job_env,
             run_job_ca=run_job_ca,

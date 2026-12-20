@@ -15,6 +15,7 @@ from fabrikant.k8s.settings import (
     RUN_JOB_ENV_VAR,
     RUN_JOB_NAMESPACE_VAR,
     RUN_JOB_SECRET_ENV_VAR,
+    RUN_JOB_SECRET_NAME_VAR,
     RUN_JOB_VOLUME_VAR,
     CaCertRef,
     K8sSettings,
@@ -141,6 +142,55 @@ def test_manifest_has_references_not_secret_values_and_one_retry():
     assert spec["imagePullSecrets"] == [{"name": "registry-pull"}]
 
 
+def test_run_job_forwards_agent_env_extras_as_secret_refs():
+    """The run Job pod carries the variables FABRIKANT_AGENT_ENV_EXTRA names (and the list
+    itself) as secretKeyRefs to the deployment's secret — never as values."""
+    host = {
+        "FABRIKANT_AGENT_ENV_EXTRA": "SONAR_TOKEN, HTTP_PROXY,FABRIKANT_DB_URL,",
+        "SONAR_TOKEN": "secret-value",
+        "HTTP_PROXY": "http://proxy",
+    }
+    settings = _settings(run_job_secret_name="ops-secrets")
+    manifest = manifests.run_job(settings, _request(), host=host)
+    env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+    secret_env = {item["name"]: item["valueFrom"]["secretKeyRef"] for item in env if "valueFrom" in item}
+    assert secret_env["FABRIKANT_AGENT_ENV_EXTRA"] == {"name": "ops-secrets", "key": "FABRIKANT_AGENT_ENV_EXTRA"}
+    assert secret_env["SONAR_TOKEN"] == {"name": "ops-secrets", "key": "SONAR_TOKEN"}
+    assert secret_env["HTTP_PROXY"] == {"name": "ops-secrets", "key": "HTTP_PROXY"}
+    # An explicit reference wins and is not duplicated; no extra value reaches the manifest.
+    assert secret_env["FABRIKANT_DB_URL"] == {"name": "db-secret", "key": "url"}
+    assert secret_env["GITHUB_TOKEN"] == {"name": "hosting-secret", "key": "token"}
+    assert len([i for i in env if i["name"] == "FABRIKANT_AGENT_ENV_EXTRA"]) == 1
+    assert all(item.get("value") not in ("secret-value", "http://proxy") for item in env)
+    assert "FABRIKANT_AGENT_ENV_EXTRA" not in {item["name"] for item in env if "value" in item}
+
+
+def test_run_job_without_secret_name_does_not_forward_extras():
+    """Without a configured secret there is no Secret to reference; values never enter the pod."""
+    host = {"FABRIKANT_AGENT_ENV_EXTRA": "SONAR_TOKEN", "SONAR_TOKEN": "secret-value"}
+    manifest = manifests.run_job(_settings(), _request(), host=host)
+    names = {item["name"] for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert "SONAR_TOKEN" not in names and "FABRIKANT_AGENT_ENV_EXTRA" not in names
+
+
+def test_run_job_agent_extras_never_override_the_run_request_env():
+    host = {"FABRIKANT_AGENT_ENV_EXTRA": "FABRIKANT_RUN_REQUEST,SONAR_TOKEN", "FABRIKANT_RUN_REQUEST": "x"}
+    settings = _settings(run_job_secret_name="ops-secrets")
+    manifest = manifests.run_job(settings, _request(), host=host)
+    env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert [i for i in env if i["name"] == RUN_REQUEST_ENV][0]["value"].startswith("{")
+    assert not any("valueFrom" in i and i["name"] == RUN_REQUEST_ENV for i in env)
+    assert any("valueFrom" in i and i["name"] == "SONAR_TOKEN" for i in env)
+
+
+def test_run_job_forwards_no_extras_when_the_list_is_empty():
+    host = {"FABRIKANT_AGENT_ENV_EXTRA": " , ", "SONAR_TOKEN": "secret-value"}
+    settings = _settings(run_job_secret_name="ops-secrets")
+    manifest = manifests.run_job(settings, _request(), host=host)
+    names = {item["name"] for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert "SONAR_TOKEN" not in names and "FABRIKANT_AGENT_ENV_EXTRA" not in names
+
+
 def test_manifest_omits_optional_sections_and_uses_configured_defaults():
     settings = K8sSettings(
         namespace="ns",
@@ -218,6 +268,7 @@ def test_settings_read_and_validate_run_job_configuration():
             "FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT": "2Gi",
             "FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS": "a, b",
             RUN_JOB_SECRET_ENV_VAR: json.dumps([{"name": "TOKEN", "secret": "s", "key": "k"}]),
+            RUN_JOB_SECRET_NAME_VAR: "ops-secrets",
         }
     )
     assert settings.run_job_image == "img@sha256:1"
@@ -231,6 +282,7 @@ def test_settings_read_and_validate_run_job_configuration():
     ) == ("1", "1Gi", "2", "2Gi")
     assert settings.run_job_image_pull_secrets == ("a", "b")
     assert settings.run_job_secret_env == (SecretEnvRef("TOKEN", "s", "k"),)
+    assert settings.run_job_secret_name == "ops-secrets"
 
 
 @pytest.mark.parametrize(

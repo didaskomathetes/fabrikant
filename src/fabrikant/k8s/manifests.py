@@ -27,11 +27,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from .. import sandbox
+from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
 from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label
-from .settings import RUN_JOB_IMAGE_VAR, K8sSettings, SettingsError, check_profile, proxy_address, run_job_env
+from .settings import (
+    RUN_JOB_IMAGE_VAR,
+    K8sSettings,
+    SecretEnvRef,
+    SettingsError,
+    check_profile,
+    proxy_address,
+    run_job_env,
+)
 
 if TYPE_CHECKING:
     from ..runrequest import RunRequest
@@ -282,6 +291,28 @@ def _run_job_resources(settings: K8sSettings) -> dict[str, dict[str, str]]:
     return resources
 
 
+def _agent_extra_refs(settings: K8sSettings, host: Mapping[str, str] | None) -> tuple[SecretEnvRef, ...]:
+    """Secret refs for the variables named by `FABRIKANT_AGENT_ENV_EXTRA` (plus the list itself).
+
+    The run Job's agent and sandboxed steps need the same extras as the server. Their values
+    never enter the manifest: each name becomes a ``secretKeyRef`` to
+    :attr:`K8sSettings.run_job_secret_name` (the deployment's secret). Names already configured
+    in :attr:`K8sSettings.run_job_secret_env` keep their explicit reference. Without a configured
+    secret name nothing is forwarded (there is no Secret to reference)."""
+    if not settings.run_job_secret_name:
+        return ()
+    names = extra_allowlist_names(host)
+    if not names:
+        return ()
+    existing = {ref.name for ref in settings.run_job_secret_env}
+    wanted = [EXTRA_ALLOWLIST_VAR, *sorted(names)]
+    return tuple(
+        SecretEnvRef(name, settings.run_job_secret_name, name)
+        for name in wanted
+        if name not in existing and name != RUN_REQUEST_ENV
+    )
+
+
 def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Job manifest for one run orchestrator (ADR 0075 stage 3): a plain dict, no client types.
 
@@ -290,7 +321,9 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     sandbox selection (:func:`~fabrikant.k8s.settings.run_job_env`, from ``host``, the server's own
     environment by default) and the configured plain environment variables, so the orchestrator can
     start executions of its own. Configured secret environment variables are included only as
-    ``secretKeyRef`` references, never as values; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
+    ``secretKeyRef`` references, never as values — including the variables named by
+    ``FABRIKANT_AGENT_ENV_EXTRA`` when :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_secret_name`
+    names the Secret that carries them; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
     mounts the database CA certificate read-only, and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_volume`
     mounts the shared data PersistentVolumeClaim.
 
@@ -309,7 +342,7 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     env.extend({"name": item.name, "value": _env_value(item.value)} for item in settings.run_job_env)
     env.extend(
         {"name": ref.name, "valueFrom": {"secretKeyRef": {"name": ref.secret, "key": ref.key}}}
-        for ref in settings.run_job_secret_env
+        for ref in (*settings.run_job_secret_env, *_agent_extra_refs(settings, host))
     )
     container: dict[str, Any] = {
         "name": RUN_JOB_CONTAINER,

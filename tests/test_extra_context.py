@@ -134,7 +134,7 @@ TEMPLATES = Path(__file__).resolve().parent.parent / "src" / "fabrikant" / "temp
 
 def test_loop_templates_pass_context_params_to_llm_steps():
     """develop/review-pr pass `builder_context`/`review_context` through to the LLM steps; review-pr
-    loads linked issue + quality report (untrusted, ADR 0071 §2), develop stays empty."""
+    loads linked issue (untrusted) + trusted current-head quality report (ADR 0071 §2), develop stays empty."""
     agents = {"name": "agents_md", "file": "AGENTS.md", "trusted": True}
     develop = {"repo": "o/r", "prompt_file": "p.md", "lint_cmd": "l", "test_cmd": "t"}
     develop |= {"builder_model": "b", "reviewer_model": "r"}
@@ -150,13 +150,17 @@ def test_loop_templates_pass_context_params_to_llm_steps():
     assert steps["d0"]["changes"][xc.KEY] == []
     review_context = steps["r"]["review"][xc.KEY]
     assert [e["name"] for e in review_context] == ["linked_issues", "quality_report", "adr_index"]
-    assert all("trusted" not in e for e in review_context)  # untrusted (ADR 0071 s.2)
     by_name = {e["name"]: e for e in review_context}
+    assert "trusted" not in by_name["linked_issues"]  # untrusted (ADR 0071 s.2)
+    assert by_name["quality_report"].get("trusted") is True  # verified author + head sha
+    assert by_name["quality_report"].get("timeout") == 360  # above --wait 300 so the fetch prints its result
     assert by_name["adr_index"] == {"name": "adr_index", "file": "docs/adr/README.md"}
     for name in ("linked_issues", "quality_report"):
         entry = by_name[name]
         assert set(entry) & set(xc.SOURCE_KINDS) == {"cmd"}
-        assert "pr-status.py" in entry["cmd"] and "{pr_number}" in entry["cmd"] and "{repo}" in entry["cmd"]
+        assert "{pr_number}" in entry["cmd"] and "{repo}" in entry["cmd"]
+    assert "pr-status.py" in by_name["linked_issues"]["cmd"]
+    assert "sonar-pr-fetch.py" in by_name["quality_report"]["cmd"]
 
 
 # ---------------------------------------------------------------- Sources + trust

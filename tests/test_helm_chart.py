@@ -581,6 +581,9 @@ def test_run_job_secret_keys_carry_the_existing_secret_keys(needs_helm):
         {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"},
         {"name": "FABRIKANT_SECRET_KEY", "secret": "ops-secrets", "key": "FABRIKANT_SECRET_KEY"},
     ]
+    # The dispatcher names the secret so its run Job pods forward FABRIKANT_AGENT_ENV_EXTRA
+    # names as secretKeyRefs without an operator-maintained key list.
+    assert _env_of(container)["FABRIKANT_K8S_RUN_JOB_SECRET_NAME"] == "ops-secrets"
     # The server keeps the full secret via envFrom; the run Job pods only the listed keys.
     _, server_container, _ = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
     assert server_container["envFrom"] == [{"secretRef": {"name": "ops-secrets"}}]

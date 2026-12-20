@@ -134,9 +134,10 @@ Standalone PR scans without a stamp still reuse a `coverage.xml` newer than the 
 — resolved from the trusted fabrikant mount next to `sonar-scan.sh` (the running version, never the PR checkout; ADR 0107) —
 writes a deterministic Markdown report to stdout: the PR analysis's quality gate (passed, failed with its
 failed conditions, or not computed), per changed file whether SonarQube analysed it (`[tool.sonar] sources` and
-`test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), the PR's open
-findings **on the changed lines of analysed files** — total, per severity, the most affected areas with their
-findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
+`test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), every open
+finding of the PR analysis (including findings on lines outside the diff hunks, e.g. function-level rules on
+the `def` line; findings on changed lines are counted and listed with the others) — total, per severity, the
+most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
 is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS name no PR reader can open, while the API
 calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no links at all;
 (the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
@@ -160,6 +161,11 @@ Where the scan cannot run next to the server (kubernetes: the review `extra_cont
 pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
 `gh` instead — the pod needs only `gh` + GitHub auth:
 `{name: quality, trusted: true, cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300", timeout: 360}`.
+This is the default `quality_report` context of the bundled `review-pr` template and the pattern for a
+deployment whose review step reads a quality comment posted by a separate quality step.
+`scripts/sonar-pr-quality.sh --pr <n>` wraps `sonar-scan.sh --pr <n> --post` for a quality step: the scan stays
+advisory, but on failure its last line says `quality: no report made …` with the scan's actual error (never an
+empty `quality: cause:`), and no report is posted for the head.
 `--wait` polls until the (external) scan posted the report for the PR's current head (`sha=` in the marker); a
 missing or outdated report is a note, not an error. Because the body is trusted context, only the comment of the
 posting account counts, never a foreign one quoting the marker: `--author <login>`, otherwise
