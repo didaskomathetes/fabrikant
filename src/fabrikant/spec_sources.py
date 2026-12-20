@@ -249,7 +249,7 @@ def _is_packaged_shim(local: Path, rel: str) -> bool:
     try:
         source = local.read_text(encoding="utf-8")
         tree = ast.parse(source)
-    except (OSError, UnicodeDecodeError, SyntaxError):
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
         return False
     if _SHIM_MARKER not in (ast.get_docstring(tree) or ""):
         return False
