@@ -4,7 +4,8 @@ The fabrikant chart installed by the CI ``kubernetes`` job (``scripts/kind-clust
 and dispatcher in the release namespace with the Kubernetes sandbox runtime on; the dispatcher starts the run
 as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
 sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
-server's HTTP API and must end as a terminal ``pass`` run record while its run Job exists in the cluster.
+server's HTTP API: a normal run must end as a terminal ``pass`` run record while its run Job exists in the
+cluster, and deleting a running run's Job must book its run record as ``interrupted``.
 """
 
 from __future__ import annotations
@@ -16,19 +17,24 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 from conftest import K8S_CONTEXT_ENV, K8S_IMAGE_ENV, K8S_NAMESPACE_ENV, K8S_REQUIRED_ENV
 
 from fabrikant.k8s import manifests
 from fabrikant.k8s.request import run_label
-from fabrikant.runmodel import TERMINAL_RUN_STATUSES
+from fabrikant.runmodel import TERMINAL_RUN_STATUSES, FailureKind
 
 APP_NAMESPACE_ENV = "FABRIKANT_TEST_K8S_APP_NAMESPACE"
 APP_RELEASE_ENV = "FABRIKANT_TEST_K8S_APP_RELEASE"
 APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
 PROJECT = "develop-job"
+KILL_PROJECT = "develop-kill"
 ANSWER = "answer = 42"
+# Keeps the killed run in its last step long enough to delete the Job while the run record is still running.
+KILL_SLEEP_SECONDS = 120
 TERMINAL = {status.value for status in TERMINAL_RUN_STATUSES}
 SERVER_PORT = 8321
 DATA_MOUNT_PATH = "/data"
@@ -82,10 +88,12 @@ def _http(url: str, method: str = "GET", body: dict | None = None, token: str = 
         return e.code, json.loads(raw) if raw else {}
 
 
-def _project_script() -> str:
+def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
+    sleep = hold_seconds or 2
+    test_cmd = f'test "$(cat app.py)" = "{ANSWER}" && sleep {sleep} && echo test-ok'
     spec = {
-        "name": PROJECT,
-        "root": f"{DATA_MOUNT_PATH}/repos/{PROJECT}",
+        "name": name,
+        "root": f"{DATA_MOUNT_PATH}/repos/{name}",
         "repo": {"branch": "main"},
         "loops": {
             "develop": {
@@ -108,7 +116,7 @@ def _project_script() -> str:
                     {
                         "name": "test",
                         "type": "shell",
-                        "cmd": f'test "$(cat app.py)" = "{ANSWER}" && sleep 2 && echo test-ok',
+                        "cmd": test_cmd,
                         "sandboxed": True,
                         "timeout": 300,
                     },
@@ -117,16 +125,16 @@ def _project_script() -> str:
         },
     }
     return f"""set -eu
-rm -rf {DATA_MOUNT_PATH}/repos/{PROJECT} {DATA_MOUNT_PATH}/repos/{PROJECT}-origin.git {DATA_MOUNT_PATH}/projects/{PROJECT}.fabrikant.yaml
+rm -rf {DATA_MOUNT_PATH}/repos/{name} {DATA_MOUNT_PATH}/repos/{name}-origin.git {DATA_MOUNT_PATH}/projects/{name}.fabrikant.yaml
 mkdir -p {DATA_MOUNT_PATH}/projects {DATA_MOUNT_PATH}/repos
-git init -q --bare -b main {DATA_MOUNT_PATH}/repos/{PROJECT}-origin.git
-mkdir -p {DATA_MOUNT_PATH}/repos/{PROJECT}
-cd {DATA_MOUNT_PATH}/repos/{PROJECT}
+git init -q --bare -b main {DATA_MOUNT_PATH}/repos/{name}-origin.git
+mkdir -p {DATA_MOUNT_PATH}/repos/{name}
+cd {DATA_MOUNT_PATH}/repos/{name}
 git init -q -b main
 git config user.name t
 git config user.email t@t
 git config commit.gpgsign false
-git remote add origin {DATA_MOUNT_PATH}/repos/{PROJECT}-origin.git
+git remote add origin {DATA_MOUNT_PATH}/repos/{name}-origin.git
 cat > README.md <<'EOF'
 readme
 EOF
@@ -136,7 +144,7 @@ EOF
 cat > {DATA_MOUNT_PATH}/projects/builder.md <<'EOF'
 You are the developer. Make the answer right.
 EOF
-cat > {DATA_MOUNT_PATH}/projects/{PROJECT}.fabrikant.yaml <<'EOF'
+cat > {DATA_MOUNT_PATH}/projects/{name}.fabrikant.yaml <<'EOF'
 {json.dumps(spec)}
 EOF
 git add -A
@@ -166,44 +174,8 @@ def _clear_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(K8S_IMAGE_ENV, "fabrikant-sandbox-stub:ci")
 
 
-def test_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
-    _clear_app_env(monkeypatch)
-    with pytest.raises(pytest.skip.Exception):
-        test_develop_run_passes_as_a_run_job()
-
-
-def test_run_job_scenario_fails_when_required_but_not_configured(monkeypatch: pytest.MonkeyPatch):
-    _clear_app_env(monkeypatch)
-    monkeypatch.setenv(K8S_REQUIRED_ENV, "1")
-    with pytest.raises(pytest.fail.Exception, match="not configured"):
-        test_develop_run_passes_as_a_run_job()
-
-
-def test_run_job_scenario_refuses_the_step_namespace_as_run_namespace(monkeypatch: pytest.MonkeyPatch):
-    _clear_app_env(monkeypatch)
-    monkeypatch.setenv(APP_NAMESPACE_ENV, "fabrikant-test")
-    monkeypatch.setenv(APP_RELEASE_ENV, "fabrikant")
-    monkeypatch.setenv(APP_TOKEN_ENV, "e2e-token")
-    with pytest.raises(AssertionError, match="must sit outside the step namespace"):
-        test_develop_run_passes_as_a_run_job()
-
-
-def _job_names(namespace: str, run_id: str) -> list[str]:
-    result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
-    if result.returncode != 0:
-        return []
-    objects = json.loads(result.stdout or "{}").get("items", [])
-    wanted = run_label(run_id)
-    return [
-        str(job["metadata"]["name"])
-        for job in objects
-        if (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_RUN_ID) == wanted
-        and (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_COMPONENT) == manifests.RUN_JOB_COMPONENT
-    ]
-
-
-@pytest.mark.k8s
-def test_develop_run_passes_as_a_run_job():
+def _app_target() -> tuple[str, str, str, str]:
+    """The configured server target (namespace, release, token, fullname), or skip/fail when unconfigured."""
     namespace = os.environ.get(APP_NAMESPACE_ENV, "").strip()
     release = os.environ.get(APP_RELEASE_ENV, "").strip()
     token = os.environ.get(APP_TOKEN_ENV, "").strip()
@@ -219,20 +191,27 @@ def test_develop_run_passes_as_a_run_job():
             pytest.fail(message)
         pytest.skip(message)
     assert namespace and release and token  # narrowed above
-
-    fullname = _fullname(release)
     step_namespace = os.environ.get(K8S_NAMESPACE_ENV, "").strip()
     assert step_namespace and step_namespace != namespace, (
         f"the server and run Jobs ({namespace}) must sit outside the step namespace ({step_namespace})"
     )
+    fullname = _fullname(release)
     deployments = _kubectl("get", "deployments", "-o", "name", namespace=namespace).stdout.split()
     assert f"deployment.apps/{fullname}" in deployments, f"server Deployment missing: {deployments}"
     assert f"deployment.apps/{fullname}-dispatcher" in deployments, f"dispatcher Deployment missing: {deployments}"
+    return namespace, release, token, fullname
+
+
+def _start_project(namespace: str, fullname: str, script: str) -> None:
     setup = _kubectl(
-        "exec", "-i", f"deploy/{fullname}", "--", "sh", "-eu", "-s", namespace=namespace, input_text=_project_script()
+        "exec", "-i", f"deploy/{fullname}", "--", "sh", "-eu", "-s", namespace=namespace, input_text=script
     )
     assert setup.returncode == 0, setup.stderr
 
+
+@contextmanager
+def _server_forward(namespace: str, fullname: str) -> Iterator[str]:
+    """Port-forward the server Service and yield its base URL once /api/health answers."""
     port = _free_port()
     cmd = ["kubectl"]
     context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
@@ -255,10 +234,76 @@ def test_develop_run_passes_as_a_run_job():
             time.sleep(HEALTH_POLL_INTERVAL_SECONDS)
         else:
             pytest.fail("manager API did not become reachable through port-forward")
+        yield base
+    finally:
+        forward.terminate()
+        try:
+            forward.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            forward.kill()
+            forward.wait(timeout=5)
 
-        status, started = _http(f"{base}/api/runs", "POST", {"project": PROJECT, "loop": "develop"}, token=token)
-        assert status in (200, 202), started
-        run_id = str(started["run_id"])
+
+def _start_run(base: str, token: str, project: str) -> str:
+    status, started = _http(f"{base}/api/runs", "POST", {"project": project, "loop": "develop"}, token=token)
+    assert status in (200, 202), started
+    return str(started["run_id"])
+
+
+def _read_record(base: str, token: str, project: str, run_id: str) -> dict:
+    status, record = _http(f"{base}/api/run/{run_id}?project={project}", token=token)
+    assert status == 200, record
+    return record
+
+
+def test_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    with pytest.raises(pytest.skip.Exception):
+        test_develop_run_passes_as_a_run_job()
+
+
+def test_run_job_scenario_fails_when_required_but_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    monkeypatch.setenv(K8S_REQUIRED_ENV, "1")
+    with pytest.raises(pytest.fail.Exception, match="not configured"):
+        test_develop_run_passes_as_a_run_job()
+
+
+def test_run_job_scenario_refuses_the_step_namespace_as_run_namespace(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    monkeypatch.setenv(APP_NAMESPACE_ENV, "fabrikant-test")
+    monkeypatch.setenv(APP_RELEASE_ENV, "fabrikant")
+    monkeypatch.setenv(APP_TOKEN_ENV, "e2e-token")
+    with pytest.raises(AssertionError, match="must sit outside the step namespace"):
+        test_develop_run_passes_as_a_run_job()
+
+
+def test_kill_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    with pytest.raises(pytest.skip.Exception):
+        test_deleting_the_run_job_books_the_run_interrupted()
+
+
+def _job_names(namespace: str, run_id: str) -> list[str]:
+    result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
+    if result.returncode != 0:
+        return []
+    objects = json.loads(result.stdout or "{}").get("items", [])
+    wanted = run_label(run_id)
+    return [
+        str(job["metadata"]["name"])
+        for job in objects
+        if (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_RUN_ID) == wanted
+        and (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_COMPONENT) == manifests.RUN_JOB_COMPONENT
+    ]
+
+
+@pytest.mark.k8s
+def test_develop_run_passes_as_a_run_job():
+    namespace, _, token, fullname = _app_target()
+    _start_project(namespace, fullname, _project_script())
+    with _server_forward(namespace, fullname) as base:
+        run_id = _start_run(base, token, PROJECT)
 
         seen_jobs: set[str] = set()
         seen_while_running: set[str] = set()
@@ -266,8 +311,7 @@ def test_develop_run_passes_as_a_run_job():
         record: dict = {}
         deadline = time.monotonic() + RUN_DEADLINE_SECONDS
         while time.monotonic() < deadline:
-            status, record = _http(f"{base}/api/run/{run_id}?project={PROJECT}", token=token)
-            assert status == 200, record
+            record = _read_record(base, token, PROJECT, run_id)
             run_status = str(record.get("status") or "")
             jobs = set(_job_names(namespace, run_id))
             if jobs:
@@ -286,10 +330,42 @@ def test_develop_run_passes_as_a_run_job():
         assert seen_while_running, f"the run Job of {run_id} was not observed while the run was running"
         assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}
         assert all(s.get("status") in {"pass", "skipped"} for s in record.get("steps", [])), record
-    finally:
-        forward.terminate()
-        try:
-            forward.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            forward.kill()
-            forward.wait(timeout=5)
+
+
+@pytest.mark.k8s
+def test_deleting_the_run_job_books_the_run_interrupted():
+    """Killing a running run's Job makes the launcher book its still-running run record as interrupted."""
+    namespace, _, token, fullname = _app_target()
+    _start_project(namespace, fullname, _project_script(KILL_PROJECT, hold_seconds=KILL_SLEEP_SECONDS))
+    with _server_forward(namespace, fullname) as base:
+        run_id = _start_run(base, token, KILL_PROJECT)
+
+        record: dict = {}
+        deleted_job = ""
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            record = _read_record(base, token, KILL_PROJECT, run_id)
+            run_status = str(record.get("status") or "")
+            jobs = _job_names(namespace, run_id)
+            if run_status == "running" and jobs:
+                deleted_job = jobs[0]
+                _kubectl("delete", "job", deleted_job, namespace=namespace)
+                break
+            if run_status in TERMINAL:
+                pytest.fail(f"run {run_id} ended before its run Job could be deleted: {record}")
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(f"run {run_id} was not observed running with a run Job: {record}")
+        assert deleted_job, f"the run Job of {run_id} was not deleted"
+
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            record = _read_record(base, token, KILL_PROJECT, run_id)
+            if str(record.get("status") or "") in TERMINAL:
+                break
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(f"run {run_id} did not reach a terminal status after deleting Job {deleted_job}: {record}")
+
+        assert record.get("status") == "error", record
+        assert record.get("failure_kind") == FailureKind.INTERRUPTED.value, record
