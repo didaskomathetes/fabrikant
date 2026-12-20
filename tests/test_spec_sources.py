@@ -598,6 +598,34 @@ def test_script_drift_warnings_report_differing_packaged_copy(tmp_path, monkeypa
     assert any("scripts/sub/helper.py" in w for w in warnings)
 
 
+def test_script_drift_warnings_ignore_compatibility_shim_for_packaged_copy(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"pr-status.py": "canonical\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    scripts = spec.parent / "scripts"
+    scripts.mkdir(parents=True)
+    shim = Path(__file__).resolve().parent.parent / "scripts" / "pr-status.py"
+    (scripts / "pr-status.py").write_text(shim.read_text())
+    assert (scripts / "pr-status.py").read_bytes() != (packaged / "pr-status.py").read_bytes()
+    assert spec_sources.script_drift_warnings(spec) == []
+
+
+def test_script_drift_warnings_report_stale_copy_that_is_neither_shim_nor_packaged(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"pr-status.py": "canonical\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    scripts = spec.parent / "scripts"
+    scripts.mkdir(parents=True)
+    # A stale copy that has the shim marker but points at a different packaged helper is real drift.
+    (scripts / "pr-status.py").write_text(
+        '"""Compatibility shim: the helper lives in the package."""\n'
+        'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / "other.py"\n'
+        'runpy.run_path(str(PACKAGED_SCRIPT), run_name="__main__")\n'
+    )
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 1
+    assert str(scripts / "pr-status.py") in warnings[0]
+    assert str(packaged / "pr-status.py") in warnings[0]
+
+
 def test_script_drift_warnings_absent_when_no_scripts_or_unreadable_diff(tmp_path, monkeypatch):
     _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
     spec = tmp_path / "proj" / "x.fabrikant.yaml"
