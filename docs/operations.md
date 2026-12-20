@@ -65,7 +65,9 @@ Scripts a deployment adds under its own names (not shipped with fabrikant) keep 
 directory and are never overwritten. A same-named local copy of a shipped script is left on disk but no longer
 runs; when its content differs from the packaged copy, `fabrikant validate` and server spec loading report a
 drift warning naming both files. Delete the stale copy to silence it (or update it if the deployment keeps its
-own copy in source control). `$PWD/scripts/...` still runs the project worktree's own copy deliberately.
+own copy in source control). A local copy that is the repository's compatibility shim (the thin wrapper that
+locates and runs the packaged canonical helper) is treated as up to date, so syncing the repository's `scripts/`
+directory does not warn permanently. `$PWD/scripts/...` still runs the project worktree's own copy deliberately.
 
 ## Kubernetes
 

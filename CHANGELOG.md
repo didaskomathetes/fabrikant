@@ -54,6 +54,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Compatibility shims for packaged helpers no longer produce a permanent script-drift warning in
+  `fabrikant validate` (ADR 0107, #824).
 - Run Job pods take over the server's sandbox limits (`FABRIKANT_SANDBOX_MEMORY`, `_CPUS`, `_PIDS_LIMIT`, `_USER`,
   `_WORK_SIZE`, `_TMP_SIZE`): their execution pods no longer fall back to the defaults, where a 1g `/tmp` got
   test steps evicted mid-run (#828).

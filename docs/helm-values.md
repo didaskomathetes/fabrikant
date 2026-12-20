@@ -34,7 +34,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `service` | object |  | — | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
-| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. Spec directories under it may keep deployment-owned helper scripts; a same-named copy of a shipped helper is superseded by the image's packaged copy and reported as drift by `fabrikant validate` when it differs (ADR 0107). |
+| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. Spec directories under it may keep deployment-owned helper scripts; a same-named copy of a shipped helper is superseded by the image's packaged copy and reported as drift by `fabrikant validate` when it differs; the repository compatibility shim that only runs the packaged copy is treated as up to date (ADR 0107). |
 | `tmp` | object |  | — | Writable /tmp; the root filesystem is read-only. |
 | `resources` | object |  | — | Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps): size the limits for your loops, not just for the server. |
 | `resources.requests` | object |  | — | — |
