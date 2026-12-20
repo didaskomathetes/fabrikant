@@ -19,7 +19,7 @@ the raw provider payload in :attr:`raw` for the rare field that has no common na
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -646,9 +646,14 @@ def push_permissions_context(*, workflows: bool) -> Iterator[None]:
         _PUSH_WORKFLOWS.reset(token)
 
 
-def push_needs_workflows(paths: Any) -> bool:
+def push_needs_workflows(paths: Iterable[str]) -> bool:
     """Whether any changed path lies under ``.github/workflows/``."""
-    return any(str(p).startswith(".github/workflows/") for p in paths)
+    return any(p.startswith(".github/workflows/") for p in paths)
+
+
+def current_push_workflows() -> bool | None:
+    """The workflow flag set by :func:`push_permissions_context` in this context, or ``None`` outside it."""
+    return _PUSH_WORKFLOWS.get()
 
 
 class SignedPush(ABC):
