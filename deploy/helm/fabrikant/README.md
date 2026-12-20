@@ -9,6 +9,23 @@ Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a per
 > `sandbox.kubernetes.enabled` (below), agents and `sandboxed: true` shell steps run in isolated pods; other shell
 > steps and checks still run in the server pod (stage 1 of the Kubernetes execution ADR (0075)).
 
+## Memory budget and concurrent runs
+
+The default server container has a **2 Gi memory limit** (`resources.limits.memory`, request 256 Mi). Budget
+it for **at most 3 concurrent runs** (the advised concurrency): heavy `develop`/reply runs with agent steps
+dominate the server process's memory (run logs, session-log events, orchestration; without the Kubernetes
+sandbox runtime, agent and shell steps execute inside this pod too). Shell-only scans are lighter but not
+free — each concurrent run still adds its worker, run log and events to the same process.
+
+Observed failure (#788): 7 concurrent runs (3 heavy develop/reply runs + 4 shell-only report scans started
+seconds earlier) exceeded the 2 Gi limit; the container was OOMKilled (exit 137) within ~15 s and every
+in-flight run was reaped as `error`/`interrupted` on restart. Keep concurrent runs at or below 3 on the 2 Gi
+profile. For more, raise `resources.limits.memory` (and the request) or move execution to the Kubernetes
+sandbox runtime with the dispatcher (see above), so agents run in their own pods.
+
+Interrupted runs keep their last completed step in the run record's error; the re-feed workflow is in
+[docs/runs.md](../../../docs/runs.md#interrupted-runs-and-re-feeding).
+
 ## What you get
 
 - One replica with the `Recreate` strategy: fabrikant is a single process per installation. An upgrade or restart

@@ -11,7 +11,9 @@ session log (`GET /api/run/<id>/events`) showing each step's status, duration an
 events (prompt / tool call / message) as drill-down items and the run's artifacts listed at the end.
 
 **Single node:** on start, `fabrikant serve` sets every `running` record to `error` (restart recovery,
-`needs_approval` stays). Two server processes sharing a `runs/` directory are therefore not supported.
+`needs_approval` stays; the error names the reason and the last completed/in-flight step, see
+[Interrupted runs](#interrupted-runs-and-re-feeding)). Two server processes sharing a `runs/` directory are
+therefore not supported.
 
 Agent steps write their **conversation** to the log: the prompt (input, truncated), the assistant texts and tool
 calls (live, per completed message) as well as the final text (output). This makes it traceable after a run what
@@ -237,6 +239,27 @@ runs become `canceled` directly; a paused run's pending decision request is mark
 after `update-branch` moved the head — stops the wait at once. The step never calls the merge (or enqueue) API after
 the request is recorded: cancel wins over a pending merge. A merge that already completed before the request is not
 undone (cancel is not a revert); the run still ends `canceled` when the orchestrator sees the request.
+
+## Interrupted runs and re-feeding
+
+When a server process dies (restart, OOM kill) or the watchdog reaps a run (expired run lease or
+`FABRIKANT_STALE_HOURS`), the run ends `error` with `failure_kind: interrupted` — never a normal failure —
+and its record says why (restart, expired lease, stale) plus its step progress from the session log: the
+last completed step and, if the process died mid-step, the step in flight (e.g. `aborted: fabrikant serve
+restarted — last completed step: develop; interrupted during step: test`). Runs paused at a gate
+(`needs_approval`) are untouched.
+
+- **Where to look:** the server log warns `orphaned run <id> → error (restart)` at start; the UI history
+  lists the run with the `interrupted` failure-class badge (filter `failure_kind: interrupted`);
+  `fabrikant runs show <run_id>` shows the record, steps and session log, and `fabrikant runs export <run_id>`
+  dumps record + session log as JSON; the raw log is `runs/<project>/<id>.log`.
+- **Re-feed:** with a retry policy that includes `interrupted` (`retry.on`, ADR 0036) the chain retries
+  automatically after its backoff (or use **retry now** in the UI's Shelved list). Otherwise start a fresh
+  run of the same project and loop with the same trigger variables (`fabrikant run <project> <loop> --var
+  issue_number=… --var issue_title=…`, or the UI/API), or `fabrikant replay <run-id>` to replay the finished
+  run with its pinned inputs (steps run for real; side effects repeat). Interrupted runs do not resume
+  mid-step automatically — the last completed step in the error tells an operator where to pick up, and the
+  preceding step outputs in the session log (`fabrikant runs show`) provide its context.
 
 ## Failure classes (ADR 0035)
 

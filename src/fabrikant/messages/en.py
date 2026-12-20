@@ -976,6 +976,8 @@ MESSAGES: dict[str, str] = {
     "runs.restart_error": "aborted: fabrikant serve restarted",
     "runs.orphaned_error": "orphaned: run lease expired (owner process gone) — Dead-Man's-Switch",
     "runs.stale_error": "stale: >{hours}h in 'running' — Dead-Man's-Switch",
+    "runs.interrupted_last_completed": "last completed step: {step}",
+    "runs.interrupted_during": "interrupted during step: {step}",
     "extra_context.trusted_header": "\n\n## Additional context\n",
     "notify.needs_human": "⚠ environment — needs a human",
     "human_gate.llm_prompt": 'Decide whether the following PR change is CRITICAL and requires human approval. Critical = yes if: an ADR/architecture decision is changed or becomes obsolete, a large refactoring/architecture change is present, data loss is possible, GDPR/privacy is affected, security is relevant (secrets, crypto, auth), or the change breaks other subsystems unpredictably. Otherwise no.\nAnswer ONLY with JSON: {"gate_critical": true|false, "gate_reason": "<one sentence>"}\n\nChanged files:\n{files}\n\nDiff (truncated):\n---\n{diff}\n---\n',

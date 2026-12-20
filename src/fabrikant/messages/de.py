@@ -976,6 +976,8 @@ MESSAGES: dict[str, str] = {
     "runs.restart_error": "abgebrochen: fabrikant serve neu gestartet",
     "runs.orphaned_error": "verwaist: Run-Lease abgelaufen (Besitzerprozess beendet) — Dead-Man's-Switch",
     "runs.stale_error": "veraltet: >{hours}h in 'running' — Dead-Man's-Switch",
+    "runs.interrupted_last_completed": "zuletzt abgeschlossener Schritt: {step}",
+    "runs.interrupted_during": "unterbrochen in Schritt: {step}",
     "extra_context.trusted_header": "\n\n## Zusätzlicher Kontext\n",
     "notify.needs_human": "⚠ environment — braucht einen Menschen",
     "human_gate.llm_prompt": 'Entscheide, ob die folgende PR-Änderung KRITISCH ist und eine menschliche Freigabe erfordert. Kritisch = ja, wenn: eine ADR-/Architektur-Entscheidung geändert oder obsolet wird, ein großes Refactoring/Architektur-Change vorliegt, Datenverlust möglich ist, GDPR/Datenschutz betroffen ist, Sicherheitsrelevanz (Secrets, Krypto, Auth) besteht, oder die Änderung andere Subsysteme unvorhersehbar bricht. Ansonsten nein.\nAntworte NUR mit JSON: {"gate_critical": true|false, "gate_reason": "<ein Satz>"}\n\nGeänderte Dateien:\n{files}\n\nDiff (gekürzt):\n---\n{diff}\n---\n',

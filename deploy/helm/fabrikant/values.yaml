@@ -221,7 +221,9 @@ runAsUser: 10001
 runAsGroup: 10001
 
 # Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps):
-# size the limits for your loops, not just for the server.
+# size the limits for your loops, not just for the server. The 2Gi default is budgeted for at most 3 concurrent
+# runs (see README.md, "Memory budget and concurrent runs"): 7 concurrent runs (3 heavy develop/reply + 4
+# shell-only scans) OOMKilled the server container (#788). Raise the limit when you need more concurrency.
 resources:
   requests:
     cpu: 100m
