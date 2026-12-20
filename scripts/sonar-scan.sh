@@ -615,8 +615,25 @@ if [ -n "$CLI_PR" ]; then
   fi
   [ -n "$JS_COVERAGE_PRODUCED" ] && REPORT_ARGS+=(--javascript-coverage)
   [ -n "$LINT_CMD" ] || REPORT_ARGS+=(--no-lint)
-  uv run python scripts/sonar-pr-report.py --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" \
-    --lint-dir "$LINT_DIR" ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"} $POST
+  # The renderer comes from the trusted mount (the running fabrikant version, next to this driver),
+  # never from the PR checkout: a lagging branch must not supply a stale/incompatible script
+  # (ADR 0107). The branch decides the analysed code, not the report renderer.
+  REPORT_SCRIPT="$FABRIKANT_DIR/scripts/sonar-pr-report.py"
+  rc=0
+  uv run python "$REPORT_SCRIPT" --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" \
+    --lint-dir "$LINT_DIR" ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"} $POST || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "ERROR: PR report rendering/posting failed (exit $rc) — NO report was posted for PR #$CLI_PR"
+    if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then
+      exit "$rc"
+    fi
+    exit "$EX_CONFIG"
+  fi
+  if [ -n "$POST" ]; then
+    log "PR report posted for PR #$CLI_PR"
+  else
+    log "PR report generated for PR #$CLI_PR"
+  fi
   exit 0
 fi
 
@@ -656,7 +673,15 @@ if [ -n "$REPORT_FILE" ]; then
     report_args+=(--comment "$COMMENT_FILE" --link-base "${SONAR_LINK_BASE:?SONAR_LINK_BASE missing (needed for SONAR_COMMENT_FILE)}")
   fi
   [ -n "$JS_COVERAGE_PRODUCED" ] && report_args+=(--javascript-coverage)
-  python3 "$FABRIKANT_DIR/scripts/sonar_report.py" "${report_args[@]}"
+  rc=0
+  python3 "$FABRIKANT_DIR/scripts/sonar_report.py" "${report_args[@]}" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "ERROR: report rendering failed (exit $rc) — NO report was written: $REPORT_FILE"
+    if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then
+      exit "$rc"
+    fi
+    exit "$EX_CONFIG"
+  fi
   rm -rf "$RAW_DIR"
   log "Report written: $REPORT_FILE${COMMENT_FILE:+ + comment $COMMENT_FILE}"
 fi
