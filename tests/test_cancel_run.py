@@ -398,6 +398,21 @@ def test_canceled_run_is_not_counted_as_failure_in_stats():
 
 
 # ---------------------------------------------------------------- focused coverage of cancel paths
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        ({"status": "pass"}, "terminal"),
+        ({"status": "canceled", "cancel_requested_at": "2026-12-17T00:00:00Z"}, "terminal"),
+        ({"status": "running", "cancel_requested_at": "2026-12-17T00:00:00Z"}, "requested"),
+        ({"status": "running"}, "open"),
+        ({"status": "queued"}, "open"),
+        (None, "open"),
+    ],
+)
+def test_cancel_state_classifies_record(record, expected):
+    assert cancellation._cancel_state(record) == expected
+
+
 def test_cancel_token_stop_and_store_error(monkeypatch):
     token = cancellation.CancelToken("p", "r1")
     token.stop()

@@ -25,7 +25,7 @@ from urllib3.exceptions import HTTPError as Urllib3Error
 from .. import cancellation, config, retry_chains, run_lease, spec_env
 from ..i18n import t
 from ..launcher.port import LauncherStatus, RunHandle, RunOutcome
-from ..runmodel import TERMINAL_RUN_STATUSES, FailureKind, RunStatus
+from ..runmodel import TERMINAL_RUN_STATUS_VALUES, FailureKind, RunStatus
 from ..runstore import STORE, RunStoreError
 from . import cluster, manifests
 from .settings import K8sSettings, run_job_env_names
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_TERMINAL = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 _WATCH_BACKOFF_S = 0.5  # initial pause after an empty watch or a failed read/watch
 _WATCH_BACKOFF_MAX_S = 30.0  # cap of the exponential backoff
 _CANCEL_RECORD_WAIT_S = cancellation.CANCEL_RECORD_WAIT_S
@@ -81,7 +80,7 @@ def _load_record(run_id: str, project: str | None = None) -> dict[str, Any] | No
 
 def _terminal_record(run_id: str, project: str) -> dict[str, Any] | None:
     record = _load_record(run_id, project)
-    if record is not None and str(record.get("status") or "") in _TERMINAL:
+    if record is not None and str(record.get("status") or "") in TERMINAL_RUN_STATUS_VALUES:
         return record
     return None
 
@@ -307,7 +306,7 @@ class K8sJobLauncher:
             # Another process may have booked it meanwhile; only a terminal record is a usable outcome.
             return _terminal_record(handle.run_id, handle.project)
         run_lease.forget(handle.project, handle.run_id)  # the dead owner's store lease row goes with the run
-        if str(record.get("status") or "") in _TERMINAL:
+        if str(record.get("status") or "") in TERMINAL_RUN_STATUS_VALUES:
             try:
                 retry_chains.record_run_end(handle.project, record)
             except (RunStoreError, OSError, ValueError) as e:
@@ -330,7 +329,7 @@ class K8sJobLauncher:
                 current = self._running_record(handle.run_id, handle.project)
                 if current is not None:
                     record = self._book_unbooked(handle, current, job_name)
-                    if record is not None and str(record.get("status") or "") not in _TERMINAL:
+                    if record is not None and str(record.get("status") or "") not in TERMINAL_RUN_STATUS_VALUES:
                         record = None
             if record is not None:
                 outcome = _record_outcome(record)
@@ -407,8 +406,10 @@ class K8sJobLauncher:
             with self._active_guard:
                 entry = self._active.get(key)
         deadline = time.monotonic() + max(0.0, _CANCEL_RECORD_WAIT_S)
-        active = entry.finished if entry is not None else None
-        if not cancellation.ensure_cancel_requested(handle.project, handle.run_id, active=active, deadline=deadline):
+        finished = entry.finished if entry is not None else None
+        if not cancellation.ensure_cancel_requested(
+            handle.project, handle.run_id, finished=finished, deadline=deadline
+        ):
             return False
         if entry is not None:
             self._schedule_cancel_delete(handle, entry, key)

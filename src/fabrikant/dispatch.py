@@ -317,11 +317,15 @@ class Dispatcher:
                     continue
                 entry.cancel_sent = True
             try:
-                cancel(entry.handle)
+                sent = cancel(entry.handle)
             except Exception as e:  # noqa: BLE001 - one bad cancel must not stop the dispatcher
                 with self._lock:
                     entry.cancel_sent = False  # retry on the next tick
                 _log.warning("%s", t("dispatch.cancel_failed", run_id=run_id, error=e))
+            else:
+                if not sent:
+                    with self._lock:
+                        entry.cancel_sent = False  # retry on the next tick
 
     def run_once(self) -> int:
         """Claim and start every queued run that fits the slots; returns how many started."""
