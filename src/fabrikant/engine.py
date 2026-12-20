@@ -145,8 +145,10 @@ from .gitops import (
     _worktree_sync_check,
     cleanup_run_worktree,
     ensure_worktree,
+    lease_path,
     project_github,
     run_worktree_path,
+    wait_for_lease_release,
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
@@ -735,6 +737,32 @@ def _resume_point(steps: list[dict]) -> int:
     return next((i for i, s in enumerate(steps) if effective_status(s) != StepStatus.PASS), 0)
 
 
+class _PauseTransitionPending(Exception):
+    """A resume met an in-process pause transition still holding the worktree lease (#709)."""
+
+
+def _wait_for_pause_transition(rn: _Run, worktree_path: Path, *, resume: bool) -> None:
+    """Wait for an in-process pause transition to release ``worktree_path`` before a resume restores it (#709).
+
+    The pause writes ``needs_approval`` before releasing the branch and its worktree lease; a resume in the same
+    process must wait until that transition ended. The wait is bounded by ``config.WORKTREE_LEASE_TIMEOUT_S``.
+    On timeout the resume is deferred: emit a warning naming the run and raise :class:`_PauseTransitionPending`,
+    so the run returns to its gate with its worktree and pause artifacts kept for another try."""
+    if not resume:
+        return
+    timeout = config.WORKTREE_LEASE_TIMEOUT_S
+    if wait_for_lease_release(worktree_path, timeout=timeout):
+        return
+    message = _t(
+        "engine.worktree_lease_wait_timeout",
+        run_id=rn.run_id,
+        lease=lease_path(worktree_path),
+        timeout=f"{timeout:g}",
+    )
+    rn.emit(message, Level.WARNING)
+    raise _PauseTransitionPending(message)
+
+
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
     """Build the variable context (worktree, resume vars, env, trigger vars)."""
     spec = rn.spec
@@ -742,7 +770,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     if rn.worktree:
         if spec.get("repo"):
             # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
-            rn.lease = WorktreeLease(run_worktree_path(rn.project, rn.run_id))
+            worktree_path = run_worktree_path(rn.project, rn.run_id)
+            _wait_for_pause_transition(rn, worktree_path, resume=resume)
+            rn.lease = WorktreeLease(worktree_path)
             rn.lease.start()
         base = ensure_worktree(spec, rn.run_id)
         rn.base = base
@@ -1728,6 +1758,19 @@ def _run_loop(
             _finish_workdir(rn, paused=True)
             _wake_if_decided(rn, paused)
             return paused
+    except _PauseTransitionPending:
+        # The resume raced the pausing run's worktree lease past its timeout (#709). Return the run to its
+        # gate and keep the worktree and pause artifacts — the resume can be retried once the lease is free.
+        record["status"] = RunStatus.NEEDS_APPROVAL.value
+        try:
+            _persist(project_name, run_id, record)
+        except PreconditionError as e:
+            emit(_t("engine.run_record_not_written_run", e=e))
+            current = get_run(run_id, project_name) or record
+            log.finish(current["status"])
+            emit(f"■ {str(current['status']).upper()} — {loop_name}")
+            return current
+        return record
     except Exception as e:
         record["status"] = "error"
         record["error"] = str(e)

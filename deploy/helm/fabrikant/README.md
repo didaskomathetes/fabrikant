@@ -205,7 +205,9 @@ data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must la
 The run Job pods resolve the runs' LLM connections from the store, and the connection secrets are
 Fernet-encrypted with `FABRIKANT_SECRET_KEY` — without that key the runs cannot decrypt them. Host steps
 (merge, push) likewise resolve the GitHub tokens from the env file `FABRIKANT_ENV_FILE` names, and the
-reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`. List the keys of `existingSecret` the run Job pods
+reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`. The chart names `existingSecret` to the dispatcher, which forwards the variables named by
+`FABRIKANT_AGENT_ENV_EXTRA` (and the list itself) to the run Job pods as `secretKeyRef`s automatically.
+List further fixed keys of `existingSecret` the run Job pods
 should also carry in `dispatcher.runJobSecretKeys` (e.g. `["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE",
 "FABRIKANT_REVIEWER_LOGIN"]`); each becomes a pod `secretKeyRef` under its own name, never a Secret value or
 an RBAC Secret rule. The default is empty, so the run Job pods carry only the database URL. The keys must be

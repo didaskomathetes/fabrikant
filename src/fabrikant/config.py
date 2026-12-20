@@ -867,6 +867,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values)",
     ),
     EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_SECRET_NAME",
+        _X,
+        "Kubernetes run job: Secret whose keys back `FABRIKANT_AGENT_ENV_EXTRA` in the orchestrator pod "
+        "(forwarded as secret references)",
+    ),
+    EnvVar(
         "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
         _X,
         "Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`)",

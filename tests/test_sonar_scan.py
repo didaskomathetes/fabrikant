@@ -1385,3 +1385,101 @@ def test_standalone_pr_scan_still_reuses_coverage_newer_than_head(tmp_path, gree
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     assert "newer than HEAD" in p.stderr and "tests skipped" in p.stderr
     assert not (repo / "tests-ran").exists()
+
+
+# --- PR report renderer: trusted resolution + visible failure -------------------------------------------
+def _cli_pr_with_trusted_report(tmp_path: Path, report_rc: int = 0, extra_args: list[str] | None = None) -> dict:
+    """Trusted fabrikant mount (scan driver + sibling report script) and a PR checkout with a stale one."""
+    trusted = tmp_path / "fabrikant" / "scripts"
+    script = trusted / "sonar-scan.sh"
+    _copy_scan_script(script)
+    (trusted / "sonar-pr-report.py").write_text("# trusted renderer\n")
+    project = tmp_path / "pr-checkout"
+    (project / "scripts").mkdir(parents=True)
+    (project / "scripts" / "sonar-pr-report.py").write_text("raise SystemExit(99)\n")
+    args_file = tmp_path / "report-args"
+    uv = (
+        'case "$*" in '
+        f'*sonar-pr-report.py*) printf "%s\\n" "$*" > "$REPORT_ARGS_FILE"; exit {report_rc};; '
+        '*"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0;; '
+        "*) exit 0;; esac"
+    )
+    bindir = _bindir_with(
+        tmp_path,
+        gh=f"printf '449\\tfeat/z\\tmain\\t{PR_HEAD_SHA}\\n'",
+        git=f'case "$*" in *rev-parse*) echo {PR_HEAD_SHA};; *) exit 1;; esac',
+        uv=uv,
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            script=script,
+            args=extra_args if extra_args is not None else ["--pr", "449"],
+            extra_env={
+                "SONAR_PROJECT_DIR": str(project),
+                "SONAR_TEST_CMD": "true",
+                "SONAR_COVERAGE_PATHS": "",
+                "REPORT_ARGS_FILE": str(args_file),
+            },
+        )
+    return {
+        "proc": p,
+        "args": args_file.read_text() if args_file.is_file() else "",
+        "trusted": trusted,
+        "project": project,
+    }
+
+
+def test_cli_pr_report_uses_trusted_renderer_not_pr_checkout(tmp_path):
+    """A lagging branch cannot supply the report script: the trusted sibling renderer runs instead."""
+    run = _cli_pr_with_trusted_report(tmp_path, report_rc=0, extra_args=["--pr", "449", "--post"])
+    p = run["proc"]
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert str(run["trusted"] / "sonar-pr-report.py") in run["args"]
+    assert str(run["project"] / "scripts" / "sonar-pr-report.py") not in run["args"]
+    assert "PR report posted for PR #449" in p.stderr
+
+
+@pytest.mark.parametrize(("report_rc", "expected"), [(2, EX_CONFIG), (126, 126), (130, 130)])
+def test_cli_pr_report_failure_is_visible_and_not_a_pass(tmp_path, report_rc, expected):
+    """A failing renderer never ends as a plain pass; the message states NO report was posted."""
+    p = _cli_pr_with_trusted_report(tmp_path, report_rc=report_rc)["proc"]
+    assert p.returncode == expected, p.stdout + p.stderr
+    assert "NO report was posted" in p.stderr
+    assert "PR report generated" not in p.stderr and "PR report posted" not in p.stderr
+
+
+def test_main_report_render_failure_is_visible(tmp_path):
+    """Main-mode report rendering failure (step 6b) also names the missing report explicitly."""
+    script = tmp_path / "fabrikant" / "scripts" / "sonar-scan.sh"
+    _copy_scan_script(script)
+    (script.parent / "sonar_report.py").write_text("raise SystemExit(2)\n")
+    bindir = _bindir_with(
+        tmp_path,
+        scanner='echo "INFO: http://sonar/api/ce/task?id=abc-123"; exit 0',
+        git='case "$*" in *"rev-parse --show-prefix"*) echo "";; *) exit 0;; esac',
+    )
+    with _serve(_report_stub()) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            bindir=bindir,
+            script=script,
+            extra_env={
+                "SONAR_PROJECT_DIR": str(tmp_path),
+                "SONAR_TEST_CMD": "true",
+                "SONAR_COVERAGE_PATHS": "",
+                "SONAR_LINT_CMD": "",
+                "SONAR_SCANNER": "scanner",
+                "SONAR_REPORT_FILE": str(tmp_path / "report.json"),
+                "SONAR_PROJECT_KEY": "fabrikant",
+            },
+        )
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert "NO report was written" in p.stdout
+    assert "unexpected error" not in p.stdout
