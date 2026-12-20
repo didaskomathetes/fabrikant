@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from helpers import put_run
 
-from fabrikant import chat, engine
+from fabrikant import cancellation, chat, engine
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import service, step_run, store
@@ -335,7 +335,7 @@ def test_a_manual_gate_on_a_pr_reads_and_binds_the_head_when_it_opens(project, m
 
     assert rec["status"] == "needs_approval"
     subject = service.get(rec["approval"]["decision_request"]).subject
-    assert subject["head_sha"] == A and subject["approved_head_sha"] == A
+    assert subject["head_sha"] == A and "approved_head_sha" not in subject
     assert subject["pr"] == "https://github.com/o/r/pull/42"
     _respond(rec["approval"]["decision_request"], "approve")
     approved = get_run("m1", PROJECT)
@@ -396,3 +396,213 @@ def test_a_reused_approval_also_binds_the_approved_head(project):
     assert rec is not None
     assert rec["vars"]["pr_approved_head_sha"] == A
     assert rec["vars"]["pr_approved_head_number"] == "42"
+
+
+def test_gate_pr_number_prefers_the_gate_link_over_the_mutable_pr_number(project):
+    ctx = {"pr_number": "99", "pr_url": "https://github.com/o/r/pull/98"}
+    assert engine._gate_pr_number(ctx, "https://github.com/o/r/pull/42") == "42"
+    assert engine._gate_pr_number(ctx) == "98"
+    assert engine._gate_pr_number({"pr_number": "42"}) == "42"
+    assert engine._gate_pr_number({"pr_number": "x"}) == ""
+
+
+def test_a_mutable_pr_number_does_not_move_the_lookup_or_binding(project, monkeypatch):
+    class _Provider:
+        def get_pr(self, repo, number):
+            assert (repo, number) == ("o/r", 42)
+            return type("PR", (), {"head_sha": A})()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    url = "https://github.com/o/r/pull/42"
+    rec = run_loop(
+        PROJECT,
+        "pr_gated",
+        trigger="manual",
+        initial_vars={"pr_number": "99", "pr_url": url},
+        run_id="m-mismatch",
+    )
+    assert rec["status"] == "needs_approval"
+    _respond(rec["approval"]["decision_request"], "approve")
+    approved = get_run("m-mismatch", PROJECT)
+    assert approved is not None
+    assert approved["vars"]["pr_approved_head_sha"] == A
+    assert approved["vars"]["pr_approved_head_number"] == "42"
+
+
+def test_a_pr_url_on_a_spec_without_github_fails_closed(projects_dir, tmp_path, runs_dir):
+    root = tmp_path / "nogithub-root"
+    root.mkdir()
+    (projects_dir / "nogh.fabrikant.yaml").write_text(
+        f"""name: nogh
+root: {root}
+loops:
+  gated:
+    steps:
+      - name: signoff
+        type: shell
+        cmd: "echo signed"
+        approval: true
+"""
+    )
+    rec = run_loop(
+        "nogh",
+        "gated",
+        trigger="manual",
+        initial_vars={"pr_url": "https://github.com/o/r/pull/42"},
+        run_id="n1",
+    )
+    assert rec["status"] == "error" and rec["failure_kind"] == "transient"
+    assert "repository" in rec.get("error", "").lower()
+    assert _requests() == []
+
+
+def test_an_unparseable_pr_link_fails_closed(project, monkeypatch):
+    rec = run_loop(
+        PROJECT,
+        "pr_gated",
+        trigger="manual",
+        initial_vars={"pr_url": "https://github.com/o/r/issues/not-a-pr"},
+        run_id="m-unparsed",
+    )
+    assert rec["status"] == "error" and rec["failure_kind"] == "transient"
+    assert "PR number" in rec.get("error", "")
+    assert _requests() == []
+
+
+def test_a_gate_without_pr_fields_stays_unbound(project):
+    rec = run_loop(PROJECT, "issue_gated", trigger="on_issue:#7", initial_vars={"issue_number": "7"}, run_id="no-pr")
+    assert rec["status"] == "needs_approval"
+    assert "head_sha" not in service.get(rec["approval"]["decision_request"]).subject
+
+
+def test_a_cancel_during_the_head_lookup_is_not_a_transient_error(monkeypatch):
+    from types import SimpleNamespace
+
+    from fabrikant.approval import ApprovalRequest
+
+    class _Provider:
+        def get_pr(self, repo, number):
+            raise cancellation.RunCanceled()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    rn = SimpleNamespace(
+        spec={"github": "o/r"},
+        record={"loop": "pr_gated"},
+        ctx={"pr_number": "42"},
+        emit=lambda *a, **k: None,
+    )
+    approval = ApprovalRequest(reason="step", step="signoff", pr="https://github.com/o/r/pull/42")
+    with pytest.raises(cancellation.RunCanceled):
+        engine._resolve_gate_head(rn, approval)  # type: ignore[arg-type]
+
+
+def test_a_tier_gate_reads_and_binds_the_head_and_reuses_it(project, monkeypatch):
+    class _Provider:
+        def get_pr(self, repo, number):
+            assert (repo, number) == ("o/r", 42)
+            return type("PR", (), {"head_sha": A})()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    first = run_loop(
+        PROJECT,
+        "tiered",
+        trigger=f"on_pr:#42@{A}",
+        initial_vars={"pr_number": "42"},
+        run_id="tier-lookup",
+        chain_key="pr:o/r#42",
+    )
+    assert first["status"] == "needs_approval" and first["waiting_step"] == "tier-approval"
+    subject = service.get(first["approval"]["decision_request"]).subject
+    assert subject["head_sha"] == A
+    _respond(first["approval"]["decision_request"], "approve")
+    approved = get_run("tier-lookup", PROJECT)
+    assert approved is not None and approved["vars"]["pr_approved_head_sha"] == A
+    assert approved["vars"]["pr_approved_head_number"] == "42"
+
+    retry = run_loop(
+        PROJECT,
+        "tiered",
+        trigger=f"on_pr:#42@{A}",
+        initial_vars={"pr_number": "42"},
+        run_id="tier-lookup-retry",
+        attempt=1,
+        retry_of="tier-lookup",
+        chain_key="pr:o/r#42",
+    )
+    assert retry["status"] == "pass"
+    assert len(_requests()) == 1
+    rec = get_run("tier-lookup-retry", PROJECT)
+    assert rec is not None and rec["vars"]["pr_approved_head_sha"] == A
+
+
+def test_a_tier_gate_fails_closed_when_the_head_lookup_fails(project, monkeypatch):
+    class _Provider:
+        def get_pr(self, repo, number):
+            raise RuntimeError("host down")
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    rec = run_loop(PROJECT, "tiered", trigger="manual", initial_vars={"pr_number": "42"}, run_id="tier-fail")
+    assert rec["status"] == "error" and rec["failure_kind"] == "transient"
+    assert _requests() == []
+
+
+def _write_approval_when_spec(projects_dir, tmp_path):
+    root = tmp_path / "approval-when-root"
+    root.mkdir()
+    (projects_dir / "aw_pr.fabrikant.yaml").write_text(
+        f"""name: aw_pr
+root: {root}
+github: o/r
+loops:
+  s:
+    triggers: [{{type: on_pr, repo: o/r}}]
+    steps:
+      - name: gated
+        type: shell
+        cmd: "echo gated"
+        approval_when:
+          label: [close]
+"""
+    )
+
+
+def test_an_approval_when_gate_reads_and_binds_the_head(projects_dir, tmp_path, runs_dir, monkeypatch):
+    _write_approval_when_spec(projects_dir, tmp_path)
+
+    class _Provider:
+        def get_pr(self, repo, number):
+            assert (repo, number) == ("o/r", 42)
+            return type("PR", (), {"head_sha": A})()
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    rec = run_loop(
+        "aw_pr",
+        "s",
+        trigger="manual",
+        initial_vars={"pr_number": "42", "label": "close"},
+        run_id="aw-lookup",
+    )
+    assert rec["status"] == "needs_approval"
+    assert service.get(rec["approval"]["decision_request"]).subject["head_sha"] == A
+    _respond(rec["approval"]["decision_request"], "approve")
+    approved = get_run("aw-lookup", "aw_pr")
+    assert approved is not None and approved["vars"]["pr_approved_head_sha"] == A
+
+
+def test_an_approval_when_gate_fails_closed_when_the_head_lookup_fails(projects_dir, tmp_path, runs_dir, monkeypatch):
+    _write_approval_when_spec(projects_dir, tmp_path)
+
+    class _Provider:
+        def get_pr(self, repo, number):
+            raise RuntimeError("host down")
+
+    monkeypatch.setattr(engine.hosting, "get_provider", lambda repo, spec=None: _Provider())
+    rec = run_loop(
+        "aw_pr",
+        "s",
+        trigger="manual",
+        initial_vars={"pr_number": "42", "label": "close"},
+        run_id="aw-fail",
+    )
+    assert rec["status"] == "error" and rec["failure_kind"] == "transient"
+    assert _requests() == []

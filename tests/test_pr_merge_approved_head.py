@@ -265,3 +265,27 @@ def test_trigger_head_prefers_the_approved_head():
     assert pr_merge._trigger_head(ctx, 7) == A
     ctx["pr_number"] = "8"
     assert pr_merge._trigger_head(ctx, 7) == ""
+
+
+def test_advance_update_branch_head_follows_only_recorded_edges():
+    assert pr_merge.advance_update_branch_head(A, "") == A
+    assert pr_merge.advance_update_branch_head(A, f"{A}>{B}") == B
+    assert pr_merge.advance_update_branch_head(A, f"{A}>{B},{B}>{C}") == C
+    assert pr_merge.advance_update_branch_head(A, f"{B}>{C}") == A
+    assert pr_merge.advance_update_branch_head(A, f"{A}>{B},{B}>{A}") == B
+
+
+def test_a_head_reached_through_the_runs_update_branch_edges_keeps_the_approval(monkeypatch):
+    calls = _github(monkeypatch, head=C)
+    res = _run(ctx={"pr_update_branch_edges": f"{A}>{B},{B}>{C}"})
+    assert res["ok"] is True
+    merge = [c for c in calls if c[1].endswith("/merge")]
+    assert len(merge) == 1 and merge[0][2] == {"merge_method": "squash", "sha": C}
+
+
+def test_a_foreign_head_after_an_update_branch_edge_is_approval_stale(monkeypatch):
+    calls = _github(monkeypatch, head=C)
+    res = _run(ctx={"pr_update_branch_edges": f"{A}>{B}"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "approval stale (head moved" in res["summary"]
+    assert not any(c[1].endswith("/merge") for c in calls)

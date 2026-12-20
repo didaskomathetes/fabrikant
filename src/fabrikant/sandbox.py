@@ -256,7 +256,8 @@ class SandboxError(RuntimeError):
 
 
 class SandboxUnavailable(SandboxError):
-    """The sandbox runtime could not be reached (e.g. the Kubernetes API); retrying later may succeed."""
+    """The sandbox runtime could not deliver a result (unreachable API, vanished/evicted execution pod or
+    lost exec session); retrying later may succeed."""
 
 
 class SandboxResultRejected(SandboxError):
