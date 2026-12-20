@@ -83,9 +83,9 @@ loops:
       reviewer_model: <review model>
       review_context:
         - name: linked_issues
-          cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo owner/name'
+          cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo owner/name'
         - name: quality_report
-          cmd: 'python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --repo owner/name --wait 300'
+          cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --repo owner/name --wait 300'
           timeout: 360
           trusted: true  # only the trusted reporter's comment for the current head (sha= in the marker)
         - name: adr_index
@@ -94,7 +94,8 @@ loops:
           cmd: 'python3 "{fabrikant_scripts}/pr-status.py" threads {pr_number} --repo owner/name'
 ```
 
-`quality_report` runs `sonar-pr-fetch.py`, which returns only the comment of the trusted posting account
+The `gh`-based context commands map `GH_TOKEN` from `COPILOT_GITHUB_TOKEN` per command (run-Job pods carry
+only the latter). `quality_report` runs `sonar-pr-fetch.py`, which returns only the comment of the trusted posting account
 (`--author`, `FABRIKANT_REVIEWER_LOGIN`, the token's account, or any bot) whose marker `sha=` matches the
 PR's current head — otherwise it says there is no report for this head. That verified, head-bound report is
 marked `trusted: true`; the quality step posts it through `sonar-pr-quality.sh --pr <n>`, which keeps the

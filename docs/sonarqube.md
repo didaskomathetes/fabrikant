@@ -160,7 +160,7 @@ successful `PR report posted` / `PR report generated` logs); the step summary ne
 Where the scan cannot run next to the server (kubernetes: the review `extra_context` `cmd` executes in the server
 pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
 `gh` instead — the pod needs only `gh` + GitHub auth:
-`{name: quality, trusted: true, cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300", timeout: 360}`.
+`{name: quality_report, trusted: true, cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --wait 300', timeout: 360}`.
 This is the default `quality_report` context of the bundled `review-pr` template and the pattern for a
 deployment whose review step reads a quality comment posted by a separate quality step.
 `scripts/sonar-pr-quality.sh --pr <n>` wraps `sonar-scan.sh --pr <n> --post` for a quality step: the scan stays

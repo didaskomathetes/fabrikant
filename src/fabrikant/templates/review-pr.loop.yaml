@@ -21,9 +21,9 @@ params:
   # An operator can override or empty it.
   review_context:  # extra_context of the review step: linked issue + quality report + ADR index
     - name: linked_issues
-      cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'
+      cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'
     - name: quality_report
-      cmd: 'python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --repo "{repo}" --wait 300'
+      cmd: 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}" python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --repo "{repo}" --wait 300'
       timeout: 360  # above --wait 300 so the script prints its final result
       trusted: true  # only the trusted reporter's comment for the current head (sha= in the marker)
     - name: adr_index

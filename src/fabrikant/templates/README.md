@@ -48,10 +48,11 @@ non-gating, so look for it in the run log if PRs are never escalated.
 
 By default the review also sees the linked issue's acceptance criteria, the PR's quality report and the ADR
 index: the `review_context` param ships with two `cmd` entries and a `file` entry (`docs/adr/README.md`).
-`linked_issues` runs `pr-status.py linked-issues` and stays untrusted; `quality_report` runs
-`sonar-pr-fetch.py --pr {pr_number} --repo "{repo}" --wait 300` (timeout 360 s), which returns only the
-trusted posting account's comment whose marker `sha=` matches the PR's current head — otherwise it reports
-that no quality report exists for this head — and is marked `trusted: true`. The quality step posts the
+Both context commands map `GH_TOKEN` from `COPILOT_GITHUB_TOKEN` (the run-Job pod carries that token, not
+`GH_TOKEN`/`GITHUB_TOKEN`). `linked_issues` runs `pr-status.py linked-issues` and stays untrusted;
+`quality_report` runs `sonar-pr-fetch.py --pr {pr_number} --repo "{repo}" --wait 300` (timeout 360 s), which
+returns only the trusted posting account's comment whose marker `sha=` matches the PR's current head —
+otherwise it reports that no quality report exists for this head — and is marked `trusted: true`. The quality step posts the
 report with `sonar-pr-quality.sh --pr <n>` (a wrapper around `sonar-scan.sh --pr <n> --post`): the scan stays
 advisory, but on failure its last line says `quality: no report made …` with the scan's actual error and no
 report is posted for the head. GitHub-only (otherwise a log warning). Operators can replace the param with

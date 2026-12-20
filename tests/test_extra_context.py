@@ -155,12 +155,17 @@ def test_loop_templates_pass_context_params_to_llm_steps():
     assert by_name["quality_report"].get("trusted") is True  # verified author + head sha
     assert by_name["quality_report"].get("timeout") == 360  # above --wait 300 so the fetch prints its result
     assert by_name["adr_index"] == {"name": "adr_index", "file": "docs/adr/README.md"}
+    gh_token = 'GH_TOKEN="${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}"'
     for name in ("linked_issues", "quality_report"):
         entry = by_name[name]
         assert set(entry) & set(xc.SOURCE_KINDS) == {"cmd"}
         assert "{pr_number}" in entry["cmd"] and "{repo}" in entry["cmd"]
+        assert entry["cmd"].startswith(gh_token + " ")
+        # the `:?` form survives the engine's `{var}` placeholder regex (the colon defeats it)
+        assert "COPILOT_GITHUB_TOKEN" not in spec_expand.placeholders(entry["cmd"])
     assert "pr-status.py" in by_name["linked_issues"]["cmd"]
     assert "sonar-pr-fetch.py" in by_name["quality_report"]["cmd"]
+    assert "--wait 300" in by_name["quality_report"]["cmd"]
 
 
 # ---------------------------------------------------------------- Sources + trust
