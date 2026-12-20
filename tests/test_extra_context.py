@@ -153,6 +153,7 @@ def test_loop_templates_pass_context_params_to_llm_steps():
     by_name = {e["name"]: e for e in review_context}
     assert "trusted" not in by_name["linked_issues"]  # untrusted (ADR 0071 s.2)
     assert by_name["quality_report"].get("trusted") is True  # verified author + head sha
+    assert by_name["quality_report"].get("timeout") == 360  # above --wait 300 so the fetch prints its result
     assert by_name["adr_index"] == {"name": "adr_index", "file": "docs/adr/README.md"}
     for name in ("linked_issues", "quality_report"):
         entry = by_name[name]

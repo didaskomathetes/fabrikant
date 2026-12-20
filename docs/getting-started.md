@@ -85,13 +85,21 @@ loops:
         - name: linked_issues
           cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo owner/name'
         - name: quality_report
-          cmd: 'python3 "{fabrikant_scripts}/pr-status.py" quality-report {pr_number} --repo owner/name'
+          cmd: 'python3 "{fabrikant_scripts}/sonar-pr-fetch.py" --pr {pr_number} --repo owner/name --wait 300'
+          timeout: 360
+          trusted: true  # only the trusted reporter's comment for the current head (sha= in the marker)
         - name: adr_index
           file: docs/adr/README.md
         - name: threads
           cmd: 'python3 "{fabrikant_scripts}/pr-status.py" threads {pr_number} --repo owner/name'
 ```
 
-Anyone who can comment on the pull request then writes into the prompt of an agent, and in `develop` that prompt
-also reaches the fix round, which pushes code. The content is marked as untrusted data, which lowers the risk of
-prompt injection but does not remove it. Leave `trusted` unset. Size limits: [extra_context](steps.md#extra_context-all-llm-nodes).
+`quality_report` runs `sonar-pr-fetch.py`, which returns only the comment of the trusted posting account
+(`--author`, `FABRIKANT_REVIEWER_LOGIN`, the token's account, or any bot) whose marker `sha=` matches the
+PR's current head — otherwise it says there is no report for this head. That verified, head-bound report is
+marked `trusted: true`; the quality step posts it through `sonar-pr-quality.sh --pr <n>`, which keeps the
+scan advisory and says `quality: no report made …` with the scan's error on failure. Anyone who can comment
+on the pull request then writes into the prompt of an agent, and in `develop` that prompt also reaches the
+fix round, which pushes code. The other content (`threads`, `linked_issues`) is marked as untrusted data,
+which lowers the risk of prompt injection but does not remove it. Leave `trusted` unset on those. Size
+limits: [extra_context](steps.md#extra_context-all-llm-nodes).
