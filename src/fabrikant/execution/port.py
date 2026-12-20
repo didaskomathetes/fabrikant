@@ -16,7 +16,8 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   workspace (isolated runtimes: through the exchange and its checks) and says whether a result came
   back. A failure of the runtime itself is a non-zero exit **without** a result; callers that need a
   result detect it by ``finish() is False``, never by the exit code alone. Without a result, the exit
-  code :data:`EX_UNAVAILABLE` says the runtime could not be reached (the step is ``transient``).
+  code :data:`EX_UNAVAILABLE` says the runtime was unavailable — unreachable, or the execution pod/exec
+  session went away (the step is ``transient``).
 - :meth:`Execution.discard` (timeout, cancel, start failure) stops the execution and drops its result;
   :meth:`SandboxRuntime.stop` is idempotent and leaves nothing of the execution running.
 - Optional (not part of the protocol, so existing adapters/fakes stay valid): an execution may offer
