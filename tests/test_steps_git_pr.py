@@ -209,6 +209,16 @@ def test_step_git_commit_clean_tree_noop_real_repo(tmp_path):
     assert "no-op" in res["summary"]
 
 
+def test_step_git_noop_commit_clears_unconsumed_merge_state(tmp_path):
+    repo = _make_repo(tmp_path)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):
+        (repo / ".git" / name).write_text(f"{head}\n" if name == "MERGE_HEAD" else "stale\n")
+    res = git._step_git(_ctx(repo), {"commit": {"message": "msg"}})
+    assert res["ok"] is True
+    assert not any((repo / ".git" / name).exists() for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"))
+
+
 def test_step_git_commit_real_error_still_raises(tmp_path, monkeypatch):
     # Other commit errors stay fatal (behavior unchanged)
     repo = _make_repo(tmp_path)

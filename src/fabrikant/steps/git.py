@@ -31,7 +31,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .. import checkpoint, netretry
+from .. import checkpoint, netretry, sandbox
 from ..apicommit import push_branch
 from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
@@ -328,7 +328,8 @@ def _step_git(ctx: dict, step: dict) -> dict:
                 output="\n".join(leftover),
             )
         if _nothing_staged(base):
-            # Clean tree (idempotent re-run/resume): no-op, no error.
+            # Clean tree (idempotent re-run/resume): no-op, no error; a pending merge state is not consumed.
+            sandbox.clear_merge_state(base)
             summary_parts.append("commit (no-op: nothing to commit)")
         else:
             _git(ctx, base, "commit", "-m", _substitute(commit["message"], ctx))
