@@ -10,8 +10,9 @@ import os
 import pytest
 from helpers import put_run, stored_run
 
-from fabrikant import cli, config, retry_chains
+from fabrikant import cli, config, engine, retry_chains
 from fabrikant import runs as runs_mod
+from fabrikant.engine import EnqueueError
 from fabrikant.messages import de as messages_de
 from fabrikant.messages import en as messages_en
 from fabrikant.runstore import RunStoreError
@@ -266,22 +267,46 @@ def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir
         assert e.value.code == 1
         assert str(error) in capsys.readouterr().out
 
-    attempt(RuntimeError("worker start failed"))
+    attempt(EnqueueError("worker start failed"))
     attempt(RunStoreError("store down"))
     assert runs_mod.list_runs("p", limit=None) == []  # the CLI itself persisted nothing
 
 
-def test_cmd_run_enqueue_lets_programming_errors_surface(projects_dir, tmp_path, runs_dir, monkeypatch):
-    """A TypeError from the enqueue call is a bug, not a run failure: it must not become a CLI error."""
+def test_cmd_run_enqueue_partial_failure_reports_queued_run(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """Record persisted, then worker start fails: the run stays queued and claimable, so the CLI
+    reports it as queued with its id instead of a failure."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
 
-    def boom(*a, **k):
-        raise TypeError("bad call")
+    def persist_then_fail(project, loop, trigger, *, run_id, **kwargs):
+        engine._write_queued_record(project, loop, run_id, trigger, "", None)
+        raise EnqueueError("worker start failed")
 
-    monkeypatch.setattr(cli, "start_priority_run", boom)
-    with pytest.raises(TypeError):
+    monkeypatch.setattr(cli, "start_priority_run", persist_then_fail)
+    with pytest.raises(SystemExit) as e:
         cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    rec = runs_mod.list_runs("p", limit=None)[0]
+    assert rec["status"] == "queued"
+    assert rec["id"] in out
+    assert "Warteschlange" in out
+
+
+def test_cmd_run_enqueue_lets_programming_errors_surface(projects_dir, tmp_path, runs_dir, monkeypatch):
+    """A TypeError or unexpected RuntimeError from the enqueue call is a bug, not a run failure:
+    it must not become a CLI error."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+
+    for error in (TypeError("bad call"), RuntimeError("engine bug")):
+
+        def boom(*a, _error=error, **k):
+            raise _error
+
+        monkeypatch.setattr(cli, "start_priority_run", boom)
+        with pytest.raises(type(error)):
+            cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
 
 
 # ---------------------------------------------------------------- runs

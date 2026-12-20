@@ -44,7 +44,7 @@ from .decisions import human_input, step_run
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import request_link, waiting_on
-from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
+from .engine import EnqueueError, end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -309,9 +309,23 @@ def cmd_run(args):
                 initial_vars=vars or None,
                 actor=_cli_actor(),
             )
-        except (RuntimeError, RunStoreError) as e:
+        except (EnqueueError, RunStoreError) as e:
             # The documented failures of the enqueue path (worker start, store write); anything
             # else is a programming error and must surface as a traceback, not a CLI error.
+            rec = get_run(run_id, args.project)
+            if rec and rec.get("status") == RunStatus.QUEUED.value:
+                # The record was persisted before the failure and stays claimable: report what
+                # is true rather than a failure for a run the dispatcher will still start.
+                print(
+                    t(
+                        "cli.run_queued_after_error",
+                        project=args.project,
+                        loop=args.loop,
+                        run_id=run_id,
+                        error=e,
+                    )
+                )
+                sys.exit(0)
             print(t("cli.error", error=e))
             sys.exit(1)
         print(t("cli.run_queued", project=args.project, loop=args.loop, run_id=run_id))

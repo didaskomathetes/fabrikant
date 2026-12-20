@@ -35,6 +35,14 @@ from .runstore import STORE, PreconditionError
 log = logging.getLogger(__name__)
 
 
+class EnqueueError(RuntimeError):
+    """A documented failure while enqueueing a run (e.g. the worker cannot be started).
+
+    Callers may turn this into an operator-facing message; unexpected exceptions
+    from the enqueue path propagate unchanged so internal bugs keep their traceback.
+    """
+
+
 def _eng() -> Any:
     """The engine module, resolved lazily (it imports this module; tests/callers patch ``engine.*``)."""
     from . import engine
@@ -688,7 +696,7 @@ def start_priority_run(
     If a slot is free, it runs immediately. Otherwise (limit reached or run for
     loop + issue/PR active) it is persisted as `queued` and waits with
     priority over trigger runs (ADR 0015). Returns True if queued.
-    RuntimeError if the thread does not start (claim/wait counter are then
+    :class:`EnqueueError` if the worker does not start (claim/wait counter are then
     free again). Delegates to the one start use case (`start_run`, priority path)."""
     return start_run(
         name, lname, trigger, run_id=run_id, note=note, initial_vars=initial_vars, actor=actor, priority=True
@@ -742,7 +750,11 @@ def _start_priority_run(
         queued = True
         _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
 
-    spawn_priority_worker(name, lname, initial_vars, work=work, on_queued=on_queued, on_start_error=on_start_error)
+    try:
+        spawn_priority_worker(name, lname, initial_vars, work=work, on_queued=on_queued, on_start_error=on_start_error)
+    except RuntimeError as e:
+        # Documented enqueue failure (worker start); unexpected bugs stay distinct.
+        raise EnqueueError(str(e)) from e
     return queued
 
 

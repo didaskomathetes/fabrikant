@@ -92,6 +92,7 @@ from .engine_intent import (
     _trigger_link,
 )
 from .engine_worker import (
+    EnqueueError,
     _claim_trigger_run,
     _claim_trigger_run_checked,
     _fail_queued_record,
@@ -300,6 +301,7 @@ __all__ = [
     "_trigger_link",
     "_write_queued_record",
     "cleanup_rejected_run",
+    "EnqueueError",
     "end_rejected_gate",
     "inflight_trigger_event",
     "pool_status",

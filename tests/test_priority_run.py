@@ -106,7 +106,7 @@ def test_start_priority_run_failure_marks_queued_record_error(held, runs_dir, mo
 
 def test_start_priority_run_thread_start_fails_cleans_up(held, runs_dir, monkeypatch):
     monkeypatch.setattr(engine.threading, "Thread", _FailingThread)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(engine.EnqueueError):
         engine.start_priority_run("prio", "l", "manual", run_id="r1")
     assert not runs.has_priority_waiter("prio")
     assert runs.get_run("r1", "prio")["status"] == "error"
