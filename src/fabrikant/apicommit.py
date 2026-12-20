@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitops, netretry, pushpolicy
-from .failures import GitError, classify_exception, exit_code, git_permission_refusal
+from .failures import GitError, GitPermissionRefused, classify_exception, exit_code, git_permission_refusal
 from .gitauth import remote_env
 from .gitenv import hardened_git_env
 from .hosting import GITHUB_HOST, HostingNotSupported, current_spec, repo_host
@@ -186,7 +186,7 @@ class ApiPusher:
             if refusal := git_permission_refusal(body):
                 refused, permission = refusal
                 msg = t("pushpolicy.missing_permission", permission=permission, path=refused)
-                raise GitError(msg, body) from e
+                raise GitPermissionRefused(msg, body) from e
             # Re-raise with a fresh body so later consumers can still read the response.
             raise urllib.error.HTTPError(e.filename, e.code, e.msg, e.headers, io.BytesIO(raw)) from e
 

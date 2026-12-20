@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 from . import config, httpsafe, netretry
-from .failures import GitError, SetupError, git_permission_refusal
+from .failures import GitError, GitPermissionRefused, SetupError, git_permission_refusal
 from .filelock import locked
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -274,8 +274,8 @@ def _remote_git_error(verb: str, suffix: str, p: subprocess.CompletedProcess[str
     """Failed remote git command as :class:`GitError`; a missing-permission push refusal names the path and permission."""
     if p.stderr and (refusal := git_permission_refusal(p.stderr)):
         path, permission = refusal
-        msg = f"git {verb}{suffix} failed: missing '{permission}' permission for {path}"
-        return GitError(msg, p.stderr)
+        msg = t("pushpolicy.missing_permission", permission=permission, path=path)
+        return GitPermissionRefused(msg, p.stderr)
     return GitError(f"git {verb}{suffix} failed: {_redact(p.stderr.strip())}", p.stderr)
 
 

@@ -37,7 +37,7 @@ from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
 from ..decisions.model import Actor, DecisionError, DecisionRequest
 from ..decisions.runlink import DECISION_CTX
-from ..failures import GitError, failed
+from ..failures import GitError, GitPermissionRefused, failed
 from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
@@ -345,6 +345,6 @@ def _step_git(ctx: dict, step: dict) -> dict:
             res = request_push_decision(ctx, needs, wait=True)
             res["summary"] = SUMMARY_SEPARATOR.join([*summary_parts, res["summary"]])
             return res
-        except GitError as e:  # host refusal (e.g. missing `workflows` permission), network, red/green gate
+        except GitPermissionRefused as e:  # host refusal (e.g. missing `workflows` permission)
             return failed(str(e), e.failure, output="")
     return {"ok": True, "summary": SUMMARY_SEPARATOR.join(summary_parts) or t("steps.git.no_op")}

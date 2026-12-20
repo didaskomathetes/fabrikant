@@ -103,6 +103,10 @@ class GitError(StepFailure, RuntimeError):
         super().__init__(message, classify_git_output(output))
 
 
+class GitPermissionRefused(GitError):
+    """A push the host refused for a missing permission; callers may report it as a step result."""
+
+
 def failed(summary: str, kind: FailureKind | Failure, **extra: Any) -> dict:
     """Step result ``ok: False`` with failure class (ADR 0035): ``failed("…", FailureKind.OUTCOME, output=…)``."""
     failure = kind if isinstance(kind, Failure) else Failure(kind)

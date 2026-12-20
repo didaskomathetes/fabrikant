@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import email.message
 import io
 import subprocess
@@ -10,7 +11,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
-from test_apicommit import FakeGitHub, commit, git, remote  # noqa: F401
+from test_apicommit import commit, git, remote  # noqa: F401
 
 from fabrikant import apicommit, gitops, pushpolicy
 from fabrikant.engine import run_loop
@@ -151,7 +152,7 @@ def test_remote_git_error_token_retry_names_refusal(tmp_path, monkeypatch):
     with spec_context({}), pytest.raises(GitError) as exc:
         apicommit.push_branch(repo, "feat")
     assert exc.value.failure.kind is FailureKind.ENVIRONMENT
-    assert str(exc.value) == f"git push (token) failed: missing 'workflows' permission for {WORKFLOW}"
+    assert str(exc.value) == f"push refused: missing 'workflows' permission for {WORKFLOW}"
 
 
 def test_api_push_refusal_missing_workflows_permission_is_environment(remote, monkeypatch):  # noqa: F811
@@ -264,6 +265,46 @@ def test_workflow_change_without_permission_fails_agent_step_before_lint_and_tes
     assert WORKFLOW in changes["summary"] and "workflows" in changes["summary"]
     assert not (root / "lint-ran.gz").exists() and not (root / "test-ran.gz").exists()
     assert [s["name"] for s in rec["steps"]] == ["changes"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GitError("git push failed: Could not resolve host: github.com", "Could not resolve host: github.com"),
+        pushpolicy.PushBlocked("push of feat refused: it touches blocked paths (secrets/key.txt) — nothing pushed", ""),
+    ],
+    ids=["network", "push-blocked"],
+)
+def test_step_git_push_reraises_non_refusal_git_errors(tmp_path, monkeypatch, error):
+    repo, _origin = _repo(tmp_path, "feat")
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(git_step, "push_branch", fail)
+    with spec_context({}), pytest.raises(type(error)) as exc:
+        git_step._step_git({"workdir": str(repo), "project": "p", "run_id": "r"}, {"push": True})
+    assert exc.value is error
+
+
+def test_agent_early_check_takes_memory_proposals_before_returning(tmp_path, monkeypatch):
+    root, _origin = _repo(tmp_path)
+    _write_workflow_agent(monkeypatch)
+    monkeypatch.setattr(agent_step, "_memory_offered", lambda ctx, step: True)
+    monkeypatch.setattr(agent_step.memory_proposals, "prepare", lambda workdir: "")
+    monkeypatch.setattr(agent_step.memory_gateway, "session", lambda *a, **k: contextlib.nullcontext(""))
+    taken: list[tuple] = []
+    monkeypatch.setattr(agent_step.memory_proposals, "take", lambda *args: taken.append(args))
+
+    res = agent_step._step_agent(
+        {"workdir": str(root), "project": "p", "run_id": "r"},
+        {"name": "changes", "prompt": "build"},
+        lambda *_a, **_k: None,
+    )
+
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.OUTCOME.value
+    assert len(taken) == 1
+    assert taken[0][:3] == (str(root), "r", "changes")
 
 
 def test_workflow_change_routed_to_push_identity_keeps_todays_behaviour(runs_dir, projects_dir, tmp_path, monkeypatch):

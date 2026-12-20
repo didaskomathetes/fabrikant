@@ -73,6 +73,10 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     opencode: endpoint/model from step or FABRIKANT_AGENT_ENDPOINT / FABRIKANT_AGENT_MODEL.
     Prompt: step['prompt'] (inline) or step['prompt_file'] (file, relative to the spec,
     fallback fabrikant root — ADR 0047; {vars} are substituted).
+
+    The early workflow-permission check compares the worktree with its HEAD at step start: it assumes a
+    clean worktree (the git step commits the previous step's changes); pre-existing changes count as this
+    step's change. Session memory proposals are taken before that early return, so a failed check drops none.
     """
     prompt = (step.get("prompt") or "").strip()
     if not prompt and step.get("prompt_file"):
@@ -93,6 +97,8 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     base_head = pushpolicy.worktree_head(workdir_path)
     with memory_gateway.session(str(ctx.get("run_id") or "") if with_memory else ""):
         res = _run_agent(ctx, step, emit, prompt)
+    if with_memory:
+        memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
     if res.get("ok", True) and (unwritable := pushpolicy.unwritable_change(workdir_path, base_head)):
         paths, permission = unwritable
         return failed(
@@ -100,8 +106,6 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
             FailureKind.OUTCOME,
             output="\n".join(paths),
         )
-    if with_memory:
-        memory_proposals.take(workdir, str(ctx["run_id"]), str(step.get("name") or "agent"), emit)
     return res
 
 
