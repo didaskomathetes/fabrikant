@@ -524,20 +524,12 @@ def _synced(root: Path, branch: str) -> bool:
 
 
 def _git_output(root: Path, *args: str) -> str | None:
-    """``git -C root <args>`` stdout, or ``None`` if it fails; unlike :func:`git` it raises no error (and does not
-    redact, since its output never surfaces): the early agent check must not fail a step when git is unavailable."""
+    """``git -C root <args>`` stdout, or ``None`` if it fails; the early agent check must not fail a step when git
+    is unavailable or the command fails."""
     try:
-        p = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=GIT_TIMEOUT_S,
-            env=hardened_git_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        return git(root, *args)
+    except (GitError, OSError, subprocess.TimeoutExpired):
         return None
-    return p.stdout if p.returncode == 0 else None
 
 
 def worktree_head(root: Path) -> str | None:
@@ -553,7 +545,7 @@ def worktree_head(root: Path) -> str | None:
 
 
 def _published_in_head(root: Path, base: str, head: str) -> tuple[str, ...]:
-    """The maximal published commits (reachable from ``origin`` refs) in ``base..head``, oldest-agnostic."""
+    """The maximal published commits (reachable from ``origin`` refs) in ``base..head``, order-agnostic."""
     added = git(root, "rev-list", f"{base}..{head}").split()
     if not added:
         return ()
@@ -570,7 +562,8 @@ def changed_paths(root: Path, base: str | None) -> tuple[str, ...]:
 
     Published commits the run merged in (or fast-forwarded/replayed onto) are not its change: they are part of
     the own base tree, like :func:`plan_push` models it. The listing is repo-root-relative, also from a subpath
-    workdir (``-- :/``)."""
+    workdir (``-- :/``). It compares the worktree with ``base``, so uncommitted changes that predate ``base`` are
+    attributed to the caller's change (callers run on a clean worktree)."""
     if not base:
         return ()
     resolved = _git_output(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
@@ -601,9 +594,10 @@ def unwritable_change(root: Path, base: str | None) -> tuple[tuple[str, ...], st
     if not paths:
         return None
     from .hosting import GITHUB_HOST, current_spec, repo_host
+    from .hosting.select import HOSTING_KEY
 
     spec = current_spec()
-    hosting = str(spec.get("hosting") or "").strip().lower()
+    hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()
     if not hosting:
         host = repo_host(_git_output(root, "remote", "get-url", gitops.ORIGIN) or "")
         hosting = "github" if host in (None, GITHUB_HOST) else host
