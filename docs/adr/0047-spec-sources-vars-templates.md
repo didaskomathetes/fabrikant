@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-26; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with an open PR, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout; 2026-12-06 addendum: host script rewrites stay trusted, worktree copies use `$PWD`; 2026-12-19 addendum: packaged helper scripts of the running fabrikant version resolve before local copies, ADR 0107); references fixed 2026-12-02
+**Status:** Accepted (2026-10-26; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with an open PR, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout; 2026-12-06 addendum: host script rewrites stay trusted, worktree copies use `$PWD`; 2026-12-19 addendum: packaged helper scripts of the running fabrikant version resolve before local copies, ADR 0107; 2026-12-20 addendum amended: compatibility shims for packaged helpers are exempt from drift, ADR 0107); references fixed 2026-12-02
 **Origin:** issue "Specs and prompts outside the Fabrikant repo" (portability). Related: data directory decision (no. 0016, not yet merged;
 `FABRIKANT_DATA` is introduced here minimally as `config.DATA_DIR`), ADR 0001 (dogfooding).
 
@@ -125,5 +125,5 @@ are unchanged: a same-named worktree copy still never wins on the host or in a s
 `github_identity`, and `$PWD/scripts/…` remains the explicit opt-in to the worktree's copy.
 
 **Consequences.** Upgrades update shipped helpers without copying files into spec directories. Differing
-same-named local copies are reported as drift by `fabrikant validate` and spec loading (ADR 0107
-decision 4).
+same-named local copies are reported as drift by `fabrikant validate` and spec loading; compatibility
+shims for packaged helpers are treated as up to date (ADR 0107 decision 4, amended 2026-12-20).
