@@ -598,6 +598,98 @@ def test_script_drift_warnings_report_differing_packaged_copy(tmp_path, monkeypa
     assert any("scripts/sub/helper.py" in w for w in warnings)
 
 
+@pytest.mark.parametrize("name", ["pr-status.py", "wait-ci.py"])
+def test_script_drift_warnings_ignore_compatibility_shim_for_packaged_copy(tmp_path, monkeypatch, name):
+    packaged = _packaged(tmp_path, monkeypatch, **{name: "canonical\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    scripts = spec.parent / "scripts"
+    scripts.mkdir(parents=True)
+    shim = Path(__file__).resolve().parent.parent / "scripts" / name
+    (scripts / name).write_text(shim.read_text())
+    assert (scripts / name).read_bytes() != (packaged / name).read_bytes()
+    assert spec_sources.script_drift_warnings(spec) == []
+    assert spec_sources._is_packaged_shim(scripts / name, name) is True
+
+
+def test_script_drift_warnings_report_stale_copy_that_is_neither_shim_nor_packaged(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"pr-status.py": "canonical\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    scripts = spec.parent / "scripts"
+    scripts.mkdir(parents=True)
+    # A stale copy that has the shim marker but points at a different packaged helper is real drift.
+    (scripts / "pr-status.py").write_text(
+        '"""Compatibility shim: the helper lives in the package."""\n'
+        'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / "other.py"\n'
+        'runpy.run_path(str(PACKAGED_SCRIPT), run_name="__main__")\n'
+    )
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 1
+    assert str(scripts / "pr-status.py") in warnings[0]
+    assert str(packaged / "pr-status.py") in warnings[0]
+
+
+def test_is_packaged_shim_requires_matching_locator_and_runner(tmp_path):
+    rel = "sub/helper.py"
+    locator = spec_sources._shim_locator(rel)
+    marker = f'"""{spec_sources._SHIM_MARKER}."""'
+    path = tmp_path / "helper.py"
+    assert locator == 'PACKAGED_SCRIPT = CHECKOUT / "src" / "fabrikant" / "scripts" / "sub" / "helper.py"'
+    path.write_text(f"{marker}\n{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is True
+    path.write_text(f"{marker}\n{locator}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+    path.write_text(f"{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+    assert spec_sources._is_packaged_shim(tmp_path, rel) is False
+    path.write_bytes(b"\xff\xfe")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+
+
+def test_is_packaged_shim_checks_effective_code_not_comments_or_appended_lines(tmp_path):
+    rel = "sub/helper.py"
+    locator = spec_sources._shim_locator(rel)
+    other = spec_sources._shim_locator("sub/other.py")
+    marker = f'"""{spec_sources._SHIM_MARKER}."""'
+    path = tmp_path / "helper.py"
+    # The old locator only survives in a comment: the effective assignment points elsewhere.
+    path.write_text(f"{marker}\n# {locator}\n{other}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+    # A comment containing the old locator next to the correct effective assignment is still a shim.
+    path.write_text(f"{marker}\n# {other}\n{locator}\n{spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is True
+    # An appended line of code makes it differ from both the shim and the packaged copy.
+    shim = (Path(__file__).resolve().parent.parent / "scripts" / "pr-status.py").read_text()
+    path.write_text(shim + '\nprint("extra")\n')
+    assert spec_sources._is_packaged_shim(path, "pr-status.py") is False
+    # A commented-out runpy call does not make it a shim.
+    path.write_text(f"{marker}\n{locator}\n# {spec_sources._SHIM_RUNNER}\n")
+    assert spec_sources._is_packaged_shim(path, rel) is False
+
+
+def test_script_drift_warnings_report_undecodable_local_copy(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    local = spec.parent / "scripts" / "scan.sh"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"\xff\xfe\x00")
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 1
+    assert str(local) in warnings[0]
+    assert str(packaged / "scan.sh") in warnings[0]
+
+
+def test_script_drift_warnings_report_null_byte_local_copy(tmp_path, monkeypatch):
+    packaged = _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
+    spec = tmp_path / "proj" / "x.fabrikant.yaml"
+    local = spec.parent / "scripts" / "scan.sh"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"\x00")
+    warnings = spec_sources.script_drift_warnings(spec)
+    assert len(warnings) == 1
+    assert str(local) in warnings[0]
+    assert str(packaged / "scan.sh") in warnings[0]
+
+
 def test_script_drift_warnings_absent_when_no_scripts_or_unreadable_diff(tmp_path, monkeypatch):
     _packaged(tmp_path, monkeypatch, **{"scan.sh": "new\n"})
     spec = tmp_path / "proj" / "x.fabrikant.yaml"

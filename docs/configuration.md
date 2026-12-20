@@ -328,7 +328,9 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 **Paths:** a `scripts/...` path that names a helper shipped with the running fabrikant version resolves to the
 packaged copy first (ADR 0107): an upgrade takes effect even if the spec directory still holds an older
 same-named file, and a differing local copy produces a drift warning (`fabrikant validate`, spec loading)
-while the packaged copy runs. A `scripts/...` name fabrikant does not ship resolves relative to the spec file,
+while the packaged copy runs. A local copy that is the repository's compatibility shim (the thin wrapper
+that locates and runs the packaged canonical helper) is treated as up to date and does not warn. A
+`scripts/...` name fabrikant does not ship resolves relative to the spec file,
 then relative to the installation (`scripts/...` of the factory — so keep deployment-added script names
 unique); scripts a deployment adds to a spec directory stay authoritative. Other relative paths (`prompt_file`,
 `prompts/...`) resolve relative to the spec file, then relative to the installation. The shell step logs every

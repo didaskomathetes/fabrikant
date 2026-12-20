@@ -385,6 +385,13 @@ def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():
         "FABRIKANT_SANDBOX_RUNTIME": "kubernetes",
         "FABRIKANT_SANDBOX_IMAGE": "agent@sha256:1",
         "FABRIKANT_SANDBOX_IMAGE_GODOT": "godot@sha256:2",
+        "FABRIKANT_SANDBOX_MEMORY": "6g",
+        "FABRIKANT_SANDBOX_CPUS": "4",
+        "FABRIKANT_SANDBOX_PIDS_LIMIT": "1024",
+        "FABRIKANT_SANDBOX_USER": "10001:10001",
+        "FABRIKANT_SANDBOX_WORK_SIZE": "3g",
+        "FABRIKANT_SANDBOX_TMP_SIZE": "4g",
+        "FABRIKANT_SANDBOX_NETWORK": "docker-only",
         "FABRIKANT_EXECUTION_ENV_TOKEN": "step-only",
         "UNRELATED": "x",
     }
@@ -398,7 +405,18 @@ def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():
     assert env["FABRIKANT_SANDBOX_RUNTIME"] == "kubernetes"
     assert env["FABRIKANT_SANDBOX_IMAGE_GODOT"] == "godot@sha256:2"
     assert env["PGSSLMODE"] == "verify-full"  # the configured plain env reaches the pod too
+    # The execution limits travel too: without them the orchestrator's pods get the sandbox defaults (#828).
+    for name in ("MEMORY", "CPUS", "PIDS_LIMIT", "USER", "WORK_SIZE", "TMP_SIZE"):
+        assert env[f"FABRIKANT_SANDBOX_{name}"] == host[f"FABRIKANT_SANDBOX_{name}"]
     assert "UNRELATED" not in env and "FABRIKANT_EXECUTION_ENV_TOKEN" not in env
+    assert "FABRIKANT_SANDBOX_NETWORK" not in env  # a Docker setting, meaningless to the Kubernetes runtime
+
+
+def test_blank_sandbox_settings_stay_out_of_the_manifest():
+    """A blank value is no setting: the orchestrator falls back to the default like the server does."""
+    manifest = manifests.run_job(_settings(), _request(), host={"FABRIKANT_SANDBOX_TMP_SIZE": "  "})
+    names = {item["name"] for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert "FABRIKANT_SANDBOX_TMP_SIZE" not in names
 
 
 def test_manifest_mounts_the_database_ca_certificate_read_only():

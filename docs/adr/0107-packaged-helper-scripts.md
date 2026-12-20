@@ -1,6 +1,6 @@
 # ADR 0107: Packaged helper scripts follow the running fabrikant version
 
-- Status: Accepted
+- Status: Accepted (amended 2026-12-20, #824: compatibility shims for packaged helpers are exempt from drift)
 - Date: 2026-12-19
 - Issue: #713
 - Amends: ADR 0047 (decision 2 and the 2026-12-06 addendum — resolution order for shipped helper scripts)
@@ -30,8 +30,11 @@ wheel.
    order, with the spec directory authoritative, and are never copied over or removed.
 4. A same-named local copy of a shipped helper is ignored at run time, but when its bytes differ from the
    packaged copy `fabrikant validate` and server spec loading report a drift warning naming the local and
-   packaged paths. Files with identical content or unreadable files are not reported. No automatic
-   overwrite or deletion happens.
+   packaged paths. The repository's compatibility shim for a packaged helper — a wrapper whose effective
+   code only locates and runs the packaged canonical copy of the same relative path — is treated as up to
+   date and produces no warning, so syncing the repository's `scripts/` directory does not report
+   permanent drift. Files with identical content or unreadable files are not reported. No automatic
+   overwrite or deletion happens. *(Amended 2026-12-20, #824.)*
 5. Packaged helpers are still excluded from run spec snapshots: they ship with the job image for the running
    version (existing snapshot rule), including in a source checkout where the repository `scripts/` files
    are shipped alongside the package.
@@ -45,7 +48,7 @@ wheel.
   `scripts/...` names; no Helm hook or file copy into `/data` is needed.
 - Deployments can add their own helper scripts under other names in their spec directories as before.
 - Stale same-named copies are harmless but produce a clear drift warning until the operator removes or
-  updates them.
+  updates them; the repository's compatibility shims for packaged helpers are recognized and not reported.
 - A deployment overriding `env.FABRIKANT_K8S_RUN_JOB_IMAGE` must keep that image on the same fabrikant
   version to get matching helper scripts.
 - Bundled templates may only reference scripts that are packaged; the helper check enforces this.
