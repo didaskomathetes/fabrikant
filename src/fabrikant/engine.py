@@ -514,31 +514,45 @@ def _retry_update_branch_edges(rn: _Run) -> list[tuple[str, str]]:
 
 
 def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
-    """PR number of a run gate: ``pr_number`` from the context, else the web URL (``pr_url`` or its PR link)."""
-    number = str(ctx.get("pr_number") or "").strip()
-    if number.isdigit():
+    """PR number of a run gate, preferring the gate's own ``link`` over the mutable ``pr_number`` variable.
+
+    Resolution order: the gate's own PR link, then ``pr_url`` from the context, then ``pr_number`` from the context."""
+    number = _pr_number_from_url(link) or _pr_number_from_url(ctx.get("pr_url"))
+    if number:
         return number
-    return _pr_number_from_url(link) or _pr_number_from_url(ctx.get("pr_url"))
+    raw = str(ctx.get("pr_number") or "").strip()
+    return raw if raw.isdigit() else ""
 
 
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
     """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
 
     A manual run started with only ``pr_number`` or ``pr_url`` has no ``pr_head_sha`` in its context. Reading the
-    head when the gate opens keeps the approval bound to the head the approver saw. The lookup fails closed (a
-    retryable run failure): a gate never opens unbound, so a push during the approval wait cannot be merged under
-    the old approval."""
+    head when the gate opens keeps the approval bound to the head the approver saw. A PR gate fails closed (a
+    retryable run failure) when its PR number or repository cannot be resolved or its head cannot be read: it never
+    opens unbound, so a push during the approval wait cannot be merged under the old approval. A gate not tied to a
+    PR (no PR link, ``pr_url`` or ``pr_number``) stays unbound."""
     if approval.head_sha or approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return approval
+    link = str(approval.pr or rn.ctx.get("pr_url") or "").strip()
+    has_pr = bool(link or str(rn.ctx.get("pr_number") or "").strip())
+    if not has_pr:
         return approval
     number = _gate_pr_number(rn.ctx, approval.pr)
     if not number.isdigit():
-        return approval
+        message = _t("engine.approval_head_number_unresolved", pr=link or str(rn.ctx.get("pr_number") or "").strip())
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT)
     loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
     repo = retry_chains.trigger_repo(rn.spec, loop_name, "on_pr")
     if not repo:
-        return approval
+        message = _t("engine.approval_head_repo_unresolved", number=number)
+        rn.emit(message, Level.ERROR)
+        raise StepFailure(message, FailureKind.TRANSIENT)
     try:
         head = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).head_sha or "").strip()
+    except cancellation.RunCanceled:
+        raise
     except Exception as e:  # noqa: BLE001 — any host read error fails closed, like a gate whose request failed
         message = _t("engine.approval_head_lookup_failed", repo=repo, number=number, error=e)
         rn.emit(message, Level.ERROR)
@@ -572,8 +586,8 @@ def _reused_gate_approval(
 
 def _bind_approved_head(ctx: dict, subject: Mapping[str, Any]) -> None:
     """Record the PR number and head a run gate was approved for, so ``pr_merge`` merges exactly that head (#620)."""
-    head = str(subject.get("head_sha") or subject.get("approved_head_sha") or "").strip()
-    number = _pr_number_from_url(subject.get("pr")) or _gate_pr_number(ctx)
+    head = str(subject.get("head_sha") or "").strip()
+    number = _gate_pr_number(ctx, subject.get("pr"))
     if head and number.isdigit():
         ctx[APPROVED_HEAD_CTX] = head
         ctx[APPROVED_HEAD_NUMBER_CTX] = number
