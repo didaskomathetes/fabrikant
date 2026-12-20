@@ -5,7 +5,8 @@ and dispatcher in the release namespace with the Kubernetes sandbox runtime on; 
 as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
 sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
 server's HTTP API: a normal run must end as a terminal ``pass`` run record while its run Job exists in the
-cluster, and deleting a running run's Job must book its run record as ``interrupted``.
+cluster, deleting a running run's Job must book its run record as ``interrupted``, and canceling a running run
+must book it ``canceled`` while removing its run Job and pods from the cluster.
 """
 
 from __future__ import annotations
@@ -32,8 +33,9 @@ APP_RELEASE_ENV = "FABRIKANT_TEST_K8S_APP_RELEASE"
 APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
 PROJECT = "develop-job"
 KILL_PROJECT = "develop-kill"
+CANCEL_PROJECT = "develop-cancel"
 ANSWER = "answer = 42"
-# Keeps the killed run in its last step long enough to delete the Job while the run record is still running.
+# Keeps the killed/canceled run in its last step long enough to observe and act while the run record is running.
 KILL_SLEEP_SECONDS = 120
 TERMINAL = {status.value for status in TERMINAL_RUN_STATUSES}
 SERVER_PORT = 8321
@@ -278,24 +280,50 @@ def test_run_job_scenario_refuses_the_step_namespace_as_run_namespace(monkeypatc
         test_develop_run_passes_as_a_run_job()
 
 
+def _cancel_run(base: str, token: str, project: str, run_id: str) -> dict:
+    status, body = _http(
+        f"{base}/api/run/{run_id}/cancel",
+        "POST",
+        {"project": project, "note": "e2e cancel"},
+        token=token,
+    )
+    assert status == 200, body
+    assert body.get("cancel_requested") is True, body
+    return body
+
+
 def test_kill_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
     _clear_app_env(monkeypatch)
     with pytest.raises(pytest.skip.Exception):
         test_deleting_the_run_job_books_the_run_interrupted()
 
 
-def _job_names(namespace: str, run_id: str) -> list[str]:
-    result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
+def test_cancel_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    with pytest.raises(pytest.skip.Exception):
+        test_cancel_books_canceled_and_removes_the_run_job_and_its_pods()
+
+
+def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str]:
+    result = _kubectl("get", kind, "-o", "json", namespace=namespace, check=False)
     if result.returncode != 0:
         return []
     objects = json.loads(result.stdout or "{}").get("items", [])
     wanted = run_label(run_id)
     return [
-        str(job["metadata"]["name"])
-        for job in objects
-        if (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_RUN_ID) == wanted
-        and (job.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_COMPONENT) == manifests.RUN_JOB_COMPONENT
+        str(obj["metadata"]["name"])
+        for obj in objects
+        if (obj.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_RUN_ID) == wanted
+        and (obj.get("metadata", {}).get("labels") or {}).get(manifests.LABEL_COMPONENT) == manifests.RUN_JOB_COMPONENT
     ]
+
+
+def _job_names(namespace: str, run_id: str) -> list[str]:
+    return _run_object_names(namespace, run_id, "jobs")
+
+
+def _pod_names(namespace: str, run_id: str) -> list[str]:
+    return _run_object_names(namespace, run_id, "pods")
 
 
 @pytest.mark.k8s
@@ -369,3 +397,57 @@ def test_deleting_the_run_job_books_the_run_interrupted():
 
         assert record.get("status") == "error", record
         assert record.get("failure_kind") == FailureKind.INTERRUPTED.value, record
+
+
+@pytest.mark.k8s
+def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
+    """Canceling a running run books it ``canceled`` and leaves no run Job or pod behind (ADR 0098)."""
+    namespace, _, token, fullname = _app_target()
+    _start_project(namespace, fullname, _project_script(CANCEL_PROJECT, hold_seconds=KILL_SLEEP_SECONDS))
+    with _server_forward(namespace, fullname) as base:
+        run_id = _start_run(base, token, CANCEL_PROJECT)
+
+        record: dict = {}
+        job_name = ""
+        pod_names: list[str] = []
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            record = _read_record(base, token, CANCEL_PROJECT, run_id)
+            run_status = str(record.get("status") or "")
+            jobs = _job_names(namespace, run_id)
+            pods = _pod_names(namespace, run_id)
+            if run_status == "running" and jobs and pods:
+                job_name = jobs[0]
+                pod_names = pods
+                break
+            if run_status in TERMINAL:
+                pytest.fail(f"run {run_id} ended before it could be canceled: {record}")
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(f"run {run_id} was not observed running with a run Job and pod: {record}")
+        assert job_name and pod_names, f"run Job or pod of {run_id} was not observed before cancel"
+
+        canceled = _cancel_run(base, token, CANCEL_PROJECT, run_id)
+        assert canceled.get("run_id") == run_id, canceled
+
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            record = _read_record(base, token, CANCEL_PROJECT, run_id)
+            if str(record.get("status") or "") in TERMINAL:
+                break
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(f"run {run_id} did not reach a terminal status after cancel: {record}")
+
+        assert record.get("status") == "canceled", record
+        assert "failure_kind" not in record, record
+
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        jobs = _job_names(namespace, run_id)
+        pods = _pod_names(namespace, run_id)
+        while time.monotonic() < deadline and (jobs or pods):
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+            jobs = _job_names(namespace, run_id)
+            pods = _pod_names(namespace, run_id)
+        assert not jobs, f"run Job(s) of {run_id} remained after cancel: {jobs}"
+        assert not pods, f"pod(s) of run {run_id} remained after cancel: {pods}"
