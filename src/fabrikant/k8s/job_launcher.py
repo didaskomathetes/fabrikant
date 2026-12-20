@@ -351,6 +351,15 @@ class K8sJobLauncher:
             with self._active_guard:
                 if self._active.get(key) is entry:
                     self._active.pop(key, None)
+        if outcome.status == RunStatus.CANCELED.value:
+            # A canceled orchestrator can exit on its own before the grace-period cleanup runs; delete the
+            # finished Job here so it does not linger until ttlSecondsAfterFinished.
+            delete = getattr(self._cluster, "delete_job", None)
+            if delete is not None:
+                try:
+                    delete(job_name)
+                except Exception as e:  # noqa: BLE001 - best effort cleanup after a canceled outcome
+                    log.warning("%s", t("k8s.launcher.job_cleanup_failed", name=job_name, error=e))
         return outcome
 
     def _schedule_cancel_delete(self, handle: RunHandle, entry: _Job, key: tuple[str, str]) -> None:
@@ -385,16 +394,21 @@ class K8sJobLauncher:
         """Record the ADR 0098 cancel request; delete the Job if it does not end within the grace period.
 
         A run that was just started may not have written its record yet: while its active entry is
-        alive the request is retried until the record exists or the run ended. Returns whether the
-        request was recorded (a terminal or unknown run returns ``False``)."""
+        alive the request is retried until the record exists or the run ended. A record whose cancel
+        request is already present keeps its requester's audit fields; a terminal or unknown run
+        returns ``False``."""
         local = handle.launcher == self.name
         key = (handle.project, handle.run_id)
         entry: _Job | None = None
         if local:
             with self._active_guard:
                 entry = self._active.get(key)
+        record = _load_record(handle.run_id, handle.project)
+        if record is not None and str(record.get("status") or "") in _TERMINAL:
+            return False
+        requested = bool(record and record.get("cancel_requested_at"))
         deadline = time.monotonic() + max(0.0, _CANCEL_RECORD_WAIT_S)
-        while True:
+        while not requested:
             try:
                 cancellation.request_cancel(handle.project, handle.run_id, actor="launcher")
                 break
@@ -404,6 +418,11 @@ class K8sJobLauncher:
                 entry.finished.wait(min(_CANCEL_POLL_S, max(0.0, deadline - time.monotonic())))
                 if entry.finished.is_set():
                     return False
+                current = _load_record(handle.run_id, handle.project)
+                if current is not None:
+                    if str(current.get("status") or "") in _TERMINAL:
+                        return False
+                    requested = bool(current.get("cancel_requested_at"))
         if entry is not None:
             self._schedule_cancel_delete(handle, entry, key)
         return True

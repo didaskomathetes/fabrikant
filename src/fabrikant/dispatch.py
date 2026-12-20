@@ -42,6 +42,7 @@ class _Active:
     claim: RunClaim
     lease: run_lease.RunLease | None = None
     thread: threading.Thread | None = field(default=None)
+    cancel_sent: bool = False
 
 
 class Dispatcher:
@@ -290,8 +291,39 @@ class Dispatcher:
                     if lease is not None:
                         lease.release()
 
+    def _poll_cancel_requests(self) -> None:
+        """Forward cancel requests of active runs to the launcher once per run (best effort)."""
+        with self._lock:
+            pending = [
+                ((project, run_id), entry) for (project, run_id), entry in self._active.items() if not entry.cancel_sent
+            ]
+        for (project, run_id), entry in pending:
+            try:
+                record = self.store.get_record(run_id, project)
+            except (RunStoreError, OSError) as e:
+                _log.warning("%s", t("dispatch.cancel_poll_failed", run_id=run_id, error=e))
+                continue
+            if (
+                record is None
+                or str(record.get("status") or "") != RunStatus.RUNNING.value
+                or not record.get("cancel_requested_at")
+            ):
+                continue
+            cancel = getattr(self.launcher, "cancel", None)
+            with self._lock:
+                if entry.cancel_sent:
+                    continue
+                entry.cancel_sent = True
+            if not callable(cancel):
+                continue
+            try:
+                cancel(entry.handle)
+            except Exception as e:  # noqa: BLE001 - one bad cancel must not stop the dispatcher
+                _log.warning("%s", t("dispatch.cancel_failed", run_id=run_id, error=e))
+
     def run_once(self) -> int:
-        """Claim and start every currently queued run (or approved resume) that fits the slots; returns how many."""
+        """Claim and start every queued run that fits the slots; returns how many started."""
+        self._poll_cancel_requests()
         started = 0
         records = self.store.load_records(status=RunStatus.QUEUED)
         if config.execution_is_dispatcher():

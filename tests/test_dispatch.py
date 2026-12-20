@@ -174,6 +174,35 @@ def test_no_listening_socket_is_opened(monkeypatch, runs_dir):
     assert launcher.requests
 
 
+def test_dispatcher_cancels_active_run_once_on_cancel_request(runs_dir):
+    from fabrikant.runstore import STORE
+
+    _queued()
+    gate = threading.Event()
+    canceled: list[tuple[str, str]] = []
+
+    class _CancellableLauncher(_FakeLauncher):
+        def cancel(self, handle):
+            canceled.append((handle.run_id, handle.project))
+            return True
+
+    launcher = _CancellableLauncher(gate=gate)
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01)
+    try:
+        assert dispatcher.run_once() == 1
+        assert _wait_for(lambda: len(launcher.requests) == 1)
+        STORE.request_cancel("p", "q1", actor="ann", note="wrong deploy")
+        dispatcher.run_once()
+        dispatcher.run_once()
+    finally:
+        gate.set()
+        dispatcher.stop()
+    assert canceled == [("q1", "p")]
+    stored = stored_run("q1", "p")
+    assert stored["cancel_requested_by"] == "ann"
+    assert stored["cancel_requested_note"] == "wrong deploy"
+
+
 def test_graceful_stop_waits_and_releases_claims(runs_dir):
     _queued()
     gate = threading.Event()

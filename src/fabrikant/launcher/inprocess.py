@@ -279,8 +279,9 @@ class InProcessLauncher:
 
         A run that was just started may not have written its record yet. While its
         active entry is alive, retry recording the request until the record exists
-        (or the run finished) so an early cancel is not lost. A terminal or unknown
-        run makes ``request_cancel`` fail and returns False."""
+        (or the run finished) so an early cancel is not lost. An existing cancel
+        request keeps its requester's audit fields. A terminal or unknown run
+        returns False."""
         from .. import cancellation
         from ..runstore import RunStoreError
 
@@ -289,8 +290,12 @@ class InProcessLauncher:
         if local:
             with self._active_guard:
                 entry = self._active.get((handle.project, handle.run_id))
+        record = _load_record(handle.run_id, handle.project)
+        if record is not None and str(record.get("status") or "") in _TERMINAL:
+            return False
+        requested = bool(record and record.get("cancel_requested_at"))
         deadline = time.monotonic() + _CANCEL_RECORD_WAIT_S
-        while True:
+        while not requested:
             try:
                 cancellation.request_cancel(handle.project, handle.run_id, actor="launcher")
                 break
@@ -298,6 +303,13 @@ class InProcessLauncher:
                 if entry is None or entry.event.is_set() or time.monotonic() >= deadline:
                     return False
                 entry.event.wait(_CANCEL_POLL_S)
+                if entry.event.is_set():
+                    return False
+                current = _load_record(handle.run_id, handle.project)
+                if current is not None:
+                    if str(current.get("status") or "") in _TERMINAL:
+                        return False
+                    requested = bool(current.get("cancel_requested_at"))
         if local:
             token = cancellation.current(handle.project, handle.run_id)
             if token is not None:

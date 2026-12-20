@@ -326,6 +326,23 @@ def _pod_names(namespace: str, run_id: str) -> list[str]:
     return _run_object_names(namespace, run_id, "pods")
 
 
+def _execution_pod_names(namespace: str, run_id: str) -> list[str]:
+    result = _kubectl("get", "pods", "-o", "json", namespace=namespace, check=False)
+    if result.returncode != 0:
+        return []
+    objects = json.loads(result.stdout or "{}").get("items", [])
+    wanted = run_label(run_id)
+    names = []
+    for obj in objects:
+        labels = obj.get("metadata", {}).get("labels") or {}
+        if (
+            labels.get(manifests.LABEL_RUN_ID) == wanted
+            and labels.get(manifests.LABEL_COMPONENT) in manifests.COMPONENTS
+        ):
+            names.append(str(obj["metadata"]["name"]))
+    return names
+
+
 @pytest.mark.k8s
 def test_develop_run_passes_as_a_run_job():
     namespace, _, token, fullname = _app_target()
@@ -403,6 +420,7 @@ def test_deleting_the_run_job_books_the_run_interrupted():
 def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
     """Canceling a running run books it ``canceled`` and leaves no run Job or pod behind (ADR 0098)."""
     namespace, _, token, fullname = _app_target()
+    step_namespace = os.environ.get(K8S_NAMESPACE_ENV, "").strip()
     _start_project(namespace, fullname, _project_script(CANCEL_PROJECT, hold_seconds=KILL_SLEEP_SECONDS))
     with _server_forward(namespace, fullname) as base:
         run_id = _start_run(base, token, CANCEL_PROJECT)
@@ -410,22 +428,26 @@ def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
         record: dict = {}
         job_name = ""
         pod_names: list[str] = []
+        execution_pods: list[str] = []
         deadline = time.monotonic() + RUN_DEADLINE_SECONDS
         while time.monotonic() < deadline:
             record = _read_record(base, token, CANCEL_PROJECT, run_id)
             run_status = str(record.get("status") or "")
             jobs = _job_names(namespace, run_id)
             pods = _pod_names(namespace, run_id)
-            if run_status == "running" and jobs and pods:
+            run_execution_pods = _execution_pod_names(step_namespace, run_id)
+            if run_status == "running" and jobs and pods and run_execution_pods:
                 job_name = jobs[0]
                 pod_names = pods
+                execution_pods = run_execution_pods
                 break
             if run_status in TERMINAL:
                 pytest.fail(f"run {run_id} ended before it could be canceled: {record}")
             time.sleep(RUN_POLL_INTERVAL_SECONDS)
         else:
-            pytest.fail(f"run {run_id} was not observed running with a run Job and pod: {record}")
+            pytest.fail(f"run {run_id} was not observed running with a run Job, pod and execution pod: {record}")
         assert job_name and pod_names, f"run Job or pod of {run_id} was not observed before cancel"
+        assert execution_pods, f"execution pod(s) of {run_id} were not observed before cancel"
 
         canceled = _cancel_run(base, token, CANCEL_PROJECT, run_id)
         assert canceled.get("run_id") == run_id, canceled
@@ -445,9 +467,12 @@ def test_cancel_books_canceled_and_removes_the_run_job_and_its_pods():
         deadline = time.monotonic() + RUN_DEADLINE_SECONDS
         jobs = _job_names(namespace, run_id)
         pods = _pod_names(namespace, run_id)
-        while time.monotonic() < deadline and (jobs or pods):
+        execution_pods = _execution_pod_names(step_namespace, run_id)
+        while time.monotonic() < deadline and (jobs or pods or execution_pods):
             time.sleep(RUN_POLL_INTERVAL_SECONDS)
             jobs = _job_names(namespace, run_id)
             pods = _pod_names(namespace, run_id)
+            execution_pods = _execution_pod_names(step_namespace, run_id)
         assert not jobs, f"run Job(s) of {run_id} remained after cancel: {jobs}"
         assert not pods, f"pod(s) of run {run_id} remained after cancel: {pods}"
+        assert not execution_pods, f"execution pod(s) of run {run_id} remained after cancel: {execution_pods}"

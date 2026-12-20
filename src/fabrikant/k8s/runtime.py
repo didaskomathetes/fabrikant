@@ -36,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 CLIENT_MODULE = "fabrikant.k8s.client"
+RUN_ID_ENV = "FABRIKANT_RUN_ID"  # mirrors fabrikant.steps.shell.RUN_ID_ENV (no import of the steps package here)
 # `stop` looks once more after this delay: a client killed while creating its pod may have sent the request
 # that creates it just before the first look (the pod would otherwise wait for its claim timeout). 0: no retry.
 STOP_RETRY_S = 5.0
@@ -99,6 +100,7 @@ class KubernetesRuntime:
             env_keys=tuple(sorted(env)),
             in_bundle=str(exchange.in_bundle),
             out_dir=str(exchange.out_dir),
+            run_id=str(env.get(RUN_ID_ENV) or ""),
             helper_paths=tuple(dict.fromkeys(str(h) for h in helpers)),
             memory=cfg.memory,
             cpus=cfg.cpus,

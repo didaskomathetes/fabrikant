@@ -1035,3 +1035,46 @@ def test_cancel_cleanup_skips_ended_gone_missing_and_finishing_jobs(monkeypatch)
     created[0].join(2)
     assert not fake.deleted
     assert STORE.get_record("r-clean-finish", "p") is not None
+
+
+def test_cancel_preserves_existing_requester_audit_fields(monkeypatch):
+    project, run_id = "p-cancel-audit", "r-cancel-audit"
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request(project, run_id))
+    put_run(project, {"id": run_id, "project": project, "loop": "s", "status": "running"})
+    cancellation.request_cancel(project, run_id, actor="ann", note="wrong deploy")
+    before = STORE.get_record(run_id, project)
+    assert before is not None
+    scheduled = []
+    monkeypatch.setattr(launcher, "_schedule_cancel_delete", lambda *args: scheduled.append(args))
+    assert launcher.cancel(handle) is True
+    assert len(scheduled) == 1 and scheduled[0][0] == handle
+    after = STORE.get_record(run_id, project)
+    assert after is not None
+    assert after["cancel_requested_by"] == "ann"
+    assert after["cancel_requested_note"] == "wrong deploy"
+    assert after["cancel_requested_at"] == before["cancel_requested_at"]
+
+
+def test_canceled_finish_deletes_the_run_job():
+    project, run_id = "p-cancel-ended", "r-cancel-ended"
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request(project, run_id))
+    job_name = next(iter(fake.jobs))
+    put_run(
+        project,
+        {
+            "id": run_id,
+            "project": project,
+            "loop": "s",
+            "status": "running",
+            "cancel_requested_at": "2026-12-18T00:00:00",
+        },
+    )
+    fake.jobs[job_name] = _job(job_name, "2", succeeded=1)
+    outcome = launcher.wait(handle, 5)
+    assert outcome is not None and outcome.status == "canceled"
+    assert job_name in fake.deleted
+    assert not launcher._active
