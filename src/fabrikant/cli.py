@@ -25,6 +25,7 @@ from . import (
     sandbox,
     scaffold,
     secrets,
+    spec_env,
     spec_snapshot,
     spec_sources,
     specschema,
@@ -186,6 +187,33 @@ def cmd_list(args):
             print(f"    - {loop['name']}  [{trigs}]  {loop['description']}{_loop_state_note(loop)}")
 
 
+def _validate_project(name: str, spec: dict, *, offline: bool) -> bool:
+    """Print the validation result of one loaded project; return whether it is valid."""
+    if spec.get("_error"):
+        print(f"✖ {name}:\n   {spec['_error']}")
+        return False
+    ok = True
+    for error in spec_snapshot.snapshot_errors(spec):
+        print(f"✖ {name}: {error}")
+        ok = False
+    print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
+    for key in specschema.unknown_keys(spec):
+        print(t("cli.unknown_spec_key", name=name, key=key))
+    for warning in identity_warnings(spec, check_push=not offline):
+        print(f"  ⚠ {name}: {warning}")
+    _warn_missing_env(name, spec)
+    if not offline:
+        _warn_connection_refs(name, spec)
+    return ok
+
+
+def _warn_missing_env(name: str, spec: dict) -> None:
+    """Warn about spec-referenced env variables the run environment will not provide."""
+    missing = spec_env.missing_env_references(spec, spec_env.configured_run_env_names(spec=spec))
+    if missing:
+        print(f"  ⚠ {name}: {spec_env.missing_env_message(missing, hint=False)}")
+
+
 def cmd_validate(args):
     """Validate specs; exit 1 on errors. ``specs``: only these files instead of all sources,
     ``--offline``: without host-dependent checks (project ``root`` need not exist — CI)."""
@@ -195,20 +223,7 @@ def cmd_validate(args):
     for msg in conflicts:
         print(f"✖ {msg}")
     for name, spec in projects.items():
-        if spec.get("_error"):
-            print(f"✖ {name}:\n   {spec['_error']}")
-            ok = False
-        else:
-            for error in spec_snapshot.snapshot_errors(spec):
-                print(f"✖ {name}: {error}")
-                ok = False
-            print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
-            for key in specschema.unknown_keys(spec):
-                print(t("cli.unknown_spec_key", name=name, key=key))
-            for warning in identity_warnings(spec, check_push=not args.offline):
-                print(f"  ⚠ {name}: {warning}")
-            if not args.offline:
-                _warn_connection_refs(name, spec)
+        ok = _validate_project(name, spec, offline=args.offline) and ok
     sys.exit(0 if ok else 1)
 
 

@@ -22,13 +22,13 @@ from typing import TYPE_CHECKING, Any
 
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from .. import cancellation, config, retry_chains, run_lease, sessionlog
+from .. import cancellation, config, retry_chains, run_lease, sessionlog, spec_env
 from ..i18n import t
 from ..launcher.port import LauncherStatus, RunHandle, RunOutcome
 from ..runmodel import TERMINAL_RUN_STATUSES, FailureKind, RunStatus
 from ..runstore import STORE, RunStoreError
 from . import cluster, manifests
-from .settings import K8sSettings
+from .settings import K8sSettings, run_job_env_names
 
 if TYPE_CHECKING:
     from ..runrequest import RunRequest
@@ -142,11 +142,28 @@ class K8sJobLauncher:
         self._active_guard = threading.Lock()
         self._closed = False
 
+    def _check_spec_env(self, request: RunRequest) -> None:
+        """Refuse a run Job whose loop references env vars its pod will not receive (before any run work).
+
+        Resumes use the spec snapshot stored at start, not the current spec; the pod's engine checks
+        that snapshot at setup."""
+        if request.resume_id:
+            return
+        from ..specs import load_project
+
+        spec = load_project(request.project)
+        if not spec or spec.get("_error"):
+            return
+        missing = spec_env.missing_env_references(spec, run_job_env_names(self._settings), loop_name=request.loop)
+        if missing:
+            raise spec_env.MissingEnvError(spec_env.missing_env_message(missing))
+
     def start(self, request: RunRequest) -> RunHandle:
         """Create the run orchestrator Job for ``request`` and return its handle immediately."""
         with self._active_guard:
             if self._closed:
                 raise RuntimeError(t("launcher.shut_down"))
+        self._check_spec_env(request)
         if request.lease_token:
             # The Job pod is another process: it cannot adopt the dispatcher's in-process lease.
             # Release it now so the orchestrator can acquire its own, and keep the record claim.
