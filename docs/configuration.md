@@ -136,6 +136,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUN_JOB_MEMORY_LIMIT` | `1Gi` | Kubernetes run job: memory limit |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE_PULL_SECRETS` | — | Kubernetes run job: comma-separated Secret names for `imagePullSecrets` (references only) |
 | `FABRIKANT_K8S_RUN_JOB_SECRET_ENV` | — | Kubernetes run job: JSON list of `{name, secret, key}` Secret environment references (never values) |
+| `FABRIKANT_K8S_RUN_JOB_SECRET_NAME` | — | Kubernetes run job: Secret whose keys back `FABRIKANT_AGENT_ENV_EXTRA` in the orchestrator pod (forwarded as secret references) |
 | `FABRIKANT_K8S_RUN_JOB_NAMESPACE` | — | Kubernetes run job: namespace the orchestrator Jobs are created in (empty: `FABRIKANT_K8S_NAMESPACE`) |
 | `FABRIKANT_K8S_RUN_JOB_ENV` | — | Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod |
 | `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |

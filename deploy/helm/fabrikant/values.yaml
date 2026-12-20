@@ -136,6 +136,9 @@ dispatcher:
     name: ""
     # Annotations of the ServiceAccount (e.g. a cloud IAM role).
     annotations: {}
+  # The chart also names `existingSecret` in FABRIKANT_K8S_RUN_JOB_SECRET_NAME: the dispatcher then forwards
+  # the variables named by FABRIKANT_AGENT_ENV_EXTRA (and the list itself) to the run Job pods as secretKeyRefs
+  # without listing them here. `runJobSecretKeys` remains for fixed extras the deployment needs.
   # Key names of `existingSecret` the run Job pods also carry (as secretKeyRefs, env name = key name).
   # The runs execute agent steps that resolve their LLM connections from the store — those secrets are
   # Fernet-encrypted with `FABRIKANT_SECRET_KEY` — and host steps (merge, push) resolve the GitHub tokens
