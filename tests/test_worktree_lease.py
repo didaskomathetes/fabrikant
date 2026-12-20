@@ -11,6 +11,8 @@ import types
 import pytest
 
 from fabrikant import config, engine, filelock, gitops
+from fabrikant.i18n import t
+from fabrikant.observability import Level
 
 OTHER_PID = os.getpid() + 1
 
@@ -130,6 +132,38 @@ def test_worktree_lease_heartbeat_and_release(tmp_path, monkeypatch):
     assert json.loads(gitops.lease_path(wt).read_text())["heartbeat"] > first
     lease.release()
     lease.release()
+    assert not gitops.lease_path(wt).exists()
+
+
+def test_wait_for_lease_release_waits_for_active_lease(tmp_path):
+    wt = _wt(tmp_path)
+    lease = gitops.WorktreeLease(wt)
+    lease.start()
+    assert gitops.wait_for_lease_release(wt, timeout=0) is False
+    done = threading.Event()
+    results: list[bool] = []
+    threading.Thread(target=lambda: (results.append(gitops.wait_for_lease_release(wt, timeout=1)), done.set())).start()
+    assert not done.wait(0.05)
+    lease.release()
+    assert done.wait(1)
+    assert results == [True]
+    assert gitops.wait_for_lease_release(wt, timeout=0) is True
+
+
+def test_worktree_lease_start_failure_unregisters_active_lease(tmp_path, monkeypatch):
+    """If the heartbeat thread cannot start, the lease is no longer registered as active (#709)."""
+    wt = _wt(tmp_path)
+    lease = gitops.WorktreeLease(wt)
+
+    def fail_start():
+        raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(lease._thread, "start", fail_start)
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        lease.start()
+    assert gitops.wait_for_lease_release(wt, timeout=0) is True
+    assert gitops._lease_key(wt) not in gitops._active_leases
+    lease.release()  # idempotent cleanup of the lease file written before start failed
     assert not gitops.lease_path(wt).exists()
 
 
@@ -293,6 +327,79 @@ def test_cleanup_claims_lease_before_removal(orphan_env, monkeypatch, alive):
     gitops.cleanup_orphaned_worktrees()
     assert seen and not any(seen)  # claim: lease gone before `remove_worktree` is called
     assert gitops.lease_path(proj / "live").exists()
+
+
+def test_build_ctx_resume_waits_for_active_worktree_lease(tmp_path, monkeypatch):
+    """A resume racing a pause transition waits for its worktree lease release before restoring (#709)."""
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    wt = gitops.run_worktree_path("proj", "r1")
+    pause_lease = gitops.WorktreeLease(wt)
+    pause_lease.start()
+    entered = threading.Event()
+    done = threading.Event()
+
+    def fake_ensure(spec, run_id):
+        entered.set()
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(engine, "ensure_worktree", fake_ensure)
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: False)
+    rn = types.SimpleNamespace(
+        spec={"repo": {"branch": "main"}},
+        worktree=True,
+        project="proj",
+        run_id="r1",
+        lease=None,
+        record={},
+        ctx={},
+        emit=print,
+    )
+
+    def resume():
+        with pytest.raises(RuntimeError, match="stop"):
+            engine._build_ctx(rn, "develop", "", True, None)  # type: ignore[reportArgumentType]
+        done.set()
+
+    threading.Thread(target=resume).start()
+    assert not entered.wait(0.05)
+    pause_lease.release()
+    assert entered.wait(1)
+    assert done.wait(1)
+    rn.lease.release()
+
+
+def test_build_ctx_resume_times_out_waiting_for_worktree_lease(tmp_path, monkeypatch):
+    """A lease that is never released defers the resume visibly instead of hanging (#709)."""
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    monkeypatch.setattr(config, "WORKTREE_LEASE_TIMEOUT_S", 0.01)
+    wt = gitops.run_worktree_path("proj", "r1")
+    pause_lease = gitops.WorktreeLease(wt)
+    pause_lease.start()
+    monkeypatch.setattr(engine, "ensure_worktree", lambda spec, run_id: pytest.fail("must not create a worktree"))
+    emitted: list[tuple[str, object]] = []
+    rn = types.SimpleNamespace(
+        spec={"repo": {"branch": "main"}},
+        worktree=True,
+        project="proj",
+        run_id="r1",
+        lease=None,
+        record={},
+        ctx={},
+        emit=lambda msg, level=None: emitted.append((msg, level)),
+    )
+    expected = t(
+        "engine.worktree_lease_wait_timeout",
+        run_id="r1",
+        lease=gitops.lease_path(wt),
+        timeout="0.01",
+    )
+    try:
+        with pytest.raises(engine._PauseTransitionPending, match="r1") as exc:
+            engine._build_ctx(rn, "develop", "", True, None)  # type: ignore[reportArgumentType]
+    finally:
+        pause_lease.release()
+    assert str(exc.value) == expected
+    assert emitted == [(expected, Level.WARNING)]
 
 
 def test_build_ctx_writes_lease_before_worktree(tmp_path, monkeypatch):
