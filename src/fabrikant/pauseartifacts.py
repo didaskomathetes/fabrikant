@@ -29,8 +29,9 @@ from pathlib import Path
 
 from . import checkpoint
 from .failures import GitError
-from .gitops import ORIGIN, run_worktree_path
+from .gitops import ORIGIN, repo_lock, run_worktree_path
 from .i18n import t
+from .observability import Level
 from .pushpolicy import git
 from .runartifacts import (
     AgentState,
@@ -43,6 +44,7 @@ from .runartifacts import (
 )
 
 _PAUSE_REF_PREFIX = "refs/fabrikant/pause/"
+_BRANCH_BACKUP_REF_PREFIX = "refs/fabrikant/branch-backup/"
 GIT_ERRORS = (GitError, OSError, subprocess.SubprocessError)
 _META = ".fabrikant-pause-meta.json"
 
@@ -250,6 +252,46 @@ def _extract_workspace(tar_bytes: bytes, dest: Path) -> None:
         raise ArtifactStoreError(t("pauseartifacts.workspace_invalid_detail", error=e)) from e
 
 
+def _reattach_branch(
+    root: Path,
+    run_id: str,
+    branch: str,
+    rev: str,
+    emit: Callable[[str, Level], None] | None,
+) -> None:
+    """Detach ``root`` at ``rev`` and re-attach ``branch`` there when it is free; stay detached on failure.
+
+    The shared repository lock covers the checkout and branch/ref updates (#460). A displaced local branch tip is
+    kept under a backup ref before the branch is rewound; a newly created backup is removed again when
+    ``branch -f`` fails, while a backup that existed before is kept. ``emit`` gets the failure warning at
+    ``Level.WARNING``."""
+    with repo_lock(root):
+        git(root, "checkout", "-q", "--detach", rev)
+        if not branch:
+            return
+        backup = ""
+        backup_existed = False
+        moved = False
+        try:
+            target = git(root, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()
+            tip = git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", ok_codes=(0, 1)).strip()
+            if tip and tip != target:
+                # Keep a displaced tip (e.g. commits another run made on the released branch) under a backup ref
+                # before `branch -f` rewinds the local branch to the saved commit.
+                backup = f"{_BRANCH_BACKUP_REF_PREFIX}{run_id}/{tip}"
+                backup_existed = bool(git(root, "rev-parse", "--verify", "--quiet", backup, ok_codes=(0, 1)).strip())
+                git(root, "update-ref", backup, tip)
+            git(root, "branch", "-f", branch, rev)
+            moved = True
+            git(root, "checkout", "-q", branch)
+        except GIT_ERRORS as e:
+            if backup and not backup_existed and not moved:
+                with contextlib.suppress(*GIT_ERRORS):
+                    git(root, "update-ref", "-d", backup)
+            if emit is not None:
+                emit(t("pauseartifacts.branch_reattach_failed", branch=branch, error=e), Level.WARNING)
+
+
 def restore_workspace(
     project: str,
     run_id: str,
@@ -257,8 +299,12 @@ def restore_workspace(
     store: ArtifactStore,
     *,
     expected_digest: str = "",
+    emit: Callable[[str, Level], None] | None = None,
 ) -> bool:
-    """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data."""
+    """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data.
+
+    ``emit`` receives a warning at ``Level.WARNING`` when re-attaching the saved branch fails (the restore then
+    stays detached)."""
     try:
         raw = store.get(project, run_id, ArtifactKind.WORKSPACE_BUNDLE)
     except ArtifactNotFound:
@@ -279,18 +325,20 @@ def restore_workspace(
             if bundle:
                 bundle_path = Path(tmp) / "workspace.bundle"
                 bundle_path.write_bytes(bundle)
-                git(root, "fetch", "-q", str(bundle_path), f"+{ref}:{ref}")
+                with repo_lock(root):  # shared repo: not parallel to worktree add/fetch (issue #460)
+                    git(root, "fetch", "-q", str(bundle_path), f"+{ref}:{ref}")
                 rev = ref
             else:
                 rev = head
             try:
-                if branch:
-                    git(root, "checkout", "-q", "-B", branch, rev)
-                else:
-                    git(root, "checkout", "-q", "--detach", rev)
+                # `checkout -B` resets the branch even when another worktree holds it on older git; detach
+                # first and let `branch -f` refuse while another worktree checks the branch out (a second run
+                # on the same PR, issue #709). Then stay detached at the saved commit instead of failing the
+                # restore; a later merge step still notices the PR head moved on the code host.
+                _reattach_branch(root, run_id, branch, rev, emit)
             finally:
                 if bundle:
-                    with contextlib.suppress(*GIT_ERRORS):
+                    with contextlib.suppress(*GIT_ERRORS), repo_lock(root):
                         git(root, "update-ref", "-d", ref)
         # Replace every worktree file except git metadata with the staged archive.
         root.mkdir(parents=True, exist_ok=True)

@@ -59,6 +59,10 @@ All notable changes to fabrikant are documented here. The format follows
 - Run Job pods take over the server's sandbox limits (`FABRIKANT_SANDBOX_MEMORY`, `_CPUS`, `_PIDS_LIMIT`, `_USER`,
   `_WORK_SIZE`, `_TMP_SIZE`): their execution pods no longer fall back to the defaults, where a 1g `/tmp` got
   test steps evicted mid-run (#828).
+- A run paused at a gate releases its local branch while keeping its worktree and changes: HEAD is detached at the
+  same commit, so another run can check out, commit and push the same PR branch. Resuming re-attaches the branch
+  when free (or stays detached at the saved commit when another worktree holds it), and a resumed merge step still
+  reports a PR head moved by the other run (#709).
 - PR merges are bound to the head the run's gate approved (#620, ADR 0105): a gate records the approved PR
   number and head (`pr_approved_head_number`, `pr_approved_head_sha`), and `pr_merge` merges or enqueues only that
   head (or the update-branch commit the step made from it), failing `outcome` as "approval stale (head moved
