@@ -19,12 +19,11 @@ plugin) succeeded: the scan uploads under the main project key tagged with
   pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
   metrics table and findings).
-- The PR's open findings on the changed lines of analysed files (`api/issues/search` +
-  `pullRequest`): total, per severity, the most severe findings, and the most affected
-  areas — each area lists its findings at `file:line` (truncated at `MAX_LISTED_PER_AREA`) —
-  so the builder knows the severity and location of every shown finding — plus a deep link
-  into SonarQube. Findings outside the PR's diff are deliberately NOT reported (the
-  project's backlog belongs to the sonar-main loop, not to a PR report).
+- The PR's open findings (`api/issues/search` + `pullRequest`): every open issue of the
+  PR analysis, including issues on lines outside the diff (e.g. function-level rules that
+  report on the `def` line); issues on changed lines are marked. Total, per severity, the
+  most severe findings, and the most affected areas — each area lists its findings at
+  `file:line` (truncated at `MAX_LISTED_PER_AREA`) — plus a deep link into SonarQube.
 - Analyzers on the changed lines: `ruff format` (live) plus
   `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Only
   analyzers that ran and apply to the changed files are named, each with its finding count.
@@ -63,7 +62,7 @@ import tempfile
 import tomllib
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling module, also when loaded by path (tests)
@@ -172,7 +171,11 @@ def in_sonar_sources(path: str, sources: tuple[str, ...]) -> bool:
 # ---------------------------------------------------------------- Model
 @dataclass(frozen=True)
 class Issue:
-    """Sonar issue on a changed line (path relative to the repo root)."""
+    """Sonar issue of the PR analysis (path relative to the repo root).
+
+    `on_changed_line` marks issues on a changed line of the PR diff; issues outside the
+    diff (function-level rules reporting on a `def` line) are still part of the PR analysis
+    and stay in the report."""
 
     path: str
     line: int
@@ -180,6 +183,7 @@ class Issue:
     type: str
     rule: str
     message: str
+    on_changed_line: bool = False
 
     def sort_key(self) -> tuple:
         rank = SEVERITY_ORDER.index(self.severity) if self.severity in SEVERITY_ORDER else len(SEVERITY_ORDER)
@@ -223,6 +227,7 @@ class FindingsSummary:
     more_areas: int = 0  # areas beyond `areas`
     listed: list[Issue] = field(default_factory=list)  # most severe first (capped)
     omitted: int = 0  # findings beyond `listed`
+    on_changed_lines: int = 0  # findings whose line is a changed line of the PR diff
 
 
 @dataclass(frozen=True)
@@ -364,10 +369,11 @@ class QualityReport:
             lines += self._render_metrics()
             if self.findings is not None:
                 found = self.findings
-                lines += ["", f"### SonarQube findings (PR #{self.pr}, changed lines)", ""]
+                lines += ["", f"### SonarQube findings (PR #{self.pr})", ""]
                 # An empty url (SONAR_PUBLIC_URL="") means the report carries no links at all.
                 link = f" — [issues browser]({found.url})" if found.url else ""
-                lines.append(f"- Open issues on the diff (changed lines of analysed files): **{found.total}**{link}")
+                changed = f" ({found.on_changed_lines} on changed lines)" if found.on_changed_lines else ""
+                lines.append(f"- Open issues in the PR analysis: **{found.total}**{changed}{link}")
                 severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
                 if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
                     lines.append(f"- By severity: {severity_line}")
@@ -492,6 +498,7 @@ def summarize_findings(issues: list[Issue], url: str) -> FindingsSummary:
         more_areas=max(0, len(areas) - MAX_LISTED_AREAS),
         listed=issues[:MAX_LISTED_FINDINGS],
         omitted=max(0, len(issues) - MAX_LISTED_FINDINGS),
+        on_changed_lines=sum(1 for issue in issues if issue.on_changed_line),
     )
 
 
@@ -514,9 +521,17 @@ def _issue_of(item: dict, key: str, prefix: str) -> Issue | None:
 
 
 def issues_on_changed_lines(raw: list[dict], key: str, prefix: str, changed: dict[str, set[int]]) -> list[Issue]:
-    """Sonar issues → only those on changed lines, stably sorted."""
-    found = [issue for issue in (_issue_of(item, key, prefix) for item in raw) if issue is not None]
-    return sorted((issue for issue in found if issue.line in changed.get(issue.path, set())), key=Issue.sort_key)
+    """Sonar PR-analysis issues → every locatable issue, stably sorted.
+
+    Issues on a changed line are marked with `on_changed_line`; none are dropped because
+    Sonar's PR analysis already scopes the response to the PR's new code (a function-level
+    rule may report on a `def` line outside the diff hunks)."""
+    found = []
+    for item in raw:
+        issue = _issue_of(item, key, prefix)
+        if issue is not None:
+            found.append(replace(issue, on_changed_line=issue.line in changed.get(issue.path, set())))
+    return sorted(found, key=Issue.sort_key)
 
 
 def finding_areas(findings: list[Issue]) -> list[FindingArea]:

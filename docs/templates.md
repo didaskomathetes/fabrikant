@@ -254,7 +254,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `pr_label` | `"fabrikant"` | manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010) |
 | `poll` | `300` | seconds between two polls of the trigger |
 | `timeout` | `1800` | timeout of the review agent session, in seconds |
-| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" quality-report {pr_number} --repo \"{repo}\""}, {"name": "adr_index", "file": "docs/adr/README.md"}]` | extra_context of the review step: linked issue + quality report + ADR index (untrusted) |
+| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/sonar-pr-fetch.py\" --pr {pr_number} --repo \"{repo}\" --wait 300", "trusted": true}, {"name": "adr_index", "file": "docs/adr/README.md"}]` | extra_context of the review step: linked issue + quality report + ADR index |
 | `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 
