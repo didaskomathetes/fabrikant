@@ -26,11 +26,11 @@ branch release, ADR 0106).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Created: run start (lease, then worktree detached at origin/<branch>)
+    [*] --> Created: run start (lease + worktree)
     Created --> Running: heartbeat (every 30 s)
-    Running --> Paused: needs_approval (agent state merge, pause artifacts saved, branch released, lease released; worktree kept)
-    Paused --> Running: approval (wait for lease release, new lease, restore workspace, re-attach branch or stay detached)
-    Paused --> Paused: resume deferred (lease wait timed out)
+    Running --> Paused: needs_approval (branch + lease released)
+    Paused --> Running: approval (restore + re-attach)
+    Paused --> Paused: resume deferred (lease wait timeout)
     Running --> Ended: run end (pass / fail / error)
     Paused --> Ended: reject
     Ended --> Removed: agent state merge + worktree cleanup
@@ -38,6 +38,13 @@ stateDiagram-v2
     Running --> Orphaned: crash / kill
     Orphaned --> Removed: server start (lease expired)
 ```
+
+- **Run start:** the lease is written first, then the worktree is added, detached at `origin/<branch>`.
+- **Pause:** agent state merge, pause artifacts saved, branch released (HEAD detached at the same commit,
+  ADR 0106), then lease released; the worktree is kept.
+- **Resume:** waits for an in-process pause to release the lease, takes a new lease, restores the saved
+  workspace and re-attaches the branch when free, else stays detached at the saved commit (ADR 0106).
+- **Resume deferred:** if the lease wait times out, the run stays at its gate (`needs_approval`) and can be retried.
 
 ## Decision
 
