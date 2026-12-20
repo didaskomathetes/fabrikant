@@ -449,3 +449,59 @@ def test_last_run_start_returns_latest_event_and_handles_missing_or_broken_log(m
 
     monkeypatch.setattr(sessionlog, "_sql_log", lambda: _BrokenLog())
     assert sessionlog.last_run_start("s10") is None  # read error → best effort fallback
+
+
+def test_step_progress_from_step_events_and_interrupted_error(monkeypatch):
+    from fabrikant.i18n import t
+
+    put_run("proj", {"id": "s11", "status": "running"})
+    assert sessionlog.step_progress("s11") == sessionlog.StepProgress()
+    assert sessionlog.interrupted_error("reason", "s11") == "reason"  # no step history → bare reason
+
+    lg = _session_log("s12")
+    lg.start()
+    lg.event("step_start", step_name="develop", step_type="agent")
+    assert sessionlog.step_progress("s12") == sessionlog.StepProgress(running_step="develop")
+    assert sessionlog.interrupted_error("reason", "s12") == f"reason — {t('runs.interrupted_during', step='develop')}"
+
+    lg.event("step_done", step_name="develop", step_type="agent", status="pass")
+    assert sessionlog.step_progress("s12") == sessionlog.StepProgress(last_completed_step="develop")
+    assert sessionlog.interrupted_error("reason", "s12") == (
+        f"reason — {t('runs.interrupted_last_completed', step='develop')}"
+    )
+
+    lg.event("step_start", step_name="test", step_type="shell")
+    assert sessionlog.step_progress("s12") == sessionlog.StepProgress(
+        last_completed_step="develop", running_step="test"
+    )
+    assert sessionlog.interrupted_error("reason", "s12") == (
+        f"reason — {t('runs.interrupted_last_completed', step='develop')}; {t('runs.interrupted_during', step='test')}"
+    )
+
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    assert sessionlog.interrupted_error("Grund", "s12") == (
+        "Grund — zuletzt abgeschlossener Schritt: develop; unterbrochen in Schritt: test"
+    )
+
+
+def test_step_progress_keeps_last_completed_across_repeated_step_start():
+    """A resumed run repeats the paused step's step_start: the earlier step_done is still reported (#788)."""
+    lg = _session_log("s13")
+    lg.start()
+    lg.event("step_start", step_name="develop", step_type="agent")
+    lg.event("step_done", step_name="develop", step_type="agent", status="pass")
+    lg.event("step_start", step_name="test", step_type="shell")
+    lg.event("step_start", step_name="test", step_type="shell")  # resumed paused step
+    assert sessionlog.step_progress("s13") == sessionlog.StepProgress(
+        last_completed_step="develop", running_step="test"
+    )
+
+
+def test_step_progress_handles_broken_log(monkeypatch):
+    class _BrokenLog:
+        def tail_events(self, *args, **kwargs):
+            raise RuntimeError("store down")
+
+    monkeypatch.setattr(sessionlog, "_sql_log", lambda: _BrokenLog())
+    assert sessionlog.step_progress("missing") == sessionlog.StepProgress()
+    assert sessionlog.interrupted_error("reason", "missing") == "reason"
