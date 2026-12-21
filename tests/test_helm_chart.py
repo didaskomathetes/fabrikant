@@ -735,7 +735,59 @@ def test_dispatcher_and_run_jobs_share_the_server_node(needs_helm):
                 },
                 "topologyKey": "kubernetes.io/hostname",
             },
-        }
+        },
+        {
+            "weight": 100,
+            "podAffinityTerm": {
+                "labelSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/component": "dispatcher",
+                        "app.kubernetes.io/instance": "fabrikant",
+                        "app.kubernetes.io/name": "fabrikant",
+                    }
+                },
+                "topologyKey": "kubernetes.io/hostname",
+            },
+        },
+    ]
+
+
+def test_server_prefers_the_dispatcher_node_only_with_the_dispatcher(needs_helm):
+    """#797.3: with dispatcher.enabled the server prefers the dispatcher's node; without it the term is absent."""
+    run_job_term = {
+        "weight": 100,
+        "podAffinityTerm": {
+            "labelSelector": {
+                "matchLabels": {
+                    "fabrikant.dev/component": "run-orchestrator",
+                    "fabrikant.dev/installation": "default",
+                }
+            },
+            "topologyKey": "kubernetes.io/hostname",
+        },
+    }
+    enabled = _render_all("--set", "dispatcher.enabled=true," + K8S)
+    server_enabled, _, _ = _server({"Deployment": _of_kind(enabled, "Deployment")["fabrikant"]})
+    assert server_enabled["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"] == [
+        run_job_term,
+        {
+            "weight": 100,
+            "podAffinityTerm": {
+                "labelSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/component": "dispatcher",
+                        "app.kubernetes.io/instance": "fabrikant",
+                        "app.kubernetes.io/name": "fabrikant",
+                    }
+                },
+                "topologyKey": "kubernetes.io/hostname",
+            },
+        },
+    ]
+    disabled = _render_all("--set", "dispatcher.enabled=false," + K8S)
+    server_disabled, _, _ = _server({"Deployment": _of_kind(disabled, "Deployment")["fabrikant"]})
+    assert server_disabled["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"] == [
+        run_job_term
     ]
 
 
@@ -768,10 +820,19 @@ def test_chart_affinity_keeps_the_operators_affinity(needs_helm, tmp_path):
     )
     preferred = server_pod_affinity["preferredDuringSchedulingIgnoredDuringExecution"]
     assert preferred[0] == user["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]
-    assert len(preferred) == 2 and preferred[1]["podAffinityTerm"]["labelSelector"]["matchLabels"] == {
-        "fabrikant.dev/component": "run-orchestrator",
-        "fabrikant.dev/installation": "default",
-    }
+    assert len(preferred) == 3 and [
+        term["podAffinityTerm"]["labelSelector"]["matchLabels"] for term in preferred[1:]
+    ] == [
+        {
+            "fabrikant.dev/component": "run-orchestrator",
+            "fabrikant.dev/installation": "default",
+        },
+        {
+            "app.kubernetes.io/component": "dispatcher",
+            "app.kubernetes.io/instance": "fabrikant",
+            "app.kubernetes.io/name": "fabrikant",
+        },
+    ]
     dispatcher_affinity = _dispatcher(objects)["spec"]["template"]["spec"]["affinity"]
     assert dispatcher_affinity["nodeAffinity"] == user["nodeAffinity"]
     dispatcher_pod_affinity = dispatcher_affinity["podAffinity"]

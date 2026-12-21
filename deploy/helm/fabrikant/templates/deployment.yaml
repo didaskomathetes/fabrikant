@@ -189,14 +189,22 @@ spec:
       {{- end }}
       affinity:
         {{- /* Preferred: a restarted server (Recreate, node drain) returns to the node of the release's
-        running run Job pods, which still hold the ReadWriteOnce data claim (#797.2). */ -}}
+        running run Job pods and dispatcher, which still hold the ReadWriteOnce data claim (#797.2, #797.3). */ -}}
+        {{- $preferred := list (dict
+          "weight" 100
+          "podAffinityTerm" (dict
+            "labelSelector" (dict "matchLabels" (dict
+              "fabrikant.dev/component" "run-orchestrator"
+              "fabrikant.dev/installation" .Values.sandbox.kubernetes.installation))
+            "topologyKey" "kubernetes.io/hostname")) }}
+        {{- if (.Values.dispatcher).enabled }}
+        {{- $preferred = append $preferred (dict
+          "weight" 100
+          "podAffinityTerm" (dict
+            "labelSelector" (dict "matchLabels" (include "fabrikant.dispatcherSelectorLabels" . | fromYaml))
+            "topologyKey" "kubernetes.io/hostname")) }}
+        {{- end }}
         {{- include "fabrikant.affinity" (dict
           "user" .Values.affinity
           "key" "preferredDuringSchedulingIgnoredDuringExecution"
-          "term" (dict
-            "weight" 100
-            "podAffinityTerm" (dict
-              "labelSelector" (dict "matchLabels" (dict
-                "fabrikant.dev/component" "run-orchestrator"
-                "fabrikant.dev/installation" .Values.sandbox.kubernetes.installation))
-              "topologyKey" "kubernetes.io/hostname"))) | nindent 8 }}
+          "terms" $preferred) | nindent 8 }}

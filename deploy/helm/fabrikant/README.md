@@ -230,13 +230,13 @@ verify its certificate like the dispatcher does (the CA Secret is mounted into t
 The data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node. The chart
 makes that happen: the dispatcher has a required pod affinity to the server pod (the chart sets
 `FABRIKANT_K8S_RUN_JOB_AFFINITY` to the server's pod labels, so every run Job pod also requires the server's
-node), and the server has a preferred pod affinity to the release's running run Job pods (labelled
-`fabrikant.dev/component: run-orchestrator` and `fabrikant.dev/installation: <sandbox.kubernetes.installation>`),
-so a restarted server (`Recreate`, node drain) returns to the node where they still hold the claim instead of
-hanging in Multi-Attach. On multi-node clusters the run Jobs therefore share the server's node, while the
-execution pods in the step namespace still spread across nodes. A user-set `affinity` value is kept: the chart
-appends its terms to the user's terms. Fallbacks are a one-node cluster, or ReadWriteMany storage at the
-operator's own choice (not supported by the chart).
+node), and the server has preferred pod affinities to the release's running run Job pods (labelled
+`fabrikant.dev/component: run-orchestrator` and `fabrikant.dev/installation: <sandbox.kubernetes.installation>`)
+and to the dispatcher pod, so a restarted server (`Recreate`, node drain) returns to the node where they still
+hold the claim instead of hanging in Multi-Attach. On multi-node clusters the run Jobs therefore share the
+server's node, while the execution pods in the step namespace still spread across nodes. A user-set `affinity`
+value is kept: the chart appends its terms to the user's terms. Fallbacks are a one-node cluster, or
+ReadWriteMany storage at the operator's own choice (not supported by the chart).
 
 Multi-node check: on a kind cluster with two workers, deploy the chart with `dispatcher.enabled` and the
 Kubernetes sandbox runtime, start a run, and compare the `nodeName` of the server, dispatcher and run Job pods
