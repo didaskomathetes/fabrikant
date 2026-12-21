@@ -324,8 +324,11 @@ class Box:
 
 ARCH_W, ARCH_H = 960, 476
 PANEL_W, PANEL_Y, PANEL_H = 200, 40, 320
-ROWS = (84, 174, 264)  # top of the boxes in rows 1-3
+ROWS = (84, 174, 264, 354)  # top of the boxes in rows 1-4 (row 4: only the Outside column, beside the run store)
 COLUMNS = {"Inputs": 20, "Engine": 260, "Execution": 500, "Outside": 740}
+# Panel heights that differ from PANEL_H: the Outside column holds a fourth row (the tool gateway).
+PANEL_HEIGHTS = {"Outside": 410}
+GATEWAY_LANE_X = 720  # vertical lane between the Execution and Outside panels (sandbox -> tool gateway)
 
 
 def _box_at(column: str, row: int, title: str, sub: str, accent: str | None = None) -> Box:
@@ -347,6 +350,7 @@ def render_architecture() -> str:
         "egress": _box_at("Outside", 0, "Egress proxy", "default-deny allowlist", RUN),
         "internet": _box_at("Outside", 1, "Internet", "LLM APIs"),
         "host": _box_at("Outside", 2, "Code host", "GitHub · GitLab"),
+        "gateway": _box_at("Outside", 3, "Tool gateway", "memory · fetch · preview", RUN),
         "store": Box(300, 396, "Run store", "SQLite or PostgreSQL · records · session log", OK, w=360),
     }
     arrow_id = "ah"
@@ -374,7 +378,7 @@ def render_architecture() -> str:
         return out
 
     t, u, sp, sc, co, la = b["triggers"], b["ui"], b["specs"], b["scheduler"], b["conductor"], b["launcher"]
-    sb, ag, ru, eg, it, ho, st = (
+    sb, ag, ru, eg, it, ho, st, gw = (
         b["sandbox"],
         b["agent"],
         b["runner"],
@@ -382,6 +386,7 @@ def render_architecture() -> str:
         b["internet"],
         b["host"],
         b["store"],
+        b["gateway"],
     )
     gap = 2  # keep arrowheads off the box borders
     edges = [
@@ -407,12 +412,25 @@ def render_architecture() -> str:
         edge([(ru.right, ru.cy), (ho.x - gap, ho.cy)], flow=True),
         edge([(ru.cx - 30, ru.bottom), (ru.cx - 30, st.y - gap)]),
         edge([(co.right, co.cy), (480, co.cy), (480, st.y - gap)], start=True),
+        # The sandbox reaches the tool gateway in the egress network; the gateway forwards reads to the server.
+        edge(
+            [
+                (sb.right, sb.cy + 14),
+                (GATEWAY_LANE_X, sb.cy + 14),
+                (GATEWAY_LANE_X, gw.cy),
+                (gw.x - gap, gw.cy),
+            ],
+            dashed=True,
+            color=RUN,
+        ),
+        edge([(gw.x, gw.bottom - 8), (st.right + gap, gw.bottom - 8)], dashed=True, color=RUN),
     ]
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" viewBox="0 0 {ARCH_W} {ARCH_H}" '
         f'width="{ARCH_W}" height="{ARCH_H}" role="img" aria-label="fabrikant architecture: triggers, UI and specs '
         "feed the scheduler and the deterministic conductor; the run launcher starts a runner in a git worktree; "
-        "agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; results go to the "
+        "agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; a tool gateway in "
+        "the egress network serves them memory reads through the server (preview); results go to the "
         'code host as a branch and pull request; runs are recorded in the run store">',
         "<defs>",
         f'<marker id="{arrow_id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
@@ -428,7 +446,7 @@ def render_architecture() -> str:
     ]
     for name, x in COLUMNS.items():
         parts += [
-            f'<rect x="{x}" y="{PANEL_Y}" width="{PANEL_W}" height="{PANEL_H}" rx="12" fill="{PANEL}" '
+            f'<rect x="{x}" y="{PANEL_Y}" width="{PANEL_W}" height="{PANEL_HEIGHTS.get(name, PANEL_H)}" rx="12" fill="{PANEL}" '
             f'stroke="{LINE}" opacity="0.85"/>',
             f'<text x="{x + 16}" y="{PANEL_Y + 26}" font-family="{escape(MONO)}" font-size="11" letter-spacing="2" '
             f'fill="{DIM}">{escape(name.upper())}</text>',
@@ -438,6 +456,11 @@ def render_architecture() -> str:
     parts.append(
         f'<text x="{_num((u.right + co.x) / 2)}" y="{_num(u.cy + 26)}" text-anchor="middle" '
         f'font-family="{escape(SANS)}" font-size="10" fill="{ACC}">approval</text>'
+    )
+    # Edge label of the gateway's reads, above the edge into the run store.
+    parts.append(
+        f'<text x="{_num((st.right + gw.x) / 2)}" y="{_num(gw.bottom - 14)}" text-anchor="middle" '
+        f'font-family="{escape(SANS)}" font-size="10" fill="{RUN}">via server</text>'
     )
     for box in b.values():
         stroke = box.accent or LINE
