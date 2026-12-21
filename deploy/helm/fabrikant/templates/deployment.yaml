@@ -187,7 +187,16 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- /* Preferred: a restarted server (Recreate, node drain) returns to the node of the release's
+        running run Job pods, which still hold the ReadWriteOnce data claim (#797.2). */ -}}
+        {{- include "fabrikant.affinity" (dict
+          "user" .Values.affinity
+          "key" "preferredDuringSchedulingIgnoredDuringExecution"
+          "term" (dict
+            "weight" 100
+            "podAffinityTerm" (dict
+              "labelSelector" (dict "matchLabels" (dict
+                "fabrikant.dev/component" "run-orchestrator"
+                "fabrikant.dev/installation" .Values.sandbox.kubernetes.installation))
+              "topologyKey" "kubernetes.io/hostname"))) | nindent 8 }}

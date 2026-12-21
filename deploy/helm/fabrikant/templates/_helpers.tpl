@@ -43,6 +43,19 @@ the step namespace (the fabrikant-steps chart binds it there via `executor.servi
 {{- default (printf "%s-run-job" (include "fabrikant.fullname" .)) (((.Values.dispatcher).runJobServiceAccount).name) }}
 {{- end }}
 
+{{/* Pod affinity merged with the operator's `affinity` value: keeps the operator's affinity (node affinity,
+other pod affinity terms) and appends one term to podAffinity.<key>. Input: dict `user` (the affinity value),
+`key` (requiredDuringSchedulingIgnoredDuringExecution or preferredDuringSchedulingIgnoredDuringExecution) and
+`term` (the term the chart adds). */}}
+{{- define "fabrikant.affinity" -}}
+{{- $affinity := .user | default dict | deepCopy -}}
+{{- $podAffinity := get $affinity "podAffinity" | default dict | deepCopy -}}
+{{- $terms := get $podAffinity .key | default list | deepCopy -}}
+{{- $_ := set $podAffinity .key (append $terms .term) -}}
+{{- $_ := set $affinity "podAffinity" $podAffinity -}}
+{{- toYaml $affinity -}}
+{{- end }}
+
 {{- define "fabrikant.labels" -}}
 {{ include "fabrikant.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
