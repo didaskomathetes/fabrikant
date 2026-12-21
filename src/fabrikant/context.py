@@ -48,7 +48,7 @@ def missing_vars(text: str, ctx: Mapping[str, object]) -> list[str]:
 # Prompt tags that separate data from instructions (`<untrusted>`, `<context>`, and `<human_decision>`: a human's
 # answer to a `human_input` request, ADR 0078). Neutralized in the content so text cannot close a block or fake a
 # "trusted" one.
-_PROMPT_TAG_RE = re.compile(r"<(?=\s*/?\s*(?:untrusted|context|human_decision)\b)", re.IGNORECASE)
+_PROMPT_TAG_RE = re.compile(r"<(?=\s*+(?:/\s*+)?(?:untrusted|context|human_decision)\b)", re.IGNORECASE)
 
 
 def neutralize_prompt_tags(text: str) -> str:

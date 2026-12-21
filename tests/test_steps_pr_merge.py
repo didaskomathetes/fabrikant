@@ -974,6 +974,12 @@ def test_update_branch_pending_checks_at_deadline_fail_transient(monkeypatch):
     assert "test" in res["summary"] and host.merge_calls == 0
 
 
+def test_update_branch_host_error_without_deadline_raises_runtime_error():
+    update = pr_merge._BranchUpdate(_ChecksHost(), "o/r", 7, 0)  # type: ignore[reportArgumentType]
+    with pytest.raises(RuntimeError, match="without a deadline"):
+        update._host_error(RuntimeError("host down"), pr_merge._HostErrorBackoff())
+
+
 def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     host = _ChecksHost(

@@ -92,9 +92,9 @@ MESSAGES: dict[str, str] = {
     "cli.help.wait": "Follow the run until it finishes (the server executes it)",
     "cli.help.timeout": "Maximum seconds to wait with --wait (default: no limit)",
     "cli.state_until": " until {until}",
-    "cli.password_prompt": "Password: ",
-    "cli.password_repeat": "Repeat: ",
-    "cli.password_mismatch": "Passwords do not match",
+    "cli.password_prompt": "Password: ",  # NOSONAR # i18n message text, not a credential
+    "cli.password_repeat": "Repeat: ",  # NOSONAR # i18n message text, not a credential
+    "cli.password_mismatch": "Passwords do not match",  # NOSONAR # i18n message text, not a credential
     "cli.role_required": "Role required: fabrikant user role <name> <viewer|operator|admin>",
     "cli.agent_env_skipped": "agent-env: {key} skipped (newline in value)",
     "cli.egress_stopped": "✔ egress proxy stopped",
@@ -177,7 +177,7 @@ MESSAGES: dict[str, str] = {
     "cli.help.until": "Auto-resume time (ISO 8601, otherwise UTC)",
     "cli.help.user": "Manage users (FABRIKANT_AUTH=local, ADR 0030)",
     "cli.help.user_role": "Role of the user (add: default viewer)",
-    "cli.help.user_password_stdin": "Read the password from stdin (automation)",  # nosec B105 # i18n message text, not a credential
+    "cli.help.user_password_stdin": "Read the password from stdin (automation)",  # NOSONAR # nosec B105 # i18n message text, not a credential
     "cli.help.token": "Per-user API tokens for the hosted MCP endpoint (ADR 0064)",
     "cli.help.token_create": "Create a token for a user; prints its secret once",
     "cli.help.token_name": "Label, e.g. the client or machine it is for",
@@ -263,7 +263,7 @@ MESSAGES: dict[str, str] = {
     "auth.fabrikant_auth_unknown_allowed": "FABRIKANT_AUTH={value!r} unknown (allowed: {v2})",
     "auth.bind_to_refused_non_loopback": "Bind to {host} refused: non-loopback requires FABRIKANT_AUTH=local|oidc (create a user: `fabrikant user add <name>`).",
     "auth.role_unknown_allowed": "Role '{role}' unknown (allowed: {v2})",
-    "auth.password_too_short_at_least": "Password too short (at least {v1} characters)",
+    "auth.password_too_short_at_least": "Password too short (at least {v1} characters)",  # NOSONAR # i18n message text, not a credential
     "auth.invalid_username_empty_spaces_and": "Invalid username (empty; spaces, ':' and '/' are forbidden)",
     "auth.user_already_exists": "User '{name}' already exists",
     "auth.user_unknown": "User '{name}' unknown",
@@ -278,11 +278,11 @@ MESSAGES: dict[str, str] = {
     "backends.copilot.copilot_session_ended_without_a": "copilot: session ended without a final answer (JSONL without result event) — possible API outage or truncated stream",
     "backends.opencode.opencode_serve_not_reachable": "opencode serve not reachable: {v1}",
     "backends.opencode.is_opencode_serve_running_default": "{base} — is `opencode serve` running? (default port 4096, configured: {v2})",
-    "backends.opencode.server_answers_but_authentication_failed": "{base} — server answers, but authentication failed (401): check FABRIKANT_AGENT_PASSWORD",
+    "backends.opencode.server_answers_but_authentication_failed": "{base} — server answers, but authentication failed (401): check FABRIKANT_AGENT_PASSWORD",  # NOSONAR # i18n message text, not a credential
     "backends.opencode.session_without_substance_empty_wrong": "Session without substance (empty/wrong assistant messages, e.g. LLM 500)",
     "backends.opencode.opencode_session_create_without_id": "opencode: session create without id: {v1}",
     "backends.opencode.opencode_serve_not_reachable_2": "opencode serve not reachable: {v1}{hint}",
-    "backends.opencode.opencode_serve_not_reachable_password_hint": " (2.x: set FABRIKANT_AGENT_PASSWORD?)",  # nosec B105 # i18n message text, not a credential
+    "backends.opencode.opencode_serve_not_reachable_password_hint": " (2.x: set FABRIKANT_AGENT_PASSWORD?)",  # NOSONAR # nosec B105 # i18n message text, not a credential
     "backends.opencode.session_inactive_for_s_no": "Session inactive for {v1}s (no activity)",
     "backends.opencode_cli.provider_aliased": "opencode: connection '{name}' collides with a built-in provider id — registered as '{provider}' in the opencode config",
     "backends.opencode_cli.permission_rule_needs_permission_action": "opencode: permission rule needs permission + action: {rule!r}",

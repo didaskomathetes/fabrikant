@@ -56,7 +56,7 @@ to recheck the pinned inputs without publishing an image.
   Jobs in the cluster (the agent CLI comes from the stub sandbox image): a normal run ends as a terminal `pass`
   run record while its run Job exists, deleting a running run Job books it `interrupted`, canceling a running
   run books it `canceled` and removes its run Job and pods, and the same harness deletes the server Pod mid-run
-  (the dispatcher continues the run Job and the run ends `pass`; #858). The static approval (`approval: true`)
+  (the run Job keeps running and the run ends `pass`; #858). The static approval (`approval: true`)
   and `human_gate` gate scenarios pause at the gate and resume in a new run Job after a local operator
   approves through the API; the `human_gate` scenario serves the GitLab API stand-in in-cluster and writes a
   test token into the server's `/data/.config/gitlab/token`.

@@ -67,6 +67,7 @@
   "chat.llmTitle": "Chat-Modell (aktiver LLM-Provider)",
   "chat.modelTitle": "Modell innerhalb des Providers",
   "chat.inputPlaceholder": "z. B.  run my-app lint  — oder einfach fragen …",
+  "chat.inputLabel": "Nachricht",
   "chat.greeting": "Hey — ich bin der fabrikant-Copilot. `help` zeigt die Befehle; alles andere frage mich einfach.",
   "chat.me": "du",
   "chat.fabrikant": "fabrikant",

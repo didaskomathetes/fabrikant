@@ -18,7 +18,7 @@ from . import config
 from .i18n import t
 from .spec_expand import is_valid_name, load_template
 
-_FILE_MODE = 0o644  # mkstemp creates 0600; scaffolded specs are normal repo files
+_FILE_MODE = 0o644  # NOSONAR # readable non-executable spec file; mkstemp creates 0600
 
 
 def template_dirs() -> list[Path]:
@@ -82,7 +82,7 @@ def _write_atomic(path: Path, text: str, overwrite: bool) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.chmod(tmp, _FILE_MODE)
+        os.chmod(tmp, _FILE_MODE)  # NOSONAR # 0644 is intended for generated spec files
         if overwrite:
             os.replace(tmp, path)
         else:

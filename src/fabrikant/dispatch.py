@@ -134,21 +134,20 @@ class Dispatcher:
 
         Only the live owner of the run lease may book the failure: a dispatcher that lost
         ownership (or watched a run another dispatcher now owns) must not abort the winner."""
-        if lease is None or not lease.can_book_failure():
-            return
-        failure = classify_exception(error) if isinstance(error, BaseException) else Failure()
-        message = str(error)
-        try:
-            current = self.store.get_record(run_id, project)
-            if current is not None and current.get("status") == RunStatus.RUNNING.value:
-                aborted = self.store.abort(project, run_id, error=message, failure=failure)
-                if current.get("trigger_key"):
-                    # Retry attempt that never booked its own end: book the chain like _Attempt._finish_crashed.
-                    from . import retry_chains
+        if lease is not None and lease.can_book_failure():
+            failure = classify_exception(error) if isinstance(error, BaseException) else Failure()
+            message = str(error)
+            try:
+                current = self.store.get_record(run_id, project)
+                if current is not None and current.get("status") == RunStatus.RUNNING.value:
+                    aborted = self.store.abort(project, run_id, error=message, failure=failure)
+                    if current.get("trigger_key"):
+                        # Retry attempt that never booked its own end: book the chain like _Attempt._finish_crashed.
+                        from . import retry_chains
 
-                    retry_chains.record_run_end(project, aborted)
-        except (RunStoreError, OSError) as e:  # best effort: a store failure must not kill the dispatcher
-            _log.warning("%s", t("dispatch.book_failure_failed", run_id=run_id, error=e))
+                        retry_chains.record_run_end(project, aborted)
+            except (RunStoreError, OSError) as e:  # best effort: a store failure must not kill the dispatcher
+                _log.warning("%s", t("dispatch.book_failure_failed", run_id=run_id, error=e))
 
     def _watch(self, handle: RunHandle, claim: RunClaim, lease: run_lease.RunLease) -> None:
         """Wait for a dispatched run, book an unbooked failure, and release its slot claim and lease."""
@@ -300,26 +299,29 @@ class Dispatcher:
         for (project, run_id), entry in pending:
             self._forward_cancel(project, run_id, entry)
 
-    def _forward_cancel(self, project: str, run_id: str, entry: _Active) -> None:
-        """Forward one active run's cancel request to the launcher, retrying on the next tick on failure."""
+    def _forward_cancel(self, project: str, run_id: str, entry: _Active) -> bool:
+        """Forward one active run's cancel request to the launcher, retrying on the next tick on failure.
+
+        Returns True when the launcher accepted the cancel; False when there was nothing to send or it failed."""
         try:
             record = self.store.get_record(run_id, project)
         except (RunStoreError, OSError) as e:
             _log.warning("%s", t("dispatch.cancel_poll_failed", run_id=run_id, error=e))
-            return
+            return False
         if (
             record is None
             or str(record.get("status") or "") != RunStatus.RUNNING.value
             or not record.get("cancel_requested_at")
         ):
-            return
+            return False
         cancel = getattr(self.launcher, "cancel", None)
         if not callable(cancel):
-            return
+            return False
         with self._lock:
             if entry.cancel_sent:
-                return
+                return False
             entry.cancel_sent = True
+        sent: object = False
         try:
             sent = cancel(entry.handle)
         except Exception as e:  # noqa: BLE001 - one bad cancel must not stop the dispatcher
@@ -330,6 +332,7 @@ class Dispatcher:
             if not sent:
                 with self._lock:
                     entry.cancel_sent = False  # retry on the next tick
+        return bool(sent)
 
     def run_once(self) -> int:
         """Claim and start every queued run that fits the slots; returns how many started."""
@@ -368,6 +371,6 @@ class Dispatcher:
             with self._lock:
                 threads = [entry.thread for entry in self._active.values() if entry.thread is not None]
             if not threads:
-                return
+                break
             for thread in threads:
                 thread.join()
