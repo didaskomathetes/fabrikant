@@ -1,4 +1,7 @@
 // Settings/connections, chat, LLM providers, schedule, and the boot sequence. Split from app.js along the section seams; loaded last, shares the globals of all previous scripts.
+// Shared global owned by app.js (loaded earlier) — bare `var` declares it here for the
+// per-file analysis (Sonar javascript:S2703) without resetting the value; a `let` would collide.
+var runPanelRec;
 // ---- Settings: connections (ADR 0052) ----
 let connData = { connections: [], drivers: { agent: [], llm: [] } };
 
@@ -331,7 +334,9 @@ async function chatSend(e) {
   input.value = "";
   chatAdd("me", msg);
   const pend = chatPending();
-  const reqId = `c${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  // UI-only request id (pairs the pending bubble with its abort/settle) — not a token, secret or
+  // security-relevant value, so Math.random is sufficient here (no CSPRNG needed): Sonar S2245.
+  const reqId = `c${Date.now()}-${Math.random().toString(36).slice(2, 8)}`; // NOSONAR javascript:S2245
   chatAbort = new AbortController();
   // Replace the flex container (.chatpending) with a plain <span> so the text
   // flows the way it does in chatAdd() (inline-flex would lay <br>/lines side by side).

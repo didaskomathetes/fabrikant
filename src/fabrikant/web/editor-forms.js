@@ -1,5 +1,8 @@
 // ---- Form schema and field values of the graph edit card — split out of editor.js (reviewable-file limit) ----
 // Plain script, loaded after editor.js; all GE_* definitions and their only users travel together.
+// Shared global owned by editor.js (loaded earlier) — bare `var` declares it here for the
+// per-file analysis (Sonar javascript:S2703) without resetting the value; a `let` would collide.
+var geOpenSteps;
 // Field definition: [key, hint, type, opts?] — the label is the YAML key; hint = id of a `graph.hint.*` text
 // (placeholder or checkbox caption, "" = none). Types:
 //   text  single line · area  multi line · num  integer · float  decimal
@@ -369,7 +372,7 @@ function geReadField(el, def) {
   if (ftype === GE_FIELD.bool) return el.checked;
   if (ftype === GE_FIELD.num) {
     const v = el.value.trim();
-    return v === "" ? undefined : parseInt(v, 10);
+    return v === "" ? undefined : Number.parseInt(v, 10);
   }
   if (ftype === GE_FIELD.float) {
     const v = el.value.trim();

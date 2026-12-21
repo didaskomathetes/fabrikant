@@ -1,4 +1,9 @@
 // Step-aware log view + trace view. Split from app.js along the section seams; loaded after loopspec.js, shares its globals.
+// Shared globals owned by app.js / loopspec.js — bare `var` declares them here for the
+// per-file analysis (Sonar javascript:S2703) without resetting the value; a `let` would collide.
+var runPanelRec;
+var runStream;
+var runLogPoll;
 // ---- Step-aware log view ----
 // The engine writes per step `[HH:MM:SS] ▶ <name> [<type>]` and at the end `✔|✖ <name> …`.
 // From that, segment live: step bar (running step highlighted) + click = only

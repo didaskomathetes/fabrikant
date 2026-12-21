@@ -2,6 +2,13 @@
 // ---- Floating node card (#graphnode) — details + edit IN the graph ----
 // Absolute card in #graphview, anchored at the clicked node (renderedPosition),
 // follows on pan/zoom. Edits the draft (dry-run); save writes the spec.
+// Shared globals owned by graph.js (loaded earlier) — bare `var` declares them here for the
+// per-file analysis (Sonar javascript:S2703) without resetting the value; a `let` would collide.
+var graphSel;
+var graphCtxTarget;
+var graphCtxClose;
+var graphDrill;
+
 // Card kinds → the node color family (CSS `[data-kind]` on #graphnode) and the badge in the header. Template and
 // generated nodes (tstep, gloop) share their family but are read-only.
 const GN_KINDS = {
@@ -65,7 +72,9 @@ function graphCardLoop(name) {
 
 // Expanded step rows of the loop card (indices) — steps start collapsed so a long chain stays scannable; the set
 // belongs to one card (geOpenStepsFor = graphSel.id) and survives re-renders (type switch, add, move).
-let geOpenSteps = new Set();
+// `var` (not `let`): editor-forms.js assigns it too and re-declares it with a bare `var`
+// (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
+var geOpenSteps = new Set();
 let geOpenStepsFor = null;
 
 // Section heading of the card body: title, item count, optional action button on the right.
@@ -388,7 +397,7 @@ function graphNodeInputGn(name, draft, el) {
   const key = el.dataset.gn;
   if (graphSel.kind === "project") {
     if (key === "description") draft.description = el.value;
-    else if (key === "max_parallel") draft.max_parallel = el.value === "" ? "" : parseInt(el.value, 10);
+    else if (key === "max_parallel") draft.max_parallel = el.value === "" ? "" : Number.parseInt(el.value, 10);
     return;
   }
   const ldef = graphSel.kind === "loop" ? graphCardLoop(name) : null;
@@ -424,7 +433,7 @@ function graphNodeInputGe(name, el) {
   if (!loop) return true;
   const key = el.dataset.ge;
   const kind = el.dataset.geKind;
-  const idx = parseInt(el.dataset.geIdx, 10);
+  const idx = Number.parseInt(el.dataset.geIdx, 10);
   const obj = ((kind === "step" ? loop.steps : loop.triggers) || [])[idx];
   if (!obj) return true;
   // Type switch (step/trigger): the schema changes → re-render (values stay).
