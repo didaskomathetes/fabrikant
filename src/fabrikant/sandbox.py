@@ -67,7 +67,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config, egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
@@ -277,6 +277,133 @@ def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
     return env.get(ENABLE_VAR, "").strip().lower() in _TRUTHY
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxEnvironment:
+    """The sandbox/runtime configuration a process executes with (on/off, runtime, effective images).
+
+    Recorded on run records and in golden baselines so eval/replay can refuse to compare a
+    sandboxed baseline with an execution on a different environment (e.g. the host).
+    ``image`` is the resolved base image (process env plus the spec's ``sandbox.image``);
+    ``step_images`` holds each loop step's resolved effective image (step ``image:`` over the base),
+    aligned by index with the loop's steps. Older records omit ``step_images``."""
+
+    enabled: bool
+    runtime: str
+    image: str
+    step_images: tuple[str, ...] = ()
+
+    @classmethod
+    def current(cls, env: Mapping[str, str] | None = None) -> SandboxEnvironment:
+        """The configuration of the current process environment (without a spec/step override)."""
+        from .execution.registry import configured_runtime  # local: registry imports sandbox
+
+        env = os.environ if env is None else env
+        return cls(
+            enabled=sandbox_enabled(env),
+            runtime=configured_runtime(env),
+            image=(env.get(IMAGE_VAR, "") or "").strip() or DEFAULT_IMAGE,
+        )
+
+    @classmethod
+    def for_loop(
+        cls,
+        spec: Mapping[str, object] | None,
+        loop: Mapping[str, object] | None,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxEnvironment:
+        """Effective configuration of ``loop``'s executions: process env + spec ``sandbox:`` + per-step ``image:``.
+
+        Mirrors :meth:`SandboxConfig.for_run` image precedence (step ``image:`` over spec ``sandbox.image`` over
+        ``FABRIKANT_SANDBOX_IMAGE``/default). Image names are resolved through the deployment mapping; an
+        unconfigured name fails closed when the sandbox is enabled and keeps the base image when disabled
+        (where no image is used)."""
+        env = os.environ if env is None else env
+        base = cls.current(env)
+        spec_image = SandboxOverrides.from_spec(spec).image
+        if spec_image:
+            resolved = image_reference_for(spec_image, env)
+            if not resolved:
+                if base.enabled:
+                    raise ValueError(
+                        t(
+                            "sandbox.image_name_not_configured",
+                            name=spec_image,
+                            env_var=image_name_env_var(spec_image),
+                        )
+                    )
+                resolved = base.image
+            base_image = resolved
+        else:
+            base_image = base.image
+        step_images: list[str] = []
+        raw_steps = (loop or {}).get("steps")
+        for raw_step in raw_steps if isinstance(raw_steps, (list, tuple)) else []:
+            name = step_image_name(raw_step) if isinstance(raw_step, Mapping) else ""
+            if name:
+                resolved = image_reference_for(name, env)
+                if not resolved:
+                    if base.enabled:
+                        raise ValueError(
+                            t(
+                                "sandbox.image_name_not_configured",
+                                name=name,
+                                env_var=image_name_env_var(name),
+                            )
+                        )
+                    resolved = base_image
+                step_images.append(resolved)
+            else:
+                step_images.append(base_image)
+        return replace(base, image=base_image, step_images=tuple(step_images))
+
+    @classmethod
+    def from_dict(cls, d: Any) -> SandboxEnvironment | None:
+        """Parse a recorded configuration; ``None`` when absent or malformed (unknown/old record)."""
+        if not isinstance(d, dict):
+            return None
+        enabled, runtime, image = d.get("enabled"), d.get("runtime"), d.get("image")
+        if not isinstance(enabled, bool) or not isinstance(runtime, str) or not isinstance(image, str):
+            return None
+        raw_steps = d.get("step_images", [])
+        if raw_steps is None:
+            raw_steps = []
+        if not isinstance(raw_steps, list) or not all(isinstance(s, str) for s in raw_steps):
+            return None
+        return cls(enabled, runtime, image, tuple(raw_steps))
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to the recorded shape (``step_images`` only when recorded)."""
+        out: dict[str, object] = {"enabled": self.enabled, "runtime": self.runtime, "image": self.image}
+        if self.step_images:
+            out["step_images"] = list(self.step_images)
+        return out
+
+    def matches(self, other: SandboxEnvironment) -> bool:
+        """Whether two configurations execute a loop like-for-like (runtime/images matter only when enabled).
+
+        A legacy record without ``step_images`` compares the base image/runtime only."""
+        if self.enabled != other.enabled:
+            return False
+        if not self.enabled:
+            return True
+        if self.runtime != other.runtime or self.image != other.image:
+            return False
+        return not self.step_images or self.step_images == other.step_images
+
+    def describe(self) -> str:
+        """Human-readable description naming the configuration."""
+        if not self.enabled:
+            return t("sandbox.environment_off")
+        if self.step_images:
+            return t(
+                "sandbox.environment_on_steps",
+                runtime=self.runtime,
+                image=self.image,
+                steps=", ".join(self.step_images),
+            )
+        return t("sandbox.environment_on", runtime=self.runtime, image=self.image)
 
 
 def _helper_script_dirs() -> tuple[str, ...]:

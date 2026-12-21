@@ -11,6 +11,7 @@ from helpers import put_run
 from fabrikant import cli, engine, engine_worker, replay
 from fabrikant.launcher import InProcessLauncher, RunHandle, RunOutcome
 from fabrikant.runrequest import RunRequest
+from fabrikant.sandbox import SandboxEnvironment
 
 
 def _write_spec(projects_dir, name="p", loop="l"):
@@ -92,6 +93,8 @@ def test_replay_run_goes_through_run_request(spy, projects_dir, runs_dir):
             "spec_hash": "h",
             "vars": {"issue_number": 7},
             "steps": [],
+            # The run recorded the environment it ran in; replay refuses an unknown one (#860).
+            "sandbox": SandboxEnvironment.current().to_dict(),
         },
     )
     _orig, rec = replay.replay_run("orig-1", project="p", actor="tester", held_scope="p")

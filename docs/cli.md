@@ -22,10 +22,10 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
 | `run-job` | Run one serialized run request from FABRIKANT_RUN_REQUEST (orchestrator container) |
 | `dispatch` | Claim queued runs from the run store and start them (dispatcher; no HTTP) |
-| `replay <run_id> [--project <PROJECT>] [--yes]` | Re-execute a finished run with pinned inputs (ADR 0061) |
+| `replay <run_id> [--project <PROJECT>] [--yes] [--allow-unknown-environment]` | Re-execute a finished run with pinned inputs (ADR 0061) |
 | `golden capture <project> <loop> <run_id> [--name <NAME>] [--force]` | Pin a golden from a finished run |
 | `golden show <project> [<name>]` | Show goldens |
-| `eval [<project>] [<loop>] [--name <NAME>] [--golden <RUN_ID>] [--yes]` | Compare a loop against its golden baseline |
+| `eval [<project>] [<loop>] [--name <NAME>] [--golden <RUN_ID>] [--yes] [--allow-unknown-environment]` | Compare a loop against its golden baseline |
 | `runs [--project <PROJECT>] [--limit <LIMIT>]` | Run history, a single run, or its export |
 | `runs show <run_id> [--project <PROJECT>]` | Show a single run (fields, steps, session log) |
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
@@ -68,6 +68,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `run` | `--var <K=V>` | Initial variable (may be repeated; spec variables cannot be overridden) |
 | `replay` | `--project <PROJECT>` | Project (otherwise derived from the run) |
 | `replay` | `--yes` | Skip confirmation (required without a TTY) |
+| `replay` | `--allow-unknown-environment` | Run even if the baseline's sandbox configuration is unknown (prints a warning; comparison is not environment-checked) |
 | `golden capture` | `<run_id>` | Id of the finished baseline run |
 | `golden capture` | `--name <NAME>` | Golden name (default: loop name) |
 | `golden capture` | `--force` | Capture even if the run is already the baseline of another golden (its mark is replaced) |
@@ -77,6 +78,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `eval` | `--name <NAME>` | Golden name (default: loop name) |
 | `eval` | `--golden <RUN_ID>` | Resolve the golden from this run's run-store mark (ADR 0068) |
 | `eval` | `--yes` | Skip the confirmation prompt (required without a TTY) |
+| `eval` | `--allow-unknown-environment` | Run even if the baseline's sandbox configuration is unknown (prints a warning; comparison is not environment-checked) |
 | `serve` | `--port <PORT>` | Port (default 8321 / FABRIKANT_PORT) |
 | `serve` | `--host <HOST>` | Bind address (default 127.0.0.1 / FABRIKANT_HOST; otherwise FABRIKANT_AUTH=local) |
 | `mcp` | `--read-only` | Hide and block start_run and the spec-write tools |

@@ -57,6 +57,36 @@ def _read_everywhere(run_id: str, capsys) -> None:
     assert run_id in capsys.readouterr().out
 
 
+def test_run_record_stores_effective_sandbox_images(projects_dir, tmp_path, monkeypatch):
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:aaa")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "godot@sha256:bbb")
+    (projects_dir / f"{PROJECT}.fabrikant.yaml").write_text(
+        json.dumps(
+            {
+                "name": PROJECT,
+                "root": str(tmp_path),
+                "sandbox": {"image": "node"},
+                "loops": {
+                    "t": {
+                        "worktree": False,
+                        "steps": [
+                            {"type": "shell", "name": "build", "cmd": "true"},
+                            {"type": "shell", "name": "lint", "cmd": "true", "image": "godot"},
+                        ],
+                    }
+                },
+            }
+        )
+    )
+    record = engine.run_loop(PROJECT, "t")
+    assert record["status"] == "pass"
+    assert record["sandbox"]["image"] == "node@sha256:aaa"
+    assert record["sandbox"]["step_images"] == ["node@sha256:aaa", "godot@sha256:bbb"]
+    stored = stored_run(record["id"], PROJECT)
+    assert stored["sandbox"] == record["sandbox"]
+
+
 def test_successful_run_golden_eval_and_replay(projects_dir, tmp_path, capsys):
     _spec(projects_dir, tmp_path, _shell("build", "echo built"), _shell("check", "true"))
 
