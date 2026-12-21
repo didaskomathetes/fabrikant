@@ -54,10 +54,11 @@ postgresql:
   runAsUser: 999
   # gid of the image's `postgres` group.
   runAsGroup: 999
-  # Requests and limits of the database pod.
+  # Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and
+  # the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870.
   resources:
-    requests: {cpu: 100m, memory: 256Mi}
-    limits: {memory: 1Gi}
+    requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 256Mi}
+    limits: {memory: 1Gi, ephemeral-storage: 512Mi}
 
 # With `postgresql.enabled: false`: an external PostgreSQL (self-hosted or managed; only PostgreSQL is supported).
 database:
