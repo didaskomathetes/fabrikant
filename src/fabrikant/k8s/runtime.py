@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from .. import config, egress
+from ..envvars import RUN_ID_ENV
 from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
@@ -99,6 +100,7 @@ class KubernetesRuntime:
             env_keys=tuple(sorted(env)),
             in_bundle=str(exchange.in_bundle),
             out_dir=str(exchange.out_dir),
+            run_id=str(env.get(RUN_ID_ENV) or ""),
             helper_paths=tuple(dict.fromkeys(str(h) for h in helpers)),
             memory=cfg.memory,
             cpus=cfg.cpus,

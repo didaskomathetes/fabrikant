@@ -1032,6 +1032,8 @@ MESSAGES: dict[str, str] = {
     "config.dispatch_poll_interval_invalid": "Invalid {env}={value!r}: expected a finite positive number of seconds",
     "config.execution_invalid": "Invalid {env}={value!r}: expected `inprocess` or `dispatcher`",
     "dispatch.book_failure_failed": "dispatcher: could not book the failure of {run_id}: {error}",
+    "dispatch.cancel_failed": "dispatcher: could not cancel {run_id}: {error}",
+    "dispatch.cancel_poll_failed": "dispatcher: could not read run {run_id} for cancellation: {error}",
     "dispatch.run_failed_no_record": "dispatcher: run {run_id} failed without an error record",
     "dispatch.run_outcome_missing": "dispatcher: run {run_id} returned no outcome",
     "dispatch.start_blocked": "dispatcher: run {run_id} not started: {reason}",

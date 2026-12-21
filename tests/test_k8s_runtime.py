@@ -40,7 +40,7 @@ from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
-from fabrikant.k8s.request import PodRequest, pod_name, session_label  # noqa: E402
+from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
 from fabrikant.k8s.settings import (  # noqa: E402
     EXECUTION_ENV_PREFIX,
     ClientProcessEnv,
@@ -219,6 +219,13 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
 
 
+def test_execution_pod_labels_the_run_when_known():
+    req = _req(run_id="r-run-label")
+    pod = manifests.execution_pod(SETTINGS, req)
+    assert pod["metadata"]["labels"][manifests.LABEL_RUN_ID] == run_label("r-run-label")
+    assert manifests.LABEL_RUN_ID not in manifests.execution_pod(SETTINGS, _req())["metadata"]["labels"]
+
+
 def test_tmp_volume_is_sized_by_tmp_size(tmp_path):
     """The /tmp emptyDir is sized by `tmp_size` (test runners write temp files there); the default is
     larger than the old 256Mi so a parallel test run does not evict the pod."""
@@ -277,6 +284,16 @@ def test_runtime_command_names_keys_but_never_values(monkeypatch):
     assert req.env_keys == ("TOKEN",) and req.out_dir == "/x/ex/out" and req.helper_paths[-1] == "/h"
     assert rt.process_env({"TOKEN": "secret-value"})[EXECUTION_ENV_PREFIX + "TOKEN"] == "secret-value"
     assert rt.isolated is True and rt.name == "kubernetes"
+
+
+def test_runtime_command_carries_the_run_id_from_the_execution_env(monkeypatch):
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/fabrikant/sandbox/s", session_id="s")
+    argv = runtime.KubernetesRuntime().command(
+        sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, {runtime.RUN_ID_ENV: "r-1"}
+    )
+    assert PodRequest.from_json(argv[-1]).run_id == "r-1"
 
 
 def test_runtime_without_namespace_is_a_sandbox_error(monkeypatch):

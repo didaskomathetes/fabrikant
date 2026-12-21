@@ -174,6 +174,118 @@ def test_no_listening_socket_is_opened(monkeypatch, runs_dir):
     assert launcher.requests
 
 
+def test_dispatcher_cancels_active_run_once_on_cancel_request(runs_dir):
+    from fabrikant.runstore import STORE
+
+    _queued()
+    gate = threading.Event()
+    canceled: list[tuple[str, str]] = []
+
+    class _CancellableLauncher(_FakeLauncher):
+        def cancel(self, handle):
+            canceled.append((handle.run_id, handle.project))
+            return True
+
+    launcher = _CancellableLauncher(gate=gate)
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01)
+    try:
+        assert dispatcher.run_once() == 1
+        assert _wait_for(lambda: len(launcher.requests) == 1)
+        STORE.request_cancel("p", "q1", actor="ann", note="wrong deploy")
+        dispatcher.run_once()
+        dispatcher.run_once()
+    finally:
+        gate.set()
+        dispatcher.stop()
+    assert canceled == [("q1", "p")]
+    stored = stored_run("q1", "p")
+    assert stored["cancel_requested_by"] == "ann"
+    assert stored["cancel_requested_note"] == "wrong deploy"
+
+
+def test_dispatcher_retries_cancel_after_failure(runs_dir, caplog):
+    from fabrikant.i18n import t
+    from fabrikant.runstore import STORE
+
+    _queued()
+    gate = threading.Event()
+    attempts: list[tuple[str, str]] = []
+
+    class _FlakyCancelLauncher(_FakeLauncher):
+        def cancel(self, handle):
+            attempts.append((handle.run_id, handle.project))
+            if len(attempts) == 1:
+                raise RuntimeError("cancel down")
+            return True
+
+    launcher = _FlakyCancelLauncher(gate=gate)
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01)
+    caplog.set_level("WARNING")
+    try:
+        assert dispatcher.run_once() == 1
+        assert _wait_for(lambda: len(launcher.requests) == 1)
+        STORE.request_cancel("p", "q1", actor="ann", note="wrong deploy")
+        dispatcher.run_once()
+        assert _wait_for(lambda: t("dispatch.cancel_failed", run_id="q1", error="cancel down") in caplog.text)
+        assert len(attempts) == 1
+        dispatcher.run_once()  # the failure cleared the flag, so the next tick retries
+        assert len(attempts) == 2
+        dispatcher.run_once()
+        assert len(attempts) == 2  # success is not repeated
+    finally:
+        gate.set()
+        dispatcher.stop()
+    assert attempts == [("q1", "p"), ("q1", "p")]
+
+
+def test_dispatcher_retries_cancel_when_cancel_returns_false(runs_dir):
+    from fabrikant.runstore import STORE
+
+    _queued()
+    gate = threading.Event()
+    attempts: list[tuple[str, str]] = []
+
+    class _UnavailableCancelLauncher(_FakeLauncher):
+        def cancel(self, handle):
+            attempts.append((handle.run_id, handle.project))
+            return len(attempts) > 1
+
+    launcher = _UnavailableCancelLauncher(gate=gate)
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01)
+    try:
+        assert dispatcher.run_once() == 1
+        assert _wait_for(lambda: len(launcher.requests) == 1)
+        STORE.request_cancel("p", "q1", actor="ann", note="wrong deploy")
+        dispatcher.run_once()
+        assert len(attempts) == 1
+        dispatcher.run_once()  # the False return cleared the flag, so the next tick retries
+        assert len(attempts) == 2
+        dispatcher.run_once()
+        assert len(attempts) == 2  # success is not repeated
+    finally:
+        gate.set()
+        dispatcher.stop()
+    assert attempts == [("q1", "p"), ("q1", "p")]
+
+
+def test_dispatcher_logs_cancel_poll_failure(runs_dir, caplog):
+    from fabrikant.i18n import t
+    from fabrikant.runstore import RunStoreError
+
+    class _FailingGetStore:
+        def get_record(self, *_a, **_k):
+            raise RunStoreError("store down")
+
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01, store=cast(Any, _FailingGetStore()))
+    dispatcher._active[("p", "q1")] = dispatch._Active(
+        handle=RunHandle("q1", "p", launcher.name), claim=cast(Any, object())
+    )
+    caplog.set_level("WARNING")
+    dispatcher._poll_cancel_requests()
+    assert t("dispatch.cancel_poll_failed", run_id="q1", error="store down") in caplog.text
+
+
 def test_graceful_stop_waits_and_releases_claims(runs_dir):
     _queued()
     gate = threading.Event()

@@ -19,6 +19,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .envvars import RUN_ID_ENV
 from .gitops import (
     COMMIT_VIA_VAR,
     ENV_FILE_VAR,
@@ -74,8 +75,6 @@ def _iter_steps(spec: Mapping[str, Any], loop_name: str | None) -> Iterator[tupl
 
 def _run_id_env() -> str:
     """Name of the run-id variable fabrikant adds to shell and one-shot agent steps."""
-    from .steps.shell import RUN_ID_ENV
-
     return RUN_ID_ENV
 
 
