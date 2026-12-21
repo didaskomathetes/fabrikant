@@ -31,7 +31,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `dispatcher.runJobServiceAccount` | object |  | type `"object"` | The ServiceAccount of the run Job pods (ADR 0075 stage 3, #653): they create the execution pods in the step namespace — bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. |
 | `chatMcp` | object |  | type `"object"` | The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the Kubernetes sandbox runtime and `chat.enabled` in the fabrikant-steps release. |
 | `chatMcp.chatProxyPodSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | The step namespace's chat proxy pods, the only peers of the listener. |
-| `service` | object |  | — | — |
+| `service` | object |  | type `"object"` | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
 | `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. Spec directories under it may keep deployment-owned helper scripts; a same-named copy of a shipped helper is superseded by the image's packaged copy and reported as drift by `fabrikant validate` when it differs; the repository compatibility shim that only runs the packaged copy is treated as up to date (ADR 0107). |
@@ -94,6 +94,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `containerPort` | integer | `8321` | type `"integer"`; min `1024`; max `65535` | Port the server listens on inside the pod (FABRIKANT_PORT). |
 | `service.type` | string | `"ClusterIP"` | — | Kubernetes Service type. |
 | `service.port` | integer | `8321` | — | Port of the Service. |
+| `service.nodePort` | null | `null` | type `["integer", "null"]`; min `30000`; max `32767` | Fixed node port (30000-32767) with `type: NodePort` or `LoadBalancer`. Empty: Kubernetes picks one. The kind test cluster (scripts/kind-cluster.sh) maps a fixed node port to the host, so the tests need it pinned. |
 | `service.annotations` | object | `{}` | — | Annotations of the Service. |
 | `ingress.enabled` | boolean | `false` | — | Create an Ingress. |
 | `ingress.className` | string | `""` | — | Empty: the cluster's default ingress class. |

@@ -695,3 +695,21 @@ def test_run_job_settings_are_set_by_the_chart(needs_helm):
         )
         assert result.returncode != 0
         assert "set by the chart" in result.stderr
+
+
+def test_service_node_port_is_pinned_only_when_set(needs_helm):
+    default = _render()["Service"]["spec"]
+    assert default["type"] == "ClusterIP" and "nodePort" not in default["ports"][0]
+    pinned = _render("--set", "service.type=NodePort", "--set", "service.nodePort=30821")["Service"]["spec"]
+    assert pinned["type"] == "NodePort" and pinned["ports"][0]["nodePort"] == 30821
+    # A ClusterIP Service has no node port; a leftover value must not render an invalid one.
+    cluster_ip = _render("--set", "service.nodePort=30821")["Service"]["spec"]
+    assert "nodePort" not in cluster_ip["ports"][0]
+
+
+def test_service_node_port_outside_the_node_port_range_is_refused(needs_helm):
+    result = _helm(
+        "template", "fabrikant", str(CHART), "--set", "service.type=NodePort", "--set", "service.nodePort=8321"
+    )
+    assert result.returncode != 0
+    assert "nodePort" in result.stderr

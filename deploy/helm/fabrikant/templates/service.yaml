@@ -16,3 +16,6 @@ spec:
     - name: http
       port: {{ .Values.service.port }}
       targetPort: http
+      {{- if and .Values.service.nodePort (ne .Values.service.type "ClusterIP") }}
+      nodePort: {{ .Values.service.nodePort }}
+      {{- end }}

@@ -23,6 +23,12 @@
     "containerPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
     "runAsUser": {"type": "integer", "minimum": 1},
     "runAsGroup": {"type": "integer", "minimum": 1},
+    "service": {
+      "type": "object",
+      "properties": {
+        "nodePort": {"type": ["integer", "null"], "minimum": 30000, "maximum": 32767}
+      }
+    },
     "postgresql": {
       "type": "object",
       "properties": {

@@ -175,6 +175,9 @@ service:
   type: ClusterIP
   # Port of the Service.
   port: 8321
+  # Fixed node port (30000-32767) with `type: NodePort` or `LoadBalancer`. Empty: Kubernetes picks one. The kind
+  # test cluster (scripts/kind-cluster.sh) maps a fixed node port to the host, so the tests need it pinned.
+  nodePort: null
   # Annotations of the Service.
   annotations: {}
 

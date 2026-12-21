@@ -188,7 +188,11 @@ jobs:
           "$FABRIKANT_TEST_K8S_APP_RELEASE" "$FABRIKANT_TEST_K8S_NAMESPACE" "$FABRIKANT_TEST_K8S_GATE_IMAGE"
           "$FABRIKANT_TEST_K8S_IMAGE" test "$FABRIKANT_TEST_K8S_APP_TOKEN" >> "$GITHUB_ENV"
       - name: Kubernetes tests
-        run: uv run pytest -m "k8s and not perf" -n 4 --dist worksteal
+        # The tests share one server Deployment; the k8s_disruptive ones (deleting its Pod) would cut every other
+        # worker's port-forward, so they run on their own afterwards.
+        run: uv run pytest -m "k8s and not perf and not k8s_disruptive" -n 4 --dist worksteal
+      - name: Kubernetes tests that disrupt the shared server (serial)
+        run: uv run pytest -m "k8s and k8s_disruptive and not perf"
 
   classifier:
     # The `llm-guard` detector with its extra installed and the real model (tests/test_classifier_model.py). torch comes

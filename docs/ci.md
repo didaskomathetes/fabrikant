@@ -56,7 +56,11 @@ to recheck the pinned inputs without publishing an image.
   Jobs in the cluster (the agent CLI comes from the stub sandbox image): a normal run ends as a terminal `pass`
   run record while its run Job exists, deleting a running run Job books it `interrupted`, canceling a running
   run books it `canceled` and removes its run Job and pods, and the same harness deletes the server Pod mid-run
-  (the run Job keeps running and the run ends `pass`; #858). The static approval (`approval: true`)
+  (the run Job keeps running and the run ends `pass`; #858). The tests reach the server on a node port that the kind
+  cluster maps to `127.0.0.1:30821` on the host (`FABRIKANT_TEST_K8S_APP_URL`, printed by `app`), not through
+  `kubectl port-forward`: a tunnel dies whenever the server Pod is replaced. All tests share that one server, so the
+  ones that disrupt it (marker `k8s_disruptive`: deleting its Pod) run serially in a second step after the
+  parallel ones. The static approval (`approval: true`)
   and `human_gate` gate scenarios pause at the gate and resume in a new run Job after a local operator
   approves through the API; the `human_gate` scenario serves the GitLab API stand-in in-cluster and writes a
   test token into the server's `/data/.config/gitlab/token`.
@@ -75,6 +79,7 @@ to recheck the pinned inputs without publishing an image.
     FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:dev FABRIKANT_TEST_K8S_GATE_IMAGE=fabrikant:dev \
     FABRIKANT_TEST_K8S_PROXY_URL=<printed by isolate> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev \
     FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+    FABRIKANT_TEST_K8S_APP_URL=http://127.0.0.1:30821 \
     FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest -m k8s
   scripts/kind-cluster.sh down fabrikant-dev
   ```
@@ -106,13 +111,18 @@ to recheck the pinned inputs without publishing an image.
     --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace=fabrikant-test \
     --set sandbox.kubernetes.installation=test \
     --set sandbox.kubernetes.image="$registry/fabrikant-sandbox-stub:dev" \
-    --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev"
+    --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev" \
+    --set service.type=NodePort --set service.nodePort=30821
+  # The tests reach the server on a node port mapped to the host (not through kubectl port-forward, which a
+  # server Pod restart cuts); k3d maps it through its load balancer:
+  k3d cluster edit fabrikant --port-add "127.0.0.1:30821:30821@loadbalancer"
   FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
     FABRIKANT_TEST_K8S_IMAGE="$registry/fabrikant-sandbox-stub:dev" \
     FABRIKANT_TEST_K8S_GATE_IMAGE="$registry/fabrikant:dev" \
     FABRIKANT_TEST_K8S_PROXY_URL=http://steps-fabrikant-steps-egress-proxy.fabrikant-test.svc:8888 \
     FABRIKANT_TEST_K8S_CONTEXT=k3d-fabrikant \
     FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+    FABRIKANT_TEST_K8S_APP_URL=http://127.0.0.1:30821 \
     FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest -m k8s
   ```
 

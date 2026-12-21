@@ -116,7 +116,12 @@ def test_kubernetes_job_installs_the_chart_for_the_run_job_scenario():
     install = next(r for r in runs if "kind-cluster.sh app" in r)
     assert "kind-cluster.sh isolate" in next(r for r in runs if "isolate" in r)
     assert "FABRIKANT_TEST_K8S_APP_TOKEN" in install and '>> "$GITHUB_ENV"' in install
-    assert any('-m "k8s and not perf"' in r for r in runs)
+    # The tests that disrupt the shared server (deleting its Pod) run serially after the parallel ones.
+    k8s_runs = [r for r in runs if "pytest" in r and "k8s" in r]
+    assert len(k8s_runs) == 2, k8s_runs
+    parallel, serial = k8s_runs
+    assert '-m "k8s and not perf and not k8s_disruptive"' in parallel and " -n " in parallel
+    assert '-m "k8s and k8s_disruptive and not perf"' in serial and " -n " not in serial
 
 
 def test_quality_gates_present():

@@ -378,6 +378,8 @@
   "helm/fabrikant/sandbox/kubernetes/networkIsolation": {"values": ["\"off\"", "\"required\""]},
   "helm/fabrikant/sandbox/kubernetes/proxyUrl": {"types": ["string"]},
   "helm/fabrikant/sandbox/kubernetes/startupTimeoutSeconds": {"types": ["integer"]},
+  "helm/fabrikant/service": {"types": ["object"]},
+  "helm/fabrikant/service/nodePort": {"types": ["integer", "null"]},
   "helm/fabrikant/serviceAccount": {"types": ["object"]},
   "helm/fabrikant/serviceAccount/annotations": {"types": ["object"]},
   "helm/fabrikant/serviceAccount/create": {"types": ["boolean"]},
