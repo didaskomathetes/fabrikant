@@ -27,6 +27,10 @@ FROM ${BASE_IMAGE}
 
 USER root
 
+# pipefail (hadolint DL4006): the checksum pipe of the Godot download must fail the build.
+# The base image is Debian-based, so bash is present (as in the agent sandbox).
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 ARG GODOT_VERSION=4.7.2-stable
 # Official release zip Godot_v<version>_linux.x86_64.zip, verified by SHA-256 (the
 # extracted binary's sha256 is 8d106cbe…, pinned via the zip below). Same pattern as opencode.
@@ -36,12 +40,14 @@ ARG GODOT_AI_VERSION=4.3.1
 # Godot runtime deps: X11 client libs + fonts + audio for the editor; Vulkan loader +
 # mesa's lavapipe (software Vulkan — the sandbox has no GPU); Xvfb (virtual display);
 # curl (build-time Godot download only); unzip.
+# `=*` version globs (hadolint DL3008): apt resolves each to the base image's candidate —
+# the version an unpinned install gets today, declared so the layer is auditable.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        xvfb x11-common xauth unzip curl \
-        libvulkan1 mesa-vulkan-drivers \
-        libx11-6 libxcursor1 libxinerama1 libxrandr2 libxi6 libxext6 libxfixes3 libxrender1 libgl1 \
-        fontconfig libfreetype6 libasound2 \
+        xvfb=* x11-common=* xauth=* unzip=* curl=* \
+        libvulkan1=* mesa-vulkan-drivers=* \
+        libx11-6=* libxcursor1=* libxinerama1=* libxrandr2=* libxi6=* libxext6=* libxfixes3=* libxrender1=* libgl1=* \
+        fontconfig=* libfreetype6=* libasound2=* \
     && rm -rf /var/lib/apt/lists/*
 
 # Godot engine from the official release zip, verified by SHA-256.
