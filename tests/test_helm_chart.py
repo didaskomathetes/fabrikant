@@ -695,3 +695,27 @@ def test_run_job_settings_are_set_by_the_chart(needs_helm):
         )
         assert result.returncode != 0
         assert "set by the chart" in result.stderr
+
+
+def test_service_node_port_is_pinned_only_when_set(needs_helm):
+    default = _render()["Service"]["spec"]
+    assert default["type"] == "ClusterIP" and "nodePort" not in default["ports"][0]
+    pinned = _render("--set", "service.type=NodePort", "--set", "service.nodePort=30821")["Service"]["spec"]
+    assert pinned["type"] == "NodePort" and pinned["ports"][0]["nodePort"] == 30821
+    # A ClusterIP Service has no node port; a leftover value must not render an invalid one.
+    cluster_ip = _render("--set", "service.nodePort=30821")["Service"]["spec"]
+    assert "nodePort" not in cluster_ip["ports"][0]
+    balancer = _render("--set", "service.type=LoadBalancer", "--set", "service.nodePort=32767")["Service"]["spec"]
+    assert balancer["type"] == "LoadBalancer" and balancer["ports"][0]["nodePort"] == 32767
+    # Only NodePort and LoadBalancer Services have node ports (not ExternalName, nor a misspelled type).
+    external = _render("--set", "service.type=ExternalName", "--set", "service.nodePort=30821")["Service"]["spec"]
+    assert "nodePort" not in external["ports"][0]
+
+
+@pytest.mark.parametrize("port", ["29999", "32768"])
+def test_service_node_port_outside_the_node_port_range_is_refused(needs_helm, port):
+    result = _helm(
+        "template", "fabrikant", str(CHART), "--set", "service.type=NodePort", "--set", f"service.nodePort={port}"
+    )
+    assert result.returncode != 0
+    assert "nodePort" in result.stderr
