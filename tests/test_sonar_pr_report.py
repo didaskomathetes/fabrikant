@@ -874,11 +874,11 @@ def test_main_empty_public_url_has_no_links(mod, monkeypatch, tmp_path, capsys):
 # ---------------------------------------------------------------- Source scope, gate, analyzers (#755)
 def test_load_sonar_sources_and_matching(mod, tmp_path):
     pyproject = tmp_path / "pyproject.toml"
-    pyproject.write_text('[tool.sonar]\nsources = "src, lib/**"\ntest = "tests, integration"\n')
+    pyproject.write_text('[tool.sonar]\nsources = "src, lib/**"\ntests = "tests, integration"\n')
     assert mod.load_sonar_sources(pyproject) == ("src", "lib/**", "tests", "integration")
     pyproject.write_text('[tool.sonar]\nsources = "src"\n')
     assert mod.load_sonar_sources(pyproject) == ("src",)
-    pyproject.write_text('[tool.sonar]\ntest = "tests"\n')
+    pyproject.write_text('[tool.sonar]\ntests = "tests"\n')
     assert mod.load_sonar_sources(pyproject) == ("",)  # no sources = all files
     pyproject.write_text('[tool.sonar]\nprojectKey = "x"\n')
     assert mod.load_sonar_sources(pyproject) == ("",)  # no sources = match everything
