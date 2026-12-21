@@ -137,7 +137,7 @@ Standalone PR scans without a stamp still reuse a `coverage.xml` newer than the 
 — resolved from the trusted fabrikant mount next to `sonar-scan.sh` (the running version, never the PR checkout; ADR 0107) —
 writes a deterministic Markdown report to stdout: the PR analysis's quality gate (passed, failed with its
 failed conditions, or not computed), per changed file whether SonarQube analysed it (`[tool.sonar] sources` and
-`test` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), every open
+`tests` of pyproject.toml; a PR with no analysed file says so in one line instead of metrics/findings), every open
 finding of the PR analysis (including findings on lines outside the diff hunks, e.g. function-level rules on
 the `def` line; findings on changed lines are counted and listed with the others) — total, per severity, the
 most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
@@ -145,10 +145,9 @@ is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS name no 
 calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no links at all;
 (the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
 it turns the backlog into refactoring issues),
-analyzer findings on the changed lines for files Sonar does not index (`scripts/`, Dockerfiles, workflows — read
-from the lint reports, the only source for the tools Sonar has no analyzer for: shell, GitHub Actions; Sonar
-discards them there; only analyzers that ran and apply to the changed files are named, each with its finding
-count), coverage of the changed lines (`diff-cover`), PR key figures (without coverage rows when coverage was not
+analyzer findings on the changed lines (`scripts/`, Dockerfiles, workflows are in `sources` and also indexed
+by Sonar — read from the lint reports, the only source for the tools Sonar has no analyzer for: shell, GitHub
+Actions; only analyzers that ran and apply to the changed files are named, each with its finding count), coverage of the changed lines (`diff-cover`), PR key figures (without coverage rows when coverage was not
 measured); a scan without a coverage report (e.g. `SONAR_TEST_CMD=true`) or without an analyzer stage
 (`SONAR_LINT_CMD=`) gets `--no-coverage` / `--no-lint` from `sonar-scan.sh` (its own state, never inferred from
 files or log text): without measured coverage there is one note that the PR scan does not measure coverage (no

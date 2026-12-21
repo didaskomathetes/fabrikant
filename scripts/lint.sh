@@ -63,7 +63,7 @@ fi
 project="$resolved"
 cd "$project"
 RUFF_PATHS=(src tests scripts)
-REPORT_RUFF_PATHS=(src tests scripts)  # only what Sonar indexes ([tool.sonar] sources + test), otherwise "unresolved file" warnings
+REPORT_RUFF_PATHS=(src tests scripts)  # only what Sonar indexes ([tool.sonar] sources + tests), otherwise "unresolved file" warnings
 BANDIT_PATHS=(src)
 BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 

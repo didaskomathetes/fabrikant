@@ -1,14 +1,17 @@
 """`[tool.sonar]` of pyproject.toml: the analysis covers the infrastructure code (issue #756).
 
 Guards for the scanner configuration scripts/sonar-scan.sh runs with (pysonar reads it):
-sources/test are comma-separated strings, the nested `[tool.sonar.coverage]` table becomes
+sources/tests are comma-separated strings, the nested `[tool.sonar.coverage]` table becomes
 `sonar.coverage.exclusions`. A typo would silently narrow (or empty) the analysis.
 """
 
 from __future__ import annotations
 
+import re
+import shlex
 import tomllib
 from pathlib import Path
+from typing import TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT = ROOT / "pyproject.toml"
@@ -17,13 +20,30 @@ PYPROJECT = ROOT / "pyproject.toml"
 _INFRA = ("scripts", "deploy", ".github", "Dockerfile", "compose.yaml")
 
 
-def _sonar() -> dict:
+class _Coverage(TypedDict):
+    exclusions: str
+
+
+class _Sonar(TypedDict):
+    sources: str
+    tests: str
+    coverage: _Coverage
+
+
+def _sonar() -> _Sonar:
     with open(PYPROJECT, "rb") as f:
-        return tomllib.load(f)["tool"]["sonar"]
+        return cast(_Sonar, tomllib.load(f)["tool"]["sonar"])
 
 
-def _sources(sonar: dict) -> list[str]:
+def _sources(sonar: _Sonar) -> list[str]:
     return sonar["sources"].split(",")
+
+
+def _lint_array(lint: str, name: str) -> list[str]:
+    """Parse a bash array assignment from lint.sh, ignoring layout and comments."""
+    match = re.search(rf"^\s*{re.escape(name)}=\(([^)]*)\)", lint, flags=re.MULTILINE | re.DOTALL)
+    assert match, f"scripts/lint.sh has no {name}=(...) assignment"
+    return shlex.split(match.group(1), comments=True)
 
 
 def test_sources_cover_the_infrastructure_code():
@@ -35,13 +55,13 @@ def test_sources_cover_the_infrastructure_code():
 
 def test_sources_and_test_point_at_existing_paths():
     sonar = _sonar()
-    for path in _sources(sonar) + sonar["test"].split(","):
+    for path in _sources(sonar) + sonar["tests"].split(","):
         assert (ROOT / path).exists(), f"sonar path does not exist: {path}"
 
 
 def test_tests_stay_out_of_sources():
     sonar = _sonar()
-    assert sonar["test"] == "tests"
+    assert sonar["tests"] == "tests"
     assert "tests" not in _sources(sonar)
 
 
@@ -56,7 +76,22 @@ def test_coverage_exclusions_keep_unmeasured_files_out():
 def test_ruff_report_paths_match_what_sonar_indexes():
     """lint.sh --reports warns 'unresolved file' for paths Sonar does not index — keep them equal."""
     lint = (ROOT / "scripts" / "lint.sh").read_text()
-    assert "REPORT_RUFF_PATHS=(src tests scripts)" in lint
+    assert _lint_array(lint, "REPORT_RUFF_PATHS") == ["src", "tests", "scripts"]
+
+
+def test_ruff_report_paths_guard_tolerates_layout_but_rejects_an_extra_path():
+    lint = "REPORT_RUFF_PATHS=(\n  src\n  tests  # test scope\n  scripts\n)\n"
+    assert _lint_array(lint, "REPORT_RUFF_PATHS") == ["src", "tests", "scripts"]
+    assert _lint_array(lint.replace("scripts", "scripts extra"), "REPORT_RUFF_PATHS") != ["src", "tests", "scripts"]
+
+
+def test_ruff_report_paths_guard_requires_the_assignment():
+    try:
+        _lint_array("RUFF_PATHS=(src)\n", "REPORT_RUFF_PATHS")
+    except AssertionError as exc:
+        assert "REPORT_RUFF_PATHS" in str(exc)
+    else:
+        raise AssertionError("missing assignment must fail")
 
 
 def test_pysonar_maps_the_configuration_to_sonar_properties():
@@ -66,5 +101,6 @@ def test_pysonar_maps_the_configuration_to_sonar_properties():
     sonar = _sonar()
     props = TomlConfigurationLoader.load(PYPROJECT).sonar_properties
     assert props["sonar.sources"] == sonar["sources"]
-    assert props["sonar.test"] == sonar["test"]
+    assert props["sonar.tests"] == sonar["tests"]  # sonar.test is ignored by the scanner
+    assert "sonar.test" not in props
     assert props["sonar.coverage.exclusions"] == sonar["coverage"]["exclusions"]

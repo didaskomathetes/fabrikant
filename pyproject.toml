@@ -111,7 +111,7 @@ dev = [
 
 [tool.sonar]
 # SonarQube project key (pysonar scanner, see scripts/sonar-scan.sh + loop `sonar-scan`).
-# sources/test are COMMA-separated strings (SonarQube scanner format), not lists.
+# sources/tests are COMMA-separated strings (SonarQube scanner format), not lists.
 # The analysis covers the infrastructure code too (issue #756): helper scripts, the Helm
 # charts, .github and the root Dockerfile/compose.yaml — the Kubernetes/Docker/YAML rules
 # report on them, and the shellcheck/hadolint/actionlint findings of scripts/lint.sh
@@ -120,7 +120,7 @@ projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
 projectVersion = "0.3.0"
 sources = "src,scripts,deploy,.github,Dockerfile,compose.yaml"
-test = "tests"
+tests = "tests"
 # SonarQube issue exclusion (issue #757): python:S5332 (clear-text http://) does not apply to the Kubernetes
 # runtime package — its proxy/service URLs are in-cluster HTTP endpoints (the pods have no DNS/TLS for them).
 "issue.ignore.multicriteria" = "inClusterHttp"
