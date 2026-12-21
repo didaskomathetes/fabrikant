@@ -33,7 +33,9 @@
 #   SONAR_PROJECT_KEY     (default: fabrikant)
 #   SONAR_PROJECT_DIR     repo/directory to scan (default: <fabrikant>; relative = to the calling cwd)
 #   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant pytest → coverage.xml,
-#                         then browser tests → coverage-js.lcov); exit 1/2 = tests red
+#                         then browser tests → coverage-js.lcov; when Playwright Chromium is missing, the browser
+#                         half is skipped with a warning and no JS LCOV is reported). Use as is when set — the
+#                         override for environments without a browser; exit 1/2 = tests red
 #   SONAR_COVERAGE_PATHS  Cobertura reports for Sonar, comma/wildcards (default: coverage.xml);
 #                         set empty = not passed (the project's sonar-project.properties applies)
 #   SONAR_COVERAGE_TREE   git tree hash the provided coverage report is stamped for (e.g. from the engine's
@@ -196,11 +198,35 @@ if [ -z "$PROJECT_KEY" ]; then
   echo "[sonar-scan] WARNING: project key not derivable from $PROJECT_DIR/pyproject.toml — falling back to 'fabrikant' (set SONAR_PROJECT_KEY)" >&2
   PROJECT_KEY="fabrikant"
 fi
-DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q && uv run pytest -m "browser and not perf" -n 4 --dist worksteal -q'
-TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
+DEFAULT_PYTHON_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q'
+DEFAULT_BROWSER_TEST_CMD='uv run pytest -m "browser and not perf" -n 4 --dist worksteal -q'
+DEFAULT_TEST_CMD="$DEFAULT_PYTHON_TEST_CMD && $DEFAULT_BROWSER_TEST_CMD"
+# Deterministic Playwright Chromium probe (does not launch a browser): the executable path the
+# installed Playwright version expects must be present and executable.
+browser_available() {
+  (cd "$PROJECT_DIR" && uv run --no-sync python -c 'from pathlib import Path
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    exe = Path(p.chromium.executable_path)
+    raise SystemExit(0 if exe.is_file() else 1)') >/dev/null 2>&1
+}
+TEST_CMD="${SONAR_TEST_CMD:-}"
+BROWSER_TESTS_SKIPPED=""
+if [ -z "$TEST_CMD" ]; then
+  if browser_available; then
+    TEST_CMD="$DEFAULT_TEST_CMD"
+  else
+    TEST_CMD="$DEFAULT_PYTHON_TEST_CMD"
+    BROWSER_TESTS_SKIPPED=1
+  fi
+fi
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
 # JavaScript coverage from the browser tests: read next to the Python report when coverage is configured.
+# When the automatic browser-test skip removed those tests, no LCOV is expected (and a stale one is not claimed).
 JS_COVERAGE_PATHS="${SONAR_JS_COVERAGE_PATHS-${COVERAGE_PATHS:+coverage-js.lcov}}"
+if [ -n "$BROWSER_TESTS_SKIPPED" ] && [ -z "${SONAR_JS_COVERAGE_PATHS+x}" ]; then
+  JS_COVERAGE_PATHS=""
+fi
 # The trusted lint.sh next to this script lints the scanned project (which may be a read-only
 # helper mount's PR checkout elsewhere); single quotes are the point: LINT_CMD's executor expands
 # $SONAR_LINT_DIR later, while SONAR_PROJECT_DIR/FABRIKANT_DIR are passed in its environment.
@@ -460,6 +486,10 @@ elif [ -z "$STAMP_PROVIDED" ] && [ -n "$CLI_PR" ] && [ -f coverage.xml ] \
   log "Using existing coverage report (newer than HEAD) — tests skipped"
 fi
 if [ -z "$REUSE_COVERAGE" ]; then
+  if [ -n "$BROWSER_TESTS_SKIPPED" ]; then
+    log "WARNING: Playwright Chromium not found — skipping browser tests (Python tests + coverage.xml only;" \
+      "set SONAR_TEST_CMD to choose the tests explicitly)"
+  fi
   log "Tests + coverage report ($TEST_CMD) …"
   rc=0
   env "${SECRET_ENV_UNSET[@]}" bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?

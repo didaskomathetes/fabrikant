@@ -65,6 +65,8 @@ RUN_JOB_CA_DIR = "/etc/fabrikant/db-ca"
 RUN_JOB_CA_VOLUME = "db-ca"
 #: Name of the data PersistentVolumeClaim volume of a run Job pod (mounted when configured).
 RUN_JOB_DATA_VOLUME = "data"
+#: Topology key of the run Job pod affinity: nodes are identified by hostname.
+RUN_JOB_AFFINITY_TOPOLOGY_KEY = "kubernetes.io/hostname"
 
 CONTAINER = "sandbox"
 GATE = "isolation-gate"
@@ -385,6 +387,17 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     if volume_mounts:
         container["volumeMounts"] = volume_mounts
         pod_spec["volumes"] = volumes
+    if settings.run_job_affinity:
+        pod_spec["affinity"] = {
+            "podAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": [
+                    {
+                        "labelSelector": {"matchLabels": dict(settings.run_job_affinity)},
+                        "topologyKey": RUN_JOB_AFFINITY_TOPOLOGY_KEY,
+                    }
+                ]
+            }
+        }
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",

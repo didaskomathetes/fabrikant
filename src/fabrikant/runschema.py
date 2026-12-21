@@ -160,6 +160,8 @@ runs = Table(
     Column("pause_digest", Text),
     Column("agent_state_digest", Text),
     Column("golden", Text),
+    # Sandbox/runtime configuration the run executed with (JSON text: enabled, runtime, image).
+    Column("sandbox", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),
     Column("worktree_cleanup_error", Text),

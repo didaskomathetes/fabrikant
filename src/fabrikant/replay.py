@@ -14,11 +14,17 @@ steps, external state) is exactly what the diff report surfaces.
 
 from __future__ import annotations
 
+import logging
+
 from .engine import run_loop
+from .i18n import t
 from .runmodel import TERMINAL_RUN_STATUSES
 from .runs import get_run
+from .sandbox import SandboxEnvironment
 from .secrets import REDACTED
 from .specs import load_projects
+
+log = logging.getLogger("fabrikant.replay")
 
 TRIGGER_REPLAY = "replay"  # manual replay
 TRIGGER_EVAL = "eval"  # golden eval (Roadmap #130)
@@ -48,6 +54,10 @@ class ReplayError(Exception):
     """A replay is impossible (unknown run, non-terminal status, missing spec)."""
 
 
+class ReplayEnvironmentError(ReplayError):
+    """A replay was refused because the sandbox environment differs or is unknown."""
+
+
 def _pinned_vars(record: dict, spec: dict) -> dict:
     """Pinned input vars for a replay: the original run's `vars` minus the
     engine-derived keys (workdir, run_id, branch, …) and the spec's `env` keys
@@ -72,6 +82,7 @@ def replay_run(
     held_scope: str | None = None,
     original: dict | None = None,
     trigger: str = TRIGGER_REPLAY,
+    allow_unknown_environment: bool = False,
 ) -> tuple[dict, dict]:
     """Re-execute a finished run with pinned inputs.
 
@@ -82,7 +93,8 @@ def replay_run(
 
     ``trigger`` labels the re-run (:data:`TRIGGER_REPLAY` = manual replay,
     :data:`TRIGGER_EVAL` = golden eval, Roadmap #130) — it lands in the run record and the note but,
-    like replay, is purely informational (no reconcile trigger).
+    like replay, is purely informational (no reconcile trigger). Unknown recorded sandbox
+    configurations are refused unless ``allow_unknown_environment`` explicitly allows a warning.
     """
     orig = original if original is not None else get_run(run_id, project)
     if orig is None:
@@ -95,8 +107,16 @@ def replay_run(
     spec = load_projects().get(proj)
     if not spec or spec.get("_error"):
         raise ReplayError(f"Project '{proj}' (spec for run {run_id}) is not loadable")
-    if loop not in (spec.get("loops") or {}):
+    loop_def = (spec.get("loops") or {}).get(loop)
+    if loop_def is None:
         raise ReplayError(f"Loop '{loop}' of run {run_id} no longer exists in the spec")
+    _check_environment(
+        orig,
+        run_id,
+        spec=spec,
+        loop=loop_def,
+        allow_unknown_environment=allow_unknown_environment,
+    )
 
     rec = run_loop(
         proj,
@@ -109,6 +129,32 @@ def replay_run(
         replay_of=run_id,
     )
     return orig, rec
+
+
+def _check_environment(
+    original: dict,
+    run_id: str,
+    *,
+    spec: dict | None = None,
+    loop: dict | None = None,
+    allow_unknown_environment: bool = False,
+) -> None:
+    """Refuse a replay whose original run's recorded sandbox config differs from this process.
+
+    The current configuration is resolved for the loop's effective images (spec ``sandbox.image`` and per-step
+    ``image:``). Runs recorded before the configuration was stored are refused too; passing
+    ``allow_unknown_environment`` runs anyway with a warning."""
+    recorded = SandboxEnvironment.from_dict(original.get("sandbox"))
+    current = SandboxEnvironment.for_loop_or_none(spec, loop)
+    if recorded is None or current is None:
+        if not allow_unknown_environment:
+            raise ReplayEnvironmentError(t("replay.sandbox_unknown_refused", run_id=run_id))
+        log.warning(t("replay.sandbox_unknown", run_id=run_id))
+        return
+    if not recorded.matches(current):
+        raise ReplayEnvironmentError(
+            t("replay.sandbox_mismatch", run_id=run_id, baseline=recorded.describe(), current=current.describe())
+        )
 
 
 def _step_label(step: dict) -> str:

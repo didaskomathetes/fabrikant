@@ -935,12 +935,91 @@ def test_cli_pr_report_script_gets_javascript_coverage_flag(tmp_path, js_lcov, e
 
 def test_default_test_cmd_runs_python_and_browser_tests(tmp_path, green_server):
     calls = tmp_path / "pytest-calls"
-    uv = f'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    uv = (
+        'case "$*" in '
+        f'*playwright.sync_api*) echo PROBE >> "{calls}"; exit 0;; '
+        '*"command -v pysonar"*) exit 0;; '
+        "*pysonar*) exit 1;; "
+        f'*) echo "$*" >> "{calls}"; exit 0;; esac'
+    )
     p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     logged = calls.read_text()
+    assert "PROBE" in logged
     assert "not browser and not perf" in logged and "coverage.xml" in logged
-    assert "browser and not perf" in logged
+    assert "--dist worksteal" in logged
+    assert "skipping browser tests" not in p.stdout
+
+
+def test_default_test_cmd_skips_browser_tests_without_chromium(tmp_path, green_server):
+    """No Playwright Chromium: skip only the browser half, keep coverage.xml, claim no JS LCOV."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    # A stale LCOV from an earlier run must not be passed on / reported as this run's coverage.
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    calls = tmp_path / "pytest-calls"
+    args_file = tmp_path / "scan-args"
+    bindir = _bindir_with(tmp_path, scanner=f'printf "%s\\n" "$@" > "{args_file}"; exit 1')
+    uv = f'case "$*" in *playwright.sync_api*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=uv,
+        bindir=bindir,
+        extra_env={"SONAR_PROJECT_DIR": str(project), "SONAR_SCANNER": "scanner"},
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "--dist worksteal" not in logged
+    assert "WARNING: Playwright Chromium not found — skipping browser tests" in p.stdout
+    assert "no JavaScript coverage report" not in p.stdout
+    assert "sonar.javascript.lcov.reportPaths" not in args_file.read_text()
+
+
+def test_default_test_cmd_runs_browser_tests_with_chromium_and_js_lcov(tmp_path, green_server):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    calls = tmp_path / "pytest-calls"
+    args_file = tmp_path / "scan-args"
+    bindir = _bindir_with(tmp_path, scanner=f'printf "%s\\n" "$@" > "{args_file}"; exit 1')
+    uv = f'case "$*" in *playwright.sync_api*) exit 0;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=uv,
+        bindir=bindir,
+        extra_env={"SONAR_PROJECT_DIR": str(project), "SONAR_SCANNER": "scanner"},
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "--dist worksteal" in logged
+    assert "skipping browser tests" not in p.stdout
+    assert "-Dsonar.javascript.lcov.reportPaths=coverage-js.lcov" in args_file.read_text()
+
+
+def test_explicit_test_cmd_skips_browser_detection(tmp_path, green_server):
+    """An explicit SONAR_TEST_CMD is used as is, with no Chromium probe and no skip."""
+    calls = tmp_path / "calls"
+    bindir = _bindir_with(tmp_path, scanner="exit 1")
+    uv = f'case "$*" in *playwright.sync_api*) echo PROBE >> "{calls}"; exit 1;; *) exit 0;; esac'
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=uv,
+        bindir=bindir,
+        extra_env={"SONAR_TEST_CMD": f'echo CUSTOM >> "{calls}"', "SONAR_SCANNER": "scanner"},
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    content = calls.read_text()
+    assert "CUSTOM" in content
+    assert "PROBE" not in content
+    assert "skipping browser tests" not in p.stdout
 
 
 def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):

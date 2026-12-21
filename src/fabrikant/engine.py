@@ -714,6 +714,7 @@ def _init_record(
         spec_hash = ""
         with contextlib.suppress(Exception):
             spec_hash = hashlib.sha256(Path(spec["_path"]).read_bytes()).hexdigest()[:12]
+        run_sandbox = sandbox.SandboxEnvironment.for_loop_or_none(spec, loop)
         record = {
             "id": run_id,
             "project": project_name,
@@ -732,6 +733,8 @@ def _init_record(
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
         }
+        if run_sandbox is not None:
+            record["sandbox"] = run_sandbox.to_dict()
         with contextlib.suppress(RunStoreError):
             previous = STORE.get_record(run_id, project_name)
             if previous and previous.get("cancel_requested_at"):

@@ -196,4 +196,5 @@ markers = [
     "classifier: integration tests with the real injection classifier; skipped without FABRIKANT_TEST_CLASSIFIER",
     "gitlab: integration tests against a real GitLab; skipped without FABRIKANT_TEST_GITLAB_URL (fail with FABRIKANT_TEST_GITLAB_REQUIRED)",
     "perf: wall-clock budget tests; run serially (not with pytest-xdist -n)",
+    "k8s_disruptive: k8s tests that disrupt the shared server Deployment (delete its Pod); CI runs them serially after the parallel k8s tests",
 ]

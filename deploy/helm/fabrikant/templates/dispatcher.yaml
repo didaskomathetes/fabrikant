@@ -55,6 +55,9 @@ the run Job pods then carry those extras as secretKeyRefs without an operator-ma
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_VOLUME" (dict
   "claim" (include "fabrikant.claimName" .)
   "mountPath" .Values.persistence.mountPath | toJson) }}
+{{- /* The run Job pods share the server's node (required pod affinity): the ReadWriteOnce data claim lives
+there (#797.2). */ -}}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_AFFINITY" (include "fabrikant.serverSelectorLabels" . | fromYaml | toJson) }}
 {{- /* The run Job pods also need the data volume: the run's specs, clones and bare origin live there. */ -}}
 {{- $runJobEnv := list (dict "name" "FABRIKANT_HOME" "value" .Values.persistence.mountPath) }}
 {{- $external := and (not .Values.postgresql.enabled) $dbSecret }}
@@ -184,6 +187,13 @@ spec:
               mountPath: /etc/fabrikant/db-ca
               readOnly: true
             {{- end }}
+      affinity:
+        {{- include "fabrikant.affinity" (dict
+          "user" .Values.affinity
+          "key" "requiredDuringSchedulingIgnoredDuringExecution"
+          "terms" (list (dict
+            "labelSelector" (dict "matchLabels" (include "fabrikant.serverSelectorLabels" . | fromYaml))
+            "topologyKey" "kubernetes.io/hostname"))) | nindent 8 }}
       volumes:
         - name: data
           persistentVolumeClaim:
