@@ -38,6 +38,17 @@ EX_CONFIG = 78
 EX_NOTFOUND = 127
 
 
+# The script's built-in SonarQube address (`SONAR_HOST_URL` unset): `http://127.0.0.1:9000`.
+DEFAULT_HOST = ("127.0.0.1", 9000)
+
+
+def _default_host_listening() -> bool:
+    """Whether something answers on the script's default address (e.g. a developer's local SonarQube)."""
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(DEFAULT_HOST) == 0
+
+
 def _closed_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -166,6 +177,9 @@ def test_docker_start_failure_is_config(tmp_path):
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
 
 
+@pytest.mark.skipif(
+    _default_host_listening(), reason="a SonarQube listens on the default 127.0.0.1:9000, so the default is reachable"
+)
 def test_missing_docker_cli_without_host_url_is_config_with_hint(tmp_path):
     """No docker in the sandbox (k8s runner, #529), default name, no SONAR_HOST_URL: clear config error."""
     p = _run(tmp_path, token="tok", docker_on_path=False, extra_env={"SONAR_HOST_URL": None})
