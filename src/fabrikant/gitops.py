@@ -737,51 +737,123 @@ def cleanup_run_worktree(project: str, run_id: str) -> bool:
     return True
 
 
+def _run_lease_held_elsewhere(project: str, run_id: str) -> bool:
+    """Whether another live process (e.g. a run Job in another Pod/host) holds the run's store lease.
+
+    Called outside `lease_lock`: this reads the shared run store, while the lock must stay short
+    so live worktree heartbeats cannot expire behind database I/O (ADR 0028)."""
+    from . import run_lease
+
+    return run_lease.is_held_elsewhere(project, run_id)
+
+
+def _worktree_protected_from_cleanup(proj_dir: Path, wt: Path) -> bool:
+    """Whether ``wt`` belongs to a run that must survive startup cleanup (ADR 0028).
+
+    A paused run stays, as does a run whose shared run-liveness lease is held elsewhere
+    (a run Job in another Pod/container has a different PID namespace, so its worktree-lease
+    PID is not visible here; ADR 0075 / ADR 0084). The store read runs outside `lease_lock`."""
+    from .runs import get_run
+
+    record = get_run(wt.name, proj_dir.name)
+    if record and record.get("status") == "needs_approval":
+        return True
+    return _run_lease_held_elsewhere(proj_dir.name, wt.name)
+
+
+def _worktree_project_dirs() -> list[Path]:
+    """Existing project worktree directories below every worktree root."""
+    return [
+        proj_dir
+        for root in worktree_roots()
+        if root.is_dir()
+        for proj_dir in sorted(root.iterdir())
+        if proj_dir.is_dir()
+    ]
+
+
+def _worktree_subdirs(proj_dir: Path) -> list[Path]:
+    """Sorted worktree run directories of one project."""
+    return sorted(p for p in proj_dir.iterdir() if p.is_dir())
+
+
+def _claim_worktree(wt: Path) -> bool:
+    """Claims `wt` for cleanup; True if its lease was unheld and is now removed.
+
+    Check + lease removal are atomic under `lease_lock`, so a concurrent create/renew
+    either wins before the check or sees the removed lease (ADR 0028)."""
+    with lease_lock(wt):
+        if lease_held_by_other(wt):
+            return False
+        lease_path(wt).unlink(missing_ok=True)
+    return True
+
+
+def _cleanup_project_worktrees(proj_dir: Path, repo_root: Path, keep: set[str]) -> list[Path]:
+    """Clean up one project's orphaned worktrees and lease files, returning the removed worktrees."""
+    removed: list[Path] = []
+    for wt in _worktree_subdirs(proj_dir):
+        if wt.name in keep or _worktree_protected_from_cleanup(proj_dir, wt):
+            continue
+        if not _claim_worktree(wt):
+            continue
+        # Remove outside `lease_lock`: `remove_worktree` itself holds `repo_lock`
+        # (can block up to ~600 s) — `lease_lock` must never be held across it (ADR 0028).
+        remove_worktree(repo_root, wt)
+        removed.append(wt)
+    _remove_orphaned_leases(proj_dir, keep)
+    return removed
+
+
+def _project_repo_root(proj_dir: Path, specs: Mapping[str, dict]) -> Path | None:
+    """Repo root of a configured project, or None if the project has no usable `repo:` spec."""
+    spec = specs.get(proj_dir.name)
+    if not spec or spec.get("_error") or not spec.get("repo"):
+        return None
+    return Path(spec["root"])
+
+
+def _remove_legacy_project_worktree(proj_dir: Path, repo_root: Path) -> bool:
+    """Remove a legacy shared `<project>/` worktree; True if `proj_dir` was one."""
+    if not (proj_dir / ".git").exists():
+        return False
+    remove_worktree(repo_root, proj_dir)
+    return True
+
+
+def _cleanup_project(proj_dir: Path, specs: Mapping[str, dict], keep: set[str]) -> list[Path]:
+    """Remove orphaned worktrees of one configured project, returning the removed paths."""
+    repo_root = _project_repo_root(proj_dir, specs)
+    if repo_root is None:
+        return []
+    if _remove_legacy_project_worktree(proj_dir, repo_root):
+        return [proj_dir]
+    return _cleanup_project_worktrees(proj_dir, repo_root, keep)
+
+
 def cleanup_orphaned_worktrees(active_run_ids: set[str] | None = None) -> list[Path]:
     """Removes worktrees of orphaned runs (crash/kill) — call at startup (ADR 0028).
 
     Worktrees of paused runs (`needs_approval`) and `active_run_ids` are kept;
     a `running` record without an active process counts as crashed. Worktrees with a fresh
-    lease of another live process also stay (multi-process, ADR 0028).
-    The lease check + the claim (lease removal) run under `lease_lock`; the
-    removal of the worktree (`remove_worktree`, under `repo_lock`) happens outside,
-    so `lease_lock` is never held across the `repo_lock` acquisition.
+    lease of another live process also stay (multi-process, ADR 0028), as do worktrees whose
+    run-liveness lease is still held elsewhere (a run Job in another Pod/container, ADR 0075/0084).
+    The lease check + the claim (lease removal) run under `lease_lock`; the shared store
+    read and the removal of the worktree (`remove_worktree`, under `repo_lock`) happen
+    outside, so `lease_lock` is never held across a database read or `repo_lock` acquisition.
     Legacy worktrees (`<project>/` itself is a worktree) are removed as well,
     as are unheld lease files without a worktree. Searches all `worktree_roots()`.
     Returns the removed worktree paths."""
-    from .runs import get_run
     from .specs import load_projects
 
     removed: list[Path] = []
     keep = active_run_ids or set()
-    proj_dirs = [p for root in worktree_roots() if root.is_dir() for p in sorted(root.iterdir()) if p.is_dir()]
+    proj_dirs = _worktree_project_dirs()
     if not proj_dirs:
         return removed
     specs = load_projects()
     for proj_dir in proj_dirs:
-        spec = specs.get(proj_dir.name)
-        if not spec or spec.get("_error") or not spec.get("repo"):
-            continue
-        repo_root = Path(spec["root"])
-        if (proj_dir / ".git").exists():  # legacy: one shared worktree per project
-            remove_worktree(repo_root, proj_dir)
-            removed.append(proj_dir)
-            continue
-        for wt in sorted(p for p in proj_dir.iterdir() if p.is_dir()):
-            if wt.name in keep:
-                continue
-            record = get_run(wt.name, proj_dir.name)
-            if record and record.get("status") == "needs_approval":
-                continue
-            with lease_lock(wt):  # Claim: check + lease removal atomic with respect to create/renew
-                if lease_held_by_other(wt):
-                    continue
-                lease_path(wt).unlink(missing_ok=True)
-            # Remove outside `lease_lock`: `remove_worktree` itself holds `repo_lock`
-            # (can block up to ~600 s) — `lease_lock` must never be held across it (ADR 0028).
-            remove_worktree(repo_root, wt)
-            removed.append(wt)
-        _remove_orphaned_leases(proj_dir, keep)
+        removed.extend(_cleanup_project(proj_dir, specs, keep))
     return removed
 
 
@@ -789,10 +861,11 @@ def _remove_orphaned_leases(proj_dir: Path, keep: set[str]) -> None:
     """Remove lease files without a worktree (e.g. crash between lease and `ensure_worktree`).
 
     A fresh lease of another live process stays: its run may just be
-    creating the worktree."""
+    creating the worktree. A live run-liveness lease (possibly in another Pod/host)
+    protects it as well; the store read runs outside `lease_lock`."""
     for path in sorted(proj_dir.glob(f"*{config.WORKTREE_LEASE_SUFFIX}")):
         wt = path.with_name(path.name.removesuffix(config.WORKTREE_LEASE_SUFFIX))
-        if wt.name in keep or wt.exists():
+        if wt.name in keep or wt.exists() or _run_lease_held_elsewhere(proj_dir.name, wt.name):
             continue
         with lease_lock(wt):
             if not wt.exists() and not lease_held_by_other(wt):

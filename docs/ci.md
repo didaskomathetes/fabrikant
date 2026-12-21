@@ -56,8 +56,7 @@ to recheck the pinned inputs without publishing an image.
   `pass` run record while its run Job exists in the cluster (the agent CLI comes from the stub sandbox image);
   deleting a running run Job books it `interrupted`, and canceling a running run books it `canceled` and
   removes its run Job and pods. The same harness deletes the server Pod mid-run (the dispatcher continues
-  the run Job, which ends with a terminal record; the `pass` expectation is tracked in #858 and marked
-  `xfail` until it lands).
+  the run Job and the run ends `pass`; #858).
   Locally, against kind:
 
   ```bash

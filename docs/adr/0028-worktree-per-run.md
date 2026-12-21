@@ -1,9 +1,10 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation; references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-20: a paused run releases its local branch and re-attaches on resume)
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation; references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-20: a paused run releases its local branch and re-attaches on resume; amended 2026-12-21: startup cleanup honors the shared run-liveness lease so a run Job in another Pod keeps its worktree, #858)
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
 **Amendment 2026-12-08:** loop-level `max_parallel` for loops that must not run more than n times at once across all issues/PRs (issue #387).
 **Amendment 2026-12-20:** a paused run releases its local branch and re-attaches it on resume (ADR 0106, issue #709).
+**Amendment 2026-12-21:** `cleanup_orphaned_worktrees` also keeps a worktree (or orphaned lease file) while the run's shared run-liveness lease is held by another live process — e.g. a run Job in another Pod/container whose PID namespace hides its worktree-lease PID here (#858). The worktree filesystem stays host-local (only the instance whose host has them removes them); this consults the existing store lease (ADR 0075 stage 2) without implementing the broader cross-instance design of ADR 0084.
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
 **Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
 ADR 0020 (`worktree: false` loops occupy no slot instead of having their own lock).
@@ -109,8 +110,8 @@ the same process waits for that lease release (bounded by `config.WORKTREE_LEASE
 the worktree. The heartbeat renews only its own lease (token); if the lease is
 gone or has been taken over, it does not recreate it. Writing/renewing/deleting the lease run
 under a project-wide `flock` (`gitops.lease_lock`, `<WORKTREES_DIR>/<project>.lock`);
-the lock is host-local, multiple instances/hosts: issue #86 (closed), design in ADR 0084 (proposed). In cleanup, only the
-check + the claim (“check lease → remove lease”) run under `lease_lock`; the actual
+the lock is host-local, multiple instances/hosts: issue #86 (closed), design in ADR 0084 (proposed). In cleanup, the
+shared run-lease read happens before the lock; only the local check + the claim (“check lease → remove lease”) run under `lease_lock`; the actual
 removal of the worktree (`remove_worktree`, under `repo_lock`) happens **outside** of
 `lease_lock`, so that `lease_lock` is never held across the acquisition of `repo_lock`
 (`repo_lock` can block for up to ~600 s: `git fetch` + `git worktree add` of a
@@ -120,7 +121,11 @@ heartbeat of the orphaned run is dead.
 `cleanup_orphaned_worktrees` skips a worktree whose lease comes from
 **another** process whose PID is alive and whose heartbeat is younger than
 `config.WORKTREE_LEASE_TIMEOUT_S` (300 s). A missing/corrupt lease, the own PID, a dead
-PID or an expired heartbeat do not protect; `needs_approval` still protects.
+PID or an expired heartbeat do not protect; `needs_approval` still protects. It also keeps
+the worktree while the run's shared run-liveness lease in the run store (`run_lease.is_held_elsewhere`,
+ADR 0075 stage 2) is held by another live owner, so a server restart in another Pod does not
+remove the worktree of a run Job whose PID is not alive in the server's PID namespace (#858).
+The store read is outside `lease_lock` (the lock is host-local and only for the short file check/claim).
 The timeout only has to exceed the heartbeat interval plus a buffer for a one-off
 blocked heartbeat write (`300 s > 30 s + buffer`), **not** the time
 `repo_lock` is held: since `lease_lock` is held only for the short check/claim,
@@ -133,7 +138,8 @@ dedup and priority waiters (`runs.claim_run`) are process-local; parallel proces
 the same project can exceed the slot limit and start the same trigger
 twice. Cross-process slots/dedup are a follow-up topic (issue #86, closed; design in ADR 0084, proposed). Limitation:
 the PID check only applies on the same host. The run-liveness lease in the run store (`run_lease`, ADR 0075) lets
-the run reaper see live runs of other hosts; the worktree lease and its cleanup stay host-local.
+the run reaper and cleanup see live runs of other hosts/Pods; the worktree lease file remains host-local, and only
+the instance on whose host the worktree filesystem lives deletes it (ADR 0084 decision 4).
 
 ## Specs without `repo:`
 
