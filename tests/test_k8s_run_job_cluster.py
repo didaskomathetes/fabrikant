@@ -3,11 +3,12 @@
 The fabrikant chart installed by the CI ``kubernetes`` job (``scripts/kind-cluster.sh app``) runs the server
 and dispatcher in the release namespace with the Kubernetes sandbox runtime on; the dispatcher starts each run
 as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
-sandbox image (agent CLIs) and gate-free develop loops (no GitHub calls), plus an in-cluster fake GitLab for
-the bundled ``human_gate`` template. The runs are started through the server's HTTP API: a normal run must end
+sandbox image (agent CLIs), gate-free develop loops (no GitHub calls), gate-scenario loops carrying a static
+approval (``approval: true``) shell gate or a ``human_gate`` step, and an in-cluster fake GitLab serving the
+human gate's critical ADR diff. The runs are started through the server's HTTP API: a normal run must end
 as a terminal ``pass`` run record while its run Job exists in the cluster, deleting a running run's Job must
-book its run record as ``interrupted``, and the bundled static approval (``approval: true``) and ``human_gate``
-templates must pause at the gate and resume in a new run Job after a human operator approves them.
+book its run record as ``interrupted``, and the static approval (``approval: true``) and ``human_gate`` gate
+scenarios must pause at the gate and resume in a new run Job after a human operator approves them.
 """
 
 from __future__ import annotations
@@ -191,6 +192,10 @@ def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
     return _project_setup_script(name, spec)
 
 
+# Gate scenarios. The CI e2e runs the server in-cluster as a CI-harness simplification; ADR 0075's
+# acceptance criterion (server outside the cluster) is tracked for the maintainer's decision (issue
+# #654 / ADR 0075 amendment). The gate semantics under test — pause at the gate, approval starts a
+# resume Job — are placement-independent.
 def _approval_spec(name: str = APPROVAL_PROJECT) -> dict:
     return _project_spec(
         name,
@@ -399,6 +404,11 @@ ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 """
 
 
+def _manifest_list(items: list[dict]) -> dict:
+    """Wrap Kubernetes objects in a ``v1/List`` so ``kubectl apply -f -`` accepts the JSON stream."""
+    return {"apiVersion": "v1", "kind": "List", "items": items}
+
+
 def _fake_gitlab_manifest(image: str, image_pull_policy: str = "") -> list[dict]:
     container: dict = {
         "name": "gitlab",
@@ -476,7 +486,7 @@ def _fake_gitlab(namespace: str, fullname: str) -> Iterator[str]:
     containers = server["spec"]["template"]["spec"]["containers"]
     container = next((c for c in containers if c.get("name") == "server"), containers[0])
     manifest = _fake_gitlab_manifest(str(container["image"]), str(container.get("imagePullPolicy") or ""))
-    _kubectl("apply", "-f", "-", namespace=namespace, input_text=json.dumps(manifest))
+    _kubectl("apply", "-f", "-", namespace=namespace, input_text=json.dumps(_manifest_list(manifest)))
     try:
         _wait_deployment_available(namespace, FAKE_GITLAB_SERVICE)
         yield f"http://{FAKE_GITLAB_SERVICE}.{namespace}.svc:8080/api/v4"
@@ -596,7 +606,7 @@ def test_gate_run_job_scenarios_skip_when_not_configured(monkeypatch: pytest.Mon
         test_human_gate_pauses_and_resumes_as_a_run_job()
 
 
-def test_gate_scenario_specs_use_the_bundled_static_approval_and_human_gate_templates():
+def test_gate_scenario_specs_use_static_approval_and_human_gate_steps():
     approval = _approval_spec()
     approval_steps = approval["loops"]["develop"]["steps"]
     assert [s["name"] for s in approval_steps] == ["prepare", "work", "gate", "finish"]
@@ -640,6 +650,8 @@ def test_fake_gitlab_manifest_is_restricted_and_uses_the_server_image():
     }
     assert container["readinessProbe"]["httpGet"]["path"] == "/health"
     assert service["spec"]["ports"][0]["port"] == 8080
+    objects = [deployment, service]
+    assert _manifest_list(objects) == {"apiVersion": "v1", "kind": "List", "items": objects}
 
 
 def _run_jobs(namespace: str, run_id: str) -> list[dict]:
@@ -813,7 +825,7 @@ def test_deleting_the_run_job_books_the_run_interrupted():
 
 @pytest.mark.k8s
 def test_approval_gate_pauses_and_resumes_as_a_run_job():
-    """The bundled static approval gate pauses the run and a human approval starts a resume Job that completes it."""
+    """The static approval gate pauses the run and a human approval starts a resume Job that completes it."""
     namespace, _, token, fullname = _app_target()
     _start_project(namespace, fullname, _project_setup_script(APPROVAL_PROJECT, _approval_spec()))
     _create_operator(namespace, fullname, APPROVAL_OPERATOR, APPROVAL_PASSWORD)
@@ -831,7 +843,7 @@ def test_approval_gate_pauses_and_resumes_as_a_run_job():
 
 @pytest.mark.k8s
 def test_human_gate_pauses_and_resumes_as_a_run_job():
-    """The bundled human_gate template pauses on a critical ADR diff and a human approval resumes in a new Job."""
+    """The human_gate step pauses on a critical ADR diff and a human approval resumes in a new Job."""
     namespace, _, token, fullname = _app_target()
     _create_operator(namespace, fullname, HUMAN_GATE_OPERATOR, HUMAN_GATE_PASSWORD)
     _write_gitlab_token(namespace, fullname, GITLAB_TEST_TOKEN)
