@@ -56,6 +56,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Host-side git steps (`ship`, review and gate fix rounds) no longer fail with "Author identity unknown" on a
+  fresh installation, e.g. in a Kubernetes run Job pod: without `GIT_AUTHOR_*` / `GIT_COMMITTER_*` and without
+  `user.name` / `user.email` in git config they commit as fabrikant's local identity (#888).
 - Follow-ups to PR head binding (#809): a PR gate whose PR number or repository cannot be resolved fails closed too
   (a `pr_url`-only run on a spec without `github` no longer opens unbound); gate PR resolution prefers the gate's own
   PR link over the mutable `pr_number`; a cancel during the head read is no longer a transient error; `step_run` gate
