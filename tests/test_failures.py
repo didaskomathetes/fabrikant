@@ -262,11 +262,11 @@ def test_git_output(stderr, kind):
         ("API Error: 529 overloaded_error", K.TRANSIENT),
         ("Error: 429 Too Many Requests", K.TRANSIENT),
         ("API Error: 500 Internal error", K.TRANSIENT),
-        ('API Error: 401 {"type":"error"}', K.ENVIRONMENT),
+        ('API Error: 401 {"type":"error"}', K.AUTH),
         # Real: claude_code with a revoked or invalid login
-        ("Failed to authenticate: OAuth token revoked. Please log in again...", K.ENVIRONMENT),
-        ("Failed to authenticate. API Error: 401 Invalid bearer token", K.ENVIRONMENT),
-        ("OAuth token has expired. Please run /login", K.ENVIRONMENT),
+        ("Failed to authenticate: OAuth token revoked. Please log in again...", K.AUTH),
+        ("Failed to authenticate. API Error: 401 Invalid bearer token", K.AUTH),
+        ("OAuth token has expired. Please run /login", K.AUTH),
         ("Added a test for the OAuth token refresh", K.UNKNOWN),
         # Numbers without HTTP context (e.g. in claude_code agent output) are not a status code
         ("Fixed 401 lint findings in 502 files", K.UNKNOWN),
@@ -279,7 +279,7 @@ def test_git_output(stderr, kind):
         ("Quota exceeded for quota metric 'Generate Content API requests per minute'", K.TRANSIENT),
         ("429 RESOURCE_EXHAUSTED: Quota exceeded for metric requests per day", K.TRANSIENT),
         ("Quota exceeded. Upgrade your plan.", K.ENVIRONMENT),
-        ("Error: 401 Unauthorized", K.ENVIRONMENT),
+        ("Error: 401 Unauthorized", K.AUTH),
         # Technical terms in agent output are not an error pattern
         ("Refactored billing.py and the unauthorized-access handler", K.UNKNOWN),
         ("Your credit balance is too low to access the Anthropic API", K.ENVIRONMENT),

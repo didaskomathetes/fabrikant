@@ -311,7 +311,7 @@ function badge(text, cls) {
 const FAILED_RUN_STATUSES = ["error", "fail"];
 const FAILED_STEP_STATUSES = ["error", "fail", "timeout"];
 // Failure-class hints from the i18n catalog (keys `kind.<class>`).
-const FAILURE_KINDS = ["interrupted", "transient", "environment", "outcome", "unknown"];
+const FAILURE_KINDS = ["interrupted", "transient", "environment", "auth", "outcome", "unknown"];
 const kindHint = (kind) => tOr(`kind.${kind}`, kind);
 const kindLabel = (kind) => tOr(`kind.label.${kind}`, kind);
 const stateLabel = (st) => tOr(`state.label.${st}`, st);

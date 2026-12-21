@@ -36,6 +36,7 @@ import re
 
 from ..agentenv import CLAUDE_AUTH_VARS, passthrough
 from ..billing import Billing, from_auth
+from ..failures import classify_agent_output
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
@@ -209,6 +210,19 @@ class ClaudeCodeBackend(OneShotCliBackend):
             "tool_calls": calls,
         }
 
+    def _failed_result(self, base: dict, text: str, result: dict) -> dict:
+        """Failed result, with an actionable ``auth`` classification for rejected credentials."""
+        failure = classify_agent_output(text)
+        if failure.kind is FailureKind.AUTH or result.get("api_error_status") == 401:
+            detail = str(result.get("result") or text).strip()[:300]
+            return {
+                **base,
+                "status": "failed",
+                "text": t("backends.claude_code.auth_failed", detail=detail),
+                "failure_kind": FailureKind.AUTH.value,
+            }
+        return {**base, "status": "failed", "text": text[:300]}
+
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         d, calls = parse_stream(out)
         base = {
@@ -225,7 +239,9 @@ class ClaudeCodeBackend(OneShotCliBackend):
         if returncode != 0:
             # JSON result despite exit ≠ 0 (e.g. usage limit): `result` is the actual
             # message — the raw JSON beginning (duration_api_ms, …) says nothing (ADR 0035).
-            return {**base, "status": "failed", "text": str(d.get("result") or err or out)[:300]}
+            return self._failed_result(base, str(d.get("result") or err or out), d)
+        if d.get("is_error") and classify_agent_output(str(d.get("result") or "")).kind is FailureKind.AUTH:
+            return self._failed_result(base, str(d.get("result") or ""), d)
         usage = d.get("usage") or {}
         # Anthropic: input_tokens is only the uncached remainder — cache read/write come on top.
         cache_read = int(usage.get("cache_read_input_tokens") or 0)

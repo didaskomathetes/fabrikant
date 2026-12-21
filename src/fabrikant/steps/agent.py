@@ -278,6 +278,8 @@ def _restart_reason(last: dict, failure: Failure) -> str | None:
     of a result), ``"transient"`` (retryable status or text-classified transient error, e.g. a
     truncated stream), or ``None``. Context exhaustion is decided by the caller — it wins over
     both reasons."""
+    if failure.kind is FailureKind.AUTH:
+        return None  # stale credentials never heal by restarting a session
     if last.get("prose_failure"):
         return "prose"
     if last.get("retryable") or failure.kind is FailureKind.TRANSIENT:
@@ -395,6 +397,8 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     text = str(last.get("text") or "")
     exhausted = is_context_exhausted(text)
     failure = _context_exhausted(sid, emit) if exhausted else _session_failure(last)
+    if failure.kind is FailureKind.AUTH:
+        emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(

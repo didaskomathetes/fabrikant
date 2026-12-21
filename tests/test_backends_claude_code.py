@@ -502,3 +502,21 @@ def test_parse_partial_exposes_tools_and_text_while_running():
     assert partial["tokens"] == {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     done = _backend()._parse_partial(out + "\n" + json.dumps(SUCCESS_JSON), "")
     assert done["text"] == "pong" and done["tokens"]["output"] == 4 and done["cost"] == 0.13
+
+
+def test_parse_expired_oauth_token_is_actionable_auth_failure():
+    """Issue #543: expired subscription token → `auth` class + actionable credential hint."""
+    result = {
+        **SUCCESS_JSON,
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "api_error_status": 401,
+        "is_api_error_message": True,
+        "result": "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.",
+    }
+    r = _backend()._parse(_stream(result), "", 0)
+    assert r["status"] == "failed" and r["failure_kind"] == "auth"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" in r["text"] and "ANTHROPIC_API_KEY" in r["text"]
+    assert "OAuth token revoked" in r["text"]
+    r2 = _backend()._parse(_stream(result), "", 1)
+    assert r2["failure_kind"] == "auth" and "CLAUDE_CODE_OAUTH_TOKEN" in r2["text"]

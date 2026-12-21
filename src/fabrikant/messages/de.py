@@ -273,6 +273,8 @@ MESSAGES: dict[str, str] = {
     "backends._oneshot.one_shot_backend_exactly_one": "{v1}: One-Shot-Backend — genau ein Prompt pro Session",
     "backends._oneshot.popen_without_stdin": "{v1}: Popen ohne stdin",
     "backends._oneshot.inactive_for_s_no_activity": "{v1} inaktiv seit {v2}s (keine Aktivität)",
+    "backends.claude_code.auth_failed": "Claude-Code-Authentifizierung fehlgeschlagen ({detail}) — CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY prüfen: neu in Claude Code einloggen (claude setup-token) oder ANTHROPIC_API_KEY setzen",
+    "steps.agent.agent_auth_failed": "  ⚠ Agent-Authentifizierung fehlgeschlagen: {detail} — neu in Claude Code einloggen oder ANTHROPIC_API_KEY setzen (kein Retry: Zugangsdaten müssen zuerst korrigiert werden)",
     "backends.claude_code.managed_mcp_conflict": "claude_code: eingeschränkte Steps (tools/allowed_tools) brauchen --strict-mcp-config, das Claude Code verweigert, solange auf diesem Host eine Enterprise-managed-mcp.json liegt — auf einem Host ohne diese Datei ausführen ({detail})",
     "backends.codex.codex_no_output": "codex: kein Output",
     "backends.copilot.copilot_no_output": "copilot: kein Output",
