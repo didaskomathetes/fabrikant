@@ -92,6 +92,7 @@ TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
 # the spec names an operator-configured image; the deployment maps each name to its reference
 # (ideally digest-pinned) with one env var per name — `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`.
 IMAGE_NAME_ENV_PREFIX = "FABRIKANT_SANDBOX_IMAGE_"
+_IMAGE_NAME_NOT_CONFIGURED = "sandbox.image_name_not_configured"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
 CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
 CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
@@ -307,6 +308,31 @@ class SandboxEnvironment:
         )
 
     @classmethod
+    def for_loop_or_none(
+        cls,
+        spec: Mapping[str, object] | None,
+        loop: Mapping[str, object] | None,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxEnvironment | None:
+        """The effective configuration of ``loop``, or ``None`` when an image name cannot be resolved (unknown)."""
+        try:
+            return cls.for_loop(spec, loop, env)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _resolve_image(cls, name: str, fallback: str, enabled: bool, env: Mapping[str, str]) -> str:
+        """Resolve image ``name``; unconfigured names fail closed when sandboxed, else keep ``fallback``."""
+        resolved = image_reference_for(name, env)
+        if resolved:
+            return resolved
+        if enabled:
+            raise ValueError(
+                t(_IMAGE_NAME_NOT_CONFIGURED, name=name, env_var=image_name_env_var(name)),
+            )
+        return fallback
+
+    @classmethod
     def for_loop(
         cls,
         spec: Mapping[str, object] | None,
@@ -322,40 +348,12 @@ class SandboxEnvironment:
         env = os.environ if env is None else env
         base = cls.current(env)
         spec_image = SandboxOverrides.from_spec(spec).image
-        if spec_image:
-            resolved = image_reference_for(spec_image, env)
-            if not resolved:
-                if base.enabled:
-                    raise ValueError(
-                        t(
-                            "sandbox.image_name_not_configured",
-                            name=spec_image,
-                            env_var=image_name_env_var(spec_image),
-                        )
-                    )
-                resolved = base.image
-            base_image = resolved
-        else:
-            base_image = base.image
+        base_image = cls._resolve_image(spec_image, base.image, base.enabled, env) if spec_image else base.image
         step_images: list[str] = []
         raw_steps = (loop or {}).get("steps")
         for raw_step in raw_steps if isinstance(raw_steps, (list, tuple)) else []:
             name = step_image_name(raw_step) if isinstance(raw_step, Mapping) else ""
-            if name:
-                resolved = image_reference_for(name, env)
-                if not resolved:
-                    if base.enabled:
-                        raise ValueError(
-                            t(
-                                "sandbox.image_name_not_configured",
-                                name=name,
-                                env_var=image_name_env_var(name),
-                            )
-                        )
-                    resolved = base_image
-                step_images.append(resolved)
-            else:
-                step_images.append(base_image)
+            step_images.append(cls._resolve_image(name, base_image, base.enabled, env) if name else base_image)
         return replace(base, image=base_image, step_images=tuple(step_images))
 
     @classmethod
@@ -582,9 +580,7 @@ class SandboxOverrides:
         if image:
             image = image_reference_for(image, env)
             if not image:
-                raise ValueError(
-                    t("sandbox.image_name_not_configured", name=self.image, env_var=image_name_env_var(self.image))
-                )
+                raise ValueError(t(_IMAGE_NAME_NOT_CONFIGURED, name=self.image, env_var=image_name_env_var(self.image)))
         return replace(
             cfg,
             image=image or cfg.image,

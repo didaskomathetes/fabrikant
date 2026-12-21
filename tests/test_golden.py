@@ -1057,6 +1057,48 @@ def test_sandbox_environment_for_loop_resolves_spec_and_step_images():
     assert SandboxEnvironment.from_dict({**data, "step_images": "godot"}) is None
 
 
+def test_for_loop_unconfigured_images():
+    from fabrikant.sandbox import DEFAULT_IMAGE, SandboxEnvironment
+
+    enabled_env = {"FABRIKANT_SANDBOX": "1", "FABRIKANT_SANDBOX_RUNTIME": "docker", "FABRIKANT_SANDBOX_IMAGE": "base:1"}
+    spec = {"sandbox": {"image": "node"}}
+    with pytest.raises(ValueError, match="FABRIKANT_SANDBOX_IMAGE_NODE"):
+        SandboxEnvironment.for_loop(spec, {"steps": []}, enabled_env)
+    assert SandboxEnvironment.for_loop_or_none(spec, {"steps": []}, enabled_env) is None
+
+    step_loop = {"steps": [{"type": "shell", "cmd": "true", "image": "godot"}]}
+    with pytest.raises(ValueError, match="FABRIKANT_SANDBOX_IMAGE_GODOT"):
+        SandboxEnvironment.for_loop({"sandbox": {}}, step_loop, enabled_env)
+    assert SandboxEnvironment.for_loop_or_none({"sandbox": {}}, step_loop, enabled_env) is None
+
+    # Disabled sandbox: no image is used, so unconfigured names keep the base image (spec base, then step base).
+    disabled_env = {"FABRIKANT_SANDBOX": "0", "FABRIKANT_SANDBOX_IMAGE": "base:1"}
+    eff = SandboxEnvironment.for_loop(spec, step_loop, disabled_env)
+    assert eff.image == "base:1" and eff.step_images == ("base:1",)
+    assert SandboxEnvironment.for_loop({"sandbox": {}}, {"steps": []}, {}).image == DEFAULT_IMAGE
+    assert SandboxEnvironment.for_loop_or_none(spec, {"steps": []}, disabled_env) is not None
+
+
+def test_check_environment_unknown_current_loop_image(monkeypatch, caplog):
+    from fabrikant.i18n import t
+
+    _clear_sandbox_env(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
+    recorded = {"enabled": True, "runtime": "docker", "image": "node@sha256:aaa"}
+    spec = {"sandbox": {"image": "godot"}}
+    loop = {"steps": []}
+    with pytest.raises(golden.GoldenError) as e:
+        golden.check_environment(recorded, name="l", spec=spec, loop=loop)
+    assert str(e.value) == t("golden.sandbox_unknown_refused", name="l")
+    with caplog.at_level("WARNING", logger="fabrikant.golden"):
+        assert (
+            golden.check_environment(recorded, name="l", spec=spec, loop=loop, allow_unknown_environment=True) is False
+        )
+    assert t("golden.sandbox_unknown", name="l") in caplog.text
+
+
 def _write_spec_with_sandbox(projects_dir, step_image: str | None = None):
     root = projects_dir.parent / "proj"
     root.mkdir(parents=True, exist_ok=True)
