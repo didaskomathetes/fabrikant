@@ -22,6 +22,7 @@ import socket
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -63,6 +64,7 @@ RUN_DEADLINE_SECONDS = 180
 RUN_POLL_INTERVAL_SECONDS = 0.2
 HTTP_RETRY_ATTEMPTS = 6
 HTTP_RETRY_BACKOFF_SECONDS = 2.0
+TUNNEL_RESTART_ATTEMPTS = 3
 T = TypeVar("T")
 
 
@@ -91,24 +93,107 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _retry_transient_http(operation: Callable[[], T]) -> T:
+def _is_connection_refused(exc: BaseException) -> bool:
+    """Whether ``exc`` is a connection-refused failure (directly or wrapped in ``URLError``)."""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ConnectionRefusedError)
+
+
+def _origin(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _retry_transient_http(
+    operation: Callable[[], T],
+    recover: Callable[[BaseException], None] | None = None,
+) -> T:
     """Run an HTTP operation with bounded retries on transient connection drops.
 
     A dropped ``kubectl port-forward`` surfaces as ``http.client.RemoteDisconnected``,
     ``ConnectionError`` or another connection ``OSError``; a drop mid-body surfaces as
     ``http.client.IncompleteRead``. Retry those up to ``HTTP_RETRY_ATTEMPTS`` total attempts
     with a short fixed backoff; when the budget is exhausted, re-raise the last error unchanged
-    so a genuine outage still fails the test. Truncated JSON bodies (``json.JSONDecodeError``)
-    are not retried, by design: a parse failure is a content problem, not a connection drop.
+    so a genuine outage still fails the test. ``recover`` is called before each retry so a
+    connection-refused failure can re-establish a dead port-forward tunnel. Truncated JSON
+    bodies (``json.JSONDecodeError``) are not retried, by design: a parse failure is a content
+    problem, not a connection drop.
     """
     for attempt in range(HTTP_RETRY_ATTEMPTS):
         try:
             return operation()
-        except (OSError, http.client.IncompleteRead):
+        except (OSError, http.client.IncompleteRead) as exc:
+            if recover is not None:
+                recover(exc)
             if attempt == HTTP_RETRY_ATTEMPTS - 1:
                 raise
             time.sleep(HTTP_RETRY_BACKOFF_SECONDS)
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+class _PortForward:
+    """A restartable ``kubectl port-forward`` tunnel to the server Service."""
+
+    def __init__(self, namespace: str, fullname: str) -> None:
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        cmd = ["kubectl"]
+        context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
+        if context:
+            cmd += ["--context", context]
+        cmd += ["-n", namespace, "port-forward", f"svc/{fullname}", f"{self.port}:{SERVER_PORT}"]
+        self.command = cmd
+        self.process: subprocess.Popen[str] | None = None
+
+    def start(self) -> bool:
+        """Spawn kubectl and wait (bounded by ``HEALTH_DEADLINE_SECONDS``) for ``/api/health``."""
+        self.process = subprocess.Popen(self.command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                return False
+            try:
+                with urllib.request.urlopen(f"{self.base}/api/health", timeout=10) as resp:
+                    if resp.status == 200:
+                        return True
+            except OSError:
+                pass
+            time.sleep(HEALTH_POLL_INTERVAL_SECONDS)
+        return False
+
+    def is_alive(self) -> bool:
+        return self.process is not None and self.process.poll() is None
+
+    def stop(self) -> None:
+        if self.process is None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        self.process = None
+
+    def ensure_alive(self) -> None:
+        """Restart the tunnel if its kubectl process has exited."""
+        if not self.is_alive():
+            self.restart()
+
+    def restart(self) -> None:
+        """Restart kubectl on the same free port, bounded by ``TUNNEL_RESTART_ATTEMPTS``."""
+        for _ in range(TUNNEL_RESTART_ATTEMPTS):
+            self.stop()
+            if self.start():
+                return
+        pytest.fail(
+            "kubectl port-forward to the fabrikant server could not be re-established after "
+            f"{TUNNEL_RESTART_ATTEMPTS} attempts"
+        )
+
+
+_ACTIVE_FORWARDS: dict[str, _PortForward] = {}
 
 
 def _http_response(
@@ -118,6 +203,7 @@ def _http_response(
     token: str = "",
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict, dict[str, str]]:
+    forward = _ACTIVE_FORWARDS.get(_origin(url))
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode() if body is not None else None,
@@ -130,6 +216,8 @@ def _http_response(
     )
 
     def send() -> tuple[int, dict, dict[str, str]]:
+        if forward is not None:
+            forward.ensure_alive()
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 raw = resp.read().decode()
@@ -138,7 +226,11 @@ def _http_response(
             raw = e.read().decode()
             return e.code, json.loads(raw) if raw else {}, {k.lower(): v for k, v in e.headers.items()}
 
-    return _retry_transient_http(send)
+    def recover(exc: BaseException) -> None:
+        if forward is not None and _is_connection_refused(exc):
+            forward.restart()
+
+    return _retry_transient_http(send, recover)
 
 
 def _http(
@@ -536,37 +628,21 @@ def _fake_gitlab(namespace: str, fullname: str) -> Iterator[str]:
 
 @contextmanager
 def _server_forward(namespace: str, fullname: str) -> Iterator[str]:
-    """Port-forward the server Service and yield its base URL once /api/health answers."""
-    port = _free_port()
-    cmd = ["kubectl"]
-    context = os.environ.get(K8S_CONTEXT_ENV, "").strip()
-    if context:
-        cmd += ["--context", context]
-    cmd += ["-n", namespace, "port-forward", f"svc/{fullname}", f"{port}:{SERVER_PORT}"]
-    forward = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
-    base = f"http://127.0.0.1:{port}"
+    """Port-forward the server Service and yield its base URL once /api/health answers.
+
+    The tunnel is registered by origin so ``_http_response`` can restart kubectl on the same free
+    port if the process exits mid-test instead of failing every later request with connection refused.
+    """
+    forward = _PortForward(namespace, fullname)
+    if not forward.start():
+        forward.stop()
+        pytest.fail("manager API did not become reachable through port-forward")
+    _ACTIVE_FORWARDS[forward.base] = forward
     try:
-        deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
-        while time.monotonic() < deadline:
-            if forward.poll() is not None:
-                pytest.fail("kubectl port-forward to the fabrikant server exited")
-            try:
-                status, _ = _http(f"{base}/api/health")
-                if status == 200:
-                    break
-            except OSError:
-                pass
-            time.sleep(HEALTH_POLL_INTERVAL_SECONDS)
-        else:
-            pytest.fail("manager API did not become reachable through port-forward")
-        yield base
+        yield forward.base
     finally:
-        forward.terminate()
-        try:
-            forward.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            forward.kill()
-            forward.wait(timeout=5)
+        _ACTIVE_FORWARDS.pop(forward.base, None)
+        forward.stop()
 
 
 def _start_run(base: str, token: str, project: str) -> str:
@@ -576,7 +652,12 @@ def _start_run(base: str, token: str, project: str) -> str:
 
 
 def _read_record(base: str, token: str, project: str, run_id: str) -> dict:
-    status, record = _http(f"{base}/api/run/{run_id}?project={project}", token=token)
+    try:
+        status, record = _http(f"{base}/api/run/{run_id}?project={project}", token=token)
+    except (ConnectionRefusedError, urllib.error.URLError) as exc:
+        if _is_connection_refused(exc):
+            return {}
+        raise
     assert status == 200, record
     return record
 
@@ -817,6 +898,235 @@ def test_http_retry_budget_exhausted_propagates_incomplete_read(monkeypatch: pyt
     assert exc_info.value is failure
     assert attempts == HTTP_RETRY_ATTEMPTS
     assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS] * (HTTP_RETRY_ATTEMPTS - 1)
+
+
+class _FakeForwardProcess:
+    """Stand-in for a ``kubectl port-forward`` Popen whose liveness tests control."""
+
+    def __init__(self, returncode: int | None = None) -> None:
+        self.returncode = returncode
+        self.terminated = False
+        self.killed = False
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode or 0
+
+
+class _StubbornForwardProcess(_FakeForwardProcess):
+    """Popen double that ignores SIGTERM until ``kill`` is called."""
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("kubectl", timeout or 0)
+        return self.returncode
+
+
+def test_server_forward_restarts_tunnel_after_process_exit(monkeypatch: pytest.MonkeyPatch):
+    processes: list[_FakeForwardProcess] = []
+    commands: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> _FakeForwardProcess:
+        process = _FakeForwardProcess()
+        processes.append(process)
+        commands.append(list(cmd))
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=0: _StubHttpResponse({"status": "ok"}))
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    with _server_forward("ns", "release") as base:
+        processes[0].returncode = 1
+        status, payload = _http(f"{base}/api/health")
+        assert (status, payload) == (200, {"status": "ok"})
+
+    assert len(processes) == 2
+    assert commands[0] == commands[1]
+    assert processes[0].terminated
+    assert processes[1].terminated
+
+
+def test_server_forward_restarts_on_connection_refused_while_process_alive(monkeypatch: pytest.MonkeyPatch):
+    processes: list[_FakeForwardProcess] = []
+    failed = False
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> _FakeForwardProcess:
+        process = _FakeForwardProcess()
+        processes.append(process)
+        return process
+
+    def fake_urlopen(req: urllib.request.Request | str, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal failed
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith("/api/health"):
+            return _StubHttpResponse({"status": "ok"})
+        if not failed:
+            failed = True
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        return _StubHttpResponse({"status": "ok"})
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    with _server_forward("ns", "release") as base:
+        status, payload = _http(f"{base}/api/run/run-1")
+
+    assert (status, payload) == (200, {"status": "ok"})
+    assert len(processes) == 2
+    assert processes[0].terminated
+
+
+def test_http_does_not_restart_tunnel_on_established_connection_drop(monkeypatch: pytest.MonkeyPatch):
+    processes: list[_FakeForwardProcess] = []
+    drop = False
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> _FakeForwardProcess:
+        process = _FakeForwardProcess()
+        processes.append(process)
+        return process
+
+    def fake_urlopen(req: urllib.request.Request | str, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal drop
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith("/api/health"):
+            return _StubHttpResponse({"status": "ok"})
+        if not drop:
+            drop = True
+            raise http.client.RemoteDisconnected("port-forward dropped")
+        return _StubHttpResponse({"ok": True})
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    with _server_forward("ns", "release") as base:
+        status, payload = _http(f"{base}/api/run/run-1")
+
+    assert (status, payload) == (200, {"ok": True})
+    assert len(processes) == 1
+
+
+def test_server_forward_restart_is_bounded_when_tunnel_keeps_failing(monkeypatch: pytest.MonkeyPatch):
+    processes: list[_FakeForwardProcess] = []
+    commands: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> _FakeForwardProcess:
+        process = _FakeForwardProcess(returncode=None if not processes else 1)
+        processes.append(process)
+        commands.append(list(cmd))
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=0: _StubHttpResponse({"ok": True}))
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    with _server_forward("ns", "release") as base:
+        processes[0].returncode = 1
+        with pytest.raises(pytest.fail.Exception, match="could not be re-established"):
+            _http(f"{base}/api/health")
+
+    assert len(processes) == 1 + TUNNEL_RESTART_ATTEMPTS
+    assert all(command == commands[0] for command in commands)
+
+
+def test_server_forward_fails_when_initial_process_exits(monkeypatch: pytest.MonkeyPatch):
+    process = _FakeForwardProcess(returncode=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+
+    with pytest.raises(pytest.fail.Exception, match="did not become reachable"), _server_forward("ns", "release"):
+        pass
+
+    assert process.terminated
+
+
+def test_server_forward_fails_when_health_times_out(monkeypatch: pytest.MonkeyPatch):
+    process = _FakeForwardProcess()
+    now = 0.0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    with pytest.raises(pytest.fail.Exception, match="did not become reachable"), _server_forward("ns", "release"):
+        pass
+
+    assert process.terminated
+    assert now >= HEALTH_DEADLINE_SECONDS
+
+
+def test_server_forward_kills_process_that_ignores_terminate(monkeypatch: pytest.MonkeyPatch):
+    process = _StubbornForwardProcess()
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=0: _StubHttpResponse({"ok": True}))
+
+    with _server_forward("ns", "release") as base:
+        assert base.startswith("http://127.0.0.1:")
+
+    assert process.terminated
+    assert process.killed
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionRefusedError(111, "Connection refused"),
+        urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+    ],
+)
+def test_read_record_treats_connection_refused_as_not_ready(monkeypatch: pytest.MonkeyPatch, failure: Exception):
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        raise failure
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    assert _read_record("http://server.test", "token", "project", "run-1") == {}
+
+
+def test_read_record_propagates_non_refused_url_error(monkeypatch: pytest.MonkeyPatch):
+    failure = urllib.error.URLError("timed out")
+
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        raise failure
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(urllib.error.URLError) as exc_info:
+        _read_record("http://server.test", "token", "project", "run-1")
+
+    assert exc_info.value is failure
 
 
 def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str] | None:
