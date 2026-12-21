@@ -709,11 +709,20 @@ class _StubHttpResponse:
 
     status = 200
 
-    def __init__(self, payload: dict) -> None:
+    def __init__(
+        self,
+        payload: dict | None = None,
+        *,
+        raw_body: str | None = None,
+        read_error: Exception | None = None,
+    ) -> None:
         self.headers = {"Content-Type": "application/json"}
-        self._body = json.dumps(payload)
+        self._body = raw_body if raw_body is not None else json.dumps(payload)
+        self._read_error = read_error
 
     def read(self) -> bytes:
+        if self._read_error is not None:
+            raise self._read_error
         return self._body.encode()
 
     def __enter__(self) -> _StubHttpResponse:
@@ -749,14 +758,14 @@ def test_http_retries_transient_connection_drops(monkeypatch: pytest.MonkeyPatch
 
 
 def test_http_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
-    errors: list[Exception] = [http.client.IncompleteRead(b'{"ok": ')]
+    failure = http.client.IncompleteRead(b'{"ok": ')
     attempts = 0
 
     def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
         nonlocal attempts
         attempts += 1
-        if errors:
-            raise errors.pop(0)
+        if attempts == 1:
+            return _StubHttpResponse(read_error=failure)
         return _StubHttpResponse({"ok": True})
 
     sleeps: list[float] = []
@@ -768,6 +777,25 @@ def test_http_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
     assert (status, payload) == (200, {"ok": True})
     assert attempts == 2
     assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS]
+
+
+def test_http_does_not_retry_malformed_json_body(monkeypatch: pytest.MonkeyPatch):
+    attempts = 0
+
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal attempts
+        attempts += 1
+        return _StubHttpResponse(raw_body='{"ok": ')
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    with pytest.raises(json.JSONDecodeError):
+        _http("http://server.test/api/health")
+
+    assert attempts == 1
+    assert sleeps == []
 
 
 def test_http_retry_budget_exhausted_propagates_the_last_error(monkeypatch: pytest.MonkeyPatch):
