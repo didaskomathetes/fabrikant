@@ -290,13 +290,20 @@ helm --kube-context k3d-fabrikant upgrade --install fabrikant deploy/helm/fabrik
   --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace=fabrikant-test \
   --set sandbox.kubernetes.installation=test \
   --set sandbox.kubernetes.image="$registry/fabrikant-sandbox-stub:dev" \
-  --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev"
+  --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev" \
+  --set service.type=NodePort --set service.nodePort=30821
+# The tests reach the server on a node port mapped to the host (not through kubectl port-forward, which a
+# server Pod restart cuts). Map it when creating the cluster (k3d cluster create ... -p
+# "127.0.0.1:30821:30821@loadbalancer"), or add it to an existing one. `cluster edit` is experimental in k3d and
+# untested here; check with curl http://127.0.0.1:30821/api/health before running the tests:
+k3d cluster edit fabrikant --port-add "127.0.0.1:30821:30821@loadbalancer"
 FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
   FABRIKANT_TEST_K8S_IMAGE="$registry/fabrikant-sandbox-stub:dev" \
   FABRIKANT_TEST_K8S_GATE_IMAGE="$registry/fabrikant:dev" \
   FABRIKANT_TEST_K8S_PROXY_URL=http://steps-fabrikant-steps-egress-proxy.fabrikant-test.svc:8888 \
   FABRIKANT_TEST_K8S_CONTEXT=k3d-fabrikant \
   FABRIKANT_TEST_K8S_APP_NAMESPACE=fabrikant FABRIKANT_TEST_K8S_APP_RELEASE=fabrikant \
+  FABRIKANT_TEST_K8S_APP_URL=http://127.0.0.1:30821 \
   FABRIKANT_TEST_K8S_APP_TOKEN=e2e-token uv run pytest tests/test_k8s_run_job_cluster.py
 ```
 

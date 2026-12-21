@@ -175,6 +175,10 @@ service:
   type: ClusterIP
   # Port of the Service.
   port: 8321
+  # Fixed node port with `type: NodePort` or `LoadBalancer` (ignored for other types). Empty: Kubernetes picks one.
+  # The schema allows Kubernetes' default node port range 30000-32767. The kind test cluster
+  # (scripts/kind-cluster.sh) maps a fixed node port to the host, so the tests need it pinned.
+  nodePort: null
   # Annotations of the Service.
   annotations: {}
 

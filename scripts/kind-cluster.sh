@@ -13,7 +13,8 @@
 #   scripts/kind-cluster.sh app <cluster> <namespace> <release> <step-namespace> <fabrikant-image> <sandbox-image> [installation] [token]
 #       create the persistent volumes for the chart (kind has no dynamic provisioner), install the fabrikant chart
 #       (server and dispatcher) with the Kubernetes sandbox runtime on, grant the run Job ServiceAccount the step
-#       namespace Role, and print FABRIKANT_TEST_K8S_APP_*=<value>
+#       namespace Role, expose the server Service on APP_NODE_PORT (mapped to 127.0.0.1:APP_NODE_PORT on the host by
+#       `create`; override with APP_NODE_PORT=<port> for both), and print FABRIKANT_TEST_K8S_APP_*=<value>
 #   scripts/kind-cluster.sh down <cluster>
 #       delete it
 #
@@ -33,6 +34,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHART="$ROOT/deploy/helm/fabrikant-steps"
 APP_CHART="$ROOT/deploy/helm/fabrikant"
 RELEASE="steps"
+# The server Service's node port, mapped to the same port on the host's loopback by the cluster config: the tests
+# reach the server there instead of through `kubectl port-forward`, which dies whenever the server Pod is replaced.
+# Override it (30000-32767, the same value for `create` and `app`) to run a second cluster on one host.
+APP_NODE_PORT="${APP_NODE_PORT:-30821}"
+APP_HEALTH_SECONDS=60
 
 restricted_namespace() {
   kubectl --context "$1" create namespace "$2" >/dev/null
@@ -48,6 +54,13 @@ apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   disableDefaultCNI: true
   podSubnet: "${POD_SUBNET}"
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: ${APP_NODE_PORT}
+        hostPort: ${APP_NODE_PORT}
+        listenAddress: "127.0.0.1"
+        protocol: TCP
 EOF
   kubectl --context "$ctx" apply -f "$CALICO_MANIFEST" >/dev/null
   kubectl --context "$ctx" -n kube-system rollout status daemonset/calico-node --timeout "$WAIT"
@@ -133,6 +146,21 @@ spec:
 EOF
 }
 
+# Fail loudly when the server does not answer on the host: a cluster created before the port mapping existed
+# (or another process on the port) would otherwise print a URL that refuses every connection.
+wait_app_url() {
+  local url="$1" waited=0
+  until curl -sf -o /dev/null "${url}/api/health"; do
+    if (( waited >= APP_HEALTH_SECONDS )); then
+      echo "the server does not answer on ${url}/api/health after ${APP_HEALTH_SECONDS}s; was the cluster created" \
+        "by this script's create (port mapping ${APP_NODE_PORT})?" >&2
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 app() {
   local cluster="$1" namespace="$2" release="$3" step_ns="$4" image="$5" sandbox_image="$6" installation="${7:-test}" token="${8:-e2e-token}"
   local ctx="kind-${cluster}"
@@ -148,14 +176,17 @@ app() {
   helm --kube-context "$ctx" upgrade --install "$release" "$APP_CHART" --namespace "$namespace" --wait --timeout "$WAIT" \
     --set "image.repository=${image%:*}" --set "image.tag=${image##*:}" --set image.pullPolicy=IfNotPresent \
     --set existingSecret="${release}-e2e-env" --set dispatcher.enabled=true \
+    --set service.type=NodePort --set service.nodePort="$APP_NODE_PORT" \
     --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace="$step_ns" \
     --set sandbox.kubernetes.installation="$installation" --set sandbox.kubernetes.image="$sandbox_image" \
     --set sandbox.kubernetes.gateImage="$image" >&2
   helm --kube-context "$ctx" upgrade "$RELEASE" "$CHART" --namespace "$step_ns" --reuse-values \
     --set "executor.serviceAccounts[0].name=$run_sa" --set "executor.serviceAccounts[0].namespace=$namespace" >&2
+  wait_app_url "http://127.0.0.1:${APP_NODE_PORT}"
   echo "FABRIKANT_TEST_K8S_APP_NAMESPACE=$namespace"
   echo "FABRIKANT_TEST_K8S_APP_RELEASE=$release"
   echo "FABRIKANT_TEST_K8S_APP_TOKEN=$token"
+  echo "FABRIKANT_TEST_K8S_APP_URL=http://127.0.0.1:${APP_NODE_PORT}"
 }
 
 down() {
