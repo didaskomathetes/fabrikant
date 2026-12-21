@@ -6,7 +6,8 @@ as a run Job in that namespace and its execution pods in the step namespace. The
 sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
 server's HTTP API: a normal run must end as a terminal ``pass`` run record while its run Job exists in the
 cluster, deleting a running run's Job must book its run record as ``interrupted``, and deleting the server Pod
-mid-run must leave the dispatcher's run Job to finish with a terminal ``pass`` record (ADR 0102).
+mid-run must leave the dispatcher's run Job to finish with a terminal record (the ``pass`` expectation is
+tracked in #858, ADR 0102).
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ HEALTH_DEADLINE_SECONDS = 30
 HEALTH_POLL_INTERVAL_SECONDS = 0.25
 RUN_DEADLINE_SECONDS = 180
 RUN_POLL_INTERVAL_SECONDS = 0.2
+# Per-step start line written by fabrikant.engine: ``[HH:MM:SS] ▶ <step> [<type>]``.
+TEST_STEP_MARKER = "▶ test [shell]"
 
 
 @pytest.fixture(autouse=True)
@@ -87,35 +90,33 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _http(url: str, method: str = "GET", body: dict | None = None, token: str = "") -> tuple[int, dict]:
+def _request(url: str, method: str = "GET", body: dict | None = None, token: str = "") -> tuple[int, bytes]:
+    """Send an HTTP request and return ``(status, raw_body)``, also for non-2xx responses."""
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode() if body is not None else None,
         method=method,
         headers={
-            "Content-Type": "application/json",
+            **({"Content-Type": "application/json"} if body is not None else {}),
             **({"Authorization": f"Bearer {token}"} if token else {}),
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}
+            return resp.status, resp.read()
     except urllib.error.HTTPError as e:
-        raw = e.read().decode()
-        return e.code, json.loads(raw) if raw else {}
+        return e.code, e.read()
+
+
+def _http(url: str, method: str = "GET", body: dict | None = None, token: str = "") -> tuple[int, dict]:
+    status, raw = _request(url, method=method, body=body, token=token)
+    text = raw.decode()
+    return status, json.loads(text) if text else {}
 
 
 def _http_text(url: str, token: str = "") -> tuple[int, str]:
-    req = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {token}"} if token else {},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", errors="replace")
+    status, raw = _request(url, token=token)
+    return status, raw.decode("utf-8", errors="replace")
 
 
 def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
@@ -472,12 +473,11 @@ def test_deleting_the_run_job_books_the_run_interrupted():
 
 
 @pytest.mark.k8s
-@pytest.mark.xfail(
-    reason="issue #858: after a server kill the run ends error, not pass",
-    strict=True,
-)
 def test_deleting_the_server_pod_does_not_stop_the_run():
-    """Killing the server Pod mid-run leaves the dispatcher's run Job to finish with a terminal pass record."""
+    """Killing the server Pod mid-run leaves the dispatcher's run Job to finish with a terminal record.
+
+    The ``pass`` expectation is tracked in #858.
+    """
     namespace, release, token, fullname = _app_target()
     _start_project(namespace, fullname, _project_script(SERVER_KILL_PROJECT, hold_seconds=KILL_SLEEP_SECONDS))
     with _server_forward(namespace, fullname) as base:
@@ -496,7 +496,7 @@ def test_deleting_the_server_pod_does_not_stop_the_run():
                 log_text = _read_run_log(base, token, SERVER_KILL_PROJECT, run_id)
                 # Delete only once the test step is in progress: the run Job pod then holds the run lease,
                 # so the replacement server Pod's startup reaper leaves the running record alone (#747, #858).
-                if "▶ test [shell]" in log_text:
+                if TEST_STEP_MARKER in log_text:
                     pods = _server_pod_names(namespace, release)
                     assert pods, f"server Pod missing in namespace {namespace}"
                     deleted_pod, deleted_job = pods[0], jobs[0]
@@ -531,11 +531,15 @@ def test_deleting_the_server_pod_does_not_stop_the_run():
             )
 
         log_text = _read_run_log(base, token, SERVER_KILL_PROJECT, run_id)
-        assert record.get("status") == "pass", (
-            f"run {run_id} did not pass after deleting server Pod {deleted_pod}: "
-            f"{_record_diagnostics(record)}\nrun log tail:\n{_log_tail(log_text)}"
-        )
         assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}, (
             _record_diagnostics(record)
         )
         assert all(s.get("status") in {"pass", "skipped"} for s in record.get("steps", [])), _record_diagnostics(record)
+        # Strict on purpose: once #858 is fixed the run ends pass, so fail (XPASS) and force removing this xfail.
+        if record.get("status") == "pass":
+            pytest.fail("#858 is fixed: remove the xfail in this test")
+        pytest.xfail("#858: after a server kill the run ends error, not pass")
+        assert record.get("status") == "pass", (
+            f"run {run_id} did not pass after deleting server Pod {deleted_pod}: "
+            f"{_record_diagnostics(record)}\nrun log tail:\n{_log_tail(log_text)}"
+        )
