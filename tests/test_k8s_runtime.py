@@ -40,7 +40,7 @@ from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
-from fabrikant.k8s.request import PodRequest, pod_name, session_label  # noqa: E402
+from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
 from fabrikant.k8s.settings import (  # noqa: E402
     EXECUTION_ENV_PREFIX,
     ClientProcessEnv,
@@ -219,6 +219,13 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
 
 
+def test_execution_pod_labels_the_run_when_known():
+    req = _req(run_id="r-run-label")
+    pod = manifests.execution_pod(SETTINGS, req)
+    assert pod["metadata"]["labels"][manifests.LABEL_RUN_ID] == run_label("r-run-label")
+    assert manifests.LABEL_RUN_ID not in manifests.execution_pod(SETTINGS, _req())["metadata"]["labels"]
+
+
 def test_tmp_volume_is_sized_by_tmp_size(tmp_path):
     """The /tmp emptyDir is sized by `tmp_size` (test runners write temp files there); the default is
     larger than the old 256Mi so a parallel test run does not evict the pod."""
@@ -277,6 +284,16 @@ def test_runtime_command_names_keys_but_never_values(monkeypatch):
     assert req.env_keys == ("TOKEN",) and req.out_dir == "/x/ex/out" and req.helper_paths[-1] == "/h"
     assert rt.process_env({"TOKEN": "secret-value"})[EXECUTION_ENV_PREFIX + "TOKEN"] == "secret-value"
     assert rt.isolated is True and rt.name == "kubernetes"
+
+
+def test_runtime_command_carries_the_run_id_from_the_execution_env(monkeypatch):
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/fabrikant/sandbox/s", session_id="s")
+    argv = runtime.KubernetesRuntime().command(
+        sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, {runtime.RUN_ID_ENV: "r-1"}
+    )
+    assert PodRequest.from_json(argv[-1]).run_id == "r-1"
 
 
 def test_runtime_without_namespace_is_a_sandbox_error(monkeypatch):
@@ -459,6 +476,20 @@ def test_client_runtime_failure_exits_125_without_result(monkeypatch, capsys):
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
     assert client.main([_req().to_json()]) == client.EX_RUNTIME
     assert "FABRIKANT_K8S_NAMESPACE" in capsys.readouterr().err
+
+
+def test_a_create_time_not_found_exits_runtime(monkeypatch, capsys):
+    """A 404 before the exec (e.g. unknown namespace or context) is a runtime error a retry cannot heal."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+
+    def boom(*a):
+        raise cluster.ClusterNotFound("namespace ns not found")
+
+    monkeypatch.setattr(client, "execute", boom)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    assert client.main([_req().to_json()]) == client.EX_RUNTIME
+    assert "namespace ns not found" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -665,6 +696,23 @@ def test_run_without_a_status_is_unavailable_and_a_failed_exec_is_an_error(monke
         _run(kubelet, {}, 100)
 
 
+def test_exec_status_failure_is_a_lost_exec_session(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.finish(json.dumps({"status": "Failure", "message": "failed to create exec: task abc not found"}).encode())
+    with pytest.raises(cluster.ClusterExecLost, match="task abc not found") as e:
+        _run(kubelet, {}, 100)
+    assert isinstance(e.value, cluster.ClusterUnavailable)
+
+
+def test_exec_api_server_internal_error_is_a_lost_session(monkeypatch):
+    def boom(*a, **k):
+        raise ApiException(status=500, reason="Internal error")
+
+    monkeypatch.setattr(cluster, "stream", boom)
+    with pytest.raises(cluster.ClusterExecLost):
+        _bound(NS(connect_get_namespaced_pod_exec=None)).pod("p", "c")._exec(["x"], stdin=False)
+
+
 def test_a_dropped_connection_ends_the_stream(monkeypatch):
     kubelet = _Kubelet(monkeypatch)
     kubelet.send(STDOUT_CHANNEL, b"x")
@@ -820,6 +868,21 @@ def test_pod_status_summary_names_oom_restart_and_last_state():
     assert "phase=Running" in text and "sandbox: restartCount=2" in text
     assert "lastState.terminated reason=OOMKilled exitCode=137" in text
     assert "state.running" in text
+
+
+def test_pod_termination_names_eviction_reason_and_kubelet_message():
+    """The pod's status reason and kubelet message (EmptyDir limit) are readable at failure time."""
+    pod = _pod("Failed", reason="Evicted")
+    pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "1Gi"'
+    text = cluster.pod_status_summary(pod)
+    assert "reason=Evicted" in text and 'message=Usage of EmptyDir volume "tmp"' in text
+    view = cluster.parse_pod_status(pod)
+    assert view.message.startswith("Usage of EmptyDir") and view.termination() == (
+        'phase=Failed reason=Evicted message=Usage of EmptyDir volume "tmp" exceeds the limit "1Gi"'
+    )
+    running = _pod("Running", init=[_st("init", terminated=0)], containers=[_st("sandbox", running=True)])
+    assert cluster.parse_pod_status(running).termination() is None
+    assert cluster.parse_pod_status(_pod("Failed")).termination() == "phase=Failed"
 
 
 def test_pod_diagnostics_is_best_effort():
@@ -1095,6 +1158,126 @@ def test_execute_emits_pod_diagnostics_when_the_run_raises(tmp_path, monkeypatch
     with pytest.raises(cluster.ClusterError, match="stream lost"):
         client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
     assert "OOMKilled" in err.getvalue().decode() and fake.calls[-1][0] == "delete"
+
+
+def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatch, capsys):
+    """A vanishing pod during exec is classified as runtime-unavailable and names Evicted + kubelet message."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _Evicted(_FakeCluster):
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.calls.append(("read-pod", name))
+            return NS(
+                status=NS(
+                    phase="Failed",
+                    reason="Evicted",
+                    message='Usage of EmptyDir volume "tmp" exceeds the limit "1Gi"',
+                    init_container_statuses=[],
+                    container_statuses=[],
+                )
+            )
+
+    fake = _Evicted(None)
+    fake.install(monkeypatch)
+
+    def broken(*args):
+        raise cluster.ClusterError("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "run", broken)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ClusterExecLost" in err and "Evicted" in err and "EmptyDir" in err
+    low = err.lower()
+    assert ("exec session" in low or "exec-sitzung" in low) and "runtime" in low
+
+
+def test_a_gate_refusal_before_start_exits_runtime_not_unavailable(tmp_path, monkeypatch, capsys):
+    """The isolation gate refuses the pod before exec: deterministic EX_RUNTIME, not a lost exec session."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _GateRefused(_FakeCluster):
+        def wait_pod(self, name, decide, timeout, clock=time.monotonic):
+            pod = NS(
+                status=NS(
+                    phase="Failed",
+                    reason=None,
+                    init_container_statuses=[
+                        NS(
+                            name="init",
+                            state=NS(
+                                terminated=NS(exit_code=1, reason="Error", message="network isolation check failed"),
+                                waiting=None,
+                                running=None,
+                            ),
+                        )
+                    ],
+                    container_statuses=[],
+                )
+            )
+            return decide(pod)
+
+    fake = _GateRefused(None)
+    fake.install(monkeypatch)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == client.EX_RUNTIME
+    assert "network isolation check failed" in capsys.readouterr().err
+
+
+def test_execute_treats_a_deleted_pod_as_a_lost_exec_session(tmp_path, monkeypatch):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def gone(name):
+        raise cluster.ClusterNotFound(f"pod {name} was deleted")
+
+    def broken(*args):
+        raise cluster.ClusterError("read failed")
+
+    monkeypatch.setattr(fake, "pod_status", gone)
+    monkeypatch.setattr(fake, "run", broken)
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost, match="was deleted"):
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+
+
+def test_execute_keeps_a_plain_error_when_the_pod_is_still_running(tmp_path, monkeypatch):
+    """An error while the pod is not gone (e.g. output bound) stays a plain runtime error, not unavailable."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def denied(name):
+        raise cluster.ClusterError("pod status forbidden")
+
+    def broken(*args):
+        raise cluster.ClusterError("output too large")
+
+    monkeypatch.setattr(fake, "pod_status", denied)
+    monkeypatch.setattr(fake, "run", broken)
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterError, match="output too large") as e:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert not isinstance(e.value, cluster.ClusterExecLost)
 
 
 def test_execute_without_result_writes_none_and_deletes_the_pod_on_failure(tmp_path, monkeypatch):

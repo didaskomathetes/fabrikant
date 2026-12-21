@@ -208,8 +208,8 @@ def verify_update_branch_head(provider: Provider, repo: str, pr_number: int, old
     """Whether ``new_sha`` is the merge commit the host's update-branch made from ``old_sha``.
 
     ``True``: a merge commit whose first parent is ``old_sha``; ``False``: the observed head is not that commit (e.g. a
-    foreign push during the wait); ``None``: the host cannot report commit parents, so no update-branch edge may be
-    recorded (the next attempt must treat the head as moved)."""
+    foreign push during the wait); ``None``: the host cannot report commit parents (or reports none for the commit), so
+    no update-branch edge may be recorded (the next attempt must treat the head as moved)."""
     if not old_sha or not new_sha or old_sha == new_sha:
         return False
     get_parents = getattr(provider, "commit_parents", None)
@@ -230,6 +230,8 @@ def verify_update_branch_head(provider: Provider, repo: str, pr_number: int, old
     match = next((c for c in commits if c.sha == new_sha), None)
     if match is None:
         return False
+    if not match.parents:
+        return None
     return len(match.parents) >= 2 and match.parents[0] == old_sha
 
 

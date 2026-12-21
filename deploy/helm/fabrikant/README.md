@@ -302,6 +302,8 @@ FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fa
 ```
 
 The test writes a gate-free `develop` project into the server's data volume, starts it through
-`POST /api/runs`, and waits for the terminal `pass` run record while observing the run Job in the cluster.
+`POST /api/runs`, and observes the terminal `pass` run record while its run Job exists. It also deletes a
+running run's Job (`interrupted`) and cancels a running run through `POST /api/run/<id>/cancel` (`canceled`,
+with the run Job and its pods removed).
 Keep the `FABRIKANT_TEST_K8S_REQUIRED` behaviour in mind: without it a missing cluster or setting skips the
 test instead of failing.

@@ -53,10 +53,11 @@ to recheck the pinned inputs without publishing an image.
   sandbox runtime on, so the server only enqueues and the dispatcher starts the run as a run Job there. The run
   Job's ServiceAccount is bound in the step namespace. `tests/test_k8s_run_job_cluster.py` creates a gate-free
   `develop` project in the server's data volume, starts it through `POST /api/runs`, and observes a terminal
-  `pass` run record while its run Job exists in the cluster (the agent CLI comes from the stub sandbox image).
-  The same harness deletes a running run's Job (the run is booked `interrupted`) and deletes the server Pod
-  mid-run (the dispatcher continues the run Job, which ends with a terminal record; the `pass` expectation is
-  tracked in #858 and marked `xfail` until it lands).
+  `pass` run record while its run Job exists in the cluster (the agent CLI comes from the stub sandbox image);
+  deleting a running run Job books it `interrupted`, and canceling a running run books it `canceled` and
+  removes its run Job and pods. The same harness deletes the server Pod mid-run (the dispatcher continues
+  the run Job, which ends with a terminal record; the `pass` expectation is tracked in #858 and marked
+  `xfail` until it lands).
   Locally, against kind:
 
   ```bash
