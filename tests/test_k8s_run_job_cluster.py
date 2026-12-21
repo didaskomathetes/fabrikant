@@ -751,7 +751,6 @@ def _run_jobs(namespace: str, run_id: str) -> list[dict]:
     ]
 
 
-
 def _job_name(job: dict) -> str:
     return str(job["metadata"]["name"])
 
