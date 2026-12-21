@@ -116,7 +116,8 @@ jobs:
     # NetworkPolicies, the test namespaces enforce the restricted Pod Security Standard, the step namespace chart
     # (deploy/helm/fabrikant-steps) isolates the execution pods. Runs the runtime contract suite, the credential and
     # isolation checks, the develop loop with a stand-in agent, the deleted-run-Job scenario (the run is booked
-    # interrupted) and the cancel scenario (the run is booked canceled and its run Job and pods are removed).
+    # interrupted), the cancel scenario (the run is booked canceled and its run Job and pods are removed)
+    # and the deleted-server-Pod scenario (the run Job keeps going and the run ends pass; #858).
     # FABRIKANT_TEST_K8S_REQUIRED makes a missing cluster or setting fail the tests instead of skipping
     # them. No tokens, no LLM.
     runs-on: ubuntu-latest

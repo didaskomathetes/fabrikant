@@ -5,7 +5,8 @@ and dispatcher in the release namespace with the Kubernetes sandbox runtime on; 
 as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
 sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
 server's HTTP API: a normal run must end as a terminal ``pass`` run record while its run Job exists in the
-cluster, deleting a running run's Job must book its run record as ``interrupted``, and canceling a running run
+cluster, deleting the server Pod mid-run must leave the run Job executing and the run still ends ``pass``
+(#858), deleting a running run's Job must book its run record as ``interrupted``, and canceling a running run
 must book it ``canceled`` while removing its run Job and pods from the cluster.
 """
 
@@ -32,6 +33,7 @@ APP_NAMESPACE_ENV = "FABRIKANT_TEST_K8S_APP_NAMESPACE"
 APP_RELEASE_ENV = "FABRIKANT_TEST_K8S_APP_RELEASE"
 APP_TOKEN_ENV = "FABRIKANT_TEST_K8S_APP_TOKEN"
 PROJECT = "develop-job"
+SERVER_KILL_PROJECT = "develop-server-kill"
 KILL_PROJECT = "develop-kill"
 CANCEL_PROJECT = "develop-cancel"
 ANSWER = "answer = 42"
@@ -292,6 +294,12 @@ def _cancel_run(base: str, token: str, project: str, run_id: str) -> dict:
     return body
 
 
+def test_server_pod_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
+    _clear_app_env(monkeypatch)
+    with pytest.raises(pytest.skip.Exception):
+        test_deleting_the_server_pod_does_not_stop_the_run()
+
+
 def test_kill_run_job_scenario_skips_when_not_configured(monkeypatch: pytest.MonkeyPatch):
     _clear_app_env(monkeypatch)
     with pytest.raises(pytest.skip.Exception):
@@ -325,6 +333,24 @@ def _job_names(namespace: str, run_id: str) -> list[str] | None:
 
 def _pod_names(namespace: str, run_id: str) -> list[str] | None:
     return _run_object_names(namespace, run_id, "pods")
+
+
+def _server_pod_names(namespace: str, release: str, *, ready_only: bool = False) -> list[str] | None:
+    """Names of the chart's server Pods (never the dispatcher's); ``None`` when kubectl failed."""
+    selector = f"app.kubernetes.io/instance={release},app.kubernetes.io/component=server"
+    result = _kubectl("get", "pods", "-l", selector, "-o", "json", namespace=namespace, check=False)
+    if result.returncode != 0:
+        return None
+    names = []
+    for obj in json.loads(result.stdout or "{}").get("items", []):
+        status = obj.get("status") or {}
+        if ready_only:
+            conditions = status.get("conditions") or []
+            ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
+            if status.get("phase") != "Running" or not ready:
+                continue
+        names.append(str(obj["metadata"]["name"]))
+    return names
 
 
 def _execution_pod_names(namespace: str, run_id: str) -> list[str] | None:
@@ -377,6 +403,74 @@ def test_develop_run_passes_as_a_run_job():
         assert seen_while_running, f"the run Job of {run_id} was not observed while the run was running"
         assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}
         assert all(s.get("status") in {"pass", "skipped"} for s in record.get("steps", [])), record
+
+
+@pytest.mark.k8s
+def test_deleting_the_server_pod_does_not_stop_the_run():
+    """Deleting the server Pod mid-run leaves the run Job executing; the run still ends ``pass`` (#858).
+
+    Prints the full run record (status, failure_kind, error and steps) so CI logs capture the
+    discriminator the issue asks for if the scenario fails."""
+    namespace, release, token, fullname = _app_target()
+    _start_project(namespace, fullname, _project_script(SERVER_KILL_PROJECT, hold_seconds=KILL_SLEEP_SECONDS))
+    with _server_forward(namespace, fullname) as base:
+        run_id = _start_run(base, token, SERVER_KILL_PROJECT)
+
+        record: dict = {}
+        observed_job = ""
+        deleted_pod = ""
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            record = _read_record(base, token, SERVER_KILL_PROJECT, run_id)
+            run_status = str(record.get("status") or "")
+            jobs = _job_names(namespace, run_id)
+            pods = _server_pod_names(namespace, release)
+            if run_status == "running" and jobs and pods:
+                observed_job = jobs[0]
+                deleted_pod = pods[0]
+                _kubectl("delete", "pod", deleted_pod, namespace=namespace)
+                break
+            if run_status in TERMINAL:
+                pytest.fail(f"run {run_id} ended before its server Pod could be deleted: {record}")
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(f"run {run_id} was not observed running with a run Job and server Pod: {record}")
+        assert observed_job and deleted_pod
+
+    # Wait for the Deployment to replace the deleted server Pod (Recreate strategy).
+    replacement = ""
+    deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+    while time.monotonic() < deadline:
+        ready = _server_pod_names(namespace, release, ready_only=True) or []
+        replacement = next((name for name in ready if name != deleted_pod), "")
+        if replacement:
+            break
+        time.sleep(RUN_POLL_INTERVAL_SECONDS)
+    else:
+        pytest.fail(f"server Pod {deleted_pod} was not replaced after deletion")
+
+    surviving_jobs = _job_names(namespace, run_id)
+    assert surviving_jobs and observed_job in surviving_jobs, (
+        f"run Job {observed_job} of {run_id} did not survive deleting server Pod {deleted_pod}: {surviving_jobs}"
+    )
+
+    with _server_forward(namespace, fullname) as base:
+        deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+        while time.monotonic() < deadline:
+            record = _read_record(base, token, SERVER_KILL_PROJECT, run_id)
+            if str(record.get("status") or "") in TERMINAL:
+                break
+            time.sleep(RUN_POLL_INTERVAL_SECONDS)
+        else:
+            pytest.fail(
+                f"run {run_id} did not reach a terminal status after replacing server Pod {deleted_pod}: "
+                f"{json.dumps(record, indent=2, sort_keys=True, default=str)}"
+            )
+
+    full_record = json.dumps(record, indent=2, sort_keys=True, default=str)
+    print(f"full run record after deleting server Pod {deleted_pod}:\n{full_record}")
+    assert record.get("status") == "pass", full_record
+    assert {s["name"] for s in record.get("steps", [])} >= {"prepare", "changes", "lint", "test"}, full_record
 
 
 @pytest.mark.k8s
