@@ -27,6 +27,10 @@ FROM ${BASE_IMAGE}
 
 USER root
 
+# pipefail (hadolint DL4006): the checksum pipe of the Godot download must fail the build.
+# The base image is Debian-based, so bash is present (as in the agent sandbox).
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 ARG GODOT_VERSION=4.7.2-stable
 # Official release zip Godot_v<version>_linux.x86_64.zip, verified by SHA-256 (the
 # extracted binary's sha256 is 8d106cbe…, pinned via the zip below). Same pattern as opencode.
@@ -36,6 +40,9 @@ ARG GODOT_AI_VERSION=4.3.1
 # Godot runtime deps: X11 client libs + fonts + audio for the editor; Vulkan loader +
 # mesa's lavapipe (software Vulkan — the sandbox has no GPU); Xvfb (virtual display);
 # curl (build-time Godot download only); unzip.
+# Deliberately unpinned (hadolint DL3008): the base image tag floats (BASE_IMAGE), so a concrete
+# `=version` would break on the next base bump; the packages resolve to the base archive's candidate.
+# hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         xvfb x11-common xauth unzip curl \

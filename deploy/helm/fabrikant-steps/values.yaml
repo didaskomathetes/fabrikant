@@ -47,10 +47,11 @@ egressProxy:
   # special-purpose ranges are rejected (values.schema.json). The name must also be in the allowlist above: each
   # entry makes that host reachable for every agent whose allowlist includes it (docs/security.md).
   privateHosts: []
-  # Requests and limits of the proxy pod.
+  # Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and
+  # /tmp emptyDirs plus the proxy's logs).
   resources:
-    requests: {cpu: 10m, memory: 32Mi}
-    limits: {memory: 256Mi}
+    requests: {cpu: 10m, memory: 32Mi, ephemeral-storage: 32Mi}
+    limits: {memory: 256Mi, ephemeral-storage: 64Mi}
 
 networkPolicy:
   # Where the proxy resolves names (the cluster DNS).
