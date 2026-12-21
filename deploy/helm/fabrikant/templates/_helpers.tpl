@@ -44,14 +44,14 @@ the step namespace (the fabrikant-steps chart binds it there via `executor.servi
 {{- end }}
 
 {{/* Pod affinity merged with the operator's `affinity` value: keeps the operator's affinity (node affinity,
-other pod affinity terms) and appends one term to podAffinity.<key>. Input: dict `user` (the affinity value),
+other pod affinity terms) and appends terms to podAffinity.<key>. Input: dict `user` (the affinity value),
 `key` (requiredDuringSchedulingIgnoredDuringExecution or preferredDuringSchedulingIgnoredDuringExecution) and
-`term` (the term the chart adds). */}}
+`terms` (the terms the chart adds). */}}
 {{- define "fabrikant.affinity" -}}
 {{- $affinity := .user | default dict | deepCopy -}}
 {{- $podAffinity := get $affinity "podAffinity" | default dict | deepCopy -}}
 {{- $terms := get $podAffinity .key | default list | deepCopy -}}
-{{- $_ := set $podAffinity .key (append $terms .term) -}}
+{{- $_ := set $podAffinity .key (concat $terms .terms) -}}
 {{- $_ := set $affinity "podAffinity" $podAffinity -}}
 {{- toYaml $affinity -}}
 {{- end }}

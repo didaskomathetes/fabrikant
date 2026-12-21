@@ -191,9 +191,9 @@ spec:
         {{- include "fabrikant.affinity" (dict
           "user" .Values.affinity
           "key" "requiredDuringSchedulingIgnoredDuringExecution"
-          "term" (dict
+          "terms" (list (dict
             "labelSelector" (dict "matchLabels" (include "fabrikant.serverSelectorLabels" . | fromYaml))
-            "topologyKey" "kubernetes.io/hostname")) | nindent 8 }}
+            "topologyKey" "kubernetes.io/hostname"))) | nindent 8 }}
       volumes:
         - name: data
           persistentVolumeClaim:
