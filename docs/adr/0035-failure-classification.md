@@ -3,7 +3,11 @@
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
 **Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review);
-amendment 2026-10-26 (draft): capping of `retry_after` concretely via `max_wait` (ADR 0036); references fixed 2026-11-26 and 2026-12-02
+amendment 2026-10-26 (draft): capping of `retry_after` concretely via `max_wait` (ADR 0036);
+amended 2026-12-21 by ADR 0108 (#705): a credential rejection (HTTP 401/403) during a `pr_merge`
+readiness wait is retried with backoff and reported as `transient` at the deadline because the
+pipeline may refresh its credentials, while direct update-branch, merge and enqueue calls stay
+`environment`; references fixed 2026-11-26 and 2026-12-02
 **Implementation:** shipped (`src/fabrikant/failures.py`)
 **Amends:** ADR 0012 (transient backend errors in the agent step), ADR 0025 (alert dedup),
 ADR 0034 (typed run model).
@@ -46,6 +50,13 @@ not of runs.
    | `unknown` | not classified | everything else; default |
 
    The set is deliberately small. New classes only via an ADR change.
+
+   **Exception for merge readiness waits (ADR 0108):** a host credential rejection
+   (HTTP 401/403) reported while `pr_merge` waits for merge readiness (the pre-merge
+   wait and the update-branch wait) is retried with backoff and reported as `transient`
+   at the deadline: the pipeline refreshes its credentials in the background, so the
+   rejection may clear during the wait. The same rejection on the direct
+   `update_branch`, merge and enqueue calls remains `environment`.
 
    **LLM limits differ by whether they heal on their own**, not by their name:
    rate limits (TPM/RPM, 429 with `Retry-After`) and usage windows that reset on a
