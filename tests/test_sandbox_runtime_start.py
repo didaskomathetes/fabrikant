@@ -41,6 +41,17 @@ def test_unloadable_runtime_does_not_fail_the_start(monkeypatch, logs):
     assert "nope" in logs()
 
 
+def test_unreachable_runtime_fails_the_start_after_logging(monkeypatch, logs):
+    class _Unreachable(_Runtime):
+        def diagnose(self) -> str | None:
+            raise sandbox.SandboxError("Kubernetes API at https://10.96.0.1:443 is unreachable")
+
+    monkeypatch.setattr(server, "create_runtime", lambda: _Unreachable())
+    with pytest.raises(sandbox.SandboxError, match="10.96.0.1:443"):
+        server._check_sandbox_runtime()
+    assert "10.96.0.1:443" in logs()
+
+
 @pytest.mark.parametrize("on_path", [True, False])
 def test_docker_diagnose_names_a_missing_cli(monkeypatch, on_path):
     from fabrikant.execution import docker
