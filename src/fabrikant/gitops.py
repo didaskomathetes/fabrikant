@@ -742,13 +742,15 @@ def cleanup_orphaned_worktrees(active_run_ids: set[str] | None = None) -> list[P
 
     Worktrees of paused runs (`needs_approval`) and `active_run_ids` are kept;
     a `running` record without an active process counts as crashed. Worktrees with a fresh
-    lease of another live process also stay (multi-process, ADR 0028).
+    lease of another live process also stay (multi-process, ADR 0028), as do worktrees whose
+    run-liveness lease is still held elsewhere (a run Job in another Pod/container, ADR 0075/0084).
     The lease check + the claim (lease removal) run under `lease_lock`; the
     removal of the worktree (`remove_worktree`, under `repo_lock`) happens outside,
     so `lease_lock` is never held across the `repo_lock` acquisition.
     Legacy worktrees (`<project>/` itself is a worktree) are removed as well,
     as are unheld lease files without a worktree. Searches all `worktree_roots()`.
     Returns the removed worktree paths."""
+    from . import run_lease
     from .runs import get_run
     from .specs import load_projects
 
@@ -774,7 +776,10 @@ def cleanup_orphaned_worktrees(active_run_ids: set[str] | None = None) -> list[P
             if record and record.get("status") == "needs_approval":
                 continue
             with lease_lock(wt):  # Claim: check + lease removal atomic with respect to create/renew
-                if lease_held_by_other(wt):
+                # A run Job in another Pod/container has a different PID namespace: its worktree
+                # lease's PID is not alive here (or even equals the server's own PID). The shared
+                # run-liveness lease (store heartbeat, ADR 0075/0084) proves it is still running.
+                if lease_held_by_other(wt) or run_lease.is_held_elsewhere(proj_dir.name, wt.name):
                     continue
                 lease_path(wt).unlink(missing_ok=True)
             # Remove outside `lease_lock`: `remove_worktree` itself holds `repo_lock`
@@ -789,13 +794,20 @@ def _remove_orphaned_leases(proj_dir: Path, keep: set[str]) -> None:
     """Remove lease files without a worktree (e.g. crash between lease and `ensure_worktree`).
 
     A fresh lease of another live process stays: its run may just be
-    creating the worktree."""
+    creating the worktree. A live run-liveness lease (possibly in another Pod/host)
+    protects it as well."""
+    from . import run_lease
+
     for path in sorted(proj_dir.glob(f"*{config.WORKTREE_LEASE_SUFFIX}")):
         wt = path.with_name(path.name.removesuffix(config.WORKTREE_LEASE_SUFFIX))
         if wt.name in keep or wt.exists():
             continue
         with lease_lock(wt):
-            if not wt.exists() and not lease_held_by_other(wt):
+            if (
+                not wt.exists()
+                and not lease_held_by_other(wt)
+                and not run_lease.is_held_elsewhere(proj_dir.name, wt.name)
+            ):
                 path.unlink(missing_ok=True)
 
 

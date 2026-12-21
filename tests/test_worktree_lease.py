@@ -236,6 +236,33 @@ def test_cleanup_respects_leases_and_approval(orphan_env, monkeypatch, alive):
     assert sorted(removed) == ["plain", "stale"]
 
 
+def test_cleanup_respects_live_run_lease_from_another_pod(orphan_env, monkeypatch):
+    """A run Job in another Pod has a foreign PID namespace: its fresh run-liveness lease
+    protects its worktree even though its worktree-lease PID is not alive here (#858)."""
+    proj, removed = orphan_env
+    remote = proj / "remote"
+    remote.mkdir()
+    # The worktree lease looks foreign-dead here (same/own PID in this container's namespace).
+    _lease(remote, os.getpid(), time.time())
+    monkeypatch.setattr("fabrikant.runs.get_run", lambda rid, p: None)
+    monkeypatch.setattr("fabrikant.run_lease.is_held_elsewhere", lambda project, run_id, now=None: run_id == "remote")
+    gitops.cleanup_orphaned_worktrees()
+    assert "remote" not in removed
+    assert remote.is_dir()
+    assert sorted(removed) == ["live", "paused", "plain", "stale"]
+
+
+def test_cleanup_keeps_orphaned_lease_file_of_live_run_lease(orphan_env, monkeypatch):
+    """A lease file without a worktree stays while the run's liveness lease is held elsewhere (#858)."""
+    proj, _ = orphan_env
+    path = proj / f"remote{config.WORKTREE_LEASE_SUFFIX}"
+    path.write_text(json.dumps({"pid": os.getpid(), "heartbeat": time.time()}))
+    monkeypatch.setattr("fabrikant.runs.get_run", lambda rid, p: None)
+    monkeypatch.setattr("fabrikant.run_lease.is_held_elsewhere", lambda project, run_id, now=None: run_id == "remote")
+    gitops.cleanup_orphaned_worktrees()
+    assert path.exists()
+
+
 def test_remove_worktree_releases_lease(tmp_path):
     wt = _wt(tmp_path)
     gitops.write_lease(wt)
