@@ -5,7 +5,7 @@ and dispatcher in the release namespace with the Kubernetes sandbox runtime on; 
 as a run Job in that namespace and its execution pods in the step namespace. The stand-ins are the stub
 sandbox image (agent CLIs) and a gate-free develop loop (no GitHub calls). The run is started through the
 server's HTTP API: a normal run must end as a terminal ``pass`` run record while its run Job exists in the
-cluster, deleting the server Pod mid-run must leave the run Job executing and the run still ends ``pass``
+cluster, deleting the server Pod mid-run must leave the run Job running and the run still ends ``pass``
 (#858), deleting a running run's Job must book its run record as ``interrupted``, and canceling a running run
 must book it ``canceled`` while removing its run Job and pods from the cluster.
 """
@@ -407,7 +407,7 @@ def test_develop_run_passes_as_a_run_job():
 
 @pytest.mark.k8s
 def test_deleting_the_server_pod_does_not_stop_the_run():
-    """Deleting the server Pod mid-run leaves the run Job executing; the run still ends ``pass`` (#858).
+    """Deleting the server Pod mid-run leaves the run Job running; the run still ends ``pass`` (#858).
 
     Prints the full run record (status, failure_kind, error and steps) so CI logs capture the
     discriminator the issue asks for if the scenario fails."""
