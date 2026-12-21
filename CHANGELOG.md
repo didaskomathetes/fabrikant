@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `claude_code` agent connections authenticate with their own secret: an Anthropic API key (`sk-ant-api…`)
+  becomes `ANTHROPIC_API_KEY`, a `claude setup-token` OAuth token `CLAUDE_CODE_OAUTH_TOKEN`. For those steps the
+  server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
+  `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the
+  secret. Steps without a connection secret keep the server's auth ([docs/backends.md](docs/backends.md#claude_code)).
+
 - CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
   The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
 

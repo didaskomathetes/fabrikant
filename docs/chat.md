@@ -221,6 +221,9 @@ appears read-only (`env`); a UI connection with the same name overrides it.
   `model:`). A model outside the list passes through unchanged — the list drives the picker and pricing, not access
   control. A connection whose name collides with an opencode built-in provider id (`opencode`, `opencode-go`) is
   registered under a safe internal name in the opencode config (both names are logged).
+- An agent connection's secret is the opencode server password, or for `claude_code` the CLI's own credential
+  (Anthropic API key or `claude setup-token` OAuth token, replacing the server-wide Claude auth for its steps; see
+  [backends.md](backends.md#claude_code)).
 - Secrets (API key, server password) are stored Fernet-encrypted in the `connections` table of the state DB
   (`FABRIKANT_DB_URL`) and are never returned via the API. Key: `FABRIKANT_SECRET_KEY`, otherwise
   `state/secret.key` (0600, generated automatically). Without the key, stored secrets are unusable — back up the

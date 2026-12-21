@@ -14,7 +14,7 @@ systemd `EnvironmentFile` or Docker `--env-file`).
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 # Names agent processes always get (deliberately without secrets/provider keys).
 AGENT_ENV_ALLOWLIST: tuple[str, ...] = (
@@ -41,7 +41,18 @@ AGENT_ENV_ALLOWLIST: tuple[str, ...] = (
 # The agent CLIs' own auth variables (their working identity, no inherited fabrikant secrets).
 # Backends pass them through explicitly via `_env()` (`passthrough`) — never `GITHUB_TOKEN`
 # (that is fabrikant's API token).
-CLAUDE_AUTH_VARS: tuple[str, ...] = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+CLAUDE_API_KEY_VAR = "ANTHROPIC_API_KEY"
+CLAUDE_OAUTH_TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"  # nosec B105 # a variable name, not a token
+CLAUDE_AUTH_VARS: tuple[str, ...] = (CLAUDE_API_KEY_VAR, CLAUDE_OAUTH_TOKEN_VAR)
+# Anthropic API keys start with this prefix (`sk-ant-api03-…`); `claude setup-token` OAuth tokens do not
+# (`sk-ant-oat01-…`). A claude_code connection secret is routed by it (`claude_auth_env`).
+CLAUDE_API_KEY_PREFIX = "sk-ant-api"
+# What else steers Claude Code's model access: every `ANTHROPIC_*` variable (base URL, auth token, model
+# overrides, Bedrock/Vertex endpoints) and the cloud-provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex,
+# Foundry), plus the Bedrock API key. A step authenticating with its connection's own secret drops all of
+# them from the server-wide part of its env, so the deployment's default route cannot win or leak in.
+CLAUDE_ROUTING_PREFIXES: tuple[str, ...] = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
+CLAUDE_ROUTING_VARS: tuple[str, ...] = (CLAUDE_OAUTH_TOKEN_VAR, "AWS_BEARER_TOKEN_BEDROCK")
 CODEX_AUTH_VARS: tuple[str, ...] = ("OPENAI_API_KEY",)
 COPILOT_AUTH_VARS: tuple[str, ...] = ("COPILOT_GITHUB_TOKEN",)
 
@@ -55,22 +66,38 @@ def extra_allowlist_names(environ: Mapping[str, str] | None = None) -> frozenset
     return frozenset(n.strip() for n in raw.split(",") if n.strip())
 
 
+def claude_auth_env(secret: str) -> dict[str, str]:
+    """A claude_code connection secret as the CLI's auth variable: an Anthropic API key (``sk-ant-api…``) →
+    ``ANTHROPIC_API_KEY``, anything else (a ``claude setup-token`` subscription OAuth token) →
+    ``CLAUDE_CODE_OAUTH_TOKEN``."""
+    var = CLAUDE_API_KEY_VAR if secret.startswith(CLAUDE_API_KEY_PREFIX) else CLAUDE_OAUTH_TOKEN_VAR
+    return {var: secret}
+
+
+def is_claude_routing_var(name: str) -> bool:
+    """Does ``name`` select Claude Code's model provider or credentials (see ``CLAUDE_ROUTING_PREFIXES``)?"""
+    return name in CLAUDE_ROUTING_VARS or name.startswith(CLAUDE_ROUTING_PREFIXES)
+
+
 def passthrough(names: tuple[str, ...]) -> dict[str, str]:
     """The set variables from `names` (from `os.environ`) — deliberate hand-over of the
     CLI's own auth, not inheritance (ADR 0050)."""
     return {n: os.environ[n] for n in names if os.environ.get(n)}
 
 
-def build_agent_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+def build_agent_env(
+    extra: Mapping[str, str] | None = None, drop: Callable[[str], bool] | None = None
+) -> dict[str, str]:
     """Complete env for an agent process: allowlist (from `os.environ`) + `extra`.
 
     `extra` (adapter additions like `COPILOT_AUTO_UPDATE` or per-step `extra_env`, e.g. the
     `gh` identity) is laid over the allowlist and always wins. Only names from the
     allowlist are taken from `os.environ` — everything else (secrets,
-    provider keys, `FABRIKANT_*` configuration) stays out.
+    provider keys, `FABRIKANT_*` configuration) stays out. `drop` removes names from the
+    server-wide part even when `FABRIKANT_AGENT_ENV_EXTRA` lists them (never from `extra`).
     """
     allowed = set(AGENT_ENV_ALLOWLIST) | extra_allowlist_names()
-    env = {k: v for k, v in os.environ.items() if k in allowed}
+    env = {k: v for k, v in os.environ.items() if k in allowed and not (drop and drop(k))}
     if extra:
         env.update(extra)
     return env

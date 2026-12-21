@@ -48,7 +48,7 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
 
   | Backend | `api` when | `subscription` when |
   |---|---|---|
-  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode) | only `CLAUDE_CODE_OAUTH_TOKEN` |
+  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode), or the connection secret is an API key | only `CLAUDE_CODE_OAUTH_TOKEN`, or the connection secret is an OAuth token |
   | `codex` | only `OPENAI_API_KEY` | only `CODEX_AUTH_JSON_B64` (ChatGPT login) |
   | `copilot` | – | always (premium requests) |
   | `opencode` (sandbox CLI) | connection has a secret (pay-as-you-go key) | endpoint is opencode Go (`/inference/go`) or the env declares the opencode account subscription (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) |
@@ -135,6 +135,30 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
+- **Auth:** by default the CLI gets the server's Claude auth: `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`
+  plus whatever `FABRIKANT_AGENT_ENV_EXTRA` adds (e.g. `CLAUDE_CODE_USE_BEDROCK` and AWS credentials for
+  Amazon Bedrock). An agent connection with driver `claude_code` and a **secret** gives its steps their own
+  credential instead, so one deployment can run e.g. Bedrock by default and a Claude subscription for
+  selected loops:
+  - a secret starting with `sk-ant-api` is passed as `ANTHROPIC_API_KEY`, anything else (an OAuth token
+    from `claude setup-token`, `sk-ant-oat…`) as `CLAUDE_CODE_OAUTH_TOKEN`;
+  - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
+    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
+    the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and `AWS_BEARER_TOKEN_BEDROCK`.
+    Other variables (e.g. `AWS_REGION`) are kept;
+  - set the connection's `model` to an Anthropic API model name or alias (`sonnet`, `opus`), not a
+    Bedrock/Vertex model id; billing is recorded as `api` or `subscription` accordingly;
+  - the CLI talks to `api.anthropic.com`, which is on the built-in egress allowlist (Docker and Kubernetes).
+
+  The secret travels like every agent credential (ADR 0050): in the process env of the sandbox client,
+  never in the argv, the pod spec, the step intent or the run record, and it is masked in logs. Select the
+  connection per step with `connection: <name>`; marking it as the default connection applies it to every
+  `claude_code` step without its own `connection:`. Under `FABRIKANT_EXECUTION=dispatcher` the run Job
+  resolves the connection from the store and needs `FABRIKANT_SECRET_KEY` in `dispatcher.runJobSecretKeys`.
+
+  ```yaml
+  - {type: agent, name: implement, backend: claude_code, connection: claude-subscription, prompt_file: prompts/develop.md}
+  ```
 - **Staleness:** byte-level (ADR 0081): no output byte for `stale_after` seconds (default 900 s) fails the
   session `retryable` and the agent step restarts it; `stale_after: 0` disables the check. The step timeout
   is the backstop. A long tool execution (or a slow first token) is silent while working, so the effective

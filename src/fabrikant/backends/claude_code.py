@@ -33,8 +33,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 
-from ..agentenv import CLAUDE_AUTH_VARS, passthrough
+from ..agentenv import CLAUDE_AUTH_VARS, claude_auth_env, is_claude_routing_var, passthrough
 from ..billing import Billing, from_auth
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -145,12 +146,15 @@ class ClaudeCodeBackend(OneShotCliBackend):
         stale_after: int = 900,
         tools: str | None = None,
         allowed_tools: str | None = None,
+        secret: str | None = None,
     ):
         # opencode uses `provider/model`; `claude --model` wants only the model.
         super().__init__(endpoint, model.removeprefix("anthropic/"), stale_after)
         # None = key omitted (backend default); "" = explicitly empty (no tools / no pre-approvals).
         self.tools = None if tools is None else tools.strip()
         self.allowed_tools = None if allowed_tools is None else allowed_tools.strip()
+        # The agent connection's own Claude credential (API key or OAuth token); None = the server's auth.
+        self._secret = (secret or "").strip() or None
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> ClaudeCodeBackend:
@@ -160,12 +164,21 @@ class ClaudeCodeBackend(OneShotCliBackend):
             stale_after=stale_after,
             tools=_opt_csv(step.get("tools")),
             allowed_tools=_opt_csv(step.get("allowed_tools")),
+            secret=str(step.get("password") or ""),
         )
 
     # ------------------------------------------------------------------ Hooks
     def _env(self) -> dict:
-        """Explicitly pass through the Claude Code CLI's own auth (ADR 0050)."""
+        """The Claude Code CLI's auth (ADR 0050): the connection's secret if it has one, otherwise the
+        server's own auth variables passed through explicitly."""
+        if self._secret:
+            return claude_auth_env(self._secret)
         return passthrough(CLAUDE_AUTH_VARS)
+
+    def _env_drop(self) -> Callable[[str], bool] | None:
+        """With a connection secret, the server-wide Claude routing (other auth variable, `ANTHROPIC_*`,
+        `CLAUDE_CODE_USE_*` provider switches, Bedrock key) stays out of the step's env."""
+        return is_claude_routing_var if self._secret else None
 
     def billing(self) -> Billing:
         """API key → ``api`` (always wins in ``-p`` mode), subscription OAuth token → ``subscription``."""
