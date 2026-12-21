@@ -126,7 +126,10 @@ class SandboxRuntime(Protocol):
         ...
 
     def diagnose(self) -> str | None:
-        """Why this runtime cannot run executions here, or ``None`` when nothing is known to be wrong."""
+        """Why this runtime cannot run executions here, or ``None`` when nothing is known to be wrong.
+
+        Raises:
+            SandboxError: a startup-blocking condition (the Kubernetes API is unreachable at server start)."""
         ...
 
     def has_program(self, program: str) -> bool | None:
