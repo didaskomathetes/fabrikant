@@ -20,7 +20,10 @@ because it holds a copy of the plugin JAR.
 `scripts/sonar-scan.sh` (tests + coverage → analyzer reports → pysonar → quality gate). The default test
 command runs the Python tests (`coverage.xml` via `sonar.python.coverage.reportPaths`) and then the `browser`
 tests, which collect JavaScript coverage of `src/fabrikant/web/*.js` (`coverage-js.lcov` via
-`sonar.javascript.lcov.reportPaths`; disable with `SONAR_JS_COVERAGE_PATHS=`).
+`sonar.javascript.lcov.reportPaths`; disable with `SONAR_JS_COVERAGE_PATHS=`). When Playwright's Chromium is
+not installed (e.g. a step pod/sandbox without a browser), the script skips the browser tests with a warning
+and reports no JavaScript LCOV; the Python tests and `coverage.xml` still run. Set `SONAR_TEST_CMD` to override
+the test command explicitly (used as is, without the Chromium check) in environments without a browser.
 
 | Call | Analysis |
 |---|---|
