@@ -264,6 +264,34 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
     assert "  - … 150 more — open the SonarQube link above" in body
 
 
+def test_render_findings_without_url_has_no_link_hints(mod):
+    """SONAR_PUBLIC_URL="" → truncation hints don't refer to a link that isn't there."""
+    findings = mod.FindingsSummary(
+        total=160,
+        url="",
+        areas=[
+            mod.FindingArea(
+                "fabrikant/src/a.py",
+                findings=[
+                    mod.Issue("fabrikant/src/a.py", n, "MAJOR", "BUG", "r", "m")
+                    for n in range(mod.MAX_LISTED_PER_AREA + 1)
+                ],
+                top_rule="r",
+                top_rule_count=mod.MAX_LISTED_PER_AREA + 1,
+            )
+        ],
+        more_areas=2,
+        listed=[mod.Issue("fabrikant/src/a.py", 1, "MAJOR", "BUG", "r", "m")],
+        omitted=5,
+    )
+    body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
+    assert "open the SonarQube link" not in body
+    assert "](http" not in body
+    assert "    - … 1 more in this area\n" in body
+    assert "  - … 2 more areas\n" in body
+    assert "  - … 5 more\n" in body
+
+
 def test_render_findings_without_severities_omits_the_line(mod):
     """Defensive: empty severities (summarize_findings only produces that with total=0) → total + link still render, no severity line."""
     findings = mod.FindingsSummary(total=3, url="http://sonar/x")
@@ -411,7 +439,14 @@ def test_build_report_scopes_findings_to_the_pr(mod, monkeypatch):
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     args = argparse.Namespace(
-        pr=7, base="main", project_key=KEY, coverage=Path("no-such-coverage.xml"), lint_dir=Path("no-such-lint")
+        pr=7,
+        base="main",
+        project_key=KEY,
+        coverage=Path("no-such-coverage.xml"),
+        lint_dir=Path("no-such-lint"),
+        no_lint=False,
+        no_coverage=False,
+        javascript_coverage=False,
     )
     report = mod.build_report(args, "http://sonar", "t")
     issue_params = [params for path, params in calls if path == "/api/issues/search"]
@@ -432,6 +467,9 @@ def _pr_report_namespace(**overrides) -> argparse.Namespace:
         "project_key": KEY,
         "coverage": Path("no-such-coverage.xml"),
         "lint_dir": Path("no-such-lint"),
+        "no_lint": False,
+        "no_coverage": False,
+        "javascript_coverage": False,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -554,6 +592,18 @@ def test_build_report_javascript_coverage_sets_scope_line(mod, monkeypatch, tmp_
     body = py_report.render()
     assert "- Coverage figures cover Python only (no browser JavaScript coverage report in this scan)." in body
     assert "Coverage covers Python and UI JavaScript." not in body
+
+
+@pytest.mark.parametrize("missing", ["no_lint", "no_coverage", "javascript_coverage"])
+def test_build_report_requires_every_flag_attribute(mod, monkeypatch, missing):
+    """A caller that forgets a flag fails loudly instead of silently reading as measured/off."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    args = _pr_report_namespace()
+    delattr(args, missing)
+    with pytest.raises(AttributeError, match=missing):
+        mod.build_report(args, "http://sonar", "t")
 
 
 def test_build_report_no_lint_says_not_run(mod, monkeypatch):
