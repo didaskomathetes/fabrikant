@@ -689,12 +689,103 @@ def test_run_job_settings_are_set_by_the_chart(needs_helm):
         "FABRIKANT_K8S_RUN_JOB_SECRET_ENV",
         "FABRIKANT_K8S_RUN_JOB_NAMESPACE",
         "FABRIKANT_K8S_RUN_JOB_VOLUME",
+        "FABRIKANT_K8S_RUN_JOB_AFFINITY",
     ):
         result = _helm(
             "template", "fabrikant", str(CHART), "--set", "dispatcher.enabled=true", "--set-string", f"env.{name}=x"
         )
         assert result.returncode != 0
         assert "set by the chart" in result.stderr
+
+
+def test_dispatcher_and_run_jobs_share_the_server_node(needs_helm):
+    """#797.2: the dispatcher requires the server pod's node, hands the server labels to the run Job pods
+    (FABRIKANT_K8S_RUN_JOB_AFFINITY), and the server prefers the release's running run Job pods' node."""
+    objects = _render_all("--set", "dispatcher.enabled=true," + K8S + ",sandbox.kubernetes.installation=prod")
+    dispatcher = _dispatcher(objects)
+    pod = dispatcher["spec"]["template"]["spec"]
+    assert pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"] == [
+        {
+            "labelSelector": {
+                "matchLabels": {
+                    "app.kubernetes.io/component": "server",
+                    "app.kubernetes.io/instance": "fabrikant",
+                    "app.kubernetes.io/name": "fabrikant",
+                }
+            },
+            "topologyKey": "kubernetes.io/hostname",
+        }
+    ]
+    [container] = pod["containers"]
+    assert json.loads(_env_of(container)["FABRIKANT_K8S_RUN_JOB_AFFINITY"]) == {
+        "app.kubernetes.io/component": "server",
+        "app.kubernetes.io/instance": "fabrikant",
+        "app.kubernetes.io/name": "fabrikant",
+    }
+    server_pod, _, _ = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    assert server_pod["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"] == [
+        {
+            "weight": 100,
+            "podAffinityTerm": {
+                "labelSelector": {
+                    "matchLabels": {
+                        "fabrikant.dev/component": "run-orchestrator",
+                        "fabrikant.dev/installation": "prod",
+                    }
+                },
+                "topologyKey": "kubernetes.io/hostname",
+            },
+        }
+    ]
+
+
+def test_chart_affinity_keeps_the_operators_affinity(needs_helm, tmp_path):
+    """A user-set `affinity` is kept: the chart appends its pod affinity term to the user's terms."""
+    user = {
+        "nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 1}]},
+        "podAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [
+                {"labelSelector": {"matchLabels": {"user": "required"}}, "topologyKey": "zone"}
+            ],
+            "preferredDuringSchedulingIgnoredDuringExecution": [
+                {
+                    "weight": 1,
+                    "podAffinityTerm": {"labelSelector": {"matchLabels": {"user": "preferred"}}, "topologyKey": "zone"},
+                }
+            ],
+        },
+    }
+    values = tmp_path / "values.yaml"
+    values.write_text(yaml.safe_dump({"affinity": user}))
+    objects = _render_all("-f", str(values), "--set", "dispatcher.enabled=true")
+    server_pod, _, _ = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    server_affinity = server_pod["affinity"]
+    assert server_affinity["nodeAffinity"] == user["nodeAffinity"]
+    server_pod_affinity = server_affinity["podAffinity"]
+    assert (
+        server_pod_affinity["requiredDuringSchedulingIgnoredDuringExecution"]
+        == (user["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"])
+    )
+    preferred = server_pod_affinity["preferredDuringSchedulingIgnoredDuringExecution"]
+    assert preferred[0] == user["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]
+    assert len(preferred) == 2 and preferred[1]["podAffinityTerm"]["labelSelector"]["matchLabels"] == {
+        "fabrikant.dev/component": "run-orchestrator",
+        "fabrikant.dev/installation": "default",
+    }
+    dispatcher_affinity = _dispatcher(objects)["spec"]["template"]["spec"]["affinity"]
+    assert dispatcher_affinity["nodeAffinity"] == user["nodeAffinity"]
+    dispatcher_pod_affinity = dispatcher_affinity["podAffinity"]
+    assert (
+        dispatcher_pod_affinity["preferredDuringSchedulingIgnoredDuringExecution"]
+        == (user["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"])
+    )
+    required = dispatcher_pod_affinity["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert required[0] == user["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+    assert len(required) == 2 and required[1]["labelSelector"]["matchLabels"] == {
+        "app.kubernetes.io/component": "server",
+        "app.kubernetes.io/instance": "fabrikant",
+        "app.kubernetes.io/name": "fabrikant",
+    }
 
 
 def test_service_node_port_is_pinned_only_when_set(needs_helm):

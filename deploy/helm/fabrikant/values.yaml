@@ -248,5 +248,6 @@ podLabels: {}
 nodeSelector: {}
 # Tolerations of the server pod.
 tolerations: []
-# Affinity of the server pod.
+# Affinity of the server and dispatcher pods. The chart keeps these terms and appends its own pod affinity
+# terms (#797.2): the server prefers the release's run Job pods' node, the dispatcher requires the server's node.
 affinity: {}
