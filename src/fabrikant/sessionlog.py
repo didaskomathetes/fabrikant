@@ -245,3 +245,46 @@ def last_run_start(session_id: str) -> str | None:
         return _sql_log().last_event_ts(session_id, RUN_START_EVENT)
     except Exception:
         return None
+
+
+@dataclass(frozen=True)
+class StepProgress:
+    """Where an interrupted run stopped: the last completed step and the step in flight (``""`` = unknown/none)."""
+
+    last_completed_step: str = ""
+    running_step: str = ""
+
+
+def step_progress(session_id: str) -> StepProgress:
+    """Step progress of a session from its ``step_start``/``step_done`` events (best effort).
+
+    A ``step_done`` as the newest step event means the run was between steps; a ``step_start``
+    after the last ``step_done`` means the step was in flight when the process died. The newest
+    ``step_done`` is queried separately when the run died mid-step: a resumed run repeats the
+    paused step's ``step_start`` (two consecutive starts without a ``step_done`` between), which
+    would hide the previous completed step from a fixed-size tail. Read errors and sessions
+    without step events yield an empty :class:`StepProgress`."""
+    try:
+        log = _sql_log()
+        tail = log.tail_events(session_id, ("step_start", "step_done"), 1)
+        if not tail:
+            return StepProgress()
+        kind, step = tail[0]
+        if kind == "step_done":
+            return StepProgress(last_completed_step=step)
+        done = log.tail_events(session_id, ("step_done",), 1)
+    except Exception:
+        return StepProgress()
+    last = done[0][1] if done else ""
+    return StepProgress(last_completed_step=last, running_step=step)
+
+
+def interrupted_error(reason: str, session_id: str) -> str:
+    """Reaper error text: ``reason`` plus the run's last completed/in-flight step when the session log knows it."""
+    progress = step_progress(session_id)
+    parts = []
+    if progress.last_completed_step:
+        parts.append(t("runs.interrupted_last_completed", step=progress.last_completed_step))
+    if progress.running_step:
+        parts.append(t("runs.interrupted_during", step=progress.running_step))
+    return f"{reason} — {'; '.join(parts)}" if parts else reason

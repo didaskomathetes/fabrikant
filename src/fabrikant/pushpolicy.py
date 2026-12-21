@@ -741,7 +741,18 @@ def squash(plan: PushPlan) -> str:
     try:
         git(root, "merge-base", "--is-ancestor", plan.base, plan.head)
     except GitError as e:
-        raise _refuse(t("pushpolicy.squash_not_fast_forward", branch=plan.branch)) from e
+        # Name the divergence (local head, remote head, merge-base): a pause/reset artifact reads like a real
+        # conflict otherwise (issue #850).
+        merge_base = _git_output(root, "merge-base", plan.base, plan.head) or "-"
+        raise _refuse(
+            t(
+                "pushpolicy.squash_not_fast_forward",
+                branch=plan.branch,
+                head=plan.head[:12],
+                base=plan.base[:12],
+                merge_base=merge_base[:12],
+            )
+        ) from e
     message = squash_message(root, plan.commits)
     if found := secret_shapes(message):
         raise _refuse(t("pushpolicy.squash_secret", branch=plan.branch, what=", ".join(found)))

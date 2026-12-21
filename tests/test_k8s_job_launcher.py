@@ -606,6 +606,36 @@ def test_killed_job_books_interrupted_and_makes_retry_decision_once(monkeypatch)
     assert calls == [("p", "error")]  # booked and decided once
 
 
+def test_killed_job_records_last_completed_and_inflight_step():
+    """#788: the k8s reaper also names the step progress from the session log in the interrupted record."""
+    from fabrikant import sessionlog
+    from fabrikant.i18n import t
+
+    fake = FakeCluster()
+    launcher = K8sJobLauncher(_settings(), cast(Any, fake))
+    handle = launcher.start(_request("p", "r-step"))
+    job_name = next(iter(fake.jobs))
+    put_run("p", {"id": "r-step", "project": "p", "loop": "s", "status": "running"})
+    lg = sessionlog.SessionLog("r-step", "p", "s")
+    lg.start()
+    lg.event("step_start", step_name="develop", step_type="agent")
+    lg.event("step_done", step_name="develop", step_type="agent", status="pass")
+    lg.event("step_start", step_name="test", step_type="shell")
+    fake.jobs[job_name] = _job(job_name, "2", failed=1)
+
+    outcome = launcher.wait(handle, 5)
+
+    assert outcome is not None and outcome.status == "error"
+    stored = STORE.get_record("r-step", "p")
+    assert stored is not None
+    assert stored["failure_kind"] == "interrupted"
+    assert stored["error"] == (
+        f"{t('k8s.launcher.job_interrupted', name=job_name)} — "
+        f"{t('runs.interrupted_last_completed', step='develop')}; "
+        f"{t('runs.interrupted_during', step='test')}"
+    )
+
+
 def test_killed_canceled_job_books_canceled_and_never_retries(projects_dir, tmp_path, monkeypatch):
     from datetime import UTC, datetime
 

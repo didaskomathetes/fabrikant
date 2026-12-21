@@ -1212,6 +1212,50 @@ def test_reap_orphaned_runs_no_runs_dir(tmp_path, monkeypatch):
     assert runs.reap_orphaned_runs() == []
 
 
+def test_reap_orphaned_runs_records_last_completed_and_inflight_step(runs_dir, monkeypatch):
+    """#788: the reaper surfaces the step progress from the session log into the interrupted run record."""
+    from fabrikant import sessionlog
+
+    put_run("p", {"id": "r3", "project": "p", "loop": "l", "status": "running"})
+    lg = sessionlog.SessionLog("r3", "p", "l")
+    lg.start()
+    lg.event("step_start", step_name="develop", step_type="agent")
+    lg.event("step_done", step_name="develop", step_type="agent", status="pass")
+    lg.event("step_start", step_name="test", step_type="shell")
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+
+    assert runs.reap_orphaned_runs() == ["r3"]
+
+    rec = stored_run("r3", "p")
+    assert rec["status"] == "error"
+    assert rec["failure_kind"] == "interrupted"
+    assert rec["error"] == (
+        f"{t('runs.restart_error')} — {t('runs.interrupted_last_completed', step='develop')}; "
+        f"{t('runs.interrupted_during', step='test')}"
+    )
+
+
+def test_stale_reaper_records_last_completed_step(runs_dir, monkeypatch):
+    """#788: dead-man's-switch reaps name the failed reason and last completed step."""
+    from fabrikant import sessionlog
+
+    started = datetime.now(UTC).isoformat()
+    put_run("p", {"id": "r4", "project": "p", "loop": "l", "status": "running", "started": started})
+    assert STORE.run_lease_claim("p", "r4", "other-host:1:x", time.time() - 10 * 3600) is True
+    lg = sessionlog.SessionLog("r4", "p", "l")
+    lg.start()
+    lg.event("step_start", step_name="develop", step_type="agent")
+    lg.event("step_done", step_name="develop", step_type="agent", status="pass")
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+
+    _FakeSched()._check_stale_runs()
+
+    rec = stored_run("r4", "p")
+    assert rec["status"] == "error"
+    assert rec["failure_kind"] == "interrupted"
+    assert rec["error"] == f"{t('runs.orphaned_error')} — {t('runs.interrupted_last_completed', step='develop')}"
+
+
 def test_cron_matches_zero_step_is_invalid():
     from datetime import datetime
 

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from .. import cancellation, config, retry_chains, run_lease, spec_env
+from .. import cancellation, config, retry_chains, run_lease, sessionlog, spec_env
 from ..i18n import t
 from ..launcher.port import LauncherStatus, RunHandle, RunOutcome
 from ..runmodel import TERMINAL_RUN_STATUS_VALUES, FailureKind, RunStatus
@@ -297,11 +297,8 @@ class K8sJobLauncher:
             if current.get("cancel_requested_at"):
                 record = STORE.book_canceled(handle.project, handle.run_id)
             else:
-                record = STORE.reap(
-                    handle.project,
-                    handle.run_id,
-                    error=t("k8s.launcher.job_interrupted", name=job_name),
-                )
+                error = sessionlog.interrupted_error(t("k8s.launcher.job_interrupted", name=job_name), handle.run_id)
+                record = STORE.reap(handle.project, handle.run_id, error=error)
         except (RunStoreError, OSError):
             # Another process may have booked it meanwhile; only a terminal record is a usable outcome.
             return _terminal_record(handle.run_id, handle.project)

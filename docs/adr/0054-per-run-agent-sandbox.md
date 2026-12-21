@@ -19,6 +19,7 @@ resource caps per project within deployment bounds.
 Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent steps (agent images are
 backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
 Amendment 2026-12-16: the result check accepts descent from caller-named anchors as well as from the base commit (#581); see the amendment below.
+Amendment 2026-12-20: merges in the result are preserved as `MERGE_HEAD` for the next host commit (#832); see the amendment below.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -319,3 +320,20 @@ size checks are unchanged.
 **Why this is not a trust relaxation.** Anchors are resolved on the host from refs it already has,
 before the container runs; the agent cannot name its own anchor. The result's content is still only the
 host-computed diff, so an anchor widens *which ancestry* is accepted, never *what* is applied.
+
+## Amendment 2026-12-20: preserve result merges (#832)
+
+**Problem.** Applying only the result diff flattened a merge the agent made in the container (for
+example a `reply-pr` round merging the published default branch into its PR branch) into worktree
+changes. The next `git` step then committed them as one ordinary commit, so the push policy saw the
+default branch's changes (e.g. a protected workflow change) as the run's own change and included them
+in a `git_push` request's patch.
+
+**Decision.** After applying the result diff, the host records the result's merge parents in
+`MERGE_HEAD`: it walks the first-parent chain through the result commits above the exchange base and
+anchors and collects their non-first parents, dropping the synthetic base, duplicates and parents
+already contained in the host `HEAD`. The next `git` commit creates a merge commit with those parents,
+so the push policy's existing own-base model treats published merged commits as `merged` and keeps
+their changes out of the run's patch. Unpublished merge parents are not published commits: their
+changes stay part of the run's own net change and protected-path checks apply as before. Ordinary
+agent commits are still squashed; the content checks and host-computed diff are unchanged.

@@ -225,6 +225,28 @@ def test_squash_on_a_checked_out_branch_keeps_the_worktree(repo):
     assert _git(repo, "status", "--porcelain") == "?? untracked.txt"
 
 
+def test_squash_refusal_names_the_divergence(repo):
+    """A pause/reset artifact diverges local and remote by SHA with the same tree (#850): the refusal must name
+    the local head, the remote head and the merge-base — it must not read like a real content conflict."""
+    # the local branch is reset to a re-commit of the published head (same tree, different SHA — #850) and a fix
+    # round commits on top of it: the remote head is no longer an ancestor of the local one.
+    tree = _git(repo, "rev-parse", "feature^{tree}")
+    main = _git(repo, "rev-parse", "main")
+    recommit = _git(repo, "commit-tree", tree, "-p", main, "-m", "f")
+    _git(repo, "checkout", "-q", "-B", "feature", recommit)
+    _commit(repo, "fix round", src__fix="fix\n")
+    plan = _plan(repo)
+    assert plan.base == _git(repo, "rev-parse", "origin/feature") and plan.head != plan.base
+
+    with pytest.raises(pushpolicy.PushRefused) as caught:
+        pushpolicy.squash(plan)
+
+    message = str(caught.value)
+    assert plan.head[:12] in message  # the local head
+    assert plan.base[:12] in message  # the remote head
+    assert _git(repo, "merge-base", plan.base, plan.head)[:12] in message  # the merge-base
+
+
 # ── L4: the squashed message ─────────────────────────────────────────────────
 
 

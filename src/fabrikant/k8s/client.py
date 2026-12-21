@@ -46,7 +46,7 @@ from .settings import ClientProcessEnv, K8sSettings, SettingsError
 EX_RUNTIME = 125  # like `docker run` when the container cannot be run
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024  # stdout and stderr together; the Docker path has no tighter bound
 _ENV_KEY_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
-_POD_ENDED = ("Failed", "Succeeded")
+_POD_ENDED = cluster.POD_ENDED_PHASES
 # Claims the pod first (manifests.HOLD_SCRIPT ends a pod nobody claims), then unpacks the input.
 _EXTRACT = f"{{ : >{manifests.CLAIM_FILE} && tar -x -f - -C /; }}"
 # Errors of the connection to the API server (not of the cluster's answer): the step may succeed later.
@@ -154,7 +154,7 @@ def _ended_reason(view: cluster.PodStatusView) -> str:
         term = st.state.terminated
         if term is not None and term.exit_code:
             return f"{st.name}: {term.reason or ''} {term.message or ''}".strip()
-    return view.reason or ""
+    return view.termination() or ""
 
 
 def execute(
@@ -176,8 +176,10 @@ def execute(
         build_input(req, stdin, archive)
         kube.create_pod(manifests.execution_pod(settings, req))
         failed = True  # until the command finished successfully: capture diagnostics before deleting the pod
+        started = False  # only after _started succeeded can a vanished pod be an exec-session loss
         try:
             kube.wait_pod(name, _started, settings.startup_timeout)
+            started = True
             with archive.open("rb") as f:
                 pod.upload(f, archive.stat().st_size, _EXTRACT)
             archive.unlink()
@@ -195,10 +197,29 @@ def execute(
             pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
             failed = code != 0
             return code
+        except cluster.ClusterError as e:
+            # A refusal before start (isolation gate, image/config failure) is a deterministic runtime error.
+            if started and (cause := _pod_termination(kube, name)):
+                raise cluster.ClusterExecLost(t("k8s.client.pod_terminated", cause=cause, error=e)) from e
+            raise
         finally:
             if failed:
                 _emit_diagnostics(kube, name, sinks)
             kube.delete_pod(name)
+
+
+def _pod_termination(kube: cluster.Cluster, name: str) -> str | None:
+    """Why the execution pod is gone (termination reason and kubelet message), best effort, else ``None``.
+
+    Queried at failure time when the exec fails with a runtime error: the pod still exists as Failed
+    (e.g. ``Evicted`` with the kubelet's EmptyDir-limit message), or a 404 says it was already deleted."""
+    try:
+        view = kube.pod_status(name)
+    except cluster.ClusterNotFound as e:
+        return str(e)
+    except Exception:  # noqa: BLE001 - best effort: never mask the original exec failure
+        return None
+    return view.termination()
 
 
 def _emit_diagnostics(kube: cluster.Cluster, name: str, sinks: dict[int, IO[bytes]]) -> None:
@@ -247,6 +268,9 @@ def main(argv: list[str] | None = None) -> int:
         req = PodRequest.from_json(argv[0])
         settings = K8sSettings.from_env(env.client)
         return execute(req, settings, _read_stdin(), env.execution, sinks)
+    except cluster.ClusterExecLost as e:
+        sys.stderr.write(f"fabrikant k8s: {t('k8s.client.exec_lost', error=_describe(e))}\n")
+        return EX_UNAVAILABLE
     except _UNAVAILABLE_ERRORS as e:
         sys.stderr.write(f"fabrikant k8s: {t('k8s.client.unavailable', error=_describe(e))}\n")
         return EX_UNAVAILABLE
@@ -258,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _describe(e: BaseException) -> str:
-    return str(e) if isinstance(e, cluster.ClusterError) else f"{type(e).__name__}: {e}"
+    return f"{type(e).__name__}: {e}"
 
 
 if __name__ == "__main__":  # pragma: no cover - entry point of the client process
