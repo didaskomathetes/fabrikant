@@ -36,7 +36,9 @@ steps the spec helpers named in their command):
      descend from the base commit (or from an anchor the caller named explicitly, #581,
      ADR 0054 amendment 2026-12-16), no path with a `.git` component, then the diff computed
      by the host via `git apply` into the worktree — result like an agent on the
-     host that does not commit. The agent's own commits are squashed in the process.
+     host that does not commit. The agent's own commits are squashed in the process;
+     merges the result made (e.g. the PR branch merging `origin/main`) are preserved as
+     `MERGE_HEAD` so the next commit keeps them as a merge (ADR 0054 amendment 2026-12-20).
 
 Locally ignored files stay outside — with one exception: the exchange directory
 `config.HARNESS_DIR` (brief, session plan, audit report) travels in both directions
@@ -240,7 +242,7 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "XDG_DATA_HOME": "/home/agent/.local/share",
     "XDG_CACHE_HOME": "/home/agent/.cache",
     "XDG_STATE_HOME": "/home/agent/.local/state",
-    "TMPDIR": "/tmp",  # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
+    "TMPDIR": "/tmp",  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
     # uv cache onto the large /work tmpfs, next to (not inside) the clone: HOME is too small for
     # the wheels of a `uv sync`, and inside the clone it ended up in the result diff.
     "UV_CACHE_DIR": f"{WORK_DIR}/.uv-cache",
@@ -254,7 +256,8 @@ class SandboxError(RuntimeError):
 
 
 class SandboxUnavailable(SandboxError):
-    """The sandbox runtime could not be reached (e.g. the Kubernetes API); retrying later may succeed."""
+    """The sandbox runtime could not deliver a result (unreachable API, vanished/evicted execution pod or
+    lost exec session); retrying later may succeed."""
 
 
 class SandboxResultRejected(SandboxError):
@@ -762,7 +765,7 @@ def prepare_exchange(
         _bundle_exchange(workdir, tmpdir, ref, extra_refs, grafted)
         out = tmpdir / "out"
         out.mkdir()
-        out.chmod(0o777)  # FABRIKANT_SANDBOX_USER may be ≠ host user; parent directory is 0700
+        out.chmod(0o777)  # NOSONAR # parent tmpdir is 0700; container user may differ from the host user
     except Exception:
         discard_exchange(Exchange(tmpdir, "", ref), workdir)
         raise
@@ -826,12 +829,78 @@ def _result_history_is_sound(ex: Exchange, workdir: str) -> bool:
     )
 
 
+def _is_ancestor(workdir: str, ancestor: str, descendant: str) -> bool:
+    return _run_git(workdir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+
+def _is_published(workdir: str, commit: str) -> bool:
+    """Whether ``commit`` is reachable from a remote-tracking ref (published history)."""
+    return not _run_git(workdir, "rev-list", "-n", "1", commit, "--not", "--remotes").stdout.strip()
+
+
+def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
+    """Published commits the result merged in that the next host commit must keep as merge parents (oldest first).
+
+    Walks the result's first-parent chain through the new commits above the exchange base and its anchors,
+    collecting every published non-first parent of the merges along it. The walk stops at an ancestor of the
+    base/anchors, when the chain leaves their ancestry (a checked-out branch outside it), or at a published
+    commit (already on the remote). The synthetic base, unpublished parents, parents already contained in the
+    host ``HEAD`` (including ``HEAD`` itself) and duplicates are dropped."""
+    accepted = (ex.base, *ex.anchors)
+    head_proc = _run_git(workdir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head = head_proc.stdout.decode().strip() if head_proc.returncode == 0 else ""
+    current = _git(workdir, "rev-parse", "--verify", f"{ex.result_ref}^{{commit}}").stdout.decode().strip()
+    found: list[str] = []
+    seen: set[str] = set()
+    while not any(_is_ancestor(workdir, current, commit) for commit in accepted):
+        if not any(_is_ancestor(workdir, commit, current) for commit in accepted) or _is_published(workdir, current):
+            break
+        fields = _git(workdir, "rev-list", "--parents", "-n", "1", current).stdout.decode().split()
+        parents = fields[1:]
+        for parent in parents[1:]:
+            if parent == ex.base or parent in seen or not _is_published(workdir, parent):
+                continue
+            if head and _is_ancestor(workdir, parent, head):
+                continue
+            seen.add(parent)
+            found.append(parent)
+        if not parents:
+            break
+        current = parents[0]
+    found.reverse()
+    return tuple(found)
+
+
+_MERGE_STATE_FILES = ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE")
+
+
+def clear_merge_state(workdir: str | Path) -> None:
+    """Remove pending merge state left by a result (``MERGE_HEAD``, ``MERGE_MSG``, ``MERGE_MODE``)."""
+    git_dir = Path(_git(str(workdir), "rev-parse", "--absolute-git-dir").stdout.decode().strip())
+    for name in _MERGE_STATE_FILES:
+        (git_dir / name).unlink(missing_ok=True)
+
+
+def _record_merges(workdir: str, parents: tuple[str, ...]) -> None:
+    """Rewrite the host repository's merge state: ``parents`` in ``MERGE_HEAD`` (empty = clear it), no stale
+    ``MERGE_MSG``/``MERGE_MODE`` so the next ``git commit`` either creates a merge of exactly these parents or an
+    ordinary commit."""
+    clear_merge_state(workdir)
+    if parents:
+        git_dir = Path(_git(workdir, "rev-parse", "--absolute-git-dir").stdout.decode().strip())
+        (git_dir / "MERGE_HEAD").write_text("\n".join(parents) + "\n", encoding="ascii")
+
+
 def apply_result(ex: Exchange, workdir: str) -> bool:
     """Take over the container's result bundle into the worktree. False = no result.
+
+    A merge in the result is kept as merge state (``MERGE_HEAD``), so the next git commit records
+    the merge parents instead of squashing the merged-in commits into the run's own changes.
 
     Raises:
         SandboxError: bundle invalid/not a regular file, result descends neither from the base
             commit nor from an anchor, unsafe path or the diff cannot be applied."""
+    _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
@@ -863,6 +932,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
         raise SandboxError(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
     if patch:
         _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
+    _record_merges(workdir, _result_merge_parents(ex, workdir))
     return True
 
 
@@ -959,14 +1029,14 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108 # tmpfs in the agent container, not the host /tmp
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # NOSONAR # nosec B108 # container-private tmpfs, not the host /tmp
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
-        f"{SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={SMALL_TMPFS_SIZE}",
+        f"{SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={SMALL_TMPFS_SIZE}",  # NOSONAR # container-private tmpfs in its own mount namespace
         # Working clone: exec (the agent's build/test tools), size limited.
         "--tmpfs",
-        f"{WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",
+        f"{WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",  # NOSONAR # container-private tmpfs in its own mount namespace
         "-u",
         cfg.effective_user,
         *mounts,
@@ -1052,10 +1122,12 @@ def default_branch_refs(workdir: str) -> tuple[str, ...]:
     usual diff base of lint/test scripts (`--base origin/main`). Empty when there is none."""
     head = _run_git(workdir, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD").stdout.decode().strip()
     candidates = (head, f"{_REMOTE_REFS}origin/main", f"{_REMOTE_REFS}origin/master")
+    refs: list[str] = []
     for ref in filter(None, candidates):
         if _run_git(workdir, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0:
-            return (ref,)
-    return ()
+            refs.append(ref)
+            break
+    return tuple(refs)
 
 
 def run_shell(

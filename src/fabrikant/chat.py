@@ -152,7 +152,7 @@ _resume_failed: dict[str, tuple] = {}
 def _resume_key(run: dict) -> tuple:
     """Identity of a run's pending resume for :data:`_resume_failed`."""
     if request_id := waiting_on(run):
-        return ("request", request_id)
+        return ("request", request_id, "")
     return ("approval", str(run.get("approval_queued") or ""), str(run.get("approved_by") or ""))
 
 

@@ -1,4 +1,8 @@
 // Project memory view. Split from app.js along the section seams; loaded after inbox.js, shares its globals.
+// Shared globals owned by app.js / loopspec.js — bare `var` declares them here for the
+// per-file analysis (Sonar javascript:S2703) without resetting the value; a `let` would collide.
+var detailRenderSeq;
+var loopSpecCache;
 // ---- Project memory (ADR 0079): approved facts, decisions, goals, conventions and gotchas that runs recall ----
 // A top-level view beside projects and approvals, readable by every signed-in user. Hash routes:
 // #/memory[?project=&status=&kind=] = the list (the current version of each memory), #/memory/<mem_id> = one memory

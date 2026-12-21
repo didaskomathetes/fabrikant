@@ -35,5 +35,6 @@ spec:
       securityContext:
         {{- include "steps.containerSecurity" . | nindent 8 }}
       resources:
-        requests: {cpu: 10m, memory: 64Mi}
+        # ephemeral-storage request: Sonar S6897 (the check writes nothing beyond the Python stdlib).
+        requests: {cpu: 10m, memory: 64Mi, ephemeral-storage: 32Mi}
         limits: {memory: 256Mi}

@@ -181,6 +181,26 @@ def test_swapped_steps_with_different_tokens_keep_them_in_the_written_spec(proje
     assert [(s["name"], s["env"]["TOKEN"]) for s in steps] == [("us", "tok-bbbbbbbbbbbb"), ("eu", "tok-aaaaaaaaaaaa")]
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("${TOKEN}", True),
+        ("$TOKEN", True),
+        ("env:TOKEN", True),
+        ("{{ vars.token }}", True),
+        ("{{a}}b}}", True),
+        ("  ${TOKEN}  ", True),
+        ("$9", False),
+        ("${}", False),
+        ("${a}b}", False),
+        ("{{a\nb}}", False),
+        ("literal", False),
+    ],
+)
+def test_reference_values(value, expected):
+    assert spec_change._is_reference(value) is expected
+
+
 def test_mask_line_fingerprints_secret_keys_and_keeps_references():
     masked = spec_change.mask_line(f"    API_TOKEN: {TOKEN}")
     assert TOKEN not in masked and masked.startswith("    API_TOKEN: ***redacted#")

@@ -31,8 +31,8 @@
        a GET would put the credentials in the URL. -->
   <form id="loginform" method="post" action="/api/login">
     <h2 data-i18n="login.title">Sign in</h2>
-    <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="User" data-i18n-ph="login.user" required>
-    <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
+    <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="User" aria-label="User" data-i18n-aria="login.user" data-i18n-ph="login.user" required>
+    <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" data-i18n-aria="login.password" data-i18n-ph="login.password" required>
     <button type="submit" data-i18n="login.submit">login</button>
     <div id="login-error" class="error"></div>
   </form>
@@ -92,7 +92,7 @@
   </div>
   <div id="chatlog"></div>
   <form id="chatform">
-    <input id="chatinput" placeholder="e.g.  run my-app lint  — or just ask …" data-i18n-ph="chat.inputPlaceholder" autocomplete="off">
+    <input id="chatinput" placeholder="e.g.  run my-app lint  — or just ask …" aria-label="Message" data-i18n-aria="chat.inputLabel" data-i18n-ph="chat.inputPlaceholder" autocomplete="off">
     <button type="submit" class="ghost">➤</button>
   </form>
 </div>

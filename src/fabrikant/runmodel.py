@@ -164,6 +164,8 @@ DECISION_TRANSITIONS: Mapping[DecisionStatus, frozenset[DecisionStatus]] = {
 }
 
 TERMINAL_RUN_STATUSES = frozenset(s for s, targets in RUN_TRANSITIONS.items() if not targets)
+#: String values of :data:`TERMINAL_RUN_STATUSES` for lookups in raw stored run records.
+TERMINAL_RUN_STATUS_VALUES: frozenset[str] = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
 
 
 class InvalidTransition(ValueError):

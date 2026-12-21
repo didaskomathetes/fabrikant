@@ -173,6 +173,20 @@ def test_normalize_domain_accepts_hosts_and_tolerates_wildcard_prefix():
     assert egress.normalize_domain(".github.com") == "github.com"
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "a" * 64 + ".com",  # label > 63 chars
+        "x-.com",  # trailing hyphen
+        ("a" * 63 + ".") * 4 + "com",  # > 253 total chars
+        "a\u00e9.com",  # non-ASCII (lower() keeps it out of LDH)
+    ],
+)
+def test_normalize_domain_rejects_label_and_length_edges(entry):
+    with pytest.raises(RuntimeError):
+        egress.normalize_domain(entry)
+
+
 def test_load_allowlist_rejects_invalid_env_entry_and_missing_file(tmp_path):
     with pytest.raises(RuntimeError, match="Ungültiger"):
         egress.load_allowlist({egress.ALLOWLIST_VAR: "ok.example,com"})

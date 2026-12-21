@@ -36,6 +36,7 @@ class PodRequest:
     env_keys: tuple[str, ...]
     in_bundle: str  # host path of the exchange's input bundle
     out_dir: str  # host directory the result bundle is written to
+    run_id: str = ""  # run id; labelled on the pod when known (cluster cleanup checks)
     helper_paths: tuple[str, ...] = ()  # host directories or files, made available at the same path
     memory: str = ""
     cpus: str = ""

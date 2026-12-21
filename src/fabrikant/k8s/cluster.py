@@ -62,6 +62,7 @@ _LAST_STATE_KINDS = ("terminated", "waiting")  # what a restarted container's `l
 _UNKNOWN = "?"  # phase/name of a pod status that lacks them
 _SUCCESS = "Success"
 _MISSING_FILE_EXIT = 3  # exit code of the copy-out script when the file does not exist
+POD_ENDED_PHASES = ("Failed", "Succeeded")
 
 
 class ClusterError(RuntimeError):
@@ -70,6 +71,10 @@ class ClusterError(RuntimeError):
 
 class ClusterUnavailable(ClusterError):
     """The API server could not be reached or the connection to it was lost (ADR 0075: ``transient``)."""
+
+
+class ClusterExecLost(ClusterUnavailable):
+    """The execution pod or its exec session went away before delivering a result (ADR 0075: ``transient``)."""
 
 
 class ClusterNotFound(ClusterError):
@@ -81,6 +86,8 @@ def _api_error(operation: str, e: ApiException) -> ClusterError:
         kind: type[ClusterError] = ClusterUnavailable
     elif e.status == HTTP_NOT_FOUND:
         kind = ClusterNotFound
+    elif operation == "exec" and (e.status or 0) >= 500:
+        kind = ClusterExecLost  # containerd/exec-setup internal error, e.g. a gone task
     else:
         kind = ClusterError
     return kind(t("k8s.cluster.api_error", operation=operation, status=e.status, reason=e.reason))
@@ -156,6 +163,7 @@ class PodStatusView:
 
     phase: str | None = _UNKNOWN
     reason: str | None = None
+    message: str | None = None
     containers: tuple[ContainerStatusView, ...] = ()
 
     def waiting_failure(self) -> str | None:
@@ -165,6 +173,21 @@ class PodStatusView:
             if waiting is not None and waiting.reason in _TERMINAL_WAITING:
                 return f"{st.name}: {waiting.reason}: {waiting.message or ''}".strip()
         return None
+
+    def termination(self) -> str | None:
+        """Why the pod is no longer running (termination reason and kubelet message), else ``None``.
+
+        A completed init container of a still-running pod does not count as the pod ending."""
+        regular_terminated = any(not st.init and st.state.terminated is not None for st in self.containers)
+        ended = self.phase in POD_ENDED_PHASES or regular_terminated
+        if not ended:
+            return None
+        parts = [f"phase={self.phase}"]
+        if self.reason:
+            parts.append(f"reason={self.reason}")
+        if self.message:
+            parts.append(f"message={self.message[:_STATE_MESSAGE_MAX_CHARS]}")
+        return " ".join(parts)
 
 
 def _parse_detail(part: Any) -> StateDetail | None:
@@ -200,9 +223,11 @@ def parse_pod_status(pod: Any) -> PodStatusView:
     status = getattr(pod, "status", None)
     statuses = [(st, True) for st in getattr(status, "init_container_statuses", None) or []]
     statuses += [(st, False) for st in getattr(status, "container_statuses", None) or []]
+    message = getattr(status, "message", None)
     return PodStatusView(
         phase=getattr(status, "phase", _UNKNOWN),
         reason=getattr(status, "reason", None),
+        message=None if message is None else str(message),
         containers=tuple(_parse_container(st, init) for st, init in statuses),
     )
 
@@ -271,17 +296,17 @@ class ExecStream:
         """Exit code of the finished exec from its status.
 
         Raises:
-            ClusterUnavailable: the stream ended without a status (connection lost).
-            ClusterError: the exec itself failed (e.g. the container is gone)."""
+            ClusterExecLost: the exec session failed or ended without a status (pod/container gone,
+                containerd exec error); a runtime-unavailable condition, not a command outcome."""
         status = yaml.safe_load(self._status.decode(errors="replace")) if self._status else None
         if not isinstance(status, dict):
-            raise ClusterUnavailable(t("k8s.cluster.exec_no_status"))
+            raise ClusterExecLost(t("k8s.cluster.exec_no_status"))
         if status.get("status") == _SUCCESS:
             return 0
         for cause in (status.get("details") or {}).get("causes") or []:
             if cause.get("reason") == "ExitCode":
                 return int(cause.get("message", "1"))
-        raise ClusterError(t("k8s.cluster.exec_failed", message=str(status.get("message", ""))[:500]))
+        raise ClusterExecLost(t("k8s.cluster.exec_lost", message=str(status.get("message", ""))[:500]))
 
     def close(self) -> None:
         self._selector.close()
@@ -334,6 +359,8 @@ def pod_status_summary(pod: Any) -> str:
     lines = [f"phase={view.phase}"]
     if view.reason:
         lines[0] += f" reason={view.reason}"
+    if view.message:
+        lines[0] += f" message={view.message[:_STATE_MESSAGE_MAX_CHARS]}"
     for st in view.containers:
         parts = [f"restartCount={st.restart_count}"]
         parts += [f"state.{kind} {part.text()}".strip() for kind, part in st.state.parts(_STATE_KINDS)]
@@ -457,9 +484,14 @@ class Cluster:
             return self.batch.read_namespaced_job(name, self.namespace, _request_timeout=API_TIMEOUT_S)
 
     def delete_job(self, name: str) -> None:
-        """Delete Job ``name``; a Job that is already gone is fine."""
+        """Delete Job ``name`` and its pods (background cascade); a Job already gone is fine."""
         with self._mapped("delete job", tolerated=HTTP_NOT_FOUND):
-            self.batch.delete_namespaced_job(name, self.namespace, _request_timeout=API_TIMEOUT_S)
+            self.batch.delete_namespaced_job(
+                name,
+                self.namespace,
+                propagation_policy="Background",
+                _request_timeout=API_TIMEOUT_S,
+            )
 
     def watch_job(self, name: str, version: str, remaining: float) -> Iterator[Any]:
         """Watch Job ``name`` from ``version``; yields the Job object of each event.
@@ -503,6 +535,13 @@ class Cluster:
             for event_pod in self._watch(name, pod.metadata.resource_version, remaining):
                 if (result := decide(event_pod)) is not None:
                     return result
+
+    def pod_status(self, name: str) -> PodStatusView:
+        """The parsed current status of pod ``name`` (a bounded read for failure triage).
+
+        Raises:
+            ClusterError: the API refused or failed the read (``ClusterNotFound``: the pod is gone)."""
+        return parse_pod_status(self._read(name, DIAGNOSTICS_TIMEOUT_S))
 
     def pod_diagnostics(self, name: str) -> str:
         """Status summary of a pod, captured before it is deleted (ADR 0081).

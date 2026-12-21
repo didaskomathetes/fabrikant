@@ -9,7 +9,7 @@ import pytest
 from helpers import http_error
 
 from fabrikant import cancellation, gitops
-from fabrikant.hosting import CompareResult, GitHubProvider, HostingNotSupported, PullRequest, RequiredChecks
+from fabrikant.hosting import Commit, CompareResult, GitHubProvider, HostingNotSupported, PullRequest, RequiredChecks
 from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
@@ -974,6 +974,12 @@ def test_update_branch_pending_checks_at_deadline_fail_transient(monkeypatch):
     assert "test" in res["summary"] and host.merge_calls == 0
 
 
+def test_update_branch_host_error_without_deadline_raises_runtime_error():
+    update = pr_merge._BranchUpdate(_ChecksHost(), "o/r", 7, 0)  # type: ignore[reportArgumentType]
+    with pytest.raises(RuntimeError, match="without a deadline"):
+        update._host_error(RuntimeError("host down"), pr_merge._HostErrorBackoff())
+
+
 def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     host = _ChecksHost(
@@ -1060,3 +1066,20 @@ def test_update_branch_single_parent_push_records_no_edge(monkeypatch):
 
     assert exc.value.failure["failure_kind"] == "outcome"
     assert pr_merge.update_branch_edges(ctx.get(pr_merge.UPDATE_BRANCH_EDGES_CTX)) == []
+
+
+class _CommitsOnlyHost:
+    """Fake provider whose ``pr_commits`` listing reports the given parents (or none)."""
+
+    def __init__(self, sha: str, parents: list[str]):
+        self.sha, self.parents = sha, parents
+
+    def commit_parents(self, repo: str, sha: str) -> list[str]:
+        raise HostingNotSupported("commit_parents")
+
+    def pr_commits(self, repo: str, number: int) -> list[Commit]:
+        return [Commit(self.sha, "msg", list(self.parents), "2026-01-01T00:00:00Z")]
+
+
+def test_update_branch_head_with_empty_commit_parents_is_unverifiable():
+    assert pr_merge.verify_update_branch_head(_CommitsOnlyHost(NEW, []), "o/r", 7, OLD, NEW) is None  # type: ignore[reportArgumentType]

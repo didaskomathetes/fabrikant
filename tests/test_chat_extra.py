@@ -430,6 +430,13 @@ def test_a_failed_resume_revokes_the_approval_logs_and_is_not_respawned(runs_dir
         chat._clear_resume_failed("r1")
 
 
+def test_resume_key_distinguishes_request_and_approval_resumes():
+    request_run = {"status": "needs_approval", "approval": {"decision_request": "req1"}}
+    approval_run = {"status": "needs_approval", "approval_queued": "2026-10-19T00:00:00", "approved_by": "ann"}
+    assert chat._resume_key(request_run) == ("request", "req1", "")
+    assert chat._resume_key(approval_run) == ("approval", "2026-10-19T00:00:00", "ann")
+
+
 def test_chat_resume_thread_start_fails(runs_dir, monkeypatch):
     """Thread-start failure → resumed=False, slot is released (robust start).
 

@@ -1,6 +1,11 @@
 // Loop spec view (clickable loops). Split from app.js along the section seams; loaded after editor.js, shares its globals.
 // ---- Loop spec (clickable loops) ----
-const loopSpecCache = {};
+// Shared global owned by app.js (loaded earlier) — bare `var` declares it here for the
+// per-file analysis (Sonar javascript:S2703) without resetting the value; a `let` would collide.
+var runPanelRec;
+// `var` (not `const`): memory.js writes into it before this file loads and re-declares it with
+// a bare `var` (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
+var loopSpecCache = {};
 
 function toggleLoopSpec(project, loop) {
   const el = $(`#loopspec-${CSS.escape(loop)}`);
@@ -275,8 +280,10 @@ function setRunRecord(rec) {
 }
 
 let runTab = "overview";
-let runStream = null; // EventSource of the log tab
-let runLogPoll = null; // polling fallback (timer id)
+// `var` (not `let`): runview.js assigns these too and re-declares them with a bare `var`
+// (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
+var runStream = null; // EventSource of the log tab
+var runLogPoll = null; // polling fallback (timer id)
 
 function stopRunStream() {
   if (runStream) runStream.close();

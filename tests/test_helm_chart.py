@@ -162,6 +162,19 @@ def test_postgresql_by_default_keeps_password_and_volume(needs_helm):
     assert env["POSTGRES_PASSWORD"] == {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "password"}}
 
 
+def test_postgresql_container_declares_storage(needs_helm):
+    """Sonar S6897/S6870: the database container declares ephemeral-storage requests and limits.
+
+    The run store itself lives on the data volume (``persistence.size``); the ephemeral budget covers
+    the run/tmp emptyDirs and the server logs (defaults in values.yaml)."""
+
+    sts = _of_kind(_render_all(), "StatefulSet")["fabrikant-postgresql"]["spec"]
+    [container] = sts["template"]["spec"]["containers"]
+    resources = container["resources"]
+    assert resources["requests"]["ephemeral-storage"]
+    assert resources["limits"]["ephemeral-storage"]
+
+
 def test_database_pod_is_not_selected_by_the_server(needs_helm):
     objects = _render_all()
     server_selector = _of_kind(objects, "Deployment")["fabrikant"]["spec"]["selector"]["matchLabels"]

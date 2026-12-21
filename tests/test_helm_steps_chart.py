@@ -84,6 +84,22 @@ def test_proxy_and_check_pods_meet_the_restricted_standard(needs_helm):
     assert pods[1]["containers"][0]["command"] == ["python", "-I", "-m", "fabrikant.k8s.netcheck"]
 
 
+def test_proxy_and_check_pods_declare_storage(needs_helm):
+    """Sonar S6897/S6870: every container of the step namespace declares ephemeral-storage.
+
+    The proxy writes its rendered config and logs probes to emptyDir volumes; the netcheck pod runs the
+    same image. The proxy's values come from ``egressProxy.resources``; the netcheck pod declares only
+    the request (the one storage finding Sonar reports for it)."""
+
+    objects = _render()
+    proxy = _by_name(objects, "Deployment")["steps-fabrikant-steps-egress-proxy"]["spec"]["template"]["spec"]
+    for c in proxy["initContainers"] + proxy["containers"]:
+        assert c["resources"]["requests"]["ephemeral-storage"], c["name"]
+        assert c["resources"]["limits"]["ephemeral-storage"], c["name"]
+    netcheck = _by_name(objects, "Pod")["steps-fabrikant-steps-netcheck"]["spec"]
+    assert netcheck["containers"][0]["resources"]["requests"]["ephemeral-storage"]
+
+
 def test_proxy_init_container_carries_the_max_clients_value(needs_helm):
     """``egressProxy.maxClients`` reaches the proxy's init container as ``FABRIKANT_EGRESS_MAX_CLIENTS``
     (default 50 = the former hardcoded value), for both the agent and the chat proxy."""

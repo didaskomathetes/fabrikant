@@ -149,6 +149,17 @@ def test_values_comments_take_block_and_inline_notes():
     assert docgen.values_comments(VALUES) == {("top",): "inline note", ("nested",): "Block note"}
 
 
+def test_values_tree_helpers_handle_nesting_and_empty_containers():
+    tree = {"a": 1, "nested": {"b": {"c": 2}, "empty": {}}}
+    assert docgen._flatten(tree) == [
+        (("a",), 1),
+        (("nested", "b", "c"), 2),
+        (("nested", "empty"), {}),
+    ]
+    assert docgen._parents(tree) == [(), ("nested",), ("nested", "b")]
+    assert docgen._schema_paths({"properties": {"a": {"properties": {"b": {}}}}}) == [("a",), ("a", "b")]
+
+
 def test_helm_values_table_inherits_parent_notes_and_types(tmp_path, monkeypatch):
     chart = tmp_path / "c"
     chart.mkdir()

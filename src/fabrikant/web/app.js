@@ -1,13 +1,17 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
 let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, flowOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
+// Cross-file shared globals: declared + initialised here (loaded early), assigned from the
+// split files below. They use `var` on purpose — Sonar javascript:S2703 requires a declaration
+// in every assigning file, and those files re-declare them with a bare `var` (which never
+// resets the value), while a second `let`/`const` across scripts would be a SyntaxError.
 // Last loaded run record of the open panel — basis for the log toggle
 // (formatted view ↔ raw log) and for the refresh after approve/reject.
-let runPanelRec = null;
+var runPanelRec = null;
 // Re-render guard: counts renderDetail calls. Stale (outdated) renders
 // must no longer overwrite the detail view, otherwise a parallel
 // auto-refresh would discard a just-opened loop spec.
-let detailRenderSeq = 0;
+var detailRenderSeq = 0;
 
 // Auth (ADR 0030): mode "local" → session cookie + CSRF header on write requests.
 const auth = { mode: "none", user: null, role: null, csrf: "" };
@@ -76,6 +80,7 @@ function i18nApply() {
   document.title = t("app.title");
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => { el.setAttribute("aria-label", t(el.dataset.i18nAria)); });
   document.querySelectorAll("[data-i18n-title]").forEach((el) => {
     el.title = t(el.dataset.i18nTitle);
     if (el.hasAttribute("aria-label")) el.setAttribute("aria-label", el.title); // controls named only by their title
@@ -254,12 +259,12 @@ function onDetailClick(e) {
     case "card-add-step": graphCardAddStep(); break;
     case "card-add-trigger": graphCardAddTrigger(); break;
     case "card-remove-loop": graphCardRemoveLoop(); break;
-    case "card-move-step": graphCardMoveStep(parseInt(d.dir, 10)); break;
+    case "card-move-step": graphCardMoveStep(Number.parseInt(d.dir, 10)); break;
     case "card-remove-step": graphCardRemoveStep(); break;
-    case "step-move": graphCardMoveStepInLoop(parseInt(d.idx, 10), parseInt(d.dir, 10)); break;
-    case "step-remove": graphCardRemoveStepInLoop(parseInt(d.idx, 10)); break;
-    case "step-toggle": graphCardToggleStep(parseInt(d.idx, 10)); break;
-    case "trigger-remove": graphCardRemoveTriggerInLoop(parseInt(d.idx, 10)); break;
+    case "step-move": graphCardMoveStepInLoop(Number.parseInt(d.idx, 10), Number.parseInt(d.dir, 10)); break;
+    case "step-remove": graphCardRemoveStepInLoop(Number.parseInt(d.idx, 10)); break;
+    case "step-toggle": graphCardToggleStep(Number.parseInt(d.idx, 10)); break;
+    case "trigger-remove": graphCardRemoveTriggerInLoop(Number.parseInt(d.idx, 10)); break;
   }
 }
 

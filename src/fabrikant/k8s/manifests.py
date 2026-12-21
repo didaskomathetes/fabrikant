@@ -143,11 +143,13 @@ def component(profile: str) -> str:
     return CHAT_COMPONENT if check_profile(profile) == sandbox.EGRESS_CHAT else COMPONENT
 
 
-def labels(settings: K8sSettings, session_id: str | None = None, profile: str = "") -> dict[str, str]:
-    """Labels of execution pods; with ``session_id`` those of one execution."""
+def labels(settings: K8sSettings, session_id: str | None = None, profile: str = "", run_id: str = "") -> dict[str, str]:
+    """Labels of execution pods; with ``session_id`` those of one execution, with ``run_id`` the run's pods."""
     out = {LABEL_INSTALLATION: settings.installation, LABEL_COMPONENT: component(profile)}
     if session_id is not None:
         out[LABEL_SESSION] = session_label(session_id)
+    if run_id:
+        out[LABEL_RUN_ID] = run_label(run_id)
     return out
 
 
@@ -416,7 +418,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "secrets": SECRETS_DIR,
         "work": sandbox.WORK_DIR,
         "home": sandbox.SANDBOX_ENV_OVERRIDES["HOME"],
-        "tmp": "/tmp",  # nosec B108 - emptyDir inside the pod
+        "tmp": "/tmp",  # NOSONAR # nosec B108 # per-pod emptyDir, not the host /tmp
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
@@ -454,6 +456,9 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": pod_name(req.session_id), "labels": labels(settings, req.session_id, req.profile)},
+        "metadata": {
+            "name": pod_name(req.session_id),
+            "labels": labels(settings, req.session_id, req.profile, run_id=req.run_id),
+        },
         "spec": spec,
     }
