@@ -1,6 +1,6 @@
 # ADR 0019: Pause/resume/disable per project and loop
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-12-14: pause state and audit trail in the run store (`loop_states`/`loop_state_changes`, migration 0018; legacy files imported once, then renamed `.migrated`); references fixed 2026-12-02
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-12-14: pause state and audit trail in the run store (`loop_states`/`loop_state_changes`, migration 0018; legacy files imported once, then renamed `.migrated`); references fixed 2026-12-02; amended 2026-12-21: cleanup also honors the shared run-liveness lease for runs in other Pods/containers (#858)
 
 ## Context
 
@@ -81,14 +81,17 @@ worktree removal. `cleanup_orphaned_worktrees` skips a worktree whose lease
 belongs to **another** process whose PID is alive and whose heartbeat is younger
 than `config.WORKTREE_LEASE_TIMEOUT_S` (300 s). A missing/corrupt lease, the own
 PID, a dead PID or an expired heartbeat do not protect; `needs_approval` still
-protects.
+protects. A worktree also stays while the run's shared run-liveness lease in the
+run store is held by another live process (e.g. a run Job in another Pod/container;
+amendment 2026-12-21, #858, details in ADR 0028).
 
 A second process (server, `fabrikant run`/`approve`) therefore no longer deletes
 worktrees of running runs. **Still open** and not supported: slots
 (`max_parallel`), dedup and priority waiters (`runs.claim_run`) are
 process-local; parallel processes on the same project can exceed the slot limit
 and start the same trigger twice. Cross-process slots/dedup are a follow-up topic
-(issue #86; design in ADR 0084). Limitation: the PID check only applies on the same host. Details of the
+(issue #86; design in ADR 0084). Limitation: the PID check only applies on the same host; the
+shared run-liveness lease covers live runs on other hosts/Pods. Details of the
 lease implementation are in ADR 0028.
 
 ## Specs without `repo:`
