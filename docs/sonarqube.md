@@ -142,7 +142,7 @@ finding of the PR analysis (including findings on lines outside the diff hunks, 
 the `def` line; findings on changed lines are counted and listed with the others) — total, per severity, the
 most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser (the base of every link in the report
 is `SONAR_PUBLIC_URL` — a cluster's `SONAR_HOST_URL` is a service DNS name no PR reader can open, while the API
-calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no links at all;
+calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no links at all),
 (the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
 it turns the backlog into refactoring issues),
 analyzer findings on the changed lines (`scripts/`, Dockerfiles, workflows are in `sources` and also indexed

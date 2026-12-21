@@ -365,6 +365,8 @@ class QualityReport:
         if not found.areas:
             return []
         lines = ["- Areas with the most findings:"]
+        # No link when SONAR_PUBLIC_URL="" → don't refer to one in the truncation hints.
+        link_hint = " — open the SonarQube link above" if found.url else ""
         for area in found.areas:
             rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
             lines.append(f"  - `{area.path}`: {area.count}{rule}:")
@@ -372,9 +374,9 @@ class QualityReport:
                 lines.append(issue.list_item("    "))
             extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
             if extra:
-                lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
+                lines.append(f"    - … {extra} more in this area{link_hint}")
         if found.more_areas:
-            lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
+            lines.append(f"  - … {found.more_areas} more areas{link_hint}")
         return lines
 
     def _render_findings(self) -> list[str]:
@@ -395,7 +397,7 @@ class QualityReport:
             for issue in found.listed:
                 lines.append(issue.list_item("  "))
             if found.omitted:
-                lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+                lines.append(f"  - … {found.omitted} more{' — open the SonarQube link above' if found.url else ''}")
         return lines
 
     def render(self) -> str:
@@ -836,7 +838,7 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
             pr_issues,
             f"{base.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}" if base else "",
         )
-    report.lint_run = not getattr(args, "no_lint", False)
+    report.lint_run = not args.no_lint
     if report.lint_run:
         ruff_result = lint_issues(changed, prefix)
         external_result = external_issues(args.lint_dir, changed, prefix)
@@ -848,8 +850,8 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
             ruff_ran=getattr(ruff_result, "ran", bool(ruff_result)),
             external_ran=_external_ran_engines(args.lint_dir),
         )
-    report.coverage_measured = not getattr(args, "no_coverage", False) and args.coverage.is_file()
-    report.javascript_coverage = bool(getattr(args, "javascript_coverage", False))
+    report.coverage_measured = not args.no_coverage and args.coverage.is_file()
+    report.javascript_coverage = bool(args.javascript_coverage)
     if report.coverage_measured:
         report.diff_coverage, report.uncovered = diff_coverage(args.coverage, merge_base)
     return report
