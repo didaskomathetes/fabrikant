@@ -1549,4 +1549,11 @@ MESSAGES: dict[str, str] = {
     "memory_gateway_service.tool_proposed": "Die unbestätigten Memory-Vorschläge dieses Runs mit Scan-Urteil auflisten (unbestätigte Daten, nie Memory)",
     "cli.help.memory_gateway": "Memory-Gateway-Dienst über MCP streamable HTTP (ADR 0095)",
     "cli.help.memory_gateway_serve": "Den Memory-Gateway-Dienst starten (Konfiguration über Umgebungsvariablen)",
+    "sandbox.environment_off": "aus",
+    "sandbox.environment_on": "an (Runtime {runtime}, Image {image})",
+    "golden.sandbox_mismatch": "Umgebungs-Mismatch: Golden-Baseline lief mit Sandbox {baseline}, dieser Prozess hat Sandbox {current}",
+    "golden.sandbox_unknown": "⚠ Golden {name!r}: Baseline hat keine aufgezeichnete Sandbox-Konfiguration — Umgebungsgleichheit nicht geprüft",
+    "golden.vacuous_step": "Step {index} {name!r} Dauer: Baseline {baseline:.2f}s, Eval {actual:.2f}s (unter {ratio:g} der Baseline — leerer Pass)",
+    "replay.sandbox_mismatch": "Umgebungs-Mismatch: Original-Run {run_id!r} lief mit Sandbox {baseline}, dieser Prozess hat Sandbox {current}",
+    "replay.sandbox_unknown": "⚠ Replay {run_id!r}: Original-Run hat keine aufgezeichnete Sandbox-Konfiguration — Umgebungsgleichheit nicht geprüft",
 }

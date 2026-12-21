@@ -714,3 +714,192 @@ def test_capture_refuses_run_marked_for_another_golden(projects_dir, runs_dir, c
     assert golden.golden_for_run("orig-1") == ("p", "first")
     cli.cmd_golden(_capture_args(name="second", force=True))
     assert golden.golden_for_run("orig-1") == ("p", "second")
+
+
+# ------------------------------------------------------------------ sandbox config + vacuous durations
+def _clear_sandbox_env(monkeypatch):
+    for var in ("FABRIKANT_SANDBOX", "FABRIKANT_SANDBOX_RUNTIME", "FABRIKANT_SANDBOX_IMAGE"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_capture_golden_records_sandbox_from_run_record(projects_dir, runs_dir):
+    env = {"enabled": True, "runtime": "kubernetes", "image": "example/sandbox:v1"}
+    _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS, sandbox=env)
+    g = golden.capture_golden("p", "l", "orig-1")
+    assert g["sandbox"] == env
+    assert stored_run("orig-1", "p")["sandbox"] == env  # round-trips through the store
+
+
+def test_capture_golden_falls_back_to_current_sandbox_settings(projects_dir, runs_dir, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE", "example/sandbox:v2")
+    rec = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS)
+    g = golden.capture_golden("p", "l", "orig-1", record=rec)
+    assert g["sandbox"] == {"enabled": True, "runtime": "kubernetes", "image": "example/sandbox:v2"}
+
+
+def test_sandbox_environment_parse_matches_and_describe(monkeypatch):
+    from fabrikant.sandbox import DEFAULT_IMAGE, SandboxEnvironment
+
+    env = SandboxEnvironment.current({})
+    assert env == SandboxEnvironment(False, "docker", DEFAULT_IMAGE)
+    assert env.matches(SandboxEnvironment(False, "kubernetes", "other/image"))
+    assert not env.matches(SandboxEnvironment(True, "docker", DEFAULT_IMAGE))
+    on = SandboxEnvironment(True, "kubernetes", "img:1")
+    assert on.matches(SandboxEnvironment(True, "kubernetes", "img:1"))
+    assert not on.matches(SandboxEnvironment(True, "docker", "img:1"))
+    assert "kubernetes" in on.describe() and "img:1" in on.describe()
+    from fabrikant.i18n import t
+
+    assert env.describe() == t("sandbox.environment_off")
+    assert SandboxEnvironment.from_dict(None) is None
+    assert SandboxEnvironment.from_dict({"enabled": "yes"}) is None
+    assert SandboxEnvironment.from_dict(on.to_dict()) == on
+
+
+def test_golden_malformed_sandbox_rejected():
+    d = {
+        "loop": "l",
+        "baseline_run": "x",
+        "sandbox": {"enabled": "yes"},
+        "expect": {"status": "pass", "steps": []},
+    }
+    with pytest.raises(golden.GoldenError, match="sandbox"):
+        golden.Golden.from_dict(d)
+
+
+def test_golden_roundtrip_with_sandbox_and_duration():
+    d = {
+        "loop": "l",
+        "baseline_run": "x",
+        "spec_hash": "h",
+        "sandbox": {"enabled": True, "runtime": "docker", "image": "img"},
+        "expect": {
+            "status": "pass",
+            "steps": [{"name": "a", "status": "pass", "verdict": "", "duration_s": 12.5}],
+        },
+    }
+    g = golden.Golden.from_dict(d)
+    assert g.to_dict() == d
+    assert g.sandbox is not None and g.sandbox.enabled
+
+
+def test_capture_golden_records_step_durations(projects_dir, runs_dir):
+    steps = [{"name": "a", "type": "shell", "status": "pass", "verdict": "", "duration_s": 120.0}]
+    rec = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=steps)
+    g = golden.capture_golden("p", "l", "orig-1", record=rec)
+    assert g["expect"]["steps"][0]["duration_s"] == 120.0
+
+
+def test_compare_golden_flags_vacuous_duration():
+    g = _golden_with(
+        {
+            "status": "pass",
+            "steps": [{"name": "quality", "status": "pass", "verdict": "", "duration_s": 127.75}],
+        }
+    )
+    rec = {
+        "status": "pass",
+        "steps": [{"name": "quality", "type": "shell", "status": "pass", "verdict": "", "duration_s": 0.56}],
+    }
+    from fabrikant.i18n import t
+
+    diffs = golden.compare_golden(g, rec)
+    assert (
+        t(
+            "golden.vacuous_step",
+            index=0,
+            name="quality",
+            baseline=127.75,
+            actual=0.56,
+            ratio=golden.VACUOUS_DURATION_RATIO,
+        )
+        in diffs
+    )
+
+
+def test_compare_golden_duration_not_flagged_at_threshold_or_without_baseline():
+    g = _golden_with(
+        {
+            "status": "pass",
+            "steps": [
+                {"name": "a", "status": "pass", "verdict": "", "duration_s": 10.0},
+                {"name": "b", "status": "pass", "verdict": ""},
+                {"name": "zero", "status": "pass", "verdict": "", "duration_s": 0.0},
+            ],
+        }
+    )
+    rec = {
+        "status": "pass",
+        "steps": [
+            {"name": "a", "type": "shell", "status": "pass", "verdict": "", "duration_s": 1.0},  # exactly 1/10
+            {"name": "b", "type": "shell", "status": "pass", "verdict": "", "duration_s": 0.001},
+            {"name": "zero", "type": "shell", "status": "pass", "verdict": "", "duration_s": 0.0},
+        ],
+    }
+    assert golden.compare_golden(g, rec) == []
+
+
+def test_run_eval_refuses_sandbox_mismatch(projects_dir, runs_dir, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    env = {"enabled": True, "runtime": "kubernetes", "image": "example/sandbox:v1"}
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS, sandbox=env)
+    golden.save_golden("p", "l", golden.capture_golden("p", "l", "orig-1", record=orig))
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run on mismatch"))
+    from fabrikant.i18n import t
+    from fabrikant.sandbox import SandboxEnvironment
+
+    with pytest.raises(golden.GoldenError) as e:
+        golden.run_eval("p", "l")
+    expected = t(
+        "golden.sandbox_mismatch",
+        baseline=SandboxEnvironment.from_dict(env).describe(),
+        current=SandboxEnvironment.current().describe(),
+    )
+    assert str(e.value) == expected
+    assert "kubernetes" in str(e.value) and "example/sandbox:v1" in str(e.value)
+
+
+def test_run_eval_warns_on_old_golden_without_sandbox(projects_dir, runs_dir, monkeypatch, caplog):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS)
+    golden.save_golden(
+        "p",
+        "l",
+        {"loop": "l", "baseline_run": "orig-1", "spec_hash": "h", "expect": golden.stable_outcomes(orig)},
+    )
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: _fake_eval_record(orig))
+    with caplog.at_level("WARNING", logger="fabrikant.golden"):
+        _, _, _, diffs = golden.run_eval("p", "l")
+    assert diffs == []
+    from fabrikant.i18n import t
+
+    assert t("golden.sandbox_unknown", name="l") in caplog.text
+
+
+def test_cmd_eval_sandbox_mismatch_exits_error(projects_dir, runs_dir, capsys, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    env = {"enabled": True, "runtime": "kubernetes", "image": "example/sandbox:v1"}
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS, sandbox=env)
+    golden.save_golden("p", "l", golden.capture_golden("p", "l", "orig-1", record=orig))
+    monkeypatch.setattr(cli, "claim_run", lambda *a, **k: type("C", (), {"scope": "p", "release": lambda self: None})())
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_eval(type("A", (), {"project": "p", "loop": "l", "name": None, "yes": True})())
+    assert e.value.code == cli.EXIT_ERROR
+    from fabrikant.i18n import t
+
+    out = capsys.readouterr().out
+    assert t("golden.sandbox_mismatch", baseline="", current="").split(":")[0] in out
+    assert "kubernetes" in out and "example/sandbox:v1" in out
+
+
+def test_runstore_rejects_malformed_sandbox_field():
+    from fabrikant.runstore_sql import InvalidRecordError, encode_record
+
+    with pytest.raises(InvalidRecordError, match="sandbox"):
+        encode_record({"id": "r1", "status": "pass", "sandbox": "off"}, "p", "r1")

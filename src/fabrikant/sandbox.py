@@ -67,7 +67,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config, egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
@@ -277,6 +277,56 @@ def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
     return env.get(ENABLE_VAR, "").strip().lower() in _TRUTHY
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxEnvironment:
+    """The sandbox/runtime configuration a process executes with (on/off, runtime, image).
+
+    Recorded on run records and in golden baselines so eval/replay can refuse to compare a
+    sandboxed baseline with an execution on a different environment (e.g. the host)."""
+
+    enabled: bool
+    runtime: str
+    image: str
+
+    @classmethod
+    def current(cls, env: Mapping[str, str] | None = None) -> SandboxEnvironment:
+        """The configuration of the current process environment."""
+        from .execution.registry import configured_runtime  # local: registry imports sandbox
+
+        env = os.environ if env is None else env
+        return cls(
+            enabled=sandbox_enabled(env),
+            runtime=configured_runtime(env),
+            image=(env.get(IMAGE_VAR, "") or "").strip() or DEFAULT_IMAGE,
+        )
+
+    @classmethod
+    def from_dict(cls, d: Any) -> SandboxEnvironment | None:
+        """Parse a recorded configuration; ``None`` when absent or malformed (unknown/old record)."""
+        if not isinstance(d, dict):
+            return None
+        enabled, runtime, image = d.get("enabled"), d.get("runtime"), d.get("image")
+        if not isinstance(enabled, bool) or not isinstance(runtime, str) or not isinstance(image, str):
+            return None
+        return cls(enabled, runtime, image)
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to the recorded shape."""
+        return {"enabled": self.enabled, "runtime": self.runtime, "image": self.image}
+
+    def matches(self, other: SandboxEnvironment) -> bool:
+        """Whether two configurations execute a loop like-for-like (runtime/image matter only when enabled)."""
+        if self.enabled != other.enabled:
+            return False
+        return not self.enabled or (self.runtime == other.runtime and self.image == other.image)
+
+    def describe(self) -> str:
+        """Human-readable description naming the configuration."""
+        if not self.enabled:
+            return t("sandbox.environment_off")
+        return t("sandbox.environment_on", runtime=self.runtime, image=self.image)
 
 
 def _helper_script_dirs() -> tuple[str, ...]:

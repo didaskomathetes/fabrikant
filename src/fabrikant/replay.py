@@ -14,11 +14,17 @@ steps, external state) is exactly what the diff report surfaces.
 
 from __future__ import annotations
 
+import logging
+
 from .engine import run_loop
+from .i18n import t
 from .runmodel import TERMINAL_RUN_STATUSES
 from .runs import get_run
+from .sandbox import SandboxEnvironment
 from .secrets import REDACTED
 from .specs import load_projects
+
+log = logging.getLogger("fabrikant.replay")
 
 TRIGGER_REPLAY = "replay"  # manual replay
 TRIGGER_EVAL = "eval"  # golden eval (Roadmap #130)
@@ -97,6 +103,7 @@ def replay_run(
         raise ReplayError(f"Project '{proj}' (spec for run {run_id}) is not loadable")
     if loop not in (spec.get("loops") or {}):
         raise ReplayError(f"Loop '{loop}' of run {run_id} no longer exists in the spec")
+    _check_environment(orig, run_id)
 
     rec = run_loop(
         proj,
@@ -109,6 +116,21 @@ def replay_run(
         replay_of=run_id,
     )
     return orig, rec
+
+
+def _check_environment(original: dict, run_id: str) -> None:
+    """Refuse a replay whose original run's recorded sandbox config differs from this process.
+
+    Runs recorded before the configuration was stored are treated as unknown (warn, do not refuse)."""
+    recorded = SandboxEnvironment.from_dict(original.get("sandbox"))
+    if recorded is None:
+        log.warning(t("replay.sandbox_unknown", run_id=run_id))
+        return
+    current = SandboxEnvironment.current()
+    if not recorded.matches(current):
+        raise ReplayError(
+            t("replay.sandbox_mismatch", run_id=run_id, baseline=recorded.describe(), current=current.describe())
+        )
 
 
 def _step_label(step: dict) -> str:

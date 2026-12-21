@@ -292,3 +292,42 @@ def test_replay_run_uses_given_original(projects_dir, runs_dir, monkeypatch):
     monkeypatch.setattr(replay, "get_run", lambda *a, **k: pytest.fail("unexpected lookup"))
     monkeypatch.setattr(replay, "run_loop", lambda *a, **k: _fake_replay_record(orig))
     assert replay.replay_run("orig-1", original=orig)[0] is orig
+
+
+# ------------------------------------------------------------------ sandbox environment check
+def _clear_sandbox_env(monkeypatch):
+    for var in ("FABRIKANT_SANDBOX", "FABRIKANT_SANDBOX_RUNTIME", "FABRIKANT_SANDBOX_IMAGE"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_replay_run_refuses_sandbox_mismatch(projects_dir, runs_dir, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    env = {"enabled": True, "runtime": "kubernetes", "image": "example/sandbox:v1"}
+    _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", sandbox=env)
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run on mismatch"))
+    from fabrikant.i18n import t
+    from fabrikant.sandbox import SandboxEnvironment
+
+    with pytest.raises(replay.ReplayError) as e:
+        replay.replay_run("orig-1", project="p")
+    expected = t(
+        "replay.sandbox_mismatch",
+        run_id="orig-1",
+        baseline=SandboxEnvironment.from_dict(env).describe(),
+        current=SandboxEnvironment.current().describe(),
+    )
+    assert str(e.value) == expected
+    assert "kubernetes" in str(e.value) and "example/sandbox:v1" in str(e.value)
+
+
+def test_replay_run_warns_on_old_run_without_sandbox(projects_dir, runs_dir, monkeypatch, caplog):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l")
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: _fake_replay_record(orig))
+    with caplog.at_level("WARNING", logger="fabrikant.replay"):
+        replay.replay_run("orig-1", project="p")
+    from fabrikant.i18n import t
+
+    assert t("replay.sandbox_unknown", run_id="orig-1") in caplog.text

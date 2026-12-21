@@ -1549,4 +1549,11 @@ MESSAGES: dict[str, str] = {
     "memory_gateway_service.tool_proposed": "List this run's unapproved memory proposals with their scan verdict (unapproved data, never memory)",
     "cli.help.memory_gateway": "Memory gateway service over MCP streamable HTTP (ADR 0095)",
     "cli.help.memory_gateway_serve": "Start the memory gateway service (configured by environment variables)",
+    "sandbox.environment_off": "off",
+    "sandbox.environment_on": "on (runtime {runtime}, image {image})",
+    "golden.sandbox_mismatch": "environment mismatch: golden baseline ran with sandbox {baseline}, this process has sandbox {current}",
+    "golden.sandbox_unknown": "⚠ golden {name!r}: baseline has no recorded sandbox configuration — environment match not checked",
+    "golden.vacuous_step": "step {index} {name!r} duration: baseline {baseline:.2f}s, eval yields {actual:.2f}s (below {ratio:g} of baseline — vacuous pass)",
+    "replay.sandbox_mismatch": "environment mismatch: original run {run_id!r} ran with sandbox {baseline}, this process has sandbox {current}",
+    "replay.sandbox_unknown": "⚠ replay {run_id!r}: original run has no recorded sandbox configuration — environment match not checked",
 }

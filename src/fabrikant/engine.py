@@ -731,6 +731,7 @@ def _init_record(
             "retry_of": retry_of,
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
+            "sandbox": sandbox.SandboxEnvironment.current().to_dict(),
         }
         with contextlib.suppress(RunStoreError):
             previous = STORE.get_record(run_id, project_name)

@@ -184,6 +184,7 @@ _RUN_FIELDS: Mapping[str, str] = {
     "cancel_requested_note": _OPT_TEXT,
 }
 _RUN_NESTED = ("steps", "approval", *VarScope)
+_RUN_JSON = ("sandbox",)  # opaque JSON text columns decoded at the boundary
 _RUN_IGNORED = frozenset({"id", "project", "steps_output"})
 _ALWAYS_PRESENT = ("started_by", "approved_by", "rejected_by")  # read also as None
 
@@ -379,8 +380,15 @@ def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> Recor
     ``project``/``run_id`` come from the operation (storage location); a deviating ``id`` in the record is rejected."""
     if record.get("id") not in (None, run_id):
         raise InvalidRecordError(f"record id {record.get('id')!r} ≠ run id {run_id!r}")
-    _reject_unknown(record, (*_RUN_FIELDS, *_RUN_NESTED, *_RUN_IGNORED), "run")
+    _reject_unknown(record, (*_RUN_FIELDS, *_RUN_NESTED, *_RUN_JSON, *_RUN_IGNORED), "run")
     cols = _scalar_columns(record, _RUN_FIELDS, "run")
+    sandbox = record.get("sandbox")
+    if sandbox is not None:
+        if not isinstance(sandbox, Mapping):
+            raise InvalidRecordError(f"run.sandbox: object expected, got {type(sandbox).__name__}")
+        cols["sandbox"] = json.dumps(dict(sandbox), sort_keys=True, separators=(",", ":"))
+    else:
+        cols["sandbox"] = None
     cols["started"] = cols["started"] or ""
     cols["started_utc"] = utc_sort_text(cols["started"])
     rows = RecordRows({"id": run_id, "project": project, **cols})
@@ -500,6 +508,8 @@ class _Children:
         run_id = row["id"]
         rec: dict[str, Any] = {"id": run_id, "project": row["project"]}
         rec |= _present(row, tuple(_RUN_FIELDS))
+        if row["sandbox"] is not None:
+            rec["sandbox"] = json.loads(row["sandbox"])
         rec |= {name: row[name] for name in _ALWAYS_PRESENT}
         rec["started"] = row["started"]
         if row["resumed"] is not None:

@@ -12,8 +12,14 @@ ADR 0065 (harness) + ADR 0068 (run-store mark + `eval --golden`).
   source-control artifact: reviewable, diffable, versioned like code. An old
   baseline is a visible change, not silent drift.
 - Only the **stable, decision-relevant surface** is captured: run `status` +
-  per step `status`/`verdict`. Never volatile LLM free text (`summary`),
-  durations or token counts — they would make the gate flaky.
+  per step `status`/`verdict`, plus each step's baseline `duration_s` (used only
+  to flag a vacuous pass: an eval step below 1/10 of its baseline duration is a
+  regression). Never volatile LLM free text (`summary`) or token counts — they
+  would make the gate flaky.
+- The golden also records the baseline's **sandbox/runtime configuration**
+  (sandbox on/off, runtime, image). Eval and replay refuse with exit `2` when the
+  current process's configuration differs; goldens captured before this field
+  existed are treated as unknown and only warn.
 - **Eval** = a real re-execution of the loop with the pinned inputs of the
   baseline run (via replay, ADR 0061). `diffs == []` → no regression. A changed
   `spec_hash` is *expected* (that is exactly when you eval) and not an error —
@@ -62,7 +68,9 @@ re-captured since).
 
 The eval re-executes the loop (all steps, side effects included — like replay)
 and prints a report: changed `spec_hash`, status/verdict deviations per step,
-`diffs`.
+vacuous-duration flags and `diffs`. An **environment mismatch** (different
+sandbox configuration than the baseline) is refused before execution, never
+reported as "no regression".
 
 **Exit codes (CI contract):**
 
