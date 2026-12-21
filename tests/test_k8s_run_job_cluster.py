@@ -95,14 +95,16 @@ def _retry_transient_http(operation: Callable[[], T]) -> T:
     """Run an HTTP operation with bounded retries on transient connection drops.
 
     A dropped ``kubectl port-forward`` surfaces as ``http.client.RemoteDisconnected``,
-    ``ConnectionError`` or another connection ``OSError``. Retry those up to
-    ``HTTP_RETRY_ATTEMPTS`` total attempts with a short fixed backoff; when the budget is
-    exhausted, re-raise the last error unchanged so a genuine outage still fails the test.
+    ``ConnectionError`` or another connection ``OSError``; a drop mid-body surfaces as
+    ``http.client.IncompleteRead``. Retry those up to ``HTTP_RETRY_ATTEMPTS`` total attempts
+    with a short fixed backoff; when the budget is exhausted, re-raise the last error unchanged
+    so a genuine outage still fails the test. Truncated JSON bodies (``json.JSONDecodeError``)
+    are not retried, by design: a parse failure is a content problem, not a connection drop.
     """
     for attempt in range(HTTP_RETRY_ATTEMPTS):
         try:
             return operation()
-        except OSError:
+        except (OSError, http.client.IncompleteRead):
             if attempt == HTTP_RETRY_ATTEMPTS - 1:
                 raise
             time.sleep(HTTP_RETRY_BACKOFF_SECONDS)
@@ -753,6 +755,28 @@ def test_http_retries_transient_port_forward_drops(monkeypatch: pytest.MonkeyPat
     assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS, HTTP_RETRY_BACKOFF_SECONDS]
 
 
+def test_http_retries_incomplete_read(monkeypatch: pytest.MonkeyPatch):
+    errors: list[Exception] = [http.client.IncompleteRead(b'{"ok": ')]
+    attempts = 0
+
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal attempts
+        attempts += 1
+        if errors:
+            raise errors.pop(0)
+        return _StubHttpResponse({"ok": True})
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    status, payload = _http("http://server.test/api/health")
+
+    assert (status, payload) == (200, {"ok": True})
+    assert attempts == 2
+    assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS]
+
+
 def test_http_retry_budget_exhausted_propagates_the_last_error(monkeypatch: pytest.MonkeyPatch):
     failure = http.client.RemoteDisconnected("port-forward dropped")
     attempts = 0
@@ -767,6 +791,27 @@ def test_http_retry_budget_exhausted_propagates_the_last_error(monkeypatch: pyte
     monkeypatch.setattr(time, "sleep", sleeps.append)
 
     with pytest.raises(http.client.RemoteDisconnected, match="port-forward dropped") as exc_info:
+        _read_record("http://server.test", "token", "project", "run-1")
+
+    assert exc_info.value is failure
+    assert attempts == HTTP_RETRY_ATTEMPTS
+    assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS] * (HTTP_RETRY_ATTEMPTS - 1)
+
+
+def test_http_retry_budget_exhausted_propagates_incomplete_read(monkeypatch: pytest.MonkeyPatch):
+    failure = http.client.IncompleteRead(b'{"ok": ')
+    attempts = 0
+
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal attempts
+        attempts += 1
+        raise failure
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    with pytest.raises(http.client.IncompleteRead) as exc_info:
         _read_record("http://server.test", "token", "project", "run-1")
 
     assert exc_info.value is failure
