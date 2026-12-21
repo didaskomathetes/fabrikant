@@ -333,6 +333,24 @@ def test_replay_run_refuses_sandbox_mismatch(projects_dir, runs_dir, monkeypatch
     assert "kubernetes" in str(e.value) and "example/sandbox:v1" in str(e.value)
 
 
+def test_check_environment_unknown_current_loop_image(monkeypatch, caplog):
+    from fabrikant.i18n import t
+
+    _clear_sandbox_env(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
+    recorded = {"id": "orig-1", "sandbox": {"enabled": True, "runtime": "docker", "image": "node@sha256:aaa"}}
+    spec = {"sandbox": {"image": "godot"}}
+    loop = {"steps": []}
+    with pytest.raises(replay.ReplayEnvironmentError) as e:
+        replay._check_environment(recorded, "orig-1", spec=spec, loop=loop)
+    assert str(e.value) == t("replay.sandbox_unknown_refused", run_id="orig-1")
+    with caplog.at_level("WARNING", logger="fabrikant.replay"):
+        replay._check_environment(recorded, "orig-1", spec=spec, loop=loop, allow_unknown_environment=True)
+    assert t("replay.sandbox_unknown", run_id="orig-1") in caplog.text
+
+
 def test_replay_run_refuses_old_run_without_sandbox(projects_dir, runs_dir, monkeypatch):
     _clear_sandbox_env(monkeypatch)
     _write_spec(projects_dir, "p")

@@ -417,14 +417,11 @@ def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) ->
     return "\n".join(lines)
 
 
-def _current_environment(spec: dict | None = None, loop: dict | None = None) -> sandbox.SandboxEnvironment:
-    """This process's effective sandbox environment for ``spec``/``loop`` (fallback: process env only)."""
-    if spec is not None:
-        try:
-            return sandbox.SandboxEnvironment.for_loop(spec, loop)
-        except ValueError:
-            pass
-    return sandbox.SandboxEnvironment.current()
+def _current_environment(spec: dict | None = None, loop: dict | None = None) -> sandbox.SandboxEnvironment | None:
+    """This process's effective sandbox environment for ``spec``/``loop``, or ``None`` when unknown."""
+    if spec is None:
+        return sandbox.SandboxEnvironment.current()
+    return sandbox.SandboxEnvironment.for_loop_or_none(spec, loop)
 
 
 def check_environment(
@@ -448,23 +445,24 @@ def check_environment(
         sandbox.SandboxEnvironment.from_dict((baseline or {}).get("sandbox")) if baseline is not None else None
     )
     current = _current_environment(spec, loop)
-    if golden_env is not None and not golden_env.matches(current):
-        raise GoldenError(
-            t(
-                "golden.sandbox_mismatch",
-                baseline=golden_env.describe(),
-                current=current.describe(),
+    if current is not None:
+        if golden_env is not None and not golden_env.matches(current):
+            raise GoldenError(
+                t(
+                    "golden.sandbox_mismatch",
+                    baseline=golden_env.describe(),
+                    current=current.describe(),
+                )
             )
-        )
-    if baseline_env is not None and not baseline_env.matches(current):
-        raise GoldenError(
-            t(
-                "golden.sandbox_mismatch",
-                baseline=baseline_env.describe(),
-                current=current.describe(),
+        if baseline_env is not None and not baseline_env.matches(current):
+            raise GoldenError(
+                t(
+                    "golden.sandbox_mismatch",
+                    baseline=baseline_env.describe(),
+                    current=current.describe(),
+                )
             )
-        )
-    if golden_env is None or (baseline is not None and baseline_env is None):
+    if current is None or golden_env is None or (baseline is not None and baseline_env is None):
         if not allow_unknown_environment:
             raise GoldenError(t("golden.sandbox_unknown_refused", name=name or "?"))
         log.warning(t("golden.sandbox_unknown", name=name or "?"))

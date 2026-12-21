@@ -145,15 +145,12 @@ def _check_environment(
     ``image:``). Runs recorded before the configuration was stored are refused too; passing
     ``allow_unknown_environment`` runs anyway with a warning."""
     recorded = SandboxEnvironment.from_dict(original.get("sandbox"))
-    if recorded is None:
+    current = SandboxEnvironment.for_loop_or_none(spec, loop)
+    if recorded is None or current is None:
         if not allow_unknown_environment:
             raise ReplayEnvironmentError(t("replay.sandbox_unknown_refused", run_id=run_id))
         log.warning(t("replay.sandbox_unknown", run_id=run_id))
         return
-    try:
-        current = SandboxEnvironment.for_loop(spec, loop)
-    except ValueError:
-        current = SandboxEnvironment.current()
     if not recorded.matches(current):
         raise ReplayEnvironmentError(
             t("replay.sandbox_mismatch", run_id=run_id, baseline=recorded.describe(), current=current.describe())
