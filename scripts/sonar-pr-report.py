@@ -15,7 +15,7 @@ plugin) succeeded: the scan uploads under the main project key tagged with
   coverage conditions (`new_coverage`, `coverage`) are omitted so the gate line does not
   contradict the report's own "coverage not measured" note; if only coverage conditions failed,
   the gate line is labelled as not measuring coverage.
-- SonarQube analysis membership per changed file: `[tool.sonar] sources` and `test` of
+- SonarQube analysis membership per changed file: `[tool.sonar] sources` and `tests` of
   pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
   metrics table and findings).
@@ -27,8 +27,8 @@ plugin) succeeded: the scan uploads under the main project key tagged with
 - Analyzers on the changed lines: `ruff format` (live) plus
   `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Only
   analyzers that ran and apply to the changed files are named, each with its finding count.
-  Sonar discards the external findings for files it does not index (scripts/, Dockerfiles,
-  workflows) — the report keeps them, because the builder needs them.
+  Sonar imports the report and indexes those paths too (they are in `[tool.sonar] sources`),
+  so the findings reach SonarQube as well; the report also lists them at `file:line` for the builder.
 - PR metrics (`api/measures/component` + `pullRequest`) without coverage rows when coverage
   was not measured; if the analysis returns none of the expected metrics (or the call fails),
   the report says so explicitly instead of omitting the table.
@@ -138,7 +138,7 @@ def _sonar_path_entries(raw: object) -> tuple[str, ...]:
 
 
 def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
-    """`[tool.sonar] sources` and `test` of pyproject.toml (comma-separated); missing config = all files."""
+    """`[tool.sonar] sources` and `tests` of pyproject.toml (comma-separated); missing config = all files."""
     path = pyproject or Path.cwd() / "pyproject.toml"
     try:
         with path.open("rb") as handle:
@@ -151,7 +151,7 @@ def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
     sources = _sonar_path_entries(sonar.get("sources", ""))
     if not sources:
         return ("",)
-    return sources + _sonar_path_entries(sonar.get("test", ""))
+    return sources + _sonar_path_entries(sonar.get("tests", ""))
 
 
 def in_sonar_sources(path: str, sources: tuple[str, ...]) -> bool:
@@ -232,7 +232,7 @@ class FindingsSummary:
 
 @dataclass(frozen=True)
 class ChangedFile:
-    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources/test)."""
+    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources/tests)."""
 
     path: str
     analysed: bool
@@ -660,8 +660,8 @@ def lint_issues(changed: dict[str, set[int]], prefix: str) -> list[Issue]:
 def external_issues(lint_dir: Path, changed: dict[str, set[int]], prefix: str) -> list[Issue]:
     """`external-issues.json` (pyright, shellcheck, hadolint, actionlint) → findings on changed lines.
 
-    Sonar imports the report but discards the findings for files it does not index
-    (scripts/, Dockerfiles, workflows); for the builder they stay here, with file:line.
+    Sonar imports the report and indexes scripts/, Dockerfiles and workflows too
+    ([tool.sonar] sources); the report also lists the findings at file:line for the builder.
     Severity/type come from the report's rule metadata; an unknown rule falls back to
     empty severity / CODE_SMELL. Missing or broken report → [] (advisory)."""
     try:
