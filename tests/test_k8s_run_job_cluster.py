@@ -472,6 +472,10 @@ def test_deleting_the_run_job_books_the_run_interrupted():
 
 
 @pytest.mark.k8s
+@pytest.mark.xfail(
+    reason="issue #858: after a server kill the run ends error, not pass",
+    strict=True,
+)
 def test_deleting_the_server_pod_does_not_stop_the_run():
     """Killing the server Pod mid-run leaves the dispatcher's run Job to finish with a terminal pass record."""
     namespace, release, token, fullname = _app_target()

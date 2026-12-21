@@ -55,7 +55,8 @@ to recheck the pinned inputs without publishing an image.
   `develop` project in the server's data volume, starts it through `POST /api/runs`, and observes a terminal
   `pass` run record while its run Job exists in the cluster (the agent CLI comes from the stub sandbox image).
   The same harness deletes a running run's Job (the run is booked `interrupted`) and deletes the server Pod
-  mid-run (the dispatcher continues the run Job, which still ends with a terminal `pass` record).
+  mid-run (the dispatcher continues the run Job, which ends with a terminal record; the `pass` expectation is
+  tracked in #858 and marked `xfail` until it lands).
   Locally, against kind:
 
   ```bash
