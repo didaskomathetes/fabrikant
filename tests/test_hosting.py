@@ -1836,6 +1836,23 @@ class TestGitHubRequiredSignals:
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
 
+    def test_boolean_protection_flag_requires_resolution(self, monkeypatch):
+        answer = _rollup_answer(
+            _check_run("test", conclusion="SUCCESS"),
+            oid="abc",
+            base="main",
+            review_threads={"nodes": [{"isResolved": False}]},
+        )
+        provider = self._provider(
+            monkeypatch,
+            answer,
+            rules=[],
+            protection={"required_conversation_resolution": True},
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", unresolved_threads=1, requires_conversation_resolution=True
+        )
+
 
 class TestGitHubQueryConstants:
     """Every module-level GraphQL document must be a balanced document (#815).

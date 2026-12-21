@@ -367,7 +367,9 @@ def _requirements_from_protection(payload: Any) -> tuple[set[str], bool]:
             if isinstance(check, dict) and isinstance(check.get("context"), str) and check["context"]:
                 names.add(check["context"])
     conversation = payload.get("required_conversation_resolution")
-    requires_resolution = isinstance(conversation, dict) and conversation.get("enabled") is True
+    requires_resolution = conversation is True or (
+        isinstance(conversation, dict) and conversation.get("enabled") is True
+    )
     return names, requires_resolution
 
 
