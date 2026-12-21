@@ -894,6 +894,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod",
     ),
     EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_AFFINITY",
+        _X,
+        "Kubernetes run job: JSON label map of the server pod the orchestrator pod must share a node with "
+        "(required pod affinity; empty: no affinity)",
+    ),
+    EnvVar(
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",

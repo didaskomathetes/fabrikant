@@ -61,6 +61,8 @@ RUN_JOB_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_ENV"
 RUN_JOB_CA_VAR = "FABRIKANT_K8S_RUN_JOB_CA"
 #: JSON `{claim, mountPath}`: the PersistentVolumeClaim mounted into the run Job pod (the data volume).
 RUN_JOB_VOLUME_VAR = "FABRIKANT_K8S_RUN_JOB_VOLUME"
+#: JSON label map of the server pod the run Job pod must share a node with; empty: no affinity.
+RUN_JOB_AFFINITY_VAR = "FABRIKANT_K8S_RUN_JOB_AFFINITY"
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -174,6 +176,8 @@ class K8sSettings:
     run_job_ca: CaCertRef | None = None
     #: PersistentVolumeClaim mounted into the run Job pod; ``None``: no data volume.
     run_job_volume: RunJobVolume | None = None
+    #: Labels of the server pod the run Job pod must share a node with; empty: no pod affinity.
+    run_job_affinity: tuple[tuple[str, str], ...] = ()
 
     @property
     def isolated(self) -> bool:
@@ -222,6 +226,7 @@ class K8sSettings:
         run_job_env = _plain_env(env.get(RUN_JOB_ENV_VAR, "").strip())
         run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
+        run_job_affinity = _run_job_affinity(env.get(RUN_JOB_AFFINITY_VAR, "").strip())
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
@@ -239,6 +244,7 @@ class K8sSettings:
             run_job_env=run_job_env,
             run_job_ca=run_job_ca,
             run_job_volume=run_job_volume,
+            run_job_affinity=run_job_affinity,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             proxy_url=proxy_url,
@@ -402,6 +408,25 @@ def _run_job_volume(raw: str) -> RunJobVolume | None:
     if ".." in mount_path.split("/"):
         raise invalid
     return RunJobVolume(claim.strip(), mount_path)
+
+
+def _run_job_affinity(raw: str) -> tuple[tuple[str, str], ...]:
+    """Parse ``RUN_JOB_AFFINITY_VAR``: JSON label map of the server pod; empty: no affinity."""
+    if not raw:
+        return ()
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_AFFINITY_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, dict):
+        raise invalid
+    labels: list[tuple[str, str]] = []
+    for key, value in data.items():
+        if not isinstance(key, str) or not key or not isinstance(value, str) or not value:
+            raise invalid
+        labels.append((key, value))
+    return tuple(labels)
 
 
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
