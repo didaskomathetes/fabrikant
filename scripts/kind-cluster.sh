@@ -14,7 +14,7 @@
 #       create the persistent volumes for the chart (kind has no dynamic provisioner), install the fabrikant chart
 #       (server and dispatcher) with the Kubernetes sandbox runtime on, grant the run Job ServiceAccount the step
 #       namespace Role, expose the server Service on APP_NODE_PORT (mapped to 127.0.0.1:APP_NODE_PORT on the host by
-#       `create`), and print FABRIKANT_TEST_K8S_APP_*=<value>
+#       `create`; override with APP_NODE_PORT=<port> for both), and print FABRIKANT_TEST_K8S_APP_*=<value>
 #   scripts/kind-cluster.sh down <cluster>
 #       delete it
 #
@@ -36,7 +36,8 @@ APP_CHART="$ROOT/deploy/helm/fabrikant"
 RELEASE="steps"
 # The server Service's node port, mapped to the same port on the host's loopback by the cluster config: the tests
 # reach the server there instead of through `kubectl port-forward`, which dies whenever the server Pod is replaced.
-APP_NODE_PORT=30821
+# Override it (30000-32767, the same value for `create` and `app`) to run a second cluster on one host.
+APP_NODE_PORT="${APP_NODE_PORT:-30821}"
 APP_HEALTH_SECONDS=60
 
 restricted_namespace() {
