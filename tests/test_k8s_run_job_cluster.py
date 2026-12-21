@@ -20,13 +20,14 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TypeVar
+from typing import IO, TypeVar, cast
 
 import pytest
 from conftest import K8S_CONTEXT_ENV, K8S_IMAGE_ENV, K8S_NAMESPACE_ENV, K8S_REQUIRED_ENV
@@ -64,7 +65,7 @@ RUN_DEADLINE_SECONDS = 180
 RUN_POLL_INTERVAL_SECONDS = 0.2
 HTTP_RETRY_ATTEMPTS = 6
 HTTP_RETRY_BACKOFF_SECONDS = 2.0
-TUNNEL_RESTART_ATTEMPTS = 3
+TUNNEL_RESTART_ATTEMPTS = 5
 T = TypeVar("T")
 
 
@@ -145,21 +146,59 @@ class _PortForward:
         cmd += ["-n", namespace, "port-forward", f"svc/{fullname}", f"{self.port}:{SERVER_PORT}"]
         self.command = cmd
         self.process: subprocess.Popen[str] | None = None
+        self._stderr_file: IO[str] | None = None
+        self.failure_detail = ""
+
+    def _close_stderr(self) -> None:
+        if self._stderr_file is not None:
+            self._stderr_file.close()
+            self._stderr_file = None
+
+    def _stderr_tail(self, max_lines: int = 5) -> str:
+        if self._stderr_file is None:
+            return ""
+        self._stderr_file.flush()
+        self._stderr_file.seek(0)
+        lines = [line.strip() for line in self._stderr_file.read().splitlines() if line.strip()]
+        return " | ".join(lines[-max_lines:])
+
+    def _failure_message(self, reason: str) -> str:
+        tail = self._stderr_tail()
+        return f"{reason}: {tail}" if tail else reason
 
     def start(self) -> bool:
-        """Spawn kubectl and wait (bounded by ``HEALTH_DEADLINE_SECONDS``) for ``/api/health``."""
-        self.process = subprocess.Popen(self.command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        """Spawn kubectl and wait (bounded by ``HEALTH_DEADLINE_SECONDS``) for ``/api/health``.
+
+        kubectl's stderr goes to a temporary file so an early exit (for example a same-port rebind
+        failure) reports the actual error instead of an unexplained dead tunnel.
+        """
+        self._close_stderr()
+        # Kept open on the instance until the process exits; stop()/start() close it.
+        self._stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")  # noqa: SIM115
+        self.process = subprocess.Popen(
+            self.command,
+            stdout=subprocess.DEVNULL,
+            stderr=self._stderr_file,
+            text=True,
+        )
         deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
+                self.failure_detail = self._failure_message(
+                    f"kubectl port-forward exited with code {self.process.returncode}"
+                )
                 return False
             try:
                 with urllib.request.urlopen(f"{self.base}/api/health", timeout=10) as resp:
                     if resp.status == 200:
+                        self.failure_detail = ""
                         return True
             except OSError:
                 pass
             time.sleep(HEALTH_POLL_INTERVAL_SECONDS)
+        self.failure_detail = self._failure_message(
+            f"kubectl port-forward did not answer /api/health within {HEALTH_DEADLINE_SECONDS}s"
+        )
         return False
 
     def is_alive(self) -> bool:
@@ -167,6 +206,7 @@ class _PortForward:
 
     def stop(self) -> None:
         if self.process is None:
+            self._close_stderr()
             return
         self.process.terminate()
         try:
@@ -175,6 +215,7 @@ class _PortForward:
             self.process.kill()
             self.process.wait(timeout=5)
         self.process = None
+        self._close_stderr()
 
     def ensure_alive(self) -> None:
         """Restart the tunnel if its kubectl process has exited."""
@@ -183,13 +224,19 @@ class _PortForward:
 
     def restart(self) -> None:
         """Restart kubectl on the same free port, bounded by ``TUNNEL_RESTART_ATTEMPTS``."""
-        for _ in range(TUNNEL_RESTART_ATTEMPTS):
+        failures: list[str] = []
+        for attempt in range(TUNNEL_RESTART_ATTEMPTS):
             self.stop()
             if self.start():
                 return
+            failures.append(self.failure_detail)
+            if attempt < TUNNEL_RESTART_ATTEMPTS - 1:
+                time.sleep(HTTP_RETRY_BACKOFF_SECONDS)
+        self.stop()
+        detail = f"; last failure: {failures[-1]}" if failures and failures[-1] else ""
         pytest.fail(
             "kubectl port-forward to the fabrikant server could not be re-established after "
-            f"{TUNNEL_RESTART_ATTEMPTS} attempts"
+            f"{TUNNEL_RESTART_ATTEMPTS} attempts{detail}"
         )
 
 
@@ -635,8 +682,9 @@ def _server_forward(namespace: str, fullname: str) -> Iterator[str]:
     """
     forward = _PortForward(namespace, fullname)
     if not forward.start():
+        detail = f": {forward.failure_detail}" if forward.failure_detail else ""
         forward.stop()
-        pytest.fail("manager API did not become reachable through port-forward")
+        pytest.fail(f"manager API did not become reachable through port-forward{detail}")
     _ACTIVE_FORWARDS[forward.base] = forward
     try:
         yield forward.base
@@ -1026,27 +1074,69 @@ def test_http_does_not_restart_tunnel_on_established_connection_drop(monkeypatch
     assert len(processes) == 1
 
 
+def test_server_forward_restart_retries_bind_failure_then_succeeds(monkeypatch: pytest.MonkeyPatch):
+    processes: list[_FakeForwardProcess] = []
+    commands: list[list[str]] = []
+    sleeps: list[float] = []
+    restarted = False
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> _FakeForwardProcess:
+        nonlocal restarted
+        process = _FakeForwardProcess()
+        processes.append(process)
+        commands.append(list(cmd))
+        if len(processes) > 1 and not restarted:
+            restarted = True
+            process.returncode = 1
+            stderr = cast(IO[str], kwargs.get("stderr"))
+            stderr.write("error: unable to listen on port 8321: address already in use\n")
+            stderr.flush()
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=0: _StubHttpResponse({"status": "ok"}))
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    with _server_forward("ns", "release") as base:
+        processes[0].returncode = 1
+        status, payload = _http(f"{base}/api/health")
+        assert (status, payload) == (200, {"status": "ok"})
+
+    assert len(processes) == 3
+    assert commands[0] == commands[1] == commands[2]
+    assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS]
+    assert processes[1].terminated
+    assert processes[2].terminated
+
+
 def test_server_forward_restart_is_bounded_when_tunnel_keeps_failing(monkeypatch: pytest.MonkeyPatch):
     processes: list[_FakeForwardProcess] = []
     commands: list[list[str]] = []
+    sleeps: list[float] = []
 
     def fake_popen(cmd: list[str], **kwargs: object) -> _FakeForwardProcess:
         process = _FakeForwardProcess(returncode=None if not processes else 1)
         processes.append(process)
         commands.append(list(cmd))
+        if processes and len(processes) > 1:
+            stderr = cast(IO[str], kwargs.get("stderr"))
+            stderr.write("error: unable to listen on port 8321: address already in use\n")
+            stderr.flush()
         return process
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=0: _StubHttpResponse({"ok": True}))
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
     with _server_forward("ns", "release") as base:
         processes[0].returncode = 1
-        with pytest.raises(pytest.fail.Exception, match="could not be re-established"):
+        with pytest.raises(pytest.fail.Exception, match="could not be re-established") as exc_info:
             _http(f"{base}/api/health")
 
+    assert "address already in use" in str(exc_info.value)
     assert len(processes) == 1 + TUNNEL_RESTART_ATTEMPTS
     assert all(command == commands[0] for command in commands)
+    assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS] * (TUNNEL_RESTART_ATTEMPTS - 1)
 
 
 def test_server_forward_fails_when_initial_process_exits(monkeypatch: pytest.MonkeyPatch):
