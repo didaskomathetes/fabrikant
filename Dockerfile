@@ -20,21 +20,21 @@ RUN python -m build --wheel --outdir /dist
 FROM python:${PYTHON_VERSION}-slim
 # git: fabrikant drives worktrees/branches by argument list; gh: helper scripts of the bundled loop templates
 # (e.g. review-pr); ca-certificates: HTTPS to hosting providers.
-# The base tag floats (no digest), so the apt packages pin their version glob `=*` (hadolint DL3008):
-# apt resolves each to the candidate of the base's archive at build time — the same version an
-# unpinned install would get, but declared (a concrete `=version` would break on the next base update).
+# Deliberately unpinned (hadolint DL3008): the base tag floats (no digest), so a concrete `=version`
+# would break on the next base update; the packages resolve to the base archive's candidate at build
+# time. Dependabot (docker ecosystem) bumps the base image.
+# hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git=* gh=* ca-certificates=* \
+    && apt-get install -y --no-install-recommends git gh ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home fabrikant \
     && mkdir /data && chown fabrikant /data
 COPY --from=build /dist/*.whl /tmp/
 # Extras of a server on Kubernetes: the Kubernetes sandbox runtime and the PostgreSQL driver (ADR 0075).
-# Through a requirements file (hadolint DL3013): the wheel is local, so it pins itself by path.
-RUN wheel="$(ls /tmp/*.whl)" \
-    && printf 'fabrikant[k8s,postgres] @ file://%s\n' "${wheel}" > /tmp/requirements.txt \
-    && pip install --no-cache-dir -r /tmp/requirements.txt \
-    && rm /tmp/*.whl /tmp/requirements.txt
+# Deliberately unpinned (hadolint DL3013): the wheel is this repo's own build artifact, its PyPI
+# extras float with the latest releases.
+# hadolint ignore=DL3013
+RUN wheel="$(ls /tmp/*.whl)" && pip install --no-cache-dir "${wheel}[k8s,postgres]" && rm /tmp/*.whl
 # Numeric uid (hadolint DL3066): useradd created exactly this uid, so the passwd entry (home,
 # pwd lookups) still resolves; /data is owned by it (FABRIKANT_HOME=/data).
 USER 10001:10001

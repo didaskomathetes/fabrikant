@@ -24,9 +24,11 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG OPENCODE_VERSION=2.2.5
 ARG OPENCODE_SHA256=09f44302c10fd036912f59c81fd1aef5df45dd06f649197f9dfc9bbe2a79614e
 ARG OPENCODE_ARM64_SHA256=5a528f42caf576c6cdece6a191eb273d3db54effa5518e0402684d8f8026aeb6
-# `=*` version globs (hadolint DL3008): apt resolves each to the digest-pinned base's candidate —
-# the version an unpinned install gets today, declared so the layer is auditable.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates=* curl=* \
+# Deliberately unpinned (hadolint DL3008): the base is digest-pinned but the Debian archive moves
+# (bookworm point releases), so a concrete `=version` would break on every base bump (Dependabot
+# updates the digest); the packages resolve to the archive's candidate at build time.
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && case "$(dpkg --print-architecture)" in \
         amd64) arch=x64; checksum="${OPENCODE_SHA256}" ;; \
         arm64) arch=arm64; checksum="${OPENCODE_ARM64_SHA256}" ;; \
@@ -49,9 +51,10 @@ ARG PYTHON_VERSION=3.13.13
 
 # Tools agents typically need in target repos: git (mandatory), gh, ripgrep,
 # Python 3 for tests/scripts. `ca-certificates` for TLS through the proxy (CONNECT, no MITM).
-# `=*` version globs (hadolint DL3008), as in the opencode stage above.
+# Deliberately unpinned (hadolint DL3008), as in the opencode stage above.
+# hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates=* git=* gh=* ripgrep=* python3=* python3-venv=* \
+    && apt-get install -y --no-install-recommends ca-certificates git gh ripgrep python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 # uv (Python projects), pinned by digest.
