@@ -21,10 +21,12 @@ const graphInherited = {}; // project → { loop → {triggers, steps} } of the 
 // (e.g. from the `relay:` block) — read-only, never part of the draft (save doesn't write them).
 const graphGenerated = {};
 const graphTplParams = {}; // template → params block (null = unknown) — cache for the with: editor
-let graphDrill = null;  // { project, loop } — current drill-down layer
-let graphCtxTarget = null; // node for which the context menu is open
-let graphCtxClose = null;  // document listener that closes the menu
-let graphSel = null;     // { kind, id, loop?, index? } — node with an open card
+// `var` (not `let`): editor.js assigns these too and re-declares them with a bare `var`
+// (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
+var graphDrill = null;  // { project, loop } — current drill-down layer
+var graphCtxTarget = null; // node for which the context menu is open
+var graphCtxClose = null;  // document listener that closes the menu
+var graphSel = null;     // { kind, id, loop?, index? } — node with an open card
 
 // Trigger type → edge color (literal hex: Cytoscape does not resolve CSS var()).
 // Keys = config.TRIGGER_TYPES (manual, cron, on_file, on_issue, on_pr, on_webhook, on_alert, on_slack).
@@ -423,7 +425,7 @@ function loopNameFromId(name, id) {
 function stepInfoFromId(name, id) {
   const rest = id.slice(id.indexOf(":") + 1 + name.length + 1); // `step:` or `tstep:`
   const i = rest.lastIndexOf(":");
-  return { loop: rest.slice(0, i), index: parseInt(rest.slice(i + 1), 10) };
+  return { loop: rest.slice(0, i), index: Number.parseInt(rest.slice(i + 1), 10) };
 }
 
 // Click: loop → drill-down; step/loop/project → card (details+edit);

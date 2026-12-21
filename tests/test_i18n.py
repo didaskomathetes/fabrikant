@@ -101,7 +101,7 @@ def test_all_t_keys_exist_in_both_catalogs():
 def _data_i18n_keys_in_index_html() -> set[str]:
     src = _index_html()
     keys: set[str] = set()
-    for attr in ("data-i18n", "data-i18n-ph", "data-i18n-title"):
+    for attr in ("data-i18n", "data-i18n-ph", "data-i18n-title", "data-i18n-aria"):
         keys.update(re.findall(rf'{attr}="([^"]+)"', src))
     return keys
 
