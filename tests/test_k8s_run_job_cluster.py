@@ -15,6 +15,7 @@ scenarios must pause at the gate and resume in a new run Job after a human opera
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -22,8 +23,9 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TypeVar
 
 import pytest
 from conftest import K8S_CONTEXT_ENV, K8S_IMAGE_ENV, K8S_NAMESPACE_ENV, K8S_REQUIRED_ENV
@@ -59,6 +61,9 @@ HEALTH_DEADLINE_SECONDS = 30
 HEALTH_POLL_INTERVAL_SECONDS = 0.25
 RUN_DEADLINE_SECONDS = 180
 RUN_POLL_INTERVAL_SECONDS = 0.2
+HTTP_RETRY_ATTEMPTS = 3
+HTTP_RETRY_BACKOFF_SECONDS = 1.0
+T = TypeVar("T")
 
 
 def _kubectl(
@@ -86,6 +91,24 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _retry_transient_http(operation: Callable[[], T]) -> T:
+    """Run an HTTP operation with bounded retries on transient connection drops.
+
+    A dropped ``kubectl port-forward`` surfaces as ``http.client.RemoteDisconnected``,
+    ``ConnectionError`` or another connection ``OSError``. Retry those up to
+    ``HTTP_RETRY_ATTEMPTS`` total attempts with a short fixed backoff; when the budget is
+    exhausted, re-raise the last error unchanged so a genuine outage still fails the test.
+    """
+    for attempt in range(HTTP_RETRY_ATTEMPTS):
+        try:
+            return operation()
+        except OSError:
+            if attempt == HTTP_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(HTTP_RETRY_BACKOFF_SECONDS)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _http_response(
     url: str,
     method: str = "GET",
@@ -103,13 +126,17 @@ def _http_response(
             **(headers or {}),
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}, {k.lower(): v for k, v in resp.headers.items()}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode()
-        return e.code, json.loads(raw) if raw else {}, {k.lower(): v for k, v in e.headers.items()}
+
+    def send() -> tuple[int, dict, dict[str, str]]:
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode()
+                return resp.status, json.loads(raw) if raw else {}, {k.lower(): v for k, v in resp.headers.items()}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            return e.code, json.loads(raw) if raw else {}, {k.lower(): v for k, v in e.headers.items()}
+
+    return _retry_transient_http(send)
 
 
 def _http(
@@ -680,6 +707,71 @@ def test_fake_gitlab_manifest_is_restricted_and_uses_the_server_image():
     assert service["spec"]["ports"][0]["port"] == 8080
     objects = [deployment, service]
     assert _manifest_list(objects) == {"apiVersion": "v1", "kind": "List", "items": objects}
+
+
+class _StubHttpResponse:
+    """Minimal ``urlopen`` response double for the HTTP retry unit tests."""
+
+    status = 200
+
+    def __init__(self, payload: dict) -> None:
+        self.headers = {"Content-Type": "application/json"}
+        self._body = json.dumps(payload)
+
+    def read(self) -> bytes:
+        return self._body.encode()
+
+    def __enter__(self) -> _StubHttpResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def test_http_retries_transient_port_forward_drops(monkeypatch: pytest.MonkeyPatch):
+    errors: list[OSError] = [
+        http.client.RemoteDisconnected("remote end closed connection"),
+        ConnectionResetError("connection reset by peer"),
+    ]
+    attempts = 0
+
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal attempts
+        attempts += 1
+        if errors:
+            raise errors.pop(0)
+        return _StubHttpResponse({"ok": True})
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    status, payload = _http("http://server.test/api/health")
+
+    assert (status, payload) == (200, {"ok": True})
+    assert attempts == 3
+    assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS, HTTP_RETRY_BACKOFF_SECONDS]
+
+
+def test_http_retry_budget_exhausted_propagates_the_last_error(monkeypatch: pytest.MonkeyPatch):
+    failure = http.client.RemoteDisconnected("port-forward dropped")
+    attempts = 0
+
+    def fake_urlopen(_req: urllib.request.Request, timeout: int = 0) -> _StubHttpResponse:
+        nonlocal attempts
+        attempts += 1
+        raise failure
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    with pytest.raises(http.client.RemoteDisconnected, match="port-forward dropped") as exc_info:
+        _read_record("http://server.test", "token", "project", "run-1")
+
+    assert exc_info.value is failure
+    assert attempts == HTTP_RETRY_ATTEMPTS
+    assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS] * (HTTP_RETRY_ATTEMPTS - 1)
 
 
 def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str] | None:
