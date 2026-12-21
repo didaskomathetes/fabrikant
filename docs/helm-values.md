@@ -121,7 +121,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `podLabels` | object | `{}` | — | Extra labels of the server pod. |
 | `nodeSelector` | object | `{}` | — | Node selector of the server pod. |
 | `tolerations` | list | `[]` | — | Tolerations of the server pod. |
-| `affinity` | object | `{}` | — | Affinity of the server pod. |
+| `affinity` | object | `{}` | — | Affinity of the server and dispatcher pods. The chart keeps these terms and appends its own pod affinity terms (#797.2): the server prefers the release's run Job pods' node, the dispatcher requires the server's node. |
 
 <!-- [[[end]]] -->
 
