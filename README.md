@@ -186,11 +186,12 @@ Every box is a replaceable component behind a port, so the same engine runs on a
 different run launcher) a cluster.
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="Architecture: triggers, the UI and specs feed the scheduler and the deterministic conductor; the run launcher starts a runner in a git worktree; agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; results go to the code host; runs are recorded in the run store" width="100%">
+  <img src="docs/images/architecture.svg" alt="Architecture: triggers, the UI and specs feed the scheduler and the deterministic conductor; the run launcher starts a runner in a git worktree; agents run in a per-run sandbox whose traffic goes through a default-deny egress proxy; a tool gateway in the egress network serves them memory reads through the server (preview); results go to the code host; runs are recorded in the run store" width="100%">
 </p>
 
 With the sandbox on, agents never reach the internet directly: all egress goes through the allowlist proxy, and
-results leave as a branch + PR on the code host. Component details: [architecture](docs/architecture.md).
+results leave as a branch + PR on the code host. Tools that need fabrikant's own data, such as the project memory,
+go through the tool gateway (preview) next to the proxy: it calls the server, the sandbox never does. Component details: [architecture](docs/architecture.md).
 
 ## Documentation
 
