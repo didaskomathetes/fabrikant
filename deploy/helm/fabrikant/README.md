@@ -254,6 +254,11 @@ should also carry in `dispatcher.runJobSecretKeys` (e.g. `["FABRIKANT_SECRET_KEY
 an RBAC Secret rule. The default is empty, so the run Job pods carry only the database URL. The keys must be
 valid env names and `FABRIKANT_DB_URL` is reserved for the database reference (the schema rejects both).
 
+Commits that host steps make (`ship`, review and gate fix rounds) use the identity in `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` if the run Job pods carry them (add the keys
+to `existingSecret` and `dispatcher.runJobSecretKeys`), else the checkout's `user.name` / `user.email`, else
+fabrikant's own local identity (`fabrikant <fabrikant@localhost>`).
+
 Trust note: the run Job pods are the runs' own orchestrators. Listing `FABRIKANT_SECRET_KEY` lets them
 decrypt every connection secret in the store — the same master key the dispatcher and server carry, and
 what the agent steps need to resolve their run's connection. A deployment that cannot give the runs the

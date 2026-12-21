@@ -6,6 +6,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
 ### Added
 
 - CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
@@ -54,6 +56,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Host-side git steps (`ship`, review and gate fix rounds) no longer fail with "Author identity unknown" on a
+  fresh installation, e.g. in a Kubernetes run Job pod: without `GIT_AUTHOR_*` / `GIT_COMMITTER_*` and without
+  `user.name` / `user.email` in git config they commit as fabrikant's local identity (#888).
 - Follow-ups to PR head binding (#809): a PR gate whose PR number or repository cannot be resolved fails closed too
   (a `pr_url`-only run on a spec without `github` no longer opens unbound); gate PR resolution prefers the gate's own
   PR link over the mutable `pr_number`; a cancel during the head read is no longer a transient error; `step_run` gate
@@ -1059,7 +1064,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
 [0.2.3]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.3
