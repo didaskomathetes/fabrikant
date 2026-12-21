@@ -286,6 +286,32 @@ def test_dispatcher_logs_cancel_poll_failure(runs_dir, caplog):
     assert t("dispatch.cancel_poll_failed", run_id="q1", error="store down") in caplog.text
 
 
+def test_forward_cancel_reports_nothing_sent_and_ignores_repeated_calls(runs_dir):
+    put_run(
+        "p",
+        {"id": "q1", "project": "p", "loop": "l", "status": "running", "started": "2026-01-01T00:00:00Z"},
+    )
+    canceled: list[str] = []
+
+    class _CancelLauncher(_FakeLauncher):
+        def cancel(self, handle):
+            canceled.append(handle.run_id)
+            return True
+
+    launcher = _CancelLauncher()
+    dispatcher = dispatch.Dispatcher(cast(Any, launcher), poll_interval=0.01)
+    entry = dispatch._Active(handle=RunHandle("q1", "p", launcher.name), claim=cast(Any, object()))
+
+    assert dispatcher._forward_cancel("p", "q1", entry) is False  # no cancel requested
+    put_run("p", {**stored_run("q1", "p"), "cancel_requested_at": "2026-01-01T00:00:01Z"})
+    no_cancel = dispatch.Dispatcher(cast(Any, _FakeLauncher()), poll_interval=0.01)
+    assert no_cancel._forward_cancel("p", "q1", entry) is False  # launcher cannot cancel
+    assert entry.cancel_sent is False
+    assert dispatcher._forward_cancel("p", "q1", entry) is True
+    assert dispatcher._forward_cancel("p", "q1", entry) is False  # not sent twice
+    assert canceled == ["q1"]
+
+
 def test_graceful_stop_waits_and_releases_claims(runs_dir):
     _queued()
     gate = threading.Event()

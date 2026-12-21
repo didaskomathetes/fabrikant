@@ -80,9 +80,24 @@ CONTEXT_PR = "pull_request"
 #: Subject fields an agent never reads (:meth:`SpecChange.agent_subject`).
 AGENT_HIDDEN_SUBJECT = frozenset({"base", "content"})
 #: Values that reference a secret instead of holding one (``${GITHUB_TOKEN}``, ``{{ vars.x }}``, ``env:NAME``).
-_REFERENCE_RE = re.compile(r"^\s*(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|env:[A-Za-z_][A-Za-z0-9_]*)\s*$")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _is_reference(value: str) -> bool:
+    """True when ``value`` names a secret instead of holding one."""
+    text = value.strip()
+    if text.startswith("${"):
+        return len(text) >= 4 and text.endswith("}") and "}" not in text[2:-1]
+    if text.startswith("env:"):
+        return _ENV_NAME_RE.fullmatch(text[4:]) is not None
+    if text.startswith("$"):
+        return _ENV_NAME_RE.fullmatch(text[1:]) is not None
+    return len(text) >= 4 and text.startswith("{{") and text.endswith("}}") and "\n" not in text
+
+
 _KEY_LINE_RE = re.compile(
-    r"^(?P<lead>\s*(?:-\s+)?)(?P<key>[^\s:#'\"][^:#]*?|'[^']*'|\"[^\"]*\")(?P<sep>\s*:\s+)(?P<value>\S.*)$"
+    r"^(?P<lead>\s*+(?:-\s++)?)(?P<key>[^\s:#'\"][^\s:#]*+(?:\s+[^\s:#]++)*+|'[^']*+'|\"[^\"]*+\")"
+    r"(?P<sep>\s*+:\s++)(?P<value>\S[^\n]*)$"
 )
 _FINGERPRINT_SALT = os.urandom(16)  # per process: before/after of one review compare, nothing else does
 FINGERPRINT_HEX_LEN = 6
@@ -245,7 +260,7 @@ def introduced_secrets(base_text: str, new_text: str) -> list[str]:
     for path, value in _leaves(load_yaml(new_text) or {}):
         if base.get(path) == value or value in kept or value in (None, "", MASKED_VALUE) or isinstance(value, bool):
             continue
-        if any(is_secret_key(part) for part in path) and not (isinstance(value, str) and _REFERENCE_RE.match(value)):
+        if any(is_secret_key(part) for part in path) and not (isinstance(value, str) and _is_reference(value)):
             found.append(t("spec_change.secret_under_key", key=".".join(path)))
     return list(dict.fromkeys(found))
 
@@ -352,7 +367,7 @@ def mask_line(line: str) -> str:
     change itself never adds a secret (it is refused), so only kept or removed values are masked."""
     m = _KEY_LINE_RE.match(line)
     if m and is_secret_key(m["key"].strip("'\"")):
-        if _REFERENCE_RE.match(m["value"]):
+        if _is_reference(m["value"]):
             return line  # a reference names a secret, it does not hold one
         return f"{m['lead']}{m['key']}{m['sep']}{_mask_marker(m['value'])}"
     return redact_text(line)

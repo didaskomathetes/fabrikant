@@ -787,7 +787,7 @@ def serve(port: int | None = None, host: str | None = None):
     sched.start()
     workers = config.configured_workers()
     _logger.info(
-        "fabrikant: http://%s:%s  (Auth: %s, Specs: %s (+ FABRIKANT_PROJECTS_PATH, registered target repos), "
+        "fabrikant: http://%s:%s  (Auth: %s, Specs: %s (+ FABRIKANT_PROJECTS_PATH, registered target repos), "  # NOSONAR # local loopback server URL
         "Runs: %s, Workers: %s)",
         host,
         port,

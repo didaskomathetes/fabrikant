@@ -171,17 +171,22 @@ def test_concurrent_redact_and_env_mutation(monkeypatch):
 
     t = threading.Thread(target=writer)
     t.start()
+    mismatch: str | None = None
     try:
         for _ in range(2000):
             try:
-                assert secrets._redact(f"a {SECRET}") == "a [REDACTED]"
+                result = secrets._redact(f"a {SECRET}")
             except BaseException as e:  # noqa: BLE001
                 errors.append(e)
+                break
+            if result != "a [REDACTED]":
+                mismatch = result
                 break
     finally:
         stop.set()
         t.join()
     assert not errors
+    assert mismatch is None
 
 
 @pytest.mark.parametrize("key", ["max_tokens", "num_tokens", "completion_tokens", "token_budget", "tokens_used"])

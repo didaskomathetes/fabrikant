@@ -179,10 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     token = args.token or os.environ.get("SONAR_TOKEN") or read_token_file()
     if not token:
         _warn("no scanner token (SONAR_TOKEN / token file) — cleanup skipped")
-        return 0
-    stats = cleanup(args.host_url, token, args.repo, args.base_key, dry_run=args.dry_run)
-    _log(f"done: {stats}")
-    return 0
+    else:
+        stats = cleanup(args.host_url, token, args.repo, args.base_key, dry_run=args.dry_run)
+        _log(f"done: {stats}")
+    return 0  # NOSONAR # fail-safe: the cleanup must never abort the main Sonar scan
 
 
 if __name__ == "__main__":
