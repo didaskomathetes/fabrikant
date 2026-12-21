@@ -18,7 +18,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `auth` | object |  | type `"object"` | — |
 | `postgresql` | object |  | type `"object"` | The run store's database (Kubernetes execution ADR (0075), decision 10). By default the chart deploys one PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra. |
 | `postgresql.persistence` | object |  | — | — |
-| `postgresql.resources` | object |  | — | Requests and limits of the database pod. |
+| `postgresql.resources` | object |  | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
 | `postgresql.resources.requests` | object |  | — | — |
 | `postgresql.resources.limits` | object |  | — | — |
 | `database` | object |  | type `"object"` | With `postgresql.enabled: false`: an external PostgreSQL (self-hosted or managed; only PostgreSQL is supported). |
@@ -58,9 +58,11 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `postgresql.waitTimeoutSeconds` | integer | `300` | type `"integer"`; min `1` | The server waits this long (init container) for the database before its pod restarts. |
 | `postgresql.runAsUser` | integer | `999` | type `"integer"`; min `1` | uid/gid of the image's `postgres` user. |
 | `postgresql.runAsGroup` | integer | `999` | type `"integer"`; min `1` | gid of the image's `postgres` group. |
-| `postgresql.resources.requests.cpu` | string | `"100m"` | — | Requests and limits of the database pod. |
-| `postgresql.resources.requests.memory` | string | `"256Mi"` | — | Requests and limits of the database pod. |
-| `postgresql.resources.limits.memory` | string | `"1Gi"` | — | Requests and limits of the database pod. |
+| `postgresql.resources.requests.cpu` | string | `"100m"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
+| `postgresql.resources.requests.memory` | string | `"256Mi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
+| `postgresql.resources.requests.ephemeral-storage` | string | `"256Mi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
+| `postgresql.resources.limits.memory` | string | `"1Gi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
+| `postgresql.resources.limits.ephemeral-storage` | string | `"512Mi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
 | `database.existingSecret` | string | `""` | type `"string"` | Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://host:5432/fabrikant (user and password in the URL). |
 | `database.urlKey` | string | `"url"` | type `"string"`; min length `1` | Key of that Secret that holds the URL. |
 | `database.tls.caSecret` | string | `""` | type `"string"` | The server verifies the database's certificate and host name (PGSSLMODE=verify-full). Without a CA Secret the system's trusted CAs apply (managed databases); with one, its key `caKey`. |
@@ -131,7 +133,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | *(root)* | object |  | $schema `"https://json-schema.org/draft-07/schema#"` | — |
 | `image` | object |  | — | The fabrikant image: renders the proxy's filter rules (fabrikant.egress) and runs `helm test`. Pin it by digest. |
 | `egressProxy` | object |  | — | — |
-| `egressProxy.resources` | object |  | — | Requests and limits of the proxy pod. |
+| `egressProxy.resources` | object |  | — | Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and /tmp emptyDirs plus the proxy's logs). |
 | `egressProxy.resources.requests` | object |  | — | — |
 | `egressProxy.resources.limits` | object |  | — | — |
 | `networkPolicy` | object |  | — | — |
@@ -159,9 +161,11 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `egressProxy.maxClients` | integer | `50` | type `"integer"`; min `1` | Maximum concurrent client connections (tinyproxy `MaxClients`, env `FABRIKANT_EGRESS_MAX_CLIENTS`). The default 50 was exhausted by parallel dependency downloads (uv opens ~20 connections per sync, on top of the agent session's own connections): the proxy refused new connections and the sandboxed step hung without output until its step timeout. Raise when steps download dependencies in parallel; the chat proxy (if enabled) uses the same value. |
 | `egressProxy.idleTimeout` | integer | `600` | type `"integer"`; min `1`; max `86400` | Idle timeout in seconds per proxied connection (tinyproxy `Timeout`, env `FABRIKANT_EGRESS_IDLE_TIMEOUT`, 1-86400). Proxy connections only, not step timeouts or agent session limits; the chat proxy uses the same value. Lower it only if `fabrikant_egress_idle_timeouts_total` stays 0 while connections pile up. |
 | `egressProxy.privateHosts` | list | `[]` | type `"array"`; items `{"additionalProperties": false, "properties": {"cidr": {"pattern": "^(10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\|172\\.(1[6-9]\|2[0-9]\|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\|192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3})/(2[4-9]\|3[0-2])$", "type": "string"}, "ports": {"items": {"maximum": 65535, "minimum": 1, "type": "integer"}, "minItems": 1, "type": "array"}}, "required": ["cidr", "ports"], "type": "object"}` | Private-network hosts the proxy may reach on exactly the listed ports (additive NetworkPolicy for the proxy pods only, never for execution or sandbox pods), e.g. an LLM server in your LAN whose DNS name is public: - {cidr: 192.168.0.10/32, ports: [443]} Only a single host (/32) or a small prefix (/24 or narrower) and explicit ports, and only within the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16): loopback, link-local (cloud metadata) and other special-purpose ranges are rejected (values.schema.json). The name must also be in the allowlist above: each entry makes that host reachable for every agent whose allowlist includes it (docs/security.md). |
-| `egressProxy.resources.requests.cpu` | string | `"10m"` | — | Requests and limits of the proxy pod. |
-| `egressProxy.resources.requests.memory` | string | `"32Mi"` | — | Requests and limits of the proxy pod. |
-| `egressProxy.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the proxy pod. |
+| `egressProxy.resources.requests.cpu` | string | `"10m"` | — | Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and /tmp emptyDirs plus the proxy's logs). |
+| `egressProxy.resources.requests.memory` | string | `"32Mi"` | — | Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and /tmp emptyDirs plus the proxy's logs). |
+| `egressProxy.resources.requests.ephemeral-storage` | string | `"32Mi"` | — | Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and /tmp emptyDirs plus the proxy's logs). |
+| `egressProxy.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and /tmp emptyDirs plus the proxy's logs). |
+| `egressProxy.resources.limits.ephemeral-storage` | string | `"64Mi"` | — | Requests and limits of the proxy pod (ephemeral-storage: Sonar S6897/S6870 — the config and /tmp emptyDirs plus the proxy's logs). |
 | `networkPolicy.dns.namespaceSelector.kubernetes\.io/metadata\.name` | string | `"kube-system"` | — | Where the proxy resolves names (the cluster DNS). |
 | `networkPolicy.dns.podSelector.k8s-app` | string | `"kube-dns"` | — | Where the proxy resolves names (the cluster DNS). |
 | `networkPolicy.blockedCidrs` | list | `["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"]` | — | The proxy may reach the internet on 80/443, except these ranges (private, link-local/metadata, benchmarking, multicast, reserved). |
