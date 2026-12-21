@@ -353,6 +353,11 @@ def _required_names_from_protection(payload: Any) -> set[str]:
     return _requirements_from_protection(payload)[0]
 
 
+def _conversation_resolution(raw: Any) -> bool:
+    """Whether a classic branch-protection ``required_conversation_resolution`` flag is set."""
+    return raw is True or (isinstance(raw, dict) and raw.get("enabled") is True)
+
+
 def _requirements_from_protection(payload: Any) -> tuple[set[str], bool]:
     """(required status-check contexts, required conversation resolution) of classic branch protection."""
     names: set[str] = set()
@@ -366,10 +371,7 @@ def _requirements_from_protection(payload: Any) -> tuple[set[str], bool]:
         for check in required.get("checks") or []:
             if isinstance(check, dict) and isinstance(check.get("context"), str) and check["context"]:
                 names.add(check["context"])
-    conversation = payload.get("required_conversation_resolution")
-    requires_resolution = conversation is True or (
-        isinstance(conversation, dict) and conversation.get("enabled") is True
-    )
+    requires_resolution = _conversation_resolution(payload.get("required_conversation_resolution"))
     return names, requires_resolution
 
 

@@ -4,6 +4,7 @@
 - Date: 2026-12-21
 - Issue: #705 (slice 1; #744)
 - Builds on: ADR 0010, ADR 0035, ADR 0036, ADR 0062, ADR 0063
+- Amends: ADR 0035 (credential rejections during a `pr_merge` wait are retried)
 
 ## Context
 
@@ -29,9 +30,14 @@ signal until the deadline.
      requested, required review missing/dismissed), red required checks and
      conflicts fail `outcome` at once with the blocker named (and the thread
      count for unresolved threads);
-   - pending/missing required checks, a branch behind its base, and host errors
-     (5xx, 401, rate limit) are waited out with backoff inside the step, failing
-     `transient` at the deadline so ADR 0036 retries the run.
+   - pending/missing required checks and a branch behind its base are waited
+     out with backoff inside the step, as are host errors (5xx, 401, rate limit)
+     during these waits, failing `transient` at the deadline so ADR 0036 retries
+     the run. A credential rejection during a wait is retried because the
+     pipeline may refresh its token (amends ADR 0035); host errors on the
+     `update_branch`, merge and enqueue calls themselves are not retried and are
+     classified directly (`HostingRefused`/401/403 `environment`, 5xx and rate
+     limits `transient`).
 3. Both the pre-merge wait and the `update_branch` wait use the same
    classification; a conflict still fails `outcome` without automatic routing
    (#619 stays out of scope).

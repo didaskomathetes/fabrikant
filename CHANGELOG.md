@@ -89,8 +89,10 @@ All notable changes to fabrikant are documented here. The format follows
 - `pr_merge` classifies why a merge is blocked instead of reading `mergeable_state: blocked` as pending
   checks (#705): green checks with unresolved review threads on a base requiring conversation resolution,
   changes requested, or a missing/dismissed required review fail `outcome` on the first poll with the blocker
-  named (and the thread count); pending checks, a behind branch and host errors (5xx, 401, rate limit) wait
-  and retry inside the step and fail `transient` at the deadline; conflicts still fail `outcome` at once.
+  named (and the thread count); pending checks, a behind branch and host errors (5xx, 401, rate limit)
+  during the pre-merge and update-branch waits wait and retry inside the step and fail `transient` at the
+  deadline, while host errors on the update-branch, merge and queue calls themselves are classified directly;
+  conflicts still fail `outcome` at once.
 - `pr_merge` waits for the required checks of the head it merges — also when a required check has not
   started yet (right after `update_branch` the new head may have no check runs at all while GitHub reports
   a non-blocking state; `RequiredChecks.missing`, filled from the base branch's protection/rulesets) and
