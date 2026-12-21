@@ -6,6 +6,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
 ### Added
 
 - CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
@@ -1059,7 +1061,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
 [0.2.3]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.3
