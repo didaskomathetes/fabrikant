@@ -468,6 +468,38 @@ def test_agent_done_returns_output_and_usage(monkeypatch):
     assert res["usage"]["cost_usd"] == 0.01
 
 
+def test_agent_done_with_github_auth_failure_fails_as_environment(monkeypatch):
+    """A clean session exit is not a pass when its final answer reports a GitHub auth failure (#534)."""
+    done = {
+        "status": "done",
+        "text": (
+            "Blocked — push and replies not posted: the sandbox GitHub token expired during the run "
+            "(401 Bad credentials, exp passed; no refresh material in the sandbox)."
+        ),
+        "tokens": {"input": 5, "output": 3},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+    assert "authentication failure" in res["summary"]
+    assert "401 Bad credentials" in res["output"]
+    assert res["usage"]["total_tokens"] == 8
+
+
+def test_agent_done_mentions_auth_words_in_normal_prose_still_passes(monkeypatch):
+    done = {
+        "status": "done",
+        "text": "Updated the expired-token refresh test; no GitHub errors remain.",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is True
+
+
 def test_agent_failed_returns_error_text(monkeypatch):
     failed = {"status": "failed", "text": "LLM 500", "tokens": {}, "cost": 0, "tools": []}
     res, fake = _run(monkeypatch, [failed])

@@ -28,6 +28,7 @@ from fabrikant.failures import (
     from_result,
     is_auth_rejection,
     is_context_exhausted,
+    is_github_auth_failure,
     is_signal_exit,
     parse_kind,
     parse_retry_after,
@@ -228,6 +229,8 @@ def test_typed_errors_keep_their_base_types():
             K.ENVIRONMENT,
         ),
         ("fatal: unable to access '…': The requested URL returned error: 403", K.ENVIRONMENT),
+        ("remote: 401 Bad credentials", K.ENVIRONMENT),
+        ("remote: token expired", K.ENVIRONMENT),
         # TLS/proxy configuration: permanent, needs a human
         ("fatal: unable to access '…': SSL certificate problem: self-signed certificate", K.ENVIRONMENT),
         ("fatal: unable to access '…': Could not resolve proxy: proxy.local", K.ENVIRONMENT),
@@ -280,6 +283,16 @@ def test_git_output(stderr, kind):
         ("429 RESOURCE_EXHAUSTED: Quota exceeded for metric requests per day", K.TRANSIENT),
         ("Quota exceeded. Upgrade your plan.", K.ENVIRONMENT),
         ("Error: 401 Unauthorized", K.ENVIRONMENT),
+        # GitHub credentials expired during a long sandbox run (#534)
+        (
+            "Blocked — push and replies not posted: the sandbox GitHub token expired during the run "
+            "(401 Bad credentials, exp passed; no refresh material in the sandbox).",
+            K.ENVIRONMENT,
+        ),
+        ("HTTP 401: Bad credentials", K.ENVIRONMENT),
+        ("remote: Invalid username or token", K.ENVIRONMENT),
+        ("remote: token expired", K.ENVIRONMENT),
+        ("fatal: Authentication failed for 'https://github.com/x/y'", K.ENVIRONMENT),
         # Technical terms in agent output are not an error pattern
         ("Refactored billing.py and the unauthorized-access handler", K.UNKNOWN),
         ("Your credit balance is too low to access the Anthropic API", K.ENVIRONMENT),
@@ -305,6 +318,20 @@ def test_claude_usage_limit_carries_reset_time():
     f = classify_agent_output(f"Claude AI usage limit reached|{reset}")
     assert f.kind is K.TRANSIENT
     assert f.retry_after == NOW + timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("Blocked: 401 Bad credentials", True),
+        ("the sandbox GitHub token expired during the run", True),
+        ("not logged into any GitHub hosts", True),
+        ("Fixed the expired token refresh test", False),
+        ("", False),
+    ],
+)
+def test_is_github_auth_failure(text, hit):
+    assert is_github_auth_failure(text) is hit
 
 
 # ---------------------------------------------------------------- Reading

@@ -235,6 +235,20 @@ _AGENT_SELF_RESETTING = re.compile(
     r"limit will reset|limit reached\W{1,5}resets (?:at |in )?\d|quota exceeded\b[^\n]{0,160}?\bper (?:second|minute|hour|day)\b",
     re.IGNORECASE,
 )
+# A code-host credential failure (GitHub 401 "Bad credentials", expired installation token, missing login).
+# Also used for a cleanly-ended agent session whose final answer reports that its GitHub work was blocked (#534):
+# the run must not be recorded as a pass when push/reply never landed.
+_GITHUB_AUTH_FAILURE = re.compile(
+    r"bad credentials|invalid username or (?:password|token)|authentication failed"
+    r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:has\s+|was\s+)?(?:been\s+)?"
+    r"(?:expired|revoked|invalid)"
+    r"|\btoken\s+(?:has\s+|was\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
+    r"|(?:expired|revoked|invalid)\s+(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\b"
+    r"|not logged (?:in|into) (?:to )?(?:any )?github|gh auth login|requires authentication"
+    r"|resource not accessible by integration"
+    rf"|401 unauthorized|{_HTTP_CODE_CONTEXT}401\b",
+    re.IGNORECASE,
+)
 _AGENT_ENVIRONMENT = re.compile(
     # A dead OAuth login ("OAuth token revoked. Please log in again") carries no status code.
     r"oauth token (?:has |was )?(?:been )?(?:revoked|expired)|"
@@ -271,6 +285,11 @@ def is_context_exhausted(text: str) -> bool:
     return bool(text) and _AGENT_CONTEXT_EXHAUSTED.search(text) is not None
 
 
+def is_github_auth_failure(text: str) -> bool:
+    """True if agent output reports a rejected/expired GitHub credential (401, expired token, bad login)."""
+    return bool(text) and _GITHUB_AUTH_FAILURE.search(text) is not None
+
+
 def classify_agent_output(text: str) -> Failure:
     """Fallback for error texts of the agent/LLM CLIs (not controlled by us, ADR 0035 no. 3)."""
     if not text:
@@ -281,7 +300,7 @@ def classify_agent_output(text: str) -> Failure:
         return Failure(_F.OUTCOME)
     if _AGENT_SELF_RESETTING.search(text):
         return Failure(_F.TRANSIENT)
-    if _AGENT_ENVIRONMENT.search(text):
+    if _AGENT_ENVIRONMENT.search(text) or _GITHUB_AUTH_FAILURE.search(text):
         return Failure(_F.ENVIRONMENT)
     if _AGENT_TRANSIENT.search(text):
         return Failure(_F.TRANSIENT)
@@ -296,8 +315,8 @@ _GIT_WORKFLOW_REFUSAL = re.compile(
     re.IGNORECASE,
 )
 _GIT_ENVIRONMENT = re.compile(
-    r"authentication failed|invalid username or token|permission denied \(publickey\)"
-    r"|repository not found|could not read username|returned error: 40[13]"
+    r"authentication failed|invalid username or (?:token|password)|bad credentials|permission denied \(publickey\)"
+    r"|token (?:has )?(?:expired|been revoked)|repository not found|could not read username|returned error: 40[13]"
     r"|ssl certificate problem|certificate verify failed|could not resolve proxy|proxy connect aborted"
     r"|without ['\"`]?workflows['\"`]? permission",
     re.IGNORECASE,

@@ -24,6 +24,7 @@ from ..failures import (
     failed,
     from_result,
     is_context_exhausted,
+    is_github_auth_failure,
 )
 from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
@@ -943,6 +944,16 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 + (f" · tools: {', '.join(tools[:5])}" if tools else "")
             )
             _record_cost(lg, sname, usage, last)
+            if is_github_auth_failure(final_txt):
+                # A clean session exit is not a pass when its final answer reports that GitHub
+                # rejected the token and the deliverable (push/reply) never landed (#534).
+                emit(f"  agent final reported a GitHub authentication failure (session {sid})")
+                return failed(
+                    f"agent session reported a GitHub authentication failure: {_failure_tail(final_txt)} (session {sid})",
+                    FailureKind.ENVIRONMENT,
+                    usage=usage,
+                    output=_cap(last.get("text", "")),
+                )
             return {
                 "ok": True,
                 "summary": summary,
