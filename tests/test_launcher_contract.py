@@ -312,6 +312,24 @@ def test_load_record_does_not_hide_unexpected_errors(monkeypatch):
         launcher.adopt("r-any")
 
 
+def test_cancel_keeps_the_existing_requesters_audit_fields():
+    from helpers import put_run
+
+    from fabrikant import cancellation
+
+    put_run("contract_audit", {"id": "r-cancel-audit", "project": "contract_audit", "loop": "s", "status": "running"})
+    cancellation.request_cancel("contract_audit", "r-cancel-audit", actor="ann", note="wrong deploy")
+    before = STORE.get_record("r-cancel-audit", "contract_audit")
+    assert before is not None
+    launcher = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
+    assert launcher.cancel(RunHandle("r-cancel-audit", "contract_audit", launcher.name)) is True
+    after = STORE.get_record("r-cancel-audit", "contract_audit")
+    assert after is not None
+    assert after["cancel_requested_by"] == "ann"
+    assert after["cancel_requested_note"] == "wrong deploy"
+    assert after["cancel_requested_at"] == before["cancel_requested_at"]
+
+
 def test_cancel_before_record_exists_waits_for_just_started_run():
     from helpers import put_run
 

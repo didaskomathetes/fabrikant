@@ -302,9 +302,11 @@ FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fa
 
 The tests write projects into the server's data volume and start them through `POST /api/runs`: a gate-free
 `develop` run waits for the terminal `pass` run record while observing its run Job in the cluster, deleting a
-running run's Job books the record as `interrupted`, and the static approval (`approval: true`) and
-`human_gate` gate scenarios pause at the gate and resume in a new run Job after a local operator approves
-through the API. The `human_gate` test deploys a temporary fake GitLab Service in the release namespace,
-writes a test token to `/data/.config/gitlab/token` and creates its own operator through the server pod's
-`fabrikant` CLI. Keep the `FABRIKANT_TEST_K8S_REQUIRED` behaviour in mind: without it a missing cluster or
-setting skips the tests instead of failing.
+running run's Job books the record as `interrupted`, canceling a running run books it `canceled` (with the
+run Job and its pods removed), and the harness deletes the server Pod mid-run (the dispatcher continues the
+run Job and the run ends `pass`; #858). The static approval (`approval: true`) and `human_gate` gate scenarios
+pause at the gate and resume in a new run Job after a local operator approves through the API. The
+`human_gate` test deploys a temporary fake GitLab Service in the release namespace, writes a test token to
+`/data/.config/gitlab/token` and creates its own operator through the server pod's `fabrikant` CLI. Keep the
+`FABRIKANT_TEST_K8S_REQUIRED` behaviour in mind: without it a missing cluster or setting skips the tests
+instead of failing.

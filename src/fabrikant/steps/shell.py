@@ -66,6 +66,7 @@ import uuid
 from .. import cancellation, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
+from ..envvars import RUN_ID_ENV
 from ..excerpt import cap_output, failure_reason
 from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
@@ -85,7 +86,6 @@ from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_helper_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
-RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env var carrying this run's id into every shell step (see _build_env)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
 
 

@@ -39,8 +39,13 @@ def test_all_used_keys_exist_and_no_unused_keys():
     for f in src.rglob("*.py"):
         if "messages" in f.parts:
             continue
-        used |= set(re.findall(r"\b_?t\(\s*[\"']([a-z0-9_.]+)[\"']", f.read_text(encoding="utf-8")))
-        used |= set(re.findall(r"\bi18n\.t\(\s*[\"']([a-z0-9_.]+)[\"']", f.read_text(encoding="utf-8")))
+        text = f.read_text(encoding="utf-8")
+        used |= set(re.findall(r"\b_?t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
+        used |= set(re.findall(r"\bi18n\.t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
+        constants = dict(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
+        for name, key in constants.items():
+            if re.search(rf"\b_?t\(\s*{re.escape(name)}\b", text):
+                used.add(key)
     from fabrikant.approval import _TEXT_FIELDS
 
     used |= {f"approval.{name}" for name in _TEXT_FIELDS}  # built dynamically in approval.py
