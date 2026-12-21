@@ -92,9 +92,9 @@ MESSAGES: dict[str, str] = {
     "cli.help.wait": "Dem Run folgen, bis er fertig ist (der Server führt ihn aus)",
     "cli.help.timeout": "Maximale Sekunden für --wait (Standard: unbegrenzt)",
     "cli.state_until": " bis {until}",
-    "cli.password_prompt": "Passwort: ",
-    "cli.password_repeat": "Wiederholen: ",
-    "cli.password_mismatch": "Passwörter stimmen nicht überein",
+    "cli.password_prompt": "Passwort: ",  # NOSONAR # i18n message text, not a credential
+    "cli.password_repeat": "Wiederholen: ",  # NOSONAR # i18n message text, not a credential
+    "cli.password_mismatch": "Passwörter stimmen nicht überein",  # NOSONAR # i18n message text, not a credential
     "cli.role_required": "Rolle nötig: fabrikant user role <name> <viewer|operator|admin>",
     "cli.agent_env_skipped": "agent-env: {key} übersprungen (Zeilenumbruch im Wert)",
     "cli.egress_stopped": "✔ egress-proxy gestoppt",
@@ -177,7 +177,7 @@ MESSAGES: dict[str, str] = {
     "cli.help.until": "Auto-Resume-Zeitpunkt (ISO 8601, sonst UTC)",
     "cli.help.user": "Benutzer verwalten (FABRIKANT_AUTH=local, ADR 0030)",
     "cli.help.user_role": "Rolle des Benutzers (add: Default viewer)",
-    "cli.help.user_password_stdin": "Passwort aus stdin lesen (Automation)",  # nosec B105 # i18n message text, not a credential
+    "cli.help.user_password_stdin": "Passwort aus stdin lesen (Automation)",  # NOSONAR # nosec B105 # i18n message text, not a credential
     "cli.help.token": "Persönliche API-Tokens für den gehosteten MCP-Endpunkt (ADR 0064)",
     "cli.help.token_create": "Token für einen Benutzer anlegen; zeigt sein Secret einmal",
     "cli.help.token_name": "Bezeichnung, z. B. der Client oder Rechner, für den es ist",
@@ -263,7 +263,7 @@ MESSAGES: dict[str, str] = {
     "auth.fabrikant_auth_unknown_allowed": "FABRIKANT_AUTH={value!r} unbekannt (erlaubt: {v2})",
     "auth.bind_to_refused_non_loopback": "Bind auf {host} verweigert: Nicht-Loopback braucht FABRIKANT_AUTH=local|oidc (Benutzer anlegen: `fabrikant user add <name>`).",
     "auth.role_unknown_allowed": "Rolle '{role}' unbekannt (erlaubt: {v2})",
-    "auth.password_too_short_at_least": "Passwort zu kurz (mindestens {v1} Zeichen)",
+    "auth.password_too_short_at_least": "Passwort zu kurz (mindestens {v1} Zeichen)",  # NOSONAR # i18n message text, not a credential
     "auth.invalid_username_empty_spaces_and": "Benutzername ungültig (leer, Leerzeichen, ':' und '/' verboten)",
     "auth.user_already_exists": "Benutzer '{name}' existiert bereits",
     "auth.user_unknown": "Benutzer '{name}' unbekannt",
@@ -278,11 +278,11 @@ MESSAGES: dict[str, str] = {
     "backends.copilot.copilot_session_ended_without_a": "copilot: Session endete ohne finale Antwort (JSONL ohne result-Event) — möglicher API-Ausfall oder abgeschnittener Stream",
     "backends.opencode.opencode_serve_not_reachable": "opencode serve nicht erreichbar: {v1}",
     "backends.opencode.is_opencode_serve_running_default": "{base} — läuft `opencode serve`? (Default-Port 4096, konfiguriert: {v2})",
-    "backends.opencode.server_answers_but_authentication_failed": "{base} — Server antwortet, aber Auth fehlgeschlagen (401): FABRIKANT_AGENT_PASSWORD prüfen",
+    "backends.opencode.server_answers_but_authentication_failed": "{base} — Server antwortet, aber Auth fehlgeschlagen (401): FABRIKANT_AGENT_PASSWORD prüfen",  # NOSONAR # i18n message text, not a credential
     "backends.opencode.session_without_substance_empty_wrong": "Session ohne Substanz (leere/falsche Assistant-Messages, z. B. LLM-500)",
     "backends.opencode.opencode_session_create_without_id": "opencode: Session-Create ohne id: {v1}",
     "backends.opencode.opencode_serve_not_reachable_2": "opencode serve nicht erreichbar: {v1}{hint}",
-    "backends.opencode.opencode_serve_not_reachable_password_hint": " (2.x: FABRIKANT_AGENT_PASSWORD setzen?)",  # nosec B105 # i18n message text, not a credential
+    "backends.opencode.opencode_serve_not_reachable_password_hint": " (2.x: FABRIKANT_AGENT_PASSWORD setzen?)",  # NOSONAR # nosec B105 # i18n message text, not a credential
     "backends.opencode.session_inactive_for_s_no": "Session inaktiv seit {v1}s (keine Aktivität)",
     "backends.opencode_cli.provider_aliased": "opencode: Verbindung '{name}' kollidiert mit einer eingebauten Provider-id — in der opencode-Config als '{provider}' registriert",
     "backends.opencode_cli.permission_rule_needs_permission_action": "opencode: Permission-Regel braucht permission + action: {rule!r}",

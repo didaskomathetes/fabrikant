@@ -38,7 +38,7 @@ _CHATGPT_LOGIN_VAR = "CODEX_AUTH_JSON_B64"
 _FAILURE_TEXT_MAX = 300
 # `codex exec` writes banners, warnings and the prompt to stderr before the actual error;
 # the cause is in `ERROR: …` lines (e.g. spend cap, auth) — only those count.
-_ERROR_LINE = re.compile(r"^ERROR:\s*(.+)$", re.MULTILINE)
+_ERROR_LINE = re.compile(r"^ERROR:[ \t]*+([^\n]+)$", re.MULTILINE)
 _EVENT_TURN_COMPLETED = "turn.completed"
 _EVENT_TURN_FAILED = "turn.failed"
 _EVENT_ERROR = "error"

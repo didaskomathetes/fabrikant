@@ -726,7 +726,8 @@ class _BranchUpdate:
 
     def _host_error(self, e: Exception, backoff: _HostErrorBackoff) -> dict | None:
         """Retry after a host error inside the update wait; ``transient`` once the deadline passed."""
-        assert self._deadline is not None
+        if self._deadline is None:
+            raise RuntimeError("PR update wait host error without a deadline")
         return _host_error_failure(e, self.pr_number, self.checks_timeout_s, self._deadline, backoff, self._ctx)
 
     def _ensure_own_head(self, pr: PullRequest) -> None:

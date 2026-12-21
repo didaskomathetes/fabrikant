@@ -242,7 +242,7 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "XDG_DATA_HOME": "/home/agent/.local/share",
     "XDG_CACHE_HOME": "/home/agent/.cache",
     "XDG_STATE_HOME": "/home/agent/.local/state",
-    "TMPDIR": "/tmp",  # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
+    "TMPDIR": "/tmp",  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
     # uv cache onto the large /work tmpfs, next to (not inside) the clone: HOME is too small for
     # the wheels of a `uv sync`, and inside the clone it ended up in the result diff.
     "UV_CACHE_DIR": f"{WORK_DIR}/.uv-cache",
@@ -765,7 +765,7 @@ def prepare_exchange(
         _bundle_exchange(workdir, tmpdir, ref, extra_refs, grafted)
         out = tmpdir / "out"
         out.mkdir()
-        out.chmod(0o777)  # FABRIKANT_SANDBOX_USER may be ≠ host user; parent directory is 0700
+        out.chmod(0o777)  # NOSONAR # parent tmpdir is 0700; container user may differ from the host user
     except Exception:
         discard_exchange(Exchange(tmpdir, "", ref), workdir)
         raise
@@ -1029,14 +1029,14 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108 # tmpfs in the agent container, not the host /tmp
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # NOSONAR # nosec B108 # container-private tmpfs, not the host /tmp
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
-        f"{SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={SMALL_TMPFS_SIZE}",
+        f"{SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={SMALL_TMPFS_SIZE}",  # NOSONAR # container-private tmpfs in its own mount namespace
         # Working clone: exec (the agent's build/test tools), size limited.
         "--tmpfs",
-        f"{WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",
+        f"{WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",  # NOSONAR # container-private tmpfs in its own mount namespace
         "-u",
         cfg.effective_user,
         *mounts,
@@ -1122,10 +1122,12 @@ def default_branch_refs(workdir: str) -> tuple[str, ...]:
     usual diff base of lint/test scripts (`--base origin/main`). Empty when there is none."""
     head = _run_git(workdir, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD").stdout.decode().strip()
     candidates = (head, f"{_REMOTE_REFS}origin/main", f"{_REMOTE_REFS}origin/master")
+    refs: list[str] = []
     for ref in filter(None, candidates):
         if _run_git(workdir, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0:
-            return (ref,)
-    return ()
+            refs.append(ref)
+            break
+    return tuple(refs)
 
 
 def run_shell(
