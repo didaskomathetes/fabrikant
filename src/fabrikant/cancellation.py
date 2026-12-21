@@ -40,6 +40,15 @@ def _cancel_state(record: dict | None) -> _CancelState:
     return "open"
 
 
+def _settled_cancel_result(state: _CancelState) -> bool | None:
+    """Map a settled cancel state to the answer of :func:`ensure_cancel_requested`, else ``None``."""
+    if state == "terminal":
+        return False
+    if state == "requested":
+        return True
+    return None
+
+
 class RunCanceled(Exception):
     """The run was cancelled by a human; the orchestrator books it as ``canceled``.
 
@@ -189,6 +198,22 @@ def _load_record(project: str, run_id: str) -> dict | None:
         return None
 
 
+def _wait_for_cancel_record(
+    project: str,
+    run_id: str,
+    *,
+    finished: threading.Event | None,
+    end: float,
+) -> bool | None:
+    """Wait one retry interval and re-check the record; ``None`` means keep retrying."""
+    if finished is None or finished.is_set() or time.monotonic() >= end:
+        return False
+    finished.wait(min(CANCEL_RECORD_POLL_S, max(0.0, end - time.monotonic())))
+    if finished.is_set():
+        return False
+    return _settled_cancel_result(_cancel_state(_load_record(project, run_id)))
+
+
 def ensure_cancel_requested(
     project: str,
     run_id: str,
@@ -202,27 +227,18 @@ def ensure_cancel_requested(
     Returns ``False`` for a terminal run, an unknown run without an active entry, or when
     ``deadline`` passes before the record appears. ``finished`` is the event that finishes when
     the local run ends; it is waited on between retries."""
-    state = _cancel_state(_load_record(project, run_id))
-    if state == "terminal":
-        return False
-    if state == "requested":
-        return True
+    settled = _settled_cancel_result(_cancel_state(_load_record(project, run_id)))
+    if settled is not None:
+        return settled
     end = time.monotonic() + max(0.0, CANCEL_RECORD_WAIT_S) if deadline is None else deadline
     while True:
         try:
             request_cancel(project, run_id, actor="launcher")
             return True
         except (RunStoreError, ValueError):
-            if finished is None or finished.is_set() or time.monotonic() >= end:
-                return False
-            finished.wait(min(CANCEL_RECORD_POLL_S, max(0.0, end - time.monotonic())))
-            if finished.is_set():
-                return False
-            state = _cancel_state(_load_record(project, run_id))
-            if state == "terminal":
-                return False
-            if state == "requested":
-                return True
+            settled = _wait_for_cancel_record(project, run_id, finished=finished, end=end)
+            if settled is not None:
+                return settled
 
 
 def request_cancel(project: str, run_id: str, *, actor: str | None = None, note: str | None = None) -> dict:

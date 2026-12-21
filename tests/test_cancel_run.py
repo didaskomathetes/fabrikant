@@ -413,6 +413,73 @@ def test_cancel_state_classifies_record(record, expected):
     assert cancellation._cancel_state(record) == expected
 
 
+def test_ensure_cancel_requested_returns_settled_state_without_writing(monkeypatch):
+    written: list[object] = []
+    monkeypatch.setattr(cancellation, "request_cancel", lambda *a, **k: written.append((a, k)))
+    monkeypatch.setattr(cancellation, "_load_record", lambda project, run_id: {"status": "pass"})
+    assert cancellation.ensure_cancel_requested("p", "r1") is False
+    monkeypatch.setattr(
+        cancellation,
+        "_load_record",
+        lambda project, run_id: {"status": "running", "cancel_requested_at": "2026-12-17T00:00:00Z"},
+    )
+    assert cancellation.ensure_cancel_requested("p", "r1") is True
+    assert written == []
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        ({"status": "pass"}, False),
+        ({"status": "running", "cancel_requested_at": "2026-12-17T00:00:00Z"}, True),
+    ],
+)
+def test_ensure_cancel_requested_rechecks_record_after_wait(monkeypatch, record, expected):
+    records = iter([None, record])
+    calls: list[object] = []
+    monkeypatch.setattr(cancellation, "CANCEL_RECORD_POLL_S", 0.0)
+    monkeypatch.setattr(cancellation, "_load_record", lambda project, run_id: next(records))
+
+    def _raise(*a, **k):
+        calls.append((a, k))
+        raise RunStoreError("record not written yet")
+
+    monkeypatch.setattr(cancellation, "request_cancel", _raise)
+    assert cancellation.ensure_cancel_requested("p", "r1", finished=threading.Event()) is expected
+    assert len(calls) == 1
+
+
+def test_ensure_cancel_requested_stops_at_deadline(monkeypatch):
+    calls: list[object] = []
+    monkeypatch.setattr(cancellation, "_load_record", lambda project, run_id: None)
+
+    def _raise(*a, **k):
+        calls.append((a, k))
+        raise RunStoreError("record not written yet")
+
+    monkeypatch.setattr(cancellation, "request_cancel", _raise)
+    deadline = time.monotonic() - 1
+    assert cancellation.ensure_cancel_requested("p", "r1", finished=threading.Event(), deadline=deadline) is False
+    assert len(calls) == 1
+
+
+def test_ensure_cancel_requested_stops_when_finished_while_waiting(monkeypatch):
+    class _FinishingEvent(threading.Event):
+        def wait(self, timeout=None):
+            self.set()
+            return True
+
+    monkeypatch.setattr(cancellation, "_load_record", lambda project, run_id: None)
+    monkeypatch.setattr(
+        cancellation,
+        "request_cancel",
+        lambda *a, **k: (_ for _ in ()).throw(RunStoreError("record not written yet")),
+    )
+    event = _FinishingEvent()
+    assert cancellation.ensure_cancel_requested("p", "r1", finished=event) is False
+    assert event.is_set()
+
+
 def test_cancel_token_stop_and_store_error(monkeypatch):
     token = cancellation.CancelToken("p", "r1")
     token.stop()
