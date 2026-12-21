@@ -27,6 +27,8 @@ from kubernetes import client, config, watch
 from kubernetes.client.exceptions import ApiException
 from kubernetes.stream import stream
 from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CHANNEL
+from urllib3.exceptions import MaxRetryError, NewConnectionError
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 from websocket import ABNF, WebSocketConnectionClosedException
 
 from ..i18n import t
@@ -37,6 +39,8 @@ _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the statu
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
+DIAGNOSE_CONNECT_TIMEOUT_S = 5.0  # server start: fail before the startup probe gives up
+DIAGNOSE_READ_TIMEOUT_S = 5.0
 DIAGNOSTICS_TIMEOUT_S = 5  # best-effort status read during a failure's teardown, which it must not delay
 SOCKET_TIMEOUT_S = 60  # one blocking websocket operation (connect, send, the rest of a started frame)
 TRANSFER_TIMEOUT_S = 15 * 60  # an upload or a copy-out as a whole (up to sandbox.MAX_BUNDLE_BYTES)
@@ -81,6 +85,27 @@ class ClusterNotFound(ClusterError):
     """The requested cluster object does not exist; it was deleted or never created."""
 
 
+def is_unreachable(error: BaseException) -> bool:
+    """Whether ``error`` means the API server could not be reached (connection, timeout, unavailable status).
+
+    The transport errors of ``urllib3`` and the client library are chained and wrapped differently per
+    failure (``MaxRetryError.reason``, ``__cause__``), so the whole chain is inspected."""
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    kinds = (TimeoutError, ConnectionError, Urllib3TimeoutError, MaxRetryError, NewConnectionError, ClusterUnavailable)
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, kinds):
+            return True
+        for nxt in (current.__cause__, current.__context__, getattr(current, "reason", None)):
+            if isinstance(nxt, BaseException):
+                pending.append(nxt)
+    return False
+
+
 def _api_error(operation: str, e: ApiException) -> ClusterError:
     if e.status in UNAVAILABLE_STATUSES:
         kind: type[ClusterError] = ClusterUnavailable
@@ -108,7 +133,19 @@ def cluster_client(settings: K8sSettings, temp_dir: str) -> Cluster:
             context=settings.context or None, client_configuration=conf, persist_config=False, temp_file_path=temp_dir
         )
     api_client = client.ApiClient(conf)
-    return Cluster(client.CoreV1Api(api_client), settings.namespace, client.BatchV1Api(api_client))
+    return Cluster(
+        client.CoreV1Api(api_client),
+        settings.namespace,
+        client.BatchV1Api(api_client),
+        endpoint=str(getattr(conf, "host", "") or ""),
+    )
+
+
+def _api_endpoint(api: Any) -> str:
+    """The API server URL configured on a raw ``CoreV1Api`` (empty when a fake has none)."""
+    api_client = getattr(api, "api_client", None)
+    conf = getattr(api_client, "configuration", None)
+    return str(getattr(conf, "host", "") or "")
 
 
 @dataclass(frozen=True)
@@ -375,10 +412,13 @@ class Cluster:
     Every API call goes through :meth:`_mapped`, the one place an ``ApiException`` becomes a
     :class:`ClusterError` (:class:`ClusterUnavailable` for :data:`UNAVAILABLE_STATUSES`)."""
 
-    def __init__(self, api: client.CoreV1Api, namespace: str, batch: client.BatchV1Api | None = None) -> None:
+    def __init__(
+        self, api: client.CoreV1Api, namespace: str, batch: client.BatchV1Api | None = None, endpoint: str = ""
+    ) -> None:
         self._api = api
         self._batch_api = batch
         self.namespace = namespace
+        self.endpoint = endpoint or _api_endpoint(api)
 
     @property
     def api(self) -> client.CoreV1Api:
@@ -442,12 +482,13 @@ class Cluster:
         return dict(cm.data or {})
 
     def can_list_pods(self) -> None:
-        """Cheap reachability and permission check for ``diagnose()``.
+        """Cheap reachability and permission check for ``diagnose()``, with startup connect/read timeouts.
 
         Raises:
             ClusterError: the API refused or failed the request."""
+        timeout = (DIAGNOSE_CONNECT_TIMEOUT_S, DIAGNOSE_READ_TIMEOUT_S)
         with self._mapped("list pods"):
-            self._api.list_namespaced_pod(self.namespace, limit=1, _request_timeout=API_TIMEOUT_S)
+            self._api.list_namespaced_pod(self.namespace, limit=1, _request_timeout=timeout)
 
     @property
     def batch(self) -> client.BatchV1Api:
