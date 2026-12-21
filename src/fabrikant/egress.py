@@ -120,12 +120,12 @@ READY_POLL_INTERVAL = 0.25  # s
 
 # Real Tinyproxy log format (1.11): the source IP is in the "Connect" line, the domain in the
 # "refused" line; both are linked via the file descriptor of the "Request" line.
-_CONNECT_RE = re.compile(r"^CONNECT\s+([^\n]*\S) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
-_REQUEST_RE = re.compile(r"^CONNECT\s+[^\n]*\S \[\d+\]: Request \(file descriptor (\d+)\):")
+_CONNECT_RE = re.compile(r"^CONNECT\s+(\S+ \S+ \S+) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
+_REQUEST_RE = re.compile(r"^CONNECT\s+\S+ \S+ \S+ \[\d+\]: Request \(file descriptor (\d+)\):")
 # A proxied request line: `... Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1`
 # or `... GET http://169.254.169.254/ HTTP/1.1` — the source of the per-host request counts.
 _REQUEST_TARGET_RE = re.compile(r": Request \(file descriptor \d+\): [A-Z]+ (\S+)")
-_REFUSED_RE = re.compile(r'^NOTICE\s+([^\n]*\S) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
+_REFUSED_RE = re.compile(r'^NOTICE\s+(\S+ \S+ \S+) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
