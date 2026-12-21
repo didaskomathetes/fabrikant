@@ -259,3 +259,30 @@ def test_drop_step_artifacts_store_error_is_logged(monkeypatch):
     logs: list[str] = []
     _drop_step_artifacts("proj", "run-1", logs.append)
     assert any("boom" in line for line in logs)
+
+
+def test_agent_loop_saves_and_recovers_checkpoint_by_pr_head_branch(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    """A loop that pushes inside its agent step (reply-pr) checkpoints like a pushing loop, and a fresh run for
+    the same PR head branch recovers its work."""
+    steps = """\
+- {name: w, type: shell, cmd: 'echo dirty > dirty.txt'}
+- {name: f, type: shell, cmd: 'exit 1', failure_kind: outcome}
+- {name: reply, type: agent, prompt: x}
+"""
+    name = _setup(projects_dir, tmp_path, monkeypatch, steps, name="ckpt-agent")
+    branch = "fabrikant/k8s/573"
+    first = run_loop(name, "s", initial_vars={"pr_head_branch": branch})
+    assert first["status"] == "fail"
+    stored = get_run(first["id"], name) or {}
+    assert stored["checkpoint_store"] == store.name.value
+    assert stored["checkpoint_sha"] and store.exists(name, first["id"], _KIND)
+
+    second = run_loop(name, "s", initial_vars={"pr_head_branch": branch})
+    assert "wiederhergestellt" in _log(runs_dir, name, second)
+    assert not store.exists(name, first["id"], _KIND)
+    assert store.exists(name, second["id"], _KIND)
+
+    third = run_loop(name, "s", initial_vars={"pr_head_branch": "fabrikant/k8s/other"})
+    assert "wiederhergestellt" not in _log(runs_dir, name, third)

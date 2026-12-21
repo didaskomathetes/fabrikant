@@ -996,3 +996,38 @@ def test_init_record_seeds_the_start_vars(runs_dir, tmp_path):
     )
 
     assert rec["vars"] == {"issue_number": "42"}  # decision_* and checkpoint* stay engine-only
+
+
+def test_target_key_and_find_checkpoint_match_pr_head_branch(runs_dir):
+    """Loops whose work lives on a PR branch (reply-pr) key recovery on pr_head_branch, not issue_number."""
+    _record(RUN_OLD, checkpoint_store="directory", checkpoint_sha="a" * 40)
+    STORE.create(
+        PROJECT,
+        RUN_NEW,
+        {
+            "id": RUN_NEW,
+            "loop": LOOP,
+            "status": "fail",
+            "started": "2026-12-03T11:00:00+00:00",
+            "vars": {"pr_head_branch": "fabrikant/k8s/573"},
+            "checkpoint_store": "database",
+            "checkpoint_sha": "b" * 40,
+        },
+    )
+
+    key = checkpoint.target_key({"pr_head_branch": "fabrikant/k8s/573"})
+    assert key is not None
+    assert key == checkpoint.TargetKey("pr_head_branch", "fabrikant/k8s/573")
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, key) == checkpoint.Checkpoint(RUN_NEW, "database", "b" * 40)
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, "fabrikant/k8s/573") == checkpoint.Checkpoint(
+        RUN_NEW, "database", "b" * 40
+    )
+    # The key name matters: an issue number equal to that branch must not match the PR-branch run.
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, checkpoint.TargetKey("issue_number", "fabrikant/k8s/573")) is None
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, "fabrikant/k8s/573", "issue_number") is None
+    # Empty / missing keys never resume; issue_number still wins when both are present.
+    assert checkpoint.target_key({}) is None
+    assert checkpoint.target_key({"issue_number": "42", "pr_head_branch": "b"}) == checkpoint.TargetKey(
+        "issue_number", "42"
+    )
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, "") is None

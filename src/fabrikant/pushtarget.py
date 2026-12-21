@@ -87,6 +87,12 @@ def pushing_steps(loop: Mapping[str, object]) -> list[tuple[str, str]]:
     return out
 
 
+def produces_changes(loop: Mapping[str, object]) -> bool:
+    """Whether runs of ``loop`` can produce work of their own (a pushing step, or an ``agent`` step whose push
+    happens inside the step via the sandbox/host git credentials). A read-only loop (review, scan) has neither."""
+    return bool(pushing_steps(loop)) or any(step.get("type") == "agent" for _name, step in _steps(loop))
+
+
 def _detached_pushes(loop: Mapping[str, object]) -> list[tuple[str, str]]:
     """``(pushing step, detach step)`` for every pushing step after a ``git`` ``detach: true`` checkout with no
     checkout of a branch in between: it would push the detached HEAD, which has no branch."""

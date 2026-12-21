@@ -40,9 +40,10 @@ def _eng() -> Any:
 
 
 def _produces_changes(spec: dict, loop_name: str) -> bool:
-    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
-    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
-    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step or
+    an agent step that pushes itself (:func:`fabrikant.pushtarget.produces_changes`). A read-only loop (review,
+    scan) has no work of its own to lose."""
+    return pushtarget.produces_changes((spec.get("loops") or {}).get(loop_name) or {})
 
 
 def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
@@ -58,10 +59,12 @@ def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> 
     baselines."""
     if not rn.checkpoints or rn.record.get("replay_of"):
         return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
-    issue = str((initial_vars or {}).get("issue_number") or "")
-    if not issue or rn.base is None:
+    key = checkpoint.target_key(initial_vars or {})
+    if key is None or rn.base is None:
         return None
-    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    restore = checkpoint.restore_previous(
+        rn.project, loop_name, key.value, rn.base, PushPolicy.from_spec(rn.spec), key_var=key.name
+    )
     source = restore.source
     if restore.recovery is not None and source is not None:
         rn.checkpoint_source = source

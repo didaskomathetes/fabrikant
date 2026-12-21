@@ -4,8 +4,9 @@ A run's worktree state exists in one durable place — nowhere — until the pus
 run, and the first git push happens in `ship`, after the whole implementation phase. A run that fails at the test
 gate (or a pod that dies) loses the phase, and a retry starts from main.
 
-Only loops that produce changes take part — a loop with a pushing step (:func:`fabrikant.pushtarget.pushing_steps`);
-the engine decides that. A read-only loop (review, scan) neither writes nor recovers checkpoints.
+Only loops that produce changes take part — a loop with a pushing step or an agent step that pushes itself
+(:func:`fabrikant.pushtarget.produces_changes`); the engine decides that. A read-only loop (review, scan) neither
+writes nor recovers checkpoints.
 
 **Write side** (:func:`save`) — after every step and at a failed run's end the engine stores a *snapshot*: HEAD, or
 for a dirty worktree a commit of the uncommitted changes on HEAD (:data:`SNAPSHOT_MESSAGE`), built in a temporary
@@ -14,8 +15,9 @@ the run's own commits (those origin lacks) under ``refs/fabrikant/runs/<run_id>`
 run-artifact store (:mod:`fabrikant.runartifacts`: ``directory`` or ``database``). The engine records the store and
 the snapshot's sha on the run record (:data:`STORE_FIELD`, :data:`SHA_FIELD`).
 
-**Read side** (:func:`restore_previous`): a fresh run for the same project/loop/issue looks up the last failed (or
-killed) run that recorded a checkpoint — newer than any finished run of that issue — and recovers it:
+**Read side** (:func:`restore_previous`): a fresh run for the same project/loop/target (an issue number, or a PR head
+branch for loops whose work is on a pull request branch) looks up the last failed (or killed) run that recorded a
+checkpoint — newer than any finished run of that target — and recovers it:
 
 - only from the store its record names, and only the sha its record names (a bundle whose tip differs is refused);
 - prerequisite: the checkpoint and the current base share history (mismatch → discard);
@@ -37,7 +39,7 @@ import contextlib
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -65,6 +67,9 @@ SHA_FIELD = "checkpoint_sha"
 #: Upper bound for the diffs a secret scan reads (a checkpoint beyond it is withheld: the scan must see every added
 #: line).
 SCAN_MAX_DIFF_BYTES = 50 * 1024 * 1024
+#: Run variables that identify a checkpoint target, in priority order: an issue number for issue loops, a PR head
+#: branch for reply loops whose work is on the pull request branch.
+CHECKPOINT_KEY_VARS = ("issue_number", "pr_head_branch", "pr_head_ref")
 #: Context keys the engine sets from a recovered checkpoint only (:meth:`Recovery.ctx_vars`): never from start
 #: variables (a manual/API/MCP run must not pick the start commit), never persisted into the run record (a stale value
 #: must not override a later git step's start point on resume).
@@ -211,6 +216,24 @@ class Checkpoint:
 
 
 @dataclass(frozen=True)
+class TargetKey:
+    """The start variable that identifies a checkpoint target: its name and non-empty value."""
+
+    name: str
+    value: str
+
+
+def target_key(variables: Mapping[str, object]) -> TargetKey | None:
+    """The checkpoint target key of a run's start ``variables`` (:data:`CHECKPOINT_KEY_VARS`, first non-empty);
+    ``None`` when none is set (no resume)."""
+    for name in CHECKPOINT_KEY_VARS:
+        value = str(variables.get(name) or "").strip()
+        if value:
+            return TargetKey(name, value)
+    return None
+
+
+@dataclass(frozen=True)
 class Recovery:
     """A recovered checkpoint.
 
@@ -267,23 +290,35 @@ def consume(ctx: dict) -> dict[str, str]:
     return {k: v for k, v in taken.items() if v}
 
 
-def find_checkpoint(project: str, loop: str, issue_number: str) -> Checkpoint | None:
-    """The newest failed (or killed) run of the same project/loop/issue that recorded a checkpoint; ``None``.
+def _matches_key(rec: Mapping[str, object], key: TargetKey) -> bool:
+    """Whether run record ``rec`` carries ``key`` in its start variables."""
+    variables = rec.get("vars")
+    return isinstance(variables, Mapping) and str(variables.get(key.name) or "") == key.value
 
-    Newer first (run ids are timestamps). The search stops at a run of the issue that finished without failing
-    (``pass``, ``rejected``): a checkpoint older than it is stale — its work shipped, or a human turned it down. A run
-    without the issue number never matches: a checkpoint of another issue must not resume into this one. A
-    ``running`` record matches only when its liveness lease is gone (the run died; the reaper has not ended it yet) —
-    a run that is still alive keeps its own worktree."""
+
+def find_checkpoint(project: str, loop: str, key: str | TargetKey, key_var: str | None = None) -> Checkpoint | None:
+    """The newest failed (or killed) run of the same project/loop/target that recorded a checkpoint; ``None``.
+
+    ``key`` is a :class:`TargetKey` or a plain lookup value matching ``key_var`` (when given) or any key variable
+    (:data:`CHECKPOINT_KEY_VARS`). Newer first (run ids are timestamps). The search stops at a run of the target that
+    finished without failing (``pass``, ``rejected``): a checkpoint older than it is stale — its work shipped, or a
+    human turned it down. A run without the key never matches: a checkpoint of another target must not resume into
+    this one. A ``running`` record matches only when its liveness lease is gone (the run died; the reaper has not
+    ended it yet) — a run that is still alive keeps its own worktree."""
     from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, RunStatus
     from .runs import list_runs
 
-    if not issue_number:
+    if isinstance(key, TargetKey):
+        keys = [key]
+    else:
+        names = (key_var,) if key_var else CHECKPOINT_KEY_VARS
+        keys = [TargetKey(name, key) for name in names if key]
+    if not keys or any(not k.value for k in keys):
         return None
     # Every run of the project (limit=None): a failed run behind list_runs' default page of the newest runs must
     # still be found.
     for rec in list_runs(project, limit=None):  # newest first
-        if rec.get("loop") != loop or str((rec.get("vars") or {}).get("issue_number") or "") != issue_number:
+        if rec.get("loop") != loop or not any(_matches_key(rec, k) for k in keys):
             continue
         status = str(rec.get("status") or "")
         if status in TERMINAL_RUN_STATUSES and status not in FAILED_RUN_STATUSES:
@@ -485,14 +520,20 @@ def _scan(worktree: Path, base: str, tip: str, commits: Sequence[str]) -> ScanFi
 
 
 def restore_previous(
-    project: str, loop: str, issue_number: str, worktree: Path, policy: PushPolicy | None = None
+    project: str,
+    loop: str,
+    key: str | TargetKey,
+    worktree: Path,
+    policy: PushPolicy | None = None,
+    *,
+    key_var: str | None = None,
 ) -> Restore:
-    """Locate + recover the last failed (or killed) run's checkpoint for this issue.
+    """Locate + recover the last failed (or killed) run's checkpoint for this target key.
 
     The engine's entry point: best effort, never raises — a problem discards the checkpoint (the result says why)
     and the run starts from scratch."""
     try:
-        found = find_checkpoint(project, loop, issue_number)
+        found = find_checkpoint(project, loop, key, key_var)
     except Exception:  # noqa: BLE001 - best effort: a store error must not fail the run
         return Restore()
     if found is None:
