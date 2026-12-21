@@ -114,7 +114,9 @@ to recheck the pinned inputs without publishing an image.
     --set sandbox.kubernetes.gateImage="$registry/fabrikant:dev" \
     --set service.type=NodePort --set service.nodePort=30821
   # The tests reach the server on a node port mapped to the host (not through kubectl port-forward, which a
-  # server Pod restart cuts); k3d maps it through its load balancer:
+  # server Pod restart cuts). Map it when creating the cluster (k3d cluster create ... -p
+  # "127.0.0.1:30821:30821@loadbalancer"), or add it to an existing one. `cluster edit` is experimental in k3d and
+  # untested here; check with curl http://127.0.0.1:30821/api/health before running the tests:
   k3d cluster edit fabrikant --port-add "127.0.0.1:30821:30821@loadbalancer"
   FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
     FABRIKANT_TEST_K8S_IMAGE="$registry/fabrikant-sandbox-stub:dev" \

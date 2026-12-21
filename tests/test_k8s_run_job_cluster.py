@@ -21,7 +21,6 @@ import os
 import subprocess
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -303,12 +302,17 @@ def _clear_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(K8S_IMAGE_ENV, "fabrikant-sandbox-stub:ci")
 
 
+def _app_url() -> str:
+    """The configured server base URL (``APP_URL_ENV``) without a trailing slash; empty when unset."""
+    return os.environ.get(APP_URL_ENV, "").strip().rstrip("/")
+
+
 def _app_target() -> tuple[str, str, str, str]:
     """The configured server target (namespace, release, token, fullname), or skip/fail when unconfigured."""
     namespace = os.environ.get(APP_NAMESPACE_ENV, "").strip()
     release = os.environ.get(APP_RELEASE_ENV, "").strip()
     token = os.environ.get(APP_TOKEN_ENV, "").strip()
-    url = os.environ.get(APP_URL_ENV, "").strip()
+    url = _app_url()
     required = os.environ.get(K8S_REQUIRED_ENV)
     missing = [
         name
@@ -540,7 +544,9 @@ def _server_base() -> str:
 
     Waits up to ``HEALTH_DEADLINE_SECONDS``: right after a server Pod was replaced, its Service
     endpoint can lag the Pod's Ready condition by a moment."""
-    base = os.environ[APP_URL_ENV].strip().rstrip("/")
+    base = _app_url()
+    if not base:
+        pytest.fail(f"Kubernetes run Job scenario is not configured: {APP_URL_ENV}")
     last = ""
     deadline = time.monotonic() + HEALTH_DEADLINE_SECONDS
     while time.monotonic() < deadline:
@@ -804,6 +810,54 @@ def test_http_retry_budget_exhausted_propagates_incomplete_read(monkeypatch: pyt
     assert exc_info.value is failure
     assert attempts == HTTP_RETRY_ATTEMPTS
     assert sleeps == [HTTP_RETRY_BACKOFF_SECONDS] * (HTTP_RETRY_ATTEMPTS - 1)
+
+
+def test_server_base_waits_until_health_answers(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(APP_URL_ENV, " http://server.test/ ")
+    answers: list[Exception | _StubHttpResponse] = [
+        urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+        _StubHttpResponse({"ok": True}),
+    ]
+    urls: list[str] = []
+
+    def fake_urlopen(url: str, timeout: int = 0) -> _StubHttpResponse:
+        urls.append(url)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    assert _server_base() == "http://server.test"
+    assert urls == ["http://server.test/api/health"] * 2
+
+
+def test_server_base_fails_with_the_last_error_after_the_deadline(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(APP_URL_ENV, "http://server.test")
+    now = 0.0
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def fake_urlopen(url: str, timeout: int = 0) -> _StubHttpResponse:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    with pytest.raises(pytest.fail.Exception, match=r"did not answer /api/health within .*Connection refused"):
+        _server_base()
+    assert now >= HEALTH_DEADLINE_SECONDS
+
+
+def test_server_base_fails_when_the_url_is_not_configured(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(APP_URL_ENV, raising=False)
+    with pytest.raises(pytest.fail.Exception, match=APP_URL_ENV):
+        _server_base()
 
 
 def _run_object_names(namespace: str, run_id: str, kind: str) -> list[str] | None:

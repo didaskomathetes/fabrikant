@@ -94,7 +94,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `containerPort` | integer | `8321` | type `"integer"`; min `1024`; max `65535` | Port the server listens on inside the pod (FABRIKANT_PORT). |
 | `service.type` | string | `"ClusterIP"` | — | Kubernetes Service type. |
 | `service.port` | integer | `8321` | — | Port of the Service. |
-| `service.nodePort` | null | `null` | type `["integer", "null"]`; min `30000`; max `32767` | Fixed node port (30000-32767) with `type: NodePort` or `LoadBalancer`. Empty: Kubernetes picks one. The kind test cluster (scripts/kind-cluster.sh) maps a fixed node port to the host, so the tests need it pinned. |
+| `service.nodePort` | null | `null` | type `["integer", "null"]`; min `30000`; max `32767` | Fixed node port with `type: NodePort` or `LoadBalancer` (ignored for other types). Empty: Kubernetes picks one. The schema allows Kubernetes' default node port range 30000-32767. The kind test cluster (scripts/kind-cluster.sh) maps a fixed node port to the host, so the tests need it pinned. |
 | `service.annotations` | object | `{}` | — | Annotations of the Service. |
 | `ingress.enabled` | boolean | `false` | — | Create an Ingress. |
 | `ingress.className` | string | `""` | — | Empty: the cluster's default ingress class. |

@@ -37,6 +37,7 @@ RELEASE="steps"
 # The server Service's node port, mapped to the same port on the host's loopback by the cluster config: the tests
 # reach the server there instead of through `kubectl port-forward`, which dies whenever the server Pod is replaced.
 APP_NODE_PORT=30821
+APP_HEALTH_SECONDS=60
 
 restricted_namespace() {
   kubectl --context "$1" create namespace "$2" >/dev/null
@@ -144,6 +145,21 @@ spec:
 EOF
 }
 
+# Fail loudly when the server does not answer on the host: a cluster created before the port mapping existed
+# (or another process on the port) would otherwise print a URL that refuses every connection.
+wait_app_url() {
+  local url="$1" waited=0
+  until curl -sf -o /dev/null "${url}/api/health"; do
+    if (( waited >= APP_HEALTH_SECONDS )); then
+      echo "the server does not answer on ${url}/api/health after ${APP_HEALTH_SECONDS}s; was the cluster created" \
+        "by this script's create (port mapping ${APP_NODE_PORT})?" >&2
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 app() {
   local cluster="$1" namespace="$2" release="$3" step_ns="$4" image="$5" sandbox_image="$6" installation="${7:-test}" token="${8:-e2e-token}"
   local ctx="kind-${cluster}"
@@ -165,6 +181,7 @@ app() {
     --set sandbox.kubernetes.gateImage="$image" >&2
   helm --kube-context "$ctx" upgrade "$RELEASE" "$CHART" --namespace "$step_ns" --reuse-values \
     --set "executor.serviceAccounts[0].name=$run_sa" --set "executor.serviceAccounts[0].namespace=$namespace" >&2
+  wait_app_url "http://127.0.0.1:${APP_NODE_PORT}"
   echo "FABRIKANT_TEST_K8S_APP_NAMESPACE=$namespace"
   echo "FABRIKANT_TEST_K8S_APP_RELEASE=$release"
   echo "FABRIKANT_TEST_K8S_APP_TOKEN=$token"
