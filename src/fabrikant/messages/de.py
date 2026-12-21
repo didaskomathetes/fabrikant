@@ -1085,7 +1085,7 @@ MESSAGES: dict[str, str] = {
     "pushpolicy.missing_permission": "Push abgelehnt: fehlende Berechtigung '{permission}' für {path}",
     "pushpolicy.decision_without_decide_path": "Push von {branch} als Push-Identität abgelehnt: der Patch berührt keinen decide-Pfad (die Push-Identität wird nur genutzt, wo die Policy eine Entscheidung verlangt)",
     "pushpolicy.squash_without_base": "Push von {branch}: die ausstehenden Commits haben keine Basis auf dem Remote zum Zusammenfassen — nichts gepusht",
-    "pushpolicy.squash_not_fast_forward": "Push von {branch}: der Remote-Branch ist kein Vorfahr des lokalen, die ausstehenden Commits lassen sich nicht zusammenfassen — nichts gepusht",
+    "pushpolicy.squash_not_fast_forward": "Push von {branch}: der Remote-Head {base} ist kein Vorfahr des lokalen Heads {head} (merge-base {merge_base}), die ausstehenden Commits lassen sich nicht zusammenfassen — nichts gepusht",
     "pushpolicy.needs_squash": "Push von {branch} abgelehnt: die History berührt geschützte Pfade, die der Netto-Patch nicht berührt ({paths}); Commits zusammenfassen — nichts gepusht",
     "runartifacts.invalid_ids": "Run-Artefakte: ungültiges Projekt, ungültige Run-ID oder Art ({project!r}, {run_id!r}, {kind!r})",
     "runartifacts.agent_state_invalid": "ungültiger Agent-Zustand: {error}",

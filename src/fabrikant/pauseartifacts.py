@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import checkpoint
 from .failures import GitError
-from .gitops import ORIGIN, repo_lock, run_worktree_path
+from .gitops import ORIGIN, repo_lock, run_worktree_path, sync_tracking_ref
 from .i18n import t
 from .observability import Level
 from .pushpolicy import git
@@ -116,6 +116,7 @@ def _git_state(root: Path, run_id: str) -> tuple[dict[str, str], bytes]:
         branch = ""
     if branch == "HEAD":
         branch = ""
+    head = _saved_head(root, branch, head)  # a same-tree re-commit of the published head yields to it (#850)
     meta = {"head": head, "branch": branch}
     own = ""
     with contextlib.suppress(*GIT_ERRORS):
@@ -292,6 +293,50 @@ def _reattach_branch(
                 emit(t("pauseartifacts.branch_reattach_failed", branch=branch, error=e), Level.WARNING)
 
 
+def _published_head(root: Path, branch: str) -> str:
+    """The commit origin carries on ``branch``, best effort (``""``: the branch is not published or unknown here).
+
+    The tracking ref is synced first (issue #850): a pause can outlive the last fetch and another run may push
+    the branch meanwhile (ADR 0106), so a stale or missing ref must not hide the published head. A failed sync
+    (no network, no credential) leaves the tracking ref as it is."""
+    if not branch:
+        return ""
+    try:
+        with repo_lock(root):  # the sync fetches: not parallel to another fetch/worktree op (issue #460)
+            sync_tracking_ref(root, branch)
+    except GIT_ERRORS:
+        pass
+    try:
+        return git(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{ORIGIN}/{branch}^{{commit}}").strip()
+    except GIT_ERRORS:
+        return ""
+
+
+def _saved_head(root: Path, branch: str, head: str) -> str:
+    """The commit the pause artifact saves as the run's head (issue #850).
+
+    ``head`` stands — except when origin already carries ``branch`` and ``head`` is a re-commit of the change
+    that published head carries (same tree, different SHA, no descent): saving it makes the resume re-attach the
+    branch to a commit the remote branch does not descend from, and every later squash push refuses on its
+    ancestor check. The published head is saved instead, so the resume re-attaches the branch there and the next
+    push's ancestor check holds. Any other divergence keeps ``head`` — a real divergence is for the push to
+    refuse (with its diagnostics), not for the pause to rewrite it."""
+    remote = _published_head(root, branch)
+    if not remote or remote == head:
+        return head
+    try:
+        git(root, "merge-base", "--is-ancestor", remote, head)
+        return head  # the saved history descends from the published head: the push's ancestor check holds
+    except GIT_ERRORS:
+        pass
+    try:
+        tree = git(root, "rev-parse", f"{head}^{{tree}}").strip()
+        remote_tree = git(root, "rev-parse", f"{remote}^{{tree}}").strip()
+    except GIT_ERRORS:
+        return head
+    return remote if tree == remote_tree else head
+
+
 def restore_workspace(
     project: str,
     run_id: str,
@@ -304,7 +349,8 @@ def restore_workspace(
     """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data.
 
     ``emit`` receives a warning at ``Level.WARNING`` when re-attaching the saved branch fails (the restore then
-    stays detached)."""
+    stays detached). The branch is re-attached at the saved commit (ADR 0106); a pause saves the published head
+    over a same-tree re-commit of it, so the resumed branch does not diverge from origin (#850)."""
     try:
         raw = store.get(project, run_id, ArtifactKind.WORKSPACE_BUNDLE)
     except ArtifactNotFound:
