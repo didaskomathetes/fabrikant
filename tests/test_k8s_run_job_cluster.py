@@ -196,6 +196,10 @@ def _project_script(name: str = PROJECT, *, hold_seconds: int = 0) -> str:
     return _project_setup_script(name, spec)
 
 
+# Gate scenarios. The CI e2e runs the server in-cluster as a CI-harness simplification; ADR 0075's
+# acceptance criterion (server outside the cluster) is tracked for the maintainer's decision (issue
+# #654 / ADR 0075 amendment). The gate semantics under test — pause at the gate, approval starts a
+# resume Job — are placement-independent.
 def _approval_spec(name: str = APPROVAL_PROJECT) -> dict:
     return _project_spec(
         name,
@@ -737,10 +741,11 @@ def _execution_pod_names(namespace: str, run_id: str) -> list[str] | None:
     return names
 
 
-def _run_jobs(namespace: str, run_id: str) -> list[dict]:
+def _run_jobs(namespace: str, run_id: str) -> list[dict] | None:
+    """The run's run-Job objects; ``None`` when kubectl failed (not confirmed empty)."""
     result = _kubectl("get", "jobs", "-o", "json", namespace=namespace, check=False)
     if result.returncode != 0:
-        return []
+        return None
     objects = json.loads(result.stdout or "{}").get("items", [])
     wanted = run_label(run_id)
     return [
@@ -766,7 +771,7 @@ def _wait_for_gate_pause(base: str, token: str, project: str, run_id: str, names
     while time.monotonic() < deadline:
         record = _read_record(base, token, project, run_id)
         run_status = str(record.get("status") or "")
-        jobs = _run_jobs(namespace, run_id)
+        jobs = _run_jobs(namespace, run_id) or []
         if (
             run_status == "needs_approval"
             and record.get("waiting_step") == "gate"
@@ -787,7 +792,7 @@ def _wait_for_resumed_run(
     deadline = time.monotonic() + RUN_DEADLINE_SECONDS
     while time.monotonic() < deadline:
         record = _read_record(base, token, project, run_id)
-        jobs = [job for job in _run_jobs(namespace, run_id) if _job_name(job) not in initial_jobs]
+        jobs = [job for job in (_run_jobs(namespace, run_id) or []) if _job_name(job) not in initial_jobs]
         if str(record.get("status") or "") in TERMINAL:
             return record, jobs
         time.sleep(RUN_POLL_INTERVAL_SECONDS)
