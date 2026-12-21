@@ -714,6 +714,10 @@ def _init_record(
         spec_hash = ""
         with contextlib.suppress(Exception):
             spec_hash = hashlib.sha256(Path(spec["_path"]).read_bytes()).hexdigest()[:12]
+        try:
+            run_sandbox = sandbox.SandboxEnvironment.for_loop(spec, loop).to_dict()
+        except ValueError:
+            run_sandbox = sandbox.SandboxEnvironment.current().to_dict()
         record = {
             "id": run_id,
             "project": project_name,
@@ -731,7 +735,7 @@ def _init_record(
             "retry_of": retry_of,
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
-            "sandbox": sandbox.SandboxEnvironment.current().to_dict(),
+            "sandbox": run_sandbox,
         }
         with contextlib.suppress(RunStoreError):
             previous = STORE.get_record(run_id, project_name)

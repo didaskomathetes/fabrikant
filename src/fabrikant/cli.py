@@ -63,7 +63,7 @@ from .i18n import t
 from .launcher.inprocess import run_request
 from .logsetup import CLI_DEFAULT_LEVEL, configure_logging
 from .memory import api as memory_api
-from .replay import ReplayError, diff_runs, replay_run
+from .replay import ReplayEnvironmentError, ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
 from .runrequest import RUN_REQUEST_ENV, RunRequest
 from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
@@ -470,6 +470,9 @@ def cmd_replay(args):
         print(t("cli.replay.run_not_found", run_id=args.run_id))
         sys.exit(1)
     project, loop = orig["project"], orig["loop"]
+    allow_unknown = getattr(args, "allow_unknown_environment", False)
+    if allow_unknown and sandbox.SandboxEnvironment.from_dict(orig.get("sandbox")) is None:
+        print(t("replay.sandbox_unknown", run_id=args.run_id))
     blocked = pause.manual_block_reason(project, loop)
     if blocked:
         print(t("cli.error", error=blocked))
@@ -483,7 +486,17 @@ def cmd_replay(args):
         print(t("cli.replay.busy", project=project, loop=loop))
         sys.exit(1)
     try:
-        orig, rec = replay_run(args.run_id, project=project, actor=_cli_actor(), held_scope=claim.scope, original=orig)
+        orig, rec = replay_run(
+            args.run_id,
+            project=project,
+            actor=_cli_actor(),
+            held_scope=claim.scope,
+            original=orig,
+            allow_unknown_environment=allow_unknown,
+        )
+    except ReplayEnvironmentError as e:
+        print(t("cli.error", error=e))
+        sys.exit(EXIT_ERROR)
     except Exception as e:  # ReplayError (not replaceable) and engine errors are reported the same way
         print(t("cli.error", error=e))
         sys.exit(1)
@@ -592,15 +605,28 @@ def cmd_eval(args):
     if not _confirm_eval(args):
         print("Aborted.")
         sys.exit(EXIT_ERROR)
+    allow_unknown = getattr(args, "allow_unknown_environment", False)
     baseline = get_run(g.get("baseline_run", ""), project)  # its issue/PR is what the eval works on
     if baseline is None:
         print(t("cli.eval_baseline_unreadable"))
+    if allow_unknown and (
+        sandbox.SandboxEnvironment.from_dict(g.get("sandbox")) is None
+        or (baseline is not None and sandbox.SandboxEnvironment.from_dict(baseline.get("sandbox")) is None)
+    ):
+        print(t("golden.sandbox_unknown", name=name))
     claim = claim_run(project, loop, (baseline or {}).get("vars"))
     if claim is None:
         print(t("cli.run_limit", project=project, loop=loop))
         sys.exit(EXIT_ERROR)
     try:
-        golden, baseline, record, diffs = run_eval(project, loop, name, actor=_cli_actor(), held_scope=claim.scope)
+        golden, baseline, record, diffs = run_eval(
+            project,
+            loop,
+            name,
+            actor=_cli_actor(),
+            held_scope=claim.scope,
+            allow_unknown_environment=allow_unknown,
+        )
     except (GoldenError, ReplayError) as e:
         print(f"Error: {e}")
         sys.exit(EXIT_ERROR)
@@ -1212,6 +1238,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_id")
     p.add_argument("--project", default=None, help=t("cli.help.replay_project"))
     p.add_argument("--yes", "-y", action="store_true", help=t("cli.help.replay_yes"))
+    p.add_argument(
+        "--allow-unknown-environment",
+        action="store_true",
+        help=t("cli.help.allow_unknown_environment"),
+    )
     p.set_defaults(func=cmd_replay)
 
     p = sub.add_parser("golden", help=t("cli.help.golden"), epilog=EXIT_CODES_HELP)
@@ -1239,6 +1270,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=t("cli.help.eval_golden"),
     )
     p.add_argument("--yes", "-y", action="store_true", help=t("cli.help.yes_skip_prompt"))
+    p.add_argument(
+        "--allow-unknown-environment",
+        action="store_true",
+        help=t("cli.help.allow_unknown_environment"),
+    )
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("runs", help=t("cli.help.runs"))

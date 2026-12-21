@@ -374,6 +374,44 @@ def _encode_extra_record(rows: RecordRows, key: Mapping[str, Any], extra: Any, w
     )
 
 
+def _encode_sandbox(sandbox: Any) -> str | None:
+    """Serialized ``run.sandbox`` JSON column, or ``None`` when not recorded."""
+    if sandbox is None:
+        return None
+    if not isinstance(sandbox, Mapping):
+        raise InvalidRecordError(f"run.sandbox: object expected, got {type(sandbox).__name__}")
+    return json.dumps(dict(sandbox), sort_keys=True, separators=(",", ":"))
+
+
+def _encode_approval(rows: RecordRows, run_id: str, record: Mapping[str, Any]) -> None:
+    """The run's optional approval block, its status and permissions → child rows."""
+    approval = _as_mapping(record.get("approval"), "approval")
+    if approval is None:
+        return
+    _reject_unknown(approval, (*_APPROVAL_FIELDS, "permissions"), "approval")
+    status = _approval_status(_run_status(record), record)
+    rows.children[approvals].append(
+        {"run_id": run_id, "status": status.value, **_scalar_columns(approval, _APPROVAL_FIELDS, "approval")}
+    )
+    for seq, perm in enumerate(_as_list(approval.get("permissions"), "approval.permissions")):
+        if not isinstance(perm, str):
+            raise InvalidRecordError(
+                _t("runstore_sql.approval_permissions_text_expected_is", seq=seq, v2=type(perm).__name__)
+            )
+        rows.children[approval_permissions].append({"run_id": run_id, "seq": seq, "permission": perm})
+
+
+def _encode_vars(rows: RecordRows, run_id: str, record: Mapping[str, Any]) -> None:
+    """Run variables of every scope → ``run_vars`` child rows."""
+    for scope in VarScope:
+        variables = _as_mapping(record.get(scope.value), scope.value) or {}
+        for name, value in variables.items():
+            var_type, text = _encode_var(value, f"{scope.value}.{name}")
+            rows.children[run_vars].append(
+                {"run_id": run_id, "scope": scope.value, "name": name, "type": var_type.value, "value": text}
+            )
+
+
 def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> RecordRows:
     """Run record → :class:`RecordRows`; :class:`InvalidRecordError` on unknown fields/wrong types.
 
@@ -382,38 +420,14 @@ def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> Recor
         raise InvalidRecordError(f"record id {record.get('id')!r} ≠ run id {run_id!r}")
     _reject_unknown(record, (*_RUN_FIELDS, *_RUN_NESTED, *_RUN_JSON, *_RUN_IGNORED), "run")
     cols = _scalar_columns(record, _RUN_FIELDS, "run")
-    sandbox = record.get("sandbox")
-    if sandbox is not None:
-        if not isinstance(sandbox, Mapping):
-            raise InvalidRecordError(f"run.sandbox: object expected, got {type(sandbox).__name__}")
-        cols["sandbox"] = json.dumps(dict(sandbox), sort_keys=True, separators=(",", ":"))
-    else:
-        cols["sandbox"] = None
+    cols["sandbox"] = _encode_sandbox(record.get("sandbox"))
     cols["started"] = cols["started"] or ""
     cols["started_utc"] = utc_sort_text(cols["started"])
     rows = RecordRows({"id": run_id, "project": project, **cols})
     for idx, step in enumerate(_as_list(record.get("steps"), "steps")):
         _encode_step(rows, run_id, idx, step)
-    approval = _as_mapping(record.get("approval"), "approval")
-    if approval is not None:
-        _reject_unknown(approval, (*_APPROVAL_FIELDS, "permissions"), "approval")
-        status = _approval_status(_run_status(record), record)
-        rows.children[approvals].append(
-            {"run_id": run_id, "status": status.value, **_scalar_columns(approval, _APPROVAL_FIELDS, "approval")}
-        )
-        for seq, perm in enumerate(_as_list(approval.get("permissions"), "approval.permissions")):
-            if not isinstance(perm, str):
-                raise InvalidRecordError(
-                    _t("runstore_sql.approval_permissions_text_expected_is", seq=seq, v2=type(perm).__name__)
-                )
-            rows.children[approval_permissions].append({"run_id": run_id, "seq": seq, "permission": perm})
-    for scope in VarScope:
-        variables = _as_mapping(record.get(scope.value), scope.value) or {}
-        for name, value in variables.items():
-            var_type, text = _encode_var(value, f"{scope.value}.{name}")
-            rows.children[run_vars].append(
-                {"run_id": run_id, "scope": scope.value, "name": name, "type": var_type.value, "value": text}
-            )
+    _encode_approval(rows, run_id, record)
+    _encode_vars(rows, run_id, record)
     return rows
 
 

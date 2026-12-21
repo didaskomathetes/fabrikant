@@ -12,7 +12,7 @@ import json
 import pytest
 from helpers import put_run
 
-from fabrikant import cli, replay
+from fabrikant import cli, replay, sandbox
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -31,7 +31,10 @@ def _write_spec(projects_dir, name="p", root=None, loops=None):
     )
 
 
-def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
+_DEFAULT_SANDBOX = object()
+
+
+def _write_run(runs_dir, project, rid, status="pass", loop="l", sandbox=_DEFAULT_SANDBOX, **extra):
     rec = {
         "id": rid,
         "project": project,
@@ -42,6 +45,12 @@ def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
         "vars": {},
         "steps": [],
     }
+    if sandbox is _DEFAULT_SANDBOX:
+        from fabrikant.sandbox import SandboxEnvironment
+
+        rec["sandbox"] = SandboxEnvironment.current().to_dict()
+    elif sandbox is not None:
+        rec["sandbox"] = sandbox
     rec.update(extra)
     put_run(project, rec)
     return rec
@@ -215,7 +224,10 @@ def test_cmd_replay_pass(projects_dir, runs_dir, monkeypatch, capsys):
     monkeypatch.setattr(
         cli,
         "replay_run",
-        lambda run_id, project=None, actor=None, held_scope=None, original=None: (orig, _fake_replay_record(orig)),
+        lambda run_id, project=None, actor=None, held_scope=None, original=None, allow_unknown_environment=False: (
+            orig,
+            _fake_replay_record(orig),
+        ),
     )
     monkeypatch.setattr(cli, "claim_run", lambda *a, **k: type("C", (), {"scope": "p", "release": lambda self: None})())
     with pytest.raises(SystemExit) as e:
@@ -244,7 +256,7 @@ def test_cmd_replay_replay_error(projects_dir, runs_dir, monkeypatch, capsys):
 
 
 def _stub_replay(monkeypatch, orig, calls):
-    def fake(run_id, project=None, actor=None, held_scope=None, original=None):
+    def fake(run_id, project=None, actor=None, held_scope=None, original=None, allow_unknown_environment=False):
         calls.append(original)
         return orig, _fake_replay_record(orig)
 
@@ -321,13 +333,122 @@ def test_replay_run_refuses_sandbox_mismatch(projects_dir, runs_dir, monkeypatch
     assert "kubernetes" in str(e.value) and "example/sandbox:v1" in str(e.value)
 
 
-def test_replay_run_warns_on_old_run_without_sandbox(projects_dir, runs_dir, monkeypatch, caplog):
+def test_replay_run_refuses_old_run_without_sandbox(projects_dir, runs_dir, monkeypatch):
     _clear_sandbox_env(monkeypatch)
     _write_spec(projects_dir, "p")
-    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l")
+    _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", sandbox=None)
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run with unknown sandbox"))
+    from fabrikant.i18n import t
+
+    with pytest.raises(replay.ReplayEnvironmentError) as e:
+        replay.replay_run("orig-1", project="p")
+    assert str(e.value) == t("replay.sandbox_unknown_refused", run_id="orig-1")
+    assert "--allow-unknown-environment" in str(e.value)
+
+
+def test_replay_run_allows_unknown_sandbox_with_flag(projects_dir, runs_dir, monkeypatch, caplog):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", sandbox=None)
     monkeypatch.setattr(replay, "run_loop", lambda *a, **k: _fake_replay_record(orig))
     with caplog.at_level("WARNING", logger="fabrikant.replay"):
-        replay.replay_run("orig-1", project="p")
+        o, rec = replay.replay_run("orig-1", project="p", allow_unknown_environment=True)
+    assert o["id"] == "orig-1" and rec["replay_of"] == "orig-1"
     from fabrikant.i18n import t
 
     assert t("replay.sandbox_unknown", run_id="orig-1") in caplog.text
+
+
+def test_cmd_replay_unknown_environment_refused_exits_error(projects_dir, runs_dir, capsys, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", sandbox=None)
+    monkeypatch.setattr(cli, "claim_run", lambda *a, **k: type("C", (), {"scope": "p", "release": lambda self: None})())
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_replay(type("A", (), {"run_id": "orig-1", "project": None, "yes": True})())
+    assert e.value.code == cli.EXIT_ERROR
+    from fabrikant.i18n import t
+
+    assert t("replay.sandbox_unknown_refused", run_id="orig-1") in capsys.readouterr().out
+
+
+def test_cmd_replay_allow_unknown_environment_warns_and_runs(projects_dir, runs_dir, capsys, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", sandbox=None)
+    monkeypatch.setattr(cli, "claim_run", lambda *a, **k: type("C", (), {"scope": "p", "release": lambda self: None})())
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: _fake_replay_record(orig))
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_replay(
+            type(
+                "A",
+                (),
+                {"run_id": "orig-1", "project": None, "yes": True, "allow_unknown_environment": True},
+            )()
+        )
+    assert e.value.code == 0
+    from fabrikant.i18n import t
+
+    assert t("replay.sandbox_unknown", run_id="orig-1") in capsys.readouterr().out
+
+
+def test_cmd_replay_environment_mismatch_exits_error(projects_dir, runs_dir, capsys, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    _write_spec(projects_dir, "p")
+    env = {"enabled": True, "runtime": "kubernetes", "image": "example/sandbox:v1"}
+    _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", sandbox=env)
+    monkeypatch.setattr(cli, "claim_run", lambda *a, **k: type("C", (), {"scope": "p", "release": lambda self: None})())
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_replay(type("A", (), {"run_id": "orig-1", "project": None, "yes": True})())
+    assert e.value.code == cli.EXIT_ERROR
+    out = capsys.readouterr().out
+    from fabrikant.i18n import t
+
+    recorded = sandbox.SandboxEnvironment.from_dict(env)
+    assert (
+        t(
+            "replay.sandbox_mismatch",
+            run_id="orig-1",
+            baseline=recorded.describe(),
+            current=sandbox.SandboxEnvironment.current().describe(),
+        )
+        in out
+    )
+
+
+def test_replay_run_refuses_effective_step_image_mismatch(projects_dir, runs_dir, monkeypatch):
+    for var in ("FABRIKANT_SANDBOX", "FABRIKANT_SANDBOX_RUNTIME", "FABRIKANT_SANDBOX_IMAGE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:aaa")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "godot@sha256:new")
+    root = projects_dir.parent / "proj"
+    root.mkdir(parents=True, exist_ok=True)
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        json.dumps(
+            {
+                "name": "p",
+                "root": str(root),
+                "sandbox": {"image": "node"},
+                "loops": {"l": {"steps": [{"type": "shell", "cmd": "true", "sandboxed": True, "image": "godot"}]}},
+            }
+        )
+    )
+    _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        sandbox={
+            "enabled": True,
+            "runtime": "docker",
+            "image": "node@sha256:aaa",
+            "step_images": ["godot@sha256:old"],
+        },
+    )
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run on image mismatch"))
+    with pytest.raises(replay.ReplayEnvironmentError) as e:
+        replay.replay_run("orig-1", project="p")
+    assert "godot@sha256:old" in str(e.value) and "godot@sha256:new" in str(e.value)

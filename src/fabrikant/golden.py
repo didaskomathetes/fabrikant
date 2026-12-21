@@ -40,6 +40,8 @@ _STEP_FIELDS = ("status", "verdict")
 
 # A re-executed step below this fraction of its baseline duration is a vacuous pass (did not do the work).
 VACUOUS_DURATION_RATIO = 0.1
+# Durations are rounded to 0.01s: below this floor the ratio is measurement noise, not a signal.
+VACUOUS_DURATION_MIN_S = 0.1
 
 # Step statuses whose outcome is volatile (infrastructure flakes): a baseline
 # containing them would pin noise, not behavior.
@@ -63,31 +65,22 @@ def _duration(step: dict) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class StepOutcome:
-    """Stable outcome of one step (status, verdict, and the baseline duration when recorded)."""
+    """Stable outcome of one step (status and review verdict)."""
 
     name: str
     status: str = ""
     verdict: str = ""
-    duration_s: float | None = None
 
     @classmethod
     def from_dict(cls, d: Any) -> StepOutcome:
         """Parse a step entry; :class:`GoldenError` if it is not a dict with a string ``name``."""
         if not isinstance(d, dict) or not isinstance(d.get("name"), str):
             raise GoldenError(f"malformed golden step: {d!r}")
-        return cls(
-            d["name"],
-            str(d.get("status") or ""),
-            str(d.get("verdict") or ""),
-            _duration(d),
-        )
+        return cls(d["name"], str(d.get("status") or ""), str(d.get("verdict") or ""))
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to the on-disk shape (duration only when recorded)."""
-        out: dict[str, Any] = {"name": self.name, "status": self.status, "verdict": self.verdict}
-        if self.duration_s is not None:
-            out["duration_s"] = self.duration_s
-        return out
+        """Serialize to the on-disk shape."""
+        return {"name": self.name, "status": self.status, "verdict": self.verdict}
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,17 +187,10 @@ def stable_outcomes(record: dict) -> dict:
     This is the surface an eval uses to decide whether a loop regressed --
     deliberately without ``summary`` (often free LLM text), duration and token
     counts, which vary between runs. Steps stay an ordered list (names may repeat)."""
-    steps = []
-    for s in record.get("steps") or []:
-        entry: dict[str, Any] = {
-            "name": s.get("name", ""),
-            "status": s.get("status", ""),
-            "verdict": s.get("verdict", ""),
-        }
-        duration = _duration(s)
-        if duration is not None:
-            entry["duration_s"] = duration
-        steps.append(entry)
+    steps = [
+        {"name": s.get("name", ""), "status": s.get("status", ""), "verdict": s.get("verdict", "")}
+        for s in record.get("steps") or []
+    ]
     return {"status": record.get("status", ""), "steps": steps}
 
 
@@ -232,14 +218,15 @@ def capture_golden(
     volatile = [s.get("name", "") for s in record.get("steps") or [] if s.get("status") in VOLATILE_STEP_STATUSES]
     if volatile:
         raise GoldenError(f"baseline run {run_id} has volatile steps (timeout/error): {', '.join(map(repr, volatile))}")
-    golden_env = sandbox.SandboxEnvironment.from_dict(record.get("sandbox")) or sandbox.SandboxEnvironment.current()
+    golden_env = sandbox.SandboxEnvironment.from_dict(record.get("sandbox"))
     golden: dict[str, Any] = {
         "loop": loop,
         "baseline_run": run_id,
         "spec_hash": record.get("spec_hash", ""),
         "expect": stable_outcomes(record),
-        "sandbox": golden_env.to_dict(),
     }
+    if golden_env is not None:
+        golden["sandbox"] = golden_env.to_dict()
     return golden
 
 
@@ -344,54 +331,67 @@ def golden_for_run(run_id: str) -> tuple[str, str] | None:
     return project, name
 
 
-def compare_golden(golden: dict, record: dict) -> list[str]:
+def _is_vacuous_duration(baseline_duration: float | None, actual_duration: float | None) -> bool:
+    """Whether ``actual_duration`` is far below the baseline's meaningful duration."""
+    if baseline_duration is None or baseline_duration < VACUOUS_DURATION_MIN_S:
+        return False
+    if actual_duration is None:
+        return False
+    return actual_duration < baseline_duration * VACUOUS_DURATION_RATIO
+
+
+def _step_diffs(index: int, exp: StepOutcome, actual: dict, baseline_step: Any) -> list[str]:
+    """Differences of one matched step: name, stable fields and vacuous duration."""
+    diffs: list[str] = []
+    if exp.name != actual.get("name", ""):
+        diffs.append(f"step {index}: expected name {exp.name!r}, eval yields {actual.get('name', '')!r}")
+    for field in _STEP_FIELDS:
+        expected, value = getattr(exp, field), actual.get(field, "")
+        if expected != (value or ""):
+            diffs.append(f"step {index} {exp.name!r} {field}: expected {expected!r}, eval yields {value!r}")
+    baseline_duration = _duration(baseline_step) if baseline_step is not None else None
+    actual_duration = _duration(actual)
+    if _is_vacuous_duration(baseline_duration, actual_duration):
+        diffs.append(
+            t(
+                "golden.vacuous_step",
+                index=index,
+                name=exp.name,
+                baseline=baseline_duration,
+                actual=actual_duration,
+                ratio=VACUOUS_DURATION_RATIO,
+            )
+        )
+    return diffs
+
+
+def compare_golden(golden: dict, record: dict, baseline: dict | None = None) -> list[str]:
     """Differences between golden baseline and eval run; ``[]`` = no regression.
 
     Steps are compared as ordered lists matched by index (like
     :func:`replay.diff_runs`; names may repeat). Any deviation on the stable
     surface counts as a regression: a different step count, a renamed/reordered
     step or a flipped review verdict forces a deliberate re-baseline (capture
-    again). A malformed golden raises :class:`GoldenError`."""
+    again). With the ``baseline`` run record, a re-executed step below
+    :data:`VACUOUS_DURATION_RATIO` of its recorded baseline duration (at least
+    :data:`VACUOUS_DURATION_MIN_S`) is flagged too. A malformed golden raises
+    :class:`GoldenError`."""
     g = Golden.from_dict(golden)
     diffs: list[str] = []
     act_status = record.get("status", "")
     if g.status != act_status:
         diffs.append(f"status: expected {g.status!r}, eval yields {act_status!r}")
     act_steps = record.get("steps") or []
+    base_steps = (baseline or {}).get("steps") or []
     if len(g.steps) != len(act_steps):
         diffs.append(f"step count: expected {len(g.steps)}, eval yields {len(act_steps)}")
-    for i in range(max(len(g.steps), len(act_steps))):
-        if i >= len(act_steps):
-            diffs.append(f"step {i} {g.steps[i].name!r}: in golden, missing in eval run")
-            continue
-        a = act_steps[i]
-        if i >= len(g.steps):
-            diffs.append(f"step {i} {a.get('name', '')!r}: in eval run, missing in golden")
-            continue
-        exp = g.steps[i]
-        if exp.name != a.get("name", ""):
-            diffs.append(f"step {i}: expected name {exp.name!r}, eval yields {a.get('name', '')!r}")
-        for f in _STEP_FIELDS:
-            e, v = getattr(exp, f), a.get(f, "")
-            if e != (v or ""):
-                diffs.append(f"step {i} {exp.name!r} {f}: expected {e!r}, eval yields {v!r}")
-        actual_duration = _duration(a)
-        if (
-            exp.duration_s is not None
-            and exp.duration_s > 0
-            and actual_duration is not None
-            and actual_duration < exp.duration_s * VACUOUS_DURATION_RATIO
-        ):
-            diffs.append(
-                t(
-                    "golden.vacuous_step",
-                    index=i,
-                    name=exp.name,
-                    baseline=exp.duration_s,
-                    actual=actual_duration,
-                    ratio=VACUOUS_DURATION_RATIO,
-                )
-            )
+    common = min(len(g.steps), len(act_steps))
+    for i in range(common):
+        diffs.extend(_step_diffs(i, g.steps[i], act_steps[i], base_steps[i] if i < len(base_steps) else None))
+    for i in range(common, len(g.steps)):
+        diffs.append(f"step {i} {g.steps[i].name!r}: in golden, missing in eval run")
+    for i in range(common, len(act_steps)):
+        diffs.append(f"step {i} {act_steps[i].get('name', '')!r}: in eval run, missing in golden")
     return diffs
 
 
@@ -404,6 +404,11 @@ def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) ->
         f"→ eval {record.get('id')} (spec {espec})",
         f"  status: baseline {baseline.get('status', '?')} → eval {record.get('status', '?')}",
     ]
+    if (
+        sandbox.SandboxEnvironment.from_dict(golden.get("sandbox")) is None
+        or sandbox.SandboxEnvironment.from_dict(baseline.get("sandbox")) is None
+    ):
+        lines.append(f"  {t('golden.environment_unchecked')}")
     if diffs:
         lines.append("  REGRESSION:")
         lines.extend(f"    - {d}" for d in diffs)
@@ -412,16 +417,38 @@ def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) ->
     return "\n".join(lines)
 
 
-def check_environment(recorded: Any, *, name: str = "") -> None:
-    """Refuse a golden whose recorded sandbox config differs from this process; warn on old goldens.
+def _current_environment(spec: dict | None = None, loop: dict | None = None) -> sandbox.SandboxEnvironment:
+    """This process's effective sandbox environment for ``spec``/``loop`` (fallback: process env only)."""
+    if spec is not None:
+        try:
+            return sandbox.SandboxEnvironment.for_loop(spec, loop)
+        except ValueError:
+            pass
+    return sandbox.SandboxEnvironment.current()
 
-    Raises :class:`GoldenError` on a mismatch (never compare a host execution with a sandboxed baseline)."""
+
+def check_environment(
+    recorded: Any,
+    *,
+    baseline: dict | None = None,
+    name: str = "",
+    spec: dict | None = None,
+    loop: dict | None = None,
+    allow_unknown_environment: bool = False,
+) -> bool:
+    """Check a golden's recorded sandbox config against this process's effective config.
+
+    The current config is resolved for the loop's effective images (spec ``sandbox.image`` and per-step
+    ``image:``). With the baseline run record, its recorded sandbox must be known too. Raises
+    :class:`GoldenError` on a mismatch (never compare a host execution with a sandboxed baseline) or
+    when the baseline configuration is unknown, unless ``allow_unknown_environment`` explicitly allows
+    running with a warning. Returns whether the environment was checked."""
     golden_env = sandbox.SandboxEnvironment.from_dict(recorded)
-    if golden_env is None:
-        log.warning(t("golden.sandbox_unknown", name=name or "?"))
-        return
-    current = sandbox.SandboxEnvironment.current()
-    if not golden_env.matches(current):
+    baseline_env = (
+        sandbox.SandboxEnvironment.from_dict((baseline or {}).get("sandbox")) if baseline is not None else None
+    )
+    current = _current_environment(spec, loop)
+    if golden_env is not None and not golden_env.matches(current):
         raise GoldenError(
             t(
                 "golden.sandbox_mismatch",
@@ -429,6 +456,20 @@ def check_environment(recorded: Any, *, name: str = "") -> None:
                 current=current.describe(),
             )
         )
+    if baseline_env is not None and not baseline_env.matches(current):
+        raise GoldenError(
+            t(
+                "golden.sandbox_mismatch",
+                baseline=baseline_env.describe(),
+                current=current.describe(),
+            )
+        )
+    if golden_env is None or (baseline is not None and baseline_env is None):
+        if not allow_unknown_environment:
+            raise GoldenError(t("golden.sandbox_unknown_refused", name=name or "?"))
+        log.warning(t("golden.sandbox_unknown", name=name or "?"))
+        return False
+    return True
 
 
 def run_eval(
@@ -438,6 +479,7 @@ def run_eval(
     *,
     actor: str | None = None,
     held_scope: str | None = None,
+    allow_unknown_environment: bool = False,
 ) -> tuple[dict, dict, dict, list[str]]:
     """Load a golden, re-run the loop with baseline inputs (trigger ``eval``), compare.
 
@@ -449,10 +491,21 @@ def run_eval(
     golden = get_golden(project, name)
     if golden.get("loop") != loop:
         raise GoldenError(f"golden '{name}' belongs to loop {golden.get('loop')!r}, not {loop!r}")
-    check_environment(golden.get("sandbox"), name=name)
     baseline = replay.get_run(golden["baseline_run"], project)
     if baseline is None:
         raise GoldenError(f"baseline run {golden['baseline_run']!r} not found (any more)")
+    from .specs import load_projects  # local: keep golden importable without spec loading
+
+    spec = load_projects().get(project)
+    loop_def = (spec.get("loops") or {}).get(loop) if isinstance(spec, dict) else None
+    check_environment(
+        golden.get("sandbox"),
+        baseline=baseline,
+        name=name,
+        spec=spec if isinstance(spec, dict) else None,
+        loop=loop_def if isinstance(loop_def, dict) else None,
+        allow_unknown_environment=allow_unknown_environment,
+    )
     _, record = replay.replay_run(
         golden["baseline_run"],
         project=project,
@@ -460,6 +513,7 @@ def run_eval(
         held_scope=held_scope,
         original=baseline,
         trigger=replay.TRIGGER_EVAL,
+        allow_unknown_environment=allow_unknown_environment,
     )
-    diffs = compare_golden(golden, record)
+    diffs = compare_golden(golden, record, baseline)
     return golden, baseline, record, diffs
