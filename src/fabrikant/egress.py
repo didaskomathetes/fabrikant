@@ -42,8 +42,8 @@ PROXY_PIDS_LIMIT = 128
 
 # Pinned subnets (fixed at `docker network create --subnet` — the
 # rendered `Allow` lines reference exactly these values).
-EGRESS_SUBNET = "172.27.0.0/16"  # bridge: host clients via a published port come from this network
-SANDBOX_SUBNET = "172.28.0.0/16"  # internal: agent containers
+EGRESS_SUBNET = "172.27.0.0/16"  # NOSONAR # documented private bridge default (FABRIKANT_EGRESS_SUBNET)
+SANDBOX_SUBNET = "172.28.0.0/16"  # NOSONAR # documented private sandbox default (FABRIKANT_SANDBOX_SUBNET)
 
 
 # Tinyproxy configuration (paths in the proxy container; linuxserver image convention /log).
@@ -101,12 +101,12 @@ DEFAULT_IDLE_TIMEOUT = 600
 IDLE_TIMEOUT_LIMIT = 86400  # one day; longer would keep dead connections holding MaxClients slots
 CHAT_PROXY_CONTAINER = "fabrikant-chat-egress-proxy"
 CHAT_SANDBOX_NET = "fabrikant-chat-sandbox"  # internal: chat CLI containers only
-CHAT_SANDBOX_SUBNET = "172.29.0.0/16"
+CHAT_SANDBOX_SUBNET = "172.29.0.0/16"  # NOSONAR # documented private chat bridge default
 CHAT_SANDBOX_SUBNET_VAR = "FABRIKANT_CHAT_SANDBOX_SUBNET"
 # The chat proxy's own bridge to the outside: the host side of this bridge (its gateway, the first address) is the
 # only place besides loopback where the chat MCP listener needs to listen, and only the chat proxy sits on it.
 CHAT_EGRESS_NET = "fabrikant-chat-egress"
-CHAT_EGRESS_SUBNET = "172.30.0.0/16"
+CHAT_EGRESS_SUBNET = "172.30.0.0/16"  # NOSONAR # documented private chat egress default
 CHAT_EGRESS_SUBNET_VAR = "FABRIKANT_CHAT_EGRESS_SUBNET"
 CHAT_PORT_VAR = "FABRIKANT_CHAT_EGRESS_PORT"
 CHAT_DEFAULT_PORT = 8898
@@ -120,12 +120,12 @@ READY_POLL_INTERVAL = 0.25  # s
 
 # Real Tinyproxy log format (1.11): the source IP is in the "Connect" line, the domain in the
 # "refused" line; both are linked via the file descriptor of the "Request" line.
-_CONNECT_RE = re.compile(r"^CONNECT\s+(.+?) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
-_REQUEST_RE = re.compile(r"^CONNECT\s+.+? \[\d+\]: Request \(file descriptor (\d+)\):")
+_CONNECT_RE = re.compile(r"^CONNECT\s+([^\n]*\S) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
+_REQUEST_RE = re.compile(r"^CONNECT\s+[^\n]*\S \[\d+\]: Request \(file descriptor (\d+)\):")
 # A proxied request line: `... Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1`
 # or `... GET http://169.254.169.254/ HTTP/1.1` — the source of the per-host request counts.
 _REQUEST_TARGET_RE = re.compile(r": Request \(file descriptor \d+\): [A-Z]+ (\S+)")
-_REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
+_REFUSED_RE = re.compile(r'^NOTICE\s+([^\n]*\S) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -197,8 +197,24 @@ def profile_for(name: str) -> ProxyProfile:
 
 
 # Hostname: at least two LDH labels, TLD starts with a letter (excludes IP literals and
-# TLD-only entries like `com` — those would allow entire TLDs).
-_HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
+# TLD-only entries like `com` — those would allow entire TLDs). Validated label by label so
+# untrusted allowlist entries never hit a backtracking regex.
+_HOST_MIN_LEN, _HOST_MAX_LEN, _HOST_LABEL_MAX_LEN = 4, 253, 63
+
+
+def _valid_hostname(host: str) -> bool:
+    """At least two lowercase LDH labels, each 1-63 chars, no leading/trailing hyphen, TLD starts with a letter."""
+    if not _HOST_MIN_LEN <= len(host) <= _HOST_MAX_LEN:
+        return False
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    for label in labels:
+        if not 1 <= len(label) <= _HOST_LABEL_MAX_LEN or label[0] == "-" or label[-1] == "-":
+            return False
+        if not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in label):
+            return False
+    return "a" <= labels[-1][0] <= "z"
 
 
 @dataclass
@@ -336,7 +352,7 @@ def normalize_domain(raw: str) -> str:
     — fail-closed at start instead of silently too wide or ineffective filters."""
     host = raw.strip().lower()
     host = host.removeprefix("*.").removeprefix(".")
-    if not _HOST_RE.match(host):
+    if not _valid_hostname(host):
         raise RuntimeError(t("egress.invalid_allowlist_entry_expected_hostname", raw=raw))
     return host
 
@@ -419,7 +435,7 @@ def allowlist_setting(profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool
 
 # Error texts of the sandboxed CLIs when the proxy refused a connection (Node/undici reports
 # ``ERR_PROXY_TUNNEL: 403 Filtered``; Tinyproxy itself logs "Proxying refused").
-_PROXY_REFUSAL_RE = re.compile(r"ERR_PROXY_TUNNEL|403\s+Filtered|Proxying refused", re.IGNORECASE)
+_PROXY_REFUSAL_RE = re.compile(r"ERR_PROXY_TUNNEL|403\s++Filtered|Proxying refused", re.IGNORECASE)
 
 
 def mentions_proxy_refusal(text: str) -> bool:
@@ -823,7 +839,7 @@ class EgressCounts:
 # local client (fd:N)" closes; fds are reused, so a new Connect on an open fd replaces the unpaired one.
 # The stamp is "Mon DD HH:MM:SS.mmm" without a year. Parsed with an explicit month map, not `strptime`:
 # locale-independent, cheap on every re-parse, and a malformed stamp just leaves the line unpaired.
-_LOG_STAMP_RE = re.compile(r"^\S+\s+([A-Za-z]{3}) (\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})\.(\d{1,3}) \[\d+\]: (.*)")
+_LOG_STAMP_RE = re.compile(r"^\S++\s++([A-Za-z]{3}) (\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})\.(\d{1,3}) \[\d+\]: (.*)")
 _LIFECYCLE_CONNECT_RE = re.compile(r"^Connect \(file descriptor (\d+)\):")
 _LIFECYCLE_CLOSE_RE = re.compile(r"^Closed connection between local client \(fd:(\d+)\)")
 _IDLE_TIMEOUT_MARK = "Idle Timeout"

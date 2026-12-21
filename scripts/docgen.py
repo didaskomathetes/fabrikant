@@ -118,14 +118,17 @@ def _commands(
     parser: argparse.ArgumentParser, prefix: tuple[str, ...] = (), summary: str = ""
 ) -> Iterator[tuple[str, argparse.ArgumentParser, str]]:
     """``(command, parser, help)`` for every command that can be run."""
-    subcommands = _subcommands(parser)
-    if prefix and (subcommands is None or not subcommands.required):
-        yield " ".join(prefix), parser, summary
-    if subcommands is None:
-        return
-    helps = {a.dest: a.help or "" for a in subcommands._choices_actions}
-    for name, child in subcommands.choices.items():
-        yield from _commands(child, (*prefix, name), helps.get(name, ""))
+    stack = [(parser, prefix, summary)]
+    while stack:
+        node, node_prefix, node_summary = stack.pop()
+        subcommands = _subcommands(node)
+        if node_prefix and (subcommands is None or not subcommands.required):
+            yield " ".join(node_prefix), node, node_summary
+        if subcommands is None:
+            continue
+        helps = {a.dest: a.help or "" for a in subcommands._choices_actions}
+        for name, child in reversed(list(subcommands.choices.items())):
+            stack.append((child, (*node_prefix, name), helps.get(name, "")))
 
 
 def cli_parser() -> argparse.ArgumentParser:
@@ -370,16 +373,32 @@ KeyPath = tuple[str, ...]
 
 def _flatten(values: object, prefix: KeyPath = ()) -> list[tuple[KeyPath, object]]:
     """Leaves of a values tree as ``(key path, default)``; empty mappings and lists are leaves."""
-    if isinstance(values, dict) and values:
-        return [leaf for key, value in values.items() for leaf in _flatten(value, (*prefix, str(key)))]
-    return [(prefix, values)]
+    leaves: list[tuple[KeyPath, object]] = []
+    stack: list[tuple[KeyPath, object]] = [(prefix, values)]
+    while stack:
+        path, node = stack.pop()
+        if isinstance(node, dict) and node:
+            stack.extend(((*path, str(key)), value) for key, value in reversed(list(node.items())))
+        else:
+            leaves.append((path, node))
+    return leaves
 
 
 def _parents(values: object, prefix: KeyPath = ()) -> list[KeyPath]:
     """Key paths of the non-empty mappings of a values tree, the root (``()``) first."""
     if not (isinstance(values, dict) and values):
         return []
-    return [prefix] + [p for k, v in values.items() for p in _parents(v, (*prefix, str(k)))]
+    parents: list[KeyPath] = []
+    stack: list[tuple[KeyPath, dict]] = [(prefix, values)]
+    while stack:
+        path, node = stack.pop()
+        parents.append(path)
+        stack.extend(
+            ((*path, str(key)), value)
+            for key, value in reversed(list(node.items()))
+            if isinstance(value, dict) and value
+        )
+    return parents
 
 
 def helm_path(path: KeyPath) -> str:
@@ -427,7 +446,18 @@ def schema_constraints(schema: dict, path: KeyPath) -> str:
 
 def _schema_paths(schema: dict, prefix: KeyPath = ()) -> list[KeyPath]:
     """Key paths of all schema properties, parents first."""
-    return [p for k, v in schema.get("properties", {}).items() for p in [(*prefix, k), *_schema_paths(v, (*prefix, k))]]
+    paths: list[KeyPath] = []
+    stack: list[tuple[KeyPath, dict, bool]] = [(prefix, schema, False)]
+    while stack:
+        path, node, emit = stack.pop()
+        if emit:
+            paths.append(path)
+            continue
+        for key, child in reversed(list(node.get("properties", {}).items())):
+            child_path = (*path, key)
+            stack.append((child_path, child, False))
+            stack.append((child_path, child, True))
+    return paths
 
 
 def render_helm_values(chart: str) -> str:

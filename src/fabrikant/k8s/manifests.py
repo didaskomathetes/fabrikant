@@ -418,7 +418,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "secrets": SECRETS_DIR,
         "work": sandbox.WORK_DIR,
         "home": sandbox.SANDBOX_ENV_OVERRIDES["HOME"],
-        "tmp": "/tmp",  # nosec B108 - emptyDir inside the pod
+        "tmp": "/tmp",  # NOSONAR # nosec B108 # per-pod emptyDir, not the host /tmp
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
