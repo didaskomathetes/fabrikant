@@ -225,8 +225,23 @@ chart's `imagePullSecrets`). Their pods run under their own
 ServiceAccount (`dispatcher.runJobServiceAccount.*`), mount the chart's data volume at
 `persistence.mountPath` as their `FABRIKANT_HOME`, and create the execution pods in the step namespace —
 bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
-verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
-data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
+verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well).
+
+The data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node. The chart
+makes that happen: the dispatcher has a required pod affinity to the server pod (the chart sets
+`FABRIKANT_K8S_RUN_JOB_AFFINITY` to the server's pod labels, so every run Job pod also requires the server's
+node), and the server has preferred pod affinities to the release's running run Job pods (labelled
+`fabrikant.dev/component: run-orchestrator` and `fabrikant.dev/installation: <sandbox.kubernetes.installation>`)
+and to the dispatcher pod, so a restarted server (`Recreate`, node drain) returns to the node where they still
+hold the claim instead of hanging in Multi-Attach. On multi-node clusters the run Jobs therefore share the
+server's node, while the execution pods in the step namespace still spread across nodes. A user-set `affinity`
+value is kept: the chart appends its terms to the user's terms. Fallbacks are a one-node cluster, or
+ReadWriteMany storage at the operator's own choice (not supported by the chart).
+
+Multi-node check: on a kind cluster with two workers, deploy the chart with `dispatcher.enabled` and the
+Kubernetes sandbox runtime, start a run, and compare the `nodeName` of the server, dispatcher and run Job pods
+(`kubectl get pods -o wide -l fabrikant.dev/component=run-orchestrator` for the run Job): the server, dispatcher
+and run Job must be on one node, while the execution pod in the step namespace may be on either worker.
 
 The run Job pods resolve the runs' LLM connections from the store, and the connection secrets are
 Fernet-encrypted with `FABRIKANT_SECRET_KEY` — without that key the runs cannot decrypt them. Host steps
