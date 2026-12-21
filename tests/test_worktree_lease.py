@@ -238,7 +238,11 @@ def test_cleanup_respects_leases_and_approval(orphan_env, monkeypatch, alive):
 
 def test_cleanup_respects_live_run_lease_from_another_pod(orphan_env, monkeypatch):
     """A run Job in another Pod has a foreign PID namespace: its fresh run-liveness lease
-    protects its worktree even though its worktree-lease PID is not alive here (#858)."""
+    protects its worktree even though its worktree-lease PID is not alive here (#858).
+
+    Root cause of #858: the replacement server Pod's startup cleanup removed the worktree shared
+    through the data volume while the run Job was still executing; the run then ended `error`
+    in its next step instead of `pass`. The guard keeps that worktree and its lease."""
     proj, removed = orphan_env
     remote = proj / "remote"
     remote.mkdir()
@@ -261,6 +265,27 @@ def test_cleanup_keeps_orphaned_lease_file_of_live_run_lease(orphan_env, monkeyp
     monkeypatch.setattr("fabrikant.run_lease.is_held_elsewhere", lambda project, run_id, now=None: run_id == "remote")
     gitops.cleanup_orphaned_worktrees()
     assert path.exists()
+
+
+def test_cleanup_reads_run_store_outside_lease_lock(orphan_env, monkeypatch):
+    """ADR 0028: the shared run-lease read (database I/O) runs outside `lease_lock`.
+
+    `lease_lock` must stay short so live heartbeats cannot expire behind a database read."""
+    proj, _ = orphan_env
+    orphan = proj / f"orphan{config.WORKTREE_LEASE_SUFFIX}"
+    orphan.write_text(json.dumps({"pid": os.getpid(), "heartbeat": time.time()}))
+    monkeypatch.setattr("fabrikant.runs.get_run", lambda rid, p: None)
+    lock_key = str(proj.with_name(proj.name + ".lock"))
+    checked: list[tuple[str, bool]] = []
+
+    def check(project, run_id, now=None):
+        checked.append((run_id, filelock._thread_lock(lock_key).locked()))
+        return False
+
+    monkeypatch.setattr("fabrikant.run_lease.is_held_elsewhere", check)
+    gitops.cleanup_orphaned_worktrees()
+    assert {"plain", "orphan"} <= {run_id for run_id, _ in checked}
+    assert not any(locked for _, locked in checked)
 
 
 def test_remove_worktree_releases_lease(tmp_path):
