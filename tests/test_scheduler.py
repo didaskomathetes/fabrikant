@@ -545,7 +545,7 @@ def test_bounded_seen_retention_keeps_current_and_newest_history():
 
 
 def test_bounded_seen_keeps_all_current_even_over_limit():
-    seen = {n: ("open", "x") for n in range(1, 8)}
+    seen = dict.fromkeys(range(1, 8), ("open", "x"))
     assert set(fabrikant.scheduler._bounded_seen(seen, keep=set(seen), limit=3)) == set(seen)
 
 

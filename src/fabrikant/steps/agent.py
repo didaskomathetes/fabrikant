@@ -858,13 +858,13 @@ def _failed_agent_session(
         # Note: the message key must be a literal inside `_t(...)` — the
         # i18n guard test (tests/test_backend_i18n.py) statically extracts
         # used keys only from direct calls.
-        kw = dict(
-            backend_name=backend_name,
-            v2=str(last.get("text", ""))[:80],
-            wait=wait,
-            v4=attempt + 2,
-            v5=max_retries + 1,
-        )
+        kw = {
+            "backend_name": backend_name,
+            "v2": str(last.get("text", ""))[:80],
+            "wait": wait,
+            "v4": attempt + 2,
+            "v5": max_retries + 1,
+        }
         if reason == "prose":
             emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
         else:
