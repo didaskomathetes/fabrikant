@@ -520,3 +520,20 @@ def test_parse_expired_oauth_token_is_actionable_auth_failure():
     assert "OAuth token revoked" in r["text"]
     r2 = _backend()._parse(_stream(result), "", 1)
     assert r2["failure_kind"] == "auth" and "CLAUDE_CODE_OAUTH_TOKEN" in r2["text"]
+
+
+def test_parse_401_with_terse_or_empty_result_is_auth_and_keeps_usage():
+    """Issue #543 review: api_error_status 401 is authoritative even when `result` is empty or terse."""
+    tokens = TokenCounts(input=2 + 16223 + 11168, output=4, cache_read=11168, cache_write=16223).as_poll()
+    for text in ("", "unauthorized"):
+        result = {
+            **SUCCESS_JSON,
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "api_error_status": 401,
+            "result": text,
+        }
+        r = _backend()._parse(_stream(result), "", 0)
+        assert r["status"] == "failed" and r["failure_kind"] == "auth"
+        assert "CLAUDE_CODE_OAUTH_TOKEN" in r["text"] and "ANTHROPIC_API_KEY" in r["text"]
+        assert r["tokens"] == tokens and r["cost"] == 0.13

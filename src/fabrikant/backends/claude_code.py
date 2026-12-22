@@ -210,6 +210,26 @@ class ClaudeCodeBackend(OneShotCliBackend):
             "tool_calls": calls,
         }
 
+    @staticmethod
+    def _result_base(d: object, calls: list[dict]) -> dict:
+        """Result envelope: token/cost usage from ``d`` (zeros without a result) plus tool calls."""
+        usage = (d.get("usage") or {}) if isinstance(d, dict) else {}
+        # Anthropic: input_tokens is only the uncached remainder — cache read/write come on top.
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
+        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+        tokens = TokenCounts(
+            input=int(usage.get("input_tokens") or 0) + cache_read + cache_write,
+            output=int(usage.get("output_tokens") or 0),
+            cache_read=cache_read,
+            cache_write=cache_write,
+        )
+        return {
+            "tokens": tokens.as_poll(),
+            "cost": float(d.get("total_cost_usd", 0.0) or 0.0) if isinstance(d, dict) else 0.0,
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+        }
+
     def _failed_result(self, base: dict, text: str, result: dict) -> dict:
         """Failed result, with an actionable ``auth`` classification for rejected credentials."""
         failure = classify_agent_output(text)
@@ -223,40 +243,36 @@ class ClaudeCodeBackend(OneShotCliBackend):
             }
         return {**base, "status": "failed", "text": text[:300]}
 
-    def _parse(self, out: str, err: str, returncode: int) -> dict:
-        d, calls = parse_stream(out)
-        base = {
-            "tokens": TokenCounts().as_poll(),
-            "cost": 0.0,
-            "tools": [c["tool"] for c in calls],
-            "tool_calls": calls,
-        }
-        if not isinstance(d, dict):
-            if self._restricted() and _MANAGED_MCP_CONFLICT.search(f"{err}\n{out}"):
-                text = t("backends.claude_code.managed_mcp_conflict", detail=(err or out).strip()[:200])
-                return {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
-            return {**base, "status": "failed", "text": (err or out)[:300]}
+    def _non_json_result(self, out: str, err: str, base: dict) -> dict:
+        """Failed result when the stream carries no JSON result object."""
+        if self._restricted() and _MANAGED_MCP_CONFLICT.search(f"{err}\n{out}"):
+            text = t("backends.claude_code.managed_mcp_conflict", detail=(err or out).strip()[:200])
+            return {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
+        return {**base, "status": "failed", "text": (err or out)[:300]}
+
+    def _result_failure(self, d: dict, err: str, out: str, returncode: int, base: dict) -> dict | None:
+        """Failed result for a non-zero exit or an auth-rejected result; ``None`` for a normal result."""
         if returncode != 0:
             # JSON result despite exit ≠ 0 (e.g. usage limit): `result` is the actual
             # message — the raw JSON beginning (duration_api_ms, …) says nothing (ADR 0035).
             return self._failed_result(base, str(d.get("result") or err or out), d)
-        if d.get("is_error") and classify_agent_output(str(d.get("result") or "")).kind is FailureKind.AUTH:
-            return self._failed_result(base, str(d.get("result") or ""), d)
-        usage = d.get("usage") or {}
-        # Anthropic: input_tokens is only the uncached remainder — cache read/write come on top.
-        cache_read = int(usage.get("cache_read_input_tokens") or 0)
-        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-        tokens = TokenCounts(
-            input=int(usage.get("input_tokens") or 0) + cache_read + cache_write,
-            output=int(usage.get("output_tokens") or 0),
-            cache_read=cache_read,
-            cache_write=cache_write,
-        )
+        result_text = str(d.get("result") or "")
+        if d.get("is_error") and (
+            d.get("api_error_status") == 401 or classify_agent_output(result_text).kind is FailureKind.AUTH
+        ):
+            return self._failed_result(base, result_text, d)
+        return None
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        d, calls = parse_stream(out)
+        base = self._result_base(d, calls)
+        if not isinstance(d, dict):
+            return self._non_json_result(out, err, base)
+        failure = self._result_failure(d, err, out, returncode, base)
+        if failure is not None:
+            return failure
         return {
+            **base,
             "status": "done" if (d.get("subtype") == "success" and not d.get("is_error")) else "failed",
             "text": d.get("result", ""),
-            "tokens": tokens.as_poll(),
-            "cost": float(d.get("total_cost_usd", 0.0) or 0.0),
-            "tools": base["tools"],
-            "tool_calls": calls,
         }

@@ -931,6 +931,40 @@ def _assert_cancel_migration_children(conn, blob: bytes) -> None:
     assert conn.exec_driver_sql("SELECT data FROM spec_snapshots WHERE run_id = 'r1'").scalar() == '{"spec": 1}'
 
 
+def _seed_auth_migration_children(conn) -> None:
+    """Populate the child tables added after revision 0021 (0023/0024)."""
+    conn.execute(
+        text(
+            "INSERT INTO step_records (run_id, step_idx, seq, name, type, status) VALUES ('r1', 0, 0, 'fix', 'agent', 'pass')"
+        )
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_memory_gaps (run_id, memory_id, version, reason, noted_at)"
+            " VALUES ('r1', 'm2', 1, 'deleted', '2026-12-17T00:00:00Z')"
+        )
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_memory_proposals (run_id, seq, step, proposal, scan_verdict, scan_findings, created_at)"
+            " VALUES ('r1', 0, 'a', '{}', 'clean', '[]', '2026-12-17T00:00:00Z')"
+        )
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_memory_tokens (token_hash, run_id, created_at, expires_at)"
+            " VALUES ('hash1', 'r1', '2026-12-17T00:00:00Z', '2026-12-18T00:00:00Z')"
+        )
+    )
+
+
+def _assert_auth_migration_children(conn, blob: bytes) -> None:
+    """Every child row of ``runs``/``steps`` (incl. the 0023/0024 tables and artifact BLOB) survived."""
+    _assert_cancel_migration_children(conn, blob)
+    for table in ("step_records", "run_memory_gaps", "run_memory_proposals", "run_memory_tokens"):
+        assert conn.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar() == 1, table
+
+
 def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
     """ADR 0098: 0021 → 0022 keeps every child row (incl. a large artifact BLOB) via in-database copies; the
     downgrade maps `canceled` back to `error` and keeps the rows."""
@@ -957,6 +991,38 @@ def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
         assert conn.exec_driver_sql("SELECT status FROM runs WHERE id = 'r1'").scalar() == "error"
         assert conn.exec_driver_sql("SELECT status FROM steps WHERE run_id = 'r1'").scalar() == "error"
         _assert_cancel_migration_children(conn, blob)
+    engine.dispose()
+
+
+def test_migration_0027_preserves_children_and_downgrades_auth(tmp_path):
+    """ADR 0035/#543: 0026 → 0027 keeps every child row (incl. a large artifact BLOB) via in-database copies;
+    the downgrade maps `auth` back to `environment` and keeps the rows."""
+    blob = b"\x00\x01checkpoint-bytes" * (1024 * 64)  # ~1 MiB like a real run_artifact_chunks row
+    engine = make_engine(f"sqlite:///{tmp_path / 'auth.db'}")
+    migrate(engine, "0026")
+    with engine.begin() as conn:
+        _seed_cancel_migration_children(conn, blob)
+        _seed_auth_migration_children(conn)
+    migrate(engine)
+    with engine.connect() as conn:
+        _assert_auth_migration_children(conn, blob)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE runs SET status = 'fail', failure_kind = 'auth' WHERE id = 'r1'"))
+        conn.execute(text("UPDATE steps SET status = 'fail', failure_kind = 'auth' WHERE run_id = 'r1'"))
+        conn.execute(text("UPDATE step_records SET status = 'fail', failure_kind = 'auth' WHERE run_id = 'r1'"))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT failure_kind FROM runs WHERE id = 'r1'").scalar() == "auth"
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0026")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT failure_kind FROM runs WHERE id = 'r1'").scalar() == "environment"
+        assert conn.exec_driver_sql("SELECT failure_kind FROM steps WHERE run_id = 'r1'").scalar() == "environment"
+        assert (
+            conn.exec_driver_sql("SELECT failure_kind FROM step_records WHERE run_id = 'r1'").scalar() == "environment"
+        )
+        _assert_auth_migration_children(conn, blob)
     engine.dispose()
 
 
