@@ -153,7 +153,24 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
-def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existing (#904)
+def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
+    """Fail-fast guard: an inline placeholder colliding with an env: key of the same step (#62)."""
+    if not env_step:
+        return None
+    # Defensive str() cast: env keys can be non-str from external YAML parsers;
+    # the collision check needs consistent types.
+    clash = set(_PLACEHOLDER_RE.findall(raw_cmd)) & {str(k) for k in env_step}
+    if not clash:
+        return None
+    msg = t(
+        "steps.shell.cmd_contains_inline_placeholders_that",
+        v1=", ".join("{" + name + "}" for name in sorted(clash)),
+    )
+    emit(f"  ERROR: {msg}")
+    return msg
+
+
+def _step_shell(ctx: dict, step: dict, emit) -> dict:
     raw_cmd = step["cmd"]
     env_step = step.get("env") or {}
     # Guard (issue #62): fail fast only on real danger — an
@@ -167,17 +184,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existi
     # _PLACEHOLDER_RE is the shared syntax from context.py (== _substitute):
     # only real identifiers ({name}) trigger, literal braces ({123}, JSON)
     # do not — no false positive, and no placeholder is missed.
-    if env_step:
-        # Defensive str() cast: env keys can be non-str from external YAML parsers;
-        # the collision check needs consistent types.
-        clash = set(_PLACEHOLDER_RE.findall(raw_cmd)) & {str(k) for k in env_step}
-        if clash:
-            msg = t(
-                "steps.shell.cmd_contains_inline_placeholders_that",
-                v1=", ".join("{" + name + "}" for name in sorted(clash)),
-            )
-            emit(f"  ERROR: {msg}")
-            return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
+    if msg := _inline_placeholder_clash(raw_cmd, env_step, emit):
+        return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
     workdir = step_workdir(ctx, step)
     sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
     if step.get(SANDBOXED_KEY) and not sandboxed:
