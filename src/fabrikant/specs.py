@@ -1141,6 +1141,12 @@ def _validate_positive_int(trig: dict, key: str, where: str) -> list[str]:
     return []
 
 
+def _validate_alert_trigger(lname: str, i: int, trig: dict) -> list[str]:
+    """`on_alert`: polled Datadog triggers and push-source triggers have separate validators."""
+    validate = datadog.validate_trigger if datadog.is_datadog(trig) else alerts.validate_trigger
+    return validate(trig, f"loop {lname} trigger {i}")
+
+
 def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     """Validates a trigger def; returns a list of error messages.
 
@@ -1161,8 +1167,7 @@ def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     if ttype in ("on_issue", "on_pr") and not (trig.get("repo") or spec.get("github")):
         errs.append(_t("specs.loop_trigger_without_repo_trigger", lname=lname, i=i, ttype=ttype))
     if ttype == alerts.TRIGGER_TYPE:
-        validate = datadog.validate_trigger if datadog.is_datadog(trig) else alerts.validate_trigger
-        errs += validate(trig, f"loop {lname} trigger {i}")
+        errs += _validate_alert_trigger(lname, i, trig)
     if trig.get("skip_blocked") and not (ttype == "on_issue" and trig.get("reconcile")):
         # Event mode fires each issue only once — a blocked issue would be
         # lost instead of starting after the blocker is closed (ADR 0031).

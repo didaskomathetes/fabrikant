@@ -18,9 +18,8 @@ from .webhook import WebhookError
 ALERT_PATH_PREFIX = "/api/alert/"
 TRIGGER_TYPE = "on_alert"
 STEP_TYPE = "alert_route"
-PUSH_SOURCES = ("sentry", "cloudwatch")  # sent to the alert route
+PUSH_SOURCES = ("sentry", "cloudwatch")  # sent to the alert route; the push validator accepts only these
 SOURCE_DATADOG = "datadog"  # polled by the scheduler (`datadog.py`)
-SOURCES = (*PUSH_SOURCES, SOURCE_DATADOG)
 SENTRY_SIGNATURE_HEADER = "Sentry-Hook-Signature"  # raw HMAC-SHA256 hex, without prefix
 VAR_PREFIX = "alert_"
 # Triage categories (enum in the llm schema). `unknown` is the defined catch-all class.
@@ -157,7 +156,7 @@ def find_trigger(spec: dict | None, lname: str) -> dict | None:
 
 def _is_push(trig: object) -> bool:
     """Whether a trigger may take alerts from the alert route (polled sources never do)."""
-    return isinstance(trig, dict) and trig.get("source") != SOURCE_DATADOG
+    return isinstance(trig, dict) and trig.get("source") in PUSH_SOURCES
 
 
 def authenticate(trigger: dict | None, body: bytes, fabrikant_signature: str, sentry_signature: str = "") -> dict:
@@ -267,8 +266,8 @@ def validate_route_step(step: dict, spec: dict, where: str) -> list[str]:
 def validate_trigger(trig: dict, where: str) -> list[str]:
     """Spec validation of an `on_alert` trigger with a push source (Datadog: `datadog.validate_trigger`)."""
     errs = []
-    if trig.get("source") not in SOURCES:
-        errs.append(t("alerts.on_alert_source_must_be", where=where, v2=list(SOURCES), v3=trig.get("source")))
+    if trig.get("source") not in PUSH_SOURCES:
+        errs.append(t("alerts.on_alert_source_must_be", where=where, v2=list(PUSH_SOURCES), v3=trig.get("source")))
     if not isinstance(trig.get("secret_env"), str) or not trig["secret_env"]:
         errs.append(t("alerts.on_alert_needs_secret_env", where=where))
     # Alert senders sign the body only: with the flag, `webhook.authenticate` would reject every alert.

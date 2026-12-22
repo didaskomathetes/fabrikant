@@ -310,6 +310,10 @@ STEP_TYPES = (
 TRIGGER_TYPES = ("manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack")
 # Polling trigger with `poll` interval (seconds, finite number >= 0); on_alert: only `source: datadog` polls.
 POLL_TRIGGER_TYPES = ("on_issue", "on_pr", "on_alert", "on_slack")
+# Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
+# come first (#389): one slow repository cannot hold back the next cron evaluation. Shared by the scheduler and
+# the per-poll Datadog budget.
+POLL_BUDGET_S = 20
 # on_slack (ADR 0040): defaults of the optional trigger fields `max_pages` and `max_alert_chars`.
 SLACK_DEFAULT_MAX_PAGES = 20  # conversations.history pages per channel and poll (HISTORY_LIMIT messages each)
 SLACK_DEFAULT_MAX_ALERT_CHARS = 4000  # longer `alert_text` is truncated with a marker

@@ -70,9 +70,6 @@ START_GATE_MAX_S = 120
 DEFAULT_MAX_PER_POLL = 2  # on_issue reconcile: max. new runs per poll and loop (ADR 0014)
 #: A tick slower than this logs a warning with its slowest trigger (#389).
 SLOW_TICK_S = 30
-#: Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
-#: come first (#389): one slow repository cannot hold back the next cron evaluation.
-POLL_BUDGET_S = 20
 #: Cron catch-up (#389): a cron minute missed between two ticks still fires if it lies within this many times the
 #: cron's shortest interval (`retry_chains.cron_min_interval`), else within ``CRON_CATCHUP_DEFAULT``.
 CRON_CATCHUP_FACTOR = 2
@@ -80,6 +77,14 @@ CRON_CATCHUP_DEFAULT = timedelta(hours=1)
 _MINUTE = timedelta(minutes=1)
 #: Trigger types the poll phase of a tick handles (cron triggers run before them, #389).
 POLL_TRIGGER_TYPES = ("on_file", "on_issue", "on_pr", "on_alert", "on_slack")
+
+
+def _is_poll_trigger(trig: dict) -> bool:
+    """Whether the poll phase handles this trigger: `on_alert` only with a polled (Datadog) source."""
+    ttype = trig.get("type")
+    if ttype not in POLL_TRIGGER_TYPES:
+        return False
+    return ttype != "on_alert" or datadog.is_datadog(trig)
 
 
 def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]) -> Iterator[Issue]:
@@ -599,7 +604,7 @@ class Scheduler(threading.Thread):
         """One scheduler pass: one-time runs, then the cron triggers of all projects, then the (slow) polls.
 
         Crons go first so that a slow code-host poll cannot make them miss their minute (#389); the polls stop at
-        ``POLL_BUDGET_S`` and continue in the next tick. A tick slower than ``SLOW_TICK_S`` logs a warning."""
+        ``config.POLL_BUDGET_S`` and continue in the next tick. A tick slower than ``SLOW_TICK_S`` logs a warning."""
         started = time.monotonic()
         self._slowest = (0.0, "")
         self._tick_n += 1
@@ -634,7 +639,7 @@ class Scheduler(threading.Thread):
                     _PollJob(name, spec, lname, i, trig)
                     for lname, triggers in loops
                     for i, trig in enumerate(triggers)
-                    if trig.get("type") in POLL_TRIGGER_TYPES
+                    if _is_poll_trigger(trig)
                 ]
         self._tick_polls(jobs, local, started)
         if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
@@ -855,7 +860,7 @@ class Scheduler(threading.Thread):
         return True
 
     def _tick_polls(self, jobs: list[_PollJob], local: datetime, started: float) -> None:
-        """Run the polling triggers after the crons, within ``POLL_BUDGET_S`` of the tick start (#389).
+        """Run the polling triggers after the crons, within ``config.POLL_BUDGET_S`` of the tick start (#389).
 
         Polls the budget cuts off run first in the next tick (rotation), so a slow repository delays the others by
         at most one tick and never starves them; their own poll intervals still apply."""
@@ -863,9 +868,9 @@ class Scheduler(threading.Thread):
         self._poll_resume = None
         ordered = jobs[first:] + jobs[:first]
         for i, job in enumerate(ordered):
-            if time.monotonic() - started >= POLL_BUDGET_S:
+            if time.monotonic() - started >= config.POLL_BUDGET_S:
                 self._poll_resume = job.key
-                _logger.warning(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=POLL_BUDGET_S))
+                _logger.warning(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=config.POLL_BUDGET_S))
                 return
             with project_github(job.spec), self._timed(job.label):  # Polls with the project's tokens
                 self._poll(job, local)

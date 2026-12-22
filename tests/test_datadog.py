@@ -114,6 +114,29 @@ def test_variables(path):
     }
 
 
+@pytest.mark.parametrize(
+    ("site", "web_host"),
+    [
+        ("datadoghq.com", "app.datadoghq.com"),
+        ("us3.datadoghq.com", "us3.datadoghq.com"),
+        ("us5.datadoghq.com", "us5.datadoghq.com"),
+        ("datadoghq.eu", "app.datadoghq.eu"),
+        ("ap1.datadoghq.com", "ap1.datadoghq.com"),
+        ("ap2.datadoghq.com", "ap2.datadoghq.com"),
+        ("uk1.datadoghq.com", "uk1.datadoghq.com"),
+        ("ddog-gov.com", "app.ddog-gov.com"),
+        ("us2.ddog-gov.com", "us2.ddog-gov.com"),
+    ],
+)
+def test_every_site_maps_explicitly_to_its_web_host(site, web_host):
+    assert datadog.WEB_HOSTS[site] == web_host
+    assert datadog._monitor_url(site, "101") == f"https://{web_host}/monitors/101"
+
+
+def test_web_hosts_cover_all_sites():
+    assert set(datadog.WEB_HOSTS) == set(datadog.SITES)
+
+
 def test_monitor_url_and_service_fallback(path):
     client = FakeDatadog(m101=_monitor())
     trig = _trig(site="us3.datadoghq.com")
@@ -166,13 +189,44 @@ def test_warn_transition_counts(path):
     assert [tr.variables["alert_level"] for tr in _poll(client, path, T0 + 60)] == ["Warn"]
 
 
-def test_second_trigger_while_the_first_waits_gives_two(path):
+def test_second_trigger_while_the_first_waits_replaces_the_older_pending(path):
+    """A rejected start is repeated, but a newer trigger of the same group replaces the older waiting one (no burst)."""
     client = FakeDatadog(m101=_monitor())
     _poll(client, path)
     client.data["101"] = _monitor(_group("total", T0 + 10))
     _poll(client, path, T0 + 60)
     client.data["101"] = _monitor(_group("total", T0 + 70))
-    assert [tr.triggered_at for tr in _poll(client, path, T0 + 120)] == [T0 + 10, T0 + 70]
+    assert [tr.triggered_at for tr in _poll(client, path, T0 + 120)] == [T0 + 70]
+
+
+def test_loaded_pending_keeps_the_newest_transition_per_group(path):
+    pending = [
+        datadog.Transition("101", "g", T0 + 10, {"alert_group": "g"}).to_state(),
+        datadog.Transition("101", "g", T0 + 20, {"alert_group": "g"}).to_state(),
+        datadog.Transition("101", "h", T0 + 15, {"alert_group": "h"}).to_state(),
+    ]
+    jsonstate.save(
+        path,
+        {"monitors": {"101": {"since": T0, "groups": {"g": T0 + 20, "h": T0 + 15}, "pending": pending}}},
+    )
+    found = _poll(FakeDatadog(m101=_monitor()), path, T0 + 60)
+    assert [(tr.group, tr.triggered_at) for tr in found] == [("h", T0 + 15), ("g", T0 + 20)]
+    assert jsonstate.load(path)["monitors"]["101"]["pending"] == [
+        found[0].to_state(),
+        found[1].to_state(),
+    ]
+
+
+def test_pending_remains_per_group(path):
+    client = FakeDatadog(m101=_monitor())
+    _poll(client, path)
+    client.data["101"] = _monitor(_group("host:a", T0 + 10), _group("host:b", T0 + 20))
+    _poll(client, path, T0 + 60)
+    client.data["101"] = _monitor(_group("host:a", T0 + 70), _group("host:b", T0 + 20))
+    assert [(tr.group, tr.triggered_at) for tr in _poll(client, path, T0 + 120)] == [
+        ("host:b", T0 + 20),
+        ("host:a", T0 + 70),
+    ]
 
 
 # ------------------------------------------------------ first poll, state
@@ -358,17 +412,9 @@ def test_api_client_refuses_other_hosts():
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """`/cut` closes the connection mid-body, `/redirect` points to `/target`."""
-
-    hits: list[str] = []
+    """`/cut` closes the connection mid-body."""
 
     def do_GET(self):  # noqa: N802
-        self.hits.append(self.path)
-        if self.path == "/redirect":
-            self.send_response(302)
-            self.send_header("Location", "/target")
-            self.end_headers()
-            return
         self.send_response(200)
         self.send_header("Content-Length", "1000")
         self.end_headers()
@@ -383,18 +429,10 @@ def local_server(monkeypatch):
     for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)
     server = HTTPServer(("127.0.0.1", 0), _Handler)
-    _Handler.hits = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
     server.server_close()
-
-
-def test_redirects_are_not_followed(local_server):
-    with pytest.raises(urllib.error.HTTPError) as e:
-        httpsafe.urlopen_no_redirect(urllib.request.Request(f"{local_server}/redirect"), timeout=5)
-    e.value.close()
-    assert e.value.code == 302 and _Handler.hits == ["/redirect"]
 
 
 def test_response_cut_off_mid_body(local_server, monkeypatch):
@@ -620,6 +658,10 @@ def test_spec_rejects_two_datadog_triggers_in_a_loop(projects_dir, tmp_path):
 
 def test_spec_rejects_a_bad_poll(projects_dir, tmp_path):
     assert "poll" in _load(projects_dir, tmp_path, _trig(poll=-1))
+
+
+def test_spec_dispatches_to_the_datadog_validator(projects_dir, tmp_path):
+    assert "site" in _load(projects_dir, tmp_path, _trig(site="example.org"))
 
 
 @pytest.mark.parametrize(

@@ -41,11 +41,21 @@ SITES = (
     "ddog-gov.com",
     "us2.ddog-gov.com",
 )
+#: Web app host for every site in `SITES` (Datadog's site table): monitor links use these.
+WEB_HOSTS = {
+    "datadoghq.com": "app.datadoghq.com",
+    "us3.datadoghq.com": "us3.datadoghq.com",
+    "us5.datadoghq.com": "us5.datadoghq.com",
+    "datadoghq.eu": "app.datadoghq.eu",
+    "ap1.datadoghq.com": "ap1.datadoghq.com",
+    "ap2.datadoghq.com": "ap2.datadoghq.com",
+    "uk1.datadoghq.com": "uk1.datadoghq.com",
+    "ddog-gov.com": "app.ddog-gov.com",
+    "us2.ddog-gov.com": "us2.ddog-gov.com",
+}
 DEFAULT_SITE = "datadoghq.com"
 DEFAULT_POLL_S = 60
 HTTP_TIMEOUT_S = 15
-#: No further monitor is read once a poll took this long; the next poll continues with it.
-POLL_BUDGET_S = 20.0
 #: Remembered groups per monitor; beyond it the oldest are folded into the monitor's `since`.
 GROUPS_MAX = 5000
 TRIGGER_PREFIX = f"{alerts.TRIGGER_TYPE}:{alerts.SOURCE_DATADOG}:"
@@ -243,9 +253,8 @@ def _service(monitor: dict, group: str) -> str:
 
 
 def _monitor_url(site: str, monitor_id: str) -> str:
-    """Monitor page in the web app (`app.` only on the sites without a subdomain of their own)."""
-    host = site if site.count(".") > 1 else f"app.{site}"
-    return f"https://{host}/monitors/{monitor_id}"
+    """Monitor page in the web app (explicit site → web host mapping, no host heuristic)."""
+    return f"https://{WEB_HOSTS[site]}/monitors/{monitor_id}"
 
 
 def _transition(monitor: dict, monitor_id: str, group: str, at: int, status: str, site: str) -> Transition:
@@ -262,10 +271,23 @@ def _transition(monitor: dict, monitor_id: str, group: str, at: int, status: str
     return Transition(monitor_id, group, at, {**alert.to_vars(), **extra})
 
 
+def _newest_per_group(pending: list[Transition]) -> list[Transition]:
+    """Keep at most the newest pending transition per monitor group.
+
+    While starts are rejected (lock, limit), only the group's latest trigger waits; an older one would otherwise
+    start as a burst once capacity returns. Oldest first."""
+    newest: dict[str, Transition] = {}
+    for tr in pending:
+        previous = newest.get(tr.group)
+        if previous is None or tr.triggered_at >= previous.triggered_at:
+            newest[tr.group] = tr
+    return sorted(newest.values(), key=lambda tr: tr.triggered_at)
+
+
 @dataclass
 class _MonitorState:
     """State of one monitor: `groups` = last handled trigger per group; a group not listed there is new and counts
-    only triggers after `since`; `pending` = transitions whose run has not started yet."""
+    only triggers after `since`; `pending` = transitions whose run has not started yet (newest per group)."""
 
     since: int
     groups: dict[str, int] = field(default_factory=dict)
@@ -281,11 +303,13 @@ class _MonitorState:
         return cls(
             since=since,
             groups={g: at for g, v in (groups if isinstance(groups, dict) else {}).items() if (at := _epoch(v))},
-            pending=[
-                tr
-                for item in (pending if isinstance(pending, list) else [])
-                if (tr := Transition.from_state(monitor_id, item)) is not None
-            ],
+            pending=_newest_per_group(
+                [
+                    tr
+                    for item in (pending if isinstance(pending, list) else [])
+                    if (tr := Transition.from_state(monitor_id, item)) is not None
+                ]
+            ),
         )
 
     def to_dict(self) -> dict:
@@ -294,10 +318,13 @@ class _MonitorState:
 
     def observe(self, monitor: dict, monitor_id: str, site: str) -> None:
         """Add every trigger newer than the last handled one of its group to `pending`."""
+        added: list[Transition] = []
         for group, (at, status) in _triggered_groups(monitor).items():
             if at > self.groups.get(group, self.since):
-                self.pending.append(_transition(monitor, monitor_id, group, at, status, site))
+                added.append(_transition(monitor, monitor_id, group, at, status, site))
                 self.groups[group] = at
+        if added:
+            self.pending = _newest_per_group([*self.pending, *added])
         self._prune()
 
     def _prune(self) -> None:
@@ -315,13 +342,13 @@ def _first_poll(monitor: dict, now: int) -> _MonitorState:
 
 
 def _fetch(client: MonitorClient, ids: list[str], result: PollResult) -> tuple[dict[str, dict], str | None]:
-    """Read the monitors within `POLL_BUDGET_S`; returns them and the monitor the next poll starts with.
+    """Read the monitors within `config.POLL_BUDGET_S`; returns them and the monitor the next poll starts with.
 
     A failed monitor does not stop the others; its state stays as it is, so the next poll catches up."""
     fetched: dict[str, dict] = {}
     started = time.monotonic()
     for monitor_id in ids:
-        if time.monotonic() - started >= POLL_BUDGET_S:
+        if time.monotonic() - started >= config.POLL_BUDGET_S:
             log.warning("on_alert datadog: poll budget used up, monitor %s follows in the next poll", monitor_id)
             return fetched, monitor_id
         try:

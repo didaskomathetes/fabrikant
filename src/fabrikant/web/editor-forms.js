@@ -178,7 +178,7 @@ const GE_TRIGGER_SCHEMAS = {
   ],
   on_alert: [
     ["source", "", GE_FIELD.sel, { options: ["sentry", "cloudwatch", "datadog"], required: true }],
-    ["secret_env", "", GE_FIELD.text],
+    ["secret_env", "", GE_FIELD.text, { requiredWhen: { source: ["sentry", "cloudwatch"] } }],
     ["token_env", "", GE_FIELD.text],
     ["monitors", "list", GE_FIELD.list],
     ["site", "", GE_FIELD.sel, { options: ["", "datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "uk1.datadoghq.com", "ddog-gov.com", "us2.ddog-gov.com"] }],
@@ -225,12 +225,22 @@ function geHint(def) {
   return def[1] ? tOr(`graph.hint.${def[1]}`, def[1]) : "";
 }
 
+// Whether a schema field is required for this object: static `required` or conditional `requiredWhen`
+// (`{field: [values...]}`), e.g. on_alert `secret_env` for the push sources only.
+function geFieldRequired(def, obj) {
+  const opts = def[3] || {};
+  if (opts.requiredWhen) {
+    return Object.entries(opts.requiredWhen).every(([key, values]) => values.includes(obj?.[key]));
+  }
+  return !!opts.required;
+}
+
 // The control of one schema field (input, select, textarea, checkbox with caption).
-function geFieldControl(id, def, val, data) {
+function geFieldControl(id, def, val, data, required = false) {
   const [, , ftype, opts = {}] = def;
   const hint = geHint(def);
   const ph = hint ? ` placeholder="${esc(hint)}"` : "";
-  const req = opts.required ? ' data-ge-req="1" required aria-required="true"' : "";
+  const req = required ? ' data-ge-req="1" required aria-required="true"' : "";
   const attrs = `id="${id}" ${data}${req}`;
   const str = (v) => (v == null ? "" : String(v));
   if (ftype === GE_FIELD.bool) {
@@ -260,7 +270,8 @@ function geFieldHtml(kind, type, def, obj, idx) {
   const key = def[0];
   const id = `ge-${kind}-${idx}-${geIdPart(key)}`;
   const data = `data-ge="${esc(key)}" data-ge-kind="${kind}" data-ge-idx="${idx}"`;
-  return geControl(id, key, geFieldControl(id, def, obj[key], data), !!(def[3] && def[3].required));
+  const required = geFieldRequired(def, obj);
+  return geControl(id, key, geFieldControl(id, def, obj[key], data, required), required);
 }
 
 // Non-schema fields of an object as JSON (so nothing is hidden/lost).

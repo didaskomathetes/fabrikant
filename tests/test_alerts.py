@@ -188,6 +188,19 @@ def test_validate_trigger():
     assert len(alerts.validate_trigger({"type": "on_alert"}, "w")) == 2
 
 
+def test_validate_trigger_is_push_only():
+    """The push validator rejects the polled Datadog source (datadog.validate_trigger handles it)."""
+    datadog_trig = {
+        "type": "on_alert",
+        "source": "datadog",
+        "token_env": "DD_TOKEN",
+        "monitors": [101],
+    }
+    errors = alerts.validate_trigger(datadog_trig, "w")
+    assert any("source" in e and "sentry" in e and "cloudwatch" in e for e in errors)
+    assert alerts.find_trigger({"loops": {"l": {"triggers": [datadog_trig]}}}, "l") is None
+
+
 # ----------------------------------------------------------- alert_route Step
 def test_alert_route_none_for_unmapped_category():
     from fabrikant.steps.alert_route import _step_alert_route
