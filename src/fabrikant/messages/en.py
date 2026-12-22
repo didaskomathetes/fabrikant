@@ -646,6 +646,12 @@ MESSAGES: dict[str, str] = {
     "server.limit_must_be_1": "limit must be >= 1",
     "server.base_hash_must_be_a": "base_hash must be a string",
     "server.vars_must_be_an_object": "vars must be an object (K=V)",
+    "datadog.token_not_in_spec": "{where}: on_alert (datadog): token does not belong in the spec — use token_env (env name)",  # nosec B105 # i18n message text, not a credential
+    "datadog.needs_token_env": "{where}: on_alert (datadog) needs token_env (name of the env variable holding the Datadog access token)",  # nosec B105 # i18n message text, not a credential
+    "datadog.needs_monitors": "{where}: on_alert (datadog) needs monitors (non-empty allowlist of monitor ids)",
+    "datadog.unknown_site": "{where}: on_alert (datadog) site must be one of {sites}",
+    "datadog.push_only_keys": "{where}: on_alert (datadog) polls and takes no {keys}; remove it",
+    "datadog.one_trigger_per_loop": "{where}: only one on_alert trigger with source datadog per loop; list all monitors in it",
     "slack.on_slack_token_does_not": "{where}: on_slack token does not belong in the spec — use token_env (env name)",  # nosec B105 # i18n message text, not a credential
     "slack.on_slack_needs_token_env": "{where}: on_slack needs token_env (name of the env variable holding the bot token)",  # nosec B105 # i18n message text, not a credential
     "slack.on_slack_needs_channels_non": "{where}: on_slack needs channels (non-empty whitelist of channel IDs like C0123ABC)",

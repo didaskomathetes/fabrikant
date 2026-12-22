@@ -781,7 +781,7 @@
         "labels": { "x-types": ["on_issue", "on_pr"], "type": "array", "items": { "type": "string" }, "description": "on_issue/on_pr: label filter (AND semantics)." },
         "priority_labels": { "x-types": ["on_issue"], "type": "array", "items": { "type": "string" }, "description": "on_issue: labels used to sort candidates (first match wins, ADR 0021)." },
         "exclude_labels": { "x-types": ["on_issue", "on_pr"], "type": "array", "items": { "type": "string" }, "description": "on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059)." },
-        "poll": { "x-types": ["on_issue", "on_pr", "on_slack"], "$ref": "#/$defs/numeric", "description": "on_issue/on_pr/on_slack: poll interval in seconds (>= 0)." },
+        "poll": { "x-types": ["on_issue", "on_pr", "on_alert", "on_slack"], "$ref": "#/$defs/numeric", "description": "on_issue/on_pr/on_slack, on_alert with source datadog: poll interval in seconds (>= 0)." },
         "reconcile": {
           "x-types": ["on_issue", "on_pr"],
           "oneOf": [
@@ -804,7 +804,7 @@
           "x-types": ["on_webhook", "on_alert"],
           "type": "string",
           "minLength": 1,
-          "description": "on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required)."
+          "description": "on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required, except for on_alert with source datadog)."
         },
         "map": {
           "x-types": ["on_webhook"],
@@ -820,14 +820,27 @@
         "source": {
           "x-types": ["on_alert"],
           "type": "string",
-          "enum": ["sentry", "cloudwatch"],
-          "description": "on_alert: alert source (required)."
+          "enum": ["sentry", "cloudwatch", "datadog"],
+          "description": "on_alert: alert source (required). sentry and cloudwatch send alerts to the alert route (secret_env); datadog is polled (token_env, monitors)."
+        },
+        "monitors": {
+          "x-types": ["on_alert"],
+          "type": "array",
+          "minItems": 1,
+          "items": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string", "pattern": "^[1-9][0-9]{0,18}$" }] },
+          "description": "on_alert with source datadog: non-empty allowlist of Datadog monitor ids (required there)."
+        },
+        "site": {
+          "x-types": ["on_alert"],
+          "type": "string",
+          "enum": ["datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "uk1.datadoghq.com", "ddog-gov.com", "us2.ddog-gov.com"],
+          "description": "on_alert with source datadog: Datadog site; the API is https://api.<site> (default datadoghq.com)."
         },
         "token_env": {
-          "x-types": ["on_slack"],
+          "x-types": ["on_alert", "on_slack"],
           "type": "string",
           "minLength": 1,
-          "description": "on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec)."
+          "description": "on_slack, on_alert with source datadog: name of the environment variable holding the bot token or Datadog access token (required there; the token itself never goes into the spec)."
         },
         "channels": {
           "x-types": ["on_slack"],
@@ -847,7 +860,12 @@
         },
         {
           "if": { "properties": { "type": { "const": "on_alert" } } },
-          "then": { "required": ["source", "secret_env"] }
+          "then": {
+            "required": ["source"],
+            "if": { "required": ["source"], "properties": { "source": { "const": "datadog" } } },
+            "then": { "required": ["token_env", "monitors"] },
+            "else": { "required": ["secret_env"] }
+          }
         },
         {
           "if": { "properties": { "type": { "const": "on_slack" } } },

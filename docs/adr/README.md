@@ -60,7 +60,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0040](0040-on-slack-trigger.md) | `on_slack` trigger (polling, bot token, whitelist) | Accepted; references fixed 2026-12-02 |
 | [0043](0043-reconcile-dedup-queue-and-paused.md) | Reconcile dedup — queued triggers and paused runs | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0044](0044-acp-backend-observation.md) | ACP backend (OpenHands via SDK/ACP) — observe, do not adopt | Accepted (2026-11-13); references fixed 2026-11-26 |
-| [0045](0045-incident-roundtrip.md) | Incident roundtrip (Sentry/CloudWatch → triage → hotfix PR) | Accepted (2026-11-13); references fixed 2026-11-26 and 2026-12-02 |
+| [0045](0045-incident-roundtrip.md) | Incident roundtrip (Sentry/CloudWatch → triage → hotfix PR) | Accepted (2026-11-13); references fixed 2026-11-26 and 2026-12-02; amended 2026-12-22 (Datadog as a polled `on_alert` source) |
 | [0046](0046-oidc-login.md) | OIDC login (generic client, optional extra `fabrikant[oidc]`) | Accepted (2026-11-13); references fixed 2026-12-02 |
 | [0047](0047-spec-sources-vars-templates.md) | Spec sources (`FABRIKANT_PROJECTS_PATH`, target repo), spec-relative paths, `vars`, loop templates | Accepted, addendum 2026-11-03 (worktrees outside the checkout) proposed; addendum 2026-12-06 (host script rewrites stay trusted, worktree copies use `$PWD`); addendum 2026-12-19 (packaged helper scripts of the running version resolve before local copies, ADR 0107); addendum amended 2026-12-20: compatibility shims for packaged helpers exempt from drift (ADR 0107); references fixed 2026-12-02 |
 | [0049](0049-ui-i18n.md) | UI language — message catalogs de/en, locale formatting | Accepted; references fixed 2026-12-02 |

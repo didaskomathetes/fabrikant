@@ -177,8 +177,12 @@ const GE_TRIGGER_SCHEMAS = {
     ["map", "json", GE_FIELD.json],
   ],
   on_alert: [
-    ["source", "", GE_FIELD.sel, { options: ["sentry", "cloudwatch"], required: true }],
-    ["secret_env", "", GE_FIELD.text, { required: true }],
+    ["source", "", GE_FIELD.sel, { options: ["sentry", "cloudwatch", "datadog"], required: true }],
+    ["secret_env", "", GE_FIELD.text],
+    ["token_env", "", GE_FIELD.text],
+    ["monitors", "list", GE_FIELD.list],
+    ["site", "", GE_FIELD.sel, { options: ["", "datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "uk1.datadoghq.com", "ddog-gov.com", "us2.ddog-gov.com"] }],
+    ["poll", "seconds", GE_FIELD.num],
   ],
   on_slack: [
     ["token_env", "", GE_FIELD.text, { required: true }],

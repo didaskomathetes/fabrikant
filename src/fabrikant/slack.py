@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlencode
 
-from . import config, httpsafe
+from . import config, httpsafe, jsonstate
 from .i18n import t
 
 SLACK_API = "https://slack.com/api"
@@ -249,21 +249,6 @@ def state_path(project: str, loop: str) -> Path:
     return config.STATE_DIR / "slack" / f"{project}__{loop}.json"
 
 
-def _load(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _save(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data))
-    tmp.replace(path)
-
-
 def poll(
     client: SlackClient,
     trig: dict,
@@ -293,7 +278,7 @@ def poll(
     state so parallel `mark_started` updates are not lost."""
     channels = list(dict.fromkeys(str(c) for c in trig.get("channels") or []))
     with _state_lock:
-        state = _load(path)
+        state = jsonstate.load(path)
         ranges: dict[str, tuple[str, str | None]] = {}
         for channel in channels:
             st = _channel_state(state, channel)
@@ -301,7 +286,7 @@ def poll(
                 st["cursor"] = now_ts
             else:
                 ranges[channel] = (st["cursor"], st.get("gap_latest"))
-        _save(path, state)
+        jsonstate.save(path, state)
     pages = max_pages(trig)
     fetched: dict[str, History] = {}
     for channel, (oldest, latest) in ranges.items():
@@ -314,7 +299,7 @@ def poll(
     rules = _MatchRules(pattern=trig.get("pattern"), max_chars=max_alert_chars(trig), defer_seen=defer_seen)
     alerts: list[Alert] = []
     with _state_lock:
-        state = _load(path)
+        state = jsonstate.load(path)
         for channel in ranges:
             st = _channel_state(state, channel)
             pending = _pending_alerts(st, channel)
@@ -323,7 +308,7 @@ def poll(
             if channel not in fetched:
                 continue
             alerts.extend(_merge_history(st, channel, fetched[channel], pending, rules))
-        _save(path, state)
+        jsonstate.save(path, state)
     return alerts
 
 
@@ -416,7 +401,7 @@ def _accept(st: dict, channel: str, msg: dict, pending: dict[str, Alert], rules:
 def mark_started(path: Path, alert: Alert) -> None:
     """Move a claimed alert from `pending` to `seen` (persistent dedup)."""
     with _state_lock:
-        state = _load(path)
+        state = jsonstate.load(path)
         st = state.get(alert.channel)
         if not isinstance(st, dict):
             return
@@ -427,4 +412,4 @@ def mark_started(path: Path, alert: Alert) -> None:
         if alert.ts not in seen:
             seen.append(alert.ts)
         st["seen"] = seen[-SEEN_MAX:]
-        _save(path, state)
+        jsonstate.save(path, state)
