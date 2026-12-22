@@ -111,6 +111,15 @@ connections. When it is exhausted the proxy refuses new connections and the affe
 until its step timeout — a step that times out while idle is the signature. Raise the value (and restart the
 proxy via `helm upgrade` / `fabrikant egress start`) when steps fetch dependencies in parallel.
 
+### HTTPS-only egress
+
+`egressProxy.httpsOnly: true` (Kubernetes; `chat.httpsOnly` for the chat proxy) / `FABRIKANT_EGRESS_HTTPS_ONLY`
+(Docker) drops `ConnectPort 80`: the proxy renders only `ConnectPort 443` and accepts no CONNECT tunnel to port 80.
+On Kubernetes the chart's NetworkPolicies also allow only TCP 443, which blocks plain absolute-form HTTP to port 80
+as well. On Docker there is no NetworkPolicy, and tinyproxy's `ConnectPort` governs the CONNECT method only, so a
+plain `GET http://allowed-host/` still leaves the proxy on port 80. The default keeps ports 80 and 443. DNS and the
+chat MCP listener are unaffected.
+
 ### Egress proxy idle timeout
 
 `egressProxy.idleTimeout` (Kubernetes) / `FABRIKANT_EGRESS_IDLE_TIMEOUT` (Docker), default 600, range 1-86400,

@@ -11,6 +11,9 @@ All notable changes to fabrikant are documented here. The format follows
 - The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
   pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
   and other commands added in gh 2.48+ work in containers (#571).
+- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
+  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
+  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
 
 ## [0.4.0] - 2026-12-21
 

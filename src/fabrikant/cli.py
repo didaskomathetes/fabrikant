@@ -69,7 +69,7 @@ from .runrequest import RUN_REQUEST_ENV, RunRequest
 from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError, RunStoreError
 from .server import serve
-from .specs import collect_projects, identity_warnings, load_projects, run_var_conflict
+from .specs import collect_projects, identity_warnings, load_projects, load_spec, run_var_conflict
 
 # Exit codes of `golden` / `eval`: a real regression must be distinguishable from infrastructure errors.
 EXIT_OK = 0
@@ -241,13 +241,15 @@ def _warn_connection_refs(name: str, spec: dict) -> None:
 
 
 def cmd_project(args):
-    """project add <repo-path> — register a target repo with `.fabrikant/fabrikant.yaml` (ADR 0047)."""
+    """project add <repo-path> [--paused] — register a target repo with `.fabrikant/fabrikant.yaml` (ADR 0047)."""
     try:
-        spec = spec_sources.register_target(args.path)
+        spec = spec_sources.register_target(args.path, paused=args.paused, actor=_cli_actor())
     except ValueError as e:
         print(t("cli.error", error=e))
         sys.exit(1)
     print(t("cli.registered", spec=spec))
+    if args.paused:
+        print(t("cli.project_paused", project=load_spec(spec)["name"]))
 
 
 def cmd_template(args):
@@ -1211,6 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("project", help=t("cli.help.project"))
     p.add_argument("action", choices=("add",))
     p.add_argument("path", help=t("cli.help.project_path"))
+    p.add_argument("--paused", action="store_true", help=t("cli.help.project_paused"))
     p.set_defaults(func=cmd_project)
 
     p = sub.add_parser("template", help=t("cli.help.template"))

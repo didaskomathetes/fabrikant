@@ -75,7 +75,9 @@ spec:
               {{- toYaml $policy.blockedCidrs | nindent 14 }}
       ports:
         - {protocol: TCP, port: 443}
+        {{- if not .Values.egressProxy.httpsOnly }}
         - {protocol: TCP, port: 80}
+        {{- end }}
     {{- with $policy.proxyExtraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
