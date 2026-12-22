@@ -22,17 +22,17 @@ from fabrikant.secrets import MASKED_VALUE
 
 
 def _chain(**kw):
-    base: dict[str, Any] = dict(
-        project="p",
-        loop="l",
-        trigger_key="k",
-        state=ChainState.EXHAUSTED,
-        next_attempt_at="",
-        last_run_id="r1",
-        claimed_run_id="",
-        created="",
-        updated="",
-    )
+    base: dict[str, Any] = {
+        "project": "p",
+        "loop": "l",
+        "trigger_key": "k",
+        "state": ChainState.EXHAUSTED,
+        "next_attempt_at": "",
+        "last_run_id": "r1",
+        "claimed_run_id": "",
+        "created": "",
+        "updated": "",
+    }
     base.update(kw)
     return RetryChain(**base)
 

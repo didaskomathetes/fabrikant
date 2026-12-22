@@ -883,7 +883,7 @@ def _checkout_root(ctx: dict) -> Path | None:
     return top if top is not None and origin_url(top) else None
 
 
-def _merge_directly(
+def _merge_directly(  # noqa: C901 - pre-existing (#904)
     provider: Provider,
     repo: str,
     pr_number: int,

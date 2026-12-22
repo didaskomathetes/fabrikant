@@ -9,7 +9,8 @@ It installs:
 - the **egress proxy** (tinyproxy with the default-deny allowlist of ADR 0051; its rules are rendered by
   `fabrikant.egress`, as for the Docker sandbox),
 - **NetworkPolicies**: default deny for every pod of the namespace; execution pods may only reach the proxy (no
-  DNS, no Kubernetes API, no cloud metadata, no LAN); the proxy reaches DNS and the internet on 80/443 except
+  DNS, no Kubernetes API, no cloud metadata, no LAN); the proxy reaches DNS and the internet on 443 (and 80 unless
+  `egressProxy.httpsOnly: true`) except
   private and link-local ranges (`egressProxy.privateHosts` is the one opt-in: listed private CIDRs — RFC1918
   ranges only — on listed ports, for the proxy pods only; see [security](../../../docs/security.md)),
 - a **Role** for the accounts that create execution pods (`executor.serviceAccounts`): pods and `pods/exec` in
@@ -18,7 +19,8 @@ It installs:
 - a `helm test` pod that checks from inside the namespace that blocked traffic is blocked,
 - with `chat.enabled`, the **chat profile** (ADR 0078 "Chat copilot"): a second proxy whose allowlist is only the
   chat CLIs' API hosts and the server's chat MCP listener (`chat.mcpUrl`), NetworkPolicies that let chat pods
-  (component `chat-sandbox`) reach only that proxy and that proxy reach only DNS, the internet on 80/443 and the
+  (component `chat-sandbox`) reach only that proxy and that proxy reach only DNS, the internet on 443 (and 80 unless
+  `chat.httpsOnly: true`) and the
   listener's port on the server pods, and a second `helm test` pod that also proves the step proxy unreachable and
   the listener reachable (it answers 401 without a token). Step pods cannot reach the chat proxy or the listener.
   One proxy per profile, not one proxy with per-client allowlists: tinyproxy has one filter per instance, and two
@@ -42,6 +44,11 @@ client connections; the chat proxy uses the same value. Parallel dependency down
 exhausted the proxy refuses new connections and such steps stall without output until their step timeout. Raise
 the value when steps fetch dependencies in parallel; like the allowlist it is hashed into the pod annotation, so
 `helm upgrade` restarts the proxy with the new cap.
+
+**HTTPS-only egress.** `egressProxy.httpsOnly: true` (and `chat.httpsOnly: true` for the chat proxy) drops
+`ConnectPort 80`: the proxy renders only `ConnectPort 443` (no CONNECT tunnel to port 80) and its NetworkPolicy
+allows only TCP 443, which also blocks plain HTTP on port 80 (the default keeps 80 and 443). `helm test` then also
+asserts that CONNECT to port 80 is refused. DNS and the chat MCP listener are unaffected.
 
 **Idle timeout.** `egressProxy.idleTimeout` (default 600 s, tinyproxy `Timeout`, 1-86400) closes proxied
 connections that stay idle that long; both proxies use it. It does not touch step timeouts. See the
@@ -93,5 +100,6 @@ Every value with type, default and description: [Helm values](../../../docs/helm
 - No admission policy yet: the executor Role may create any pod in this namespace. The `restricted` Pod Security
   Standard of the namespace forbids privileged pods, host namespaces and host paths; an image allowlist and a
   required "no ServiceAccount token" are not enforced by the cluster (#140).
-- The proxy allows HTTP CONNECT to allowlisted domains on 80/443; what goes through it is not inspected.
+- The proxy allows HTTP CONNECT to allowlisted domains on 443 (and 80 unless `egressProxy.httpsOnly: true`); what
+  goes through it is not inspected.
 - Per-pod process limits come from the node (`podPidsLimit`), not from fabrikant.

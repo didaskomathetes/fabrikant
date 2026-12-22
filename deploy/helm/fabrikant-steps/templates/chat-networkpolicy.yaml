@@ -68,7 +68,9 @@ spec:
               {{- toYaml $policy.blockedCidrs | nindent 14 }}
       ports:
         - {protocol: TCP, port: 443}
+        {{- if not .Values.chat.httpsOnly }}
         - {protocol: TCP, port: 80}
+        {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:

@@ -851,6 +851,29 @@ def test_post_token_required(fabrikant_url, monkeypatch):
 
 
 # ---------------------------------------------------------------- Pause/Disable (ADR 0019)
+def test_post_projects_registers_paused(fabrikant_url, tmp_path):
+    repo = tmp_path / "svc"
+    (repo / ".fabrikant").mkdir(parents=True)
+    (repo / ".fabrikant" / "fabrikant.yaml").write_text(
+        f"root: {repo}\nloops:\n  l1:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
+    )
+    status, body, _ = _req(f"{fabrikant_url}/api/projects", "POST", {"path": str(repo), "paused": True})
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["ok"] and payload["project"] == "svc" and payload["paused"] is True
+    _, projects, _ = _get(f"{fabrikant_url}/api/projects")
+    project = next(p for p in json.loads(projects) if p["name"] == "svc")
+    assert project["state"]["state"] == "paused"
+
+
+def test_post_projects_validation_errors(fabrikant_url, tmp_path):
+    url = f"{fabrikant_url}/api/projects"
+    assert _req(url, "POST", {})[0] == 400
+    assert _req(url, "POST", {"path": "  "})[0] == 400
+    assert _req(url, "POST", {"path": str(tmp_path), "paused": "yes"})[0] == 400
+    assert _req(url, "POST", {"path": str(tmp_path / "missing")})[0] == 400
+
+
 def test_post_state_roundtrip(fabrikant_url):
     status, body, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "paused", "loop": "t"})
     assert status == 200 and json.loads(body)["state"] == "paused"

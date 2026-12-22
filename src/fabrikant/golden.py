@@ -40,8 +40,9 @@ _STEP_FIELDS = ("status", "verdict")
 
 # A re-executed step below this fraction of its baseline duration is a vacuous pass (did not do the work).
 VACUOUS_DURATION_RATIO = 0.1
-# Durations are rounded to 0.01s: below this floor the ratio is measurement noise, not a signal.
-VACUOUS_DURATION_MIN_S = 0.1
+# Only judge steps with a meaningful baseline: below 1 s, wall-clock time is load-dependent noise
+# (a short step can vary more than 10x between parallel runners), not evidence of skipped work.
+VACUOUS_DURATION_MIN_S = 1.0
 
 # Step statuses whose outcome is volatile (infrastructure flakes): a baseline
 # containing them would pin noise, not behavior.

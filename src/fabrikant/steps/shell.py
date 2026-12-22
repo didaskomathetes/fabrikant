@@ -153,7 +153,7 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
-def _step_shell(ctx: dict, step: dict, emit) -> dict:
+def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existing (#904)
     raw_cmd = step["cmd"]
     env_step = step.get("env") or {}
     # Guard (issue #62): fail fast only on real danger — an
@@ -237,7 +237,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     project, run_id = ctx.get("project"), ctx.get("run_id")
     artifact_entries = step_artifacts.parse(step, "artifacts")
     input_entries = step_artifacts.parse(step, "inputs")
-    if (artifact_entries or input_entries) and sandboxed and not (project and run_id):
+    if (artifact_entries or input_entries) and not (project and run_id):
         emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
     loaded: list[tuple[str, bytes]] = []
     if input_entries and project and run_id:

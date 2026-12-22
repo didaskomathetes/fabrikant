@@ -110,7 +110,7 @@ def test_no_partial_file_on_crash(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         _step_state(ctx, {"type": "state", "action": "set", "key": "x", "value": "v"}, lambda _m: None)
     # no .tmp leftovers in state/
-    leftovers = [p for p in (tmp_path / "state").glob(".state-*.tmp")] if (tmp_path / "state").exists() else []
+    leftovers = list((tmp_path / "state").glob(".state-*.tmp")) if (tmp_path / "state").exists() else []
     assert leftovers == []
 
 
