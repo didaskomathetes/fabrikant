@@ -255,7 +255,7 @@ def test_missing_prompt_file_refused_by_snapshot_validate_and_load(tmp_path):
         spec_snapshot.build_snapshot(spec)
     spec_path = tmp_path / "specs" / "snap.fabrikant.yaml"
     spec_path.write_text(
-        f"name: snap\nroot: {tmp_path}\nloops:\n  s:\n    steps:\n      - {dict(type='agent', name='a', prompt_file='nope.md')}\n"
+        f"name: snap\nroot: {tmp_path}\nloops:\n  s:\n    steps:\n      - {{'type': 'agent', 'name': 'a', 'prompt_file': 'nope.md'}}\n"
     )
     with pytest.raises(ValueError, match="nope"):
         specs.load_spec(spec_path)
@@ -289,7 +289,7 @@ def test_absolute_prompt_outside_spec_dir_refused_at_load(tmp_path):
     assert spec_snapshot.load_snapshot_errors(spec)
     spec_path = tmp_path / "specs" / "snap.fabrikant.yaml"
     spec_path.write_text(
-        f"name: snap\nroot: {tmp_path}\nloops:\n  s:\n    steps:\n      - {dict(type='agent', name='a', prompt_file=str(outside))}\n"
+        f"name: snap\nroot: {tmp_path}\nloops:\n  s:\n    steps:\n      - {{'type': 'agent', 'name': 'a', 'prompt_file': {str(outside)!r}}}\n"
     )
     with pytest.raises(ValueError, match="outside the spec directory|außerhalb des Spec-Verzeichnisses"):
         specs.load_spec(spec_path)

@@ -298,17 +298,17 @@ CHAT_SETTINGS = {**ISOLATED, "FABRIKANT_K8S_CHAT_PROXY_URL": "http://10.0.0.9:88
 def _chat_request(**kw):
     from fabrikant.k8s.request import PodRequest
 
-    base = dict(
-        session_id="s1",
-        image="img",
-        ref="r",
-        cmd=("claude",),
-        env_keys=("FABRIKANT_CHAT_MCP_TOKEN",),
-        in_bundle="/b",
-        out_dir="/o",
-        profile="chat",
-        mcp_url="http://mcp.srv.svc:8766",
-    )
+    base = {
+        "session_id": "s1",
+        "image": "img",
+        "ref": "r",
+        "cmd": ("claude",),
+        "env_keys": ("FABRIKANT_CHAT_MCP_TOKEN",),
+        "in_bundle": "/b",
+        "out_dir": "/o",
+        "profile": "chat",
+        "mcp_url": "http://mcp.srv.svc:8766",
+    }
     return PodRequest(**{**base, **kw})
 
 

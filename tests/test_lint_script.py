@@ -199,7 +199,7 @@ def test_project_option_lints_another_checkout_and_keeps_reports_there(tmp_path)
     assert p.returncode == 0, p.stdout + p.stderr
     assert (project / "reports" / "external-issues.json").is_file()
     assert not (tmp_path / "reports").exists()
-    assert {line for line in cwd_log.read_text().splitlines()} == {str(project)}
+    assert set(cwd_log.read_text().splitlines()) == {str(project)}
 
 
 def test_lint_project_dir_env_selects_the_project(tmp_path):
