@@ -183,7 +183,7 @@ def test_realistic_host_env_is_stripped_and_overridden():
     assert env["XDG_CONFIG_HOME"] == "/home/agent/.config"
     assert env["XDG_CACHE_HOME"] == "/home/agent/.cache"
     assert env["TMPDIR"] == "/tmp"
-    assert env["UV_CACHE_DIR"] == "/work/.uv-cache"  # next to the clone /work/repo, not in it
+    assert env["UV_CACHE_DIR"] == "/tmp/uv-cache"  # outside /work (the worktree), never bundled
     assert env["TZ"] == "UTC" and env["USER"] == "dom"
     assert "PATH" not in env
     # No host path may end up in the effective env.

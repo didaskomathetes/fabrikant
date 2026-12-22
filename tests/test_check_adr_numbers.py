@@ -165,19 +165,44 @@ def test_fix_renumbers_staged_collision(mod, repo):
     assert mod.main(["check"]) == 0  # fix → check: the index shows no old number anymore
 
 
-def test_fix_updates_ignored_reference_file(mod, repo):
+def test_fix_updates_untracked_but_not_ignored_reference_files(mod, repo):
     (repo / ".gitignore").write_text("generated/\n")
     generated = repo / "generated"
     generated.mkdir()
-    reference = generated / "report.md"
-    reference.write_text("See ADR 0005 and 0005-new.md\n")
+    ignored = generated / "report.md"
+    ignored.write_text("See ADR 0005 and 0005-new.md\n")
+    untracked = repo / "notes.md"
+    untracked.write_text("See ADR 0005 and 0005-new.md\n")
     _add(repo, "0005-new.md", "# ADR 0005: new\n")
     _git(repo, "add", ".gitignore")
     _git(repo, "commit", "-m", "ignore generated reports")
 
     mod.fix("origin/main")
 
-    assert reference.read_text() == "See ADR 0006 and 0006-new.md\n"
+    assert ignored.read_text() == "See ADR 0005 and 0005-new.md\n"
+    assert untracked.read_text() == "See ADR 0006 and 0006-new.md\n"
+
+
+def test_fix_skips_large_ignored_cache_directory(mod, repo, monkeypatch):
+    """An ignored cache (e.g. .uv-cache with thousands of wheels) is never walked or read."""
+    (repo / ".gitignore").write_text(".uv-cache/\n")
+    cache = repo / ".uv-cache"
+    cache.mkdir()
+    for i in range(2000):
+        (cache / f"package-{i}.whl").write_bytes(b"wheel")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore uv cache")
+    _add(repo, "0005-new.md")
+    original_read_text = Path.read_text
+
+    def guarded_read_text(self, *args, **kwargs):
+        if self.is_relative_to(cache):
+            raise AssertionError(f"read ignored cache file {self}")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read_text)
+
+    assert mod.fix("origin/main") == [("docs/adr/0005-new.md", "docs/adr/0006-new.md")]
 
 
 # ---------------------------------------------------------------- open PRs (renumbering 2026-10-20)

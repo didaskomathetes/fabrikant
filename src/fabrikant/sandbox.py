@@ -132,6 +132,9 @@ IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
 WORK_DIR = "/work"
+# uv cache on the container's /tmp, away from the worktree: the clone and helpers walking it
+# (e.g. check-adr-numbers.py) must never see or bundle the downloaded wheels.
+UV_CACHE_DIR = "/tmp/uv-cache"  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
 # `github_identity` (#573): the host keeps a role-only token file fresh in a directory mounted read-only here;
 # the `gh` wrapper first in PATH reads it per call, so runs > 1h outlive their 1h installation token.
 DOCKER_GH_DIR = "/fabrikant-gh"
@@ -244,9 +247,7 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "XDG_CACHE_HOME": "/home/agent/.cache",
     "XDG_STATE_HOME": "/home/agent/.local/state",
     "TMPDIR": "/tmp",  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
-    # uv cache onto the large /work tmpfs, next to (not inside) the clone: HOME is too small for
-    # the wheels of a `uv sync`, and inside the clone it ended up in the result diff.
-    "UV_CACHE_DIR": f"{WORK_DIR}/.uv-cache",
+    "UV_CACHE_DIR": UV_CACHE_DIR,
 }
 
 _TRUTHY = ("1", "true", "yes", "on")
