@@ -14,7 +14,9 @@ Selection order (first match wins):
 The name is resolved to a factory via the :mod:`fabrikant.hosting.registry`; the factory
 builds the adapter. Credential resolution lives in the adapters: GitHub reads
 ``GITHUB_TOKEN`` / ``GITHUB_REVIEWER_TOKEN`` (env or token file, ADR 0010); GitLab
-reads ``FABRIKANT_GITLAB_TOKEN`` (env) or ``~/.config/gitlab/token`` (see
+resolves a per-role project access token (``FABRIKANT_BUILDER_TOKEN`` /
+``FABRIKANT_REVIEWER_TOKEN`` / …) and falls back to ``FABRIKANT_GITLAB_TOKEN``
+(env) or ``~/.config/gitlab/token`` (see
 :func:`fabrikant.hosting.gitlab.gitlab_token`).
 """
 
@@ -78,9 +80,9 @@ def get_provider(repo: str | None = None, spec: dict | None = None, role: str = 
     ``hosting:`` value raises :class:`HostingConfigError` (no silent fallback). The name is resolved to a
     factory via the registry, which builds the adapter.
 
-    ``role`` selects the GitHub dual-identity (ADR 0010); it is ignored by adapters
-    that use a single token (e.g. GitLab). ``spec`` may be ``None`` — then the active
-    run spec (bound by the engine via :func:`spec_context`) is used.
+    ``role`` selects the code-host identity (ADR 0010): GitHub's dual identity or
+    GitLab's per-role project access tokens. ``spec`` may be ``None`` — then the
+    active run spec (bound by the engine via :func:`spec_context`) is used.
     """
     spec = spec if spec is not None else current_spec()
     hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()

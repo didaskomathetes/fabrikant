@@ -54,6 +54,37 @@ def test_token_file_is_re_read_on_every_call(monkeypatch, tmp_path):
     assert gitops._gh_token_safe("dev") == "rotated"  # picked up without a restart
 
 
+def test_identity_env_gitlab_uses_role_token(monkeypatch):
+    from fabrikant.hosting.select import spec_context
+
+    monkeypatch.setenv("FABRIKANT_REVIEWER_TOKEN", "rev-tok")
+    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", "single")
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-dev")
+    with spec_context({"hosting": "gitlab", "gitlab_host": "gitlab.example.com"}):
+        env = gitops.identity_env("reviewer")
+    assert env["FABRIKANT_GITLAB_TOKEN"] == "rev-tok"
+    assert env["FABRIKANT_GITLAB_HOST"] == "gitlab.example.com"
+    assert env[gitops.GH_IDENTITY_VAR] == "reviewer"
+    assert env["GITHUB_TOKEN"] == "" and env["GH_TOKEN"] == ""
+
+
+def test_identity_env_gitlab_missing_token_raises(monkeypatch):
+    from fabrikant.hosting.select import spec_context
+
+    for key in ("FABRIKANT_REVIEWER_TOKEN", "FABRIKANT_GITLAB_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN_FILE", "/nonexistent/token")
+    with spec_context({"hosting": "gitlab"}), pytest.raises(RuntimeError, match="FABRIKANT_REVIEWER_TOKEN"):
+        gitops.identity_env("reviewer")
+
+
+def test_cleared_tokens_clears_gitlab_too():
+    cleared = gitops.cleared_tokens()
+    assert cleared["FABRIKANT_GITLAB_TOKEN"] == ""
+    assert cleared["FABRIKANT_BUILDER_TOKEN"] == ""
+    assert cleared["FABRIKANT_REVIEWER_TOKEN"] == ""
+
+
 def test_missing_reviewer_token_raises(monkeypatch):
     monkeypatch.delenv("GITHUB_REVIEWER_TOKEN", raising=False)
     monkeypatch.setenv("FABRIKANT_ENV_FILE", "/nonexistent/.env")

@@ -25,7 +25,7 @@ from ..failures import (
     from_result,
     is_context_exhausted,
 )
-from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
+from ..gitops import cleared_tokens, identity_env, subprocess_env, token_overrides
 from ..i18n import t as _t
 from ..memory import gateway as memory_gateway
 from ..memory import run_proposals as memory_proposals
@@ -459,7 +459,7 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
     if not isinstance(be, OneShotCliBackend):
         return _t("steps.agent.github_identity_only_for_cli", v1=be.name)
     try:
-        be.extra_env = github_env(role)
+        be.extra_env = identity_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
     # With a GitHub identity the agent pushes and posts itself: a rejected result is not restarted (#595),

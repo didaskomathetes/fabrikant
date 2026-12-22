@@ -177,7 +177,11 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_COMMIT_VIA` | `git` | How commits are pushed: `git` or `api` (the project's `commit_via` wins) |
 | `FABRIKANT_REVIEWER_LOGIN` | — | Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do |
 | `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host (the spec's `gitlab_host` wins) |
-| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token |
+| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token (fallback for every role) |
+| `FABRIKANT_BUILDER_TOKEN` (secret) | — | GitLab project access token for the builder (`dev`) role |
+| `FABRIKANT_REVIEWER_TOKEN` (secret) | — | GitLab project access token for the reviewer role |
+| `FABRIKANT_PUSHER_TOKEN` (secret) | — | GitLab project access token for the pusher role (Maintainer) |
+| `FABRIKANT_READER_TOKEN` (secret) | — | GitLab project access token for the read-only role |
 | `FABRIKANT_GITLAB_TOKEN_FILE` | `~/.config/gitlab/token` | File holding the GitLab token |
 
 ### Set by fabrikant or its tests
@@ -253,6 +257,17 @@ loops:
 and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
 the `api` scope covers the API and git; a project or group access token also needs `write_repository`. A sandboxed
 agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+
+**Scoped identities.** GitLab has no GitHub Apps, so each role can use a separate
+project access token (one bot user per token): `dev` → `FABRIKANT_BUILDER_TOKEN`
+(Developer, `api` + `read_repository` + `write_repository`), `reviewer` →
+`FABRIKANT_REVIEWER_TOKEN` (Developer, `api` + `read_repository` — cannot push),
+`pusher` → `FABRIKANT_PUSHER_TOKEN` (Maintainer), `reader` → `FABRIKANT_READER_TOKEN`
+(Reporter, `read_api` + `read_repository`). An unset role variable falls back to
+`FABRIKANT_GITLAB_TOKEN` / the token file. `github_identity:` steps on GitLab get
+`FABRIKANT_GITLAB_TOKEN` set to the role token. Every write needs the indivisible
+`api` scope, so a reviewer token can still write issues — narrowing is by role and
+repository scopes, not by resource.
 
 `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
 when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else

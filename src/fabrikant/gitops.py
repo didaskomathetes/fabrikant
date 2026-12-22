@@ -128,8 +128,14 @@ def subprocess_env() -> dict[str, str]:
 
 
 def cleared_tokens() -> dict[str, str]:
-    """All GitHub token variables empty — subprocess without GitHub identity (`gh` ignores empty values)."""
-    return dict.fromkeys((GH_CLI_TOKEN_VAR, *GH_TOKEN_ENV.values()), "")
+    """All hosting token variables empty — subprocess without identity (`gh` ignores empty values).
+
+    Covers GitHub and GitLab (single + role tokens), so a token-less sandbox step
+    carries no code-host credential regardless of the project host."""
+    from .hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
+    from .hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
+
+    return dict.fromkeys((GH_CLI_TOKEN_VAR, *GH_TOKEN_ENV.values(), GITLAB_TOKEN_ENV, *GITLAB_ROLE_TOKEN_ENV.values()), "")
 
 
 def token_overrides() -> dict[str, str]:
@@ -969,6 +975,36 @@ def github_env(role: str) -> dict[str, str]:
     wrapper_dir = _gh_wrapper_dir(role, path)
     if wrapper_dir:
         env["PATH"] = f"{wrapper_dir}{os.pathsep}{path}"
+    return env
+
+
+def identity_env(role: str) -> dict[str, str]:
+    """Process env under which a `github_identity:` step runs as identity ``role``.
+
+    GitHub: :func:`github_env` (`gh` as the role). GitLab (active spec's ``hosting:``
+    or ``repo`` host, or ``FABRIKANT_HOSTING``): ``FABRIKANT_GITLAB_TOKEN`` set to the
+    role's project access token, GitHub token variables cleared, and the provider
+    selection handed down so helpers pick the same host. RuntimeError if the role's
+    token is missing (the single-token fallback counts)."""
+    from .hosting import select as hosting_select
+    from .hosting.gitlab import gitlab_token
+
+    spec = hosting_select.current_spec()
+    kind = str(spec.get(hosting_select.HOSTING_KEY) or os.environ.get(hosting_select.HOSTING_ENV, "") or "").strip().lower()
+    if not kind and spec.get("repo"):
+        from .hosting.base import GITHUB_HOST, repo_host
+
+        host = repo_host(str(spec["repo"]))
+        kind = "github" if host == GITHUB_HOST else ("gitlab" if host else "")
+    if kind != "gitlab":
+        return github_env(role)
+    try:
+        tok = gitlab_token(role)
+    except Exception as e:  # HostingError / HostingConfigError: surface as a step error, not a crash
+        raise RuntimeError(f"no GitLab token for identity {role!r}: {e}") from e
+    env = {**cleared_tokens(), **hosting_select.subprocess_env(spec), **subprocess_env()}
+    env["FABRIKANT_GITLAB_TOKEN"] = tok
+    env[GH_IDENTITY_VAR] = role
     return env
 
 

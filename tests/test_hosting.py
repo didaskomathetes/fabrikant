@@ -255,6 +255,35 @@ class TestGitLabToken:
         with pytest.raises(HostingError):
             gitlab_mod.gitlab_token()
 
+    def test_role_env_wins_over_single_token(self, monkeypatch):
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "single")
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["reviewer"], "rev-tok")
+        assert gitlab_mod.gitlab_token("reviewer") == "rev-tok"
+        assert gitlab_mod.gitlab_token("dev") == "single"
+
+    def test_role_falls_back_to_single_token(self, monkeypatch):
+        monkeypatch.delenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["dev"], raising=False)
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "single")
+        assert gitlab_mod.gitlab_token("dev") == "single"
+
+    def test_unknown_role_raises(self, monkeypatch):
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "single")
+        with pytest.raises(HostingConfigError):
+            gitlab_mod.gitlab_token("bogus")
+
+    def test_provider_uses_its_role(self, monkeypatch):
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["reviewer"], "rev-tok")
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "single")
+        assert GitLabProvider(role="reviewer")._role == "reviewer"
+        with pytest.raises(HostingConfigError):
+            GitLabProvider(role="bogus")
+
+    def test_factory_passes_role(self, monkeypatch):
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["reviewer"], "rev-tok")
+        from fabrikant.hosting.select import get_provider
+
+        assert get_provider("https://gitlab.example.com/o/n", spec={"hosting": "gitlab"}, role="reviewer")._role == "reviewer"
+
 
 # --------------------------------------------------------------------------- GitLab behaviour (mocked I/O)
 
@@ -964,7 +993,7 @@ class TestAuthErrorNormalization:
 
             return fake
 
-        monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda: "t")
+        monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda role="dev": "t")
         for code in (401, 403):
             monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", raises(code))
             with pytest.raises(HostingRefused) as exc:
@@ -977,7 +1006,7 @@ class TestAuthErrorNormalization:
         def fake(*args, **kwargs):
             raise self._http_error("u", 500)
 
-        monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda: "t")
+        monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda role="dev": "t")
         monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake)
         with pytest.raises(urllib.error.HTTPError):
             GitLabProvider().list_issues("o/n")

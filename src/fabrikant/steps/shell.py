@@ -72,7 +72,7 @@ from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
 from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
-from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
+from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, identity_env, process_env
 from ..i18n import t
 from ..runmodel import (
     FailureKind,
@@ -223,13 +223,13 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existi
             if path not in helpers
         )
     try:
-        identity_env = github_env(role) if role else None
+        identity = identity_env(role) if role else None
     except (RuntimeError, ValueError) as e:
         msg = t("steps.shell.github_identity_failed", role=role, error=e)
         emit(f"  ERROR: {msg}")
         return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="github-identity")
-    _mask_tokens(identity_env)
-    env = _build_env(ctx, env_step, identity_env, sandboxed)
+    _mask_tokens(identity)
+    env = _build_env(ctx, env_step, identity, sandboxed)
     timeout = int(step.get("timeout", 600))
     # Log the template (with {placeholders}), NOT the substituted command:
     # substituted values can contain secrets/untrusted text.
