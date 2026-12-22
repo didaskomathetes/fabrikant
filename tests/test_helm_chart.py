@@ -871,3 +871,106 @@ def test_service_node_port_outside_the_node_port_range_is_refused(needs_helm, po
     )
     assert result.returncode != 0
     assert "nodePort" in result.stderr
+
+
+# ── optional server NetworkPolicy (issue #566) ──
+def _server_policy(objects: list[dict]) -> dict:
+    [policy] = [
+        o for o in objects if o["kind"] == "NetworkPolicy" and o["metadata"]["name"] == "fabrikant-network-policy"
+    ]
+    return policy["spec"]
+
+
+def test_server_network_policy_is_off_by_default(needs_helm):
+    names = {o["metadata"]["name"] for o in _render_all() if o["kind"] == "NetworkPolicy"}
+    assert "fabrikant-network-policy" not in names
+
+
+def test_server_network_policy_limits_ingress_and_egress(needs_helm):
+    objects = _render_all(
+        "--set",
+        "networkPolicy.enabled=true",
+        "--set",
+        "networkPolicy.apiServerAddresses={172.20.0.1/32,10.0.0.5}",
+        "--set",
+        "networkPolicy.vpcCidr=10.0.0.0/16",
+        "--set",
+        "networkPolicy.extraAllowedCidrs={172.16.1.0/24}",
+        "--namespace",
+        "run-ns",
+    )
+    spec = _server_policy(objects)
+    assert spec["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "fabrikant",
+        "app.kubernetes.io/instance": "fabrikant",
+        "app.kubernetes.io/component": "server",
+    }
+    assert spec["policyTypes"] == ["Ingress", "Egress"]
+    # Ingress: the release namespace and the VPC on the server port only.
+    assert spec["ingress"] == [
+        {
+            "from": [
+                {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "run-ns"}}},
+                {"ipBlock": {"cidr": "10.0.0.0/16"}},
+            ],
+            "ports": [{"protocol": "TCP", "port": 8321}],
+        }
+    ]
+    egress = spec["egress"]
+    # Release namespace (database), DNS, VPC, API server (bare IP normalised), extra CIDRs, internet.
+    assert egress[0]["to"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "run-ns"}}}]
+    assert egress[1]["to"][0]["podSelector"]["matchLabels"] == {"k8s-app": "kube-dns"}
+    assert egress[1]["ports"] == [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+    assert egress[2]["to"] == [{"ipBlock": {"cidr": "10.0.0.0/16"}}]
+    assert [peer["ipBlock"]["cidr"] for peer in egress[3]["to"]] == ["10.0.0.5/32", "172.20.0.1/32"]
+    assert egress[4]["to"] == [{"ipBlock": {"cidr": "172.16.1.0/24"}}]
+    internet = egress[5]["to"][0]["ipBlock"]
+    assert internet["cidr"] == "0.0.0.0/0"
+    assert {"10.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "172.16.0.0/12"} <= set(internet["except"])
+    for rule in egress[2:]:
+        assert rule["ports"] == [{"protocol": "TCP", "port": 443}]
+
+
+def test_server_network_policy_defaults_without_api_server_addresses(needs_helm):
+    spec = _server_policy(_render_all("--set", "networkPolicy.enabled=true"))
+    # helm template has no cluster lookup: no API or VPC rules, but the internet rule blocks private ranges.
+    ip_rules = [rule for rule in spec["egress"] if any("ipBlock" in peer for peer in rule.get("to", []))]
+    assert [rule["to"] for rule in ip_rules] == [
+        [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ip_rules[0]["to"][0]["ipBlock"]["except"]}}]
+    ]
+    assert spec["ingress"][0]["from"] == [
+        {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}}
+    ]
+    assert spec["egress"][-1]["ports"] == [{"protocol": "TCP", "port": 443}]
+
+
+def test_server_network_policy_allowed_ports_and_blocked_cidrs_are_configurable(needs_helm):
+    spec = _server_policy(
+        _render_all(
+            "--set",
+            "networkPolicy.enabled=true",
+            "--set",
+            "networkPolicy.allowedPorts={8443,443}",
+            "--set",
+            "networkPolicy.blockedCidrs={10.0.0.0/8}",
+            "--set-string",
+            "networkPolicy.dns.podSelector.coredns=yes",
+        )
+    )
+    assert spec["egress"][1]["to"][0]["podSelector"]["matchLabels"] == {"coredns": "yes", "k8s-app": "kube-dns"}
+    assert spec["egress"][-1]["to"][0]["ipBlock"]["except"] == ["10.0.0.0/8"]
+    assert spec["egress"][-1]["ports"] == [{"protocol": "TCP", "port": 8443}, {"protocol": "TCP", "port": 443}]
+
+
+def test_server_network_policy_rejects_invalid_allowed_ports(needs_helm):
+    result = _helm(
+        "template",
+        "fabrikant",
+        str(CHART),
+        "--set",
+        "networkPolicy.enabled=true",
+        "--set",
+        "networkPolicy.allowedPorts={70000}",
+    )
+    assert result.returncode != 0
+    assert "allowedPorts" in result.stderr

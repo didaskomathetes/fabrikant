@@ -31,6 +31,10 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `dispatcher.runJobServiceAccount` | object |  | type `"object"` | The ServiceAccount of the run Job pods (ADR 0075 stage 3, #653): they create the execution pods in the step namespace — bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. |
 | `chatMcp` | object |  | type `"object"` | The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the Kubernetes sandbox runtime and `chat.enabled` in the fabrikant-steps release. |
 | `chatMcp.chatProxyPodSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | The step namespace's chat proxy pods, the only peers of the listener. |
+| `networkPolicy` | object |  | type `"object"` | Optional NetworkPolicy for the server pods (the scheduler, API and unsandboxed shell steps and checks). It allows egress to pods in the release namespace (the database), cluster DNS, the Kubernetes API server (the control-plane addresses and the `kubernetes` Service ClusterIP), the VPC on the allowed ports and the internet on the allowed ports except private, link-local/metadata and CGNAT ranges; ingress only from the release namespace and the VPC on the server port. The `fabrikant-steps` chart isolates execution pods separately. |
+| `networkPolicy.dns` | object |  | type `"object"` | Where the server resolves names (the cluster DNS). |
+| `networkPolicy.dns.namespaceSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | — |
+| `networkPolicy.dns.podSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | — |
 | `service` | object |  | type `"object"` | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
@@ -90,6 +94,14 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `chatMcp.enabled` | boolean | `false` | type `"boolean"` | Open the listener, its Service and the NetworkPolicy that lets only the chat proxy reach it. |
 | `chatMcp.port` | integer | `8766` | type `"integer"`; min `1`; max `65535` | Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service. |
 | `chatMcp.chatProxyPodSelector.fabrikant\.dev/component` | string | `"chat-egress-proxy"` | — | The step namespace's chat proxy pods, the only peers of the listener. |
+| `networkPolicy.enabled` | boolean | `false` | type `"boolean"` | Render the NetworkPolicy for the server pods. Needs a network plugin that enforces NetworkPolicies. |
+| `networkPolicy.apiServerAddresses` | list | `[]` | type `"array"`; items `{"minLength": 1, "type": "string"}` | API server addresses or CIDRs (e.g. the control-plane ENIs or their VPC prefix, and the `kubernetes` Service ClusterIP). Bare IPs get /32 (IPv6 /128). Empty: discover the `kubernetes` Service ClusterIP and Endpoints addresses from the cluster at install/upgrade time (Helm's `lookup`). On clusters whose policy agent matches pre-DNAT destinations (AWS VPC CNI), include the ClusterIP too, not just the ENIs. |
+| `networkPolicy.vpcCidr` | string | `""` | type `"string"` | VPC CIDR, e.g. 10.0.0.0/16: allows the API server ENIs and VPC clients on the allowed ports. Also admits ingress to the server port from the VPC. Empty: no VPC rule. |
+| `networkPolicy.extraAllowedCidrs` | list | `[]` | type `"array"`; items `{"minLength": 1, "type": "string"}` | Further CIDRs allowed egress on the allowed ports (e.g. an external database in a private network). |
+| `networkPolicy.allowedPorts` | list | `[443]` | type `"array"`; items `{"maximum": 65535, "minimum": 1, "type": "integer"}`; minItems `1`; uniqueItems `true` | TCP ports allowed to the external, VPC, API server and extra CIDR rules. |
+| `networkPolicy.dns.namespaceSelector.kubernetes\.io/metadata\.name` | string | `"kube-system"` | — | Where the server resolves names (the cluster DNS). |
+| `networkPolicy.dns.podSelector.k8s-app` | string | `"kube-dns"` | — | Where the server resolves names (the cluster DNS). |
+| `networkPolicy.blockedCidrs` | list | `["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"]` | type `"array"`; items `{"minLength": 1, "type": "string"}` | Internet egress (0.0.0.0/0) is allowed on `allowedPorts` except these ranges: RFC 1918, loopback, link-local (cloud metadata), CGNAT, benchmarking, multicast and reserved. |
 | `env` | object | `{}` | type `"object"`; additionalProperties `{"type": "string"}` | Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`. |
 | `containerPort` | integer | `8321` | type `"integer"`; min `1024`; max `65535` | Port the server listens on inside the pod (FABRIKANT_PORT). |
 | `service.type` | string | `"ClusterIP"` | — | Kubernetes Service type. |

@@ -164,6 +164,44 @@ chatMcp:
   # The step namespace's chat proxy pods, the only peers of the listener.
   chatProxyPodSelector: {fabrikant.dev/component: chat-egress-proxy}
 
+# Optional NetworkPolicy for the server pods (the scheduler, API and unsandboxed shell steps and checks). It
+# allows egress to pods in the release namespace (the database), cluster DNS, the Kubernetes API server (the
+# control-plane addresses and the `kubernetes` Service ClusterIP), the VPC on the allowed ports and the internet
+# on the allowed ports except private, link-local/metadata and CGNAT ranges; ingress only from the release
+# namespace and the VPC on the server port. The `fabrikant-steps` chart isolates execution pods separately.
+networkPolicy:
+  # Render the NetworkPolicy for the server pods. Needs a network plugin that enforces NetworkPolicies.
+  enabled: false
+  # API server addresses or CIDRs (e.g. the control-plane ENIs or their VPC prefix, and the `kubernetes`
+  # Service ClusterIP). Bare IPs get /32 (IPv6 /128). Empty: discover the `kubernetes` Service ClusterIP and
+  # Endpoints addresses from the cluster at install/upgrade time (Helm's `lookup`). On clusters whose policy
+  # agent matches pre-DNAT destinations (AWS VPC CNI), include the ClusterIP too, not just the ENIs.
+  apiServerAddresses: []
+  # VPC CIDR, e.g. 10.0.0.0/16: allows the API server ENIs and VPC clients on the allowed ports. Also admits
+  # ingress to the server port from the VPC. Empty: no VPC rule.
+  vpcCidr: ""
+  # Further CIDRs allowed egress on the allowed ports (e.g. an external database in a private network).
+  extraAllowedCidrs: []
+  # TCP ports allowed to the external, VPC, API server and extra CIDR rules.
+  allowedPorts: [443]
+  # Where the server resolves names (the cluster DNS).
+  dns:
+    namespaceSelector: {kubernetes.io/metadata.name: kube-system}
+    podSelector: {k8s-app: kube-dns}
+  # Internet egress (0.0.0.0/0) is allowed on `allowedPorts` except these ranges: RFC 1918, loopback,
+  # link-local (cloud metadata), CGNAT, benchmarking, multicast and reserved.
+  blockedCidrs:
+    - 0.0.0.0/8
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 127.0.0.0/8
+    - 169.254.0.0/16
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 198.18.0.0/15
+    - 224.0.0.0/4
+    - 240.0.0.0/4
+
 # Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.
 env: {}
 
