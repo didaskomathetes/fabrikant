@@ -142,9 +142,9 @@ with that issue (decision 6). It reuses node and edge ids of the static map, whi
 step and consumer trigger rather than by position. It gets its own ADR once the run store's per-item index is
 settled.
 
-[ADR 0109](0109-flow-map-live-traversal.md) (Proposed) settles it: what counts as an item's history, how a PR is
-joined to its issue, what runs and producer steps record for the index, how the overlay matches the map's ids, and
-retention.
+[ADR 0109](0109-flow-map-live-traversal.md) (Proposed) settles it: the primary view becomes a per-item timeline of
+runs with their spec versions; the overlay on this map stays optional. It also settles what counts as an item's
+history, how a PR is joined to its issue, what runs and producer steps record for the index, and retention.
 
 ## Consequences
 
