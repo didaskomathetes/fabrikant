@@ -665,6 +665,15 @@ def test_spec_dispatches_to_the_datadog_validator(projects_dir, tmp_path):
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [{"poll": 60}, {"token_env": "T"}, {"monitors": [1]}, {"site": "datadoghq.com"}],
+)
+def test_spec_rejects_polling_keys_on_push_sources(projects_dir, tmp_path, extra):
+    trig = {"type": "on_alert", "source": "sentry", "secret_env": "S", **extra}
+    assert next(iter(extra)) in _load(projects_dir, tmp_path, trig)
+
+
+@pytest.mark.parametrize(
     ("trig", "missing"),
     [
         ({"source": "datadog", "monitors": [1]}, "token_env"),

@@ -201,6 +201,18 @@ def test_validate_trigger_is_push_only():
     assert alerts.find_trigger({"loops": {"l": {"triggers": [datadog_trig]}}}, "l") is None
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("poll", 60), ("token_env", "DD_TOKEN"), ("monitors", [101]), ("site", "datadoghq.com")],
+)
+def test_validate_trigger_rejects_polling_keys_on_push_sources(key, value):
+    """The push validator rejects every Datadog-only key (poll, token_env, monitors, site)."""
+    found = alerts.validate_trigger({**TRIG, key: value}, "w")
+
+    assert len(found) == 1
+    assert key in found[0]
+
+
 # ----------------------------------------------------------- alert_route Step
 def test_alert_route_none_for_unmapped_category():
     from fabrikant.steps.alert_route import _step_alert_route

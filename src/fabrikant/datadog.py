@@ -29,19 +29,7 @@ from . import alerts, config, httpsafe, jsonstate
 from .failures import AUTH_HTTP_STATUSES
 from .i18n import t
 
-#: Datadog sites a spec may name; the token is sent nowhere else.
-SITES = (
-    "datadoghq.com",
-    "us3.datadoghq.com",
-    "us5.datadoghq.com",
-    "datadoghq.eu",
-    "ap1.datadoghq.com",
-    "ap2.datadoghq.com",
-    "uk1.datadoghq.com",
-    "ddog-gov.com",
-    "us2.ddog-gov.com",
-)
-#: Web app host for every site in `SITES` (Datadog's site table): monitor links use these.
+#: Web app host for every Datadog site (Datadog's site table): monitor links use these.
 WEB_HOSTS = {
     "datadoghq.com": "app.datadoghq.com",
     "us3.datadoghq.com": "us3.datadoghq.com",
@@ -53,6 +41,8 @@ WEB_HOSTS = {
     "ddog-gov.com": "app.ddog-gov.com",
     "us2.ddog-gov.com": "us2.ddog-gov.com",
 }
+#: Datadog sites a spec may name; the token is sent nowhere else.
+SITES = tuple(WEB_HOSTS)
 DEFAULT_SITE = "datadoghq.com"
 DEFAULT_POLL_S = 60
 HTTP_TIMEOUT_S = 15
@@ -342,9 +332,11 @@ def _first_poll(monitor: dict, now: int) -> _MonitorState:
 
 
 def _fetch(client: MonitorClient, ids: list[str], result: PollResult) -> tuple[dict[str, dict], str | None]:
-    """Read the monitors within `config.POLL_BUDGET_S`; returns them and the monitor the next poll starts with.
+    """Read the monitors, checking `config.POLL_BUDGET_S` before each one; returns them and the next start monitor.
 
-    A failed monitor does not stop the others; its state stays as it is, so the next poll catches up."""
+    The value is shared with the scheduler's tick budget, but the window is not: this clock starts per poll, and a
+    request already in flight is not cut off (up to `HTTP_TIMEOUT_S`). A failed monitor does not stop the others;
+    its state stays as it is, so the next poll catches up."""
     fetched: dict[str, dict] = {}
     started = time.monotonic()
     for monitor_id in ids:

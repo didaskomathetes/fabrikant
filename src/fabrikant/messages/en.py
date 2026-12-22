@@ -251,6 +251,7 @@ MESSAGES: dict[str, str] = {
     "alerts.on_alert_source_must_be": "{where}: on_alert source must be one of {v2} (is {v3!r})",
     "alerts.on_alert_no_replay_protection": "{where}: on_alert does not support {flag} (it would reject every alert); remove it",
     "alerts.on_alert_needs_secret_env": "{where}: on_alert needs secret_env (name of the env variable holding the shared secret)",  # nosec B105 # i18n message text, not a credential
+    "alerts.on_alert_push_source_takes_no": "{where}: on_alert (push source) takes no {keys}; remove it",
     "alerts.invalid_json": "invalid JSON",
     "alerts.cloudwatch_message_is_not_json": "CloudWatch message is not JSON",
     "alerts.alert_route_route_points_to": "alert_route: route {v1!r} → {v2!r} points to its own loop (infinite loop)",

@@ -20,6 +20,7 @@ TRIGGER_TYPE = "on_alert"
 STEP_TYPE = "alert_route"
 PUSH_SOURCES = ("sentry", "cloudwatch")  # sent to the alert route; the push validator accepts only these
 SOURCE_DATADOG = "datadog"  # polled by the scheduler (`datadog.py`)
+DATADOG_ONLY_KEYS = ("poll", "token_env", "monitors", "site")  # push sources must reject these
 SENTRY_SIGNATURE_HEADER = "Sentry-Hook-Signature"  # raw HMAC-SHA256 hex, without prefix
 VAR_PREFIX = "alert_"
 # Triage categories (enum in the llm schema). `unknown` is the defined catch-all class.
@@ -149,9 +150,7 @@ def parse_alert(source: str, body: bytes) -> Alert | None:
 
 def find_trigger(spec: dict | None, lname: str) -> dict | None:
     """The loop's first `on_alert` trigger with a push source, otherwise None."""
-    ldef = ((spec or {}).get("loops") or {}).get(lname) or {}
-    triggers = [trig for trig in ldef.get("triggers") or [] if _is_push(trig)]
-    return webhook.find_trigger({"loops": {lname: {"triggers": triggers}}}, lname, TRIGGER_TYPE)
+    return webhook.find_trigger(spec, lname, TRIGGER_TYPE, accept=_is_push)
 
 
 def _is_push(trig: object) -> bool:
@@ -273,4 +272,9 @@ def validate_trigger(trig: dict, where: str) -> list[str]:
     # Alert senders sign the body only: with the flag, `webhook.authenticate` would reject every alert.
     if trig.get(webhook.REPLAY_FLAG):
         errs.append(t("alerts.on_alert_no_replay_protection", where=where, flag=webhook.REPLAY_FLAG))
+    # Polling fields belong to the Datadog source only, symmetrical to datadog.validate_trigger rejecting push keys.
+    if trig.get("source") in PUSH_SOURCES:
+        unexpected = [key for key in DATADOG_ONLY_KEYS if key in trig]
+        if unexpected:
+            errs.append(t("alerts.on_alert_push_source_takes_no", where=where, keys=", ".join(unexpected)))
     return errs
