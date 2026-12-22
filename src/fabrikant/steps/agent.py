@@ -610,7 +610,7 @@ def _cancel_and_flush_agent(
             _emit_failure_evidence(emit, {**last, **partial})
 
 
-def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
+def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:  # noqa: C901 - pre-existing (#904)
     """Agent step via a pluggable backend (opencode, copilot, …).
 
     Robustness against transient backend errors (ADR 0012):

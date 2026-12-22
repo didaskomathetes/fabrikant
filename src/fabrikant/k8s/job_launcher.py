@@ -195,7 +195,7 @@ class K8sJobLauncher:
             raise RuntimeError(t("launcher.shut_down"))
         return RunHandle(request.run_id, request.project, self.name)
 
-    def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:
+    def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:  # noqa: C901 - pre-existing (#904)
         """Watch the Job until it ends and return the run-store outcome; ``None`` when ``timeout`` expires."""
         key = (handle.project, handle.run_id)
         entry: _Job | None = None
