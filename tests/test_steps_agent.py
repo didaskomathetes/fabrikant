@@ -1902,3 +1902,61 @@ def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
     with pytest.raises(RuntimeError, match="cancel failed"):
         agent_step._step_agent(ctx, step, lambda m: None)
     assert cancels == ["ses_fake", "ses_fake"]
+
+
+def _agent_run(ctx: dict) -> agent_step._AgentRun:
+    """An `_AgentRun` for the helper tests; its backend is never called."""
+    return agent_step._AgentRun(
+        be=None,  # pyright: ignore[reportArgumentType]
+        backend_name="fake",
+        model="m",
+        ctx=ctx,
+        sname="agent",
+        permissions=None,
+        emit=lambda _line: None,
+        prompt="p",
+        billing=agent_step.Billing.UNKNOWN,
+        identity_role="",
+        stale_after=0,
+        workdir=".",
+        timeout=1,
+        max_retries=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("ctx", "cancelable", "waited_for"),
+    [
+        ({"project": "p", "run_id": "r"}, True, ("p", "r")),
+        ({"run_id": "r"}, False, (None, "r")),
+        ({}, False, (None, None)),
+    ],
+)
+def test_agent_run_cancel_needs_project_and_run(monkeypatch, ctx, cancelable, waited_for):
+    waits = []
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id: True)
+    monkeypatch.setattr(
+        agent_step.cancellation, "wait", lambda delay, *, project, run_id: waits.append((delay, project, run_id))
+    )
+    run = _agent_run(ctx)
+    assert run.cancelable is cancelable
+    assert run.cancel_requested() is cancelable
+    run.wait(3)
+    assert waits == [(3, *waited_for)]
+
+
+def test_cancel_while_waiting_flushes_the_session(monkeypatch):
+    """A cancel request between two polls stops the backend session before RunCanceled leaves the step."""
+
+    def canceled(_delay, **_kwargs):
+        raise agent_step.cancellation.RunCanceled()
+
+    flushed = []
+    monkeypatch.setattr(agent_step.cancellation, "wait", canceled)
+    monkeypatch.setattr(agent_step, "_cancel_and_flush_agent", lambda _be, sid, *_args: flushed.append(sid))
+    attempt = agent_step._AgentAttempt(
+        0, "ses_1", 0.0, agent_step._ToolCallCounter("fake", "m"), agent_step._Progress(started=0.0)
+    )
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._wait_in_attempt(_agent_run({"project": "p", "run_id": "r"}), attempt, 1)
+    assert flushed == ["ses_1"]

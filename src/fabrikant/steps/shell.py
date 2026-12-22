@@ -62,6 +62,9 @@ from __future__ import annotations
 
 import subprocess
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from .. import cancellation, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
@@ -95,6 +98,7 @@ from ..spec_sources import resolve_helper_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
+_TAIL_LINES = 8  # output lines the summary is taken from
 
 
 def run_shell(cmd: str, workdir: str, env: dict, timeout: int) -> subprocess.CompletedProcess:
@@ -196,7 +200,213 @@ def _github_identity_env(role: str, sandboxed: bool, emit) -> tuple[dict | None,
     return identity_env, None
 
 
+def _use_sandbox(step: dict, emit) -> bool:
+    """Whether the step runs in the agent container; warns about sandbox keys that have no effect on the host."""
+    sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
+    if step.get(SANDBOXED_KEY) and not sandboxed:
+        emit(f"  ⚠ {t('steps.shell.sandbox_disabled_host_fallback')}")
+    if (image := sandbox.step_image_name(step)) and not sandboxed:  # spec validation flags it too (#163)
+        emit(f"  ⚠ {t('steps.shell.step_image_ignored_on_host', name=image)}")
+    return sandboxed
+
+
+def _resolve_command(ctx: dict, raw_cmd: str, workdir: str, prefer_worktree: bool, emit) -> str:
+    """The substituted command with its script references resolved; every rewrite is logged."""
+    resolution = resolve_script_references(
+        _substitute(raw_cmd, ctx),
+        ctx.get("spec_path"),
+        workdir=workdir,
+        prefer_worktree=prefer_worktree,
+    )
+    for rewrite in resolution.rewrites:
+        emit(f"  ↪ {t('steps.shell.script_path_rewritten', written=rewrite.written, resolved=rewrite.resolved)}")
+        if rewrite.worktree_differs:
+            emit(
+                f"  ⚠ {t('steps.shell.script_worktree_copy_differs', written=rewrite.written, worktree=rewrite.worktree)}"
+            )
+    return resolution.command
+
+
+def _helper_mounts(ctx: dict, step: dict, workdir: str, prefer_worktree: bool) -> list[str]:
+    """Host files a sandboxed step sees: the scripts its command references plus its `helpers:`.
+
+    Mounts come from the template only: substituted values (issue titles, agent output) must not
+    pick which host files the container sees."""
+    helpers: list[str] = []
+    mounts = resolve_script_references(
+        step["cmd"],
+        ctx.get("spec_path"),
+        workdir=workdir if prefer_worktree else None,
+        prefer_worktree=prefer_worktree,
+        mounts=helpers,
+    )
+    declared = resolve_helper_paths(
+        step.get("helpers") or [],
+        ctx.get("spec_path"),
+        workdir=workdir,
+        prefer_worktree=prefer_worktree and not mounts.rewrites,
+    )
+    helpers.extend(path for path in declared if path not in helpers)
+    return helpers
+
+
+@dataclass
+class _ArtifactExchange:
+    """The step's declared artifacts and, for a sandboxed step, their staging directory.
+
+    Without a run context (`project` and `run_id`) nothing is loaded from or stored in the run."""
+
+    project: str
+    run_id: str
+    workdir: str
+    sandboxed: bool
+    outputs: list[step_artifacts.StepArtifact]
+    loaded: list[tuple[str, bytes]] = field(default_factory=list)
+    stage: Path | None = None
+    staged: dict[str, bytes] | None = None
+
+    @classmethod
+    def load(cls, ctx: dict, step: dict, workdir: str, sandboxed: bool, emit) -> _ArtifactExchange:
+        """Parse the step's declarations and place its input artifacts into the workdir."""
+        exchange = cls(
+            project=str(ctx.get("project") or ""),
+            run_id=str(ctx.get("run_id") or ""),
+            workdir=workdir,
+            sandboxed=sandboxed,
+            outputs=step_artifacts.parse(step, "artifacts"),
+        )
+        inputs = step_artifacts.parse(step, "inputs")
+        if (exchange.outputs or inputs) and not exchange.has_run:
+            emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
+        if inputs and exchange.has_run:
+            exchange.loaded = step_artifacts.load_inputs(exchange.project, exchange.run_id, workdir, inputs, emit)
+        return exchange
+
+    @property
+    def has_run(self) -> bool:
+        """Whether the step belongs to a known run."""
+        return bool(self.project and self.run_id)
+
+    def prepare(self, cmd: str, emit) -> str:
+        """Stage the artifacts of a sandboxed step; returns the command that exchanges them (best effort)."""
+        if not self.sandboxed or not (self.loaded or self.outputs):
+            return cmd
+        token = uuid.uuid4().hex[:12]
+        try:
+            self.stage, in_pairs, out_pairs = step_artifacts.stage_sandbox_exchange(
+                self.workdir, self.loaded, self.outputs, token
+            )
+        except OSError as e:
+            emit(f"  ⚠ {t('steps.shell.artifact_not_staged', error=e)}")
+            return cmd
+        return step_artifacts.sandbox_command(cmd, token, in_pairs, out_pairs)
+
+    def collect(self) -> None:
+        """Read the staged outputs after the command."""
+        if self.stage is not None:
+            self.staged = step_artifacts.collect_sandbox_outputs(self.stage, self.outputs)
+
+    def cleanup(self) -> None:
+        """Remove the staging directory."""
+        step_artifacts.cleanup_stage(self.stage)
+
+    def store(self, emit) -> None:
+        """Store the declared outputs of a successful step in the run."""
+        if self.outputs and self.has_run:
+            step_artifacts.store_outputs(
+                self.project,
+                self.run_id,
+                self.workdir,
+                self.outputs,
+                emit,
+                staged=self.staged,
+                sandboxed=self.sandboxed,
+            )
+
+
+def _sandbox_failure(error: sandbox.SandboxError, emit) -> dict:
+    """The failed result of a sandbox that could not run the command (unavailable: `transient`)."""
+    msg = t("steps.shell.sandbox_failed", error=error)
+    emit(f"  ERROR: {msg}")
+    kind = FailureKind.TRANSIENT if isinstance(error, sandbox.SandboxUnavailable) else FailureKind.ENVIRONMENT
+    return failed(msg, kind, exit_code=1, output="", reason="sandbox")
+
+
+@dataclass(frozen=True)
+class _ShellOutput:
+    """The output of a finished command, redacted and without its metadata lines.
+
+    Secret redaction is defense in depth: stdout/stderr can contain secrets (e.g. if the command
+    echoes an env value). The step masks output/summary itself; the engine additionally masks at
+    record write (observability.redact_run_record)."""
+
+    text: str
+    tail: str
+    verdict: str  # "" without one
+    done: bool
+    created_issues: list[str]
+    warnings: list[str]
+
+    @classmethod
+    def parse(cls, stdout: str, stderr: str, *, done_marker: bool) -> _ShellOutput:
+        """Split the marker lines (module docstring) off the raw output and assemble text and tail."""
+        stdout, verdict = split_verdict(stdout)
+        stdout, created = split_issues(stdout)
+        # Honoured only with the explicit opt-in `done_marker: true`: otherwise any output
+        # (test/lint output, echoed PR text) could skip later gates.
+        stdout, done = split_done(stdout) if done_marker else (stdout, False)
+        stdout, out_warnings = split_warnings(stdout)
+        stderr, err_warnings = split_warnings(stderr)
+        warnings = [_redact(w) for w in (*out_warnings, *err_warnings)]
+        warning_text = "\n".join(f"WARNING: {w}" for w in warnings)
+        text = stdout
+        if stderr:
+            text += "\n[stderr]\n" + stderr
+        if warnings:
+            text += "\n[warnings]\n" + warning_text
+        # Tail: last lines of stdout, else stderr, else the warnings (a step whose only output is a
+        # warning must not be summarised as "no output").
+        tail_src = stdout.strip() or stderr.strip() or warning_text
+        tail = "\n".join(tail_src.splitlines()[-_TAIL_LINES:])
+        return cls(_redact(text), _redact(tail), verdict, done, created, warnings)
+
+    def last_line(self, default: str) -> str:
+        """The last line of the tail, or `default` without output."""
+        return self.tail.splitlines()[-1] if self.tail else default
+
+    def failure(self, code: int, step: dict, cmd: str) -> dict:
+        """The step result of exit code `code` ≠ 0."""
+        # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
+        # that can be a green partial result ("851 passed") and is misleading.
+        reason = failure_reason(self.text) or self.last_line("no output")
+        return failed(
+            f"exit {code}: {reason}",
+            _exit_kind(code, step),
+            exit_code=code,
+            output=cap_output(self.text),
+            command=_redact(cmd),  # the executed command, for a gate-fix prompt (ADR 0097)
+        )
+
+    def success(self) -> dict:
+        """The step result of exit code 0."""
+        res: dict = {"ok": True, "exit_code": 0, "output": _cap(self.text), "summary": self.last_line("ok")}
+        if self.verdict:
+            res["verdict"] = self.verdict
+        if self.done:
+            res["done"] = True
+        return res
+
+
+def _cancel_check(ctx: dict) -> Callable[[], bool] | None:
+    """Callable telling whether this run was asked to cancel, or None without a run context."""
+    project, run_id = ctx.get("project"), ctx.get("run_id")
+    if not (project and run_id):
+        return None
+    return lambda: cancellation.requested(str(project), str(run_id))
+
+
 def _step_shell(ctx: dict, step: dict, emit) -> dict:
+    """Run a shell step: guard, resolve, execute (host or sandbox), then turn the output into the result."""
     raw_cmd = step["cmd"]
     env_step = step.get("env") or {}
     # Guard (issue #62): fail fast only on real danger — an
@@ -213,49 +423,13 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     if msg := _inline_placeholder_clash(raw_cmd, env_step, emit):
         return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
     workdir = step_workdir(ctx, step)
-    sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
-    if step.get(SANDBOXED_KEY) and not sandboxed:
-        emit(f"  ⚠ {t('steps.shell.sandbox_disabled_host_fallback')}")
-    if (image := sandbox.step_image_name(step)) and not sandboxed:  # spec validation flags it too (#163)
-        emit(f"  ⚠ {t('steps.shell.step_image_ignored_on_host', name=image)}")
+    sandboxed = _use_sandbox(step, emit)
     role = str(step.get("github_identity") or "").strip()
     # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
     # helper must run, not a same-named script the PR under test ships (it would get the token).
-    worktree_first = workdir if sandboxed and not role else None
-    resolution = resolve_script_references(
-        _substitute(raw_cmd, ctx),
-        ctx.get("spec_path"),
-        workdir=workdir,
-        prefer_worktree=bool(worktree_first),
-    )
-    cmd = resolution.command
-    for rewrite in resolution.rewrites:
-        emit(f"  ↪ {t('steps.shell.script_path_rewritten', written=rewrite.written, resolved=rewrite.resolved)}")
-        if rewrite.worktree_differs:
-            emit(
-                f"  ⚠ {t('steps.shell.script_worktree_copy_differs', written=rewrite.written, worktree=rewrite.worktree)}"
-            )
-    # Mounts come from the template only: substituted values (issue titles, agent output) must not
-    # pick which host files the container sees.
-    helpers: list[str] = []
-    if sandboxed:
-        mounts = resolve_script_references(
-            raw_cmd,
-            ctx.get("spec_path"),
-            workdir=worktree_first,
-            prefer_worktree=bool(worktree_first),
-            mounts=helpers,
-        )
-        helpers.extend(
-            path
-            for path in resolve_helper_paths(
-                step.get("helpers") or [],
-                ctx.get("spec_path"),
-                workdir=workdir,
-                prefer_worktree=bool(worktree_first) and not mounts.rewrites,
-            )
-            if path not in helpers
-        )
+    prefer_worktree = bool(workdir) and sandboxed and not role
+    cmd = _resolve_command(ctx, raw_cmd, workdir, prefer_worktree, emit)
+    helpers = _helper_mounts(ctx, step, workdir, prefer_worktree) if sandboxed else []
     identity_env, identity_failure = _github_identity_env(role, sandboxed, emit)
     if identity_failure is not None:
         return identity_failure
@@ -265,92 +439,24 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # Log the template (with {placeholders}), NOT the substituted command:
     # substituted values can contain secrets/untrusted text.
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
-    project, run_id = ctx.get("project"), ctx.get("run_id")
-    artifact_entries = step_artifacts.parse(step, "artifacts")
-    input_entries = step_artifacts.parse(step, "inputs")
-    if (artifact_entries or input_entries) and not (project and run_id):
-        emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
-    loaded: list[tuple[str, bytes]] = []
-    if input_entries and project and run_id:
-        loaded = step_artifacts.load_inputs(str(project), str(run_id), workdir, input_entries, emit)
-    stage = None
-    exec_cmd = cmd
-    if sandboxed and (loaded or artifact_entries):
-        token = uuid.uuid4().hex[:12]
-        try:
-            stage, in_pairs, out_pairs = step_artifacts.stage_sandbox_exchange(workdir, loaded, artifact_entries, token)
-        except OSError as e:
-            emit(f"  ⚠ {t('steps.shell.artifact_not_staged', error=e)}")
-            stage = None
-        else:
-            exec_cmd = step_artifacts.sandbox_command(cmd, token, in_pairs, out_pairs)
-    cancel = (lambda: cancellation.requested(str(project), str(run_id))) if project and run_id else None
-    staged = None
+    artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
+    exec_cmd = artifacts.prepare(cmd, emit)
     try:
-        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, cancel)
+        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx))
+        artifacts.collect()
     except sandbox.SandboxError as e:
-        step_artifacts.cleanup_stage(stage)
-        msg = t("steps.shell.sandbox_failed", error=e)
-        emit(f"  ERROR: {msg}")
-        kind = FailureKind.TRANSIENT if isinstance(e, sandbox.SandboxUnavailable) else FailureKind.ENVIRONMENT
-        return failed(msg, kind, exit_code=1, output="", reason="sandbox")
-    except BaseException:
-        step_artifacts.cleanup_stage(stage)
-        raise
-    if stage is not None:
-        staged = step_artifacts.collect_sandbox_outputs(stage, artifact_entries)
-        step_artifacts.cleanup_stage(stage)
-    # Secret redaction (defense in depth): stdout/stderr can contain secrets
-    # (e.g. if the command echoes an env value). The step masks output/summary itself;
-    # the engine additionally masks at record write (observability.redact_run_record).
-    # Verdict line (`::fabrikant-verdict::<word>`) is metadata, not output: out of output/summary.
-    stdout, verdict = split_verdict(p.stdout or "")
-    # Issue lines (`::fabrikant-issue::<url or #N>`, stdout only) are metadata too: out of output/summary;
-    # the references join the run's `created_issues` variable (listed at the tier gate),
-    # also when the step fails later — the issues were created before the failure.
-    stdout, created = split_issues(stdout)
-    if created:
-        register_created_issues(ctx, created)
-    # `::fabrikant-done::` ends the run successfully — honoured only with the explicit opt-in
-    # `done_marker: true`: otherwise any output (test/lint output, echoed PR text) could skip later gates.
-    stdout, done = split_done(stdout) if step.get("done_marker") is True else (stdout, False)
-    stdout, warnings = split_warnings(stdout)
-    stderr, err_warnings = split_warnings(p.stderr or "")
-    warnings = [_redact(w) for w in (*warnings, *err_warnings)]
-    for w in warnings:
+        return _sandbox_failure(e, emit)
+    finally:
+        artifacts.cleanup()
+    out = _ShellOutput.parse(p.stdout or "", p.stderr or "", done_marker=step.get("done_marker") is True)
+    if out.created_issues:  # also when the step failed: the issues were created before the failure
+        register_created_issues(ctx, out.created_issues)
+    for w in out.warnings:
         emit(f"  ⚠ {w}")
-    out = _redact(
-        stdout
-        + ("\n[stderr]\n" + stderr if stderr else "")
-        + ("\n[warnings]\n" + "\n".join(f"WARNING: {w}" for w in warnings) if warnings else "")
-    )
-    # Tail: last lines of stdout, else stderr, else the warnings (a step whose only output is a
-    # warning must not be summarised as "no output").
-    tail_src = stdout.strip() or stderr.strip() or "\n".join(f"WARNING: {w}" for w in warnings)
-    tail = _redact("\n".join(tail_src.splitlines()[-8:]))
     if p.returncode != 0:
-        # Last failure marker (e.g. `red: <package>`, `1 failed`) instead of blindly the last stdout line:
-        # that can be a green partial result ("851 passed") and is misleading.
-        reason = failure_reason(out) or (tail.splitlines()[-1] if tail else "no output")
-        return failed(
-            f"exit {p.returncode}: {reason}",
-            _exit_kind(p.returncode, step),
-            exit_code=p.returncode,
-            output=cap_output(out),
-            command=_redact(cmd),  # the executed command, for a gate-fix prompt (ADR 0097)
-        )
-    if artifact_entries and project and run_id:
-        step_artifacts.store_outputs(
-            str(project),
-            str(run_id),
-            workdir,
-            artifact_entries,
-            emit,
-            staged=staged if sandboxed else None,
-            sandboxed=sandboxed,
-        )
-    res = {"ok": True, "exit_code": 0, "output": _cap(out), "summary": (tail.splitlines()[-1] if tail else "ok")}
-    return res | ({"verdict": verdict} if verdict else {}) | ({"done": True} if done else {})
+        return out.failure(p.returncode, step, cmd)
+    artifacts.store(emit)
+    return out.success()
 
 
 def _exit_kind(code: int, step: dict) -> FailureKind:

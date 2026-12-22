@@ -13,6 +13,7 @@ import pytest
 
 from fabrikant import secrets
 from fabrikant.steps import _step_shell
+from fabrikant.steps import shell as shell_step
 
 NOOP = lambda m: None  # noqa: E731
 
@@ -949,3 +950,70 @@ def test_shell_on_the_host_sees_the_specs_provider_selection(tmp_path, monkeypat
         res = _step_shell(_ctx(tmp_path), step, NOOP)
 
     assert res["ok"] and "gitlab http://127.0.0.1:8929/api/v4" in res["output"]
+
+
+# ---------------------------------------------------------------- Output parsing and artifact exchange helpers
+def test_shell_output_parse_splits_markers_and_assembles_sections():
+    stdout = "one\n::fabrikant-verdict::fail\n::fabrikant-issue::#7\n::fabrikant-warning::careful\ntwo\n"
+    out = shell_step._ShellOutput.parse(stdout, "boom\n", done_marker=False)
+    assert (out.verdict, out.created_issues, out.warnings, out.done) == ("fail", ["#7"], ["careful"], False)
+    assert "::fabrikant-" not in out.text
+    assert out.text.index("two") < out.text.index("[stderr]\nboom") < out.text.index("[warnings]\nWARNING: careful")
+    assert out.tail.splitlines()[-1] == "two"  # stdout wins over stderr and warnings
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "last"),
+    [
+        ("", "only stderr\n", "only stderr"),
+        ("::fabrikant-warning::only warning\n", "", "WARNING: only warning"),
+        ("", "", "fallback"),
+    ],
+)
+def test_shell_output_last_line_falls_back(stdout, stderr, last):
+    assert shell_step._ShellOutput.parse(stdout, stderr, done_marker=False).last_line("fallback") == last
+
+
+@pytest.mark.parametrize("opt_in", [True, False])
+def test_shell_output_done_needs_opt_in(opt_in):
+    out = shell_step._ShellOutput.parse("::fabrikant-done::\n", "", done_marker=opt_in)
+    assert out.done is opt_in
+    assert out.success().get("done", False) is opt_in
+    assert ("::fabrikant-done::" in out.text) is not opt_in
+
+
+def test_shell_output_tail_is_limited():
+    stdout = "\n".join(f"line {i}" for i in range(20))
+    out = shell_step._ShellOutput.parse(stdout, "", done_marker=False)
+    assert out.tail.splitlines() == [f"line {i}" for i in range(20 - shell_step._TAIL_LINES, 20)]
+
+
+def test_cancel_check_needs_a_run_context(monkeypatch):
+    monkeypatch.setattr(shell_step.cancellation, "requested", lambda project, run_id: (project, run_id) == ("p", "r"))
+    assert shell_step._cancel_check({"project": "p"}) is None
+    check = shell_step._cancel_check({"project": "p", "run_id": "r"})
+    assert check is not None and check() is True
+
+
+@pytest.mark.parametrize("error", [RuntimeError("collect"), None])
+def test_artifact_stage_is_removed_however_the_command_ends(tmp_path, monkeypatch, error):
+    """The staging directory goes away after success and when reading the outputs raises."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    def collect(_stage, _entries):
+        if error:
+            raise error
+        return {}
+
+    monkeypatch.setattr(shell_step, "_use_sandbox", lambda step, emit: True)
+    monkeypatch.setattr(shell_step.step_artifacts, "stage_sandbox_exchange", lambda *a: (stage, [], []))
+    monkeypatch.setattr(shell_step.step_artifacts, "collect_sandbox_outputs", collect)
+    monkeypatch.setattr(shell_step, "_execute", lambda *a: subprocess.CompletedProcess("sh", 0, "ok\n", ""))
+    step = {"type": "shell", "cmd": "true", "artifacts": [{"kind": "coverage", "path": "coverage.xml"}]}
+    if error:
+        with pytest.raises(RuntimeError, match="collect"):
+            _step_shell(_ctx(tmp_path), step, NOOP)
+    else:
+        assert _step_shell(_ctx(tmp_path), step, NOOP)["ok"] is True
+    assert not stage.exists()

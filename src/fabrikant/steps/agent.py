@@ -6,8 +6,10 @@ import contextlib
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .. import cancellation, config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
@@ -50,6 +52,9 @@ _ELLIPSIS = "…"
 # once, then doubled up to the maximum, so a long one is not polled more often than needed.
 _POLL_INTERVAL_MIN_S = 0.5
 _POLL_INTERVAL_MAX_S = 15.0
+# Backoff after a failed poll: grows by the step per consecutive error, up to the maximum (ADR 0012).
+_ERROR_BACKOFF_STEP_S = 5
+_ERROR_BACKOFF_MAX_S = 30
 
 
 def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
@@ -893,51 +898,6 @@ def _finish_done_agent_session(
     }, carry
 
 
-def _conclude_agent_attempt(
-    be: AgentBackend,
-    sid: str,
-    workdir: str,
-    emit,
-    lg,
-    sname: str,
-    state: _AgentPollState,
-    tool_counter: _ToolCallCounter,
-    last: dict,
-    t0: float,
-    backend_name: str,
-    model: str,
-    carry: dict,
-    billing: Billing,
-    identity_role: str,
-    attempt: int,
-    max_retries: int,
-    wait,
-) -> tuple[dict | None, dict]:
-    """End of one attempt's poll loop: the step result of a `done` session, or None (+ carry) to retry."""
-    if last.get("status") != "done":
-        return None, carry
-    # done: flush the rest of the conversation to the log (last message was "in progress").
-    messages = be.transcript(sid, workdir)
-    _flush_agent_messages(emit, lg, sname, messages, state, tool_counter)
-    return _finish_done_agent_session(
-        sid,
-        emit,
-        lg,
-        sname,
-        last,
-        messages,
-        t0,
-        backend_name,
-        model,
-        carry,
-        billing,
-        identity_role,
-        attempt,
-        max_retries,
-        wait,
-    )
-
-
 def _log_final_text(emit, lg, sname: str, final_txt: str, messages: list[dict]) -> None:
     """Log the session's final text (as a message event when the transcript has none) and echo it capped."""
     if not final_txt:
@@ -1193,6 +1153,249 @@ def _abort_agent_session(be: AgentBackend, sid: str | None, workdir: str, emit) 
         pass
 
 
+@dataclass
+class _AgentRun:
+    """One agent step across its session attempts: fixed settings plus the current session and the carried usage."""
+
+    be: AgentBackend
+    backend_name: str
+    model: str
+    ctx: dict
+    sname: str
+    permissions: Any
+    emit: Callable[[str], object]
+    prompt: str
+    billing: Billing
+    identity_role: str
+    stale_after: int
+    workdir: str
+    timeout: int
+    max_retries: int
+    sid: str | None = None  # latest session, aborted when an exception ends the step
+    carry: dict = field(default_factory=dict)  # consumption of discarded attempts
+
+    @property
+    def lg(self):
+        """The run's session log (None without one)."""
+        return self.ctx.get("log")
+
+    @property
+    def cancelable(self) -> bool:
+        """Whether the step belongs to a known run, the only one a cancel request can name."""
+        return bool(self.ctx.get("project") and self.ctx.get("run_id"))
+
+    def cancel_requested(self) -> bool:
+        """Whether a human asked to cancel this run."""
+        return self.cancelable and cancellation.requested(str(self.ctx["project"]), str(self.ctx["run_id"]))
+
+    def wait(self, delay: float) -> None:
+        """Cancel-aware wait (ADR 0098): raises RunCanceled when the run is cancelled meanwhile."""
+        project, run_id = self.ctx.get("project"), self.ctx.get("run_id")
+        cancellation.wait(
+            delay,
+            project=str(project) if project else None,
+            run_id=str(run_id) if run_id else None,
+        )
+
+
+@dataclass
+class _AgentAttempt:
+    """One session of an agent step and what its poll loop has seen so far."""
+
+    number: int  # 0-based
+    sid: str
+    started: float
+    tool_counter: _ToolCallCounter
+    progress: _Progress
+    state: _AgentPollState = field(default_factory=_AgentPollState)
+
+
+def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
+    """Create the session, send the prompt and log it (the prompt only on the first attempt)."""
+    started = time.time()
+    title = f"fabrikant-{run.ctx['run_id']}-{run.sname}"
+    sid = run.sid = run.be.create_task(run.workdir, title, run.permissions)
+    run.emit(
+        f"  agent({run.backend_name}): session {sid} model={run.model or '-'} cwd={run.workdir}"
+        + (f" [attempt {number + 1}/{run.max_retries + 1}]" if run.max_retries else "")
+    )
+    run.be.send_prompt(sid, run.prompt, run.workdir)
+    if number == 0:
+        _emit_agent_prompt(run.emit, run.prompt)
+        if run.lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
+            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=run.prompt)
+    return _AgentAttempt(
+        number, sid, started, _ToolCallCounter(run.backend_name, run.model), _Progress(started=started)
+    )
+
+
+def _flush_canceled_attempt(run: _AgentRun, attempt: _AgentAttempt) -> None:
+    """Stop a cancelled attempt's session and flush what it left."""
+    state = attempt.state
+    _cancel_and_flush_agent(
+        run.be,
+        attempt.sid,
+        run.workdir,
+        run.emit,
+        run.lg,
+        run.sname,
+        state.emitted_n,
+        state.recorded_n,
+        attempt.tool_counter,
+        state.last,
+    )
+
+
+def _wait_in_attempt(run: _AgentRun, attempt: _AgentAttempt, delay: float) -> None:
+    """Wait between two polls; a cancel request meanwhile flushes the session and raises RunCanceled."""
+    try:
+        run.wait(delay)
+    except cancellation.RunCanceled:
+        _flush_canceled_attempt(run, attempt)
+        raise
+
+
+def _poll_attempt(run: _AgentRun, attempt: _AgentAttempt) -> bool:
+    """Poll the session once; False after a backend/transport error, once its backoff has passed.
+
+    Such an error (e.g. opencode serve down/restart) does NOT kill the run: the step keeps polling
+    within its timeout, and only when that is reached is the error reported (ADR 0012)."""
+    state = attempt.state
+    try:
+        _poll_agent_session(
+            run.be,
+            attempt.sid,
+            run.workdir,
+            run.emit,
+            run.lg,
+            run.sname,
+            attempt.started,
+            run.backend_name,
+            run.model,
+            state,
+            attempt.tool_counter,
+            attempt.progress,
+        )
+    except Exception as e:
+        state.err_streak += 1
+        state.last_err = str(e)
+        run.emit(
+            _t(
+                "steps.agent.agent_backend_error_retry_error",
+                backend_name=run.backend_name,
+                v2=str(e)[:80],
+                err_streak=state.err_streak,
+            )
+        )
+        _wait_in_attempt(run, attempt, min(_ERROR_BACKOFF_MAX_S, _ERROR_BACKOFF_STEP_S * state.err_streak))
+        return False
+    state.err_streak = 0
+    state.last_err = ""
+    return True
+
+
+def _await_attempt(run: _AgentRun, attempt: _AgentAttempt) -> bool:
+    """Poll until the session is done or failed; False when the step timeout passes first."""
+    poll_interval = _POLL_INTERVAL_MIN_S
+    while time.time() < attempt.started + run.timeout:
+        if run.cancel_requested():
+            _flush_canceled_attempt(run, attempt)
+            raise cancellation.RunCanceled()
+        if not _poll_attempt(run, attempt):
+            continue
+        if attempt.state.last["status"] in ("done", "failed"):
+            return True
+        _wait_in_attempt(run, attempt, poll_interval)
+        poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
+    return False
+
+
+def _attempt_timeout(run: _AgentRun, attempt: _AgentAttempt) -> dict:
+    """The step result of an attempt that hit the step timeout."""
+    return _agent_timeout_result(
+        run.be,
+        attempt.sid,
+        run.workdir,
+        run.timeout,
+        attempt.started,
+        run.stale_after,
+        run.emit,
+        run.lg,
+        run.sname,
+        attempt.state,
+        attempt.tool_counter,
+        attempt.progress,
+        run.backend_name,
+        run.model,
+        run.carry,
+        run.billing,
+    )
+
+
+def _attempt_failed(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
+    """The step result of a `failed` session, or None (usage carried over) to start another one."""
+    result, run.carry = _handle_failed_agent_session(
+        run.be,
+        attempt.sid,
+        run.workdir,
+        run.emit,
+        run.lg,
+        run.sname,
+        attempt.state,
+        attempt.tool_counter,
+        attempt.state.last,
+        run.backend_name,
+        run.model,
+        run.carry,
+        run.billing,
+        run.identity_role,
+        attempt.number,
+        run.max_retries,
+        run.wait,
+    )
+    return result
+
+
+def _attempt_done(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
+    """The step result of a `done` session, or None (usage carried over) to retry blocked GitHub auth."""
+    # Flush the rest of the conversation to the log (last message was "in progress").
+    messages = run.be.transcript(attempt.sid, run.workdir)
+    _flush_agent_messages(run.emit, run.lg, run.sname, messages, attempt.state, attempt.tool_counter)
+    result, run.carry = _finish_done_agent_session(
+        attempt.sid,
+        run.emit,
+        run.lg,
+        run.sname,
+        attempt.state.last,
+        messages,
+        attempt.started,
+        run.backend_name,
+        run.model,
+        run.carry,
+        run.billing,
+        run.identity_role,
+        attempt.number,
+        run.max_retries,
+        run.wait,
+    )
+    return result
+
+
+def _run_agent_attempt(run: _AgentRun, number: int) -> dict | None:
+    """Run one session to its end: the step result, or None when another attempt should follow."""
+    if number > 0 and run.cancelable:
+        run.wait(0)  # never start a retry session after a cancel request
+    # Before every session (the first one included): a retry re-reads the token, an expiring one stops.
+    if (failure := _identity_attempt_failure(run.be, run.identity_role, number, run.emit)) is not None:
+        return failure
+    attempt = _start_agent_attempt(run, number)
+    if not _await_attempt(run, attempt):
+        return _attempt_timeout(run, attempt)
+    if attempt.state.last["status"] == "failed":
+        return _attempt_failed(run, attempt)
+    return _attempt_done(run, attempt)
+
+
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
     """Agent step via a pluggable backend (opencode, copilot, …).
 
@@ -1223,177 +1426,32 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         # diagnose() names the cause (wrong port, 401/password, CLI not
         # in PATH) — instead of just reporting "unhealthy".
         return failed(be.diagnose() or f"{backend_name} unhealthy: {endpoint}", be.unhealthy_kind())
-    workdir = step_workdir(ctx, step)
-    timeout = int(step.get("timeout", 1800))
-    # Transient backend errors (e.g. copilot: model call dies without final
-    # answer → API outage) are restarted instead of killing the run.
-    # `step.retries` = number of RESTARTS after the first attempt (default 2
-    # → max. 3 attempts). Backoff between attempts: 5s, 15s, …
-    max_retries = max(0, int(step.get("retries", 2)))
-    lg = ctx.get("log")
-    sname = step.get("name", "agent")
-    sid = None
-    carry: dict = {}  # consumption of discarded attempts
-    c_project, c_run = ctx.get("project"), ctx.get("run_id")
-    cancel_requested = (
-        (lambda project=str(c_project), run=str(c_run): cancellation.requested(project, run))
-        if c_project and c_run
-        else None
+    run = _AgentRun(
+        be=be,
+        backend_name=backend_name,
+        model=model,
+        ctx=ctx,
+        sname=step.get("name", "agent"),
+        permissions=step.get("permissions"),
+        emit=emit,
+        prompt=prompt,
+        billing=billing,
+        identity_role=identity_role,
+        stale_after=stale_after,
+        workdir=step_workdir(ctx, step),
+        timeout=int(step.get("timeout", 1800)),
+        # Transient backend errors (e.g. copilot: model call dies without final
+        # answer → API outage) are restarted instead of killing the run.
+        # `step.retries` = number of RESTARTS after the first attempt (default 2
+        # → max. 3 attempts). Backoff between attempts: 5s, 15s, …
+        max_retries=max(0, int(step.get("retries", 2))),
     )
-
-    def _wait(delay: float) -> None:
-        """Cancel-aware wait (ADR 0098): raises RunCanceled when the run is cancelled meanwhile."""
-        cancellation.wait(
-            delay,
-            project=str(c_project) if c_project else None,
-            run_id=str(c_run) if c_run else None,
-        )
-
     try:
-        for attempt in range(max_retries + 1):
-            if attempt > 0 and c_project and c_run:
-                _wait(0)  # never start a retry session after a cancel request
-            # Before every session (the first one included): a retry re-reads the token, an expiring one stops.
-            if (identity_failure := _identity_attempt_failure(be, identity_role, attempt, emit)) is not None:
-                return identity_failure
-            t0 = time.time()
-            sid = be.create_task(workdir, f"fabrikant-{ctx['run_id']}-{sname}", step.get("permissions"))
-            emit(
-                f"  agent({backend_name}): session {sid} model={model or '-'} cwd={workdir}"
-                + (f" [attempt {attempt + 1}/{max_retries + 1}]" if max_retries else "")
-            )
-            be.send_prompt(sid, prompt, workdir)
-            if attempt == 0:
-                _emit_agent_prompt(emit, prompt)  # log the prompt only once
-                if lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
-                    lg.event("prompt", step_name=sname, step_type="agent", text=prompt)
-            state = _AgentPollState()
-            tool_counter = _ToolCallCounter(backend_name, model)
-            progress = _Progress(started=t0)
-            poll_interval = _POLL_INTERVAL_MIN_S
-
-            while time.time() < t0 + timeout:
-                if cancel_requested is not None and cancel_requested():
-                    _cancel_and_flush_agent(
-                        be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter, state.last
-                    )
-                    raise cancellation.RunCanceled()
-                try:
-                    _poll_agent_session(
-                        be, sid, workdir, emit, lg, sname, t0, backend_name, model, state, tool_counter, progress
-                    )
-                except Exception as e:
-                    # Transient backend/transport error (e.g. opencode serve
-                    # down/restart): do NOT kill the run, keep polling within the
-                    # step timeout (backoff). Only when the timeout
-                    # is reached is the error reported (ADR 0012).
-                    state.err_streak += 1
-                    state.last_err = str(e)
-                    emit(
-                        _t(
-                            "steps.agent.agent_backend_error_retry_error",
-                            backend_name=backend_name,
-                            v2=str(e)[:80],
-                            err_streak=state.err_streak,
-                        )
-                    )
-                    try:
-                        _wait(min(30, 5 * state.err_streak))
-                    except cancellation.RunCanceled:
-                        _cancel_and_flush_agent(
-                            be,
-                            sid,
-                            workdir,
-                            emit,
-                            lg,
-                            sname,
-                            state.emitted_n,
-                            state.recorded_n,
-                            tool_counter,
-                            state.last,
-                        )
-                        raise
-                    continue
-                state.err_streak = 0
-                state.last_err = ""
-                last = state.last
-                if last["status"] == "done":
-                    break
-                if last["status"] == "failed":
-                    result, carry = _handle_failed_agent_session(
-                        be,
-                        sid,
-                        workdir,
-                        emit,
-                        lg,
-                        sname,
-                        state,
-                        tool_counter,
-                        last,
-                        backend_name,
-                        model,
-                        carry,
-                        billing,
-                        identity_role,
-                        attempt,
-                        max_retries,
-                        _wait,
-                    )
-                    if result is not None:
-                        return result
-                    break  # → next for iteration (new session)
-                try:
-                    _wait(poll_interval)
-                except cancellation.RunCanceled:
-                    _cancel_and_flush_agent(
-                        be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter, last
-                    )
-                    raise
-                poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
-            else:
-                return _agent_timeout_result(
-                    be,
-                    sid,
-                    workdir,
-                    timeout,
-                    t0,
-                    stale_after,
-                    emit,
-                    lg,
-                    sname,
-                    state,
-                    tool_counter,
-                    progress,
-                    backend_name,
-                    model,
-                    carry,
-                    billing,
-                )
-            # Not done = transient-error retry; done but GitHub auth blocked = retry with a refreshed token.
-            result, carry = _conclude_agent_attempt(
-                be,
-                sid,
-                workdir,
-                emit,
-                lg,
-                sname,
-                state,
-                tool_counter,
-                last,
-                t0,
-                backend_name,
-                model,
-                carry,
-                billing,
-                identity_role,
-                attempt,
-                max_retries,
-                _wait,
-            )
-            if result is not None:
+        for number in range(run.max_retries + 1):
+            if (result := _run_agent_attempt(run, number)) is not None:
                 return result
         # for loop ended without return = unreachable (every path breaks off).
-        raise RuntimeError(_t("steps.agent.agent_retry_loop_without_result", backend_name=backend_name, sid=sid))
+        raise RuntimeError(_t("steps.agent.agent_retry_loop_without_result", backend_name=backend_name, sid=run.sid))
     except Exception:
-        _abort_agent_session(be, sid, workdir, emit)
+        _abort_agent_session(be, run.sid, run.workdir, emit)
         raise

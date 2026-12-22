@@ -515,3 +515,25 @@ def test_parse_partial_exposes_tools_and_text_while_running():
     assert partial["tokens"] == {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     done = _backend()._parse_partial(out + "\n" + json.dumps(SUCCESS_JSON), "")
     assert done["text"] == "pong" and done["tokens"]["output"] == 4 and done["cost"] == 0.13
+
+
+def test_stream_events_skips_lines_that_are_no_json_object():
+    assert list(claude_code._stream_events('noise\n[1]\n{"type": "a"}\n\n{"type": "b"}')) == [
+        {"type": "a"},
+        {"type": "b"},
+    ]
+
+
+@pytest.mark.parametrize("event", [{}, {"message": "text"}, {"message": {}}, {"message": {"content": "text"}}])
+def test_content_blocks_without_a_content_list(event):
+    assert claude_code._content_blocks(event) == []
+
+
+def test_content_blocks_skips_odd_blocks():
+    assert claude_code._content_blocks({"message": {"content": ["x", {"type": "text"}, None]}}) == [{"type": "text"}]
+
+
+def test_stream_text_joins_only_text_blocks():
+    blocks = [{"type": "text", "text": "a"}, {"type": "tool_use"}, {"type": "text", "text": 1}]
+    out = "\n".join(json.dumps({"message": {"content": b}}) for b in (blocks, [{"type": "text", "text": "b"}]))
+    assert claude_code._stream_text(out) == "a\nb"
