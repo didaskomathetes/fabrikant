@@ -50,6 +50,28 @@ def test_tick_dispatches_cron(projects_dir, tmp_path, monkeypatch):
     assert fired[0] == "cron"
 
 
+def test_tick_poll_skips_push_on_alert_triggers(projects_dir, tmp_path, monkeypatch):
+    """Push `on_alert` sources (Sentry/CloudWatch) are not polling triggers; only Datadog creates a poll job."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {root}\nloops:\n"
+        "  push:\n    triggers:\n      - {type: on_alert, source: sentry, secret_env: SENTRY_SECRET}\n"
+        '    steps:\n      - {type: shell, cmd: "true"}\n'
+        "  poll:\n    triggers:\n"
+        "      - {type: on_alert, source: datadog, token_env: DD_TOKEN, monitors: [123]}\n"
+        '    steps:\n      - {type: shell, cmd: "true"}\n'
+    )
+    polled: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        scheduler.Scheduler,
+        "_check_datadog",
+        lambda self, name, lname, spec, trig: polled.append((lname, trig.get("source"))),
+    )
+    _FakeSched().tick()
+    assert polled == [("poll", "datadog")]
+
+
 def test_tick_onetime_store_error_does_not_block_cron(projects_dir, tmp_path, monkeypatch):
     """A broken one-time store must not stop cron triggers on every tick."""
     root = tmp_path / "proj"
@@ -309,7 +331,7 @@ def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, t
     _recorded_cron(monkeypatch)
     events: list[str] = []
     s = _FakeSched()
-    _slow_polls(monkeypatch, s, events, took=scheduler.POLL_BUDGET_S)
+    _slow_polls(monkeypatch, s, events, took=config.POLL_BUDGET_S)
     _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
     assert events == ["poll a/l"]
     assert "1 Trigger-Poll(s) laufen im nächsten Tick weiter" in logs()

@@ -35,6 +35,7 @@ from . import (
     branches,
     branchprotection,
     config,
+    datadog,
     filelock,
     pushpolicy,
     pushtarget,
@@ -1089,6 +1090,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
             errs += pushtarget.validate_loop(lname, ldef)  # a run pushes to one branch (ADR proposal 0078)
             if "retry" in ldef:
                 errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
+            errs += datadog.validate_loop(ldef.get("triggers") or [], f"loop {lname}")
             group = ldef.get("exclusive_group")
             # The schema checks the type (string); only the empty check here, so errors are not reported twice.
             if isinstance(group, str) and not group.strip():
@@ -1139,6 +1141,12 @@ def _validate_positive_int(trig: dict, key: str, where: str) -> list[str]:
     return []
 
 
+def _validate_alert_trigger(lname: str, i: int, trig: dict) -> list[str]:
+    """`on_alert`: polled Datadog triggers and push-source triggers have separate validators."""
+    validate = datadog.validate_trigger if datadog.is_datadog(trig) else alerts.validate_trigger
+    return validate(trig, f"loop {lname} trigger {i}")
+
+
 def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     """Validates a trigger def; returns a list of error messages.
 
@@ -1159,7 +1167,7 @@ def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     if ttype in ("on_issue", "on_pr") and not (trig.get("repo") or spec.get("github")):
         errs.append(_t("specs.loop_trigger_without_repo_trigger", lname=lname, i=i, ttype=ttype))
     if ttype == alerts.TRIGGER_TYPE:
-        errs += alerts.validate_trigger(trig, f"loop {lname} trigger {i}")
+        errs += _validate_alert_trigger(lname, i, trig)
     if trig.get("skip_blocked") and not (ttype == "on_issue" and trig.get("reconcile")):
         # Event mode fires each issue only once — a blocked issue would be
         # lost instead of starting after the blocker is closed (ADR 0031).

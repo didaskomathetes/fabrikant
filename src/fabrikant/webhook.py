@@ -12,7 +12,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol, TypeAlias
 from urllib.parse import urlparse
 
@@ -131,11 +131,16 @@ def verify_signature(secret: str, body: bytes, header: str) -> bool:
     return hmac.compare_digest(header.strip(), sign(secret, body))
 
 
-def find_trigger(spec: Spec | None, lname: str, ttype: str = DEFAULT_TRIGGER_TYPE) -> Trigger | None:
-    """First trigger of type `ttype` (default `on_webhook`) of the loop, otherwise None."""
+def find_trigger(
+    spec: Spec | None,
+    lname: str,
+    ttype: str = DEFAULT_TRIGGER_TYPE,
+    accept: Callable[[Trigger], bool] | None = None,
+) -> Trigger | None:
+    """First trigger of type `ttype` (default `on_webhook`) of the loop that passes `accept`, otherwise None."""
     ldef = ((spec or {}).get("loops") or {}).get(lname) or {}
     for trig in ldef.get("triggers") or []:
-        if isinstance(trig, dict) and trig.get("type") == ttype:
+        if isinstance(trig, dict) and trig.get("type") == ttype and (accept is None or accept(trig)):
             return trig
     return None
 

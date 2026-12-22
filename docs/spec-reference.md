@@ -203,17 +203,19 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `labels` | list of string | optional | on_issue/on_pr: label filter (AND semantics). |
 | `priority_labels` | list of string | optional | on_issue: labels used to sort candidates (first match wins, ADR 0021). |
 | `exclude_labels` | list of string | optional | on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059). |
-| `poll` | → `numeric` | optional | on_issue/on_pr/on_slack: poll interval in seconds (>= 0). |
+| `poll` | → `numeric` | optional | on_issue/on_pr/on_slack, on_alert with source datadog: poll interval in seconds (>= 0). |
 | `reconcile` | boolean / `head` \| `updated` | optional | on_issue: fire for every matching open issue without a run record (ADR 0014). on_pr: true/false, 'head' (per head SHA, ADR 0023) or 'updated' (per observed PR state: one run per `updated_at` seen at poll time; several changes between two polls give one run). |
 | `forks` | boolean | optional | on_pr: also start for PRs from forks (default false). Their text and diff come from outsiders; only enable it for loops whose agents hold no credentials. |
 | `skip_blocked` | boolean | optional | on_issue with reconcile: true: skip issues with open 'blocked by' dependencies (ADR 0031). |
 | `max_per_poll` | → `numeric` | optional | on_issue with reconcile: max runs started per poll (integer >= 1). |
 | `states` | list of `open` \| `closed` | optional | on_pr: PR states to react to (default: open). |
-| `secret_env` | string | optional | on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required). |
+| `secret_env` | string | optional | on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required, except for on_alert with source datadog). |
 | `map` | object | optional | on_webhook: variable -> JSON path in the payload. |
 | `replay_protection` | boolean | optional | on_webhook: require timestamp + nonce in the signature (replay protection, ADR 0058). |
-| `source` | `sentry` \| `cloudwatch` | optional | on_alert: alert source (required). |
-| `token_env` | string | optional | on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec). |
+| `source` | `sentry` \| `cloudwatch` \| `datadog` | optional | on_alert: alert source (required). sentry and cloudwatch send alerts to the alert route (secret_env); datadog is polled (token_env, monitors). |
+| `monitors` | list of integer / string | optional | on_alert with source datadog: non-empty allowlist of Datadog monitor ids (required there). |
+| `site` | `datadoghq.com` \| `us3.datadoghq.com` \| `us5.datadoghq.com` \| `datadoghq.eu` \| `ap1.datadoghq.com` \| `ap2.datadoghq.com` \| `uk1.datadoghq.com` \| `ddog-gov.com` \| `us2.ddog-gov.com` | optional | on_alert with source datadog: Datadog site; the API is https://api.<site> (default datadoghq.com). |
+| `token_env` | string | optional | on_slack, on_alert with source datadog: name of the environment variable holding the bot token or Datadog access token (required there; the token itself never goes into the spec). |
 | `channels` | list of string | optional | on_slack: non-empty whitelist of channel IDs like C0123ABC (required). |
 | `pattern` | string | optional | on_slack: regex the alert text (message text plus block and attachment text) must match. |
 | `max_pages` | → `numeric` | optional | on_slack: history pages per channel and poll (integer >= 1, default 20). |
@@ -284,7 +286,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | Type | Required fields |
 |---|---|
 | `on_webhook` | `secret_env` |
-| `on_alert` | `source`, `secret_env` |
+| `on_alert` | `source` |
 | `on_slack` | `token_env`, `channels` |
 
 _Generated from `src/fabrikant/fabrikant-spec.schema.json` — please make changes in the schema and re-run this script._

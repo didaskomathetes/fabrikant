@@ -1,4 +1,5 @@
-"""Scheduler: cron + on_file (Debounce) + on_issue + on_pr (GitHub-Poll) + on_slack (Slack-Poll)."""
+"""Scheduler: cron + on_file (Debounce) + on_issue + on_pr (GitHub-Poll) + on_slack (Slack-Poll)
++ on_alert with `source: datadog` (Datadog-Poll)."""
 
 from __future__ import annotations
 
@@ -14,7 +15,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, run_lease, schedule, sessionlog, slack, trigger_health
+from . import (
+    config,
+    cron,
+    datadog,
+    metrics,
+    pause,
+    retry_chains,
+    run_lease,
+    schedule,
+    sessionlog,
+    slack,
+    trigger_health,
+)
 from .decisions import spec_change, staleness
 from .engine import _safe_run, inflight_trigger_event, restart_cron_gate, start_priority_run
 from .gitops import project_github
@@ -48,6 +61,7 @@ ARTIFACT_SWEEP_TICKS = 60
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
 ACTIVE_RUN_STATUSES = ("running", "needs_approval")
+_STARTED_RUN_STATUSES = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
 RECONCILE_MAX_PAGES = 10  # Upper bound for pagination in reconcile mode (≤ 500 issues/poll)
 PR_SEEN_MAX = 2 * RECONCILE_MAX_PAGES * GH_PER_PAGE  # Retention of the on_pr dedup history (2 poll windows)
 # The project's other triggers wait at most this long for its `on_start` fires
@@ -56,16 +70,21 @@ START_GATE_MAX_S = 120
 DEFAULT_MAX_PER_POLL = 2  # on_issue reconcile: max. new runs per poll and loop (ADR 0014)
 #: A tick slower than this logs a warning with its slowest trigger (#389).
 SLOW_TICK_S = 30
-#: Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
-#: come first (#389): one slow repository cannot hold back the next cron evaluation.
-POLL_BUDGET_S = 20
 #: Cron catch-up (#389): a cron minute missed between two ticks still fires if it lies within this many times the
 #: cron's shortest interval (`retry_chains.cron_min_interval`), else within ``CRON_CATCHUP_DEFAULT``.
 CRON_CATCHUP_FACTOR = 2
 CRON_CATCHUP_DEFAULT = timedelta(hours=1)
 _MINUTE = timedelta(minutes=1)
 #: Trigger types the poll phase of a tick handles (cron triggers run before them, #389).
-POLL_TRIGGER_TYPES = ("on_file", "on_issue", "on_pr", "on_slack")
+POLL_TRIGGER_TYPES = ("on_file", "on_issue", "on_pr", "on_alert", "on_slack")
+
+
+def _is_poll_trigger(trig: dict) -> bool:
+    """Whether the poll phase handles this trigger: `on_alert` only with a polled (Datadog) source."""
+    ttype = trig.get("type")
+    if ttype not in POLL_TRIGGER_TYPES:
+        return False
+    return ttype != "on_alert" or datadog.is_datadog(trig)
 
 
 def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]) -> Iterator[Issue]:
@@ -343,7 +362,7 @@ def due_cron_minute(expr: str, last: datetime | None, now: datetime) -> datetime
 
 @dataclass(frozen=True, slots=True)
 class _PollJob:
-    """One polling trigger (file, issue, PR, Slack) of an active loop in one tick."""
+    """One polling trigger (file, issue, PR, alert, Slack) of an active loop in one tick."""
 
     project: str
     spec: dict
@@ -472,6 +491,7 @@ class Scheduler(threading.Thread):
         self._issue_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": set}
         self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: (state, change key)}}
         self._slack_ts: dict[tuple, float] = {}  # (proj, loop) -> last poll
+        self._datadog_ts: dict[tuple, float] = {}  # (proj, loop) -> last poll
         self._slack_pending: set[tuple[str, str, str]] = set()
         self._first_tick = True
         self._tick_n = 0
@@ -584,7 +604,7 @@ class Scheduler(threading.Thread):
         """One scheduler pass: one-time runs, then the cron triggers of all projects, then the (slow) polls.
 
         Crons go first so that a slow code-host poll cannot make them miss their minute (#389); the polls stop at
-        ``POLL_BUDGET_S`` and continue in the next tick. A tick slower than ``SLOW_TICK_S`` logs a warning."""
+        ``config.POLL_BUDGET_S`` and continue in the next tick. A tick slower than ``SLOW_TICK_S`` logs a warning."""
         started = time.monotonic()
         self._slowest = (0.0, "")
         self._tick_n += 1
@@ -619,7 +639,7 @@ class Scheduler(threading.Thread):
                     _PollJob(name, spec, lname, i, trig)
                     for lname, triggers in loops
                     for i, trig in enumerate(triggers)
-                    if trig.get("type") in POLL_TRIGGER_TYPES
+                    if _is_poll_trigger(trig)
                 ]
         self._tick_polls(jobs, local, started)
         if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
@@ -794,15 +814,30 @@ class Scheduler(threading.Thread):
         """The project's loops whose triggers run: paused/disabled loops get no trigger and no poll (ADR 0019).
 
         A blocked loop forgets where its crons were last evaluated, so the first tick after a resume fires only a
-        cron due in that minute (plus `on_start`), never the minutes it was paused (#389)."""
+        cron due in that minute (plus `on_start`), never the minutes it was paused (#389). Likewise for Datadog
+        alerts: a paused loop drops its poll state, so the resume starts no runs for what triggered meanwhile."""
         loops = []
         for lname, ldef in spec.get("loops", {}).items():
             if pause.trigger_blocked(name, lname):
                 for key in [k for k in self._cron_evaluated if k[:2] == (name, lname)]:
                     del self._cron_evaluated[key]
+                self._forget_datadog(name, lname, ldef.get("triggers") or [])
                 continue
             loops.append((lname, ldef.get("triggers") or []))
         return loops
+
+    @staticmethod
+    def _forget_datadog(name: str, lname: str, triggers: list[dict]) -> None:
+        """Drop the Datadog poll state of a paused or disabled loop.
+
+        Not for the process-wide `FABRIKANT_TRIGGERS=paused`: that is downtime of this process, and another process
+        may be polling with the same state directory."""
+        if not any(datadog.is_datadog(trig) for trig in triggers) or pause.effective_state(name, lname) == pause.ACTIVE:
+            return
+        try:
+            datadog.forget(datadog.state_path(name, lname))
+        except OSError as e:
+            _logger.warning("on_alert datadog state %s/%s not reset: %s", name, lname, type(e).__name__)
 
     def _tick_crons(self, name: str, spec: dict, loops: list[tuple[str, list[dict]]], local: datetime) -> bool:
         """Check the cron triggers of a project's active loops; True if its other triggers may run (start gate).
@@ -825,7 +860,7 @@ class Scheduler(threading.Thread):
         return True
 
     def _tick_polls(self, jobs: list[_PollJob], local: datetime, started: float) -> None:
-        """Run the polling triggers after the crons, within ``POLL_BUDGET_S`` of the tick start (#389).
+        """Run the polling triggers after the crons, within ``config.POLL_BUDGET_S`` of the tick start (#389).
 
         Polls the budget cuts off run first in the next tick (rotation), so a slow repository delays the others by
         at most one tick and never starves them; their own poll intervals still apply."""
@@ -833,9 +868,9 @@ class Scheduler(threading.Thread):
         self._poll_resume = None
         ordered = jobs[first:] + jobs[:first]
         for i, job in enumerate(ordered):
-            if time.monotonic() - started >= POLL_BUDGET_S:
+            if time.monotonic() - started >= config.POLL_BUDGET_S:
                 self._poll_resume = job.key
-                _logger.warning(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=POLL_BUDGET_S))
+                _logger.warning(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=config.POLL_BUDGET_S))
                 return
             with project_github(job.spec), self._timed(job.label):  # Polls with the project's tokens
                 self._poll(job, local)
@@ -852,6 +887,8 @@ class Scheduler(threading.Thread):
             self._check_pr(name, lname, spec, trig)
         elif ttype == "on_slack":
             self._check_slack(name, lname, trig)
+        elif datadog.is_datadog(trig):
+            self._check_datadog(name, lname, spec, trig)
 
     def _check_file(self, name: str, lname: str, spec: dict, trig: dict, local: datetime):
         pattern = str(trig.get("glob", "*"))
@@ -1041,6 +1078,59 @@ class Scheduler(threading.Thread):
             initial_vars=alert.variables(),
             on_claimed=claimed,
             on_rejected=lambda: self._slack_pending.discard(pending_key),
+        )
+
+    def _check_datadog(
+        self, name: str, lname: str, spec: dict, trig: dict, client: datadog.MonitorClient | None = None
+    ) -> None:
+        """Polls the allowlisted Datadog monitors (ADR 0045); every new trigger of a group → exactly one run.
+
+        A transition stays pending in the state file until its run is claimed, so a rejected start is repeated on
+        the next poll. A missing or rejected token degrades the trigger's health like a code host's 401/403."""
+        key = (name, lname)
+        if time.time() - self._datadog_ts.get(key, 0.0) < float(trig.get("poll", datadog.DEFAULT_POLL_S)):
+            return
+        self._datadog_ts[key] = time.time()
+        account = f"{datadog.site_of(trig)} ({trig.get('token_env')})"
+        if client is None:
+            token = datadog.token_from_env(trig)
+            if not token:
+                self._credentials_missing(name, lname, "on_alert", account, spec)
+                return
+            client = datadog.ApiClient(token, datadog.site_of(trig))
+        path = datadog.state_path(name, lname)
+        try:
+            result = datadog.poll(client, trig, path, time.time())
+            # Placeholders of rejected starts lose their trigger; a queued one only counts where the queue is the
+            # dispatcher's, which never hands it back.
+            statuses = None if config.execution_is_dispatcher() else _STARTED_RUN_STATUSES
+            started = loop_run_triggers(name, lname, statuses) if result.transitions else set()
+        except Exception as e:
+            _logger.warning("on_alert datadog poll %s/%s failed: %s", name, lname, type(e).__name__)
+            return
+        if result.refused is not None:
+            self._poll_failed(name, lname, "on_alert", account, spec, HostingRefused(result.refused))
+        elif result.succeeded:
+            trigger_health.record_success(name, lname, "on_alert")
+        for transition in result.transitions:
+            self._start_datadog_run(name, lname, path, transition, started)
+
+    @staticmethod
+    def _start_datadog_run(name: str, lname: str, path: Path, item: datadog.Transition, started: set[str]) -> None:
+        """Start the run of a transition unless it is queued or running, or already has one (`started`: a crash or
+        restart came before it was marked)."""
+        if inflight_trigger_event(name, lname, item.trigger) is not None:
+            return
+        if item.trigger in started:
+            datadog.mark_started(path, item)
+            return
+        _logger.info("new Datadog alert: monitor %s at %s", item.monitor_id, item.triggered_at)
+        _safe_run(
+            name,
+            lname,
+            item.trigger,
+            initial_vars=item.variables,
+            on_claimed=lambda: datadog.mark_started(path, item),
         )
 
     def _check_pr(self, name: str, lname: str, spec: dict, trig: dict):

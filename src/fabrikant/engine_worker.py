@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import config, pause, slack
+from . import config, datadog, pause, slack
 from .failures import Failure, classify_exception
 from .i18n import t as _t
 from .launcher import LauncherStatus, RunLauncher, create_launcher
@@ -177,15 +177,15 @@ _inflight_triggers: dict[tuple[str, str, str], threading.Event] = {}
 _inflight_waiters: dict[tuple[str, str, str], list[threading.Event]] = {}
 _restart_cron_gates: dict[tuple[str, str], threading.Event] = {}
 
-# Triggers whose string identifies a one-off event (issue, Slack message):
+# Triggers whose string identifies a one-off event (issue, Slack message, Datadog trigger):
 # if a run record with exactly this trigger already exists, a waiting copy is discarded.
-_ONCE_TRIGGER_PREFIXES = ("on_issue:", "on_slack:")
+_ONCE_TRIGGER_PREFIXES = ("on_issue:", "on_slack:", datadog.TRIGGER_PREFIX)
 
 
 def _is_once_trigger(trigger: str) -> bool:
     """Does the trigger string identify a one-off event (execution-time dedup)?
 
-    Besides on_issue/on_slack also the on_pr reconcile keys ``on_pr:#N@<sha>``
+    Besides on_issue/on_slack/on_alert:datadog also the on_pr reconcile keys ``on_pr:#N@<sha>``
     (`reconcile: head`, ADR 0023) and ``on_pr:#N@u<stamp>`` (`reconcile: updated`): the
     scheduler only produces an ``@`` key in these modes and checks it against all run
     records. The plain ``on_pr:#N`` stays repeatable — event mode fires again on updates."""
@@ -289,7 +289,7 @@ def _system_lane(project: str, loop_name: str) -> bool:
 # Trigger strings that originate from the scheduler (ADR 0075 stage 2): a persisted
 # `queued` record with one of these triggers is requeued through the trigger path on
 # restart (pool/system lane, pause blocks), not through the manual priority path.
-_TRIGGER_ORIGIN_PREFIXES = ("on_file:", "on_issue:", "on_pr:", "on_slack:")
+_TRIGGER_ORIGIN_PREFIXES = ("on_file:", "on_issue:", "on_pr:", "on_slack:", datadog.TRIGGER_PREFIX)
 
 
 def _is_trigger_origin(trigger: str) -> bool:

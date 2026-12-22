@@ -41,6 +41,16 @@ def test_graph_editor_trigger_types_match_the_server():
         assert re.search(rf"^\s*{re.escape(trigger_type)}:", m.group(1), re.MULTILINE), trigger_type
 
 
+def test_on_alert_secret_env_is_conditionally_required():
+    """Graph editor: secret_env is required for push sources, optional for polled datadog."""
+    src = (config.WEB_DIR / "editor-forms.js").read_text(encoding="utf-8")
+    block = re.search(r"^\s*on_alert:\s*\[(.*?)^\s*\],", src, re.MULTILINE | re.DOTALL)
+    assert block, "on_alert trigger schema not found"
+    line = next((ln for ln in block.group(1).splitlines() if '["secret_env"' in ln), "")
+    assert "requiredWhen" in line
+    assert '"sentry"' in line and '"cloudwatch"' in line
+
+
 def test_memory_kinds_and_list_statuses_match_the_server():
     """The memory view's filters (ADR 0079) offer exactly the server's kinds and list statuses."""
     from fabrikant.memory.api import LIST_STATUSES

@@ -251,6 +251,7 @@ MESSAGES: dict[str, str] = {
     "alerts.on_alert_source_must_be": "{where}: on_alert source muss einer von {v2} sein (ist {v3!r})",
     "alerts.on_alert_no_replay_protection": "{where}: on_alert unterstützt {flag} nicht (jeder Alert würde abgelehnt); bitte entfernen",
     "alerts.on_alert_needs_secret_env": "{where}: on_alert braucht secret_env (Name der Env-Variable mit dem Shared Secret)",  # nosec B105 # i18n message text, not a credential
+    "alerts.on_alert_push_source_takes_no": "{where}: on_alert (Push-Quelle) kennt kein {keys}; bitte entfernen",
     "alerts.invalid_json": "ungültiges JSON",
     "alerts.cloudwatch_message_is_not_json": "CloudWatch-Message kein JSON",
     "alerts.alert_route_route_points_to": "alert_route: Route {v1!r} → {v2!r} zeigt auf den eigenen Loop (Endlosschleife)",
@@ -649,6 +650,12 @@ MESSAGES: dict[str, str] = {
     "server.limit_must_be_1": "limit muss >= 1 sein",
     "server.base_hash_must_be_a": "base_hash muss ein String sein",
     "server.vars_must_be_an_object": "vars muss ein Objekt (K=V) sein",
+    "datadog.token_not_in_spec": "{where}: on_alert (datadog): token gehört nicht ins Spec — token_env (Env-Name) verwenden",  # nosec B105 # i18n message text, not a credential
+    "datadog.needs_token_env": "{where}: on_alert (datadog) braucht token_env (Name der Env-Variable mit dem Datadog-Access-Token)",  # nosec B105 # i18n message text, not a credential
+    "datadog.needs_monitors": "{where}: on_alert (datadog) braucht monitors (nicht-leere Allowlist von Monitor-IDs)",
+    "datadog.unknown_site": "{where}: on_alert (datadog) site muss einer von {sites} sein",
+    "datadog.push_only_keys": "{where}: on_alert (datadog) pollt und kennt kein {keys}; bitte entfernen",
+    "datadog.one_trigger_per_loop": "{where}: nur ein on_alert-Trigger mit source datadog pro Loop; alle Monitore dort auflisten",
     "slack.on_slack_token_does_not": "{where}: on_slack token gehört nicht ins Spec — token_env (Env-Name) verwenden",  # nosec B105 # i18n message text, not a credential
     "slack.on_slack_needs_token_env": "{where}: on_slack braucht token_env (Name der Env-Variable mit dem Bot-Token)",  # nosec B105 # i18n message text, not a credential
     "slack.on_slack_needs_channels_non": "{where}: on_slack braucht channels (nicht-leere Whitelist von Channel-IDs wie C0123ABC)",
