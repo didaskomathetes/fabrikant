@@ -109,9 +109,10 @@ DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.
 DEFAULT_WORK_SIZE = "2g"
-# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …). 256m was too
-# small for a parallel test run — on Kubernetes the emptyDir sizeLimit then evicts the whole pod.
-DEFAULT_TMP_SIZE = "1g"
+# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …) and uv keeps its
+# package cache here, outside the worktree. 256m was too small for a parallel test run — on Kubernetes the
+# emptyDir sizeLimit then evicts the whole pod; 1g is too small for a dependency sync's wheels.
+DEFAULT_TMP_SIZE = "2g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
 AGENT_LABEL = "fabrikant.agent=1"  # marker on every agent container (startup sweep)
@@ -132,6 +133,9 @@ IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
 WORK_DIR = "/work"
+# uv cache on the container's /tmp, away from the worktree: the clone and helpers walking it
+# (e.g. check-adr-numbers.py) must never see or bundle the downloaded wheels.
+UV_CACHE_DIR = "/tmp/uv-cache"  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
 # `github_identity` (#573): the host keeps a role-only token file fresh in a directory mounted read-only here;
 # the `gh` wrapper first in PATH reads it per call, so runs > 1h outlive their 1h installation token.
 DOCKER_GH_DIR = "/fabrikant-gh"
@@ -244,9 +248,7 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "XDG_CACHE_HOME": "/home/agent/.cache",
     "XDG_STATE_HOME": "/home/agent/.local/state",
     "TMPDIR": "/tmp",  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
-    # uv cache onto the large /work tmpfs, next to (not inside) the clone: HOME is too small for
-    # the wheels of a `uv sync`, and inside the clone it ended up in the result diff.
-    "UV_CACHE_DIR": f"{WORK_DIR}/.uv-cache",
+    "UV_CACHE_DIR": UV_CACHE_DIR,
 }
 
 _TRUTHY = ("1", "true", "yes", "on")
