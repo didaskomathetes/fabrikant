@@ -88,11 +88,13 @@ def parse(step: Mapping[str, object], key: str) -> list[StepArtifact]:
 
 
 def _safe_relative(path: str) -> bool:
-    """A non-empty relative POSIX path that stays inside its workdir and never touches ``.git``."""
+    """A non-empty relative POSIX path that stays inside its workdir and never touches ``.git``.
+
+    The ``.git`` check is case-insensitive (case-insensitive filesystems treat ``.GIT`` alike)."""
     if not path or "\\" in path or "\x00" in path:
         return False
     pure = PurePosixPath(path)
-    return not (pure.is_absolute() or any(part in ("", ".", "..", ".git") for part in pure.parts))
+    return not (pure.is_absolute() or any(part in ("", ".", "..") or part.lower() == ".git" for part in pure.parts))
 
 
 def _checked_target(workdir: str, path: str) -> Path:
@@ -289,15 +291,19 @@ def stage_sandbox_exchange(
     ``stage_dir`` lives under the exchange's carried harness directory, so git-ignored artifacts travel."""
     stage = _harness_root(workdir) / "step-exchange" / token
     input_pairs: list[tuple[str, str]] = []
-    for i, (path, data) in enumerate(inputs):
-        staged = stage / "in" / str(i)
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_bytes(data)
-        input_pairs.append((f"in/{i}", path))
     output_pairs: list[tuple[str, str]] = []
-    for i, entry in enumerate(outputs):
-        (stage / "out").mkdir(parents=True, exist_ok=True)
-        output_pairs.append((f"out/{i}", entry.path))
+    try:
+        for i, (path, data) in enumerate(inputs):
+            staged = stage / "in" / str(i)
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(data)
+            input_pairs.append((f"in/{i}", path))
+        for i, entry in enumerate(outputs):
+            (stage / "out").mkdir(parents=True, exist_ok=True)
+            output_pairs.append((f"out/{i}", entry.path))
+    except OSError:
+        cleanup_stage(stage)  # a partial stage must not survive as stale exchange state
+        raise
     return stage, input_pairs, output_pairs
 
 
