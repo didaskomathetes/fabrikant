@@ -231,7 +231,7 @@ def test_tmp_volume_is_sized_by_tmp_size(tmp_path):
     larger than the old 256Mi so a parallel test run does not evict the pod."""
     settings = K8sSettings(namespace="ns", proxy_url=SETTINGS.proxy_url)
     volumes = {v["name"]: v for v in manifests.execution_pod(settings, _req())["spec"]["volumes"]}
-    assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "1Gi"  # DEFAULT_TMP_SIZE = "1g"
+    assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "2Gi"  # DEFAULT_TMP_SIZE = "2g"
     assert volumes["home"]["emptyDir"]["sizeLimit"] == "256Mi"  # HOME stays small
     volumes = {v["name"]: v for v in manifests.execution_pod(settings, _req(tmp_size="3g"))["spec"]["volumes"]}
     assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "3Gi"
