@@ -11,6 +11,7 @@ from fabrikant.agentenv import AGENT_ENV_ALLOWLIST, build_agent_env, passthrough
 def secret_env(monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret")
     monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "ghs_reviewer")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bedrock-bearer-secret")
     monkeypatch.setenv("FABRIKANT_LLM_KEY", "sk-llm")
     monkeypatch.setenv("FABRIKANT_ENV_FILE", "/root/.config/fabrikant/fabrikant.env")
     monkeypatch.setenv("PATH", "/usr/bin")
@@ -21,7 +22,13 @@ def test_allowlist_keeps_only_safe_names(secret_env):
     env = build_agent_env()
     assert env["PATH"] == "/usr/bin"
     assert env["HOME"] == "/root"
-    for name in ("GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "FABRIKANT_LLM_KEY", "FABRIKANT_ENV_FILE"):
+    for name in (
+        "GITHUB_TOKEN",
+        "GITHUB_REVIEWER_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "FABRIKANT_LLM_KEY",
+        "FABRIKANT_ENV_FILE",
+    ):
         assert name not in env
 
 

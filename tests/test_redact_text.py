@@ -2,11 +2,27 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 
 import pytest
 
 from fabrikant import secrets
+
+# Synthetic Bedrock keys of the verified shapes (never real keys).
+BEDROCK_LONG_TERM = "ABSK" + base64.b64encode(bytes(range(96))).decode("ascii")  # 4 + 128 = 132 chars
+BEDROCK_LONG_TERM_PADDED = "ABSK" + base64.b64encode(bytes(range(95))).decode("ascii")  # ends with "="
+BEDROCK_LONG_TERM_URLSAFE = "ABSK" + base64.urlsafe_b64encode(bytes(range(96))).decode("ascii")
+BEDROCK_SHORT_TERM = "bedrock-api-key-" + base64.b64encode(
+    b"bedrock.amazonaws.com/?Action=CallWithBearerToken&X-Amz-Algorithm=AWS4-HMAC-SHA256&Version=1"
+).decode("ascii")
+# Standard base64 payload containing both "+" and "/" (the SigV4 presigned URL encodes to the standard alphabet).
+BEDROCK_SHORT_TERM_FULL_ALPHABET = "bedrock-api-key-" + base64.b64encode(
+    b"\xfb\xff" + b"bedrock.amazonaws.com/?Action=CallWithBearerToken&X-Amz-Algorithm=AWS4-HMAC-SHA256&Version=1"
+).decode("ascii")
+BEDROCK_SHORT_TERM_URLSAFE = "bedrock-api-key-" + base64.urlsafe_b64encode(
+    b"\xfb\xff" + b"bedrock.amazonaws.com/?Action=CallWithBearerToken&X-Amz-Algorithm=AWS4-HMAC-SHA256&Version=1"
+).decode("ascii")
 
 
 @pytest.mark.parametrize(
@@ -16,6 +32,15 @@ from fabrikant import secrets
         ("aws key AKIAIOSFODNN7EXAMPLE used", "AKIAIOSFODNN7EXAMPLE"),
         ("key sk-abcdefghijklmnopqrstuvwx", "sk-abcdefghijklmnopqrstuvwx"),
         ("token ghp_abcdefghijklmnopqrstuvwxyz0123", "ghp_abcdefghijklmnopqrstuvwxyz0123"),
+        (f"bedrock long-term key {BEDROCK_LONG_TERM} leaked", BEDROCK_LONG_TERM),
+        (f"bedrock padded long-term key {BEDROCK_LONG_TERM_PADDED} leaked", BEDROCK_LONG_TERM_PADDED),
+        (f"bedrock urlsafe long-term key {BEDROCK_LONG_TERM_URLSAFE} leaked", BEDROCK_LONG_TERM_URLSAFE),
+        (f"bedrock short-term key {BEDROCK_SHORT_TERM} leaked", BEDROCK_SHORT_TERM),
+        (
+            f"bedrock short-term key {BEDROCK_SHORT_TERM_FULL_ALPHABET} leaked",
+            BEDROCK_SHORT_TERM_FULL_ALPHABET,
+        ),
+        (f"bedrock urlsafe short-term key {BEDROCK_SHORT_TERM_URLSAFE} leaked", BEDROCK_SHORT_TERM_URLSAFE),
         ("api_key=hunter2hunter2", "hunter2hunter2"),
         ("key=supersecret", "supersecret"),
         ('token="abc,def;ghi"', "abc,def;ghi"),
@@ -27,6 +52,35 @@ def test_redact_patterns(line: str, secret: str) -> None:
     out = secrets.redact_text(line)
     assert secret not in out
     assert "[REDACTED]" in out
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        BEDROCK_LONG_TERM,
+        BEDROCK_LONG_TERM_PADDED,
+        BEDROCK_LONG_TERM_URLSAFE,
+        BEDROCK_SHORT_TERM,
+        BEDROCK_SHORT_TERM_FULL_ALPHABET,
+        BEDROCK_SHORT_TERM_URLSAFE,
+    ],
+)
+def test_bedrock_keys_are_masked_in_alerts_and_flagged_as_secret_shapes(key: str) -> None:
+    assert key not in secrets.redact_alert_text(f"output contained {key} in the log")
+    assert "Bedrock API key" in secrets.secret_shapes(f"reviewed subject holds {key}")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ABSK" + "A" * 119,  # too short for a long-term key
+        "bedrock-api-key-" + "A" * 7,  # too short for a short-term key
+        "bedrock-api-key-abc def",  # non-base64 payload
+    ],
+)
+def test_bedrock_lookalikes_stay(text: str) -> None:
+    assert secrets.redact_text(text) == text
+    assert not secrets.secret_shapes(text)
 
 
 def test_redact_private_key_block() -> None:
