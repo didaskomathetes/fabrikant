@@ -45,8 +45,22 @@ def registered_targets() -> list[Path]:
     return [Path(p) for p in data if isinstance(p, str)]
 
 
-def register_target(path: str | Path) -> Path:
-    """Register a target repo (idempotent); requires `.fabrikant/fabrikant.yaml`. Returns the spec file."""
+def _write_registry(roots: list[str]) -> None:
+    """Atomically write the target-repo registry."""
+    registry = config.REGISTRY_FILE
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    tmp = registry.with_suffix(".tmp")
+    tmp.write_text(json.dumps(roots, indent=2) + "\n")
+    tmp.replace(registry)  # atomic: no half-written register after a crash
+
+
+def register_target(path: str | Path, *, paused: bool = False, actor: str = "unknown") -> Path:
+    """Register a target repo (idempotent); requires `.fabrikant/fabrikant.yaml`. Returns the spec file.
+
+    With ``paused=True`` the project is paused in the same operation (ADR 0019) — so a
+    second instance or restored install starts without reconcile triggers firing for every
+    open issue/PR. If pausing fails, a newly added registry entry is rolled back.
+    """
     root = Path(path).expanduser().resolve()
     spec = next(
         (root / r for r in config.TARGET_SPEC_RELPATHS if (root / r).is_file()), root / config.TARGET_SPEC_RELPATH
@@ -54,12 +68,21 @@ def register_target(path: str | Path) -> Path:
     if not spec.is_file():
         raise ValueError(t("spec_sources.no_spec_found", spec=spec))
     known = [str(p) for p in registered_targets()]
-    if str(root) not in known:
-        registry = config.REGISTRY_FILE
-        registry.parent.mkdir(parents=True, exist_ok=True)
-        tmp = registry.with_suffix(".tmp")
-        tmp.write_text(json.dumps([*known, str(root)], indent=2) + "\n")
-        tmp.replace(registry)  # atomic: no half-written register after a crash
+    added = str(root) not in known
+    from . import specs  # local import: specs imports spec_sources at module level
+
+    project = specs.load_spec(spec)["name"]  # validate before touching the registry
+    if added:
+        _write_registry([*known, str(root)])
+    if paused:
+        from . import pause
+
+        try:
+            pause.set_state(project, None, pause.PAUSED, actor=actor)
+        except Exception:
+            if added:
+                _write_registry(known)  # no partial registration
+            raise
     return spec
 
 

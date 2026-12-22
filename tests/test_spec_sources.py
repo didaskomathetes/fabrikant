@@ -121,6 +121,45 @@ def test_cli_project_add(tmp_path, capsys):
         cli.main(["project", "add", str(tmp_path / "empty")])
 
 
+def test_cli_project_add_paused(tmp_path, capsys):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    cli.main(["project", "add", str(repo), "--paused"])
+    assert "pausiert" in capsys.readouterr().out
+    assert pause.effective_state("svc", "l1") == "paused"
+    assert pause.audit_entries()[-1]["actor"].startswith("cli:")
+    # Already registered projects can be paused with the same command.
+    cli.main(["resume", "svc"])
+    cli.main(["project", "add", str(repo), "--paused"])
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_register_target_paused_rolls_back_registry_on_failure(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pause, "set_state", boom)
+    with pytest.raises(RuntimeError):
+        spec_sources.register_target(repo, paused=True, actor="t")
+    assert spec_sources.registered_targets() == []
+    assert not config.REGISTRY_FILE.exists()
+
+
+def test_register_target_paused_rejects_broken_spec_without_registering(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", "loops: {l1: {steps: [{type: nope}]}}\n")
+    with pytest.raises(ValueError):
+        spec_sources.register_target(repo, paused=True)
+    assert spec_sources.registered_targets() == []
+
+
 # ---------------------------------------------------------------- Conflicts
 def test_conflict_first_source_wins_and_is_reported(tmp_path, monkeypatch, projects_dir):
     env_dir = tmp_path / "envdir"
