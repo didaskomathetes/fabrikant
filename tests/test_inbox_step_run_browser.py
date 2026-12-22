@@ -217,3 +217,80 @@ def test_no_resume_while_the_request_is_pending_and_the_note_label_warns(page, f
     assert page.locator("#inbox .drresume").count() == 0
     assert page.inner_text("#inbox label[for=dr-note]") == page.evaluate("t('inbox.noteLabel')")
     assert "next attempt" in page.evaluate("i18n.catalogs.en['inbox.noteLabel']")
+
+
+@pytest.fixture
+def checked_gate(fabrikant_home, monkeypatch):
+    """A merge-gate request stored with a check snapshot; the stale check is stubbed."""
+    from fabrikant.decisions import model, step_run, store
+    from fabrikant.decisions.model import DecisionRequest
+
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.setattr(step_run.StepRun, "stale_reason", lambda self, req: "")
+    head = "a" * 40
+
+    def make(head_checks: dict) -> str:
+        subject = step_run.StepRun().validate(
+            {
+                "run_id": "20260103T000000Z-merge",
+                "loop": "develop",
+                "step": "merge",
+                "step_index": 4,
+                "gate": "approval",
+                "head_sha": head,
+                "head_checks": head_checks,
+            },
+            project=PROJECT,
+            run_id="20260103T000000Z-merge",
+        )
+        req = DecisionRequest(
+            id=model.new_request_id(),
+            kind="step_run",
+            source="run:20260103T000000Z-merge",
+            subject=subject,
+            requested_by="run:20260103T000000Z-merge",
+            requested_at="2026-01-03T00:00:00.000000Z",
+            project=PROJECT,
+            run_id="20260103T000000Z-merge",
+        )
+        return store.decision_store().insert(req).id
+
+    return make, head
+
+
+def test_a_merge_gate_page_shows_the_stored_check_snapshot_and_head(page, fabrikant_url, checked_gate):
+    make, head = checked_gate
+    request_id = make(
+        {
+            "head_sha": head,
+            "checks": [
+                {"name": "build", "state": "green"},
+                {"name": "lint", "state": "pending"},
+                {"name": "test", "state": "red"},
+                {"name": "deploy", "state": "not_started"},
+            ],
+        }
+    )
+    _goto(page, fabrikant_url, request_id)
+    text = page.inner_text("#inbox .srchecks")
+    assert head in text
+    assert "build" in text and page.evaluate("t('inbox.checkState.green')") in text
+    assert "test" in text and page.evaluate("t('inbox.checkState.red')") in text
+    assert "lint" in text and page.evaluate("t('inbox.checkState.pending')") in text
+    assert "deploy" in text and page.evaluate("t('inbox.checkState.not_started')") in text
+
+
+def test_a_merge_gate_page_says_when_the_check_state_is_unavailable(page, fabrikant_url, checked_gate):
+    make, head = checked_gate
+    request_id = make({"head_sha": head, "unavailable": True})
+    _goto(page, fabrikant_url, request_id)
+    text = page.inner_text("#inbox .srchecks")
+    assert head in text and page.evaluate("t('inbox.headChecksUnavailable')") in text
+
+
+def test_a_merge_gate_page_says_when_no_required_checks_are_reported(page, fabrikant_url, checked_gate):
+    make, head = checked_gate
+    request_id = make({"head_sha": head, "checks": []})
+    _goto(page, fabrikant_url, request_id)
+    text = page.inner_text("#inbox .srchecks")
+    assert head in text and page.evaluate("t('inbox.headChecksNone')") in text

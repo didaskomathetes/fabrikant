@@ -233,8 +233,8 @@ query($owner: String!, $name: String!, $number: Int!) {{
       reviewThreads(first: {_REVIEW_THREADS_WINDOW}) {{ nodes {{ isResolved }} }}
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
-        ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
-        ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
+        ... on CheckRun {{ name status conclusion startedAt completedAt isRequired(pullRequestNumber: $number) }}
+        ... on StatusContext {{ context state createdAt isRequired(pullRequestNumber: $number) }}
       }} }} }} }} }} }}
     }}
   }}
@@ -255,6 +255,13 @@ def _check_state(node: dict) -> tuple[str, bool, bool]:
         return str(node.get("context") or ""), state in _STATUS_FAILED, state in _STATUS_PENDING
     pending = str(node.get("status") or "") != _CHECK_RUN_COMPLETED
     return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
+
+
+def _check_stamp(node: dict) -> str:
+    """Host timestamp of one ``statusCheckRollup`` context (ISO 8601; ``""`` when not reported)."""
+    if node.get("__typename") == "StatusContext":
+        return str(node.get("createdAt") or "")
+    return str(node.get("startedAt") or node.get("completedAt") or "")
 
 
 def _unresolved_threads_from(review_threads: Any) -> int | None:
@@ -284,8 +291,8 @@ def _required_checks_from(
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
-    failed: set[str] = set()
-    pending: set[str] = set()
+    states: dict[str, str] = {}
+    stamps: dict[str, str] = {}
     present: set[str] = set()
     for node in contexts:
         if not isinstance(node, dict):
@@ -293,17 +300,21 @@ def _required_checks_from(
         name, is_failed, is_pending = _check_state(node)
         if name:
             present.add(name)
-        if node.get("isRequired") is not True:
+        if not name or node.get("isRequired") is not True:
             continue
-        if is_failed:
-            failed.add(name)
-        if is_pending:
-            pending.add(name)
+        # A re-run check is decided by its newest run: by host timestamp when reported, else later in the rollup.
+        stamp = _check_stamp(node)
+        previous = stamps.get(name, "")
+        if previous and stamp and stamp < previous:
+            continue
+        stamps[name] = stamp or previous
+        states[name] = "failed" if is_failed else "pending" if is_pending else "passed"
     missing = {str(name) for name in required_names or () if name} - present
     return RequiredChecks(
         head_sha=str(commit.get("oid") or ""),
-        failed=tuple(sorted(failed - pending)),
-        pending=tuple(sorted(pending)),
+        passed=tuple(sorted(name for name, state in states.items() if state == "passed")),
+        failed=tuple(sorted(name for name, state in states.items() if state == "failed")),
+        pending=tuple(sorted(name for name, state in states.items() if state == "pending")),
         missing=tuple(sorted(missing)),
         review_decision=str(pr.get("reviewDecision") or "").upper(),
         unresolved_threads=_unresolved_threads_from(pr.get("reviewThreads")),

@@ -263,12 +263,14 @@ class MergeQueueStatus:
 class RequiredChecks:
     """The required checks on a pull request's head commit (:meth:`Provider.required_checks`).
 
-    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of required
-    checks that finished red and are not running again; ``pending``: names of required checks still running;
-    ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on the head
-    yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a required
-    check that has not started yet is in ``missing`` (when the host can list the required contexts; a host that
-    cannot reports neither, as before).
+    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``passed``: names of required
+    checks that finished green (or neutral/skipped/cancelled); ``failed``: names of required checks that finished red
+    and are not running again; ``pending``: names of required checks still running; ``missing``: names of required
+    checks (from the base branch's protection/rulesets) that have no run on the head yet — right after e.g. an
+    update-branch the new head may have no check runs registered at all, so a required check that has not started
+    yet is in ``missing`` (when the host can list the required contexts; a host that cannot reports neither, as
+    before). Each name appears in at most one of the four tuples: a check that ran again is reported by its newest
+    run only.
 
     Optional structured merge signals of the same head (empty/``None`` when the host does not report them):
     ``review_decision`` is the host's review verdict (GitHub: ``APPROVED``, ``CHANGES_REQUESTED``,
@@ -276,12 +278,21 @@ class RequiredChecks:
     ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved."""
 
     head_sha: str
+    passed: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
     review_decision: str = ""
     unresolved_threads: int | None = None
     requires_conversation_resolution: bool = False
+
+    def check_states(self) -> dict[str, str]:
+        """Required checks and their latest state: ``green``, ``red``, ``pending`` or ``not_started`` (missing)."""
+        states = dict.fromkeys(self.passed, "green")
+        states.update(dict.fromkeys(self.failed, "red"))
+        states.update(dict.fromkeys(self.pending, "pending"))
+        states.update(dict.fromkeys(self.missing, "not_started"))
+        return dict(sorted(states.items()))
 
 
 @dataclass

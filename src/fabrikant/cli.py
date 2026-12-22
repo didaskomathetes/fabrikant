@@ -820,6 +820,29 @@ def _wake_sync(req: DecisionRequest) -> None:
         claim.release()
 
 
+def _check_state_label(state: object) -> str:
+    if state == "green":
+        return t("cli.check_state.green")
+    if state == "red":
+        return t("cli.check_state.red")
+    if state == "pending":
+        return t("cli.check_state.pending")
+    if state == "not_started":
+        return t("cli.check_state.not_started")
+    return str(state or "")
+
+
+def _print_head_checks(snapshot: dict) -> None:
+    """Show the check snapshot stored with a merge gate (or that the check state is unavailable)."""
+    head = str(snapshot.get("head_sha") or "-")
+    if snapshot.get("unavailable"):
+        print(t("cli.head_checks_unavailable", head=head))
+        return
+    print(t("cli.head_checks_title", head=head))
+    for check in snapshot.get("checks") or []:
+        print(t("cli.head_check", name=check.get("name", ""), state=_check_state_label(check.get("state"))))
+
+
 def _print_request(detail: dict) -> None:
     """``requests show``: the request, its decision and the review — for git_push the whole patch."""
     for key in ("id", "kind", "project", "status", "source", "run_id", "requested_at", "decided_by", "note", "result"):
@@ -829,6 +852,8 @@ def _print_request(detail: dict) -> None:
     if detail.get("stale_reason"):
         print(t("cli.request_stale", reason=detail["stale_reason"]))
     review = detail.get("review") or {}
+    if isinstance(review.get("head_checks"), dict):
+        _print_head_checks(review["head_checks"])
     if review.get("message"):
         print("\n" + review["message"] + "\n")
     for f in review.get("files") or []:
