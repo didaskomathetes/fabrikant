@@ -170,6 +170,7 @@ select = [
     "B",    # flake8-bugbear
     "UP",   # pyupgrade
     "SIM",  # simplify
+    "C4",   # flake8-comprehensions
     "C90",  # mccabe cyclomatic complexity (max 20, see [tool.ruff.lint.mccabe])
 ]
 ignore = [

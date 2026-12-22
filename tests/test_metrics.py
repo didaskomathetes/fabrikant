@@ -312,7 +312,7 @@ def test_register_histogram_renders_and_rejects_duplicates(clean_registry):
 
 
 def test_agent_metric_helpers():
-    kw = dict(backend="metrics-test-backend", model="metrics-test-model")
+    kw = {"backend": "metrics-test-backend", "model": "metrics-test-model"}
     before = metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="ä-test-tool", **kw)
     metrics.record_agent_tool_call(kw["backend"], kw["model"], "ä-test-tool")
     metrics.record_agent_tool_call(kw["backend"], kw["model"], "")  # empty → "tool"
