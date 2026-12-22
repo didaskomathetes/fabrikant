@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
+from ..decisions.runlink import PUBLIC_URL_ENV
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
@@ -450,15 +451,19 @@ RUN_JOB_SANDBOX_VARS = (
     WORK_SIZE_VAR,
     TMP_SIZE_VAR,
 )
+#: Host settings the run Job pod takes over for non-sandbox step behaviour: the public web UI URL for the
+#: notification links an escalation step posts (ADR 0078 decision 5).
+RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV,)
 
 
 def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of the run Job pod: the client's variables plus the sandbox settings of the runs
-    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references): the orchestrator starts the run's
-    executions like the server does, with the same selection and limits."""
+    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references) and the public UI URL
+    (:data:`RUN_JOB_SERVER_VARS`): the orchestrator starts the run's executions like the server does, with
+    the same selection and limits."""
     host = os.environ if host is None else host
     env = client_env(host)
-    for name in RUN_JOB_SANDBOX_VARS:
+    for name in (*RUN_JOB_SANDBOX_VARS, *RUN_JOB_SERVER_VARS):
         value = host.get(name, "").strip()
         if value:
             env[name] = value

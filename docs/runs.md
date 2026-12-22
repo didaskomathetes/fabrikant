@@ -134,7 +134,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   label (`pr-status.py escalate`); the asker is untrusted and has no store access. The item's `escalation` run (the
   [`escalation` template](templates.md#escalation)) turns the latest marker into the request — question, why, what,
   kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
-  (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
+  (`FABRIKANT_PUBLIC_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
   the options (`what`, numbered `choices`) under "Question" and links the marker comment, so people without inbox
   access see what is asked. Quoted text is cut at 3000 characters (the rest is in the inbox) and made inert:
   `@mentions` do not ping, `#123`/`org/repo#123`/`GH-123` make no backlink, URLs are not autolinked, no link or image
@@ -157,7 +157,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   neutralized and cut like the question — on a public repository that comment is public, so an answer that looks
   like a secret is not quoted ("answer given, see the fabrikant inbox"), and the inbox and
   `fabrikant requests answer` say that the answer is posted. The answered and given-up notices name the request
-  (linked when `FABRIKANT_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
+  (linked when `FABRIKANT_PUBLIC_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and

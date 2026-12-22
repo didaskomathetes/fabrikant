@@ -667,6 +667,7 @@ $("#llmmodelselect").addEventListener("change", (e) => void setLlm($("#llmselect
 $("#langtoggle").addEventListener("click", toggleLang);
 
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString(i18nLocale()); }, 1000);
+$("#fhost").textContent = location.host;
 $("#runclose").addEventListener("click", closeRun);
 document.querySelectorAll("#runtabs button").forEach((b) => {
   b.addEventListener("click", () => showRunTab(b.dataset.tab));
