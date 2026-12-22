@@ -28,7 +28,71 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [0.4.0] - 2026-12-21
 
+### Breaking changes
+
+These changes were not marked when 0.4.0 was released; read them before upgrading from 0.3.x.
+
+- **`fabrikant approve|reject` only records the decision** (ADR 0099, #612): the run is resumed by the
+  server's resume worker (or the dispatcher), never in the CLI process. Without a running `fabrikant serve`
+  an approved run waits until the next server start. `--wait [--timeout]` follows the run.
+- **Run logs on Kubernetes default to the database** (`FABRIKANT_RUN_LOG_STORE`, ADR 0083): logs written to
+  files before the upgrade are not migrated and no longer shown. Set `FABRIKANT_RUN_LOG_STORE=file` to keep
+  them (run Jobs then need a shared volume). A run log is capped at 64 MiB.
+- **Specs with duplicate YAML keys are refused** (#699); before, the last duplicate silently won. Run
+  `fabrikant validate` and remove the duplicates.
+- **Each run snapshots its spec** (#522): a `prompt_file` outside the spec directory, symlinks and `..`
+  references refuse the run; list extra neighbour files in `snapshot_files`.
+- **Runs whose commands reference unset env variables are refused at start** (#844): `${VAR}` / `${VAR:?}`
+  in `cmd`, `verify` or `fix_checks` must be provided by the run environment (use `${VAR:-default}`
+  otherwise; on Kubernetes list them in `FABRIKANT_K8S_RUN_JOB_SECRET_ENV` / `dispatcher.runJobSecretKeys`).
+- **`run --var` / `POST /api/runs` refuse names that are spec `vars:` keys** (ADR 0100): the CLI exits
+  non-zero, the API answers 400 (see Fixed below).
+- **Replay and golden eval refuse runs without a recorded sandbox environment** (#880): that is every run and
+  golden recorded before 0.4.0. Pass `--allow-unknown-environment` or re-capture the goldens; the eval now also
+  flags vacuous passes.
+- **No host fallback when a loop's sandbox image cannot be resolved** (#887): the run fails instead of running
+  on the host.
+- **Process logs on stderr are JSON by default** (ADR 0091): `FABRIKANT_LOG_FORMAT=text` restores text.
+- **Review markers are matched per run** (ADR 0094, #608/#610): a retry or a new run posts its own review for
+  the same head instead of passing on an earlier run's marker.
+- **Pause states, branch overrides and the active LLM move into the run store** (migrations 0018–0020): the
+  legacy `state/*` files are renamed `*.migrated`. A downgrade to 0.3.0 loses them unless they are renamed
+  back, so back up first.
+- **`pr_merge` deletes the work branch after a merge by default** (`delete_branch: true`, #558); set
+  `delete_branch: false` to keep it.
+- **A timed-out shell step keeps its declared `failure_kind`** (ADR 0101, #688), which changes retry and
+  fix-round handling.
+- **`scripts/pr-status.py` reasons, markers and verdicts are English** (#582; `rot:` became `red:`, new `code`
+  field): specs that match the old German text must switch to `code`.
+- Smaller behaviour changes: a run whose lease expired is reaped as `interrupted` at once (ADR 0099); a second
+  run on an issue starts from the default branch instead of a stale local branch (#810); a one-shot agent
+  session silent for the stale window fails (see Changed below).
+
+No env variable, API route, CLI command or flag, or Helm value was removed or renamed.
+
 ### Added
+
+- Dispatcher mode (ADR 0102): `FABRIKANT_EXECUTION=dispatcher` makes the server only enqueue runs, and
+  `fabrikant dispatch` (Helm `dispatcher.*`, with RBAC) claims and executes them; in this mode `fabrikant run`
+  enqueues and exits (#820).
+- Kubernetes run Jobs (#797): `FABRIKANT_LAUNCHER=k8s-job` runs each run's orchestrator as a Job
+  (`fabrikant run-job`, the `FABRIKANT_K8S_RUN_JOB_*` settings), pinned to the server's node; runs survive a
+  server restart or pod deletion (#854), and a killed run Job books its run as interrupted (#848).
+- Cancel (ADR 0098, #627): `fabrikant cancel` and `POST /api/run/<id>/cancel` stop a running or paused run
+  and remove its run Job and pods.
+- A paused run's workspace and agent state are stored in the run-artifact store, so approval resumes it in a
+  fresh process; reject and cancel clean them up (#141).
+- Gate fix rounds (ADR 0097, #617): `fix_round:` on a lint or test gate lets the builder agent fix an
+  `outcome` failure and re-runs the gate; a retry reuses the PR gate approval (ADR 0104, #775).
+- Project memory for agents through the memory gateway (ADR 0095): `fabrikant memory-gateway serve`, spec keys
+  `memory:` and loop `access:`; agent proposals are filed as `memory_change` requests.
+- Observability (ADR 0091): event pipeline and process logging (`FABRIKANT_LOG_LEVEL`, `FABRIKANT_LOG_FORMAT`),
+  kill switch (`FABRIKANT_KILL_SWITCH`), `/api/observability/alerts`, `/api/observability/kill-switch`,
+  `/api/sessions` and `/api/run/<id>/live`.
+- Spec keys `artifacts` / `inputs` (step artifacts such as coverage reuse, #708/#807), `snapshot_files`,
+  `result_branches` and `delete_branch`.
+- Egress proxy limits `FABRIKANT_EGRESS_MAX_CLIENTS` and `FABRIKANT_EGRESS_IDLE_TIMEOUT` (chart `maxClients`,
+  `idleTimeout`), ephemeral-storage limits for the proxy and database pods, and `service.nodePort`.
 
 - CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
   The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
@@ -118,7 +182,7 @@ All notable changes to fabrikant are documented here. The format follows
   silently kept the spec value), so the start is now refused before any claim — the CLI exits non-zero, the
   API answers 400, no run record is written and there is no `--force` (ADR 0100, amending ADR 0047). The
   `--var` help text states that spec variables can't be overridden.
-- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
+- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, amending ADR 0024; active in 0.4.0):
   `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
   `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
   each loop needs — and posts — its own review instead of passing on the other loop's (#608). Shell
