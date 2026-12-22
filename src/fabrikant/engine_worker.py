@@ -305,8 +305,7 @@ def _start_block_reason(name: str, lname: str, *, trigger_origin: bool) -> str |
     Returns the block reason, or None if the run may start."""
     if not trigger_origin:
         return pause.manual_block_reason(name, lname)
-    state = pause.effective_state(name, lname)
-    return None if state == pause.ACTIVE else state
+    return pause.trigger_block_reason(name, lname)
 
 
 def run_request(

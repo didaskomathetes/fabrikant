@@ -11,6 +11,7 @@ Order (first hit wins, name duplicates are reported by `fabrikant validate`):
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import re
@@ -45,8 +46,23 @@ def registered_targets() -> list[Path]:
     return [Path(p) for p in data if isinstance(p, str)]
 
 
-def register_target(path: str | Path) -> Path:
-    """Register a target repo (idempotent); requires `.fabrikant/fabrikant.yaml`. Returns the spec file."""
+def _write_registry(roots: list[str]) -> None:
+    """Atomically write the target-repo registry."""
+    registry = config.REGISTRY_FILE
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    tmp = registry.with_suffix(".tmp")
+    tmp.write_text(json.dumps(roots, indent=2) + "\n")
+    tmp.replace(registry)  # atomic: no half-written register after a crash
+
+
+def register_target(path: str | Path, *, paused: bool = False, actor: str = "unknown") -> Path:
+    """Register a target repo (idempotent); requires `.fabrikant/fabrikant.yaml`. Returns the spec file.
+
+    With ``paused=True`` the project is paused before the registry entry becomes visible
+    (ADR 0019) — so a scheduler tick between registry write and pause cannot see the project
+    active and start reconcile runs for every open issue/PR. If writing the registry fails,
+    the pause is rolled back.
+    """
     root = Path(path).expanduser().resolve()
     spec = next(
         (root / r for r in config.TARGET_SPEC_RELPATHS if (root / r).is_file()), root / config.TARGET_SPEC_RELPATH
@@ -54,12 +70,26 @@ def register_target(path: str | Path) -> Path:
     if not spec.is_file():
         raise ValueError(t("spec_sources.no_spec_found", spec=spec))
     known = [str(p) for p in registered_targets()]
-    if str(root) not in known:
-        registry = config.REGISTRY_FILE
-        registry.parent.mkdir(parents=True, exist_ok=True)
-        tmp = registry.with_suffix(".tmp")
-        tmp.write_text(json.dumps([*known, str(root)], indent=2) + "\n")
-        tmp.replace(registry)  # atomic: no half-written register after a crash
+    added = str(root) not in known
+    from . import specs  # local import: specs imports spec_sources at module level
+
+    project = specs.load_spec(spec)["name"]  # validate before touching the pause or the registry
+    previous = None
+    if paused:
+        from . import pause
+
+        previous = pause.get_state(project)
+        pause.set_state(project, None, pause.PAUSED, actor=actor, validate=False)
+    if added:
+        try:
+            _write_registry([*known, str(root)])
+        except Exception:
+            if paused and previous is not None:
+                with contextlib.suppress(Exception):
+                    pause.set_state(
+                        project, None, previous["state"], until=previous["until"], actor=actor, validate=False
+                    )
+            raise
     return spec
 
 
