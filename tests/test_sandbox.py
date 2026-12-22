@@ -98,8 +98,8 @@ def test_shell_tmp_exec_does_not_change_agent_default():
     cfg = sandbox.SandboxConfig()
     agent_cmd = sandbox.render_docker_cmd(cfg, "agent", ["true"], _EX, {})
     shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {}, sandbox.ShellOptions())
-    assert "/tmp:size=1g" in agent_cmd
-    assert "/tmp:rw,exec,mode=1777,size=1g" in shell_cmd
+    assert "/tmp:size=2g" in agent_cmd
+    assert "/tmp:rw,exec,mode=1777,size=2g" in shell_cmd
 
 
 def _cfg(proxy_url: str = "http://proxy:8888") -> sandbox.SandboxConfig:
@@ -140,7 +140,7 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     # Working clone in tmpfs (exec for build tools, size bounded), read-only root fs.
     tmpfs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--tmpfs"]
     assert tmpfs == [
-        "/tmp:size=1g",  # /tmp sized by `tmp_size` (test runners write temp files here)
+        "/tmp:size=2g",  # /tmp sized by `tmp_size` (test runners write temp files and uv cache here)
         "/home/agent:rw,mode=1777,size=256m",
         "/work:rw,exec,mode=1777,size=2g",
     ]

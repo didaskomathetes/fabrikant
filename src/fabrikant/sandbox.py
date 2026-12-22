@@ -109,9 +109,10 @@ DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.
 DEFAULT_WORK_SIZE = "2g"
-# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …). 256m was too
-# small for a parallel test run — on Kubernetes the emptyDir sizeLimit then evicts the whole pod.
-DEFAULT_TMP_SIZE = "1g"
+# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …) and uv keeps its
+# package cache here, outside the worktree. 256m was too small for a parallel test run — on Kubernetes the
+# emptyDir sizeLimit then evicts the whole pod; 1g is too small for a dependency sync's wheels.
+DEFAULT_TMP_SIZE = "2g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
 AGENT_LABEL = "fabrikant.agent=1"  # marker on every agent container (startup sweep)

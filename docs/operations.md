@@ -68,10 +68,10 @@ drift warning naming both files. Delete the stale copy to silence it (or update 
 own copy in source control). A local copy that is the repository's compatibility shim (the thin wrapper that
 locates and runs the packaged canonical helper) is treated as up to date, so syncing the repository's `scripts/`
 directory does not warn permanently. `$PWD/scripts/...` still runs the project worktree's own copy deliberately.
-Repository helpers such as `scripts/check-adr-numbers.py` follow the same rule: a sandboxed step that references
-them runs the packaged copy of the running fabrikant version, not a stale copy under `FABRIKANT_DATA/scripts` or
-the spec directory (that copy is ignored at run time and only produces a drift warning), so a fix reaches the
-sandbox as soon as the fabrikant package/image containing it is deployed.
+One exception in the sandbox: a step without a code-host token resolves `scripts/...` worktree-first (e.g.
+`scripts/check-adr-numbers.py`), so when the project worktree carries the file it runs that worktree copy;
+otherwise it runs the packaged copy of the running fabrikant version, so deploying a new fabrikant package/image
+carries the fix.
 
 ## Kubernetes
 

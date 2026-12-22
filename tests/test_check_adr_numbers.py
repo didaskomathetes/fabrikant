@@ -196,7 +196,7 @@ def test_fix_skips_large_ignored_cache_directory(mod, repo, monkeypatch):
     original_read_text = Path.read_text
 
     def guarded_read_text(self, *args, **kwargs):
-        if self.is_relative_to(cache):
+        if self.resolve().is_relative_to(cache.resolve()):
             raise AssertionError(f"read ignored cache file {self}")
         return original_read_text(self, *args, **kwargs)
 
