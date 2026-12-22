@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
+  pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
+  and other commands added in gh 2.48+ work in containers (#571).
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
