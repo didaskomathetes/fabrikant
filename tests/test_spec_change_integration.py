@@ -85,6 +85,16 @@ def test_the_tool_checks_the_role_itself_also_outside_the_registry(project):
         assert tools.create_spec_change("p", h, patch, "why")["status"] == "pending"
 
 
+def test_the_tool_link_uses_the_public_url_when_configured(project, monkeypatch):
+    from fabrikant import mcp_server
+
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", " https://fab.example/ ")
+    h = specs.spec_hash(project)
+    with copilot_scope.acting(_scope(role=auth.OPERATOR)):
+        out = tools.create_spec_change("p", h, mcp_server.SpecPatch(description="d"), "why")
+    assert out["link"] == f"https://fab.example/#/requests/{out['id']}"
+
+
 def test_a_request_never_writes_outside_the_projects_directory(project, tmp_path):
     """A subject whose path leaves PROJECTS_DIR (forged in the store) is stale, never written."""
     import dataclasses

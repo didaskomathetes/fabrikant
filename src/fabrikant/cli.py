@@ -45,7 +45,7 @@ from .decisions import api as decision_api
 from .decisions import human_input, step_run
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
-from .decisions.runlink import request_link, waiting_on
+from .decisions.runlink import external_request_link, waiting_on
 from .engine import EnqueueError, end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
 from .failures import parse_kind
 from .golden import (
@@ -725,7 +725,7 @@ def _record_decision_result(project: str, run_id: str, approve: bool, note: str 
                     end_rejected_gate(project, run, decided, lambda msg: _append_run_log(project, run["id"], msg))
                 return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status), False
             return t("chat.request_decided_resuming", run_id=run["id"], id=request_id), False
-        return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id)), False
+        return t("chat.run_waits_on_request", run_id=run["id"], link=external_request_link(request_id)), False
     detail = _approval_detail(run.get("approval") or {})
     if not approve:
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
@@ -978,7 +978,13 @@ def _decide_gate(args, approve: bool) -> None:
         actor = Actor.human(_cli_actor(), auth.OPERATOR)
         try:
             reply, resumed = decide_run_gate(
-                run["project"], run["id"], approve, note or None, actor=actor, wake=_cli_wake
+                run["project"],
+                run["id"],
+                approve,
+                note or None,
+                actor=actor,
+                wake=_cli_wake,
+                external_links=True,
             )
         except DecisionError as e:
             print(t("cli.error", error=e))
@@ -1093,7 +1099,13 @@ def _print_tokens(tokens: list[api_tokens.ApiToken]) -> None:
 
 def cmd_chat(args):
     # The local CLI caller is trusted (shell access) → audit as cli:<os-user> (ADR 0030).
-    print(_chat(" ".join(args.message), who=auth.Principal(_cli_actor(), auth.ADMIN)))
+    print(
+        _chat(
+            " ".join(args.message),
+            who=auth.Principal(_cli_actor(), auth.ADMIN),
+            external_links=True,
+        )
+    )
 
 
 def cmd_alert(args):

@@ -192,7 +192,7 @@ def test_run_job_env_names_mirrors_manifest():
         run_job_secret_env=(SecretEnvRef("SECRET", "s", "k"),),
         run_job_secret_name="ops",
     )
-    host = {"FABRIKANT_AGENT_ENV_EXTRA": "EXTRA", "UNRELATED": "x"}
+    host = {"FABRIKANT_AGENT_ENV_EXTRA": "EXTRA", "FABRIKANT_PUBLIC_URL": "https://fab.example", "UNRELATED": "x"}
     manifest = manifests.run_job(settings, RunRequest(project="p", loop="l", trigger="manual", run_id="r"), host=host)
     env_names = {item["name"] for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert run_job_env_names(settings, host) == env_names
