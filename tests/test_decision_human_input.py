@@ -378,11 +378,26 @@ def test_the_item_of_a_run_is_in_its_triggers_repository(runs_dir):
 # ── notifications ────────────────────────────────────────────────────────────
 
 
-def test_the_public_link_needs_a_configured_base_url(monkeypatch):
-    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+def test_the_public_link_needs_a_configured_public_base_url(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("FABRIKANT_URL", "http://internal:8321")  # the API URL is not the public UI URL
     assert runlink.public_request_link("dr_x") == ""
-    monkeypatch.setenv("FABRIKANT_URL", "https://fab.example/")
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", " https://fab.example/ ")
     assert runlink.public_request_link("dr_x") == "https://fab.example/#/requests/dr_x"
+
+
+def test_request_link_is_relative_to_the_page(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_URL", "http://internal:8321")
+    assert runlink.request_link("dr_x") == "#/requests/dr_x"
+
+
+def test_external_links_use_the_public_base_url_when_configured(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
+    assert runlink.external_request_link("dr_x") == "#/requests/dr_x"
+    assert runlink.external_page_route("#/requests/run:r1") == "#/requests/run:r1"
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", " https://fab.example/ ")
+    assert runlink.external_request_link("dr_x") == "https://fab.example/#/requests/dr_x"
+    assert runlink.external_page_route("#/requests/run:r1") == "https://fab.example/#/requests/run:r1"
 
 
 MARKER_URL = "https://host.example/o/r/pull/7#issuecomment-1"
@@ -498,9 +513,9 @@ def test_answered_and_given_up_notices_point_to_the_request_without_inviting_an_
     monkeypatch.setenv("FABRIKANT_LANG", lang)
     req = _escalation_req().evolve(response="go on")
     by_id, by_link = CLOSED_POINTER[lang]
-    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
     plain = escalation.notice(req, event)
-    monkeypatch.setenv("FABRIKANT_URL", PUBLIC_URL)
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", PUBLIC_URL)
     linked = escalation.notice(req, event)
     link = runlink.public_request_link(req.id)
     assert by_id.format(id=req.id) in plain and link not in plain
@@ -514,10 +529,10 @@ def test_the_asked_notice_still_says_where_to_answer(monkeypatch, lang):
     monkeypatch.setenv("FABRIKANT_LANG", lang)
     req = _escalation_req()
     inbox, cli = ANSWER_INSTRUCTION[lang]
-    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
     plain = escalation.notice(req, "asked")
     assert f"{inbox}, " in plain and f"`{cli} {req.id}`" in plain
-    monkeypatch.setenv("FABRIKANT_URL", PUBLIC_URL)
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", PUBLIC_URL)
     linked = escalation.notice(req, "asked")
     assert f"{inbox}: {runlink.public_request_link(req.id)}" in linked and cli not in linked
     by_id, by_link = CLOSED_POINTER[lang]

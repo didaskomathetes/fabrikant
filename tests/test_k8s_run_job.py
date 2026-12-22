@@ -76,6 +76,15 @@ def test_golden_run_job_manifest():
     assert manifest == expected
 
 
+def test_run_job_carries_the_public_ui_url_for_notification_links():
+    host = {"FABRIKANT_PUBLIC_URL": " https://fab.example/ ", "UNRELATED": "x"}
+    manifest = manifests.run_job(_settings(), _request(), host=host)
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    assert env["FABRIKANT_PUBLIC_URL"] == "https://fab.example/"
+    assert "UNRELATED" not in env
+
+
 def test_request_round_trips_through_the_manifest():
     request = _request(initial_vars={"body": "line 1\nline 2", "n": 3}, note="n", actor="ann", held_scope="p::l")
     manifest = manifests.run_job(_settings(), request, host={})
