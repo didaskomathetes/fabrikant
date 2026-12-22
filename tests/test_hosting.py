@@ -1546,7 +1546,11 @@ class TestGitHubRequiredChecks:
             ),
         )
         assert checks == RequiredChecks(
-            head_sha="abc", failed=("ci/legacy", "e2e", "test"), pending=("build", "ci/deploy")
+            head_sha="abc",
+            passed=("lint",),
+            neutral=("superseded",),
+            failed=("ci/legacy", "e2e", "test"),
+            pending=("build", "ci/deploy"),
         )
         (payload,) = seen
         assert payload["variables"] == {"owner": "o", "name": "r", "number": 7}
@@ -1559,7 +1563,39 @@ class TestGitHubRequiredChecks:
                 _check_run("test", conclusion="FAILURE"), _check_run("test", status="QUEUED", conclusion=None)
             ),
         )
-        assert checks.failed == () and checks.pending == ("test",)
+        assert checks.failed == () and checks.pending == ("test",) and checks.passed == ()
+
+    def test_a_rerun_red_after_a_pending_run_is_red(self, monkeypatch):
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("test", status="IN_PROGRESS", conclusion=None),
+                _check_run("test", conclusion="FAILURE"),
+            ),
+        )
+        assert checks.passed == () and checks.failed == ("test",) and checks.pending == ()
+
+    def test_a_queued_rerun_without_a_timestamp_wins_regardless_of_order(self, monkeypatch):
+        red = _check_run("test", conclusion="FAILURE")
+        red["startedAt"] = "2026-01-01T00:00:00Z"
+        queued = _check_run("test", status="QUEUED", conclusion=None)
+        assert queued.get("startedAt") is None and queued.get("completedAt") is None
+        for contexts in ((queued, red), (red, queued)):
+            checks, _ = self._ask(monkeypatch, _rollup_answer(*contexts))
+            assert checks.passed == () and checks.failed == () and checks.pending == ("test",)
+
+    def test_neutral_conclusions_are_not_green(self, monkeypatch):
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("ok", conclusion="SUCCESS"),
+                *(_check_run(n, conclusion=n.upper()) for n in ("cancelled", "skipped", "neutral", "stale")),
+            ),
+        )
+        assert checks.passed == ("ok",)
+        assert checks.neutral == ("cancelled", "neutral", "skipped", "stale")
+        assert checks.failed == () and checks.pending == ()
+        assert checks.check_states()["cancelled"] == "neutral"
 
     def test_no_checks_yet(self, monkeypatch):
         checks, _ = self._ask(monkeypatch, {"data": {"repository": {"pullRequest": {"commits": {"nodes": []}}}}})
@@ -1605,7 +1641,9 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         checks = GitHubProvider().required_checks("o/r", 7)
-        assert checks == RequiredChecks(head_sha="abc", pending=("e2e",), missing=("build", "deploy", "docs", "test"))
+        assert checks == RequiredChecks(
+            head_sha="abc", passed=("lint",), pending=("e2e",), missing=("build", "deploy", "docs", "test")
+        )
         assert [url for _, url in seen] == [
             "https://api.github.com/graphql",
             "https://api.github.com/repos/o/r/rules/branches/main",
@@ -1635,7 +1673,7 @@ class TestGitHubRequiredChecks:
         provider = GitHubProvider()
         first = provider.required_checks("o/r", 7)
         second = provider.required_checks("o/r", 7)
-        assert first == second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert first == second == RequiredChecks(head_sha="abc", passed=("lint",), missing=("deploy", "test"))
         assert seen.count("https://api.github.com/graphql") == 2  # the rollup is re-read every poll
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
         assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
@@ -1666,8 +1704,10 @@ class TestGitHubRequiredChecks:
         provider = GitHubProvider()
         first = provider.required_checks("o/r", 7)
         second = provider.required_checks("o/r", 7)
-        assert first == RequiredChecks(head_sha="abc", missing=("deploy",))  # rules read failed transiently
-        assert second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert first == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy",)
+        )  # rules failed transiently
+        assert second == RequiredChecks(head_sha="abc", passed=("lint",), missing=("deploy", "test"))
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 2  # re-read, not pinned
 
     def test_hosting_error_config_failure_is_not_cached(self, monkeypatch):
@@ -1693,8 +1733,10 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         provider = GitHubProvider()
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", missing=("test",))
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",), missing=("test",))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy", "test")
+        )
 
     def test_permanent_config_failure_is_cached(self, monkeypatch):
         """A credential rejection (403) and "no protection" (404) are permanent for the step:
@@ -1714,8 +1756,8 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         provider = GitHubProvider()
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
         assert seen.count("https://api.github.com/graphql") == 2
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
         assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
@@ -1735,7 +1777,7 @@ class TestGitHubRequiredChecks:
 
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
-        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
 
     def test_missing_from_malformed_config_payloads(self, monkeypatch):
         """A shape-changed config answer (error dict instead of a list, no required_status_checks) yields
@@ -1752,7 +1794,7 @@ class TestGitHubRequiredChecks:
 
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
-        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
 
     def test_graphql_error_is_a_host_error(self, monkeypatch):
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -1803,6 +1845,7 @@ class TestGitHubRequiredSignals:
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(
             head_sha="abc",
+            passed=("test",),
             review_decision="CHANGES_REQUESTED",
             unresolved_threads=2,
             requires_conversation_resolution=True,
@@ -1850,7 +1893,7 @@ class TestGitHubRequiredSignals:
             protection={"required_conversation_resolution": True},
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(
-            head_sha="abc", unresolved_threads=1, requires_conversation_resolution=True
+            head_sha="abc", passed=("test",), unresolved_threads=1, requires_conversation_resolution=True
         )
 
 
@@ -1897,3 +1940,21 @@ class TestGitHubQueryConstants:
         documents = self._module_graphql_documents(github_mod)
         assert "_ENQUEUE_MUTATION" in documents, "the enqueue mutation must be scanned too"
         assert len(documents) >= 5, f"expected all GraphQL constants of the module, found {sorted(documents)}"
+
+
+def test_a_rerun_is_ordered_by_host_timestamp_when_reported():
+    from fabrikant.hosting.github import _required_checks_from
+
+    pr = _rollup_answer(
+        _check_run("test", status="IN_PROGRESS", conclusion=None),
+        _check_run("test", conclusion="FAILURE"),
+    )["data"]["repository"]["pullRequest"]
+    nodes = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+    nodes[0]["startedAt"] = "2026-01-02T00:00:00Z"  # pending re-run is newer than the red run
+    nodes[1]["startedAt"] = "2026-01-01T00:00:00Z"
+    checks = _required_checks_from(pr)
+    assert checks.passed == () and checks.failed == () and checks.pending == ("test",)
+    nodes[0]["startedAt"] = "2026-01-01T00:00:00Z"
+    nodes[1]["startedAt"] = "2026-01-02T00:00:00Z"
+    checks = _required_checks_from(pr)
+    assert checks.pending == () and checks.failed == ("test",) and checks.passed == ()
