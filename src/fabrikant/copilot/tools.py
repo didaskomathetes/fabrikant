@@ -31,7 +31,7 @@ from .. import auth, mcp_server, runs, schedule
 from ..decisions import memory_change
 from ..decisions import service as decision_service
 from ..decisions.model import DecisionError
-from ..decisions.runlink import request_link
+from ..decisions.runlink import external_request_link
 from ..i18n import t
 from ..memory import api as memory_api
 from ..secrets import contains_masked_value, redact_for_agent, redact_text
@@ -230,7 +230,7 @@ def create_spec_change(
     except DecisionError as e:
         raise ToolError(str(e)) from e
     pr = (req.context.get("pull_request") or {}).get("url", "")
-    out = {"id": req.id, "status": str(req.status), "link": request_link(req.id), "pull_request": pr or None}
+    out = {"id": req.id, "status": str(req.status), "link": external_request_link(req.id), "pull_request": pr or None}
     if req.result:
         out["result"] = req.result
     return _bounded(out)
@@ -288,7 +288,12 @@ def propose_memory(
         )
     except DecisionError as e:
         raise ToolError(str(e)) from e
-    out = {"id": req.id, "status": str(req.status), "link": request_link(req.id), "memory_id": req.subject["memory_id"]}
+    out = {
+        "id": req.id,
+        "status": str(req.status),
+        "link": external_request_link(req.id),
+        "memory_id": req.subject["memory_id"],
+    }
     return _bounded(out)
 
 

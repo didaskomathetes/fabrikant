@@ -395,7 +395,7 @@ loops:
         steps:
           - name: check-adr
             type: shell
-            cmd: uv run python $PWD/scripts/check-adr-numbers.py fix && uv run python $PWD/scripts/check-adr-numbers.py check
+            cmd: python3 scripts/check-adr-numbers.py fix && python3 scripts/check-adr-numbers.py check
             timeout: 300
 
   # ── 2b. Deps backfill (one-off, ADR 0031): backlog from before the dependency check was introduced ──

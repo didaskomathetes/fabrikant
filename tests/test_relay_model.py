@@ -54,16 +54,16 @@ ALLOWED = frozenset({"alice"})
 
 
 def make_task(body: str = BODY, labels=(LABELS.task,), **kw) -> Task:
-    base = dict(
-        number=7,
-        title="QA import",
-        body=body,
-        labels=frozenset(labels),
-        author="alice",
-        created_at=NOW - timedelta(days=2),
-        label_actor="alice",
-        label_at=NOW - timedelta(days=1),
-    )
+    base = {
+        "number": 7,
+        "title": "QA import",
+        "body": body,
+        "labels": frozenset(labels),
+        "author": "alice",
+        "created_at": NOW - timedelta(days=2),
+        "label_actor": "alice",
+        "label_at": NOW - timedelta(days=1),
+    }
     return Task(**{**base, **kw})
 
 

@@ -995,13 +995,35 @@ def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
     return pushpolicy.validate(spec, remote=remote or None)
 
 
-def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
+def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:
+    """Validate the common fields and the type-specific validator of one loop step."""
     errs = []
-    # Structural schema (issue #131): types/enums/required fields from
-    # src/fabrikant/fabrikant-spec.schema.json; semantic checks follow below.
-    errs += specschema.validate_spec(spec)
-    # Lock key "project::loop" (ADR 0020) stays unique only if the separator is absent from names.
+    where = f"loop {lname} step {i}"
+    errs += _validate_approval_when(st, where)
+    if extra_context.KEY in st:
+        errs += extra_context.validate(st[extra_context.KEY], where, st.get("type"))
+    if "approval_reason" in st and not isinstance(st["approval_reason"], str):
+        errs.append(_t("specs.approval_reason_must_be_a", where=where))
+    if "failure_kind" in st:
+        errs += _validate_failure_kind(st, where)
+    if "done_marker" in st:
+        errs += _validate_done_marker(st, where)
+    if "fix_round" in st:
+        errs += _validate_fix_round(st, where)
+    stype = st.get("type")
+    errs += _validate_step_type(stype, where)
+    errs += _validate_step_common(st, where)
+    validator = _STEP_VALIDATORS.get(stype) if isinstance(stype, str) else None
+    if validator is not None:
+        errs += validator(st, where, spec)
+    errs += _validate_plugin_step(st, where)
+    return errs
 
+
+def _validate_spec_metadata(spec: dict, *, check_root: bool) -> list[str]:
+    """Validate the spec-level fields outside the loops (names, paths, provider, policies, retry)."""
+    errs = []
+    # Lock key "project::loop" (ADR 0020) stays unique only if the separator is absent from names.
     for what, value in [("name", spec.get("name"))] + [("loop", ln) for ln in (spec.get("loops") or {})]:
         if isinstance(value, str) and LOCK_KEY_SEP in value:
             errs.append(_t("specs.must_not_contain_lock_key", what=what, value=value, v3=LOCK_KEY_SEP))
@@ -1034,6 +1056,14 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         errs += [use.unconfigured(error=True) for use in _unconfigured_sandbox_images(spec)]
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
+    return errs
+
+
+def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
+    # Structural schema (issue #131): types/enums/required fields from
+    # src/fabrikant/fabrikant-spec.schema.json; semantic checks follow below.
+    errs = specschema.validate_spec(spec)
+    errs += _validate_spec_metadata(spec, check_root=check_root)
     loops = spec.get("loops")
     if not isinstance(loops, dict) or not loops:
         errs.append(_t("specs.loops_at_least_one_loop"))
@@ -1066,25 +1096,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
             errs += _validate_retry_cron(spec, lname, ldef)
             for i, st in enumerate(steps):
                 if isinstance(st, dict):
-                    where = f"loop {lname} step {i}"
-                    errs += _validate_approval_when(st, where)
-                    if extra_context.KEY in st:
-                        errs += extra_context.validate(st[extra_context.KEY], where, st.get("type"))
-                    if "approval_reason" in st and not isinstance(st["approval_reason"], str):
-                        errs.append(_t("specs.approval_reason_must_be_a", where=where))
-                    if "failure_kind" in st:
-                        errs += _validate_failure_kind(st, where)
-                    if "done_marker" in st:
-                        errs += _validate_done_marker(st, where)
-                    if "fix_round" in st:
-                        errs += _validate_fix_round(st, where)
-                    stype = st.get("type")
-                    errs += _validate_step_type(stype, where)
-                    errs += _validate_step_common(st, where)
-                    validator = _STEP_VALIDATORS.get(stype) if isinstance(stype, str) else None
-                    if validator is not None:
-                        errs += validator(st, where, spec)
-                    errs += _validate_plugin_step(st, where)
+                    errs += _validate_loop_step(spec, lname, i, st)
     # Spec snapshot (ADR 0075 stage 2): a referenced file that cannot be part of the run's snapshot
     # (missing prompt, outside the spec directory, symlink, oversized…) refuses the spec at load time
     # instead of failing as "No such file" in a pod that never had the server's spec directory.

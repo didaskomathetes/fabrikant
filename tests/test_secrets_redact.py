@@ -155,6 +155,20 @@ def test_refresh_ignores_short_and_non_secret_names(monkeypatch):
     assert SECRET not in secrets._secrets()
 
 
+def test_bedrock_bearer_env_var_is_a_secret_by_name(monkeypatch):
+    """Issue #720: `AWS_BEARER_TOKEN_BEDROCK` is masked as an env value and as a secret-looking key."""
+    token = "bedrock-env-token-value-0123456789"
+    monkeypatch.setattr(secrets, "_env_secrets", [])
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", token)
+    secrets.refresh_env_secrets()
+    assert token in secrets._secrets()
+    assert secrets.redact_cached(f"Bearer value {token}") == "Bearer value [REDACTED]"
+    assert secrets.is_secret_key("AWS_BEARER_TOKEN_BEDROCK")
+    assert secrets.redact_secret_keys({"AWS_BEARER_TOKEN_BEDROCK": token}) == {
+        "AWS_BEARER_TOKEN_BEDROCK": secrets.MASKED_VALUE
+    }
+
+
 def test_concurrent_redact_and_env_mutation(monkeypatch):
     """Redaction in parallel with setenv writers: no crash, stable result."""
     import threading

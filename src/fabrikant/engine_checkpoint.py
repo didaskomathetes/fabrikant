@@ -40,16 +40,24 @@ def _eng() -> Any:
 
 
 def _produces_changes(spec: dict, loop_name: str) -> bool:
-    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
-    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
-    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step, or
+    an agent step and a push target (:func:`fabrikant.pushtarget.produces_changes`), or a step with a GitHub
+    identity that pushes/replies itself (a long agent run whose finished work must survive a failed or
+    expired-token attempt, #534). A read-only loop (review, scan) has no work of its own to lose."""
+    loop = (spec.get("loops") or {}).get(loop_name) or {}
+    if pushtarget.produces_changes(loop):
+        return True
+    return any(
+        isinstance(step, dict) and str(step.get("github_identity") or "").strip() for step in (loop.get("steps") or [])
+    )
 
 
 def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
-    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
+    """The recovered worktree state of the last failed (or killed) run for this issue or PR head branch; ``None`` =
+    start fresh.
 
     Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
-    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
+    run record names the store and the commit — a fresh run for the same project/loop/target resumes from the last
     one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
     the run starts from scratch.
 
@@ -58,10 +66,18 @@ def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> 
     baselines."""
     if not rn.checkpoints or rn.record.get("replay_of"):
         return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
-    issue = str((initial_vars or {}).get("issue_number") or "")
-    if not issue or rn.base is None:
+    loop = (rn.spec.get("loops") or {}).get(loop_name) or {}
+    key = checkpoint.target_key(initial_vars or {}, prefer_pr=pushtarget.is_pr_head_loop(loop))
+    if key is None or rn.base is None:
         return None
-    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    restore = checkpoint.restore_previous(
+        rn.project,
+        loop_name,
+        key,
+        rn.base,
+        PushPolicy.from_spec(rn.spec),
+        target_branch=key.value if key.is_pr else None,
+    )
     source = restore.source
     if restore.recovery is not None and source is not None:
         rn.checkpoint_source = source
@@ -312,7 +328,7 @@ def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: 
         return
     if current is None or not any(current.get(field) for field in pauseartifacts.ARTIFACT_FIELDS):
         return
-    cleared = {field: "" for field in pauseartifacts.ARTIFACT_FIELDS}
+    cleared = dict.fromkeys(pauseartifacts.ARTIFACT_FIELDS, "")
     try:
         STORE.update_fields(project, run_id, cleared)
         current.update(cleared)

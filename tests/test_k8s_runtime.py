@@ -32,7 +32,7 @@ from kubernetes import client as k8s_client  # noqa: E402
 from kubernetes.client.exceptions import ApiException  # noqa: E402
 from kubernetes.stream import ws_client  # noqa: E402
 from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CHANNEL  # noqa: E402
-from urllib3.exceptions import MaxRetryError  # noqa: E402
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError  # noqa: E402
 from websocket import ABNF  # noqa: E402
 
 from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
@@ -75,15 +75,15 @@ def _exit_status(code: int) -> bytes:
 
 
 def _req(**kw) -> PodRequest:
-    base = dict(
-        session_id="claude_code-ABC123",
-        image="img@sha256:1",
-        ref="refs/x",
-        cmd=("sh", "-c", "true"),
-        env_keys=("TOKEN",),
-        in_bundle="/x/base.bundle",
-        out_dir="/x/out",
-    )
+    base = {
+        "session_id": "claude_code-ABC123",
+        "image": "img@sha256:1",
+        "ref": "refs/x",
+        "cmd": ("sh", "-c", "true"),
+        "env_keys": ("TOKEN",),
+        "in_bundle": "/x/base.bundle",
+        "out_dir": "/x/out",
+    }
     return PodRequest(**{**base, **kw})
 
 
@@ -231,7 +231,7 @@ def test_tmp_volume_is_sized_by_tmp_size(tmp_path):
     larger than the old 256Mi so a parallel test run does not evict the pod."""
     settings = K8sSettings(namespace="ns", proxy_url=SETTINGS.proxy_url)
     volumes = {v["name"]: v for v in manifests.execution_pod(settings, _req())["spec"]["volumes"]}
-    assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "1Gi"  # DEFAULT_TMP_SIZE = "1g"
+    assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "2Gi"  # DEFAULT_TMP_SIZE = "2g"
     assert volumes["home"]["emptyDir"]["sizeLimit"] == "256Mi"  # HOME stays small
     volumes = {v["name"]: v for v in manifests.execution_pod(settings, _req(tmp_size="3g"))["spec"]["volumes"]}
     assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "3Gi"
@@ -343,6 +343,66 @@ def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
 
     monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(NS(list_namespaced_pod=forbidden)))
     assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
+
+
+def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    class _Unreachable:
+        endpoint = "https://10.96.0.1:443"
+
+        def can_list_pods(self):
+            raise MaxRetryError(None, "/api", ConnectTimeoutError(None, "timed out"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _Unreachable())
+    with pytest.raises(sandbox.SandboxError) as exc:
+        runtime.KubernetesRuntime(SETTINGS).diagnose()
+    text = str(exc.value)
+    assert "https://10.96.0.1:443" in text and "ns" in text
+    assert "NetworkPolicy" in text and "service account token" in text and "RBAC" in text
+    out = logs()
+    assert "https://10.96.0.1:443" in out and "ns" in out
+
+
+def test_is_unreachable_inspects_the_whole_error_chain():
+    assert cluster.is_unreachable(TimeoutError("timed out"))
+    assert cluster.is_unreachable(MaxRetryError(None, "/api", ConnectTimeoutError(None, "timed out")))  # type: ignore[arg-type]
+    assert cluster.is_unreachable(cluster.ClusterUnavailable("down"))
+    wrapped = RuntimeError("wrapper")
+    wrapped.__cause__ = ConnectionRefusedError("refused")
+    assert cluster.is_unreachable(wrapped)
+    assert not cluster.is_unreachable(ApiException(status=403, reason="Forbidden"))
+    assert not cluster.is_unreachable(RuntimeError("other"))
+    loop = RuntimeError("loop")
+    loop.__cause__ = loop
+    assert not cluster.is_unreachable(loop)
+
+
+def test_can_list_pods_uses_the_startup_connect_and_read_timeouts():
+    seen = {}
+    api = NS(list_namespaced_pod=lambda ns, **kw: seen.update(kw))
+    _bound(api).can_list_pods()
+    assert seen["_request_timeout"] == (cluster.DIAGNOSE_CONNECT_TIMEOUT_S, cluster.DIAGNOSE_READ_TIMEOUT_S)
+    assert cluster.DIAGNOSE_CONNECT_TIMEOUT_S < cluster.API_TIMEOUT_S
+
+
+def test_cluster_endpoint_comes_from_the_api_configuration():
+    conf = NS(host="https://10.96.0.1:443")
+    api = NS(api_client=NS(configuration=conf))
+    assert cluster.Cluster(cast(Any, api), "ns").endpoint == "https://10.96.0.1:443"
+    assert cluster.Cluster(cast(Any, NS()), "ns", endpoint="https://explicit").endpoint == "https://explicit"
+    assert cluster.Cluster(cast(Any, NS()), "ns").endpoint == ""
+
+
+def test_cluster_client_records_the_endpoint(monkeypatch, tmp_path):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+
+    def load(**kw):
+        kw["client_configuration"].host = "https://10.1.2.3:443"
+
+    monkeypatch.setattr(cluster.config, "load_kube_config", load)
+    kube = cluster.cluster_client(K8sSettings(namespace="ns"), str(tmp_path))
+    assert kube.endpoint == "https://10.1.2.3:443"
 
 
 # ── the installation's one egress allowlist value (ADR 0051 amendment 2026-12-10, issue #239 AC1) ──

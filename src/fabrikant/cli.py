@@ -45,7 +45,7 @@ from .decisions import api as decision_api
 from .decisions import human_input, step_run
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
-from .decisions.runlink import request_link, waiting_on
+from .decisions.runlink import external_request_link, waiting_on
 from .engine import EnqueueError, end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
 from .failures import parse_kind
 from .golden import (
@@ -69,7 +69,7 @@ from .runrequest import RUN_REQUEST_ENV, RunRequest
 from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError, RunStoreError
 from .server import serve
-from .specs import collect_projects, identity_warnings, load_projects, run_var_conflict
+from .specs import collect_projects, identity_warnings, load_projects, load_spec, run_var_conflict
 
 # Exit codes of `golden` / `eval`: a real regression must be distinguishable from infrastructure errors.
 EXIT_OK = 0
@@ -241,13 +241,15 @@ def _warn_connection_refs(name: str, spec: dict) -> None:
 
 
 def cmd_project(args):
-    """project add <repo-path> — register a target repo with `.fabrikant/fabrikant.yaml` (ADR 0047)."""
+    """project add <repo-path> [--paused] — register a target repo with `.fabrikant/fabrikant.yaml` (ADR 0047)."""
     try:
-        spec = spec_sources.register_target(args.path)
+        spec = spec_sources.register_target(args.path, paused=args.paused, actor=_cli_actor())
     except ValueError as e:
         print(t("cli.error", error=e))
         sys.exit(1)
     print(t("cli.registered", spec=spec))
+    if args.paused:
+        print(t("cli.project_paused", project=load_spec(spec)["name"]))
 
 
 def cmd_template(args):
@@ -723,7 +725,7 @@ def _record_decision_result(project: str, run_id: str, approve: bool, note: str 
                     end_rejected_gate(project, run, decided, lambda msg: _append_run_log(project, run["id"], msg))
                 return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status), False
             return t("chat.request_decided_resuming", run_id=run["id"], id=request_id), False
-        return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id)), False
+        return t("chat.run_waits_on_request", run_id=run["id"], link=external_request_link(request_id)), False
     detail = _approval_detail(run.get("approval") or {})
     if not approve:
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
@@ -818,6 +820,31 @@ def _wake_sync(req: DecisionRequest) -> None:
         claim.release()
 
 
+def _check_state_label(state: object) -> str:
+    if state == "green":
+        return t("cli.check_state.green")
+    if state == "red":
+        return t("cli.check_state.red")
+    if state == "pending":
+        return t("cli.check_state.pending")
+    if state == "not_started":
+        return t("cli.check_state.not_started")
+    if state == "neutral":
+        return t("cli.check_state.neutral")
+    return str(state or "")
+
+
+def _print_head_checks(snapshot: dict) -> None:
+    """Show the check snapshot stored with a merge gate (or that the check state is unavailable)."""
+    head = str(snapshot.get("head_sha") or "-")
+    if snapshot.get("unavailable"):
+        print(t("cli.head_checks_unavailable", head=head))
+        return
+    print(t("cli.head_checks_title", head=head))
+    for check in snapshot.get("checks") or []:
+        print(t("cli.head_check", name=check.get("name", ""), state=_check_state_label(check.get("state"))))
+
+
 def _print_request(detail: dict) -> None:
     """``requests show``: the request, its decision and the review — for git_push the whole patch."""
     for key in ("id", "kind", "project", "status", "source", "run_id", "requested_at", "decided_by", "note", "result"):
@@ -827,6 +854,8 @@ def _print_request(detail: dict) -> None:
     if detail.get("stale_reason"):
         print(t("cli.request_stale", reason=detail["stale_reason"]))
     review = detail.get("review") or {}
+    if isinstance(review.get("head_checks"), dict):
+        _print_head_checks(review["head_checks"])
     if review.get("message"):
         print("\n" + review["message"] + "\n")
     for f in review.get("files") or []:
@@ -949,7 +978,13 @@ def _decide_gate(args, approve: bool) -> None:
         actor = Actor.human(_cli_actor(), auth.OPERATOR)
         try:
             reply, resumed = decide_run_gate(
-                run["project"], run["id"], approve, note or None, actor=actor, wake=_cli_wake
+                run["project"],
+                run["id"],
+                approve,
+                note or None,
+                actor=actor,
+                wake=_cli_wake,
+                external_links=True,
             )
         except DecisionError as e:
             print(t("cli.error", error=e))
@@ -1064,7 +1099,13 @@ def _print_tokens(tokens: list[api_tokens.ApiToken]) -> None:
 
 def cmd_chat(args):
     # The local CLI caller is trusted (shell access) → audit as cli:<os-user> (ADR 0030).
-    print(_chat(" ".join(args.message), who=auth.Principal(_cli_actor(), auth.ADMIN)))
+    print(
+        _chat(
+            " ".join(args.message),
+            who=auth.Principal(_cli_actor(), auth.ADMIN),
+            external_links=True,
+        )
+    )
 
 
 def cmd_alert(args):
@@ -1211,6 +1252,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("project", help=t("cli.help.project"))
     p.add_argument("action", choices=("add",))
     p.add_argument("path", help=t("cli.help.project_path"))
+    p.add_argument("--paused", action="store_true", help=t("cli.help.project_paused"))
     p.set_defaults(func=cmd_project)
 
     p = sub.add_parser("template", help=t("cli.help.template"))

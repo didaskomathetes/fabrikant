@@ -94,6 +94,15 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   following polls (warning in the log) — no alert is lost, only the order across polls is then not
   chronological. `pattern` always checks the full text, truncation happens only afterwards.
 
+  The alert text is the message `text` plus the text of its blocks and attachments, one part per line, so
+  integration bots that post with an empty `text` (monitoring notifications, for example) count too:
+  `header`/`section`/`context` blocks (section fields and context elements included), then per attachment
+  `pretext`, `title`, `title_link`, `text` and `fields` as `title: value` (plus the attachment's own blocks),
+  or its `fallback` if all of these are empty. Empty and repeated parts are dropped; a message with only `text`
+  yields that text unchanged. A message counts as an alert when this combined text is non-empty, and `pattern`
+  matches it (`^` anchors at the first part, e.g. an attachment title like `Triggered: …`). Links from
+  attachments stay plain text and are never followed.
+
 | Trigger | Source | Mechanism | Auth |
 |---|---|---|---|
 | `on_issue` | GitHub/GitLab issues | polling | GitHub/GitLab token |
@@ -124,6 +133,17 @@ Every trigger type takes `type`.
 <!-- [[[end]]] -->
 
 ## Pause / Disable (ADR 0019)
+
+**Second instance / restore:** with `reconcile` triggers (ADR 0011/0014), a fresh installation has no
+previous runs, so its first poll starts runs for every open issue and PR (up to `max_per_poll` per poll).
+Two instances polling the same repository then duplicate comments, PRs and reviews. Register the project
+paused and resume it when the other instance is out of the way:
+`fabrikant project add <path> --paused` (API: `POST /api/projects` with `{"path": "...", "paused": true}`).
+The pause state lives in the shared run store, so it survives restarts and applies to every instance on
+the same database. For migrations and restores you can instead start the whole process with
+`FABRIKANT_TRIGGERS=paused`: no trigger fires or polls and queued trigger runs are discarded, while manual
+runs stay allowed. Unset it (or set `active`) and restart to resume all triggers; project and loop pauses
+stay in effect.
 
 State per project and loop: `active` | `paused` (triggers don't fire, manual runs allowed) | `disabled`
 (additionally no manual runs). Project state beats loop state; running runs finish. Optional `until` (ISO 8601,

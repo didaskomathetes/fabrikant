@@ -6,6 +6,26 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
+  post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
+
+### Fixed
+
+- An agent session whose push or reply GitHub rejected (expired or invalid token) no longer passes: it is retried with
+  a fresh token and otherwise fails, and a sandboxed step does not start with a token that would expire under it (#534).
+- Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term
+  `bedrock-api-key-...`), and `AWS_BEARER_TOKEN_BEDROCK` is treated as a secret env name (#720).
+- `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
+  starts by name after a five-minute grace, without pushing a re-trigger commit (#910).
+- The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
+  pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
+  and other commands added in gh 2.48+ work in containers (#571).
+- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
+  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
+  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

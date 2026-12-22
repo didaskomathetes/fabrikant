@@ -15,8 +15,9 @@ ADR 0065 (harness) + ADR 0068 (run-store mark + `eval --golden`).
   per step `status`/`verdict`. Never volatile LLM free text (`summary`),
   durations, or token counts — they would make the gate flaky. A vacuous pass is
   still flagged by comparing the re-executed step's duration with the baseline
-  run record's duration (below 1/10 is a regression); a baseline step without a
-  duration is not flagged.
+  run record's duration (below 1/10 is a regression; only baselines of at least
+  1 s are judged, so sub-second load jitter is not flagged); a baseline step
+  without a duration is not flagged.
 - The golden also records the baseline's **sandbox/runtime configuration**
   (sandbox on/off, runtime, effective image). Eval and replay refuse with exit
   `2` when the current configuration differs. If a golden or run record predates

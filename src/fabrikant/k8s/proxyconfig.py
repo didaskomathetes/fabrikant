@@ -28,6 +28,7 @@ def write(directory: Path, profile: egress.ProxyProfile = egress.AGENT_PROFILE) 
         conf_dir=directory,
         max_clients=egress.max_clients_from_env(),
         idle_timeout=egress.idle_timeout_from_env(),
+        https_only=egress.https_only_from_env(),
     )
     directory.mkdir(parents=True, exist_ok=True)
     (directory / Path(egress.CONF_PATH).name).write_text(

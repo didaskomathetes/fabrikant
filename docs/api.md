@@ -20,6 +20,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/login/oidc` | GET | — | public | Redirect to the identity provider (`FABRIKANT_AUTH=oidc`) |
 | `/api/oidc/callback?code=&state=` | GET | — | public | Return from the identity provider (`FABRIKANT_AUTH=oidc`) |
 | `/api/projects` | GET | — | viewer | Projects + loops + last run + github/notify; `pending_approvals` = runs awaiting a human decision, `queued_resumes` = approved runs waiting for a slot (as in `/api/schedule`) |
+| `/api/projects` | POST | `{"path","paused"?}` | operator | Register the fabrikant spec of a target repository (ADR 0047); `paused: true` registers it paused (ADR 0019) so reconcile triggers do not fire on a second instance |
 | `/api/projects/<name>/spec?raw=` | GET | — | viewer | Full (expanded) spec + `_hash` (optimistic lock). With `raw=1` the unexpanded spec (vars verbatim, `use:`/`insert:` un-inlined, all loop keys): the draft source for the UI graph editor |
 | `/api/projects/<name>/spec` | PUT | `{"loops"?,"remove_loops"?,"description"?,"max_parallel"?,"base_hash"?}` | operator | Spec edit (graph view): merge + delete loops per loop, set top-level fields; `base_hash` ≠ current hash → 409. Validation + atomic write, comments preserved |
 | `/api/projects/<name>/spec.yaml` | GET | — | viewer | The spec file as it is on disk (YAML) |

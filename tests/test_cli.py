@@ -546,9 +546,15 @@ def test_cmd_approve_wait_skips_when_nothing_was_recorded(runs_dir, monkeypatch,
 
 # ---------------------------------------------------------------- chat / alert / import
 def test_cmd_chat(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_chat", lambda msg, who=None: f"echo: {msg}")
+    seen = {}
+
+    def fake(msg, **kw):
+        seen.update(kw)
+        return f"echo: {msg}"
+
+    monkeypatch.setattr(cli, "_chat", fake)
     cli.cmd_chat(type("A", (), {"message": ["hello", "world"]})())
-    assert "echo: hello world" in capsys.readouterr().out
+    assert "echo: hello world" in capsys.readouterr().out and seen["external_links"] is True
 
 
 def test_cmd_alert(monkeypatch, capsys):
@@ -596,7 +602,7 @@ def test_main_runs(runs_dir, capsys):
 
 
 def test_main_chat(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_chat", lambda msg, who=None: "chat-ans")
+    monkeypatch.setattr(cli, "_chat", lambda msg, who=None, **_: "chat-ans")
     cli.main(["chat", "hi"])
     assert "chat-ans" in capsys.readouterr().out
 
@@ -644,7 +650,7 @@ def test_main_chat_passes_cli_actor(monkeypatch, capsys):
     """Chat commands from the CLI carry the caller (cli:<os-user>) into the audit (ADR 0030)."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
-    monkeypatch.setattr(cli, "_chat", lambda msg, who=None: seen.update(who=who) or "ok")
+    monkeypatch.setattr(cli, "_chat", lambda msg, who=None, **_: seen.update(who=who) or "ok")
     cli.main(["chat", "hi"])
     assert seen["who"].name == "cli:anna"
     assert seen["who"].allows(cli.auth.ADMIN)

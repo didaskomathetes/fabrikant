@@ -134,7 +134,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   label (`pr-status.py escalate`); the asker is untrusted and has no store access. The item's `escalation` run (the
   [`escalation` template](templates.md#escalation)) turns the latest marker into the request — question, why, what,
   kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
-  (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
+  (`FABRIKANT_PUBLIC_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
   the options (`what`, numbered `choices`) under "Question" and links the marker comment, so people without inbox
   access see what is asked. Quoted text is cut at 3000 characters (the rest is in the inbox) and made inert:
   `@mentions` do not ping, `#123`/`org/repo#123`/`GH-123` make no backlink, URLs are not autolinked, no link or image
@@ -157,7 +157,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   neutralized and cut like the question — on a public repository that comment is public, so an answer that looks
   like a secret is not quoted ("answer given, see the fabrikant inbox"), and the inbox and
   `fabrikant requests answer` say that the answer is posted. The answered and given-up notices name the request
-  (linked when `FABRIKANT_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
+  (linked when `FABRIKANT_PUBLIC_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and
@@ -383,10 +383,13 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
   Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
   `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port.
-- durable run checkpoints (ADR 0082): the run record names a checkpoint's store and sha
-  (`checkpoint_store`, `checkpoint_sha`); with `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes)
-  the bundle itself lies in `run_artifact_chunks` (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default
-  elsewhere) next to the run log as `runs/<project>/<id>.checkpoint`.
+- durable run checkpoints (ADR 0082): loops that can produce changes (a pushing step, or an agent step in a loop with
+  a push target — a git branch or `on_pr`) leave a checkpoint; a fresh run for the same target (`issue_number`, or the
+  PR head branch — `pr_head_branch`/`pr_head_ref` — for PR-branch loops) recovers it. The run record names a
+  checkpoint's store and sha (`checkpoint_store`, `checkpoint_sha`); with
+  `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes) the bundle itself lies in `run_artifact_chunks`
+  (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default elsewhere) next to the run log as
+  `runs/<project>/<id>.checkpoint`.
 
 The former JSON backend (`runs/<project>/<id>.json` plus the session log file `sessionlog.db`) was deprecated in
 0.2.0 and removed in 0.3.0. A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` is rejected at startup

@@ -405,6 +405,56 @@ def test_tail_short_text_and_no_newline():
     assert _tail("a\nbb\nccc", limit=6) == "ccc"
 
 
+def test_auth_output_tail_keeps_only_bounded_auth_evidence():
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    assert auth_output_tail(None) == ""
+    assert auth_output_tail("everything worked") == ""
+    evidence = auth_output_tail("x" * 1000 + "\nfatal: remote: 401 Unauthorized")
+    assert "401 Unauthorized" in evidence
+    assert len(evidence) <= AUTH_OUTPUT_TAIL_CHARS
+
+
+@pytest.mark.parametrize("line", ["fatal: remote: 401 Unauthorized", "the token expired"])
+def test_auth_output_tail_survives_long_output_after_the_failure(line):
+    """The excerpt still classifies as an auth failure when more than the limit follows it (#534)."""
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    evidence = auth_output_tail("x" * 1000 + f"\n{line}\n" + "y" * 1000)
+    assert evidence.startswith(line)
+    assert len(evidence) <= AUTH_OUTPUT_TAIL_CHARS
+
+
+def test_auth_output_tail_redacts_before_the_cut(monkeypatch):
+    """A secret that straddles the limit is masked, not cut into an unmaskable prefix."""
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    secret = "ghp_" + "a" * 36
+    monkeypatch.setattr("fabrikant.secrets._runtime_secrets", [secret])
+    line = "remote: token expired "
+    evidence = auth_output_tail(line + "y" * (AUTH_OUTPUT_TAIL_CHARS - len(line) - 11) + " " + secret)
+    assert "ghp_a" not in evidence
+
+
+def test_done_result_ignores_a_bare_auth_phrase_on_stderr():
+    """CLIs echo the prompt on stderr; only a git/gh error line is kept, wherever it stands (#534)."""
+    from fabrikant.backends._oneshot import STDERR_TAIL_CHARS
+
+    done = {"status": "done", "text": "done"}
+    assert OneShotCliBackend._with_exit(done, 0, "user: fix the token expired bug\n") == done
+    kept = OneShotCliBackend._with_exit(done, 0, "remote: token expired\n" + "x" * (2 * STDERR_TAIL_CHARS))
+    assert kept["stderr_tail"].startswith("remote: token expired")
+
+
+def test_done_result_keeps_auth_stderr_tail_for_launched_session_failure():
+    """A failed-looking stderr on a `done` session is preserved only when it reports GitHub auth failure (#534)."""
+    res = OneShotCliBackend._with_exit({"status": "done", "text": "done"}, 0, "noise\nremote: token expired\n")
+    assert res["status"] == "done"
+    assert res["stderr_tail"].endswith("remote: token expired")
+    plain = OneShotCliBackend._with_exit({"status": "done", "text": "done"}, 0, "ordinary stderr\n")
+    assert plain == {"status": "done", "text": "done"}
+
+
 # ── where the CLI must exist: asked through the sandbox runtime port (ADR 0075) ──
 
 _ONE_SHOT_BACKENDS = [ClaudeCodeBackend, CodexBackend, CopilotBackend]

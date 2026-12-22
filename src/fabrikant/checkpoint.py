@@ -4,8 +4,9 @@ A run's worktree state exists in one durable place — nowhere — until the pus
 run, and the first git push happens in `ship`, after the whole implementation phase. A run that fails at the test
 gate (or a pod that dies) loses the phase, and a retry starts from main.
 
-Only loops that produce changes take part — a loop with a pushing step (:func:`fabrikant.pushtarget.pushing_steps`);
-the engine decides that. A read-only loop (review, scan) neither writes nor recovers checkpoints.
+Only loops that can produce changes take part — a loop with a pushing step, or an agent step in a loop with a push
+target (:func:`fabrikant.pushtarget.produces_changes`); the engine decides that. A read-only loop (review, scan)
+neither writes nor recovers checkpoints.
 
 **Write side** (:func:`save`) — after every step and at a failed run's end the engine stores a *snapshot*: HEAD, or
 for a dirty worktree a commit of the uncommitted changes on HEAD (:data:`SNAPSHOT_MESSAGE`), built in a temporary
@@ -14,8 +15,10 @@ the run's own commits (those origin lacks) under ``refs/fabrikant/runs/<run_id>`
 run-artifact store (:mod:`fabrikant.runartifacts`: ``directory`` or ``database``). The engine records the store and
 the snapshot's sha on the run record (:data:`STORE_FIELD`, :data:`SHA_FIELD`).
 
-**Read side** (:func:`restore_previous`): a fresh run for the same project/loop/issue looks up the last failed (or
-killed) run that recorded a checkpoint — newer than any finished run of that issue — and recovers it:
+**Read side** (:func:`restore_previous`): a fresh run for the same project/loop/target (an issue number, or a PR head
+branch for loops whose work is on a pull request branch — ``pr_head_branch`` and ``pr_head_ref`` name the same
+target) looks up the last failed (or killed) run that recorded a checkpoint — newer than any finished run of that
+target — and recovers it:
 
 - only from the store its record names, and only the sha its record names (a bundle whose tip differs is refused);
 - prerequisite: the checkpoint and the current base share history (mismatch → discard);
@@ -37,7 +40,7 @@ import contextlib
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -54,6 +57,7 @@ from .runartifacts import (
     store_for,
 )
 from .secrets import secret_shapes
+from .validation import validate_branch_name
 
 #: Ref family of the run checkpoints (the result-bundle namespace).
 RUN_REF_PREFIX = "refs/fabrikant/runs/"
@@ -65,6 +69,12 @@ SHA_FIELD = "checkpoint_sha"
 #: Upper bound for the diffs a secret scan reads (a checkpoint beyond it is withheld: the scan must see every added
 #: line).
 SCAN_MAX_DIFF_BYTES = 50 * 1024 * 1024
+#: Run variables that identify a checkpoint target: an issue number for issue loops, a PR head branch for loops
+#: whose work is on the pull request branch (``pr_head_ref`` is the ``on_pr`` trigger variable, ``pr_head_branch``
+#: the same branch under its PR-branch name).
+ISSUE_KEY_VARS = ("issue_number",)
+PR_KEY_VARS = ("pr_head_branch", "pr_head_ref")
+CHECKPOINT_KEY_VARS = (*ISSUE_KEY_VARS, *PR_KEY_VARS)
 #: Context keys the engine sets from a recovered checkpoint only (:meth:`Recovery.ctx_vars`): never from start
 #: variables (a manual/API/MCP run must not pick the start commit), never persisted into the run record (a stale value
 #: must not override a later git step's start point on resume).
@@ -211,13 +221,41 @@ class Checkpoint:
 
 
 @dataclass(frozen=True)
+class TargetKey:
+    """The start variable that identifies a checkpoint target (an issue number or a PR head branch): its name and
+    normalized non-empty value."""
+
+    name: str
+    value: str
+
+    @property
+    def is_pr(self) -> bool:
+        """Whether the key names a pull request head branch (``PR_KEY_VARS``) rather than an issue number."""
+        return self.name in PR_KEY_VARS
+
+
+def target_key(variables: Mapping[str, object], *, prefer_pr: bool = True) -> TargetKey | None:
+    """The checkpoint target key of a run's start ``variables``; ``None`` when none is set (no resume).
+
+    ``prefer_pr`` chooses the PR head branch over an issue number when both are present. It is true for PR-branch
+    loops (two PRs of one issue must not share a target) and false for issue loops; the default prefers the PR
+    branch."""
+    names = (*PR_KEY_VARS, *ISSUE_KEY_VARS) if prefer_pr else CHECKPOINT_KEY_VARS
+    for name in names:
+        value = str(variables.get(name) or "").strip()
+        if value:
+            return TargetKey(name, value)
+    return None
+
+
+@dataclass(frozen=True)
 class Recovery:
     """A recovered checkpoint.
 
-    ``sha``: the commit the worktree stands on (the checkpoint rebased onto ``onto``, the worktree's HEAD at the run's
-    start); ``source_tip``: the checkpoint's own tip *before* the rebase — a pushed remote work branch is an ancestor
-    of that original tip (the rebase rewrote the SHAs), which is what the git step's start-point rule compares
-    against; ``run_id``: the run the checkpoint comes from."""
+    ``sha``: the commit the worktree stands on (the checkpoint rebased onto ``onto``: the worktree's HEAD at the run's
+    start, or ``origin/<pr head branch>`` for a PR-branch target); ``source_tip``: the checkpoint's own tip *before*
+    the rebase — a pushed remote work branch is an ancestor of that original tip (the rebase rewrote the SHAs), which
+    is what the git step's start-point rule compares against; ``run_id``: the run the checkpoint comes from."""
 
     sha: str
     source_tip: str
@@ -267,36 +305,70 @@ def consume(ctx: dict) -> dict[str, str]:
     return {k: v for k, v in taken.items() if v}
 
 
-def find_checkpoint(project: str, loop: str, issue_number: str) -> Checkpoint | None:
-    """The newest failed (or killed) run of the same project/loop/issue that recorded a checkpoint; ``None``.
+def _matches_key(rec: Mapping[str, object], key: TargetKey) -> bool:
+    """Whether run record ``rec`` carries ``key`` in its start variables (normalized, PR head names interchangeable:
+    ``pr_head_branch`` and ``pr_head_ref`` name the same target)."""
+    variables = rec.get("vars")
+    value = key.value.strip()
+    if not isinstance(variables, Mapping) or not value:
+        return False
+    names = PR_KEY_VARS if key.is_pr else (key.name,)
+    return any(str(variables.get(name) or "").strip() == value for name in names)
 
-    Newer first (run ids are timestamps). The search stops at a run of the issue that finished without failing
-    (``pass``, ``rejected``): a checkpoint older than it is stale — its work shipped, or a human turned it down. A run
-    without the issue number never matches: a checkpoint of another issue must not resume into this one. A
-    ``running`` record matches only when its liveness lease is gone (the run died; the reaper has not ended it yet) —
-    a run that is still alive keeps its own worktree."""
+
+def _lookup_keys(key: str | TargetKey, key_var: str | None) -> list[TargetKey]:
+    """The normalized :class:`TargetKey` lookups for ``find_checkpoint``'s arguments."""
+    if isinstance(key, TargetKey):
+        value = key.value.strip()
+        return [TargetKey(key.name, value)] if value else []
+    value = str(key or "").strip()
+    if not value:
+        return []
+    names = (key_var,) if key_var else CHECKPOINT_KEY_VARS
+    return [TargetKey(name, value) for name in names if name]
+
+
+def _checkpoint_of(project: str, rec: Mapping[str, object], status: str) -> Checkpoint | None:
+    """The checkpoint a matching run record names, if it has one and (when running) is not alive elsewhere."""
+    from .runmodel import RunStatus
+
+    run_id = str(rec.get("id") or "")
+    store, sha = str(rec.get(STORE_FIELD) or ""), str(rec.get(SHA_FIELD) or "")
+    if not (store and sha):
+        return None  # no durable checkpoint of its own
+    if status == RunStatus.RUNNING and _run_alive(project, run_id):
+        return None  # still running somewhere: its worktree is the live one
+    return Checkpoint(run_id, store, sha)
+
+
+def find_checkpoint(project: str, loop: str, key: str | TargetKey, key_var: str | None = None) -> Checkpoint | None:
+    """The newest failed (or killed) run of the same project/loop/target that recorded a checkpoint; ``None``.
+
+    ``key`` is a :class:`TargetKey` or a plain lookup value matching ``key_var`` (when given) or any key variable
+    (:data:`CHECKPOINT_KEY_VARS`). PR head variables ``pr_head_branch`` and ``pr_head_ref`` match each other; an
+    issue number never matches a PR head branch. Newer first (run ids are timestamps). The search stops at a run of
+    the target that finished without failing (``pass``, ``rejected``): a checkpoint older than it is stale — its work
+    shipped, or a human turned it down. A run without the key never matches: a checkpoint of another target must not
+    resume into this one. A ``running`` record matches only when its liveness lease is gone (the run died; the reaper
+    has not ended it yet) — a run that is still alive keeps its own worktree."""
     from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, RunStatus
     from .runs import list_runs
 
-    if not issue_number:
+    keys = _lookup_keys(key, key_var)
+    if not keys:
         return None
     # Every run of the project (limit=None): a failed run behind list_runs' default page of the newest runs must
     # still be found.
     for rec in list_runs(project, limit=None):  # newest first
-        if rec.get("loop") != loop or str((rec.get("vars") or {}).get("issue_number") or "") != issue_number:
+        if rec.get("loop") != loop or not any(_matches_key(rec, k) for k in keys):
             continue
         status = str(rec.get("status") or "")
         if status in TERMINAL_RUN_STATUSES and status not in FAILED_RUN_STATUSES:
             return None  # a later run finished: every older checkpoint is stale
         if status not in FAILED_RUN_STATUSES and status != RunStatus.RUNNING:
             continue  # queued / waiting for approval: no checkpoint of its own
-        run_id = str(rec.get("id") or "")
-        store, sha = str(rec.get(STORE_FIELD) or ""), str(rec.get(SHA_FIELD) or "")
-        if not (store and sha):
-            continue  # no durable checkpoint of its own
-        if status == RunStatus.RUNNING and _run_alive(project, run_id):
-            continue  # still running somewhere: its worktree is the live one
-        return Checkpoint(run_id, store, sha)
+        if (found := _checkpoint_of(project, rec, status)) is not None:
+            return found
     return None
 
 
@@ -309,8 +381,39 @@ def _run_alive(project: str, run_id: str) -> bool:
         return True
 
 
-def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy | None = None) -> Recovery:
-    """Fetch ``found`` from the store its record names, verify it and rebase it onto the worktree HEAD.
+def _target_commit(worktree: Path, target_branch: str | None) -> str:
+    """The commit a recovery rebases onto: ``HEAD`` for an issue loop, or the remote PR head branch
+    ``origin/<target_branch>`` for a PR-branch loop. Best effort: a missing/invalid branch or fetch error falls back
+    to ``HEAD``."""
+    head = _rev(worktree, "HEAD")
+    if not target_branch:
+        return head
+    try:
+        branch = validate_branch_name(target_branch)
+    except ValueError:
+        return head
+    ref = f"refs/remotes/{gitops.ORIGIN}/{branch}"
+    try:
+        with gitops.repo_lock(worktree):
+            present = gitops.sync_tracking_ref(worktree, branch)
+    except GIT_ERRORS:
+        return _local_tip(worktree, ref) or head
+    if not present:
+        return head
+    return _local_tip(worktree, ref) or head
+
+
+def recover(
+    worktree: Path,
+    project: str,
+    found: Checkpoint,
+    policy: PushPolicy | None = None,
+    *,
+    target_branch: str | None = None,
+) -> Recovery:
+    """Fetch ``found`` from the store its record names, verify it and rebase it onto the recovery base: the
+    worktree HEAD, or ``origin/<target_branch>`` for a PR-branch target so the recovered work stays fast-forward
+    pushable to the pull request branch.
 
     Only the recorded sha is accepted: a bundle whose ref names another commit is refused before anything is fetched.
     Raises :class:`Discarded` with the reason; see :func:`_recover_fetched` for the checks after the fetch."""
@@ -334,7 +437,7 @@ def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy 
     try:
         if _rev(worktree, ref) != found.sha:
             raise Discarded(Discard.SHA_MISMATCH)
-        return _recover_fetched(worktree, ref, found.run_id, policy or PushPolicy())
+        return _recover_fetched(worktree, ref, found.run_id, policy or PushPolicy(), target_branch)
     except GIT_ERRORS as e:
         raise Discarded(Discard.ERROR, str(e)) from e
     finally:
@@ -364,14 +467,17 @@ def _fetch_bundle(worktree: Path, path: Path, ref: str) -> None:
         raise Discarded(Discard.UNRELATED, str(e)) from e
 
 
-def _recover_fetched(worktree: Path, ref: str, src_run_id: str, policy: PushPolicy) -> Recovery:
-    """Verify the fetched checkpoint ``ref``, check and scan it, and rebase it onto the worktree HEAD.
+def _recover_fetched(
+    worktree: Path, ref: str, src_run_id: str, policy: PushPolicy, target_branch: str | None = None
+) -> Recovery:
+    """Verify the fetched checkpoint ``ref``, check and scan it, and rebase it onto the recovery base: the worktree
+    HEAD, or ``origin/<target_branch>`` for a PR-branch target.
 
-    Prerequisite: the checkpoint and HEAD share history — a checkpoint without common history or one already contained
-    in HEAD is discarded. The protected-path policy and the secret scan decide recover vs. discard: what a human must
-    decide on, or a secret, never comes back. A conflicting rebase is discarded."""
+    Prerequisite: the checkpoint and the base share history — a checkpoint without common history or one already
+    contained in the base is discarded. The protected-path policy and the secret scan decide recover vs. discard:
+    what a human must decide on, or a secret, never comes back. A conflicting rebase is discarded."""
     tip = _rev(worktree, ref)
-    head = _rev(worktree, "HEAD")
+    head = _target_commit(worktree, target_branch)
     if tip == head:
         raise Discarded(Discard.ALREADY_IN_BASE)
     try:
@@ -485,20 +591,30 @@ def _scan(worktree: Path, base: str, tip: str, commits: Sequence[str]) -> ScanFi
 
 
 def restore_previous(
-    project: str, loop: str, issue_number: str, worktree: Path, policy: PushPolicy | None = None
+    project: str,
+    loop: str,
+    key: str | TargetKey,
+    worktree: Path,
+    policy: PushPolicy | None = None,
+    *,
+    key_var: str | None = None,
+    target_branch: str | None = None,
 ) -> Restore:
-    """Locate + recover the last failed (or killed) run's checkpoint for this issue.
+    """Locate + recover the last failed (or killed) run's checkpoint for this target key.
 
-    The engine's entry point: best effort, never raises — a problem discards the checkpoint (the result says why)
-    and the run starts from scratch."""
+    A PR-branch :class:`TargetKey` recovers onto its remote head branch (``target_branch`` defaults to the key's
+    value) so the recovered work descends from ``origin/<pr branch>``. The engine's entry point: best effort, never
+    raises — a problem discards the checkpoint (the result says why) and the run starts from scratch."""
     try:
-        found = find_checkpoint(project, loop, issue_number)
+        found = find_checkpoint(project, loop, key, key_var)
     except Exception:  # noqa: BLE001 - best effort: a store error must not fail the run
         return Restore()
     if found is None:
         return Restore()
+    if target_branch is None and isinstance(key, TargetKey) and key.is_pr:
+        target_branch = key.value.strip()
     try:
-        return Restore(recover(worktree, project, found, policy), found)
+        return Restore(recover(worktree, project, found, policy, target_branch=target_branch), found)
     except Discarded as d:
         return Restore(source=found, discarded=d)
     except Exception as e:  # noqa: BLE001 - best effort: recovery problems discard the checkpoint

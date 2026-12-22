@@ -11,14 +11,23 @@ from pathlib import Path
 
 import yaml
 
-from . import branches, flowmap, pause
+from . import branches, flowmap, pause, spec_sources
 from .chat import wake_decided_runs
 from .i18n import t
 from .i18n import t as _t
 from .memory.store import memory_store
 from .server_handler_base import HandlerBase
 from .spec_expand import _load_template
-from .specs import SpecConflict, SpecUpdate, load_projects, load_spec_raw, save_spec, spec_hash, spec_path
+from .specs import (
+    SpecConflict,
+    SpecUpdate,
+    load_projects,
+    load_spec,
+    load_spec_raw,
+    save_spec,
+    spec_hash,
+    spec_path,
+)
 
 
 class ProjectEndpointsMixin(HandlerBase):
@@ -27,6 +36,27 @@ class ProjectEndpointsMixin(HandlerBase):
     def _get_projects(self) -> None:
         """GET /api/projects"""
         self._json(self._projects_payload())
+
+    def _post_projects(self) -> None:
+        """POST /api/projects: register a target repo, optionally paused (ADR 0047, ADR 0019)."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        raw_path = payload.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            self._json({"error": t("api.project_path_required")}, 400)
+            return
+        paused = payload.get("paused", False)
+        if not isinstance(paused, bool):
+            self._json({"error": t("api.paused_must_be_boolean")}, 400)
+            return
+        try:
+            spec_file = spec_sources.register_target(raw_path, paused=paused, actor=self._audit_actor)
+            name = load_spec(spec_file)["name"]
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, "project": name, "spec": str(spec_file), "paused": paused})
 
     def _get_spec_file(self, name: str) -> None:
         """GET /api/projects/<name>/spec.yaml"""

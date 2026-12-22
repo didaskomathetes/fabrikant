@@ -495,6 +495,9 @@ class Scheduler(threading.Thread):
         broken spec entry) is reported, not raised, so the scheduler thread survives and
         subsequent ticks keep running."""
         try:
+            if config.triggers_paused():
+                _logger.info(_t("scheduler.triggers_paused"))
+                return
             self._scan_paused_loops()
         except Exception as e:
             _logger.warning(_t("scheduler.loop_trigger_scan_failed", e=e))
@@ -549,7 +552,7 @@ class Scheduler(threading.Thread):
             if record.get("status") not in TERMINAL_RUN_STATUSES:
                 continue
             project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
-            pause_fields = {field: "" for field in pauseartifacts.ARTIFACT_FIELDS}
+            pause_fields = dict.fromkeys(pauseartifacts.ARTIFACT_FIELDS, "")
             had_pause_fields = any(record.get(field) for field in pause_fields)
             try:
                 recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
@@ -758,9 +761,12 @@ class Scheduler(threading.Thread):
         """One-time overrides (schedule view): due entries fire like manual runs.
 
         Discard on `disabled` (manual runs are forbidden there, ADR 0019); `paused`
-        allows them. `pop_due` has already removed due entries; a start error
-        reschedules the entry with backoff (`schedule.requeue_failed`, limited
-        attempts, an entry meanwhile newly scheduled wins)."""
+        allows them. The server-wide trigger switch holds them too. `pop_due` has
+        already removed due entries; a start error reschedules the entry with
+        backoff (`schedule.requeue_failed`, limited attempts, an entry meanwhile
+        newly scheduled wins)."""
+        if config.triggers_paused():
+            return
         for entry in schedule.pop_due(local):
             name, lname = entry["project"], entry["loop"]
             if pause.effective_state(name, lname) == pause.DISABLED:
