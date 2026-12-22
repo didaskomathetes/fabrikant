@@ -322,32 +322,42 @@ def _tool_call_auth_evidence(call: object) -> str:
     return ""
 
 
+_TOOL_PART_STATE_KEYS = ("status", "exit_code", "output", "error", "output_tail", "stderr_tail", "result")
+
+
+def _tool_part_candidate(part: dict) -> dict:
+    """A transcript tool part with its `state` result fields lifted to the top level."""
+    merged = dict(part)
+    state = part.get("state")
+    if isinstance(state, dict):
+        merged.update({key: state[key] for key in _TOOL_PART_STATE_KEYS if key in state})
+    return merged
+
+
+def _message_tool_candidates(message: object) -> list[object]:
+    """Tool calls carried by one transcript message: `tool_calls`, tool `parts`, or the message itself."""
+    if not isinstance(message, dict):
+        return []
+    found: list[object] = []
+    message_calls = message.get("tool_calls")
+    if isinstance(message_calls, list):
+        found.extend(message_calls)
+    parts = message.get("parts")
+    if isinstance(parts, list):
+        found.extend(
+            _tool_part_candidate(part) for part in parts if isinstance(part, dict) and part.get("type") == "tool"
+        )
+    elif "tool" in message:
+        found.append(message)
+    return found
+
+
 def _github_auth_evidence(last: dict, messages: list[dict]) -> str:
     """Redacted GitHub auth evidence from tool calls, transcript tool parts or stderr — never final prose."""
-    candidates: list[object] = []
     raw_calls = last.get("tool_calls")
-    if isinstance(raw_calls, list):
-        candidates.extend(raw_calls)
+    candidates: list[object] = list(raw_calls) if isinstance(raw_calls, list) else []
     for message in messages or []:
-        if not isinstance(message, dict):
-            continue
-        message_calls = message.get("tool_calls")
-        if isinstance(message_calls, list):
-            candidates.extend(message_calls)
-        parts = message.get("parts")
-        if isinstance(parts, list):
-            for part in parts:
-                if not isinstance(part, dict) or part.get("type") != "tool":
-                    continue
-                state = part.get("state")
-                merged = dict(part)
-                if isinstance(state, dict):
-                    for key in ("status", "exit_code", "output", "error", "output_tail", "stderr_tail", "result"):
-                        if key in state:
-                            merged[key] = state[key]
-                candidates.append(merged)
-        elif "tool" in message:
-            candidates.append(message)
+        candidates.extend(_message_tool_candidates(message))
     for call in candidates:
         text = _tool_call_auth_evidence(call)
         if text:
@@ -831,27 +841,10 @@ def _finish_done_agent_session(
 ) -> tuple[dict | None, dict | None]:
     """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked."""
     final_txt = str(last.get("text") or "").strip()
-    if lg is not None and final_txt and not messages:
-        lg.event("message", step_name=sname, step_type="agent", text=final_txt)
-    if final_txt:
-        cap = config.AGENT_LOG_TEXT_CAP
-        emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
-    dur = round(time.time() - t0, 1)
-    tools = last.get("tools") or []
+    _log_final_text(emit, lg, sname, final_txt, messages)
     usage = _agent_usage(last, backend_name, model, carry, billing)
-    premium = last.get("premium_requests")
-    cost = usage.get("cost_usd")
-    calls = int(last.get("model_calls") or 0)
-    summary = (
-        f"{dur}s · {TokenCounts.from_usage(usage).summary()}"
-        + (f" · {calls} model calls" if calls else "")
-        + (f" · ${cost:.2f}" if cost else "")
-        + (f" · {premium} premium requests" if premium is not None else "")
-        + (f" · tools: {', '.join(tools[:5])}" if tools else "")
-    )
     auth_evidence = _github_auth_evidence(last, messages)
-    blocked = _github_auth_blocked(final_txt)
-    if auth_evidence or blocked:
+    if auth_evidence or _github_auth_blocked(final_txt):
         # A clean session exit is not a pass when GitHub rejected the token and the deliverable
         # (push/reply) never landed (#534).
         emit(f"  agent final reported a GitHub authentication failure (session {sid})")
@@ -863,7 +856,7 @@ def _finish_done_agent_session(
             return None, usage
         _record_cost(lg, sname, usage, last)
         kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
-        output_text = auth_evidence if auth_evidence else str(last.get("text") or "")
+        output_text = auth_evidence or str(last.get("text") or "")
         return failed(
             f"agent session reported a GitHub authentication failure: {_failure_tail(reason_text)} (session {sid})",
             kind,
@@ -873,11 +866,39 @@ def _finish_done_agent_session(
     _record_cost(lg, sname, usage, last)
     return {
         "ok": True,
-        "summary": summary,
+        "summary": _done_session_summary(last, usage, t0),
         "output": _cap(last.get("text", "")),
         "agent_session": sid,
         "usage": usage,
     }, None
+
+
+def _log_final_text(emit, lg, sname: str, final_txt: str, messages: list[dict]) -> None:
+    """Log the session's final text (as a message event when the transcript has none) and echo it capped."""
+    if not final_txt:
+        return
+    if lg is not None and not messages:
+        lg.event("message", step_name=sname, step_type="agent", text=final_txt)
+    cap = config.AGENT_LOG_TEXT_CAP
+    emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
+
+
+def _done_session_summary(last: dict, usage: dict, t0: float) -> str:
+    """One-line summary of a finished session: duration, tokens, model calls, cost, premium requests, tools."""
+    tools = last.get("tools") or []
+    premium = last.get("premium_requests")
+    cost = usage.get("cost_usd")
+    calls = int(last.get("model_calls") or 0)
+    parts = [f"{round(time.time() - t0, 1)}s", TokenCounts.from_usage(usage).summary()]
+    if calls:
+        parts.append(f"{calls} model calls")
+    if cost:
+        parts.append(f"${cost:.2f}")
+    if premium is not None:
+        parts.append(f"{premium} premium requests")
+    if tools:
+        parts.append(f"tools: {', '.join(tools[:5])}")
+    return " · ".join(parts)
 
 
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:  # noqa: C901 - pre-existing (#904)
