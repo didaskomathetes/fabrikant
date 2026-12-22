@@ -433,9 +433,7 @@ def _gate_link(run_id: str, project_hint: str) -> str:
     request_id = waiting_on(run)
     if request_id:
         return t("chat.gate_needs_page", run_id=run["id"], link=request_link(request_id))
-    from .relay.config import fabrikant_url
-
-    return t("chat.gate_needs_page", run_id=run["id"], link=f"{fabrikant_url()}/{REQUEST_ROUTE}run:{run['id']}")
+    return t("chat.gate_needs_page", run_id=run["id"], link=f"{REQUEST_ROUTE}run:{run['id']}")
 
 
 def wake_waiting_run(req: DecisionRequest) -> None:

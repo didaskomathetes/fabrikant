@@ -62,6 +62,22 @@ def test_run_approve_is_refused_and_links_the_request(waiting):
     assert f"#/requests/{req.id}" in reply
 
 
+def test_a_pre_stage_two_run_gate_links_its_relative_page(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_URL", "http://127.0.0.1:8321")
+    put_run(
+        "p",
+        {
+            "id": "20260101T000000Z-g",
+            "project": "p",
+            "loop": "s",
+            "status": "needs_approval",
+            "approval": {"reason": "gate"},
+        },
+    )
+    reply = chat._chat("approve 20260101T000000Z-g", project_hint="p")
+    assert "#/requests/run:20260101T000000Z-g" in reply and "http://" not in reply
+
+
 def test_mcp_offers_no_approve_or_reject_tool():
     """ADR 0078 decision 5 (and the ADR 0064 amendment): an MCP client never decides a run gate."""
     names = {tool.name for tool in mcp_server.TOOLS}

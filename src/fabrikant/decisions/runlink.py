@@ -18,6 +18,8 @@ from .model import DecisionRequest
 
 #: Hash route of a request's page in the web UI (the link used in chat replies and notifications).
 REQUEST_ROUTE = "#/requests/"
+#: Environment variable with the public base URL of the web UI (for links outside the browser).
+PUBLIC_URL_ENV = "FABRIKANT_PUBLIC_URL"
 #: ctx key of the decided request handed to the resumed step (only ever a DecisionRequest).
 DECISION_CTX = "_decision_request"
 #: ctx key of the answered ``human_input`` request of the run's item (ADR 0078, "Stage 2: ``human_input``"): set by
@@ -71,17 +73,14 @@ def waiting_on(record: Mapping[str, object]) -> str:
 
 
 def request_link(request_id: str) -> str:
-    """Link to a request's page in the approvals inbox (``FABRIKANT_URL`` as base)."""
-    from ..relay.config import fabrikant_url  # the one place that reads FABRIKANT_URL
-
-    return f"{fabrikant_url()}/{REQUEST_ROUTE}{request_id}"
+    """Relative link to a request's page in the approvals inbox, resolved against the browser's page."""
+    return f"{REQUEST_ROUTE}{request_id}"
 
 
 def public_request_link(request_id: str) -> str:
-    """Link to a request's page for places outside fabrikant (a PR comment): only when a base URL is configured
-    (``FABRIKANT_URL``), since the loopback default would lead nowhere there; "" otherwise."""
+    """Absolute link to a request's page for places outside fabrikant (a PR comment): only when the public base URL
+    is configured (``FABRIKANT_PUBLIC_URL``); "" otherwise."""
     import os
 
-    from ..relay.config import FABRIKANT_URL_ENV
-
-    return request_link(request_id) if os.environ.get(FABRIKANT_URL_ENV, "").strip() else ""
+    base = os.environ.get(PUBLIC_URL_ENV, "").strip().rstrip("/")
+    return f"{base}/{request_link(request_id)}" if base else ""
