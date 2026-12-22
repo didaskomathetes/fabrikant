@@ -552,7 +552,7 @@ class Scheduler(threading.Thread):
             if record.get("status") not in TERMINAL_RUN_STATUSES:
                 continue
             project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
-            pause_fields = {field: "" for field in pauseartifacts.ARTIFACT_FIELDS}
+            pause_fields = dict.fromkeys(pauseartifacts.ARTIFACT_FIELDS, "")
             had_pause_fields = any(record.get(field) for field in pause_fields)
             try:
                 recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
