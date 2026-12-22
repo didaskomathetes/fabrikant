@@ -92,16 +92,17 @@ GitHub identity; with the sandbox off they run on the host.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .. import cancellation, pushtarget
 from ..apicommit import push_branch
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
-from ..hosting import Provider, get_provider
+from ..hosting import Provider, PullRequest, get_provider
 from ..i18n import t
 from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..pushpolicy import PushNeedsDecision, PushRefused
@@ -112,7 +113,7 @@ from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
 from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
-from .pr_merge import VERIFIED_HEAD_CTX
+from .pr_merge import APPROVED_HEAD_CTX, APPROVED_HEAD_NUMBER_CTX, VERIFIED_HEAD_CTX
 from .review import (
     _REVIEW_TEMPLATE,
     DEFAULT_REVIEW_BACKEND,
@@ -149,6 +150,9 @@ _PREVIOUS_TEMPLATE = (
 )
 
 DEFAULT_MAX_FINDINGS = 5
+# Context variable: a changes_requested round whose fix round paused on the human gate, persisted as JSON
+# (`findings`, `head`, `round`, `review`, `usage`) so a resume continues the fix without re-reviewing the head.
+PENDING_FIX_CTX = "pr_review_pending_fix"
 # Local models (e.g. Qwen) occasionally deliver no valid JSON verdict (#80:
 # unescaped characters in the JSON). A bounded retry heals this without discarding the round.
 VERDICT_RETRIES = 1
@@ -797,12 +801,350 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     return {"ok": True, "sha": sha, "summary": f"Fix round: commit + {pushed}"}
 
 
+@dataclass(frozen=True)
+class _PendingFix:
+    """A paused changes_requested round: everything a resume needs to finish the fix."""
+
+    findings: list[dict]
+    head: str
+    round_i: int
+    review: dict
+    usage: dict | None
+
+
+@dataclass
+class _LoopState:
+    """Review loop progress: next round index, head pushed by the last fix, previous findings."""
+
+    round_i: int = 0
+    pushed_sha: str = ""
+    previous: list[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Reviewed:
+    """A reviewed (and parsed) round before its verdict is posted."""
+
+    round_i: int
+    head_sha: str
+    diff: str
+    verdict: dict
+    res: dict
+    review_field: dict
+    pr: PullRequest
+
+
+@dataclass(frozen=True)
+class _Posted:
+    """The posted verdict and the review field reported by the step."""
+
+    review_field: dict
+    effective_verdict: str
+
+
+def _encode_pending_fix(pending: _PendingFix) -> str:
+    """JSON for the persisted pending fix round."""
+    return json.dumps(
+        {
+            "findings": pending.findings,
+            "head": pending.head,
+            "round": pending.round_i,
+            "review": pending.review,
+            "usage": pending.usage,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _decode_pending_fix(raw: object) -> _PendingFix | None:
+    """Parse the persisted pending fix; malformed input (wrong types, bad JSON) → ``None``."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    findings = data.get("findings")
+    head = data.get("head")
+    round_i = data.get("round")
+    review = data.get("review")
+    usage = data.get("usage")
+    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+        return None
+    if not isinstance(head, str) or not head.strip():
+        return None
+    if not isinstance(round_i, int) or isinstance(round_i, bool) or round_i < 0:
+        return None
+    if not isinstance(review, dict) or (usage is not None and not isinstance(usage, dict)):
+        return None
+    return _PendingFix(findings=findings, head=head, round_i=round_i, review=review, usage=usage)
+
+
+def _take_pending_fix(ctx: dict, max_rounds: int, review_only: bool) -> _PendingFix | None:
+    """Consume the persisted pending fix (always popped). Rejected when malformed, out of range,
+    review-only or without fix rounds left."""
+    pending = _decode_pending_fix(ctx.pop(PENDING_FIX_CTX, None))
+    if pending is None or review_only or pending.round_i >= max_rounds:
+        return None
+    return pending
+
+
+def _after_fix_round(fix: dict, ctx: dict, state: _LoopState, pending: _PendingFix) -> dict | None:
+    """Handle the result of a fix round: persist pending state on a human gate, return a failure result,
+    or update the loop state after a successful push (dropping stale approval bindings)."""
+    if fix.get("needs_approval"):
+        ctx[PENDING_FIX_CTX] = _encode_pending_fix(pending)
+        return {**fix, "review": pending.review, "usage": pending.usage}
+    ctx.pop(PENDING_FIX_CTX, None)
+    if not fix.get("ok"):
+        return failed(
+            f"pr_review: fix round {pending.round_i + 1} failed: {fix.get('summary', '')}",
+            from_result(fix),
+            review=pending.review,
+            usage=pending.usage,
+        )
+    # A successful fix push moves the head: an approved head bound by the gate that resumed this
+    # round (or an earlier gate) is stale now. Drop it so a later pr_merge merges the verified
+    # head (or refuses an unapproved foreign head) instead of failing as "approval stale".
+    ctx.pop(APPROVED_HEAD_CTX, None)
+    ctx.pop(APPROVED_HEAD_NUMBER_CTX, None)
+    state.round_i = pending.round_i + 1
+    state.pushed_sha = str(fix.get("sha") or "")
+    state.previous = pending.findings
+    return None
+
+
+def _resume_pending_fix(
+    pending: _PendingFix,
+    ctx: dict,
+    step: dict,
+    emit,
+    dev_provider: Provider,
+    repo: str,
+    pr_number: int,
+) -> tuple[_LoopState | None, dict | None]:
+    """Continue a paused fix round after approval without re-reviewing the same head.
+
+    Returns ``(state, result)``: state ``None`` when the PR head moved since the gate (fresh review loop);
+    otherwise ``result`` is the step result when the resumed fix paused or failed, ``None`` to continue."""
+    pr = dev_provider.get_pr(repo, pr_number)
+    if pr.head_sha != pending.head:
+        return None, None
+    if (target := pushtarget.current()) is not None:
+        target.bind_pr_head(pr.head_ref)
+    diff = dev_provider.pr_diff(repo, pr_number)
+    fix = _fix_round(pending.findings, diff, ctx, step, emit)
+    state = _LoopState()
+    return state, _after_fix_round(fix, ctx, state, pending)
+
+
+def _review_round(
+    round_i: int,
+    max_rounds: int,
+    state: _LoopState,
+    ctx: dict,
+    step: dict,
+    emit,
+    dev_provider: Provider,
+    repo: str,
+    pr_number: int,
+) -> _Reviewed | dict:
+    """One review round: wait for a pushed head, review the diff and parse the verdict."""
+    if state.pushed_sha and not _wait_for_head(dev_provider, repo, pr_number, state.pushed_sha, ctx):
+        return failed(
+            t(
+                "steps.pr_review.pr_review_github_does_not",
+                pr_number=pr_number,
+                v2=_HEAD_SYNC_TIMEOUT_S,
+                v3=state.pushed_sha[:7],
+            ),
+            FailureKind.TRANSIENT,
+        )
+    # Head binding (ADR 0071 s.2): the commit we review — a push during the review invalidates it.
+    pr = dev_provider.get_pr(repo, pr_number)
+    if (target := pushtarget.current()) is not None:
+        target.bind_pr_head(pr.head_ref)  # an unbound PR loop: the host names the branch its fixes go to
+    diff = dev_provider.pr_diff(repo, pr_number)
+    emit(f"  Review round {round_i + 1}/{max_rounds + 1} (PR #{pr_number}, Diff {len(diff)} chars)")
+    verdict, res = _review_diff(diff, ctx, step, emit, state.previous)
+    if verdict is None:
+        return failed(
+            t(
+                "steps.pr_review.pr_review_no_verdict_round",
+                v1=round_i + 1,
+                v2=res.get("summary", t("steps.pr_review.unreadable_output")),
+            ),
+            from_result(res),  # Class of the agent step; readable but unparseable output → unknown
+            output=res.get("output", ""),
+            usage=res.get("usage"),
+        )
+    review_field = _review_field(verdict, (step.get("model") or "").strip(), pr=pr_number, round=round_i + 1)
+    return _Reviewed(
+        round_i=round_i,
+        head_sha=pr.head_sha,
+        diff=diff,
+        verdict=verdict,
+        res=res,
+        review_field=review_field,
+        pr=pr,
+    )
+
+
+def _post_round(
+    reviewed: _Reviewed,
+    ctx: dict,
+    step: dict,
+    emit,
+    reviewer_provider: Provider,
+    dev_provider: Provider,
+    repo: str,
+    pr_number: int,
+) -> _Posted | dict:
+    """Post the review verdict (ADR 0071 s.2) and resolve an idempotent already-posted verdict."""
+    verdict = reviewed.verdict
+    review_field = reviewed.review_field
+    usage = reviewed.res.get("usage")
+    try:
+        posted = _post_verdict(
+            reviewer_provider,
+            dev_provider,
+            repo,
+            pr_number,
+            verdict,
+            reviewed.head_sha,
+            reviewed.diff,
+            reviewed.pr,
+            allowed_mentions=_allowed_mentions(step),
+            comment_only=step.get(COMMENT_ONLY_KEY) is True,
+            run_id=str(ctx.get("run_id") or ""),
+        )
+    except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
+        return failed(
+            t("steps.pr_review.pr_review_post_failed", reason=str(e)),
+            FailureKind.TRANSIENT,
+            review=review_field,
+            usage=usage,
+        )
+    if not posted.get("posted"):
+        if posted.get("stale"):
+            # A head that moved during the review is a transient condition (re-review the new head).
+            return failed(
+                t("steps.pr_review.pr_review_head_moved", sha=reviewed.head_sha[:7]),
+                FailureKind.TRANSIENT,
+                review=review_field,
+                usage=usage,
+            )
+        emit(f"  = {posted.get('reason', t('steps.pr_review.not_posted'))}")  # already reviewed (idempotency)
+    # Idempotency: report the verdict that is already posted for this head, not this run's.
+    effective_verdict = posted.get("verdict", verdict["verdict"])
+    if effective_verdict != verdict["verdict"]:
+        review_field["verdict"] = effective_verdict
+        review_field["findings"] = []
+        review_field["summary"] = ""
+    return _Posted(review_field=review_field, effective_verdict=effective_verdict)
+
+
 def _record_own_head(ctx: dict, pr_number: int, head_sha: str, pushed_sha: str) -> None:
     """After an approval: if the approved head is this run's own fix push on the trigger's PR, record it as checked
     (:data:`~fabrikant.steps.pr_merge.VERIFIED_HEAD_CTX`), so a later ``pr_merge`` may queue it instead of failing
     with "head moved". A head someone else pushed is never recorded."""
     if pushed_sha and head_sha == pushed_sha and str(ctx.get("pr_number") or "").strip() == str(pr_number):
         ctx[VERIFIED_HEAD_CTX] = head_sha
+
+
+def _approved_result(reviewed: _Reviewed, posted: _Posted, ctx: dict, pr_number: int, state: _LoopState) -> dict:
+    """The step result for an approved round."""
+    _record_own_head(ctx, pr_number, reviewed.head_sha, state.pushed_sha)
+    return {
+        "ok": True,
+        "summary": f"approved (round {reviewed.round_i + 1}) · {posted.review_field['summary']}".strip(" ·"),
+        "review": posted.review_field,
+        "usage": reviewed.res.get("usage"),
+    }
+
+
+def _review_only_result(reviewed: _Reviewed, posted: _Posted) -> dict:
+    """Review-only (max_rounds 0): a posted changes_requested is a successful run (ADR 0071 s.2)."""
+    return {
+        "ok": True,
+        "summary": t("steps.pr_review.pr_review_review_only_changes", n=len(reviewed.verdict["findings"])),
+        "review": posted.review_field,
+        "usage": reviewed.res.get("usage"),
+    }
+
+
+def _exhausted_result(reviewed: _Reviewed, posted: _Posted, max_rounds: int) -> dict:
+    """The fix rounds are spent and the reviewer still requests changes."""
+    return failed(
+        t(
+            "steps.pr_review.pr_review_still_changes_requested",
+            v1=max_rounds + 1,
+            v2=_summarize_findings(reviewed.verdict["findings"]),
+        ),
+        FailureKind.OUTCOME,
+        review=posted.review_field,
+        usage=reviewed.res.get("usage"),
+    )
+
+
+def _settle_round(
+    reviewed: _Reviewed,
+    posted: _Posted,
+    ctx: dict,
+    step: dict,
+    emit,
+    state: _LoopState,
+    pr_number: int,
+    max_rounds: int,
+    review_only: bool,
+) -> dict | None:
+    """Settle a review round: approval, review-only, exhaustion or a fix round (gate/failure/continue)."""
+    if posted.effective_verdict == "approved":
+        return _approved_result(reviewed, posted, ctx, pr_number, state)
+    # changes_requested
+    emit(t("steps.pr_review.changes_requested_findings", n=len(reviewed.verdict["findings"])))
+    if review_only:
+        return _review_only_result(reviewed, posted)
+    if reviewed.round_i >= max_rounds:
+        return _exhausted_result(reviewed, posted, max_rounds)
+    fix = _fix_round(reviewed.verdict["findings"], reviewed.diff, ctx, step, emit)
+    pending = _PendingFix(
+        findings=reviewed.verdict["findings"],
+        head=reviewed.head_sha,
+        round_i=reviewed.round_i,
+        review=posted.review_field,
+        usage=reviewed.res.get("usage"),
+    )
+    return _after_fix_round(fix, ctx, state, pending)
+
+
+def _review_loop(
+    ctx: dict,
+    step: dict,
+    emit,
+    dev_provider: Provider,
+    reviewer_provider: Provider,
+    repo: str,
+    pr_number: int,
+    max_rounds: int,
+    review_only: bool,
+    state: _LoopState,
+) -> dict:
+    """The bounded review/fix rounds, continuing from ``state``."""
+    while state.round_i <= max_rounds:
+        reviewed = _review_round(state.round_i, max_rounds, state, ctx, step, emit, dev_provider, repo, pr_number)
+        if not isinstance(reviewed, _Reviewed):
+            return reviewed
+        posted = _post_round(reviewed, ctx, step, emit, reviewer_provider, dev_provider, repo, pr_number)
+        if not isinstance(posted, _Posted):
+            return posted
+        result = _settle_round(reviewed, posted, ctx, step, emit, state, pr_number, max_rounds, review_only)
+        if result is not None:
+            return result
+    # unreachable (max_rounds >= 0 guarantees a return above)
+    return {"ok": False, "summary": "pr_review: unexpected flow"}
 
 
 def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
@@ -822,120 +1164,14 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     # ADR 0071 s.2: max_rounds 0 = review-only (a posted changes_requested is a successful run).
     # A grant adds fix rounds, but must not turn a review-only loop into one without a builder step.
     review_only = base_rounds == 0
-    pushed_sha = ""  # head after the last fix round; empty = round 1
-
-    previous: list[dict] = []  # findings of the previous round (convergence, ADR 0039)
-
-    for round_i in range(max_rounds + 1):
-        if pushed_sha and not _wait_for_head(dev_provider, repo, pr_number, pushed_sha, ctx):
-            return failed(
-                t(
-                    "steps.pr_review.pr_review_github_does_not",
-                    pr_number=pr_number,
-                    v2=_HEAD_SYNC_TIMEOUT_S,
-                    v3=pushed_sha[:7],
-                ),
-                FailureKind.TRANSIENT,
-            )
-        # Head binding (ADR 0071 s.2): the commit we review — a push during the review invalidates it.
-        pr = dev_provider.get_pr(repo, pr_number)
-        if (target := pushtarget.current()) is not None:
-            target.bind_pr_head(pr.head_ref)  # an unbound PR loop: the host names the branch its fixes go to
-        head_sha = pr.head_sha
-        diff = dev_provider.pr_diff(repo, pr_number)
-        emit(f"  Review round {round_i + 1}/{max_rounds + 1} (PR #{pr_number}, Diff {len(diff)} chars)")
-        verdict, res = _review_diff(diff, ctx, step, emit, previous)
-        if verdict is None:
-            return failed(
-                t(
-                    "steps.pr_review.pr_review_no_verdict_round",
-                    v1=round_i + 1,
-                    v2=res.get("summary", t("steps.pr_review.unreadable_output")),
-                ),
-                from_result(res),  # Class of the agent step; readable but unparseable output → unknown
-                output=res.get("output", ""),
-                usage=res.get("usage"),
-            )
-        review_field = _review_field(verdict, (step.get("model") or "").strip(), pr=pr_number, round=round_i + 1)
-        # ADR 0071 s.2: the engine posts the review (head binding, marker, idempotency, own-PR→COMMENT, inline).
-        # A review that could not be posted is a failure (transient — the run can be retried).
-        try:
-            posted = _post_verdict(
-                reviewer_provider,
-                dev_provider,
-                repo,
-                pr_number,
-                verdict,
-                head_sha,
-                diff,
-                pr,
-                allowed_mentions=_allowed_mentions(step),
-                comment_only=step.get(COMMENT_ONLY_KEY) is True,
-                run_id=str(ctx.get("run_id") or ""),
-            )
-        except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
-            return failed(
-                t("steps.pr_review.pr_review_post_failed", reason=str(e)),
-                FailureKind.TRANSIENT,
-                review=review_field,
-                usage=res.get("usage"),
-            )
-        if not posted.get("posted"):
-            if posted.get("stale"):
-                # A head that moved during the review is a transient condition (re-review the new head).
-                return failed(
-                    t("steps.pr_review.pr_review_head_moved", sha=head_sha[:7]),
-                    FailureKind.TRANSIENT,
-                    review=review_field,
-                    usage=res.get("usage"),
-                )
-            emit(f"  = {posted.get('reason', t('steps.pr_review.not_posted'))}")  # already reviewed (idempotency)
-        # Idempotency: report the verdict that is already posted for this head, not this run's.
-        effective_verdict = posted.get("verdict", verdict["verdict"])
-        if effective_verdict != verdict["verdict"]:
-            review_field["verdict"] = effective_verdict
-            review_field["findings"] = []
-            review_field["summary"] = ""
-        if effective_verdict == "approved":
-            _record_own_head(ctx, pr_number, head_sha, pushed_sha)
-            return {
-                "ok": True,
-                "summary": f"approved (round {round_i + 1}) · {review_field['summary']}".strip(" ·"),
-                "review": review_field,
-                "usage": res.get("usage"),
-            }
-        # changes_requested
-        emit(t("steps.pr_review.changes_requested_findings", n=len(verdict["findings"])))
-        if review_only:
-            # ADR 0071 s.2: with max_rounds 0 a posted changes_requested is a successful run.
-            return {
-                "ok": True,
-                "summary": t("steps.pr_review.pr_review_review_only_changes", n=len(verdict["findings"])),
-                "review": review_field,
-                "usage": res.get("usage"),
-            }
-        if round_i >= max_rounds:
-            return failed(
-                t(
-                    "steps.pr_review.pr_review_still_changes_requested",
-                    v1=max_rounds + 1,
-                    v2=_summarize_findings(verdict["findings"]),
-                ),
-                FailureKind.OUTCOME,
-                review=review_field,
-                usage=res.get("usage"),
-            )
-        fix = _fix_round(verdict["findings"], diff, ctx, step, emit)
-        if fix.get("needs_approval"):
-            return {**fix, "review": review_field, "usage": res.get("usage")}
-        if not fix.get("ok"):
-            return failed(
-                f"pr_review: fix round {round_i + 1} failed: {fix.get('summary', '')}",
-                from_result(fix),
-                review=review_field,
-                usage=res.get("usage"),
-            )
-        pushed_sha = fix["sha"]
-        previous = verdict["findings"]
-    # unreachable (max_rounds >= 0 guarantees a return above)
-    return {"ok": False, "summary": "pr_review: unexpected flow"}
+    pending = _take_pending_fix(ctx, max_rounds, review_only)
+    state = _LoopState()
+    if pending is not None:
+        resumed, early = _resume_pending_fix(pending, ctx, step, emit, dev_provider, repo, pr_number)
+        if resumed is not None:
+            state = resumed
+            if early is not None:
+                return early
+    return _review_loop(
+        ctx, step, emit, dev_provider, reviewer_provider, repo, pr_number, max_rounds, review_only, state
+    )

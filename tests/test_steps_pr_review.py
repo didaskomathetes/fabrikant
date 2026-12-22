@@ -1631,3 +1631,129 @@ def test_without_comment_only_the_verdict_is_the_review_event(monkeypatch, tmp_p
 def test_boolean_step_flags_are_validated(step, valid):
     errors = specs._validate_step_common(step, "loop x step 0")
     assert (not errors) is valid
+
+
+# ---------------------------------------------------------------- pending fix across a human gate (issue #593)
+def _pending_json(findings=None, head=PUSHED_SHA, round_i=0, usage=None):
+    findings = findings if findings is not None else [{"severity": "high", "text": "persisted bug in b.py"}]
+    return json.dumps(
+        {
+            "findings": findings,
+            "head": head,
+            "round": round_i,
+            "review": {
+                "verdict": "changes_requested",
+                "model": "m2",
+                "findings": findings,
+                "acceptance": [],
+                "summary": "fix it",
+                "pr": 7,
+                "round": round_i + 1,
+            },
+            "usage": {"total_tokens": 7} if usage is None else usage,
+        }
+    )
+
+
+def test_pending_fix_ctx_is_reserved():
+    from fabrikant.spec_expand import RESERVED_VARS
+
+    assert pr_review.PENDING_FIX_CTX in RESERVED_VARS
+
+
+def test_successful_fix_push_drops_stale_approved_head(monkeypatch, tmp_path):
+    """The gate approved the pre-fix head; after the fix push that binding is stale and must go."""
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    ctx = {
+        **_ctx(tmp_path),
+        pr_review.APPROVED_HEAD_CTX: "old-head",
+        pr_review.APPROVED_HEAD_NUMBER_CTX: "7",
+    }
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert pr_review.APPROVED_HEAD_CTX not in ctx
+    assert pr_review.APPROVED_HEAD_NUMBER_CTX not in ctx
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
+
+
+def test_gated_fix_round_persists_pending_fix(monkeypatch, tmp_path):
+    """A no-change fix round persists findings/head/round/review/usage for the resume."""
+    message = "I made no changes. Both findings need a human decision (ADR amendment)."
+    _patch(monkeypatch, [CHANGES], git_status="", fix_output=message)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True and res["needs_approval"] is True
+    pending = json.loads(ctx[pr_review.PENDING_FIX_CTX])
+    assert pending["findings"] == [{"severity": "high", "text": "bug in a.py"}]
+    assert pending["head"] == PUSHED_SHA
+    assert pending["round"] == 0
+    assert pending["review"]["verdict"] == "changes_requested"
+    assert pending["usage"] == {"total_tokens": 1}
+
+
+def test_resume_pending_fix_skips_review_and_uses_persisted_findings(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [APPROVED])
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json()}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True and "approved (round 2)" in res["summary"]
+    assert calls["fixes"] == 1 and calls["llm_reviews"] == 1 and len(calls["reviews"]) == 1
+    assert calls["diffs"] == 2  # fix round diff + post-fix review diff
+    assert pr_review.PENDING_FIX_CTX not in ctx
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
+    fix_prompt, review_prompt = calls["prompts"]
+    assert "You are the developer" in fix_prompt and "persisted bug in b.py" in fix_prompt
+    # Convergence (ADR 0039): the post-fix review verifies the persisted findings.
+    assert "The previous review round requested these changes" in review_prompt
+    assert "persisted bug in b.py" in review_prompt
+
+
+def test_resumed_pending_fix_regates_with_persisted_state(monkeypatch, tmp_path):
+    _patch(monkeypatch, [APPROVED], git_status="", fix_output="still blocked")
+    raw = _pending_json()
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: raw}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True and res["needs_approval"] is True
+    assert "still blocked" in res["approval"]["why"]
+    assert res["review"] == json.loads(raw)["review"]
+    assert res["usage"] == {"total_tokens": 7}
+    assert json.loads(ctx[pr_review.PENDING_FIX_CTX]) == json.loads(raw)
+
+
+def test_pending_fix_head_mismatch_falls_back_to_review(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [APPROVED])
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json(head="old-head")}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True and "approved (round 1)" in res["summary"]
+    assert calls["llm_reviews"] == 1 and calls["fixes"] == 0 and calls["diffs"] == 1
+    assert pr_review.PENDING_FIX_CTX not in ctx
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[]",
+        json.dumps({"findings": "nope", "head": PUSHED_SHA, "round": 0, "review": {}, "usage": None}),
+        json.dumps({"findings": [{"severity": "high"}], "head": "", "round": 0, "review": {}, "usage": None}),
+        json.dumps({"findings": [{"severity": "high"}], "head": PUSHED_SHA, "round": -1, "review": {}, "usage": None}),
+        json.dumps({"findings": [{"severity": "high"}], "head": PUSHED_SHA, "round": 2, "review": {}, "usage": None}),
+        json.dumps({"findings": [{"severity": "high"}], "head": PUSHED_SHA, "round": 0, "review": [], "usage": None}),
+        json.dumps({"findings": [{"severity": "high"}], "head": PUSHED_SHA, "round": 0, "review": {}, "usage": "nope"}),
+    ],
+)
+def test_malformed_or_out_of_range_pending_fix_is_ignored_and_popped(monkeypatch, tmp_path, raw):
+    calls = _patch(monkeypatch, [APPROVED])
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: raw}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True and "approved (round 1)" in res["summary"]
+    assert calls["llm_reviews"] == 1 and calls["fixes"] == 0
+    assert pr_review.PENDING_FIX_CTX not in ctx
+
+
+def test_pending_fix_ignored_in_review_only(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [APPROVED])
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json()}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["llm_reviews"] == 1 and calls["fixes"] == 0
+    assert pr_review.PENDING_FIX_CTX not in ctx

@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
+  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
+  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
