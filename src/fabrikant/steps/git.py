@@ -278,7 +278,7 @@ def _decided_push(decided: DecisionRequest) -> dict:
     return failed(msg, FailureKind.ENVIRONMENT, output="")
 
 
-def _step_git(ctx: dict, step: dict) -> dict:
+def _step_git(ctx: dict, step: dict) -> dict:  # noqa: C901 - pre-existing (#904)
     base = Path(ctx["workdir"])
     decided = ctx.get(DECISION_CTX)
     if step.get("push") and isinstance(decided, DecisionRequest):

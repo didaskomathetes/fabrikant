@@ -20,7 +20,9 @@ one run with `uv run pytest --timeout=60`.
 bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), generated docs up to date
 ```
 
-`scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. The spec
+`scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. Ruff checks
+the rule families E, W, F, I, B, UP, SIM and C90 (mccabe cyclomatic complexity, threshold 20 configured in
+`pyproject.toml`; pre-existing findings carry function-scoped `noqa: C901` comments). The spec
 reference is regenerated with `python scripts/generate-spec-reference.py` (check mode: `--check`).
 
 ### Running the tests on macOS

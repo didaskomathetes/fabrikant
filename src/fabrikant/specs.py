@@ -995,7 +995,7 @@ def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
     return pushpolicy.validate(spec, remote=remote or None)
 
 
-def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
+def _validate_spec(spec: dict, *, check_root: bool = True) -> None:  # noqa: C901 - pre-existing (#904)
     errs = []
     # Structural schema (issue #131): types/enums/required fields from
     # src/fabrikant/fabrikant-spec.schema.json; semantic checks follow below.
