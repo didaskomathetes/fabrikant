@@ -215,6 +215,59 @@ def test_the_configmap_name_separates_installations_that_slug_alike(needs_helm):
 CHAT = ["--set", "chat.enabled=true", "--set", "chat.mcpUrl=http://fab-chat-mcp.srv.svc:8766"]
 
 
+def test_https_only_removes_port_80_from_policies_config_and_check(needs_helm):
+    """``egressProxy.httpsOnly`` / ``chat.httpsOnly`` drop TCP 80 from the proxy NetworkPolicies, pass the
+    flag to the init container and make the helm test pod assert port 80 is refused; the default is unchanged."""
+    default = _by_name(_render(*CHAT), "NetworkPolicy")
+    for name in ("steps-fabrikant-steps-proxy", "steps-fabrikant-steps-chat-proxy"):
+        internet = default[name]["spec"]["egress"][1]["ports"]
+        assert {"protocol": "TCP", "port": 80} in internet and {"protocol": "TCP", "port": 443} in internet
+
+    agent = _by_name(_render("--set", "egressProxy.httpsOnly=true"), "NetworkPolicy")
+    agent_ports = agent["steps-fabrikant-steps-proxy"]["spec"]["egress"][1]["ports"]
+    assert {"protocol": "TCP", "port": 80} not in agent_ports
+    assert {"protocol": "TCP", "port": 443} in agent_ports
+    # The chat proxy keeps its own default (chat.httpsOnly is separate).
+    chat_ports = _by_name(_render(*CHAT, "--set", "egressProxy.httpsOnly=true"), "NetworkPolicy")[
+        "steps-fabrikant-steps-chat-proxy"
+    ]["spec"]["egress"][1]["ports"]
+    assert {"protocol": "TCP", "port": 80} in chat_ports
+
+    chat_only = _by_name(_render(*CHAT, "--set", "chat.httpsOnly=true"), "NetworkPolicy")
+    chat_only_ports = chat_only["steps-fabrikant-steps-chat-proxy"]["spec"]["egress"][1]["ports"]
+    assert {"protocol": "TCP", "port": 80} not in chat_only_ports
+    assert {"protocol": "TCP", "port": 80} in chat_only["steps-fabrikant-steps-proxy"]["spec"]["egress"][1]["ports"]
+
+    def init_env(args, deployment):
+        spec = _by_name(_render(*args), "Deployment")[deployment]["spec"]["template"]["spec"]
+        return {e["name"]: e.get("value") for e in spec["initContainers"][0]["env"]}
+
+    agent_name = "steps-fabrikant-steps-egress-proxy"
+    chat_name = "steps-fabrikant-steps-chat-egress-proxy"
+    assert init_env((), agent_name)["FABRIKANT_EGRESS_HTTPS_ONLY"] == "false"
+    assert init_env(("--set", "egressProxy.httpsOnly=true"), agent_name)["FABRIKANT_EGRESS_HTTPS_ONLY"] == "true"
+    assert init_env(CHAT, chat_name)["FABRIKANT_EGRESS_HTTPS_ONLY"] == "false"
+    assert init_env((*CHAT, "--set", "chat.httpsOnly=true"), chat_name)["FABRIKANT_EGRESS_HTTPS_ONLY"] == "true"
+
+    def check_env(args, pod):
+        spec = _by_name(_render(*args), "Pod")[pod]["spec"]
+        return {e["name"]: e.get("value") for e in spec["containers"][0]["env"]}
+
+    assert "FABRIKANT_NETCHECK_HTTPS_ONLY" not in check_env((), "steps-fabrikant-steps-netcheck")
+    assert (
+        check_env(("--set", "egressProxy.httpsOnly=true"), "steps-fabrikant-steps-netcheck")[
+            "FABRIKANT_NETCHECK_HTTPS_ONLY"
+        ]
+        == "1"
+    )
+    assert (
+        check_env((*CHAT, "--set", "chat.httpsOnly=true"), "steps-fabrikant-steps-chat-netcheck")[
+            "FABRIKANT_NETCHECK_HTTPS_ONLY"
+        ]
+        == "1"
+    )
+
+
 def test_chat_profile_is_off_by_default(needs_helm):
     names = {o["metadata"]["name"] for o in _render()}
     assert not {n for n in names if "chat" in n}

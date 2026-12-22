@@ -99,6 +99,11 @@ IDLE_TIMEOUT_VAR = "FABRIKANT_EGRESS_IDLE_TIMEOUT"
 # (Docker sandbox) or the steps chart's `egressProxy.idleTimeout` (k8s); see docs/operations.md.
 DEFAULT_IDLE_TIMEOUT = 600
 IDLE_TIMEOUT_LIMIT = 86400  # one day; longer would keep dead connections holding MaxClients slots
+# HTTPS-only egress: drop plain HTTP (port 80) from both the proxy's `ConnectPort` lines and its NetworkPolicy.
+# Operators set it via the env var (Docker sandbox) or the steps chart's `egressProxy.httpsOnly`/`chat.httpsOnly`.
+HTTPS_ONLY_VAR = "FABRIKANT_EGRESS_HTTPS_ONLY"
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 CHAT_PROXY_CONTAINER = "fabrikant-chat-egress-proxy"
 CHAT_SANDBOX_NET = "fabrikant-chat-sandbox"  # internal: chat CLI containers only
 CHAT_SANDBOX_SUBNET = "172.29.0.0/16"  # NOSONAR # documented private chat bridge default
@@ -237,6 +242,7 @@ class EgressConfig:
     sandbox_subnet: str = SANDBOX_SUBNET
     max_clients: int = DEFAULT_MAX_CLIENTS
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT
+    https_only: bool = False
     conf_dir: Path = field(default_factory=lambda: config.STATE_DIR / "egress")
     profile: ProxyProfile = AGENT_PROFILE
 
@@ -261,6 +267,7 @@ class EgressConfig:
             sandbox_subnet=_validated_subnet(profile.sandbox_subnet_var, sandbox_subnet),
             max_clients=max_clients_from_env(env),
             idle_timeout=idle_timeout_from_env(env),
+            https_only=https_only_from_env(env),
             conf_dir=config.STATE_DIR / profile.conf_subdir,
             profile=profile,
         )
@@ -344,6 +351,20 @@ def idle_timeout_from_env(env: Mapping[str, str] | None = None) -> int:
     """The configured tinyproxy ``Timeout`` (idle seconds per proxied connection): ``IDLE_TIMEOUT_VAR``
     or :data:`DEFAULT_IDLE_TIMEOUT`. Shared by `from_env` and the Kubernetes init container."""
     return _bounded_int_setting(env, IDLE_TIMEOUT_VAR, DEFAULT_IDLE_TIMEOUT, IDLE_TIMEOUT_LIMIT)
+
+
+def https_only_from_env(env: Mapping[str, str] | None = None) -> bool:
+    """Whether plain HTTP (port 80) is disabled: ``HTTPS_ONLY_VAR`` or ``False``. Shared by `from_env` and
+    the Kubernetes init container; empty/whitespace means ``False``, an unrecognized value raises ``RuntimeError``."""
+    env = os.environ if env is None else env
+    raw = env.get(HTTPS_ONLY_VAR, "").strip().lower()
+    if not raw:
+        return False
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    raise RuntimeError(t("egress.setting_must_be_a_boolean", var=HTTPS_ONLY_VAR, raw=raw))
 
 
 def normalize_domain(raw: str) -> str:
@@ -501,7 +522,7 @@ def render_proxy_config(
     ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there).
     ``MaxClients`` comes from ``cfg.max_clients`` (``MAX_CLIENTS_VAR`` / the steps chart's
     ``egressProxy.maxClients``), ``Timeout`` from ``cfg.idle_timeout`` (``IDLE_TIMEOUT_VAR`` /
-    ``egressProxy.idleTimeout``)."""
+    ``egressProxy.idleTimeout``). With ``cfg.https_only`` only ``ConnectPort 443`` is emitted (no plain HTTP)."""
     subnets = cfg.client_subnets if client_subnets is None else client_subnets
     lines = [
         f"Port {PROXY_PORT_IN_CONTAINER}",
@@ -510,7 +531,7 @@ def render_proxy_config(
         *([f'LogFile "{log_file}"'] if log_file else []),
         f"MaxClients {cfg.max_clients}",
         "ConnectPort 443",
-        "ConnectPort 80",
+        *([] if cfg.https_only else ["ConnectPort 80"]),
     ]
     if subnets:
         lines += ["", t("egress.clients_only_the_pinned_bridge"), *(f"Allow {subnet}" for subnet in subnets)]

@@ -38,6 +38,9 @@ spec:
         - name: FABRIKANT_NETCHECK_UNREACHABLE
           value: "$({{ $proxy | upper | replace "-" "_" }}_SERVICE_HOST):{{ .Values.egressProxy.port }}"
         - {name: FABRIKANT_NETCHECK_MCP, value: {{ .Values.chat.mcpUrl | quote }}}
+        {{- if .Values.chat.httpsOnly }}
+        - {name: FABRIKANT_NETCHECK_HTTPS_ONLY, value: "1"}
+        {{- end }}
       securityContext:
         {{- include "steps.containerSecurity" . | nindent 8 }}
       resources:

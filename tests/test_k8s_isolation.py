@@ -214,6 +214,57 @@ def test_proxy_config_reads_the_idle_timeout_env(tmp_path, monkeypatch):
         proxyconfig.main([str(tmp_path / "conf2")])
 
 
+def test_proxy_config_reads_the_https_only_env(tmp_path, monkeypatch):
+    """The init container renders only ``ConnectPort 443`` from ``FABRIKANT_EGRESS_HTTPS_ONLY`` (chart
+    ``egressProxy.httpsOnly`` / ``chat.httpsOnly``); an invalid value fails the pod."""
+    from fabrikant import egress
+    from fabrikant.k8s import proxyconfig
+
+    monkeypatch.setenv("FABRIKANT_EGRESS_ALLOWLIST", "example.org")
+    monkeypatch.setenv(egress.HTTPS_ONLY_VAR, "true")
+    assert proxyconfig.main([str(tmp_path / "conf")]) == 0
+    conf = (tmp_path / "conf" / "tinyproxy.conf").read_text()
+    assert "ConnectPort 443" in conf and "ConnectPort 80" not in conf
+
+    monkeypatch.setenv(egress.HTTPS_ONLY_VAR, "maybe")
+    with pytest.raises(RuntimeError, match=egress.HTTPS_ONLY_VAR):
+        proxyconfig.main([str(tmp_path / "conf2")])
+
+
+def test_netcheck_checks_plain_http_when_https_only(monkeypatch):
+    """With ``FABRIKANT_NETCHECK_HTTPS_ONLY`` the check pod proves port 80 is refused; a 200 fails the check."""
+    calls: list[str] = []
+
+    def status(proxy, target):
+        calls.append(target)
+        return "HTTP/1.1 403 Forbidden" if target.endswith(":80") else "HTTP/1.1 403 Filtered"
+
+    checks = netcheck.run_checks(
+        ("proxy", 8888),
+        None,
+        connects=lambda h, p: "refused",
+        resolves=lambda n: False,
+        proxy_status=status,
+        https_only=True,
+    )
+    assert any(c.name == f"the proxy refuses {netcheck.HTTPS_ONLY_PROBE}" and c.ok for c in checks)
+    leaked = netcheck.run_checks(
+        ("proxy", 8888),
+        None,
+        connects=lambda h, p: "refused",
+        resolves=lambda n: False,
+        proxy_status=lambda p, t: "HTTP/1.1 200 Connection established",
+        https_only=True,
+    )
+    assert not [c for c in leaked if c.name == f"the proxy refuses {netcheck.HTTPS_ONLY_PROBE}"][0].ok
+    # The env flag reaches run_checks from main().
+    seen: list[bool] = []
+    monkeypatch.setenv(netcheck.PROXY_ENV, "proxy:8888")
+    monkeypatch.setenv(netcheck.HTTPS_ONLY_ENV, "1")
+    monkeypatch.setattr(netcheck, "run_checks", lambda p, a, **kw: seen.append(kw.get("https_only", False)) or [])
+    assert netcheck.main([]) == 0 and seen == [True]
+
+
 def test_the_execution_env_cannot_turn_isolation_off(monkeypatch):
     """A step's `env:` names the isolation setting: the client still reads the server's (review finding)."""
     from fabrikant.k8s.runtime import KubernetesRuntime

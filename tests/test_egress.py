@@ -65,6 +65,15 @@ def test_render_proxy_config_idle_timeout_from_cfg():
     assert "Timeout 600" not in custom
 
 
+def test_render_proxy_config_https_only_omits_port_80():
+    """``https_only`` drops plain HTTP: only ``ConnectPort 443`` is rendered; the default keeps both."""
+    default = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",)))
+    assert "ConnectPort 443" in default and "ConnectPort 80" in default
+    secure = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",), https_only=True))
+    assert "ConnectPort 443" in secure
+    assert "ConnectPort 80" not in secure
+
+
 def test_render_filter_file_anchors_patterns():
     text = egress.render_filter_file(egress.EgressConfig(allowlist=("github.com", "example.org")))
     assert "^([a-z0-9-]+\\.)*github\\.com$" in text
@@ -150,6 +159,23 @@ def test_idle_timeout_empty_or_whitespace_means_default(raw):
 def test_idle_timeout_validation_rejects(raw):
     with pytest.raises(RuntimeError, match=egress.IDLE_TIMEOUT_VAR):
         egress.idle_timeout_from_env({egress.IDLE_TIMEOUT_VAR: raw})
+
+
+def test_https_only_from_env_and_from_env(monkeypatch):
+    """``HTTPS_ONLY_VAR`` is parsed as a boolean: empty/false values mean off, true values on, junk raises."""
+    assert egress.https_only_from_env({}) is False
+    assert egress.https_only_from_env({egress.HTTPS_ONLY_VAR: " "}) is False
+    for raw in ("1", "true", "TRUE", "yes", "on"):
+        assert egress.https_only_from_env({egress.HTTPS_ONLY_VAR: raw}) is True
+    for raw in ("0", "false", "no", "off"):
+        assert egress.https_only_from_env({egress.HTTPS_ONLY_VAR: raw}) is False
+    with pytest.raises(RuntimeError, match=egress.HTTPS_ONLY_VAR):
+        egress.https_only_from_env({egress.HTTPS_ONLY_VAR: "maybe"})
+    monkeypatch.setenv(egress.HTTPS_ONLY_VAR, "true")
+    assert egress.EgressConfig.from_env().https_only is True
+    assert egress.EgressConfig.from_env(profile=egress.CHAT_PROFILE).https_only is True
+    monkeypatch.delenv(egress.HTTPS_ONLY_VAR)
+    assert egress.EgressConfig.from_env().https_only is False
 
 
 def test_idle_timeout_bounds_are_inclusive():

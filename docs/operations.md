@@ -111,6 +111,12 @@ connections. When it is exhausted the proxy refuses new connections and the affe
 until its step timeout — a step that times out while idle is the signature. Raise the value (and restart the
 proxy via `helm upgrade` / `fabrikant egress start`) when steps fetch dependencies in parallel.
 
+### HTTPS-only egress
+
+`egressProxy.httpsOnly: true` (Kubernetes; `chat.httpsOnly` for the chat proxy) / `FABRIKANT_EGRESS_HTTPS_ONLY`
+(Docker) disables plain HTTP: the proxy renders only `ConnectPort 443` and the chart's NetworkPolicies allow only
+TCP 443. The default keeps ports 80 and 443.
+
 ### Egress proxy idle timeout
 
 `egressProxy.idleTimeout` (Kubernetes) / `FABRIKANT_EGRESS_IDLE_TIMEOUT` (Docker), default 600, range 1-86400,

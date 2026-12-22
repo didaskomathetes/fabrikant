@@ -30,6 +30,10 @@
           "description": "Idle timeout in seconds per proxied connection (tinyproxy Timeout); proxy connections only, not step timeouts."
         },
         "allowlist": {},
+        "httpsOnly": {
+          "type": "boolean",
+          "description": "Disable plain HTTP (port 80) in the proxy's tinyproxy config and NetworkPolicy; only port 443 remains."
+        },
         "resources": {
           "properties": {
             "requests": {
@@ -107,6 +111,10 @@
         },
         "mcpPort": {},
         "allowlist": {},
+        "httpsOnly": {
+          "type": "boolean",
+          "description": "Disable plain HTTP (port 80) for the chat proxy's tinyproxy config and NetworkPolicy; only port 443 remains."
+        },
         "resources": {
           "properties": {
             "requests": {
