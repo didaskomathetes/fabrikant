@@ -870,6 +870,18 @@ def test_compare_golden_subresolution_baseline_duration_not_flagged():
     assert golden.compare_golden(g, rec, baseline) == []
 
 
+def test_compare_golden_short_step_load_jitter_not_flagged():
+    """Sub-second baselines are not judged by ratio: a 0.34s check taking 0.01s under load is no pass."""
+    g = _golden_with({"status": "pass", "steps": [{"name": "check", "status": "pass", "verdict": ""}]})
+    baseline = {
+        "status": "pass",
+        "steps": [{"name": "check", "status": "pass", "verdict": "", "duration_s": 0.34}],
+    }
+    rec = {"status": "pass", "steps": [{"name": "check", "status": "pass", "verdict": "", "duration_s": 0.01}]}
+    assert golden.VACUOUS_DURATION_MIN_S == 1.0
+    assert golden.compare_golden(g, rec, baseline) == []
+
+
 def test_run_eval_refuses_sandbox_mismatch(projects_dir, runs_dir, monkeypatch):
     _clear_sandbox_env(monkeypatch)
     _write_spec(projects_dir, "p")
