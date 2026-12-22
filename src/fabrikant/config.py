@@ -812,6 +812,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar(
+        "FABRIKANT_NETCHECK_HTTPS_ONLY",
+        _X,
+        "Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_K8S_CHAT_PROXY_URL",
         _X,
         "Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods)",
@@ -942,6 +948,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Idle timeout in seconds per proxied connection of the egress proxies (tinyproxy Timeout, 1-86400)",
         "`600`",
+    ),
+    EnvVar(
+        "FABRIKANT_EGRESS_HTTPS_ONLY",
+        _X,
+        "Truthy: the egress proxies render only `ConnectPort 443` (no CONNECT tunnel to port 80)",
+        "off",
     ),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
