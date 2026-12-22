@@ -32,7 +32,7 @@
         "allowlist": {},
         "httpsOnly": {
           "type": "boolean",
-          "description": "Disable plain HTTP (port 80) in the proxy's tinyproxy config and NetworkPolicy; only port 443 remains."
+          "description": "HTTPS-only egress: tinyproxy renders only ConnectPort 443 (no CONNECT tunnel to port 80) and the proxy NetworkPolicy allows only TCP 443, which also blocks plain HTTP on port 80; DNS and the chat MCP listener are unaffected."
         },
         "resources": {
           "properties": {
@@ -113,7 +113,7 @@
         "allowlist": {},
         "httpsOnly": {
           "type": "boolean",
-          "description": "Disable plain HTTP (port 80) for the chat proxy's tinyproxy config and NetworkPolicy; only port 443 remains."
+          "description": "HTTPS-only egress for the chat proxy: tinyproxy renders only ConnectPort 443 (no CONNECT tunnel to port 80) and its NetworkPolicy allows only TCP 443, which also blocks plain HTTP on port 80."
         },
         "resources": {
           "properties": {

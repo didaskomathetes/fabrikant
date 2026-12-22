@@ -814,7 +814,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_NETCHECK_HTTPS_ONLY",
         _X,
-        "Isolation gate check pod: `1` also proves the proxy refuses plain HTTP on port 80, set in its pod spec",
+        "Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec",
         internal=True,
     ),
     EnvVar(
@@ -952,7 +952,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_EGRESS_HTTPS_ONLY",
         _X,
-        "Truthy: the egress proxies disable plain HTTP (tinyproxy renders only `ConnectPort 443`)",
+        "Truthy: the egress proxies render only `ConnectPort 443` (no CONNECT tunnel to port 80)",
         "off",
     ),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),

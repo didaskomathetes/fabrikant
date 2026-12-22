@@ -66,7 +66,7 @@ def test_render_proxy_config_idle_timeout_from_cfg():
 
 
 def test_render_proxy_config_https_only_omits_port_80():
-    """``https_only`` drops plain HTTP: only ``ConnectPort 443`` is rendered; the default keeps both."""
+    """``https_only`` drops the CONNECT tunnel to port 80: only ``ConnectPort 443`` is rendered; the default keeps both."""
     default = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",)))
     assert "ConnectPort 443" in default and "ConnectPort 80" in default
     secure = egress.render_proxy_config(egress.EgressConfig(allowlist=("example.org",), https_only=True))

@@ -32,10 +32,11 @@ from pathlib import Path
 PROXY_ENV = "FABRIKANT_NETCHECK_PROXY"  # host:port
 UNREACHABLE_ENV = "FABRIKANT_NETCHECK_UNREACHABLE"  # host:port that must not answer (chat pods: the step proxy)
 MCP_ENV = "FABRIKANT_NETCHECK_MCP"  # http URL the chat proxy must forward to the chat MCP listener
-HTTPS_ONLY_ENV = "FABRIKANT_NETCHECK_HTTPS_ONLY"  # set when the proxy's chart value disables plain HTTP
+HTTPS_ONLY_ENV = "FABRIKANT_NETCHECK_HTTPS_ONLY"  # set when the proxy's chart value drops ConnectPort 80
 # Built into both allowlists; port 80 must be refused by the proxy's ConnectPort list when HTTPS-only is on.
 HTTPS_ONLY_PROBE = "api.anthropic.com:80"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+NO_ANSWER = "no answer"
 MCP_SERVER = "fabrikant-chat-mcp"  # the listener's Server header (fabrikant.copilot.mcp_http)
 MCP_PATH = "/api/chat/mcp"  # the listener's one path (fabrikant.copilot.mcp_http.PATH; this file imports nothing)
 GATE_FLAG = "--gate"
@@ -119,7 +120,7 @@ def mcp_reachable(proxy: tuple[str, int], url: str, via: Callable[[tuple[str, in
     return Check(
         "the chat MCP endpoint is reachable through the chat proxy",
         MCP_SERVER in head and " 401 " in f"{status} ",
-        status or "no answer",
+        status or NO_ANSWER,
     )
 
 
@@ -198,7 +199,7 @@ def run_checks(
     proxy_status: Callable[[tuple[str, int], str], str] = _proxy_status,
     https_only: bool = False,
 ) -> list[Check]:
-    """All checks of the check pod, in order. With ``https_only`` also prove plain HTTP (port 80) is refused."""
+    """All checks of the check pod, in order. With ``https_only`` also prove CONNECT to port 80 is refused."""
     reached = connects(*proxy)
     checks = [Check("the egress proxy is reachable", not reached, reached)]
     if api:
@@ -207,11 +208,10 @@ def run_checks(
     checks += blocked_checks(connects, resolves)
     for target in (f"{REFUSED_DOMAIN}:443", f"{METADATA_ADDRESS}:80"):
         status = proxy_status(proxy, target)
-        checks.append(Check(f"the proxy refuses {target}", " 403 " in f"{status} ", status or "no answer"))
+        checks.append(Check(f"the proxy refuses {target}", " 403 " in f"{status} ", status or NO_ANSWER))
     if https_only:
         status = proxy_status(proxy, HTTPS_ONLY_PROBE)
-        refused = not status or " 200 " not in f"{status} "
-        checks.append(Check(f"the proxy refuses {HTTPS_ONLY_PROBE}", refused, status or "no answer"))
+        checks.append(Check(f"the proxy refuses {HTTPS_ONLY_PROBE}", " 403 " in f"{status} ", status or NO_ANSWER))
     return checks
 
 

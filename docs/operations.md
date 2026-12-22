@@ -114,8 +114,11 @@ proxy via `helm upgrade` / `fabrikant egress start`) when steps fetch dependenci
 ### HTTPS-only egress
 
 `egressProxy.httpsOnly: true` (Kubernetes; `chat.httpsOnly` for the chat proxy) / `FABRIKANT_EGRESS_HTTPS_ONLY`
-(Docker) disables plain HTTP: the proxy renders only `ConnectPort 443` and the chart's NetworkPolicies allow only
-TCP 443. The default keeps ports 80 and 443.
+(Docker) drops `ConnectPort 80`: the proxy renders only `ConnectPort 443` and accepts no CONNECT tunnel to port 80.
+On Kubernetes the chart's NetworkPolicies also allow only TCP 443, which blocks plain absolute-form HTTP to port 80
+as well. On Docker there is no NetworkPolicy, and tinyproxy's `ConnectPort` governs the CONNECT method only, so a
+plain `GET http://allowed-host/` still leaves the proxy on port 80. The default keeps ports 80 and 443. DNS and the
+chat MCP listener are unaffected.
 
 ### Egress proxy idle timeout
 

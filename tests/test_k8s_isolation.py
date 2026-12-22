@@ -231,8 +231,9 @@ def test_proxy_config_reads_the_https_only_env(tmp_path, monkeypatch):
         proxyconfig.main([str(tmp_path / "conf2")])
 
 
-def test_netcheck_checks_plain_http_when_https_only(monkeypatch):
-    """With ``FABRIKANT_NETCHECK_HTTPS_ONLY`` the check pod proves port 80 is refused; a 200 fails the check."""
+def test_netcheck_checks_connect_to_port_80_when_https_only(monkeypatch):
+    """With ``FABRIKANT_NETCHECK_HTTPS_ONLY`` the check pod proves CONNECT to port 80 is refused: only an explicit
+    403 passes; a 200 or no answer (timeout) fails the check."""
     calls: list[str] = []
 
     def status(proxy, target):
@@ -257,6 +258,16 @@ def test_netcheck_checks_plain_http_when_https_only(monkeypatch):
         https_only=True,
     )
     assert not [c for c in leaked if c.name == f"the proxy refuses {netcheck.HTTPS_ONLY_PROBE}"][0].ok
+    silent = netcheck.run_checks(
+        ("proxy", 8888),
+        None,
+        connects=lambda h, p: "refused",
+        resolves=lambda n: False,
+        proxy_status=lambda p, t: "",
+        https_only=True,
+    )
+    probe = [c for c in silent if c.name == f"the proxy refuses {netcheck.HTTPS_ONLY_PROBE}"][0]
+    assert not probe.ok and probe.detail == netcheck.NO_ANSWER
     # The env flag reaches run_checks from main().
     seen: list[bool] = []
     monkeypatch.setenv(netcheck.PROXY_ENV, "proxy:8888")

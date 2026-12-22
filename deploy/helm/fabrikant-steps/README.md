@@ -45,9 +45,10 @@ exhausted the proxy refuses new connections and such steps stall without output 
 the value when steps fetch dependencies in parallel; like the allowlist it is hashed into the pod annotation, so
 `helm upgrade` restarts the proxy with the new cap.
 
-**HTTPS-only egress.** `egressProxy.httpsOnly: true` (and `chat.httpsOnly: true` for the chat proxy) disables plain
-HTTP: the proxy renders only `ConnectPort 443` and its NetworkPolicy allows only TCP 443 (the default keeps 80 and
-443). `helm test` then also asserts that port 80 is refused. DNS and the chat MCP listener are unaffected.
+**HTTPS-only egress.** `egressProxy.httpsOnly: true` (and `chat.httpsOnly: true` for the chat proxy) drops
+`ConnectPort 80`: the proxy renders only `ConnectPort 443` (no CONNECT tunnel to port 80) and its NetworkPolicy
+allows only TCP 443, which also blocks plain HTTP on port 80 (the default keeps 80 and 443). `helm test` then also
+asserts that CONNECT to port 80 is refused. DNS and the chat MCP listener are unaffected.
 
 **Idle timeout.** `egressProxy.idleTimeout` (default 600 s, tinyproxy `Timeout`, 1-86400) closes proxied
 connections that stay idle that long; both proxies use it. It does not touch step timeouts. See the

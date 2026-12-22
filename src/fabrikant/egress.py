@@ -99,8 +99,9 @@ IDLE_TIMEOUT_VAR = "FABRIKANT_EGRESS_IDLE_TIMEOUT"
 # (Docker sandbox) or the steps chart's `egressProxy.idleTimeout` (k8s); see docs/operations.md.
 DEFAULT_IDLE_TIMEOUT = 600
 IDLE_TIMEOUT_LIMIT = 86400  # one day; longer would keep dead connections holding MaxClients slots
-# HTTPS-only egress: drop plain HTTP (port 80) from both the proxy's `ConnectPort` lines and its NetworkPolicy.
-# Operators set it via the env var (Docker sandbox) or the steps chart's `egressProxy.httpsOnly`/`chat.httpsOnly`.
+# HTTPS-only egress: drop `ConnectPort 80` (no CONNECT tunnel to port 80); on Kubernetes the chart's NetworkPolicy
+# also drops TCP 80, the real block for absolute-form plain HTTP. Operators set it via the env var (Docker sandbox)
+# or the steps chart's `egressProxy.httpsOnly`/`chat.httpsOnly`.
 HTTPS_ONLY_VAR = "FABRIKANT_EGRESS_HTTPS_ONLY"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -354,8 +355,9 @@ def idle_timeout_from_env(env: Mapping[str, str] | None = None) -> int:
 
 
 def https_only_from_env(env: Mapping[str, str] | None = None) -> bool:
-    """Whether plain HTTP (port 80) is disabled: ``HTTPS_ONLY_VAR`` or ``False``. Shared by `from_env` and
-    the Kubernetes init container; empty/whitespace means ``False``, an unrecognized value raises ``RuntimeError``."""
+    """Whether CONNECT to port 80 is disabled (only ``ConnectPort 443``): ``HTTPS_ONLY_VAR`` or ``False``. Shared
+    by `from_env` and the Kubernetes init container; empty/whitespace means ``False``, an unrecognized value raises
+    ``RuntimeError``."""
     env = os.environ if env is None else env
     raw = env.get(HTTPS_ONLY_VAR, "").strip().lower()
     if not raw:
@@ -522,7 +524,8 @@ def render_proxy_config(
     ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there).
     ``MaxClients`` comes from ``cfg.max_clients`` (``MAX_CLIENTS_VAR`` / the steps chart's
     ``egressProxy.maxClients``), ``Timeout`` from ``cfg.idle_timeout`` (``IDLE_TIMEOUT_VAR`` /
-    ``egressProxy.idleTimeout``). With ``cfg.https_only`` only ``ConnectPort 443`` is emitted (no plain HTTP)."""
+    ``egressProxy.idleTimeout``). With ``cfg.https_only`` only ``ConnectPort 443`` is emitted (no CONNECT tunnel to
+    port 80; tinyproxy itself still forwards absolute-form plain HTTP)."""
     subnets = cfg.client_subnets if client_subnets is None else client_subnets
     lines = [
         f"Port {PROXY_PORT_IN_CONTAINER}",

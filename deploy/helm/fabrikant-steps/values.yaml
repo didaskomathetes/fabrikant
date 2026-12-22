@@ -39,9 +39,9 @@ egressProxy:
   # 1-86400). Proxy connections only, not step timeouts or agent session limits; the chat proxy uses the same
   # value. Lower it only if `fabrikant_egress_idle_timeouts_total` stays 0 while connections pile up.
   idleTimeout: 600
-  # HTTPS-only egress: disable plain HTTP (port 80). Both the proxy's tinyproxy config (only `ConnectPort 443`)
-  # and its NetworkPolicy then allow only 443; DNS and the chat MCP listener are unaffected. The chat proxy has
-  # its own `chat.httpsOnly`.
+  # HTTPS-only egress: no CONNECT tunnel to port 80 (tinyproxy renders only `ConnectPort 443`) and the proxy's
+  # NetworkPolicy allows only TCP 443, which also blocks plain HTTP on port 80. DNS and the chat MCP listener are
+  # unaffected. The chat proxy has its own `chat.httpsOnly`.
   httpsOnly: false
   # Private-network hosts the proxy may reach on exactly the listed ports (additive NetworkPolicy for the proxy
   # pods only, never for execution or sandbox pods), e.g. an LLM server in your LAN whose DNS name is public:
@@ -95,7 +95,8 @@ chat:
   mcpPort: 8766
   # Domains in addition to the chat CLIs' API hosts (e.g. your Copilot plan's host).
   allowlist: []
-  # HTTPS-only egress for the chat proxy: disable plain HTTP (port 80) in its tinyproxy config and NetworkPolicy.
+  # HTTPS-only egress for the chat proxy: no CONNECT tunnel to port 80 (only `ConnectPort 443`) and its
+  # NetworkPolicy allows only TCP 443, which also blocks plain HTTP on port 80.
   httpsOnly: false
   # Requests and limits of the chat proxy pod.
   resources:
