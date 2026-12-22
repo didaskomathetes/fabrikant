@@ -623,3 +623,16 @@ def test_trigger_variables_match_what_the_triggers_pass():
 def test_load_warnings_name_an_untriggered_push_template(tmp_path):
     spec = {"name": "p", "loops": {"l": _pushing("fab/{ticket}", {"type": "cron", "cron": "0 * * * *"})}}
     assert any("ticket" in w for w in specs.identity_warnings(spec))
+
+
+def test_produces_changes_is_true_for_pushing_and_agent_loops_only():
+    assert pushtarget.produces_changes(_loop({"name": "ship", "type": "git", "push": True}))
+    assert pushtarget.produces_changes(_loop({"name": "r", "type": "pr_review", "max_rounds": 2}))
+    assert not pushtarget.produces_changes(_loop({"name": "r", "type": "pr_review", "max_rounds": 0}))
+    # An agent step needs a push target: a git branch or an on_pr head.
+    assert not pushtarget.produces_changes(_loop({"name": "reply", "type": "agent"}))
+    assert not pushtarget.produces_changes(_loop({"name": "scan", "type": "shell", "cmd": "true"}))
+    assert pushtarget.produces_changes(
+        _loop({"name": "prep", "type": "git", "branch": "fab/{issue_number}"}, {"name": "reply", "type": "agent"})
+    )
+    assert pushtarget.produces_changes(_loop({"name": "a", "type": "agent"}, triggers=[{"type": "on_pr"}]))

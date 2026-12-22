@@ -2,7 +2,9 @@
 
 **Status:** Accepted (2026-12-13: hybrid run-artifact store, `directory` + `database` in 0.3.0; `codehost` in 0.4.0
 (#495), `s3` later (#492)); proposed 2026-12-10; revised 2026-12-11: renumbered from 0081; revised 2026-12-13:
-reduced scope for 0.3.0 — hybrid store with the `directory` and `database` adapters, no WIP ref on the code host
+reduced scope for 0.3.0 — hybrid store with the `directory` and `database` adapters, no WIP ref on the code host;
+amended 2026-12-21: agent-push loops with a push target take part, and PR-branch loops key recovery on their PR head
+branch and rebase onto it
 **Affects:** ADR 0028 (worktree per run), ADR 0035 (failure classes), ADR 0036 (run retry), ADR 0072 (configuration
 registry), ADR 0075 (k8s execution, the run-artifacts port of #141), ADR 0078 (the push policy's protected paths).
 
@@ -18,9 +20,12 @@ commit recovered from a failure bundle only by hand.
 
 ### Scope
 
-Only loops with a pushing step take part: a read-only loop (review, scan) has no work of its own to lose and neither
-writes nor recovers checkpoints. A checkpoint is stored only when the run has changes of its own (commits origin
-lacks, or uncommitted changes). Replays and golden evals never recover (pinned inputs).
+Only loops that can produce changes take part: a loop with a pushing step, or an `agent` step in a loop with a push
+target (a `git` branch or an `on_pr` head — the agent pushes inside the step via the sandbox/host git credentials, so
+only such a loop has work it could push; an agent-only loop without a target stays read-only). A read-only loop
+(review, scan, an agent-only cron/manual loop) has no push target and neither writes nor recovers checkpoints. A
+checkpoint is stored only when the run has changes of its own (commits origin lacks, or uncommitted changes).
+Replays and golden evals never recover (pinned inputs).
 
 ### The checkpoint
 
@@ -57,21 +62,26 @@ server pod's volume (launcher `inprocess`) and refuses a launcher that starts ru
 
 ### Recovery, at run start — not a template step
 
-A fresh run (not a resume) for the same project/loop/issue:
+A fresh run (not a resume) for the same project/loop/target: an issue number, or a pull request head branch for
+loops whose work is on a PR branch (`pr_head_ref` from an `on_pr` trigger and `pr_head_branch` name the same target;
+a PR-branch loop prefers the branch over an issue number when both are present):
 
-1. **Locate** the newest failed run of the issue whose record names a checkpoint; a `running` record only when its
-   liveness lease is gone. The search stops at a newer `pass`/`rejected` run of the issue (every older checkpoint is
-   stale). The start variables are on the record from the start, so a killed run carries its issue number.
+1. **Locate** the newest failed run of the target whose record names a checkpoint; a `running` record only when its
+   liveness lease is gone. The search stops at a newer `pass`/`rejected` run of the target (every older checkpoint is
+   stale). The start variables are on the record from the start, so a killed run carries its issue number or PR head
+   branch.
 2. **Fetch + verify** the recorded sha from the recorded store; the checkpoint and the current base share history
    (else discard; already contained → discard).
 3. **Protected paths**: a `block` or `decide` path of the project's push policy (ADR 0078) in the net change or in
    any commit of the history discards the checkpoint — recovery has no decision to wait for.
 4. **Secret scan** (as above) → discard on a finding.
 5. **Rebase** onto the current base (conflict → discard) and hand the result to the run (`ctx["checkpoint"]`,
-   `checkpoint_source`, `checkpoint_onto` — engine-only, never from start or record variables). The first git step
-   that starts a work branch consumes them (rebasing onto a loop `base` if set; a diverged remote work branch wins)
-   and turns the snapshot commit back into uncommitted changes (`reset --mixed`): no fixed-date "run checkpoint"
-   commit reaches a pull request; the commit step commits the changes as usual.
+   `checkpoint_source`, `checkpoint_onto` — engine-only, never from start or record variables). For a PR-branch
+   target the base is `origin/<pr head branch>`, so the recovered work descends from the remote branch and stays
+   fast-forward pushable (a remote branch that is already an ancestor of the checkpoint's tip is left in place). The
+   first git step that starts a work branch consumes the variables (rebasing onto a loop `base` if set; a diverged
+   remote work branch wins) and turns the snapshot commit back into uncommitted changes (`reset --mixed`): no
+   fixed-date "run checkpoint" commit reaches a pull request; the commit step commits the changes as usual.
 
 A discarded checkpoint is a warning in the run log with its reason; the run starts from scratch. Recovery never
 fails a run.

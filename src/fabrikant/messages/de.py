@@ -336,6 +336,7 @@ MESSAGES: dict[str, str] = {
     "egress.outside_1_65535_currently": "{v1} außerhalb 1-65535 (aktuell: {port})",
     "egress.setting_must_be_a_number": "{var} muss eine Zahl sein (aktuell: {raw!r})",
     "egress.setting_outside_range": "{var} außerhalb 1-{limit} (aktuell: {value})",
+    "egress.setting_must_be_a_boolean": "{var} muss true oder false sein (aktuell: {raw!r})",
     "egress.and_must_not_overlap": "{v1} und {v2} dürfen sich nicht überlappen",
     "egress.is_not_a_valid_cidr": "{var} ist kein gültiges CIDR-Subnetz ({value!r}): {e}",
     "egress.is_not_a_file": "{v1}={file!r} ist keine Datei",
