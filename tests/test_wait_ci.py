@@ -354,31 +354,15 @@ def test_shim_help_runs_the_packaged_script():
     assert "wait-ci.py" in p.stdout
 
 
-# ── conflict, missing checks, and re-trigger (issue #910) ──
-
-NEW_HEAD = "b" * 40
-OLD_DATE = "2000-01-01T00:00:00Z"
+# ── conflict and missing checks (issue #910) ──
 
 
 class RouteGh:
-    """Routes `gh` calls by endpoint for conflict, commit, retrigger and check-run scenarios."""
+    """Routes `gh` calls by endpoint for conflict and check-run scenarios."""
 
-    def __init__(
-        self,
-        *,
-        pr: dict | None = None,
-        check_runs: dict[str, list[dict]] | None = None,
-        commits: dict[str, dict] | None = None,
-        pull: dict | None = None,
-        created: dict | None = None,
-        new_head: str = NEW_HEAD,
-    ):
+    def __init__(self, *, pr: dict | None = None, check_runs: dict[str, list[dict]] | None = None):
         self.pr = pr if pr is not None else {"headRefOid": HEAD, "baseRefName": "main"}
         self.check_runs = check_runs or {}
-        self.commits = commits or {}
-        self.pull = pull
-        self.created = created if created is not None else {"sha": new_head}
-        self.new_head = new_head
         self.calls: list[tuple[str, ...]] = []
         self.page = 0
 
@@ -388,13 +372,6 @@ class RouteGh:
             return self.pr
         if args[0] != "api":
             raise AssertionError(f"unexpected gh call: {args}")
-        if args[1] == "--method":
-            method, endpoint = args[2], args[3]
-            if method == "POST" and endpoint.endswith("/git/commits"):
-                return self.created
-            if method == "PATCH" and "/git/refs/heads/" in endpoint:
-                return {"object": {"sha": args[-1].split("=", 1)[1]}}
-            raise AssertionError(f"unexpected gh call: {args}")
         endpoint = args[1]
         if "/check-runs?" in endpoint:
             sha = endpoint.split("/commits/", 1)[1].split("/", 1)[0]
@@ -402,16 +379,15 @@ class RouteGh:
             payload = pages[min(self.page, len(pages) - 1)]
             self.page += 1
             return payload
-        if endpoint.endswith(f"/commits/{HEAD}") or endpoint.endswith(f"/commits/{NEW_HEAD}"):
-            sha = endpoint.rsplit("/", 1)[1]
-            return self.commits.get(sha, {})
-        if endpoint.endswith(f"/pulls/{PR}"):
-            return self.pull or {}
         raise AssertionError(f"unexpected gh call: {args}")
 
 
 def _runs(*runs: dict) -> list[dict]:
     return [{"total_count": len(runs), "check_runs": list(runs)}]
+
+
+def _mergeable_pr() -> dict:
+    return {"headRefOid": HEAD, "baseRefName": "main", "mergeable": "MERGEABLE"}
 
 
 @pytest.mark.parametrize("mergeable", ["CONFLICTING", False])
@@ -426,139 +402,55 @@ def test_conflicting_pr_fails_at_once_without_waiting_for_checks(mod, mergeable)
     assert not any("/check-runs?" in call[1] for call in gh.calls if len(call) > 1)
 
 
-def test_fetch_pr_state_parses_mergeable_branch_and_commit_timestamp(mod):
-    def gh(*_args):
-        return {
-            "mergeable": False,
-            "headRefName": "feature/x",
-            "commits": [{"committedDate": "2026-01-02T03:04:05Z"}],
-        }
+def test_fetch_pr_state_reads_mergeability(mod):
+    calls: list[tuple[str, ...]] = []
+
+    def gh(*args):
+        calls.append(args)
+        return {"mergeable": False}
 
     state = mod.fetch_pr_state(REPO, PR, gh=gh)
     assert state.mergeable == mod.CONFLICTING
-    assert state.head_ref == "feature/x"
-    assert state.head_committed_at is not None
+    assert calls == [("pr", "view", str(PR), "--repo", REPO, "--json", "mergeable")]
     assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {"mergeable": True}).mergeable == "MERGEABLE"
-    assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {"commits": [{"authoredDate": OLD_DATE}]}).head_committed_at
+    assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {"mergeable": "CONFLICTING"}).mergeable == "CONFLICTING"
+    assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {}).mergeable == ""
     with pytest.raises(mod.GhError, match="unexpected payload"):
         mod.fetch_pr_state(REPO, PR, gh=lambda *a: [])
 
 
-def test_parse_timestamp_handles_naive_invalid_and_non_string(mod):
-    assert mod._parse_timestamp("2026-01-01T00:00:00") is not None
-    assert mod._parse_timestamp("not a date") is None
-    assert mod._parse_timestamp(123) is None
+def test_missing_check_after_grace_fails_by_name_with_fake_clock(mod):
+    now = [1000.0]
+    sleeps: list[float] = []
 
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
 
-@pytest.mark.parametrize(
-    ("payload", "date"),
-    [
-        ({"commit": {"committer": {"date": OLD_DATE}, "tree": {"sha": "t"}}}, OLD_DATE),
-        ({"commit": {"committer": {}, "author": {"date": OLD_DATE}}}, OLD_DATE),
-        ({"commit": {"committer": {"date": "bad"}}, "pushed_at": OLD_DATE}, OLD_DATE),
-    ],
-)
-def test_fetch_head_commit_reads_timestamp_and_tree(mod, payload, date):
-    commit = mod.fetch_head_commit(REPO, HEAD, gh=lambda *a: payload)
-    assert commit.pushed_at == mod._parse_timestamp(date)
-    assert commit.tree_sha == ("t" if "tree" in payload.get("commit", {}) else "")
-
-
-def test_fetch_head_commit_tolerates_errors_and_bad_payloads(mod):
-    def fail(*args):
-        raise mod.GhError("boom")
-
-    assert mod.fetch_head_commit(REPO, HEAD, gh=fail) == mod.HeadCommit()
-    assert mod.fetch_head_commit(REPO, HEAD, gh=lambda *a: []) == mod.HeadCommit()
-
-
-def test_resolve_head_branch_falls_back_to_the_pulls_api(mod):
-    gh = RouteGh(pull={"head": {"ref": "feature/x"}})
-    assert mod.resolve_head_branch(REPO, PR, gh=gh) == "feature/x"
-    assert mod.resolve_head_branch(REPO, PR, gh=lambda *a: []) == ""
-    assert mod.resolve_head_branch(REPO, PR, gh=lambda *a: {"head": None}) == ""
-
-    def fail(*args):
-        raise mod.GhError("boom")
-
-    assert mod.resolve_head_branch(REPO, PR, gh=fail) == ""
-
-
-def test_retrigger_checks_creates_an_empty_commit_and_updates_the_branch(mod):
-    calls: list[tuple[str, ...]] = []
-
-    def gh(*args: str):
-        calls.append(args)
-        if args[1] == "--method" and args[2] == "POST":
-            return {"sha": NEW_HEAD}
-        return {"object": {"sha": NEW_HEAD}}
-
-    assert mod.retrigger_checks(REPO, HEAD, "feature/x", "tree1", gh=gh) == NEW_HEAD
-    assert calls[0][3] == f"repos/{REPO}/git/commits"
-    assert "tree=tree1" in calls[0] and f"parents[]={HEAD}" in calls[0]
-    assert calls[1][3] == f"repos/{REPO}/git/refs/heads/feature/x"
-    assert f"sha={NEW_HEAD}" in calls[1]
-
-
-def test_retrigger_checks_rejects_missing_inputs_and_bad_response(mod):
-    with pytest.raises(mod.GhError, match="head branch is unknown"):
-        mod.retrigger_checks(REPO, HEAD, "", "tree", gh=lambda *a: {})
-    with pytest.raises(mod.GhError, match="head commit tree is unknown"):
-        mod.retrigger_checks(REPO, HEAD, "b", "", gh=lambda *a: {})
-    with pytest.raises(mod.GhError, match="no new commit SHA"):
-        mod.retrigger_checks(REPO, HEAD, "b", "tree", gh=lambda *a: {})
-
-
-def test_missing_check_after_grace_is_retriggered_once_and_new_head_is_waited_on(mod):
-    old_commit = {"commit": {"committer": {"date": OLD_DATE}, "tree": {"sha": "tree1"}}}
     gh = RouteGh(
-        pr={
-            "headRefOid": HEAD,
-            "baseRefName": "main",
-            "mergeable": "MERGEABLE",
-            "headRefName": "feature/x",
-            "commits": [{"committedDate": OLD_DATE}],
-        },
-        commits={HEAD: old_commit, NEW_HEAD: old_commit},
-        check_runs={
-            HEAD: _runs(_run("completed", "success", name="other")),
-            NEW_HEAD: _runs(_run("completed", "success", name="other"), _run("completed", "success", name="CodeQL")),
-        },
+        pr=_mergeable_pr(),
+        check_runs={HEAD: _runs(_run("completed", "success", name="other"))},
     )
     out = io.StringIO()
-    rc = mod.wait_ci(REPO, PR, ["other", "CodeQL"], gh=gh, clock=lambda: 0.0, out=out)
-    text = out.getvalue()
-    assert rc == 0
-    assert "re-triggering checks once with an empty commit on feature/x" in text
-    assert f"{HEAD[:12]} -> {NEW_HEAD[:12]}" in text
-    assert "missing: CodeQL" in text
-    assert "all 2 required checks satisfied" in text
-    methods = [call[2] for call in gh.calls if len(call) > 2 and call[1] == "--method"]
-    assert methods == ["POST", "PATCH"]
-
-
-def test_missing_check_still_missing_after_retrigger_fails_by_name(mod):
-    old_commit = {"commit": {"committer": {"date": OLD_DATE}, "tree": {"sha": "tree1"}}}
-    gh = RouteGh(
-        pr={"headRefOid": HEAD, "baseRefName": "main", "mergeable": "MERGEABLE"},
-        pull={"head": {"ref": "feature/x"}},
-        commits={HEAD: old_commit, NEW_HEAD: old_commit},
-        check_runs={
-            HEAD: _runs(_run("completed", "success", name="other")),
-            NEW_HEAD: _runs(_run("completed", "success", name="other")),
-        },
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        interval_s=150.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
     )
-    out = io.StringIO()
-    rc = mod.wait_ci(REPO, PR, ["other", "CodeQL"], gh=gh, clock=lambda: 0.0, out=out)
     text = out.getvalue()
     assert rc == 1
-    assert text.count("re-triggering checks once") == 1
+    assert sleeps == [150.0, 150.0]
     assert "required check(s) never started after 5 minutes: CodeQL (missing: no check-run)" in text
     assert "other checks have started" in text
+    assert all(call[0] != "api" or "/check-runs?" in call[1] for call in gh.calls)
 
 
-def test_missing_check_uses_clock_age_when_commit_date_is_unknown(mod, monkeypatch):
-    monkeypatch.setattr(mod, "MISSING_CHECK_GRACE_S", 10.0)
+def test_missing_check_appearing_within_grace_passes_with_fake_clock(mod):
     now = [0.0]
     sleeps: list[float] = []
 
@@ -567,11 +459,10 @@ def test_missing_check_uses_clock_age_when_commit_date_is_unknown(mod, monkeypat
         now[0] += seconds
 
     gh = RouteGh(
-        pr={"headRefOid": HEAD, "baseRefName": "main", "mergeable": "MERGEABLE", "headRefName": "feature/x"},
-        commits={HEAD: {"commit": {"tree": {"sha": "tree1"}}}, NEW_HEAD: {}},
+        pr=_mergeable_pr(),
         check_runs={
-            HEAD: _runs(_run("completed", "success", name="other")),
-            NEW_HEAD: _runs(_run("completed", "success", name="other"), _run("completed", "success", name="CodeQL")),
+            HEAD: _runs(_run("completed", "success", name="other"))
+            + _runs(_run("completed", "success", name="other"), _run("completed", "success", name="CodeQL"))
         },
     )
     out = io.StringIO()
@@ -579,27 +470,97 @@ def test_missing_check_uses_clock_age_when_commit_date_is_unknown(mod, monkeypat
         REPO,
         PR,
         ["other", "CodeQL"],
-        interval_s=5.0,
+        interval_s=150.0,
         gh=gh,
         clock=lambda: now[0],
         sleep=sleep,
         out=out,
     )
     assert rc == 0
-    assert sleeps == [5.0, 5.0]
-    assert "re-triggering checks once" in out.getvalue()
+    assert sleeps == [150.0]
+    assert "all 2 required checks satisfied" in out.getvalue()
 
 
-def test_missing_check_retrigger_failure_fails_with_missing_names(mod):
-    old_commit = {"commit": {"committer": {"date": OLD_DATE}, "tree": {"sha": ""}}}
+def test_missing_check_grace_starts_when_other_checks_started(mod):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
     gh = RouteGh(
-        pr={"headRefOid": HEAD, "baseRefName": "main", "mergeable": "MERGEABLE", "headRefName": "feature/x"},
-        commits={HEAD: old_commit},
+        pr=_mergeable_pr(),
+        check_runs={
+            HEAD: _runs() + _runs(_run("completed", "success", name="other")),
+        },
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        interval_s=100.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
+    assert rc == 1
+    # The first poll has no runs at all, so the grace starts at t=100 when "other" starts: fail at t=400.
+    assert sleeps == [100.0, 100.0, 100.0, 100.0]
+    assert "required check(s) never started after 5 minutes: CodeQL" in out.getvalue()
+
+
+def test_missing_check_fails_at_timeout_budget_without_waiting_for_grace(mod):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    gh = RouteGh(
+        pr=_mergeable_pr(),
         check_runs={HEAD: _runs(_run("completed", "success", name="other"))},
     )
     out = io.StringIO()
-    rc = mod.wait_ci(REPO, PR, ["other", "CodeQL"], gh=gh, clock=lambda: 0.0, out=out)
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        timeout_s=60.0,
+        interval_s=25.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
     text = out.getvalue()
     assert rc == 1
-    assert "re-trigger failed: cannot re-trigger checks: the head commit tree is unknown" in text
-    assert "CodeQL (missing: no check-run)" in text
+    assert sleeps == [25.0, 25.0, 10.0]
+    assert "required checks not green after 1 minutes" in text
+    assert "never started" not in text
+
+
+def test_zero_timeout_with_missing_check_fails_without_waiting(mod):
+    sleeps: list[float] = []
+    gh = RouteGh(
+        pr=_mergeable_pr(),
+        check_runs={HEAD: _runs(_run("completed", "success", name="other"))},
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        timeout_s=0.0,
+        gh=gh,
+        clock=lambda: 0.0,
+        sleep=sleeps.append,
+        out=out,
+    )
+    assert rc == 1
+    assert sleeps == []
+    assert "required checks not green after 0 minutes" in out.getvalue()
+    assert not any(call[1] == "--method" for call in gh.calls if len(call) > 1)
