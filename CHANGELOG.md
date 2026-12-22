@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
+  starts by name after a five-minute grace, without pushing a re-trigger commit (#910).
 - The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
   pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
   and other commands added in gh 2.48+ work in containers (#571).
