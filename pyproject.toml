@@ -41,7 +41,7 @@ Documentation = "https://github.com/didaskomathetes/fabrikant/tree/main/docs"
 oidc = ["pyjwt[crypto]>=2.8"]
 # Model-based injection detector for the research fetcher (ADR 0060 stage B). Runs on CPU; on Linux, PyPI's torch
 # brings the CUDA libraries unless torch is installed from PyTorch's CPU index first.
-injection-llm-guard = ["torch>=2.4", "transformers>=5.10,<6"]
+injection-llm-guard = ["torch>=2.4", "transformers>=5.25,<6"]
 # Kubernetes sandbox runtime (ADR 0075): FABRIKANT_SANDBOX_RUNTIME=kubernetes.
 k8s = ["kubernetes>=37"]
 # PostgreSQL driver of the SQL run store (FABRIKANT_DB_URL=postgresql+psycopg://...).
