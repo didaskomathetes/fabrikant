@@ -161,7 +161,42 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
-def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existing (#904)
+def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
+    """Fail-fast guard: an inline placeholder colliding with an env: key of the same step (#62)."""
+    if not env_step:
+        return None
+    # Defensive str() cast: env keys can be non-str from external YAML parsers;
+    # the collision check needs consistent types.
+    clash = set(_PLACEHOLDER_RE.findall(raw_cmd)) & {str(k) for k in env_step}
+    if not clash:
+        return None
+    msg = t(
+        "steps.shell.cmd_contains_inline_placeholders_that",
+        v1=", ".join("{" + name + "}" for name in sorted(clash)),
+    )
+    emit(f"  ERROR: {msg}")
+    return msg
+
+
+def _github_identity_env(role: str, sandboxed: bool, emit) -> tuple[dict | None, dict | None]:
+    """The step's GitHub identity env (None without a role) and the failure that stops the step, if any.
+
+    A sandboxed step refuses a token that is about to expire (#534): the container cannot refresh it."""
+    if not role:
+        return None, None
+    try:
+        identity_env = github_env(role)
+    except (RuntimeError, ValueError) as e:
+        msg = t("steps.shell.github_identity_failed", role=role, error=e)
+        emit(f"  ERROR: {msg}")
+        return None, failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="github-identity")
+    if sandboxed and (problem := token_expiry_problem(role)):
+        emit(f"  ERROR: {problem}")
+        return None, failed(problem, FailureKind.TRANSIENT, exit_code=1, output="", reason="github-token-expiry")
+    return identity_env, None
+
+
+def _step_shell(ctx: dict, step: dict, emit) -> dict:
     raw_cmd = step["cmd"]
     env_step = step.get("env") or {}
     # Guard (issue #62): fail fast only on real danger — an
@@ -175,17 +210,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existi
     # _PLACEHOLDER_RE is the shared syntax from context.py (== _substitute):
     # only real identifiers ({name}) trigger, literal braces ({123}, JSON)
     # do not — no false positive, and no placeholder is missed.
-    if env_step:
-        # Defensive str() cast: env keys can be non-str from external YAML parsers;
-        # the collision check needs consistent types.
-        clash = set(_PLACEHOLDER_RE.findall(raw_cmd)) & {str(k) for k in env_step}
-        if clash:
-            msg = t(
-                "steps.shell.cmd_contains_inline_placeholders_that",
-                v1=", ".join("{" + name + "}" for name in sorted(clash)),
-            )
-            emit(f"  ERROR: {msg}")
-            return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
+    if msg := _inline_placeholder_clash(raw_cmd, env_step, emit):
+        return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
     workdir = step_workdir(ctx, step)
     sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
     if step.get(SANDBOXED_KEY) and not sandboxed:
@@ -230,15 +256,9 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existi
             )
             if path not in helpers
         )
-    try:
-        identity_env = github_env(role) if role else None
-    except (RuntimeError, ValueError) as e:
-        msg = t("steps.shell.github_identity_failed", role=role, error=e)
-        emit(f"  ERROR: {msg}")
-        return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="github-identity")
-    if sandboxed and role and (problem := token_expiry_problem(role)):
-        emit(f"  ERROR: {problem}")
-        return failed(problem, FailureKind.TRANSIENT, exit_code=1, output="", reason="github-token-expiry")
+    identity_env, identity_failure = _github_identity_env(role, sandboxed, emit)
+    if identity_failure is not None:
+        return identity_failure
     _mask_tokens(identity_env)
     env = _build_env(ctx, env_step, identity_env, sandboxed)
     timeout = int(step.get("timeout", 600))
