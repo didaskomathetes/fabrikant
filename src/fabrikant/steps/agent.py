@@ -23,10 +23,12 @@ from ..failures import (
     describe_exit,
     failed,
     from_result,
+    github_auth_blocked,
     is_context_exhausted,
     is_github_auth_failure,
+    is_strong_github_auth_failure,
 )
-from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
+from ..gitops import cleared_tokens, github_env, subprocess_env, token_expiry_problem, token_overrides
 from ..i18n import t as _t
 from ..memory import gateway as memory_gateway
 from ..memory import run_proposals as memory_proposals
@@ -258,12 +260,126 @@ def _record_agent_messages(
     return complete_n
 
 
-def _session_failure(last: dict) -> Failure:
+def _github_auth_blocked(final_txt: str) -> str | None:
+    """Blocked/failure marker when the final answer reports blocked GitHub auth (#534).
+
+    Normal prose mentioning an auth word or 401 (e.g. a fixed handler, a test name) has no blocked/failure
+    marker next to the auth phrase and returns ``None``."""
+    return github_auth_blocked(final_txt)
+
+
+def _auth_text(value: object) -> str:
+    """Text form of tool evidence (strings direct, structured values as JSON/str)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list, tuple)):
+        with contextlib.suppress(Exception):
+            return json.dumps(value)
+    return str(value)
+
+
+def _tool_call_completed_ok(call: dict) -> bool:
+    """Whether a tool call itself reports success (status completed/success or exit code 0)."""
+    exit_code = call.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if exit_code != 0:
+            return False
+        if not str(call.get("status") or "").strip():
+            return True
+    return str(call.get("status") or "").strip().lower() in ("completed", "success", "ok")
+
+
+_AUTH_EVIDENCE_KEYS = (
+    "output_tail",
+    "stderr_tail",
+    "stdout_tail",
+    "output",
+    "error",
+    "aggregated_output",
+    "result",
+)
+
+
+def _tool_call_auth_evidence(call: object) -> str:
+    """GitHub auth failure evidence carried by one tool call (unless it succeeded without a strong signal)."""
+    if not isinstance(call, dict):
+        return ""
+    for key in _AUTH_EVIDENCE_KEYS:
+        text = _auth_text(call.get(key))
+        if (
+            text
+            and is_github_auth_failure(text)
+            and (not _tool_call_completed_ok(call) or is_strong_github_auth_failure(text))
+        ):
+            return text
+    state = call.get("state")
+    if isinstance(state, dict):
+        merged = {**call, **state}
+        merged.pop("state", None)
+        return _tool_call_auth_evidence(merged)
+    return ""
+
+
+def _github_auth_evidence(last: dict, messages: list[dict]) -> str:
+    """Redacted GitHub auth evidence from tool calls, transcript tool parts or stderr — never final prose."""
+    candidates: list[object] = []
+    raw_calls = last.get("tool_calls")
+    if isinstance(raw_calls, list):
+        candidates.extend(raw_calls)
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        message_calls = message.get("tool_calls")
+        if isinstance(message_calls, list):
+            candidates.extend(message_calls)
+        parts = message.get("parts")
+        if isinstance(parts, list):
+            for part in parts:
+                if not isinstance(part, dict) or part.get("type") != "tool":
+                    continue
+                state = part.get("state")
+                merged = dict(part)
+                if isinstance(state, dict):
+                    for key in ("status", "exit_code", "output", "error", "output_tail", "stderr_tail", "result"):
+                        if key in state:
+                            merged[key] = state[key]
+                candidates.append(merged)
+        elif "tool" in message:
+            candidates.append(message)
+    for call in candidates:
+        text = _tool_call_auth_evidence(call)
+        if text:
+            return _redact(_failure_tail(text))
+    for key in ("stderr_tail", "stdout_tail", "output_tail"):
+        text = _auth_text(last.get(key))
+        if text and is_github_auth_failure(text):
+            return _redact(_failure_tail(text))
+    return ""
+
+
+def _emit_agent_retry(
+    emit, backend_name: str, reason: str, wait: int, attempt: int, max_retries: int, *, prose: bool = False
+) -> None:
+    """Emit the retry notice for a restarted session (existing i18n keys, literal for the i18n guard)."""
+    kw = dict(backend_name=backend_name, v2=str(reason)[:80], wait=wait, v4=attempt + 2, v5=max_retries + 1)
+    if prose:
+        emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
+    else:
+        emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
+
+
+def _session_failure(last: dict, *, auth_retryable: bool = False, auth_evidence: str = "") -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
     otherwise text fallback for the agent CLI output. A session that ended with model prose
     instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
     ``outcome``: no usable verdict. The agent step still restarts such a session (the worktree
-    keeps the work), see :func:`_step_agent_backend`."""
+    keeps the work), see :func:`_step_agent_backend`. A GitHub auth failure with a configured identity
+    is ``transient``: a fresh token can heal it (#534)."""
+    text = str(last.get("text") or "")
+    if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
+        return Failure(FailureKind.TRANSIENT)
     reported = from_result(last)
     if reported.kind is not FailureKind.UNKNOWN:
         return reported
@@ -271,7 +387,9 @@ def _session_failure(last: dict) -> Failure:
         return Failure(FailureKind.TRANSIENT)
     if last.get("prose_failure"):
         return Failure(FailureKind.OUTCOME)
-    return classify_agent_output(str(last.get("text") or ""))
+    if auth_evidence and not is_github_auth_failure(text):
+        return Failure(FailureKind.ENVIRONMENT)
+    return classify_agent_output(text)
 
 
 def _restart_reason(last: dict, failure: Failure) -> str | None:
@@ -365,7 +483,9 @@ def _record_evidence(evidence: dict, base: str = "") -> str:
     return "\n".join(blocks)
 
 
-def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
+def _session_failed(
+    last: dict, sid: str, usage: dict, emit, *, auth_retryable: bool = False, auth_evidence: str = ""
+) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
     (with the liveness/pod-diagnostics evidence appended, see :func:`_record_evidence`) —
@@ -390,12 +510,18 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     base = model_output if last.get("prose_failure") and model_output else (tail or model_output)
     if record := _record_evidence(last, base):
         extra["output"] = _cap(record)
+    elif auth_evidence:
+        extra["output"] = _cap(auth_evidence)
     liveness = _emit_liveness(emit, last)
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
     text = str(last.get("text") or "")
     exhausted = is_context_exhausted(text)
-    failure = _context_exhausted(sid, emit) if exhausted else _session_failure(last)
+    failure = (
+        _context_exhausted(sid, emit)
+        if exhausted
+        else _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+    )
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(
@@ -611,6 +737,149 @@ def _cancel_and_flush_agent(
             _emit_failure_evidence(emit, {**last, **partial})
 
 
+def _refresh_identity_env(be: AgentBackend, role: str) -> str | None:
+    """Re-read the role's current token into the backend env before a retry; preserves other env (run id)."""
+    if not role or not isinstance(be, OneShotCliBackend):
+        return None
+    try:
+        fresh = github_env(role)
+    except (RuntimeError, ValueError) as e:
+        return f"github_identity {role!r}: {e}"
+    be.extra_env = {**be.extra_env, **fresh}
+    return None
+
+
+def _sandbox_github_token_error(role: str, emit) -> str | None:
+    """Fail-fast preflight for a sandboxed identity whose token is about to expire (#534)."""
+    if not role or not sandbox.sandbox_enabled():
+        return None
+    problem = token_expiry_problem(role)
+    if problem:
+        emit(f"  ERROR: {problem}")
+    return problem
+
+
+def _handle_failed_agent_session(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    lg,
+    sname: str,
+    emitted_n: int,
+    recorded_n: int,
+    tool_counter: _ToolCallCounter,
+    last: dict,
+    backend_name: str,
+    model: str,
+    carry: dict,
+    billing: Billing,
+    identity_role: str,
+    attempt: int,
+    max_retries: int,
+    wait,
+) -> tuple[dict | None, dict | None]:
+    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result."""
+    be.cancel(sid, workdir)
+    messages = be.transcript(sid, workdir)
+    _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+    if lg is not None:
+        _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+    text = str(last.get("text") or "")
+    auth_evidence = _github_auth_evidence(last, messages)
+    auth_retryable = bool(identity_role) and (is_github_auth_failure(text) or bool(auth_evidence))
+    exhausted = is_context_exhausted(text)
+    failure = _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+    reason = _restart_reason(last, failure)
+    if reason and not exhausted and attempt < max_retries:
+        # Flush the evidence before restarting (#427): a stale session the retry heals must still
+        # leave its partial output in the run log — `_session_failed` never runs on this path.
+        _emit_failure_evidence(emit, last)
+        _emit_liveness(emit, last)
+        wait_s = 5 * (attempt + 1)
+        _emit_agent_retry(
+            emit, backend_name, auth_evidence or text, wait_s, attempt, max_retries, prose=reason == "prose"
+        )
+        new_carry = _agent_usage(last, backend_name, model, carry, billing)
+        try:
+            wait(wait_s)
+        except cancellation.RunCanceled:
+            _cancel_and_flush_agent(be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last)
+            raise
+        return None, new_carry
+    usage = _agent_usage(last, backend_name, model, carry, billing)
+    _record_cost(lg, sname, usage, last)
+    return _session_failed(last, sid, usage, emit, auth_retryable=auth_retryable, auth_evidence=auth_evidence), None
+
+
+def _finish_done_agent_session(
+    sid: str,
+    emit,
+    lg,
+    sname: str,
+    last: dict,
+    messages: list[dict],
+    t0: float,
+    backend_name: str,
+    model: str,
+    carry: dict,
+    billing: Billing,
+    identity_role: str,
+    attempt: int,
+    max_retries: int,
+    wait,
+) -> tuple[dict | None, dict | None]:
+    """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked."""
+    final_txt = str(last.get("text") or "").strip()
+    if lg is not None and final_txt and not messages:
+        lg.event("message", step_name=sname, step_type="agent", text=final_txt)
+    if final_txt:
+        cap = config.AGENT_LOG_TEXT_CAP
+        emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
+    dur = round(time.time() - t0, 1)
+    tools = last.get("tools") or []
+    usage = _agent_usage(last, backend_name, model, carry, billing)
+    premium = last.get("premium_requests")
+    cost = usage.get("cost_usd")
+    calls = int(last.get("model_calls") or 0)
+    summary = (
+        f"{dur}s · {TokenCounts.from_usage(usage).summary()}"
+        + (f" · {calls} model calls" if calls else "")
+        + (f" · ${cost:.2f}" if cost else "")
+        + (f" · {premium} premium requests" if premium is not None else "")
+        + (f" · tools: {', '.join(tools[:5])}" if tools else "")
+    )
+    auth_evidence = _github_auth_evidence(last, messages)
+    blocked = _github_auth_blocked(final_txt)
+    if auth_evidence or blocked:
+        # A clean session exit is not a pass when GitHub rejected the token and the deliverable
+        # (push/reply) never landed (#534).
+        emit(f"  agent final reported a GitHub authentication failure (session {sid})")
+        reason_text = auth_evidence or final_txt
+        if identity_role and attempt < max_retries:
+            wait_s = 5 * (attempt + 1)
+            _emit_agent_retry(emit, backend_name, reason_text, wait_s, attempt, max_retries)
+            wait(wait_s)
+            return None, usage
+        _record_cost(lg, sname, usage, last)
+        kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
+        output_text = auth_evidence if auth_evidence else str(last.get("text") or "")
+        return failed(
+            f"agent session reported a GitHub authentication failure: {_failure_tail(reason_text)} (session {sid})",
+            kind,
+            usage=usage,
+            output=_cap(output_text),
+        ), None
+    _record_cost(lg, sname, usage, last)
+    return {
+        "ok": True,
+        "summary": summary,
+        "output": _cap(last.get("text", "")),
+        "agent_session": sid,
+        "usage": usage,
+    }, None
+
+
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
     """Agent step via a pluggable backend (opencode, copilot, …).
 
@@ -654,12 +923,15 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             _t("steps.agent.backend_model_missing_step_model", backend_name=backend_name), FailureKind.ENVIRONMENT
         )
     be: AgentBackend = create_backend(backend_name, step, endpoint, model, stale_after)
+    identity_role = str(step.get("github_identity") or "").strip()
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
     prompt += _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`
     # Billing mode: spec `billing:` takes precedence over detection from the auth (backends without detection: unknown).
     billing = billing_for_step(step, _detected_billing(be))
     if identity_err:
         return failed(identity_err, FailureKind.ENVIRONMENT)
+    if problem := _sandbox_github_token_error(identity_role, emit):
+        return failed(problem, FailureKind.TRANSIENT, reason="github-token-expiry")
     if not be.health():
         # diagnose() names the cause (wrong port, 401/password, CLI not
         # in PATH) — instead of just reporting "unhealthy".
@@ -694,6 +966,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         for attempt in range(max_retries + 1):
             if attempt > 0 and c_project and c_run:
                 _wait(0)  # never start a retry session after a cancel request
+            if attempt > 0:
+                if err := _refresh_identity_env(be, identity_role):
+                    return failed(err, FailureKind.ENVIRONMENT)
+                if problem := _sandbox_github_token_error(identity_role, emit):
+                    return failed(problem, FailureKind.TRANSIENT, reason="github-token-expiry")
             t0 = time.time()
             sid = be.create_task(workdir, f"fabrikant-{ctx['run_id']}-{sname}", step.get("permissions"))
             emit(
@@ -774,54 +1051,30 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 if last["status"] == "done":
                     break
                 if last["status"] == "failed":
-                    be.cancel(sid, workdir)
-                    messages = be.transcript(sid, workdir)
-                    emitted_n = _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
-                    if lg is not None:
-                        recorded_n = _record_agent_messages(
-                            lg, messages, recorded_n, sname, flush=True, counter=tool_counter
-                        )
-                    # Transient error / prose-only ending + attempts left → restart. The
-                    # builder keeps its worktree, so a fresh session (like pr_review's
-                    # verdict retry, #287) can continue after a session that "failed" only
-                    # because the model ended with prose. Text-classified transient errors
-                    # (e.g. a truncated stream) restart as well; context exhaustion does not.
-                    exhausted = is_context_exhausted(str(last.get("text") or ""))
-                    failure = _session_failure(last)
-                    reason = _restart_reason(last, failure)
-                    if reason and not exhausted and attempt < max_retries:
-                        # Flush the evidence before restarting (#427): a stale session the
-                        # retry heals must still leave its partial output in the
-                        # run log — `_session_failed` (below) never runs on this path.
-                        _emit_failure_evidence(emit, last)
-                        _emit_liveness(emit, last)
-                        wait = 5 * (attempt + 1)
-                        # Note: the message key must be a literal inside `_t(...)` — the
-                        # i18n guard test (tests/test_backend_i18n.py) statically extracts
-                        # used keys only from direct calls.
-                        kw = dict(
-                            backend_name=backend_name,
-                            v2=str(last.get("text", ""))[:80],
-                            wait=wait,
-                            v4=attempt + 2,
-                            v5=max_retries + 1,
-                        )
-                        if reason == "prose":
-                            emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
-                        else:
-                            emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
-                        carry = _agent_usage(last, backend_name, model, carry, billing)
-                        try:
-                            _wait(wait)
-                        except cancellation.RunCanceled:
-                            _cancel_and_flush_agent(
-                                be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
-                            )
-                            raise
+                    result, new_carry = _handle_failed_agent_session(
+                        be,
+                        sid,
+                        workdir,
+                        emit,
+                        lg,
+                        sname,
+                        emitted_n,
+                        recorded_n,
+                        tool_counter,
+                        last,
+                        backend_name,
+                        model,
+                        carry,
+                        billing,
+                        identity_role,
+                        attempt,
+                        max_retries,
+                        _wait,
+                    )
+                    if result is None:
+                        carry = new_carry or {}
                         break  # → next for iteration (new session)
-                    usage = _agent_usage(last, backend_name, model, carry, billing)
-                    _record_cost(lg, sname, usage, last)
-                    return _session_failed(last, sid, usage, emit)
+                    return result
                 try:
                     _wait(poll_interval)
                 except cancellation.RunCanceled:
@@ -921,46 +1174,27 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
             if lg is not None:
                 _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
-            # Final answer into the run log: one-shot backends (copilot/codex) have
-            # no transcript — without this line a 'pass' run that did nothing
-            # is not recognizable in the log (regression: review-pr 2026-10-18).
-            final_txt = (last.get("text") or "").strip()
-            if lg is not None and final_txt and not messages:
-                lg.event("message", step_name=sname, step_type="agent", text=final_txt)
-            if final_txt:
-                cap = config.AGENT_LOG_TEXT_CAP
-                emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
-            dur = round(time.time() - t0, 1)
-            tools = last.get("tools") or []
-            usage = _agent_usage(last, backend_name, model, carry, billing)
-            premium = last.get("premium_requests")
-            cost = usage.get("cost_usd")
-            calls = int(last.get("model_calls") or 0)
-            summary = (
-                f"{dur}s · {TokenCounts.from_usage(usage).summary()}"
-                + (f" · {calls} model calls" if calls else "")
-                + (f" · ${cost:.2f}" if cost else "")
-                + (f" · {premium} premium requests" if premium is not None else "")
-                + (f" · tools: {', '.join(tools[:5])}" if tools else "")
+            result, new_carry = _finish_done_agent_session(
+                sid,
+                emit,
+                lg,
+                sname,
+                last,
+                messages,
+                t0,
+                backend_name,
+                model,
+                carry,
+                billing,
+                identity_role,
+                attempt,
+                max_retries,
+                _wait,
             )
-            _record_cost(lg, sname, usage, last)
-            if is_github_auth_failure(final_txt):
-                # A clean session exit is not a pass when its final answer reports that GitHub
-                # rejected the token and the deliverable (push/reply) never landed (#534).
-                emit(f"  agent final reported a GitHub authentication failure (session {sid})")
-                return failed(
-                    f"agent session reported a GitHub authentication failure: {_failure_tail(final_txt)} (session {sid})",
-                    FailureKind.ENVIRONMENT,
-                    usage=usage,
-                    output=_cap(last.get("text", "")),
-                )
-            return {
-                "ok": True,
-                "summary": summary,
-                "output": _cap(last.get("text", "")),
-                "agent_session": sid,
-                "usage": usage,
-            }
+            if result is None:
+                carry = new_carry or {}
+                continue
+            return result
         # for loop ended without return = unreachable (every path breaks off).
         raise RuntimeError(_t("steps.agent.agent_retry_loop_without_result", backend_name=backend_name, sid=sid))
     except Exception:

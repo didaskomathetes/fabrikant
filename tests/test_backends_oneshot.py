@@ -405,6 +405,25 @@ def test_tail_short_text_and_no_newline():
     assert _tail("a\nbb\nccc", limit=6) == "ccc"
 
 
+def test_auth_output_tail_keeps_only_bounded_auth_evidence():
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    assert auth_output_tail(None) == ""
+    assert auth_output_tail("everything worked") == ""
+    evidence = auth_output_tail("x" * 1000 + "\nfatal: remote: 401 Unauthorized")
+    assert "401 Unauthorized" in evidence
+    assert len(evidence) <= AUTH_OUTPUT_TAIL_CHARS
+
+
+def test_done_result_keeps_auth_stderr_tail_for_launched_session_failure():
+    """A failed-looking stderr on a `done` session is preserved only when it reports GitHub auth failure (#534)."""
+    res = OneShotCliBackend._with_exit({"status": "done", "text": "done"}, 0, "noise\nremote: token expired\n")
+    assert res["status"] == "done"
+    assert res["stderr_tail"].endswith("remote: token expired")
+    plain = OneShotCliBackend._with_exit({"status": "done", "text": "done"}, 0, "ordinary stderr\n")
+    assert plain == {"status": "done", "text": "done"}
+
+
 # ── where the CLI must exist: asked through the sandbox runtime port (ADR 0075) ──
 
 _ONE_SHOT_BACKENDS = [ClaudeCodeBackend, CodexBackend, CopilotBackend]

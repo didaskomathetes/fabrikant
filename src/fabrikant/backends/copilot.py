@@ -42,7 +42,7 @@ from ..agentenv import COPILOT_AUTH_VARS, passthrough
 from ..billing import Billing
 from ..i18n import t as _t
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend, cap_tool_arg, csv_arg
+from ._oneshot import OneShotCliBackend, auth_output_tail, cap_tool_arg, csv_arg
 
 # JSONL event types of the Copilot CLI schema (read defensively — the schema is
 # not fully documented; new/older variants are ignored).
@@ -98,6 +98,9 @@ def _complete_call(call: dict, data: dict) -> None:
     content = result.get("content") if isinstance(result, dict) else None
     if isinstance(content, str):
         call["output_chars"] = len(content)
+        evidence = auth_output_tail(content)
+        if evidence:
+            call["output_tail"] = evidence
     shell = data.get("shellExecution")
     exit_code = shell.get("exitCode") if isinstance(shell, dict) else None
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):

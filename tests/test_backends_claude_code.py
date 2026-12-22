@@ -403,6 +403,19 @@ def _stream(*events) -> str:
     return "\n".join(e if isinstance(e, str) else json.dumps(e) for e in events)
 
 
+def test_parse_stream_keeps_auth_tool_result_evidence():
+    out = _stream(
+        _tool_use("t1", "Bash", {"command": "gh pr comment 1"}),
+        _tool_result("t1", "remote: token expired", is_error=True),
+        SUCCESS_JSON,
+    )
+    result, calls = claude_code.parse_stream(out)
+    assert result == SUCCESS_JSON
+    assert calls[0]["status"] == "error"
+    assert calls[0]["output_chars"] == len("remote: token expired")
+    assert calls[0]["output_tail"] == "remote: token expired"
+
+
 def test_parse_stream_without_result_line_keeps_calls():
     """Crash mid-run: no `result` line, but the tool calls so far survive."""
     out = _stream({"type": "system"}, _tool_use("t1", "Read", {"file_path": "a"}), _tool_result("t1"))

@@ -165,6 +165,20 @@ def test_successful_run_deletes_its_checkpoint(runs_dir, projects_dir, tmp_path,
     assert not (get_run(rec["id"], name) or {}).get("checkpoint_sha")
 
 
+def test_github_identity_loop_is_checkpointed_even_without_push_step():
+    """A loop whose agent acts on GitHub itself must preserve finished work for a fresh-token retry (#534)."""
+    from fabrikant.engine_checkpoint import _produces_changes
+
+    spec = {
+        "loops": {
+            "identity": {"steps": [{"type": "agent", "github_identity": "dev"}]},
+            "review": {"steps": [{"type": "shell", "cmd": "true"}]},
+        }
+    }
+    assert _produces_changes(spec, "identity") is True
+    assert _produces_changes(spec, "review") is False
+
+
 def test_read_only_loop_writes_no_checkpoint(runs_dir, projects_dir, tmp_path, monkeypatch, store):
     """A loop without a pushing step (review, scan) has no work of its own to lose: no checkpoint."""
     name = _setup(projects_dir, tmp_path, monkeypatch, _READ_ONLY_STEPS, name="ckpt6")

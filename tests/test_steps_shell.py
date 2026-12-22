@@ -566,6 +566,34 @@ def test_shell_sandboxed_runs_in_container_with_scrubbed_env(tmp_path, monkeypat
     assert "SOME_HOST_SECRET" not in env and "FABRIKANT_ENV_FILE" not in env  # agent allowlist (ADR 0050)
 
 
+def test_shell_sandboxed_expiring_token_fails_fast_as_transient(tmp_path, monkeypatch):
+    """A sandboxed identity whose token is about to expire fails before starting the step (#534)."""
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(tmp_path / "missing.env"))
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_expiring")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", "2000-01-01T00:00:00Z")
+    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
+    calls = _capture_run_shell(monkeypatch)
+    messages: list[str] = []
+    res = _step_shell(
+        _ctx(tmp_path),
+        {"type": "shell", "cmd": "gh pr comment 1", "sandboxed": True, "github_identity": "dev"},
+        messages.append,
+    )
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert res["reason"] == "github-token-expiry"
+    assert res["exit_code"] == 1
+    assert calls == []
+    from fabrikant.i18n import t
+
+    expected = t("gitops.github_token_expiring", role="dev", seconds=0)
+    assert any(expected in message for message in messages)
+
+
 def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("GH_TOKEN", "host-token")

@@ -26,10 +26,12 @@ from fabrikant.failures import (
     describe_exit,
     failed,
     from_result,
+    github_auth_blocked,
     is_auth_rejection,
     is_context_exhausted,
     is_github_auth_failure,
     is_signal_exit,
+    is_strong_github_auth_failure,
     parse_kind,
     parse_retry_after,
     run_failure,
@@ -231,6 +233,9 @@ def test_typed_errors_keep_their_base_types():
         ("fatal: unable to access '…': The requested URL returned error: 403", K.ENVIRONMENT),
         ("remote: 401 Bad credentials", K.ENVIRONMENT),
         ("remote: token expired", K.ENVIRONMENT),
+        ("remote: token was revoked", K.ENVIRONMENT),
+        ("the token is invalid", K.ENVIRONMENT),
+        ("remote: 401 Unauthorized", K.ENVIRONMENT),
         # TLS/proxy configuration: permanent, needs a human
         ("fatal: unable to access '…': SSL certificate problem: self-signed certificate", K.ENVIRONMENT),
         ("fatal: unable to access '…': Could not resolve proxy: proxy.local", K.ENVIRONMENT),
@@ -332,6 +337,33 @@ def test_claude_usage_limit_carries_reset_time():
 )
 def test_is_github_auth_failure(text, hit):
     assert is_github_auth_failure(text) is hit
+
+
+@pytest.mark.parametrize(
+    ("text", "blocked"),
+    [
+        (
+            "Blocked — push and replies not posted: the sandbox GitHub token expired during the run (401)",
+            True,
+        ),
+        ("Push failed: 401 Unauthorized", True),
+        ("Could not push the commit: bad credentials", True),
+        ("Fixed the 401 Unauthorized handler", False),
+        ("handled the case where the token expired", False),
+        ("Added a test for an invalid token response", False),
+        ("", False),
+    ],
+)
+def test_github_auth_blocked_requires_a_nearby_failure_marker(text, blocked):
+    result = github_auth_blocked(text)
+    assert (result is not None) is blocked
+
+
+def test_is_strong_github_auth_failure_distinguishes_error_form_from_prose():
+    assert is_strong_github_auth_failure("fatal: remote: 401 Unauthorized")
+    assert is_strong_github_auth_failure("remote: token expired")
+    assert not is_strong_github_auth_failure("Fixed the 401 Unauthorized handler")
+    assert not is_strong_github_auth_failure("")
 
 
 # ---------------------------------------------------------------- Reading

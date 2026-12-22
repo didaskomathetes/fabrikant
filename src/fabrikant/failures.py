@@ -240,22 +240,44 @@ _AGENT_SELF_RESETTING = re.compile(
 # the run must not be recorded as a pass when push/reply never landed.
 _GITHUB_AUTH_FAILURE = re.compile(
     r"bad credentials|invalid username or (?:password|token)|authentication failed"
-    r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:has\s+|was\s+)?(?:been\s+)?"
+    r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?"
     r"(?:expired|revoked|invalid)"
-    r"|\btoken\s+(?:has\s+|was\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
+    r"|\btoken\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
     r"|(?:expired|revoked|invalid)\s+(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\b"
     r"|not logged (?:in|into) (?:to )?(?:any )?github|gh auth login|requires authentication"
     r"|resource not accessible by integration"
     rf"|401 unauthorized|{_HTTP_CODE_CONTEXT}401\b",
     re.IGNORECASE,
 )
+# A strong failure signal in a tool's output even when the tool call itself reports success (e.g. a pipeline
+# whose exit code was swallowed) — as opposed to an ordinary prose mention of an auth-related word/number.
+_STRONG_GITHUB_AUTH_FAILURE = re.compile(
+    r"bad credentials|invalid username or (?:password|token)|authentication failed"
+    r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?"
+    r"(?:expired|revoked|invalid)"
+    r"|\btoken\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
+    r"|not logged (?:in|into) (?:to )?(?:any )?github|gh auth login|requires authentication"
+    r"|resource not accessible by integration"
+    r"|(?:fatal|remote|error|http|status|returned error|api error)\W{0,5}(?:[^\n]{0,30}?\b)?401\b",
+    re.IGNORECASE,
+)
+# A final answer only means the deliverable was blocked when a blocked/failure marker sits next to the
+# auth phrase (#534) — not when normal prose merely mentions "401 Unauthorized" or an expired token.
+_GITHUB_AUTH_BLOCKED = re.compile(
+    r"\bblocked\b|\bnot\s+(?:posted|pushed|created|updated|commented|replied|landed)\b"
+    r"|\bpush\s+(?:failed|rejected)\b|\b(?:reply|comment|post)\s+(?:failed|rejected)\b"
+    r"|\bfailed\s+to\s+(?:push|post|reply|comment|authenticate)\b"
+    r"|\bcould\s+not\s+(?:push|post|reply|comment|authenticate|land)\b"
+    r"|\bcouldn't\s+(?:push|post|reply|comment|authenticate|land)\b"
+    r"|\bunable\s+to\b|\bnever\s+landed\b|\bdid\s+not\s+(?:land|push|post|reply)\b",
+    re.IGNORECASE,
+)
+_GITHUB_AUTH_MARKER_WINDOW = 200
 _AGENT_ENVIRONMENT = re.compile(
-    # A dead OAuth login ("OAuth token revoked. Please log in again") carries no status code.
-    r"oauth token (?:has |was )?(?:been )?(?:revoked|expired)|"
     r"insufficient_quota|check your (?:plan and )?billing|billing (?:details|issue|error|problem)"
     r"|credit balance is too low|payment required|quota exceeded|usage limit reached"
     r"|hit your usage limit|usage_limit_reached|credits_depleted"
-    rf"|invalid api key|authentication_error|{_HTTP_CODE_CONTEXT}401\b|401 unauthorized"
+    r"|invalid api key|authentication_error"
     r"|model \S+ (?:from --model flag )?is not available|model not found",
     re.IGNORECASE,
 )
@@ -290,6 +312,24 @@ def is_github_auth_failure(text: str) -> bool:
     return bool(text) and _GITHUB_AUTH_FAILURE.search(text) is not None
 
 
+def is_strong_github_auth_failure(text: str) -> bool:
+    """A GitHub auth failure with an explicit error/failure form (not just an auth-related word in prose)."""
+    return bool(text) and _STRONG_GITHUB_AUTH_FAILURE.search(text) is not None
+
+
+def github_auth_blocked(text: str) -> str | None:
+    """Matched blocked/failure marker when a GitHub auth phrase sits next to it in ``text``; else ``None``."""
+    if not text:
+        return None
+    for auth in _GITHUB_AUTH_FAILURE.finditer(text):
+        start = max(0, auth.start() - _GITHUB_AUTH_MARKER_WINDOW)
+        end = min(len(text), auth.end() + _GITHUB_AUTH_MARKER_WINDOW)
+        marker = _GITHUB_AUTH_BLOCKED.search(text[start:end])
+        if marker is not None:
+            return marker.group(0)
+    return None
+
+
 def classify_agent_output(text: str) -> Failure:
     """Fallback for error texts of the agent/LLM CLIs (not controlled by us, ADR 0035 no. 3)."""
     if not text:
@@ -300,7 +340,7 @@ def classify_agent_output(text: str) -> Failure:
         return Failure(_F.OUTCOME)
     if _AGENT_SELF_RESETTING.search(text):
         return Failure(_F.TRANSIENT)
-    if _AGENT_ENVIRONMENT.search(text) or _GITHUB_AUTH_FAILURE.search(text):
+    if _AGENT_ENVIRONMENT.search(text) or is_github_auth_failure(text):
         return Failure(_F.ENVIRONMENT)
     if _AGENT_TRANSIENT.search(text):
         return Failure(_F.TRANSIENT)
@@ -316,7 +356,8 @@ _GIT_WORKFLOW_REFUSAL = re.compile(
 )
 _GIT_ENVIRONMENT = re.compile(
     r"authentication failed|invalid username or (?:token|password)|bad credentials|permission denied \(publickey\)"
-    r"|token (?:has )?(?:expired|been revoked)|repository not found|could not read username|returned error: 40[13]"
+    r"|token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
+    r"|repository not found|could not read username|returned error: 40[13]|\b401\s+unauthorized\b"
     r"|ssl certificate problem|certificate verify failed|could not resolve proxy|proxy connect aborted"
     r"|without ['\"`]?workflows['\"`]? permission",
     re.IGNORECASE,

@@ -72,7 +72,15 @@ from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
 from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
-from ..gitops import GH_CLI_TOKEN_VAR, GH_IDENTITY_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
+from ..gitops import (
+    GH_CLI_TOKEN_VAR,
+    GH_IDENTITY_VAR,
+    GH_TOKEN_ENV,
+    cleared_tokens,
+    github_env,
+    process_env,
+    token_expiry_problem,
+)
 from ..i18n import t
 from ..runmodel import (
     FailureKind,
@@ -228,6 +236,9 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         msg = t("steps.shell.github_identity_failed", role=role, error=e)
         emit(f"  ERROR: {msg}")
         return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="github-identity")
+    if sandboxed and role and (problem := token_expiry_problem(role)):
+        emit(f"  ERROR: {problem}")
+        return failed(problem, FailureKind.TRANSIENT, exit_code=1, output="", reason="github-token-expiry")
     _mask_tokens(identity_env)
     env = _build_env(ctx, env_step, identity_env, sandboxed)
     timeout = int(step.get("timeout", 600))

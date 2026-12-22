@@ -303,6 +303,23 @@ def test_parse_traces_completed_tool_items_in_order():
     assert r["tools"] == ["command_execution", "file_change", "mcp__gh__get_pr", "web_search"]
 
 
+def test_tool_call_keeps_auth_output_evidence():
+    from fabrikant.backends.codex import tool_call_from_item
+
+    call = tool_call_from_item(
+        {
+            "type": "command_execution",
+            "command": "gh pr view 1",
+            "aggregated_output": "fatal: remote: 401 Unauthorized",
+            "exit_code": 1,
+            "status": "failed",
+        }
+    )
+    assert call["output_chars"] == len("fatal: remote: 401 Unauthorized")
+    assert call["output_tail"] == "fatal: remote: 401 Unauthorized"
+    assert call["exit_code"] == 1
+
+
 def test_parse_failed_run_keeps_its_tool_calls():
     out = _TOOLS_JSONL + '\n{"type":"turn.failed","error":{"message":"spend cap reached"}}\n'
     r = CodexBackend()._parse(out, "", 1)

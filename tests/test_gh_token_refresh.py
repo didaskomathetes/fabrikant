@@ -71,6 +71,38 @@ def test_write_token_creates_file(mod, tmp_path):
     assert f.read_text().splitlines() == ["GITHUB_TOKEN=tok"]
 
 
+def test_write_token_with_expiry_updates_metadata(mod, tmp_path):
+    f = tmp_path / ".env"
+    f.write_text("GITHUB_TOKEN=old\nGITHUB_TOKEN_EXPIRES_AT=old-expiry\nMORE=1\n")
+    mod._write_token(f, "new", expires_at="2026-01-01T00:00:00Z")
+    assert f.read_text().splitlines() == [
+        "GITHUB_TOKEN=new",
+        "GITHUB_TOKEN_EXPIRES_AT=2026-01-01T00:00:00Z",
+        "MORE=1",
+    ]
+    mod._write_token(f, "newer")  # no expiry metadata in the response → stale line is removed
+    assert f.read_text().splitlines() == ["GITHUB_TOKEN=newer", "MORE=1"]
+
+
+def test_write_token_with_expiry_appends_metadata_after_token_when_missing(mod, tmp_path):
+    f = tmp_path / ".env"
+    f.write_text("OTHER=1\nGITHUB_TOKEN=old\nMORE=2\n")
+    mod._write_token(f, "new", expires_at="2026-01-01T00:00:00Z")
+    assert f.read_text().splitlines() == [
+        "OTHER=1",
+        "GITHUB_TOKEN=new",
+        "GITHUB_TOKEN_EXPIRES_AT=2026-01-01T00:00:00Z",
+        "MORE=2",
+    ]
+
+
+def test_write_token_without_expiry_removes_stale_metadata(mod, tmp_path):
+    f = tmp_path / ".env"
+    f.write_text("GITHUB_TOKEN=old\nGITHUB_TOKEN_EXPIRES_AT=stale\nMORE=1\n")
+    mod._write_token(f, "new")
+    assert f.read_text().splitlines() == ["GITHUB_TOKEN=new", "MORE=1"]
+
+
 def test_main_missing_config_fails(mod, monkeypatch, tmp_path, capsys):
     for k in ("BUILDER_APP_ID", "BUILDER_APP_KEY_FILE", "BUILDER_INSTALLATION_ID"):
         monkeypatch.delenv(k, raising=False)
@@ -283,7 +315,9 @@ def test_main_success_writes_token(mod, monkeypatch, tmp_path, capsys):
         mod, "_http", lambda m, u, t, p=None: {"token": "ghs_abc", "expires_at": "2026-01-01T00:00:00Z"}
     )
     assert mod.main() == 0
-    assert "GITHUB_TOKEN=ghs_abc" in (tmp_path / ".env").read_text()
+    lines = (tmp_path / ".env").read_text().splitlines()
+    assert "GITHUB_TOKEN=ghs_abc" in lines
+    assert "GITHUB_TOKEN_EXPIRES_AT=2026-01-01T00:00:00Z" in lines
     assert "OK" in capsys.readouterr().out
 
 

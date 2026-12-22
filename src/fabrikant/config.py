@@ -115,7 +115,16 @@ NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 # read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
 # startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
 # Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
-_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+_ROTATING_TOKEN_KEYS = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GITHUB_REVIEWER_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN_EXPIRES_AT",
+        "GITHUB_REVIEWER_TOKEN_EXPIRES_AT",
+        "GH_TOKEN_EXPIRES_AT",
+    }
+)
 
 
 def _load_env_file(p: Path):

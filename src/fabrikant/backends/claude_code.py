@@ -39,7 +39,7 @@ from ..billing import Billing, from_auth
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend, cap_tool_arg, csv_arg
+from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend, auth_output_tail, cap_tool_arg, csv_arg
 
 
 def _opt_csv(value: object) -> str | None:
@@ -105,7 +105,11 @@ def parse_stream(out: str) -> tuple[dict | None, list[dict]]:
             elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in by_id:
                 call = by_id[str(block["tool_use_id"])]
                 call["status"] = "error" if block.get("is_error") else "completed"
-                call["output_chars"] = len(str(block.get("content") or ""))
+                content = block.get("content")
+                call["output_chars"] = len(str(content or ""))
+                evidence = auth_output_tail(content)
+                if evidence:
+                    call["output_tail"] = evidence
     return result, calls
 
 

@@ -41,8 +41,14 @@ def _eng() -> Any:
 
 def _produces_changes(spec: dict, loop_name: str) -> bool:
     """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
-    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
-    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+    (:func:`fabrikant.pushtarget.pushing_steps`) or a step with a GitHub identity that pushes/replies itself
+    (a long agent run whose finished work must survive a failed or expired-token attempt, #534)."""
+    loop = (spec.get("loops") or {}).get(loop_name) or {}
+    if pushtarget.pushing_steps(loop):
+        return True
+    return any(
+        isinstance(step, dict) and str(step.get("github_identity") or "").strip() for step in (loop.get("steps") or [])
+    )
 
 
 def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
