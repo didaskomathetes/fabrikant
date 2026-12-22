@@ -389,6 +389,19 @@ function requestDecisionHtml(d) {
 // approval_when expression and the values that matched it, a gate the step set, human_gate's critical reasons, the
 // tier gate), the step's permissions and the run's issue/PR. `why` and a dynamic gate's `what` can be agent-made:
 // every value is escaped, links only as http(s).
+function headChecksHtml(hc) {
+  if (!hc || typeof hc !== "object") return "";
+  const head = hc.head_sha || "-";
+  const title = `<div class="appr-title">${esc(t("inbox.headChecksTitle", { head }))}</div>`;
+  if (hc.unavailable) {
+    return `<div class="runapproval srchecks">${title}${apprRow(t("inbox.headChecksState"), esc(t("inbox.headChecksUnavailable")))}</div>`;
+  }
+  const checks = Array.isArray(hc.checks) ? hc.checks : [];
+  const rows = checks.map((c) => apprRow(esc(c.name || ""), esc(t(`inbox.checkState.${c.state}`)))).join("");
+  const empty = checks.length ? "" : `<div class="inboxdim">${esc(t("inbox.headChecksNone"))}</div>`;
+  return `<div class="runapproval srchecks">${title}${rows}${empty}</div>`;
+}
+
 function stepRunReviewHtml(rv, d) {
   const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
   const when = rv.when ? Object.entries(rv.when).map(([k, v]) => `${k} ∈ ${Array.isArray(v) ? v.join(" | ") : v}`).join(", ") : "";
@@ -409,7 +422,7 @@ function stepRunReviewHtml(rv, d) {
       ${rv.trigger ? apprRow(t("inbox.trigger"), esc(rv.trigger)) : ""}
       ${rv.issue ? apprRow(t("approval.issue"), link(rv.issue)) : ""}
       ${rv.pr ? apprRow(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
-    </div>`;
+    </div>${headChecksHtml(rv.head_checks)}`;
 }
 
 // A request's status as its kind names it (human_input: "answered" for applied, "given up" for rejected).

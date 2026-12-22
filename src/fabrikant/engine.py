@@ -545,6 +545,59 @@ def _gate_repo(spec: dict, loop_name: str) -> str:
     return ""
 
 
+def _is_pr_merge_step(step: object) -> bool:
+    """Whether a loop step is a ``pr_merge`` step (by type, or by the literal name)."""
+    return isinstance(step, Mapping) and (step.get("type") == "pr_merge" or step.get("name") == "pr_merge")
+
+
+def _gate_leads_to_merge(rn: _Run, approval: ApprovalRequest, step_index: int | None) -> bool:
+    """Whether a run gate is the gate before a merge: its waiting step or next loop step is ``pr_merge``."""
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    loop = (rn.spec.get("loops") or {}).get(loop_name)
+    loop = loop if isinstance(loop, Mapping) else {}
+    steps = [s for s in (loop.get("steps") or []) if isinstance(s, Mapping)]
+    index = step_index if isinstance(step_index, int) and not isinstance(step_index, bool) else None
+    if index is None or not 1 <= index <= len(steps):
+        index = next((i for i, s in enumerate(steps, 1) if s.get("name") == approval.step), None)
+    if index is None:
+        return approval.step == "pr_merge"
+    return _is_pr_merge_step(steps[index - 1]) or (index < len(steps) and _is_pr_merge_step(steps[index]))
+
+
+def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | None) -> dict[str, Any] | None:
+    """The check snapshot of a merge gate, captured once when the request opens (``None`` for another gate).
+
+    The snapshot is bound to the reviewed head. A host that cannot report checks, or a failed read, never blocks
+    the gate: the snapshot is recorded as ``unavailable`` instead (no state is fabricated). Captured before the
+    gate's request is stored, so a later change on the host cannot rewrite it."""
+    if not _gate_leads_to_merge(rn, approval, step_index):
+        return None
+    head = str(approval.head_sha or "").strip()
+    if not head:
+        return {"unavailable": True}
+    number = _gate_pr_number(rn.ctx, approval.pr)
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    repo = _gate_repo(rn.spec, loop_name)
+    if not repo or not number.isdigit():
+        return {"head_sha": head, "unavailable": True}
+    try:
+        provider = hosting.get_provider(repo, spec=rn.spec)
+        read = getattr(provider, "required_checks", None)
+        if read is None:
+            raise hosting.HostingNotSupported(f"{repo}: required_checks")
+        checks = read(repo, int(number))
+        if checks is None or (checks.head_sha and checks.head_sha != head):
+            return {"head_sha": head, "unavailable": True}
+        return step_run.checks_snapshot(checks, head)
+    except cancellation.RunCanceled:
+        raise
+    except hosting.HostingNotSupported:
+        return {"head_sha": head, "unavailable": True}
+    except Exception as e:  # noqa: BLE001 — a failed check read must not block opening the gate
+        rn.emit(_t("engine.gate_checks_read_failed", repo=repo, number=number, error=e), Level.WARNING)
+        return {"head_sha": head, "unavailable": True}
+
+
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
     """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
 
@@ -645,6 +698,8 @@ def _gate_request(
     if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
         return approval
     subject = _gate_subject(rn, approval, step_index=step_index, when=when)
+    if snapshot := _gate_head_checks(rn, approval, step_index=step_index):
+        subject["head_checks"] = snapshot
     req = step_run.create_for_gate(rn.project, subject)
     return step_run.reference(req)
 
