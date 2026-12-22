@@ -167,6 +167,9 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # secret cache belongs to the previous test's DB
+    yield
+    if isinstance(default_db, SchemaPerTest):
+        default_db.drop()
 
 
 #: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
