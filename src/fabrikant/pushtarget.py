@@ -44,6 +44,7 @@ from .validation import validate_branch_name
 
 WORKDIR_TEMPLATE = "{branch}"  # the worktree's branch, set by the engine
 PR_HEAD_TEMPLATE = "{pr_head_ref}"  # the head branch of the run's pull request (on_pr trigger or host answer)
+PR_HEAD_BRANCH_TEMPLATE = "{pr_head_branch}"  # start variable naming the same head branch (PR-branch loops)
 
 
 # ── the loop's template ──────────────────────────────────────────────────────
@@ -88,9 +89,18 @@ def pushing_steps(loop: Mapping[str, object]) -> list[tuple[str, str]]:
 
 
 def produces_changes(loop: Mapping[str, object]) -> bool:
-    """Whether runs of ``loop`` can produce work of their own (a pushing step, or an ``agent`` step whose push
-    happens inside the step via the sandbox/host git credentials). A read-only loop (review, scan) has neither."""
-    return bool(pushing_steps(loop)) or any(step.get("type") == "agent" for _name, step in _steps(loop))
+    """Whether runs of ``loop`` can produce work of their own: a pushing step, or an ``agent`` step in a loop with
+    a push target (a ``git`` branch or an ``on_pr`` head — the push happens inside the agent step via the
+    sandbox/host git credentials). A read-only loop (review, scan) has neither."""
+    has_agent = any(step.get("type") == "agent" for _name, step in _steps(loop))
+    return bool(pushing_steps(loop)) or (has_agent and loop_template(loop) is not None)
+
+
+def is_pr_head_loop(loop: Mapping[str, object]) -> bool:
+    """Whether runs of ``loop`` push to a pull request's head branch (a template using ``pr_head_ref`` or
+    ``pr_head_branch``)."""
+    template = loop_template(loop) or ""
+    return PR_HEAD_TEMPLATE in template or PR_HEAD_BRANCH_TEMPLATE in template
 
 
 def _detached_pushes(loop: Mapping[str, object]) -> list[tuple[str, str]]:

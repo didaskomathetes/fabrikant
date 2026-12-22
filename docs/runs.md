@@ -382,9 +382,10 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
   Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
   `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port.
-- durable run checkpoints (ADR 0082): loops that can produce changes (a pushing step, or an agent step that pushes
-  itself) leave a checkpoint; a fresh run for the same target (`issue_number`, or `pr_head_branch` for PR-branch
-  loops) recovers it. The run record names a checkpoint's store and sha (`checkpoint_store`, `checkpoint_sha`); with
+- durable run checkpoints (ADR 0082): loops that can produce changes (a pushing step, or an agent step in a loop with
+  a push target — a git branch or `on_pr`) leave a checkpoint; a fresh run for the same target (`issue_number`, or the
+  PR head branch — `pr_head_branch`/`pr_head_ref` — for PR-branch loops) recovers it. The run record names a
+  checkpoint's store and sha (`checkpoint_store`, `checkpoint_sha`); with
   `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes) the bundle itself lies in `run_artifact_chunks`
   (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default elsewhere) next to the run log as
   `runs/<project>/<id>.checkpoint`.

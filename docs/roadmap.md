@@ -125,7 +125,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Cancel a run (beyond draft) | shipped | ADR 0098, #627 |
 | A bounded gate-fix round for lint/test failures in `develop` loops (beyond draft) | shipped | ADR 0097, #617 |
 | `fabrikant approve`/`reject` records the decision; the server resumes the run (beyond draft) | shipped | ADR 0099, #612 |
-| Durable run checkpoints: a failed or killed run's worktree state survives for the next run (beyond draft) | shipped: `directory` and `database` stores, including agent-pushed PR-branch loops (`reply-pr`); `codehost` and `s3` stores open | ADR 0082, #448; #495, #492; #590 |
+| Durable run checkpoints: a failed or killed run's worktree state survives for the next run (beyond draft) | shipped: `directory` and `database` stores, including agent-push loops with a push target and PR-branch recovery; `codehost` and `s3` stores open | ADR 0082, #448; #495, #492; #590 |
 | Run log port: run log in the database (default on Kubernetes) (beyond draft) | shipped | ADR 0083 |
 | Sandbox-run observability: partial output on timeout, byte-level liveness, pod status (beyond draft) | shipped | ADR 0081, #466 |
 | Trigger health: a polling trigger with a rejected credential shows as degraded (beyond draft) | shipped | ADR 0077, #305 |
