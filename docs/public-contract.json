@@ -931,6 +931,7 @@
   "variable/pr_head_ref": {},
   "variable/pr_head_sha": {},
   "variable/pr_number": {},
+  "variable/pr_review_pending_fix": {},
   "variable/pr_title": {},
   "variable/pr_update_branch_edges": {},
   "variable/pr_updated_at": {},

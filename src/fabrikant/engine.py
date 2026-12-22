@@ -205,6 +205,7 @@ from .steps.pr_merge import (
     UPDATE_BRANCH_EDGES_CTX,
     update_branch_edges,
 )
+from .steps.pr_review import PENDING_FIX_CTX
 
 # Thread-local depth of the launcher runner: the public run_loop routes through the
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
@@ -752,7 +753,9 @@ def _init_record(
             record["vars"] = {
                 k: str(v)
                 for k, v in initial_vars.items()
-                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+                if not k.startswith(DECISION_VAR_PREFIX)
+                and k not in checkpoint.ENGINE_ONLY_VARS
+                and k != PENDING_FIX_CTX
             }
     # New: the file may be missing or a queued placeholder (which the start overwrites);
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
@@ -888,7 +891,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             {
                 k: str(v)
                 for k, v in initial_vars.items()
-                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+                if not k.startswith(DECISION_VAR_PREFIX)
+                and k not in checkpoint.ENGINE_ONLY_VARS
+                and k != PENDING_FIX_CTX
             }
         )
     if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
