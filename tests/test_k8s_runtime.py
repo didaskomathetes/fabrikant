@@ -75,15 +75,15 @@ def _exit_status(code: int) -> bytes:
 
 
 def _req(**kw) -> PodRequest:
-    base = dict(
-        session_id="claude_code-ABC123",
-        image="img@sha256:1",
-        ref="refs/x",
-        cmd=("sh", "-c", "true"),
-        env_keys=("TOKEN",),
-        in_bundle="/x/base.bundle",
-        out_dir="/x/out",
-    )
+    base = {
+        "session_id": "claude_code-ABC123",
+        "image": "img@sha256:1",
+        "ref": "refs/x",
+        "cmd": ("sh", "-c", "true"),
+        "env_keys": ("TOKEN",),
+        "in_bundle": "/x/base.bundle",
+        "out_dir": "/x/out",
+    }
     return PodRequest(**{**base, **kw})
 
 

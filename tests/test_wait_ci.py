@@ -352,3 +352,215 @@ def test_shim_help_runs_the_packaged_script():
     p = subprocess.run(["python3", str(SHIM), "--help"], capture_output=True, text=True, check=False)
     assert p.returncode == 0
     assert "wait-ci.py" in p.stdout
+
+
+# ── conflict and missing checks (issue #910) ──
+
+
+class RouteGh:
+    """Routes `gh` calls by endpoint for conflict and check-run scenarios."""
+
+    def __init__(self, *, pr: dict | None = None, check_runs: dict[str, list[dict]] | None = None):
+        self.pr = pr if pr is not None else {"headRefOid": HEAD, "baseRefName": "main"}
+        self.check_runs = check_runs or {}
+        self.calls: list[tuple[str, ...]] = []
+        self.page = 0
+
+    def __call__(self, *args: str):
+        self.calls.append(args)
+        if args[:2] == ("pr", "view"):
+            return self.pr
+        if args[0] != "api":
+            raise AssertionError(f"unexpected gh call: {args}")
+        endpoint = args[1]
+        if "/check-runs?" in endpoint:
+            sha = endpoint.split("/commits/", 1)[1].split("/", 1)[0]
+            pages = self.check_runs.get(sha) or [{"total_count": 0, "check_runs": []}]
+            payload = pages[min(self.page, len(pages) - 1)]
+            self.page += 1
+            return payload
+        raise AssertionError(f"unexpected gh call: {args}")
+
+
+def _runs(*runs: dict) -> list[dict]:
+    return [{"total_count": len(runs), "check_runs": list(runs)}]
+
+
+def _mergeable_pr() -> dict:
+    return {"headRefOid": HEAD, "baseRefName": "main", "mergeable": "MERGEABLE"}
+
+
+@pytest.mark.parametrize("mergeable", ["CONFLICTING", False])
+def test_conflicting_pr_fails_at_once_without_waiting_for_checks(mod, mergeable):
+    gh = RouteGh(pr={"headRefOid": HEAD, "baseRefName": "main", "mergeable": mergeable, "headRefName": "feature"})
+    out = io.StringIO()
+    rc = mod.wait_ci(REPO, PR, ["ci"], gh=gh, clock=lambda: 0.0, out=out)
+    assert rc == 1
+    text = out.getvalue()
+    assert f"PR #{PR} of {REPO} conflicts with its base (base main)" in text
+    assert "resolve the conflict" in text
+    assert not any("/check-runs?" in call[1] for call in gh.calls if len(call) > 1)
+
+
+def test_fetch_pr_state_reads_mergeability(mod):
+    calls: list[tuple[str, ...]] = []
+
+    def gh(*args):
+        calls.append(args)
+        return {"mergeable": False}
+
+    state = mod.fetch_pr_state(REPO, PR, gh=gh)
+    assert state.mergeable == mod.CONFLICTING
+    assert calls == [("pr", "view", str(PR), "--repo", REPO, "--json", "mergeable")]
+    assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {"mergeable": True}).mergeable == "MERGEABLE"
+    assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {"mergeable": "CONFLICTING"}).mergeable == "CONFLICTING"
+    assert mod.fetch_pr_state(REPO, PR, gh=lambda *a: {}).mergeable == ""
+    with pytest.raises(mod.GhError, match="unexpected payload"):
+        mod.fetch_pr_state(REPO, PR, gh=lambda *a: [])
+
+
+def test_missing_check_after_grace_fails_by_name_with_fake_clock(mod):
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    gh = RouteGh(
+        pr=_mergeable_pr(),
+        check_runs={HEAD: _runs(_run("completed", "success", name="other"))},
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        interval_s=150.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
+    text = out.getvalue()
+    assert rc == 1
+    assert sleeps == [150.0, 150.0]
+    assert "required check(s) never started after 5 minutes: CodeQL (missing: no check-run)" in text
+    assert "other checks have started" in text
+    assert all(call[0] != "api" or "/check-runs?" in call[1] for call in gh.calls)
+
+
+def test_missing_check_appearing_within_grace_passes_with_fake_clock(mod):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    gh = RouteGh(
+        pr=_mergeable_pr(),
+        check_runs={
+            HEAD: _runs(_run("completed", "success", name="other"))
+            + _runs(_run("completed", "success", name="other"), _run("completed", "success", name="CodeQL"))
+        },
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        interval_s=150.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
+    assert rc == 0
+    assert sleeps == [150.0]
+    assert "all 2 required checks satisfied" in out.getvalue()
+
+
+def test_missing_check_grace_starts_when_other_checks_started(mod):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    gh = RouteGh(
+        pr=_mergeable_pr(),
+        check_runs={
+            HEAD: _runs() + _runs(_run("completed", "success", name="other")),
+        },
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        interval_s=100.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
+    assert rc == 1
+    # The first poll has no runs at all, so the grace starts at t=100 when "other" starts: fail at t=400.
+    assert sleeps == [100.0, 100.0, 100.0, 100.0]
+    assert "required check(s) never started after 5 minutes: CodeQL" in out.getvalue()
+
+
+def test_missing_check_fails_at_timeout_budget_without_waiting_for_grace(mod):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    gh = RouteGh(
+        pr=_mergeable_pr(),
+        check_runs={HEAD: _runs(_run("completed", "success", name="other"))},
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        timeout_s=60.0,
+        interval_s=25.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
+    text = out.getvalue()
+    assert rc == 1
+    assert sleeps == [25.0, 25.0, 10.0]
+    assert "required checks not green after 1 minutes" in text
+    assert "never started" not in text
+
+
+def test_zero_timeout_with_missing_check_fails_without_waiting(mod):
+    sleeps: list[float] = []
+    gh = RouteGh(
+        pr=_mergeable_pr(),
+        check_runs={HEAD: _runs(_run("completed", "success", name="other"))},
+    )
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        timeout_s=0.0,
+        gh=gh,
+        clock=lambda: 0.0,
+        sleep=sleeps.append,
+        out=out,
+    )
+    assert rc == 1
+    assert sleeps == []
+    assert "required checks not green after 0 minutes" in out.getvalue()
+    assert not any(call[1] == "--method" for call in gh.calls if len(call) > 1)

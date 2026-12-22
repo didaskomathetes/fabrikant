@@ -153,6 +153,23 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
+def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
+    """Fail-fast guard: an inline placeholder colliding with an env: key of the same step (#62)."""
+    if not env_step:
+        return None
+    # Defensive str() cast: env keys can be non-str from external YAML parsers;
+    # the collision check needs consistent types.
+    clash = set(_PLACEHOLDER_RE.findall(raw_cmd)) & {str(k) for k in env_step}
+    if not clash:
+        return None
+    msg = t(
+        "steps.shell.cmd_contains_inline_placeholders_that",
+        v1=", ".join("{" + name + "}" for name in sorted(clash)),
+    )
+    emit(f"  ERROR: {msg}")
+    return msg
+
+
 def _step_shell(ctx: dict, step: dict, emit) -> dict:
     raw_cmd = step["cmd"]
     env_step = step.get("env") or {}
@@ -167,17 +184,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # _PLACEHOLDER_RE is the shared syntax from context.py (== _substitute):
     # only real identifiers ({name}) trigger, literal braces ({123}, JSON)
     # do not — no false positive, and no placeholder is missed.
-    if env_step:
-        # Defensive str() cast: env keys can be non-str from external YAML parsers;
-        # the collision check needs consistent types.
-        clash = set(_PLACEHOLDER_RE.findall(raw_cmd)) & {str(k) for k in env_step}
-        if clash:
-            msg = t(
-                "steps.shell.cmd_contains_inline_placeholders_that",
-                v1=", ".join("{" + name + "}" for name in sorted(clash)),
-            )
-            emit(f"  ERROR: {msg}")
-            return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
+    if msg := _inline_placeholder_clash(raw_cmd, env_step, emit):
+        return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
     workdir = step_workdir(ctx, step)
     sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
     if step.get(SANDBOXED_KEY) and not sandboxed:
@@ -237,7 +245,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     project, run_id = ctx.get("project"), ctx.get("run_id")
     artifact_entries = step_artifacts.parse(step, "artifacts")
     input_entries = step_artifacts.parse(step, "inputs")
-    if (artifact_entries or input_entries) and sandboxed and not (project and run_id):
+    if (artifact_entries or input_entries) and not (project and run_id):
         emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
     loaded: list[tuple[str, bytes]] = []
     if input_entries and project and run_id:

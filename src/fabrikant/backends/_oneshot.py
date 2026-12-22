@@ -424,12 +424,12 @@ class OneShotCliBackend:
         s = self._sessions[session_id]
         if s["proc"] is not None:
             raise RuntimeError(t("backends._oneshot.one_shot_backend_exactly_one", v1=self.name))
-        kwargs: dict = dict(
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,  # own process group — cancel() can kill the group
-        )
+        kwargs: dict = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "start_new_session": True,  # own process group — cancel() can kill the group
+        }
         env = build_agent_env({**(self._env() or {}), **self.extra_env})
         # Sandbox runtime port (ADR 0075): on the host directly in `directory`, or isolated (ADR 0054) in a
         # hardened container or pod; the worktree state goes in via git bundle and the result comes back

@@ -755,6 +755,18 @@ def _llm_chat(
     return text.strip() + note
 
 
+def _chat_projects_list(projects: dict[str, dict]) -> str:
+    """Chat answer for the ``list`` command: every project with its loops."""
+    lines = []
+    for name, spec in projects.items():
+        if spec.get("_error"):
+            lines.append(f"✖ {name}: {spec['_error']}")
+            continue
+        loops = ", ".join(spec["loops"])
+        lines.append(f"● {name} — {loops}")
+    return "\n".join(lines) or t("chat.no_projects")
+
+
 def _chat(
     message: str,
     project_hint: str = "",
@@ -775,14 +787,7 @@ def _chat(
     if low in ("help", "hilfe", "?"):
         return t("chat.help")
     if low in ("list", "liste", "projekte"):
-        lines = []
-        for name, spec in projects.items():
-            if spec.get("_error"):
-                lines.append(f"✖ {name}: {spec['_error']}")
-                continue
-            loops = ", ".join(spec["loops"])
-            lines.append(f"● {name} — {loops}")
-        return "\n".join(lines) or t("chat.no_projects")
+        return _chat_projects_list(projects)
     if low.startswith(("show ", "spec ")):
         name = parts[1] if len(parts) > 1 else project_hint
         p = spec_path(name, projects)

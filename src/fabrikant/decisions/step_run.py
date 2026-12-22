@@ -63,6 +63,8 @@ URL_MAX_CHARS = 500
 WHY_MAX_CHARS = config.MAX_STEP_OUTPUT + 1_000
 PERMISSIONS_MAX = 50
 VALUES_MAX = 20
+HEAD_CHECKS_MAX = 100
+CHECK_STATES = ("green", "red", "pending", "not_started", "neutral")
 #: Scan depth when looking up the earlier decisions of a loop and trigger key (newest first).
 LOOKUP_PAGES = 5
 
@@ -80,7 +82,7 @@ _TEXT_FIELDS = {
     "pr_title": SHORT_MAX_CHARS,
     "head_sha": SHORT_MAX_CHARS,
 }
-FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier"})
+FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier", "head_checks"})
 REQUIRED = ("run_id", "loop", "step")
 
 
@@ -192,6 +194,54 @@ def _short_texts(raw: object, key: str, limit: int) -> list[str]:
     return list(raw)
 
 
+def checks_snapshot(checks: Any, head_sha: str) -> dict[str, Any]:
+    """The stored check snapshot of a merge gate: the required checks of ``head_sha`` with their latest state.
+
+    Bounded to what :func:`_head_checks` accepts (at most ``HEAD_CHECKS_MAX`` checks, names truncated to
+    ``SHORT_MAX_CHARS``), so a host answer cannot make gate creation fail."""
+    items = list(checks.check_states().items())[:HEAD_CHECKS_MAX]
+    items_out: list[dict[str, str]] = []
+    for name, state in items:
+        name = str(name)[:SHORT_MAX_CHARS]
+        if name:
+            items_out.append({"name": name, "state": state})
+    return {"head_sha": str(head_sha or ""), "checks": items_out}
+
+
+def _head_checks(raw: object) -> dict[str, Any] | None:
+    """Validate and normalize a stored ``head_checks`` snapshot (or ``None`` when absent)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or set(raw) - {"head_sha", "checks", "unavailable"}:
+        raise _invalid("head_checks")
+    head = raw.get("head_sha", "")
+    if not isinstance(head, str) or len(head) > SHORT_MAX_CHARS:
+        raise _invalid("head_checks")
+    unavailable = raw.get("unavailable", False)
+    if not isinstance(unavailable, bool):
+        raise _invalid("head_checks")
+    if unavailable:
+        if raw.get("checks") not in (None, []):
+            raise _invalid("head_checks")
+        out: dict[str, Any] = {"head_sha": head, "unavailable": True}
+        return {k: v for k, v in out.items() if v != ""}
+    if not head:
+        raise _invalid("head_checks")
+    checks_raw = raw.get("checks")
+    if not isinstance(checks_raw, list) or len(checks_raw) > HEAD_CHECKS_MAX:
+        raise _invalid("head_checks")
+    checks: list[dict[str, str]] = []
+    for item in checks_raw:
+        if not isinstance(item, Mapping) or set(item) != {"name", "state"}:
+            raise _invalid("head_checks")
+        name, state = item.get("name"), item.get("state")
+        if not isinstance(name, str) or not name or len(name) > SHORT_MAX_CHARS or state not in CHECK_STATES:
+            raise _invalid("head_checks")
+        checks.append({"name": name, "state": state})
+    out = {"head_sha": head, "checks": checks}
+    return out
+
+
 def _mapping(raw: object, key: str) -> dict[str, Any]:
     """``when`` (``{var: value | [values]}``) or ``values`` (``{var: value}``): short texts only."""
     if raw is None:
@@ -254,8 +304,11 @@ class StepRun(Kind):
         for key in ("when", "values"):
             if mapping := _mapping(subject.get(key), key):
                 stored[key] = mapping
+        if snapshot := _head_checks(subject.get("head_checks")):
+            stored["head_checks"] = snapshot
         # Decision 3: a secret-shaped value is refused, not masked (masking would hide part of what is approved).
         text = "\n".join(str(v) for k, v in stored.items() if k in _TEXT_FIELDS) + "\n" + "\n".join(permissions)
+        text += "\n" + "\n".join(c["name"] for c in (stored.get("head_checks") or {}).get("checks") or [])
         if found := secret_shapes(text):
             raise RequestInvalid(t("step_run.secret", what=", ".join(found)))
         return stored

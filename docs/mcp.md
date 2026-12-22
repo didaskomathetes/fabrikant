@@ -64,7 +64,7 @@ instead: the request opens a pull request, and merging or closing it decides. Wi
 pending JSON proposals become requests at server start.
 
 Anything returned to the agent (`get_run`, `list_runs`, `get_run_log`, `list_approvals`) is scrubbed: values of
-secret-looking keys are masked and secret patterns (bearer tokens, API keys, `key=value`, URLs with embedded credentials)
+secret-looking keys are masked and secret patterns (bearer tokens, API/AWS/Bedrock keys, `key=value`, URLs with embedded credentials)
 are redacted in strings. This is best-effort pattern matching, not a guarantee.
 
 **Decision requests** (ADR proposal 0078): an MCP client is an agent. It can list and read requests, create one

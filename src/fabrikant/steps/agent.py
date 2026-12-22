@@ -6,7 +6,7 @@ import contextlib
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import cancellation, config, metrics, pushpolicy, sandbox
@@ -610,24 +610,15 @@ def _cancel_and_flush_agent(
             _emit_failure_evidence(emit, {**last, **partial})
 
 
-def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
-    """Agent step via a pluggable backend (opencode, copilot, …).
-
-    Robustness against transient backend errors (ADR 0012):
-    - **Transport errors** during polling (`be.poll()`/`be.transcript()`
-      raise, e.g. opencode serve down/restart) do NOT kill the run — the
-      step keeps polling with backoff until the step timeout is reached. Only
-      then is the persistent error reported.
-    - **Status errors** (`poll()` → `failed` + `retryable`), a session that ended
-      with prose instead of an error (`prose_failure`), and text-classified
-      transient errors restart the session (`step.retries`, default 2 → max. 3
-      attempts, backoff 5s, 15s, …).
-    """
-    # `stale_after: 0` is the explicit staleness opt-out (ADR 0081), not "unset" —
-    # only a missing step value falls back to the environment/default.
+def _resolve_agent_stale_after(step: dict) -> int:
+    """The backend stale window; ``0`` is the explicit opt-out (ADR 0081), a missing value uses the env/default."""
     raw = step.get("stale_after")
     raw = os.environ.get("FABRIKANT_AGENT_STALE_AFTER", 900) if raw is None else raw
-    stale_after = int(str(raw))
+    return int(str(raw))
+
+
+def _validate_agent_backend_config(backend_name: str, endpoint: str, model: str) -> dict | None:
+    """Validate the known backend name and its endpoint/model requirements; the failure result or None."""
     if backend_name not in known_backends():
         raise ConfigError(
             _t(
@@ -636,8 +627,6 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 v2=", ".join(known_backends()),
             )
         )
-    endpoint = (step.get("endpoint") or os.environ.get("FABRIKANT_AGENT_ENDPOINT", "")).strip()
-    model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
     if backend_name == "opencode":
         # In the sandbox (ADR 0054) the config comes from the LLM connection — the endpoint
         # is ignored, only the model (<connection>/<model>) is needed.
@@ -652,6 +641,344 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         return failed(
             _t("steps.agent.backend_model_missing_step_model", backend_name=backend_name), FailureKind.ENVIRONMENT
         )
+    return None
+
+
+def _flush_agent_timeout_transcript(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    lg,
+    sname: str,
+    emitted_n: int,
+    recorded_n: int,
+    tool_counter: _ToolCallCounter,
+) -> None:
+    """Cancel a timed-out session and flush its remaining transcript to the log (best effort)."""
+    be.cancel(sid, workdir)
+    # suppress: in the timeout case the backend may be gone — a transcript error must not additionally
+    # crash the (already failed) step.
+    with contextlib.suppress(Exception):
+        messages = be.transcript(sid, workdir)
+        _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+        if lg is not None:
+            _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+
+
+def _agent_timeout_evidence(be: AgentBackend, sid: str, last: dict, emit) -> tuple[dict, str]:
+    """Timeout evidence from the last poll plus an optional one-shot CLI partial snapshot."""
+    # Flush the partial buffer (#427): what the CLI printed before the kill
+    # (stdout/stderr tails, idle time) goes into the run log *and* the record
+    # (_record_evidence below) instead of being discarded with the drain
+    # buffer. Declared interface: only one-shot CLI backends carry a snapshot.
+    partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
+    if not isinstance(partial, dict):
+        partial = {}
+    # Keep falsy-but-present snapshot values: `0` bytes / `0.0`s idle is the
+    # silent-hang evidence, not absence of evidence.
+    evidence = {
+        **last,
+        **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}},
+    }
+    tail = _emit_failure_evidence(emit, evidence)
+    return evidence, tail
+
+
+def _agent_timeout_kind(
+    be: AgentBackend, evidence: dict, progress: _Progress, t0: float, stale_after: int
+) -> FailureKind:
+    """Classify a timeout per ADR 0035 decision 2, with byte-level evidence for one-shot backends (ADR 0081)."""
+    now = time.time()
+    elapsed = max(0.0, now - t0)
+    # One window for both classifications: `stale_after: 0` (staleness opt-out)
+    # has no window — fall back to the whole run. Passing 0 verbatim would make
+    # `min(0, elapsed) == 0` and classify *every* timeout of an observable
+    # backend `transient`, even one that was actively working (ADR 0035 no. 2).
+    window = stale_after if stale_after > 0 else elapsed
+    kind = progress.timeout_kind(now, window, observable=not isinstance(be, OneShotCliBackend))
+    if isinstance(be, OneShotCliBackend) and (live := _liveness(evidence)) is not None:
+        idle_s, nbytes = live
+        # The window `poll` applies (silent-tool floor included): a session still
+        # allowed to be silent there is not a hang here either.
+        window = be.stale_window() or elapsed
+        kind = FailureKind.TRANSIENT if nbytes == 0 or idle_s >= min(window, elapsed) else FailureKind.OUTCOME
+    return kind
+
+
+def _agent_done_result(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    lg,
+    sname: str,
+    emitted_n: int,
+    recorded_n: int,
+    tool_counter: _ToolCallCounter,
+    t0: float,
+    last: dict,
+    backend_name: str,
+    model: str,
+    carry: dict,
+    billing: Billing,
+) -> dict:
+    """Finish a completed agent session: flush its transcript, log the final text and return the step result."""
+    # done: flush the rest of the conversation to the log (last message was "in progress").
+    messages = be.transcript(sid, workdir)
+    _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
+    if lg is not None:
+        _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+    # Final answer into the run log: one-shot backends (copilot/codex) have
+    # no transcript — without this line a 'pass' run that did nothing
+    # is not recognizable in the log (regression: review-pr 2026-10-18).
+    final_txt = (last.get("text") or "").strip()
+    if lg is not None and final_txt and not messages:
+        lg.event("message", step_name=sname, step_type="agent", text=final_txt)
+    if final_txt:
+        cap = config.AGENT_LOG_TEXT_CAP
+        emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
+    dur = round(time.time() - t0, 1)
+    tools = last.get("tools") or []
+    usage = _agent_usage(last, backend_name, model, carry, billing)
+    premium = last.get("premium_requests")
+    cost = usage.get("cost_usd")
+    calls = int(last.get("model_calls") or 0)
+    summary = (
+        f"{dur}s · {TokenCounts.from_usage(usage).summary()}"
+        + (f" · {calls} model calls" if calls else "")
+        + (f" · ${cost:.2f}" if cost else "")
+        + (f" · {premium} premium requests" if premium is not None else "")
+        + (f" · tools: {', '.join(tools[:5])}" if tools else "")
+    )
+    _record_cost(lg, sname, usage, last)
+    return {
+        "ok": True,
+        "summary": summary,
+        "output": _cap(last.get("text", "")),
+        "agent_session": sid,
+        "usage": usage,
+    }
+
+
+@dataclass
+class _AgentPollState:
+    """Per-attempt poll state: last payload, message/tool counters and error streak."""
+
+    last: dict = field(default_factory=dict)
+    emitted_n: int = 0
+    recorded_n: int = 0
+    fallback_tool_n: int = 0
+    ttft_recorded: bool = False
+    last_err: str = ""
+    err_streak: int = 0
+
+
+def _poll_agent_session(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    lg,
+    sname: str,
+    t0: float,
+    backend_name: str,
+    model: str,
+    state: _AgentPollState,
+    tool_counter: _ToolCallCounter,
+    progress: _Progress,
+) -> None:
+    """Poll once: update the last payload and stream newly completed messages to the log."""
+    last = be.poll(sid, workdir)
+    state.last = last
+    messages = be.transcript(sid, workdir)
+    progress.observe(messages, last)
+    if not state.ttft_recorded and _has_model_output(last):
+        state.ttft_recorded = True
+        # First seen on the terminal poll, the elapsed time is the session
+        # duration, not the time to the first token: not recorded.
+        if last.get("status") not in ("done", "failed"):
+            metrics.observe_agent_time_to_first_token(backend_name, model, time.time() - t0)
+    state.emitted_n = _emit_new_agent_messages(emit, messages, state.emitted_n)
+    if lg is not None:
+        state.recorded_n = _record_agent_messages(lg, messages, state.recorded_n, sname, counter=tool_counter)
+        tools = last.get("tools") or []
+        # `tool_calls` (name + arguments, parallel to `tools`) where the backend has them.
+        detailed = last.get("tool_calls") or tools
+        if not messages:
+            for tool in detailed[state.fallback_tool_n :]:
+                lg.event("tool_call", step_name=sname, step_type="agent", tool=tool)
+                tool_counter.from_fallback(tool)
+        # Also advance if the messages already carry the tools:
+        # otherwise a later empty transcript poll logs everything again.
+        state.fallback_tool_n = max(state.fallback_tool_n, len(tools))
+
+
+def _failed_agent_session(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    lg,
+    sname: str,
+    state: _AgentPollState,
+    tool_counter: _ToolCallCounter,
+    last: dict,
+    attempt: int,
+    max_retries: int,
+    backend_name: str,
+    model: str,
+    carry: dict,
+    billing: Billing,
+    wait_fn,
+) -> tuple[dict | None, dict]:
+    """Handle a failed poll: flush the transcript and either retry (None + updated carry) or fail."""
+    be.cancel(sid, workdir)
+    messages = be.transcript(sid, workdir)
+    state.emitted_n = _emit_new_agent_messages(emit, messages, state.emitted_n, flush=True)
+    if lg is not None:
+        state.recorded_n = _record_agent_messages(
+            lg, messages, state.recorded_n, sname, flush=True, counter=tool_counter
+        )
+    # Transient error / prose-only ending + attempts left → restart. The
+    # builder keeps its worktree, so a fresh session (like pr_review's
+    # verdict retry, #287) can continue after a session that "failed" only
+    # because the model ended with prose. Text-classified transient errors
+    # (e.g. a truncated stream) restart as well; context exhaustion does not.
+    exhausted = is_context_exhausted(str(last.get("text") or ""))
+    failure = _session_failure(last)
+    reason = _restart_reason(last, failure)
+    if reason and not exhausted and attempt < max_retries:
+        # Flush the evidence before restarting (#427): a stale session the
+        # retry heals must still leave its partial output in the
+        # run log — `_session_failed` (below) never runs on this path.
+        _emit_failure_evidence(emit, last)
+        _emit_liveness(emit, last)
+        wait = 5 * (attempt + 1)
+        # Note: the message key must be a literal inside `_t(...)` — the
+        # i18n guard test (tests/test_backend_i18n.py) statically extracts
+        # used keys only from direct calls.
+        kw = {
+            "backend_name": backend_name,
+            "v2": str(last.get("text", ""))[:80],
+            "wait": wait,
+            "v4": attempt + 2,
+            "v5": max_retries + 1,
+        }
+        if reason == "prose":
+            emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
+        else:
+            emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
+        carry = _agent_usage(last, backend_name, model, carry, billing)
+        try:
+            wait_fn(wait)
+        except cancellation.RunCanceled:
+            _cancel_and_flush_agent(
+                be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter, last
+            )
+            raise
+        return None, carry
+    usage = _agent_usage(last, backend_name, model, carry, billing)
+    _record_cost(lg, sname, usage, last)
+    return _session_failed(last, sid, usage, emit), carry
+
+
+def _agent_timeout_result(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    timeout: int,
+    t0: float,
+    stale_after: int,
+    emit,
+    lg,
+    sname: str,
+    state: _AgentPollState,
+    tool_counter: _ToolCallCounter,
+    progress: _Progress,
+    backend_name: str,
+    model: str,
+    carry: dict,
+    billing: Billing,
+) -> dict:
+    """Result of a session that timed out while polling."""
+    # Timeout (while condition false) — no retry: restarting a hanging
+    # session would only double the wait time.
+    _flush_agent_timeout_transcript(be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter)
+    # Make the timeout output usable: last known text + tools,
+    # so one sees WHAT the session was waiting for (instead of just
+    # "timeout after 1800s"). On a persistent backend error name
+    # the cause (ADR 0012).
+    usage = _agent_usage(state.last, backend_name, model, carry, billing)
+    _record_cost(lg, sname, usage, state.last)
+    evidence, tail = _agent_timeout_evidence(be, sid, state.last, emit)
+    if state.last_err:
+        err_extra: dict = {"usage": usage}
+        if record := _record_evidence(evidence, tail):
+            err_extra["output"] = _cap(record)
+        return failed(
+            _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=state.last_err[:120]),
+            FailureKind.TRANSIENT,
+            status=StepStatus.TIMEOUT.value,
+            **err_extra,
+        )
+    last = state.last
+    last_txt = (last.get("text") or "").strip()
+    tools = last.get("tools") or []
+    extra = ""
+    if last_txt:
+        extra += f" · last text: {last_txt[:160]}"
+    if tools:
+        extra += f" · Tools: {', '.join(tools[:8])}"
+    extra += _emit_liveness(emit, evidence, at_timeout=True)
+    # Classification per ADR 0035 decision 2, now with byte-level evidence for
+    # one-shot backends (ADR 0081, #466): a session that printed nothing or
+    # nothing within the staleness window hung (`transient`), one still
+    # printing at the timeout was working (`outcome`); without evidence the
+    # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
+    kind = _agent_timeout_kind(be, evidence, progress, t0, stale_after)
+    result_extra: dict = {"usage": usage}
+    # The record carries the triage evidence too (#466): partial tail plus
+    # liveness counts and pod diagnostics, not only the run log.
+    if record := _record_evidence(evidence, tail):
+        result_extra["output"] = _cap(record)
+    return failed(
+        f"agent timeout after {timeout}s (session {sid}){extra}",
+        kind,
+        status=StepStatus.TIMEOUT.value,
+        **result_extra,
+    )
+
+
+def _abort_agent_session(be: AgentBackend, sid: str | None, workdir: str, emit) -> None:
+    """Orphan guard: an exception mid-run aborts the session (H3), best effort."""
+    if not sid:
+        return
+    try:
+        be.cancel(sid, workdir)
+        emit(_t("steps.agent.agent_session_aborted_after_exception", sid=sid))
+    except Exception:  # nosec B110 # best-effort: optional failure ignored
+        pass
+
+
+def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
+    """Agent step via a pluggable backend (opencode, copilot, …).
+
+    Robustness against transient backend errors (ADR 0012):
+    - **Transport errors** during polling (`be.poll()`/`be.transcript()`
+      raise, e.g. opencode serve down/restart) do NOT kill the run — the
+      step keeps polling with backoff until the step timeout is reached. Only
+      then is the persistent error reported.
+    - **Status errors** (`poll()` → `failed` + `retryable`), a session that ended
+      with prose instead of an error (`prose_failure`), and text-classified
+      transient errors restart the session (`step.retries`, default 2 → max. 3
+      attempts, backoff 5s, 15s, …).
+    """
+    stale_after = _resolve_agent_stale_after(step)
+    endpoint = (step.get("endpoint") or os.environ.get("FABRIKANT_AGENT_ENDPOINT", "")).strip()
+    model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
+    if (config_failure := _validate_agent_backend_config(backend_name, endpoint, model)) is not None:
+        return config_failure
     be: AgentBackend = create_backend(backend_name, step, endpoint, model, stale_after)
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
     prompt += _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`
@@ -704,259 +1031,128 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 _emit_agent_prompt(emit, prompt)  # log the prompt only once
                 if lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
                     lg.event("prompt", step_name=sname, step_type="agent", text=prompt)
-            last: dict = {}
-            emitted_n = 0
-            recorded_n = 0
-            fallback_tool_n = 0
+            state = _AgentPollState()
             tool_counter = _ToolCallCounter(backend_name, model)
-            ttft_recorded = False  # time-to-first-token observed for this attempt?
-            last_err = ""  # last backend/transport error (empty = healthy)
-            err_streak = 0  # consecutive poll errors (for backoff)
             progress = _Progress(started=t0)
             poll_interval = _POLL_INTERVAL_MIN_S
 
             while time.time() < t0 + timeout:
                 if cancel_requested is not None and cancel_requested():
                     _cancel_and_flush_agent(
-                        be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                        be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter, state.last
                     )
                     raise cancellation.RunCanceled()
                 try:
-                    last = be.poll(sid, workdir)
-                    # Stream the conversation to the run log (newly completed messages).
-                    messages = be.transcript(sid, workdir)
-                    progress.observe(messages, last)
-                    if not ttft_recorded and _has_model_output(last):
-                        ttft_recorded = True
-                        # First seen on the terminal poll, the elapsed time is the session
-                        # duration, not the time to the first token: not recorded.
-                        if last.get("status") not in ("done", "failed"):
-                            metrics.observe_agent_time_to_first_token(backend_name, model, time.time() - t0)
-                    emitted_n = _emit_new_agent_messages(emit, messages, emitted_n)
-                    if lg is not None:
-                        recorded_n = _record_agent_messages(lg, messages, recorded_n, sname, counter=tool_counter)
-                        tools = last.get("tools") or []
-                        # `tool_calls` (name + arguments, parallel to `tools`) where the backend has them.
-                        detailed = last.get("tool_calls") or tools
-                        if not messages:
-                            for tool in detailed[fallback_tool_n:]:
-                                lg.event("tool_call", step_name=sname, step_type="agent", tool=tool)
-                                tool_counter.from_fallback(tool)
-                        # Also advance if the messages already carry the tools:
-                        # otherwise a later empty transcript poll logs everything again.
-                        fallback_tool_n = max(fallback_tool_n, len(tools))
+                    _poll_agent_session(
+                        be, sid, workdir, emit, lg, sname, t0, backend_name, model, state, tool_counter, progress
+                    )
                 except Exception as e:
                     # Transient backend/transport error (e.g. opencode serve
                     # down/restart): do NOT kill the run, keep polling within the
                     # step timeout (backoff). Only when the timeout
                     # is reached is the error reported (ADR 0012).
-                    err_streak += 1
-                    last_err = str(e)
+                    state.err_streak += 1
+                    state.last_err = str(e)
                     emit(
                         _t(
                             "steps.agent.agent_backend_error_retry_error",
                             backend_name=backend_name,
                             v2=str(e)[:80],
-                            err_streak=err_streak,
+                            err_streak=state.err_streak,
                         )
                     )
                     try:
-                        _wait(min(30, 5 * err_streak))
+                        _wait(min(30, 5 * state.err_streak))
                     except cancellation.RunCanceled:
                         _cancel_and_flush_agent(
-                            be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                            be,
+                            sid,
+                            workdir,
+                            emit,
+                            lg,
+                            sname,
+                            state.emitted_n,
+                            state.recorded_n,
+                            tool_counter,
+                            state.last,
                         )
                         raise
                     continue
-                err_streak = 0
-                last_err = ""
+                state.err_streak = 0
+                state.last_err = ""
+                last = state.last
                 if last["status"] == "done":
                     break
                 if last["status"] == "failed":
-                    be.cancel(sid, workdir)
-                    messages = be.transcript(sid, workdir)
-                    emitted_n = _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
-                    if lg is not None:
-                        recorded_n = _record_agent_messages(
-                            lg, messages, recorded_n, sname, flush=True, counter=tool_counter
-                        )
-                    # Transient error / prose-only ending + attempts left → restart. The
-                    # builder keeps its worktree, so a fresh session (like pr_review's
-                    # verdict retry, #287) can continue after a session that "failed" only
-                    # because the model ended with prose. Text-classified transient errors
-                    # (e.g. a truncated stream) restart as well; context exhaustion does not.
-                    exhausted = is_context_exhausted(str(last.get("text") or ""))
-                    failure = _session_failure(last)
-                    reason = _restart_reason(last, failure)
-                    if reason and not exhausted and attempt < max_retries:
-                        # Flush the evidence before restarting (#427): a stale session the
-                        # retry heals must still leave its partial output in the
-                        # run log — `_session_failed` (below) never runs on this path.
-                        _emit_failure_evidence(emit, last)
-                        _emit_liveness(emit, last)
-                        wait = 5 * (attempt + 1)
-                        # Note: the message key must be a literal inside `_t(...)` — the
-                        # i18n guard test (tests/test_backend_i18n.py) statically extracts
-                        # used keys only from direct calls.
-                        kw = dict(
-                            backend_name=backend_name,
-                            v2=str(last.get("text", ""))[:80],
-                            wait=wait,
-                            v4=attempt + 2,
-                            v5=max_retries + 1,
-                        )
-                        if reason == "prose":
-                            emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
-                        else:
-                            emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
-                        carry = _agent_usage(last, backend_name, model, carry, billing)
-                        try:
-                            _wait(wait)
-                        except cancellation.RunCanceled:
-                            _cancel_and_flush_agent(
-                                be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
-                            )
-                            raise
-                        break  # → next for iteration (new session)
-                    usage = _agent_usage(last, backend_name, model, carry, billing)
-                    _record_cost(lg, sname, usage, last)
-                    return _session_failed(last, sid, usage, emit)
+                    result, carry = _failed_agent_session(
+                        be,
+                        sid,
+                        workdir,
+                        emit,
+                        lg,
+                        sname,
+                        state,
+                        tool_counter,
+                        last,
+                        attempt,
+                        max_retries,
+                        backend_name,
+                        model,
+                        carry,
+                        billing,
+                        _wait,
+                    )
+                    if result is not None:
+                        return result
+                    break
                 try:
                     _wait(poll_interval)
                 except cancellation.RunCanceled:
                     _cancel_and_flush_agent(
-                        be, sid, workdir, emit, lg, sname, emitted_n, recorded_n, tool_counter, last
+                        be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter, last
                     )
                     raise
                 poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
             else:
-                # Timeout (while condition false) — no retry: restarting a hanging
-                # session would only double the wait time.
-                be.cancel(sid, workdir)
-                # Rest of the conversation into the log (last message was "in progress").
-                # suppress: in the timeout case the backend may be gone — a
-                # transcript error must not additionally crash the (already failed)
-                # step.
-                with contextlib.suppress(Exception):
-                    messages = be.transcript(sid, workdir)
-                    _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
-                    if lg is not None:
-                        _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
-                # Make the timeout output usable: last known text + tools,
-                # so one sees WHAT the session was waiting for (instead of just
-                # "timeout after 1800s"). On a persistent backend error name
-                # the cause (ADR 0012).
-
-                usage = _agent_usage(last, backend_name, model, carry, billing)
-                _record_cost(lg, sname, usage, last)
-                # Flush the partial buffer (#427): what the CLI printed before the kill
-                # (stdout/stderr tails, idle time) goes into the run log *and* the record
-                # (_record_evidence below) instead of being discarded with the drain
-                # buffer. Declared interface: only one-shot CLI backends carry a snapshot.
-                partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
-                if not isinstance(partial, dict):
-                    partial = {}
-                # Keep falsy-but-present snapshot values: `0` bytes / `0.0`s idle is the
-                # silent-hang evidence, not absence of evidence.
-                evidence = {
-                    **last,
-                    **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}},
-                }
-                tail = _emit_failure_evidence(emit, evidence)
-                if last_err:
-                    err_extra: dict = {"usage": usage}
-                    if record := _record_evidence(evidence, tail):
-                        err_extra["output"] = _cap(record)
-                    return failed(
-                        _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
-                        FailureKind.TRANSIENT,
-                        status=StepStatus.TIMEOUT.value,
-                        **err_extra,
-                    )
-                last_txt = (last.get("text") or "").strip()
-                tools = last.get("tools") or []
-                extra = ""
-                if last_txt:
-                    extra += f" · last text: {last_txt[:160]}"
-                if tools:
-                    extra += f" · Tools: {', '.join(tools[:8])}"
-                extra += _emit_liveness(emit, evidence, at_timeout=True)
-                # Classification per ADR 0035 decision 2, now with byte-level evidence for
-                # one-shot backends (ADR 0081, #466): a session that printed nothing or
-                # nothing within the staleness window hung (`transient`), one still
-                # printing at the timeout was working (`outcome`); without evidence the
-                # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
-                now = time.time()
-                elapsed = max(0.0, now - t0)
-                # One window for both classifications: `stale_after: 0` (staleness opt-out)
-                # has no window — fall back to the whole run. Passing 0 verbatim would make
-                # `min(0, elapsed) == 0` and classify *every* timeout of an observable
-                # backend `transient`, even one that was actively working (ADR 0035 no. 2).
-                window = stale_after if stale_after > 0 else elapsed
-                kind = progress.timeout_kind(now, window, observable=not isinstance(be, OneShotCliBackend))
-                if isinstance(be, OneShotCliBackend) and (live := _liveness(evidence)) is not None:
-                    idle_s, nbytes = live
-                    # The window `poll` applies (silent-tool floor included): a session still
-                    # allowed to be silent there is not a hang here either.
-                    window = be.stale_window() or elapsed
-                    kind = (
-                        FailureKind.TRANSIENT if nbytes == 0 or idle_s >= min(window, elapsed) else FailureKind.OUTCOME
-                    )
-                result_extra: dict = {"usage": usage}
-                # The record carries the triage evidence too (#466): partial tail plus
-                # liveness counts and pod diagnostics, not only the run log.
-                if record := _record_evidence(evidence, tail):
-                    result_extra["output"] = _cap(record)
-                return failed(
-                    f"agent timeout after {timeout}s (session {sid}){extra}",
-                    kind,
-                    status=StepStatus.TIMEOUT.value,
-                    **result_extra,
+                return _agent_timeout_result(
+                    be,
+                    sid,
+                    workdir,
+                    timeout,
+                    t0,
+                    stale_after,
+                    emit,
+                    lg,
+                    sname,
+                    state,
+                    tool_counter,
+                    progress,
+                    backend_name,
+                    model,
+                    carry,
+                    billing,
                 )
             if last["status"] != "done":
                 continue  # Retry path (transient error) → next for iteration
-            # done: flush the rest of the conversation to the log (last message was "in progress").
-            messages = be.transcript(sid, workdir)
-            _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
-            if lg is not None:
-                _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
-            # Final answer into the run log: one-shot backends (copilot/codex) have
-            # no transcript — without this line a 'pass' run that did nothing
-            # is not recognizable in the log (regression: review-pr 2026-10-18).
-            final_txt = (last.get("text") or "").strip()
-            if lg is not None and final_txt and not messages:
-                lg.event("message", step_name=sname, step_type="agent", text=final_txt)
-            if final_txt:
-                cap = config.AGENT_LOG_TEXT_CAP
-                emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
-            dur = round(time.time() - t0, 1)
-            tools = last.get("tools") or []
-            usage = _agent_usage(last, backend_name, model, carry, billing)
-            premium = last.get("premium_requests")
-            cost = usage.get("cost_usd")
-            calls = int(last.get("model_calls") or 0)
-            summary = (
-                f"{dur}s · {TokenCounts.from_usage(usage).summary()}"
-                + (f" · {calls} model calls" if calls else "")
-                + (f" · ${cost:.2f}" if cost else "")
-                + (f" · {premium} premium requests" if premium is not None else "")
-                + (f" · tools: {', '.join(tools[:5])}" if tools else "")
+            return _agent_done_result(
+                be,
+                sid,
+                workdir,
+                emit,
+                lg,
+                sname,
+                state.emitted_n,
+                state.recorded_n,
+                tool_counter,
+                t0,
+                last,
+                backend_name,
+                model,
+                carry,
+                billing,
             )
-            _record_cost(lg, sname, usage, last)
-            return {
-                "ok": True,
-                "summary": summary,
-                "output": _cap(last.get("text", "")),
-                "agent_session": sid,
-                "usage": usage,
-            }
         # for loop ended without return = unreachable (every path breaks off).
         raise RuntimeError(_t("steps.agent.agent_retry_loop_without_result", backend_name=backend_name, sid=sid))
     except Exception:
-        if sid:  # orphan guard: an exception mid-run aborts the session (H3)
-            try:
-                be.cancel(sid, workdir)
-                emit(_t("steps.agent.agent_session_aborted_after_exception", sid=sid))
-            except Exception:  # nosec B110 # best-effort: optional failure ignored
-                pass
+        _abort_agent_session(be, sid, workdir, emit)
         raise
