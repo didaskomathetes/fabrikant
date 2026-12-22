@@ -2,9 +2,38 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
+import pytest
+
 from fabrikant import config, spec_sources
+
+GH_DOCKERFILES = [
+    pytest.param(Path(__file__).resolve().parent.parent / "Dockerfile", id="server"),
+    pytest.param(
+        Path(__file__).resolve().parent.parent / "deploy" / "agent-sandbox" / "Dockerfile",
+        id="agent-sandbox",
+    ),
+]
+
+
+@pytest.mark.parametrize("dockerfile", GH_DOCKERFILES)
+def test_images_install_pinned_gh_release_with_checksum(dockerfile: Path):
+    """Debian's gh is too old for `gh api --slurp` (gh >= 2.48): both images pin an official release."""
+    text = dockerfile.read_text(encoding="utf-8")
+    version = re.search(r"^ARG GH_VERSION=(\d+)\.(\d+)\.(\d+)$", text, re.MULTILINE)
+    assert version is not None
+    assert tuple(map(int, version.groups())) >= (2, 48, 0)
+    assert "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" in text
+    for arch in ("AMD64", "ARM64"):
+        checksum = re.search(rf"^ARG GH_{arch}_SHA256=([0-9a-f]{{64}})$", text, re.MULTILINE)
+        assert checksum is not None
+    assert 'echo "${checksum}  /tmp/gh.tar.gz" | sha256sum -c -' in text
+    assert "COPY --from=gh /usr/local/bin/gh /usr/local/bin/gh" in text
+    final_stage = text.rsplit("\nFROM ", 1)[1]
+    assert "apt-get install" in final_stage
+    assert re.search(r"apt-get install[^\n]*\bgh\b", final_stage) is None
 
 
 def _checkout(root: Path) -> Path:
