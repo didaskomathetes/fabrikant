@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term
+  `bedrock-api-key-...`), and `AWS_BEARER_TOKEN_BEDROCK` is treated as a secret env name (#720).
 - `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
   starts by name after a five-minute grace, without pushing a re-trigger commit (#910).
 - The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,

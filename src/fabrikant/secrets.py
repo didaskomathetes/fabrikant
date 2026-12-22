@@ -198,17 +198,20 @@ _API_KEY_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|fbk_[A-Za-z0-9_-]{32,})"
 )
-# Amazon Bedrock API keys (bearer tokens, `AWS_BEARER_TOKEN_BEDROCK`): long-term IAM-user keys are
-# `ABSK` + standard base64 (~132 characters, AWS Bedrock API key format); short-term keys are
-# `bedrock-api-key-` + standard base64 of a SigV4-presigned URL. Verified against the AWS SDK Bedrock
-# token generator (`aws-bedrock-token-generator` 1.1.0,
+# Amazon Bedrock API keys (bearer tokens, `AWS_BEARER_TOKEN_BEDROCK`): long-term IAM-user keys start with
+# `ABSK` followed by base64, as documented in the AWS Bedrock User Guide ("API keys",
+# https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html); short-term keys are
+# `bedrock-api-key-` + standard base64 of a SigV4-presigned URL. The short-term shape is verified against
+# the AWS SDK Bedrock token generator (`aws-bedrock-token-generator` 1.1.0,
 # https://pypi.org/project/aws-bedrock-token-generator/1.1.0/, `token_generator.py`:
 # `AUTH_PREFIX = "bedrock-api-key-"` and `base64.b64encode(presigned_url.encode("utf-8"))` of the
-# presigned `https://bedrock.amazonaws.com/` URL with `Action=CallWithBearerToken` and `&Version=1`).
-# The SDK encodes with standard base64 (`+/`); accept the URL-safe alphabet (`-_`) as well so a
-# key that went through a URL-safe encoder is still masked as a whole, not cut at the first `-`/`_`.
+# presigned `bedrock.amazonaws.com/` URL with `Action=CallWithBearerToken` and `&Version=1` appended).
+# The long-term key length is not fixed here: mask any `ABSK` + base64 run of at least 16 characters, so a
+# shorter key is still masked as a whole. The SDK encodes with standard base64 (`+/`); accept the URL-safe
+# alphabet (`-_`) as well so a key that went through a URL-safe encoder is still masked as a whole, not cut
+# at the first `-`/`_`.
 _BEDROCK_API_KEY_RE = re.compile(
-    r"(?:\bABSK[A-Za-z0-9+/_-]{120,}={0,2}(?![A-Za-z0-9+/_=-])"
+    r"(?:\bABSK[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])"
     r"|\bbedrock-api-key-[A-Za-z0-9+/_-]{8,}={0,2}(?![A-Za-z0-9+/_=-]))"
 )
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the

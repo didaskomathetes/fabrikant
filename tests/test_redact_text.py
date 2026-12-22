@@ -11,6 +11,7 @@ from fabrikant import secrets
 
 # Synthetic Bedrock keys of the verified shapes (never real keys).
 BEDROCK_LONG_TERM = "ABSK" + base64.b64encode(bytes(range(96))).decode("ascii")  # 4 + 128 = 132 chars
+BEDROCK_LONG_TERM_SHORT = "ABSK" + base64.b64encode(bytes(range(12))).decode("ascii")  # 4 + 16 = 20 chars
 BEDROCK_LONG_TERM_PADDED = "ABSK" + base64.b64encode(bytes(range(95))).decode("ascii")  # ends with "="
 BEDROCK_LONG_TERM_URLSAFE = "ABSK" + base64.urlsafe_b64encode(bytes(range(96))).decode("ascii")
 BEDROCK_SHORT_TERM = "bedrock-api-key-" + base64.b64encode(
@@ -33,6 +34,7 @@ BEDROCK_SHORT_TERM_URLSAFE = "bedrock-api-key-" + base64.urlsafe_b64encode(
         ("key sk-abcdefghijklmnopqrstuvwx", "sk-abcdefghijklmnopqrstuvwx"),
         ("token ghp_abcdefghijklmnopqrstuvwxyz0123", "ghp_abcdefghijklmnopqrstuvwxyz0123"),
         (f"bedrock long-term key {BEDROCK_LONG_TERM} leaked", BEDROCK_LONG_TERM),
+        (f"bedrock short long-term key {BEDROCK_LONG_TERM_SHORT} leaked", BEDROCK_LONG_TERM_SHORT),
         (f"bedrock padded long-term key {BEDROCK_LONG_TERM_PADDED} leaked", BEDROCK_LONG_TERM_PADDED),
         (f"bedrock urlsafe long-term key {BEDROCK_LONG_TERM_URLSAFE} leaked", BEDROCK_LONG_TERM_URLSAFE),
         (f"bedrock short-term key {BEDROCK_SHORT_TERM} leaked", BEDROCK_SHORT_TERM),
@@ -58,6 +60,7 @@ def test_redact_patterns(line: str, secret: str) -> None:
     "key",
     [
         BEDROCK_LONG_TERM,
+        BEDROCK_LONG_TERM_SHORT,
         BEDROCK_LONG_TERM_PADDED,
         BEDROCK_LONG_TERM_URLSAFE,
         BEDROCK_SHORT_TERM,
@@ -73,7 +76,7 @@ def test_bedrock_keys_are_masked_in_alerts_and_flagged_as_secret_shapes(key: str
 @pytest.mark.parametrize(
     "text",
     [
-        "ABSK" + "A" * 119,  # too short for a long-term key
+        "ABSK" + "A" * 15,  # too short for a long-term key
         "bedrock-api-key-" + "A" * 7,  # too short for a short-term key
         "bedrock-api-key-abc def",  # non-base64 payload
     ],
