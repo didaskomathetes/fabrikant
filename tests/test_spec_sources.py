@@ -179,6 +179,41 @@ def test_register_target_paused_rejects_broken_spec_without_registering(tmp_path
     assert spec_sources.registered_targets() == []
 
 
+def test_register_target_paused_persists_pause_before_registry(tmp_path, monkeypatch):
+    """A scheduler tick between registry write and pause must never see the project active."""
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    write = spec_sources._write_registry
+    seen = []
+
+    def checking_write(roots):
+        seen.append(pause.effective_state("svc", "l1"))
+        write(roots)
+
+    monkeypatch.setattr(spec_sources, "_write_registry", checking_write)
+    spec_sources.register_target(repo, paused=True, actor="t")
+    assert seen == ["paused"]
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_register_target_paused_rolls_back_pause_when_registry_write_fails(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+
+    def boom(roots):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(spec_sources, "_write_registry", boom)
+    with pytest.raises(OSError):
+        spec_sources.register_target(repo, paused=True, actor="t")
+    assert spec_sources.registered_targets() == []
+    assert pause.effective_state("svc", "l1") == "active"
+
+
 # ---------------------------------------------------------------- Conflicts
 def test_conflict_first_source_wins_and_is_reported(tmp_path, monkeypatch, projects_dir):
     env_dir = tmp_path / "envdir"

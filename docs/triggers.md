@@ -131,7 +131,10 @@ Two instances polling the same repository then duplicate comments, PRs and revie
 paused and resume it when the other instance is out of the way:
 `fabrikant project add <path> --paused` (API: `POST /api/projects` with `{"path": "...", "paused": true}`).
 The pause state lives in the shared run store, so it survives restarts and applies to every instance on
-the same database.
+the same database. For migrations and restores you can instead start the whole process with
+`FABRIKANT_TRIGGERS=paused`: no trigger fires or polls and queued trigger runs are discarded, while manual
+runs stay allowed. Unset it (or set `active`) and restart to resume all triggers; project and loop pauses
+stay in effect.
 
 State per project and loop: `active` | `paused` (triggers don't fire, manual runs allowed) | `disabled`
 (additionally no manual runs). Project state beats loop state; running runs finish. Optional `until` (ISO 8601,

@@ -461,6 +461,32 @@ def execution_is_dispatcher() -> bool:
     return configured_execution() == EXECUTION_DISPATCHER
 
 
+TRIGGERS_ENV = "FABRIKANT_TRIGGERS"
+TRIGGERS_ACTIVE = "active"  # scheduler triggers fire and poll as usual (default)
+TRIGGERS_PAUSED = "paused"  # server-wide: no trigger fires or polls; manual runs stay allowed
+DEFAULT_TRIGGERS = TRIGGERS_ACTIVE
+TRIGGER_MODES = frozenset({TRIGGERS_ACTIVE, TRIGGERS_PAUSED})
+
+
+def configured_triggers(environ: Mapping[str, str] | None = None) -> str:
+    """Server-wide trigger switch (FABRIKANT_TRIGGERS, default :data:`DEFAULT_TRIGGERS`).
+
+    ``paused`` keeps the scheduler from firing or polling any trigger (and discards queued trigger runs),
+    while manual runs stay allowed — useful for migrations and restores next to another instance. Empty/unset
+    counts as the default; any other value raises :class:`ValueError`."""
+    raw = (os.environ if environ is None else environ).get(TRIGGERS_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_TRIGGERS
+    if raw not in TRIGGER_MODES:
+        raise ValueError(t("config.triggers_invalid", env=TRIGGERS_ENV, value=raw))
+    return raw
+
+
+def triggers_paused() -> bool:
+    """True when all triggers are paused server-wide (``FABRIKANT_TRIGGERS=paused``)."""
+    return configured_triggers() == TRIGGERS_PAUSED
+
+
 DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
 DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
 
@@ -570,6 +596,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back "
         "until it re-arms) or `stop` (held back until restart)",
         "`off`",
+    ),
+    EnvVar(
+        "FABRIKANT_TRIGGERS",
+        _G,
+        "Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are "
+        "discarded; manual runs stay allowed) — useful for migrations and restores next to another instance",
+        "`active`",
     ),
     EnvVar("FABRIKANT_PORT", _S, "Port of `fabrikant serve` (`--port` wins)", "`8321`"),
     EnvVar(

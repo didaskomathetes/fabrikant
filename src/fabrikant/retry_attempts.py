@@ -80,8 +80,7 @@ class _Attempt:
         c = self.chain
         if self.manual:
             return pause.manual_block_reason(c.project, c.loop)
-        state = pause.effective_state(c.project, c.loop)
-        return None if state == pause.ACTIVE else state
+        return pause.trigger_block_reason(c.project, c.loop)
 
     def abort(self, reason: str) -> None:
         """Attempt does not start: release the claim without consuming budget.
