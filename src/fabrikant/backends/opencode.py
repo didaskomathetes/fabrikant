@@ -374,7 +374,7 @@ class OpenCodeBackend:
     def send_prompt(self, session_id: str, prompt: str, directory: str) -> None:
         self._require_api().send_prompt(session_id, prompt, directory)
 
-    def poll(self, session_id: str, directory: str) -> dict:
+    def poll(self, session_id: str, directory: str) -> dict:  # noqa: C901 - pre-existing (#904)
         """→ {status: running|done|failed, text, tokens, cost, tools}
 
         Status logic (empirically verified, opencode 1.19; 2.x shape is

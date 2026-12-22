@@ -752,7 +752,7 @@ def _llm_chat(
     return text.strip() + note
 
 
-def _chat(
+def _chat(  # noqa: C901 - pre-existing (#904)
     message: str,
     project_hint: str = "",
     req_id: str = "",

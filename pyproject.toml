@@ -170,10 +170,15 @@ select = [
     "B",    # flake8-bugbear
     "UP",   # pyupgrade
     "SIM",  # simplify
+    "C4",   # flake8-comprehensions
+    "C90",  # mccabe cyclomatic complexity (max 20, see [tool.ruff.lint.mccabe])
 ]
 ignore = [
     "E501",  # line length — handled by ruff format
 ]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011", "S101"]

@@ -363,7 +363,7 @@ def _emit_agent_retry(
     emit, backend_name: str, reason: str, wait: int, attempt: int, max_retries: int, *, prose: bool = False
 ) -> None:
     """Emit the retry notice for a restarted session (existing i18n keys, literal for the i18n guard)."""
-    kw = dict(backend_name=backend_name, v2=str(reason)[:80], wait=wait, v4=attempt + 2, v5=max_retries + 1)
+    kw = {"backend_name": backend_name, "v2": str(reason)[:80], "wait": wait, "v4": attempt + 2, "v5": max_retries + 1}
     if prose:
         emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
     else:
@@ -880,7 +880,7 @@ def _finish_done_agent_session(
     }, None
 
 
-def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
+def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:  # noqa: C901 - pre-existing (#904)
     """Agent step via a pluggable backend (opencode, copilot, …).
 
     Robustness against transient backend errors (ADR 0012):

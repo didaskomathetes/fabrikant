@@ -164,6 +164,48 @@ system's CAs. Do not weaken it with `sslmode` in the URL.
 The chart does not move run records of an installation that used SQLite on the volume before (#85); state files
 under `/data/state` stay on the volume until #86.
 
+## NetworkPolicy for the server
+
+The server pod runs the scheduler, the API and every **unsandboxed** shell step and check. With
+`networkPolicy.enabled: true` the chart renders a `NetworkPolicy` for the server pod only (the dispatcher keeps its
+own ingress-deny policy and step pods are isolated by `deploy/helm/fabrikant-steps`):
+
+- **Ingress** on `containerPort` only from pods in the release namespace and, when `vpcCidr` is set, from the VPC.
+- **Egress** to pods in the release namespace (the database), cluster DNS (`networkPolicy.dns`), the VPC and the
+  Kubernetes API server addresses on `allowedPorts` (default `443`), `extraAllowedCidrs` on `allowedPorts`, and
+  `0.0.0.0/0` on `allowedPorts` except `blockedCidrs` (RFC 1918, link-local / cloud metadata `169.254.0.0/16`,
+  CGNAT and other special-purpose ranges). That blocks the instance metadata service and private networks unless
+  you explicitly allow a CIDR.
+
+### Kubernetes API and the pre-DNAT ClusterIP pitfall
+
+`networkPolicy.apiServerAddresses` lists the control-plane addresses (the API server's ENIs or their VPC prefix,
+e.g. `10.0.0.0/16`) and, on AWS VPC CNI with `enableNetworkPolicy`, the **`kubernetes` Service ClusterIP**
+(e.g. `172.20.0.1/32`). VPC CNI's eBPF policy agent matches egress rules against the **pre-DNAT** destination:
+allowing only the API server's ENIs is not enough, because the server connects to the `kubernetes` Service
+ClusterIP and the rule is evaluated before kube-proxy translates it. Without the ClusterIP rule startup hangs
+(#565, with empty logs and a restarting pod).
+
+When `apiServerAddresses` is empty, the chart tries to discover both values from the cluster at install/upgrade
+time via Helm's `lookup` (the `kubernetes` Service's `clusterIP` in the `default` namespace and its Endpoints
+addresses). `helm template` and `--dry-run` have no cluster access, so set `apiServerAddresses` explicitly there
+and whenever the API endpoint is not visible to Helm. A typical EKS setup:
+
+```yaml
+networkPolicy:
+  enabled: true
+  vpcCidr: 10.0.0.0/16                  # the VPC; allows the API server ENIs and VPC ingress
+  apiServerAddresses:
+    - 172.20.0.1/32                     # kubernetes Service ClusterIP (pre-DNAT guard)
+  extraAllowedCidrs: []
+  allowedPorts: [443]
+```
+
+`helm upgrade` re-renders the policy; re-run it (or pass the ClusterIP explicitly) if the cluster's Service
+ClusterIP changes. The policy needs a network plugin that enforces NetworkPolicies (e.g. VPC CNI with
+`enableNetworkPolicy=true`, Calico or Cilium). With `chatMcp.enabled` its separate additive NetworkPolicy still
+admits the chat proxy on the chat MCP port.
+
 ## Kubernetes sandbox runtime
 
 With `sandbox.kubernetes.enabled` the server creates one pod per agent session and per `sandboxed: true` shell step in

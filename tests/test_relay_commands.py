@@ -139,16 +139,16 @@ class FakeGitHub:
 
 
 def make_task(number=ISSUE, labels=(LABELS.task,), body=BODY, **kw) -> Task:
-    base = dict(
-        number=number,
-        title="Import",
-        body=body,
-        labels=frozenset(labels),
-        author="me",
-        created_at=NOW - timedelta(days=2),
-        label_actor="me",
-        label_at=NOW - timedelta(days=1),
-    )
+    base = {
+        "number": number,
+        "title": "Import",
+        "body": body,
+        "labels": frozenset(labels),
+        "author": "me",
+        "created_at": NOW - timedelta(days=2),
+        "label_actor": "me",
+        "label_at": NOW - timedelta(days=1),
+    }
     return Task(**{**base, **kw})
 
 

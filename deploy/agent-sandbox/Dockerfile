@@ -40,6 +40,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && mkdir /opt/opencode && tar -xzf /tmp/opencode.tar.gz -C /opt/opencode \
     && find /opt/opencode -maxdepth 2 -type f -name opencode -exec install -m 0755 {} /usr/local/bin/opencode \;
 
+# GitHub CLI from its official release: Debian's package (2.46) predates `gh api --slurp` (2.48),
+# which project helper scripts use. Pinned version + SHA-256 per architecture.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS gh
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG GH_VERSION=2.108.0
+ARG GH_AMD64_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG GH_ARM64_SHA256=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+# Deliberately unpinned (hadolint DL3008), as in the build-tool stages above.
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "$(dpkg --print-architecture)" in \
+        amd64) arch=amd64; checksum="${GH_AMD64_SHA256}" ;; \
+        arm64) arch=arm64; checksum="${GH_ARM64_SHA256}" ;; \
+        *) echo "Unsupported GitHub CLI architecture" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/gh.tar.gz \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" \
+    && echo "${checksum}  /tmp/gh.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/gh.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${arch}/bin/gh" /usr/local/bin/gh \
+    && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${arch}"
+
 # Base: Node (agent CLIs are npm packages), pinned by digest.
 FROM node:24-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9
 
@@ -54,7 +80,7 @@ ARG PYTHON_VERSION=3.13.13
 # Deliberately unpinned (hadolint DL3008), as in the opencode stage above.
 # hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git gh ripgrep python3 python3-venv \
+    && apt-get install -y --no-install-recommends ca-certificates git ripgrep python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 # uv (Python projects), pinned by digest.
@@ -82,6 +108,7 @@ RUN HOME=/tmp/copilot-unpack copilot --version \
     && chmod -R a+rX,go-w "$COPILOT_PKG_CACHE_HOME"
 
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+COPY --from=gh /usr/local/bin/gh /usr/local/bin/gh
 
 # Mount points (read-only root FS: docker would otherwise create them at runtime; explicit here).
 # /home/agent and /work are tmpfs with mode=1777 (render_docker_cmd), /out is 0777 on the host.
@@ -105,4 +132,4 @@ USER 10001:10001
 WORKDIR /work
 
 # fabrikant sets `--entrypoint sh` and the exchange entrypoint itself; without fabrikant: show versions.
-CMD ["sh", "-c", "git --version && claude --version && codex --version && copilot --version && opencode --version"]
+CMD ["sh", "-c", "git --version && gh --version && claude --version && codex --version && copilot --version && opencode --version"]

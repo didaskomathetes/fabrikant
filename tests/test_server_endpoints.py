@@ -56,6 +56,7 @@ EXPECTED = {
     ],
     ProjectEndpointsMixin: [
         "_get_projects",
+        "_post_projects",
         "_get_spec_file",
         "_get_spec",
         "_get_flow",

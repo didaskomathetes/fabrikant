@@ -328,7 +328,7 @@ def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: 
         return
     if current is None or not any(current.get(field) for field in pauseartifacts.ARTIFACT_FIELDS):
         return
-    cleared = {field: "" for field in pauseartifacts.ARTIFACT_FIELDS}
+    cleared = dict.fromkeys(pauseartifacts.ARTIFACT_FIELDS, "")
     try:
         STORE.update_fields(project, run_id, cleared)
         current.update(cleared)

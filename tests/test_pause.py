@@ -43,6 +43,28 @@ def test_default_active(proj):
     assert pause.manual_block_reason("p", "l") is None
 
 
+def test_server_wide_trigger_switch_pauses_all_triggers(proj, monkeypatch):
+    monkeypatch.setenv(config.TRIGGERS_ENV, config.TRIGGERS_PAUSED)
+    assert pause.trigger_blocked("p", "l")
+    assert pause.trigger_block_reason("p", "l") == pause.PAUSED
+    assert pause.effective_state("p", "l") == "active"  # not a persisted project state
+    assert pause.manual_block_reason("p", "l") is None  # manual runs stay allowed
+
+
+def test_server_wide_trigger_switch_validation(monkeypatch):
+    monkeypatch.setenv(config.TRIGGERS_ENV, "bogus")
+    with pytest.raises(ValueError):
+        config.configured_triggers()
+
+
+def test_scheduler_skips_triggers_when_globally_paused(proj, monkeypatch):
+    fired = []
+    monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
+    monkeypatch.setenv(config.TRIGGERS_ENV, config.TRIGGERS_PAUSED)
+    Scheduler().tick()
+    assert fired == []
+
+
 def test_paused_blocks_triggers_not_manual(proj):
     pause.set_state("p", "l", "paused", actor="t")
     assert pause.trigger_blocked("p", "l")
