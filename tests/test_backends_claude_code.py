@@ -525,6 +525,41 @@ def test_parse_partial_exposes_tools_and_text_while_running():
     assert done["text"] == "pong" and done["tokens"]["output"] == 4 and done["cost"] == 0.13
 
 
+def test_parse_expired_oauth_token_is_actionable_auth_failure():
+    """Issue #543: expired subscription token → `auth` class + actionable credential hint."""
+    result = {
+        **SUCCESS_JSON,
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "api_error_status": 401,
+        "is_api_error_message": True,
+        "result": "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.",
+    }
+    r = _backend()._parse(_stream(result), "", 0)
+    assert r["status"] == "failed" and r["failure_kind"] == "auth"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" in r["text"] and "ANTHROPIC_API_KEY" in r["text"]
+    assert "OAuth token revoked" in r["text"]
+    r2 = _backend()._parse(_stream(result), "", 1)
+    assert r2["failure_kind"] == "auth" and "CLAUDE_CODE_OAUTH_TOKEN" in r2["text"]
+
+
+def test_parse_401_with_terse_or_empty_result_is_auth_and_keeps_usage():
+    """Issue #543 review: api_error_status 401 is authoritative even when `result` is empty or terse."""
+    tokens = TokenCounts(input=2 + 16223 + 11168, output=4, cache_read=11168, cache_write=16223).as_poll()
+    for text in ("", "unauthorized"):
+        result = {
+            **SUCCESS_JSON,
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "api_error_status": 401,
+            "result": text,
+        }
+        r = _backend()._parse(_stream(result), "", 0)
+        assert r["status"] == "failed" and r["failure_kind"] == "auth"
+        assert "CLAUDE_CODE_OAUTH_TOKEN" in r["text"] and "ANTHROPIC_API_KEY" in r["text"]
+        assert r["tokens"] == tokens and r["cost"] == 0.13
+
+
 def test_stream_events_skips_lines_that_are_no_json_object():
     assert list(claude_code._stream_events('noise\n[1]\n{"type": "a"}\n\n{"type": "b"}')) == [
         {"type": "a"},

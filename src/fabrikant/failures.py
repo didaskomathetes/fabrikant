@@ -235,6 +235,13 @@ _AGENT_SELF_RESETTING = re.compile(
     r"limit will reset|limit reached\W{1,5}resets (?:at |in )?\d|quota exceeded\b[^\n]{0,160}?\bper (?:second|minute|hour|day)\b",
     re.IGNORECASE,
 )
+_AGENT_AUTH = re.compile(
+    # A dead OAuth login ("OAuth token revoked. Please log in again") carries no status code.
+    r"oauth token (?:has |was )?(?:been )?(?:revoked|expired)|"
+    r"failed to authenticate|please log in again|please run /login|not logged in"
+    rf"|invalid api key|authentication_error|invalid bearer token|{_HTTP_CODE_CONTEXT}401\b|401 unauthorized",
+    re.IGNORECASE,
+)
 # A code-host credential failure (GitHub 401 "Bad credentials", expired installation token, missing login).
 # Also used for a cleanly-ended agent session whose final answer reports that its GitHub work was blocked (#534):
 # the run must not be recorded as a pass when push/reply never landed.
@@ -276,7 +283,6 @@ _AGENT_ENVIRONMENT = re.compile(
     r"insufficient_quota|check your (?:plan and )?billing|billing (?:details|issue|error|problem)"
     r"|credit balance is too low|payment required|quota exceeded|usage limit reached"
     r"|hit your usage limit|usage_limit_reached|credits_depleted"
-    r"|invalid api key|authentication_error"
     r"|model \S+ (?:from --model flag )?is not available|model not found",
     re.IGNORECASE,
 )
@@ -351,6 +357,11 @@ def classify_agent_output(text: str) -> Failure:
         return Failure(_F.OUTCOME)
     if _AGENT_SELF_RESETTING.search(text):
         return Failure(_F.TRANSIENT)
+    # A git/gh/curl credential error is the code host's login (#534), not the agent's own (#543).
+    if is_strong_github_auth_failure(text):
+        return Failure(_F.ENVIRONMENT)
+    if _AGENT_AUTH.search(text):
+        return Failure(_F.AUTH)
     if _AGENT_ENVIRONMENT.search(text) or is_github_auth_failure(text):
         return Failure(_F.ENVIRONMENT)
     if _AGENT_TRANSIENT.search(text):
