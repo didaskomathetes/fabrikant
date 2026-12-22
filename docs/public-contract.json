@@ -75,6 +75,7 @@
   "cli/pause/<loop>": {},
   "cli/pause/<project>": {"required": true},
   "cli/project": {},
+  "cli/project/--paused": {"types": ["switch"]},
   "cli/project/<action>": {"required": true, "values": ["add"]},
   "cli/project/<path>": {"required": true},
   "cli/reject": {},

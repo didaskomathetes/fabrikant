@@ -125,6 +125,14 @@ Every trigger type takes `type`.
 
 ## Pause / Disable (ADR 0019)
 
+**Second instance / restore:** with `reconcile` triggers (ADR 0011/0014), a fresh installation has no
+previous runs, so its first poll starts runs for every open issue and PR (up to `max_per_poll` per poll).
+Two instances polling the same repository then duplicate comments, PRs and reviews. Register the project
+paused and resume it when the other instance is out of the way:
+`fabrikant project add <path> --paused` (API: `POST /api/projects` with `{"path": "...", "paused": true}`).
+The pause state lives in the shared run store, so it survives restarts and applies to every instance on
+the same database.
+
 State per project and loop: `active` | `paused` (triggers don't fire, manual runs allowed) | `disabled`
 (additionally no manual runs). Project state beats loop state; running runs finish. Optional `until` (ISO 8601,
 without a time zone = UTC) → automatic resume. Persisted in the run store (`loop_states` table; not in the spec,

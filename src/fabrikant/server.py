@@ -288,6 +288,14 @@ ROUTES: tuple[Route, ...] = (
         "`queued_resumes` = approved runs waiting for a slot (as in `/api/schedule`)",
     ),
     Route(
+        "POST",
+        "/api/projects",
+        _H._post_projects,
+        "Register the fabrikant spec of a target repository (ADR 0047); `paused: true` registers it paused "
+        "(ADR 0019) so reconcile triggers do not fire on a second instance",
+        body='{"path","paused"?}',
+    ),
+    Route(
         "GET",
         f"{_PROJECT}/spec",
         _H._get_spec,
