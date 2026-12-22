@@ -197,8 +197,9 @@ def token_from_env_file(env_file: Path, env_key: str) -> str:
 
 # Safety margin before a sandbox step starts: a token this close to expiry would otherwise fail mid-run (#534).
 TOKEN_EXPIRY_MARGIN_S = 300.0
-# GitHub App installation tokens (`ghs_…`) live one hour from minting; a rotated token file's mtime is a
-# conservative fallback when no explicit `<KEY>_EXPIRES_AT` metadata was written (older refresher versions).
+# GitHub App installation tokens (`ghs_…`) live one hour from minting. Without `<KEY>_EXPIRES_AT` metadata (older
+# refresher versions) the token file's mtime gives the latest possible expiry: every write to the file bumps it, also
+# one of another role's token, so it can prove a token stale but never fresh.
 _INSTALLATION_TOKEN_LIFETIME_S = 3600.0
 
 
@@ -227,7 +228,8 @@ def parse_token_expiry(value: object) -> float | None:
 
 
 def token_expiry_from_env_file(env_file: Path, env_key: str, token: str) -> float | None:
-    """Expiry of a file-sourced token: explicit ``<KEY>_EXPIRES_AT``, else mtime + 1h for ``ghs_`` tokens."""
+    """Expiry of a file-sourced token: its own ``<KEY>_EXPIRES_AT``, else for ``ghs_`` tokens the latest possible
+    one (file mtime + 1h)."""
     explicit = parse_token_expiry(_env_file_value(env_file, f"{env_key}_EXPIRES_AT"))
     if explicit is not None:
         return explicit
@@ -266,17 +268,23 @@ def token_expiry(role: str = "dev") -> float | None:
 
 
 def token_expiry_problem(
-    role: str = "dev", *, margin_s: float = TOKEN_EXPIRY_MARGIN_S, now: float | None = None
+    role: str = "dev",
+    *,
+    timeout_s: float = 0.0,
+    margin_s: float = TOKEN_EXPIRY_MARGIN_S,
+    now: float | None = None,
 ) -> str | None:
-    """Why a sandbox step must not start with this role's token, or ``None`` if fresh/unknown.
+    """Why a sandbox step of ``timeout_s`` must not start with this role's token, or ``None`` if fresh/unknown.
 
-    A token expiring within ``margin_s`` (or already expired) is rejected before the step starts, so finished
-    work is preserved for a retry with a refreshed token instead of failing mid-run (#534)."""
+    The token must outlive the step by ``margin_s``, so finished work never meets an expired one (#534). A token the
+    token file carries only needs the margin: the sandbox runtimes deliver its rotations while the step runs (#573),
+    and a 1h installation token could never cover a longer step."""
     tok, expiry = _token_and_expiry(role)
     if not tok or expiry is None:
         return None
     remaining = expiry - (time.time() if now is None else now)
-    if remaining > margin_s:
+    refreshed_in_step = bool(token_from_env_file(token_env_file(), GH_TOKEN_ENV[role]))
+    if remaining > margin_s + (0.0 if refreshed_in_step else timeout_s):
         return None
     seconds = int(max(0.0, math.ceil(remaining)))
     return t("gitops.github_token_expiring", role=role, seconds=seconds)

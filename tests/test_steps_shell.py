@@ -8,6 +8,7 @@ Regression: issue #62 (add-acceptance step in the triage loop).
 
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -526,6 +527,17 @@ def test_shell_github_identity_keeps_project_env(tmp_path, monkeypatch):
     res = _step_shell(_ctx(tmp_path), step, NOOP)
     assert res["ok"] is True
     assert "/home/someone|tok" in res["output"]
+
+
+@pytest.mark.parametrize(("timeout", "ok"), [(5400, False), (600, True)])
+def test_shell_sandboxed_token_must_outlive_the_step_timeout(tmp_path, monkeypatch, timeout, ok):
+    """The preflight measures the token against the step's own timeout (#534)."""
+    monkeypatch.setenv("GITHUB_TOKEN", "tok-dev")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(time.time() + 3000))
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", str(tmp_path / "missing.env"))
+    env, failure = shell_step._github_identity_env("dev", True, timeout, NOOP)
+    assert (failure is None) is ok
+    assert (env is not None) is ok
 
 
 def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monkeypatch):

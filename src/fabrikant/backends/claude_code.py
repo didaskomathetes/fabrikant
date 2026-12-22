@@ -92,12 +92,19 @@ def _tool_call(block: dict) -> dict:
     return {"tool": str(block["name"]), "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
 
 
+def _result_text(content: object) -> object:
+    """The text of a `tool_result` content list with its line breaks; any other content unchanged."""
+    if not isinstance(content, list):
+        return content
+    return "\n".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
+
+
 def _add_tool_result(call: dict, block: dict) -> None:
     """Add the outcome of a `tool_result` block to its call: status, output size, GitHub auth evidence."""
     call["status"] = "error" if block.get("is_error") else "completed"
     content = block.get("content")
     call["output_chars"] = len(str(content or ""))
-    if evidence := auth_output_tail(content):
+    if evidence := auth_output_tail(_result_text(content)):
         call["output_tail"] = evidence
 
 

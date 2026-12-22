@@ -182,10 +182,10 @@ def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
     return msg
 
 
-def _github_identity_env(role: str, sandboxed: bool, emit) -> tuple[dict | None, dict | None]:
+def _github_identity_env(role: str, sandboxed: bool, timeout: int, emit) -> tuple[dict | None, dict | None]:
     """The step's GitHub identity env (None without a role) and the failure that stops the step, if any.
 
-    A sandboxed step refuses a token that is about to expire (#534): the container cannot refresh it."""
+    A sandboxed step refuses a token that would expire while it runs (#534)."""
     if not role:
         return None, None
     try:
@@ -194,7 +194,7 @@ def _github_identity_env(role: str, sandboxed: bool, emit) -> tuple[dict | None,
         msg = t("steps.shell.github_identity_failed", role=role, error=e)
         emit(f"  ERROR: {msg}")
         return None, failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="github-identity")
-    if sandboxed and (problem := token_expiry_problem(role)):
+    if sandboxed and (problem := token_expiry_problem(role, timeout_s=timeout)):
         emit(f"  ERROR: {problem}")
         return None, failed(problem, FailureKind.TRANSIENT, exit_code=1, output="", reason="github-token-expiry")
     return identity_env, None
@@ -430,12 +430,12 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     prefer_worktree = bool(workdir) and sandboxed and not role
     cmd = _resolve_command(ctx, raw_cmd, workdir, prefer_worktree, emit)
     helpers = _helper_mounts(ctx, step, workdir, prefer_worktree) if sandboxed else []
-    identity_env, identity_failure = _github_identity_env(role, sandboxed, emit)
+    timeout = int(step.get("timeout", 600))
+    identity_env, identity_failure = _github_identity_env(role, sandboxed, timeout, emit)
     if identity_failure is not None:
         return identity_failure
     _mask_tokens(identity_env)
     env = _build_env(ctx, env_step, identity_env, sandboxed)
-    timeout = int(step.get("timeout", 600))
     # Log the template (with {placeholders}), NOT the substituted command:
     # substituted values can contain secrets/untrusted text.
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")

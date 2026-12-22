@@ -537,6 +537,78 @@ def test_agent_done_tool_call_auth_failure_with_neutral_summary_fails(monkeypatc
     assert "401 Unauthorized" in res["output"]
 
 
+_AUTH_ERROR_LINE = "remote: token expired"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"tool": "Read", "status": "completed", "output_tail": _AUTH_ERROR_LINE},
+        {"tool": "Edit", "status": "error", "output_tail": _AUTH_ERROR_LINE},
+        {
+            "tool": "bash",
+            "input": {"command": "grep -rn expired tests"},
+            "exit_code": 0,
+            "output_tail": _AUTH_ERROR_LINE,
+        },
+        {"tool": "bash", "input": {"command": "pytest -q"}, "exit_code": 1, "output_tail": "401 Unauthorized"},
+        {
+            "tool": "bash",
+            "input": {"command": "gh pr diff 1"},
+            "status": "completed",
+            "output_tail": '+ "token expired"',
+        },
+        {"tool": "bash", "input": {"command": "git push"}, "status": "completed", "output": _AUTH_ERROR_LINE},
+        {"tool": "bash", "state": {"status": "completed", "input": {"command": "cat f"}, "output": _AUTH_ERROR_LINE}},
+    ],
+)
+def test_tool_output_that_only_quotes_an_auth_failure_is_no_evidence(call):
+    """Reading, searching or testing auth code must not turn a clean session into an auth failure (#534)."""
+    assert agent_step._tool_call_auth_evidence(call) == ""
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {
+            "tool": "bash",
+            "input": {"command": "git push | tail"},
+            "status": "completed",
+            "output_tail": _AUTH_ERROR_LINE,
+        },
+        {"tool": "bash", "input": {"command": "python -m fabrikant.push"}, "exit_code": 1, "error": _AUTH_ERROR_LINE},
+        {"tool": "bash", "input": {"command": "cat <<EOF…"}, "status": "completed", "output_tail": _AUTH_ERROR_LINE},
+        {"tool": "mcp__github__add_comment", "status": "error", "output_tail": "401 Bad credentials"},
+        {"tool": "bash", "state": {"status": "error", "input": {"command": "gh pr view"}, "error": _AUTH_ERROR_LINE}},
+    ],
+)
+def test_rejected_github_call_is_auth_evidence(call):
+    assert agent_step._tool_call_auth_evidence(call)
+
+
+def test_agent_done_reading_auth_code_still_passes(monkeypatch):
+    """The transcript of a session that read `failures.py` carries the raw file content (#534)."""
+    done = {"status": "done", "text": "Done.", "tokens": {}, "cost": 0, "tools": ["read"]}
+    state = {"status": "completed", "input": {"filePath": "failures.py"}, "output": 'r"bad credentials|token expired"'}
+    res, _ = _run(monkeypatch, [done], transcript=[{"parts": [{"type": "tool", "tool": "read", "state": state}]}])
+    assert res["ok"] is True
+
+
+def test_agent_done_auth_failure_redacts_the_final_text(monkeypatch):
+    secret = "ghp_" + "a" * 36
+    monkeypatch.setattr("fabrikant.secrets._runtime_secrets", [secret])
+    done = {
+        "status": "done",
+        "text": f"Push failed: 401 Unauthorized for {secret}",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert secret not in res["output"] and secret not in res["summary"]
+
+
 def test_agent_done_transcript_tool_auth_failure_fails(monkeypatch):
     done = {"status": "done", "text": "Done.", "tokens": {}, "cost": 0, "tools": []}
     transcript = [{"parts": [{"type": "tool", "state": {"status": "error", "output": "remote: token expired"}}]}]
@@ -1029,6 +1101,16 @@ def test_agent_sandbox_expiring_token_fails_fast_as_transient(monkeypatch):
     expected = t("gitops.github_token_expiring", role="reviewer", seconds=0)
     assert expected in res["summary"]
     assert any(expected in line for line in emits)
+
+
+def test_agent_sandbox_token_must_outlive_the_step_timeout(monkeypatch, tmp_path):
+    """The preflight measures the token against the step's own timeout (#534)."""
+    _set_identity_token(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN_EXPIRES_AT", str(agent_step.time.time() + 3000))
+    monkeypatch.setattr(agent_step.sandbox, "sandbox_enabled", lambda env=None: True)
+    assert agent_step._sandbox_github_token_error("reviewer", 5400, lambda _line: None)
+    assert agent_step._sandbox_github_token_error("reviewer", 600, lambda _line: None) is None
 
 
 def test_agent_sandbox_fresh_token_passes_preflight(monkeypatch):

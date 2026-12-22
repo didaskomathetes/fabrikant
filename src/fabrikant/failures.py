@@ -238,7 +238,7 @@ _AGENT_SELF_RESETTING = re.compile(
 # A code-host credential failure (GitHub 401 "Bad credentials", expired installation token, missing login).
 # Also used for a cleanly-ended agent session whose final answer reports that its GitHub work was blocked (#534):
 # the run must not be recorded as a pass when push/reply never landed.
-_GITHUB_AUTH_FAILURE = re.compile(
+_GITHUB_AUTH_PHRASE = (
     r"bad credentials|invalid username or (?:password|token)|authentication failed"
     r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?"
     r"(?:expired|revoked|invalid)"
@@ -246,33 +246,32 @@ _GITHUB_AUTH_FAILURE = re.compile(
     r"|(?:expired|revoked|invalid)\s+(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\b"
     r"|not logged (?:in|into) (?:to )?(?:any )?github|gh auth login|requires authentication"
     r"|resource not accessible by integration"
-    rf"|401 unauthorized|{_HTTP_CODE_CONTEXT}401\b",
-    re.IGNORECASE,
+    rf"|401 unauthorized|{_HTTP_CODE_CONTEXT}401\b"
 )
-# A strong failure signal in a tool's output even when the tool call itself reports success (e.g. a pipeline
-# whose exit code was swallowed) — as opposed to an ordinary prose mention of an auth-related word/number.
+_GITHUB_AUTH_FAILURE = re.compile(_GITHUB_AUTH_PHRASE, re.IGNORECASE)
+# The same failure as git, gh or curl print it: the phrase on a line that starts with the client's own error prefix.
+# Needed where the output alone must prove the failure (a call that reports success, a CLI's stderr): source code,
+# grep hits and test output quote the bare phrases too, but not at the start of a line in this form.
 _STRONG_GITHUB_AUTH_FAILURE = re.compile(
-    r"bad credentials|invalid username or (?:password|token)|authentication failed"
-    r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?"
-    r"(?:expired|revoked|invalid)"
-    r"|\btoken\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
-    r"|not logged (?:in|into) (?:to )?(?:any )?github|gh auth login|requires authentication"
-    r"|resource not accessible by integration"
-    r"|(?:fatal|remote|error|http|status|returned error|api error)\W{0,5}(?:[^\n]{0,30}?\b)?401\b",
-    re.IGNORECASE,
+    rf"^[ \t]{{0,20}}(?:(?:fatal|remote|error|gh|curl|graphql):[^\n]{{0,200}}?(?:{_GITHUB_AUTH_PHRASE})"
+    r"|http 401\b|\{\s*\"message\":\s*\"bad credentials"
+    r"|you are not logged into any github|to get started with github cli)",
+    re.IGNORECASE | re.MULTILINE,
 )
-# A final answer only means the deliverable was blocked when a blocked/failure marker sits next to the
-# auth phrase (#534) — not when normal prose merely mentions "401 Unauthorized" or an expired token.
+# Context kept in front of a bare auth phrase when an excerpt has to be cut around it.
+_GITHUB_AUTH_EXCERPT_LEAD = 100
+# A final answer only means the deliverable was blocked when the failed GitHub action is named in the same sentence
+# as the auth phrase (#534) — not when normal prose merely mentions "401 Unauthorized" or an expired token.
 _GITHUB_AUTH_BLOCKED = re.compile(
-    r"\bblocked\b|\bnot\s+(?:posted|pushed|created|updated|commented|replied|landed)\b"
+    r"\bnot\s+(?:posted|pushed|created|updated|commented|replied|landed)\b"
     r"|\bpush\s+(?:failed|rejected)\b|\b(?:reply|comment|post)\s+(?:failed|rejected)\b"
-    r"|\bfailed\s+to\s+(?:push|post|reply|comment|authenticate)\b"
-    r"|\bcould\s+not\s+(?:push|post|reply|comment|authenticate|land)\b"
-    r"|\bcouldn't\s+(?:push|post|reply|comment|authenticate|land)\b"
-    r"|\bunable\s+to\b|\bnever\s+landed\b|\bdid\s+not\s+(?:land|push|post|reply)\b",
+    r"|\b(?:failed|unable)\s+to\s+(?:push|post|reply|comment|authenticate)\b"
+    r"|\b(?:could\s+not|couldn't)\s+(?:push|post|reply|comment|authenticate|land)\b"
+    r"|\bnever\s+landed\b|\bdid\s+not\s+(?:land|push|post|reply)\b",
     re.IGNORECASE,
 )
-_GITHUB_AUTH_MARKER_WINDOW = 200
+# Sentence ends of an agent's answer; a single line break does not end one (hard-wrapped text), a list item does.
+_SENTENCE_END = re.compile(r"[.!?;]\s+|\n\s*\n|\n\s*(?:[-*]|\d+\.)\s+")
 _AGENT_ENVIRONMENT = re.compile(
     r"insufficient_quota|check your (?:plan and )?billing|billing (?:details|issue|error|problem)"
     r"|credit balance is too low|payment required|quota exceeded|usage limit reached"
@@ -313,19 +312,31 @@ def is_github_auth_failure(text: str) -> bool:
 
 
 def is_strong_github_auth_failure(text: str) -> bool:
-    """A GitHub auth failure with an explicit error/failure form (not just an auth-related word in prose)."""
+    """True if a line of ``text`` is a git/gh/curl error about a rejected credential (not a quoted phrase)."""
     return bool(text) and _STRONG_GITHUB_AUTH_FAILURE.search(text) is not None
 
 
+def github_auth_excerpt(text: str, limit: int) -> str:
+    """At most ``limit`` characters of ``text`` that still show its GitHub auth failure; ``""`` without one.
+
+    The excerpt starts at the failure (an error line wins over a bare phrase), so it classifies like the full text
+    however much output follows."""
+    strong = _STRONG_GITHUB_AUTH_FAILURE.search(text)
+    match = strong or _GITHUB_AUTH_FAILURE.search(text)
+    if match is None:
+        return ""
+    if len(text) <= limit:
+        return text.rstrip()
+    start = match.start()
+    if strong is None:
+        start = max(text.rfind("\n", 0, start) + 1, start - _GITHUB_AUTH_EXCERPT_LEAD)
+    return text[start : start + limit].rstrip()
+
+
 def github_auth_blocked(text: str) -> str | None:
-    """Matched blocked/failure marker when a GitHub auth phrase sits next to it in ``text``; else ``None``."""
-    if not text:
-        return None
-    for auth in _GITHUB_AUTH_FAILURE.finditer(text):
-        start = max(0, auth.start() - _GITHUB_AUTH_MARKER_WINDOW)
-        end = min(len(text), auth.end() + _GITHUB_AUTH_MARKER_WINDOW)
-        marker = _GITHUB_AUTH_BLOCKED.search(text[start:end])
-        if marker is not None:
+    """The failed GitHub action (e.g. ``not pushed``) a sentence of ``text`` blames on auth; else ``None``."""
+    for sentence in _SENTENCE_END.split(text):
+        if is_github_auth_failure(sentence) and (marker := _GITHUB_AUTH_BLOCKED.search(sentence)):
             return marker.group(0)
     return None
 

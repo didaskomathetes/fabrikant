@@ -174,6 +174,34 @@ def test_token_expiry_problem_margin_boundaries(monkeypatch, tmp_path):
     assert gitops.token_expiry_problem("dev", now=NOW) is None
 
 
+def test_token_expiry_problem_covers_the_step_timeout(monkeypatch, tmp_path):
+    """A token nothing refreshes must outlive the whole step: 50 min do not cover a 1.5 h step (#534)."""
+    _clear_token_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(NOW + 3000))
+    assert gitops.token_expiry_problem("dev", timeout_s=5400, now=NOW) is not None
+    assert gitops.token_expiry_problem("dev", timeout_s=3000 - gitops.TOKEN_EXPIRY_MARGIN_S - 1, now=NOW) is None
+
+
+def test_token_expiry_problem_of_a_refreshed_token_ignores_the_timeout(monkeypatch, tmp_path):
+    """The sandbox gets rotations of the token file while the step runs (#573): only the margin counts."""
+    _clear_token_env(monkeypatch, tmp_path)
+    f = tmp_path / ".env"
+    f.write_text(f"GITHUB_TOKEN=ghs_x\nGITHUB_TOKEN_EXPIRES_AT={NOW + 3000}\n")
+    assert gitops.token_expiry_problem("dev", timeout_s=5400, now=NOW) is None
+    f.write_text(f"GITHUB_TOKEN=ghs_x\nGITHUB_TOKEN_EXPIRES_AT={NOW + 60}\n")
+    assert gitops.token_expiry_problem("dev", timeout_s=5400, now=NOW) is not None
+
+
+def test_token_expiry_prefers_own_metadata_over_the_shared_file_mtime(monkeypatch, tmp_path):
+    """Writing the builder token bumps the mtime but does not make the reviewer token look fresh (#534)."""
+    _clear_token_env(monkeypatch, tmp_path, reviewer=True)
+    f = tmp_path / ".env"
+    f.write_text(f"GITHUB_TOKEN=ghs_new\nGITHUB_REVIEWER_TOKEN=ghs_old\nGITHUB_REVIEWER_TOKEN_EXPIRES_AT={NOW - 60}\n")
+    os.utime(f, (NOW, NOW))
+    assert gitops.token_expiry_problem("reviewer", now=NOW) is not None
+
+
 def test_token_expiry_problem_ignores_unknown_or_missing_token(monkeypatch, tmp_path):
     _clear_token_env(monkeypatch, tmp_path)
     assert gitops.token_expiry_problem("dev", now=NOW) is None

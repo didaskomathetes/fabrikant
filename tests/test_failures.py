@@ -27,6 +27,7 @@ from fabrikant.failures import (
     failed,
     from_result,
     github_auth_blocked,
+    github_auth_excerpt,
     is_auth_rejection,
     is_context_exhausted,
     is_github_auth_failure,
@@ -351,12 +352,55 @@ def test_is_github_auth_failure(text, hit):
         ("Fixed the 401 Unauthorized handler", False),
         ("handled the case where the token expired", False),
         ("Added a test for an invalid token response", False),
+        ("I was unable to reproduce the token expired bug, but added a regression test", False),
+        ("Fixed the blocked queue; the test covers bad credentials", False),
+        ("The token expired test is fixed. The docs were not updated.", False),
+        ("- Fixed the token expired test\n- Docs not updated", False),
+        ("Unable to push: the token expired", True),
+        ("The replies were not posted because the\nsandbox token expired.", True),
         ("", False),
     ],
 )
-def test_github_auth_blocked_requires_a_nearby_failure_marker(text, blocked):
+def test_github_auth_blocked_requires_a_failed_action_in_the_same_sentence(text, blocked):
     result = github_auth_blocked(text)
     assert (result is not None) is blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+        "gh: Bad credentials (HTTP 401)",
+        "pushing\nfatal: unable to access 'https://github.com/x/y/': The requested URL returned error: 401",
+        "fatal: Authentication failed for 'https://github.com/x/y/'",
+        "GraphQL: Resource not accessible by integration (addComment)",
+        '{"message": "Bad credentials", "status": "401"}',
+        "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+        "To get started with GitHub CLI, please run:  gh auth login",
+    ],
+)
+def test_is_strong_github_auth_failure_knows_the_client_errors(text):
+    assert is_strong_github_auth_failure(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '    r"bad credentials|invalid username or token"',
+        "tests/test_x.py:12:        remote: token expired",
+        '+        ("remote: token expired", K.ENVIRONMENT),',
+        "401 Unauthorized",
+        "remote: Counting objects: 100% (401/401), done.",
+    ],
+)
+def test_is_strong_github_auth_failure_ignores_quoted_phrases(text):
+    assert not is_strong_github_auth_failure(text)
+
+
+def test_github_auth_excerpt_prefers_the_error_line_over_a_bare_phrase():
+    text = "the token expired case\n" + "x" * 200 + "\nremote: Bad credentials\n" + "y" * 200
+    assert github_auth_excerpt(text, 100).startswith("remote: Bad credentials")
+    assert github_auth_excerpt("all good", 100) == ""
 
 
 def test_is_strong_github_auth_failure_distinguishes_error_form_from_prose():

@@ -42,7 +42,7 @@ from ..agentenv import build_agent_env
 from ..billing import Billing
 from ..execution.port import DIAGNOSTICS_MARKER, Execution, ExecutionRequest
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
-from ..failures import ENVIRONMENT_EXIT_CODES, is_github_auth_failure
+from ..failures import ENVIRONMENT_EXIT_CODES, github_auth_excerpt, is_strong_github_auth_failure
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..secrets import _redact
@@ -115,15 +115,13 @@ def _tail(text: str, limit: int = STDERR_TAIL_CHARS) -> str:
 
 
 def auth_output_tail(output: object) -> str:
-    """Bounded, redacted tail of tool output when it reports a GitHub auth failure; otherwise ``""``.
+    """Bounded, redacted part of tool output that shows a GitHub auth failure; ``""`` when it reports none.
 
     Only auth failures are retained on tool calls, so the trace dicts stay unchanged for ordinary output."""
     if output is None:
         return ""
-    text = output if isinstance(output, str) else str(output)
-    if not text or not is_github_auth_failure(text):
-        return ""
-    return _redact(_tail(text, AUTH_OUTPUT_TAIL_CHARS))
+    # Redacted before the cut: half a secret at the edge would no longer be recognized.
+    return github_auth_excerpt(_redact(output if isinstance(output, str) else str(output)), AUTH_OUTPUT_TAIL_CHARS)
 
 
 class _PipeDrain:
@@ -603,8 +601,8 @@ class OneShotCliBackend:
         `stderr_tail` only when stderr reports a GitHub auth failure (#534)."""
         if res.get("status") == "failed":
             return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
-        if res.get("status") == "done" and is_github_auth_failure(err):
-            return {**res, "stderr_tail": _redact(_tail(err))}
+        if res.get("status") == "done" and is_strong_github_auth_failure(err):
+            return {**res, "stderr_tail": github_auth_excerpt(_redact(err), STDERR_TAIL_CHARS)}
         return res
 
     def _annotate_refusal(self, res: dict) -> dict:

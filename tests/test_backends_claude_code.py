@@ -416,6 +416,14 @@ def test_parse_stream_keeps_auth_tool_result_evidence():
     assert calls[0]["output_tail"] == "remote: token expired"
 
 
+def test_parse_stream_keeps_auth_evidence_of_a_content_list():
+    """The error line keeps its line start, which a successful call needs to count as evidence (#534)."""
+    blocks = [{"type": "text", "text": "pushing"}, {"type": "text", "text": "remote: token expired"}, "odd"]
+    out = _stream(_tool_use("t1", "Bash", {"command": "git push"}), _tool_result("t1", blocks), SUCCESS_JSON)
+    _, calls = claude_code.parse_stream(out)
+    assert calls[0]["output_tail"] == "pushing\nremote: token expired"
+
+
 def test_parse_stream_without_result_line_keeps_calls():
     """Crash mid-run: no `result` line, but the tool calls so far survive."""
     out = _stream({"type": "system"}, _tool_use("t1", "Read", {"file_path": "a"}), _tool_result("t1"))

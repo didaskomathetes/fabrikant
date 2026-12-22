@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from ..failures import (
     failed,
     from_result,
     github_auth_blocked,
+    github_auth_excerpt,
     is_context_exhausted,
     is_github_auth_failure,
     is_strong_github_auth_failure,
@@ -268,8 +270,8 @@ def _record_agent_messages(
 def _github_auth_blocked(final_txt: str) -> str | None:
     """Blocked/failure marker when the final answer reports blocked GitHub auth (#534).
 
-    Normal prose mentioning an auth word or 401 (e.g. a fixed handler, a test name) has no blocked/failure
-    marker next to the auth phrase and returns ``None``."""
+    Normal prose mentioning an auth word or 401 (e.g. a fixed handler, a test name) names no failed push or reply
+    in the same sentence and returns ``None``."""
     return github_auth_blocked(final_txt)
 
 
@@ -296,47 +298,48 @@ def _tool_call_completed_ok(call: dict) -> bool:
     return str(call.get("status") or "").strip().lower() in ("completed", "success", "ok")
 
 
-_AUTH_EVIDENCE_KEYS = (
-    "output_tail",
-    "stderr_tail",
-    "stdout_tail",
-    "output",
-    "error",
-    "aggregated_output",
-    "result",
+# Excerpts a backend keeps because they show an auth failure, and the raw result fields of a call.
+_AUTH_TAIL_KEYS = ("output_tail", "stderr_tail", "stdout_tail")
+_AUTH_EVIDENCE_KEYS = (*_AUTH_TAIL_KEYS, "output", "error", "aggregated_output", "result")
+# Commands that talk to the code host; the output of any other command (grep, a test run) proves nothing about it.
+_GITHUB_COMMAND = re.compile(
+    r"\bgit\b[^\n|;&]*\b(?:push|fetch|pull|clone|ls-remote)\b|\bgh\s+[a-z]|\bapi\.github\.com\b|\bfabrikant\.push\b"
 )
+_SHELL_TOOL = re.compile(r"bash|shell|command_execution|terminal", re.IGNORECASE)
+_GITHUB_TOOL = re.compile(r"(?:^|[^a-z])(?:github|gh)(?:[^a-z]|$)", re.IGNORECASE)  # e.g. mcp__github__add_comment
+
+
+def _may_reach_github(call: dict) -> bool:
+    """Whether a tool call can have talked to GitHub: a git/gh command or a GitHub tool, not a read, search or edit.
+
+    A call without a tool name, and a shell call whose command is missing or cut by the trace, stay candidates."""
+    args = call.get("input")
+    command = _auth_text(args.get("command")) if isinstance(args, dict) else ""
+    if command:
+        return command.endswith(_ELLIPSIS) or _GITHUB_COMMAND.search(command) is not None
+    name = str(call.get("tool") or "")
+    return not name or _SHELL_TOOL.search(name) is not None or _GITHUB_TOOL.search(name) is not None
 
 
 def _tool_call_auth_evidence(call: object) -> str:
-    """GitHub auth failure evidence carried by one tool call (unless it succeeded without a strong signal)."""
+    """GitHub auth failure evidence carried by one tool call that can have reached GitHub, else ``""``.
+
+    A call that reports success (e.g. a pipeline that swallowed the exit code) only counts with an error line in the
+    excerpt its backend kept; its raw output is ordinary data."""
     if not isinstance(call, dict):
         return ""
-    for key in _AUTH_EVIDENCE_KEYS:
-        text = _auth_text(call.get(key))
-        if (
-            text
-            and is_github_auth_failure(text)
-            and (not _tool_call_completed_ok(call) or is_strong_github_auth_failure(text))
-        ):
-            return text
     state = call.get("state")
     if isinstance(state, dict):
-        merged = {**call, **state}
-        merged.pop("state", None)
-        return _tool_call_auth_evidence(merged)
+        call = {**call, **state}
+    if not _may_reach_github(call):
+        return ""
+    completed = _tool_call_completed_ok(call)
+    reports_failure = is_strong_github_auth_failure if completed else is_github_auth_failure
+    for key in _AUTH_TAIL_KEYS if completed else _AUTH_EVIDENCE_KEYS:
+        text = _auth_text(call.get(key))
+        if reports_failure(text):
+            return text
     return ""
-
-
-_TOOL_PART_STATE_KEYS = ("status", "exit_code", "output", "error", "output_tail", "stderr_tail", "result")
-
-
-def _tool_part_candidate(part: dict) -> dict:
-    """A transcript tool part with its `state` result fields lifted to the top level."""
-    merged = dict(part)
-    state = part.get("state")
-    if isinstance(state, dict):
-        merged.update({key: state[key] for key in _TOOL_PART_STATE_KEYS if key in state})
-    return merged
 
 
 def _message_tool_candidates(message: object) -> list[object]:
@@ -349,9 +352,7 @@ def _message_tool_candidates(message: object) -> list[object]:
         found.extend(message_calls)
     parts = message.get("parts")
     if isinstance(parts, list):
-        found.extend(
-            _tool_part_candidate(part) for part in parts if isinstance(part, dict) and part.get("type") == "tool"
-        )
+        found.extend(part for part in parts if isinstance(part, dict) and part.get("type") == "tool")
     elif "tool" in message:
         found.append(message)
     return found
@@ -366,12 +367,17 @@ def _github_auth_evidence(last: dict, messages: list[dict]) -> str:
     for call in candidates:
         text = _tool_call_auth_evidence(call)
         if text:
-            return _redact(_failure_tail(text))
-    for key in ("stderr_tail", "stdout_tail", "output_tail"):
+            return _auth_excerpt(text)
+    for key in _AUTH_TAIL_KEYS:
         text = _auth_text(last.get(key))
-        if text and is_github_auth_failure(text):
-            return _redact(_failure_tail(text))
+        if is_strong_github_auth_failure(text):  # CLIs echo the prompt on stderr: a bare phrase proves nothing
+            return _auth_excerpt(text)
     return ""
+
+
+def _auth_excerpt(text: str) -> str:
+    """The auth failure in ``text``, redacted and short enough for a summary."""
+    return github_auth_excerpt(_redact(text), _FAILURE_TEXT_CHARS)
 
 
 def _emit_agent_retry(
@@ -764,22 +770,22 @@ def _refresh_identity_env(be: AgentBackend, role: str) -> str | None:
     return None
 
 
-def _sandbox_github_token_error(role: str, emit) -> str | None:
-    """Fail-fast preflight for a sandboxed identity whose token is about to expire (#534)."""
+def _sandbox_github_token_error(role: str, timeout: int, emit) -> str | None:
+    """Fail-fast preflight for a sandboxed identity whose token would expire during the step (#534)."""
     if not role or not sandbox.sandbox_enabled():
         return None
-    problem = token_expiry_problem(role)
+    problem = token_expiry_problem(role, timeout_s=timeout)
     if problem:
         emit(f"  ERROR: {problem}")
     return problem
 
 
-def _identity_attempt_failure(be: AgentBackend, role: str, attempt: int, emit) -> dict | None:
+def _identity_attempt_failure(be: AgentBackend, role: str, attempt: int, timeout: int, emit) -> dict | None:
     """The failure that stops an attempt for a GitHub identity, or None: a retry re-reads the token first,
-    every attempt refuses a sandboxed token that is about to expire (#534)."""
+    every attempt refuses a sandboxed token that would expire during it (#534)."""
     if attempt > 0 and (err := _refresh_identity_env(be, role)):
         return failed(err, FailureKind.ENVIRONMENT)
-    if problem := _sandbox_github_token_error(role, emit):
+    if problem := _sandbox_github_token_error(role, timeout, emit):
         return failed(problem, FailureKind.TRANSIENT, reason="github-token-expiry")
     return None
 
@@ -873,17 +879,16 @@ def _finish_done_agent_session(
         # A clean session exit is not a pass when GitHub rejected the token and the deliverable
         # (push/reply) never landed (#534).
         emit(f"  agent final reported a GitHub authentication failure (session {sid})")
-        reason_text = auth_evidence or final_txt
+        output_text = auth_evidence or _redact(final_txt)
         if identity_role and attempt < max_retries:
             wait_s = 5 * (attempt + 1)
-            _emit_agent_retry(emit, backend_name, reason_text, wait_s, attempt, max_retries)
+            _emit_agent_retry(emit, backend_name, output_text, wait_s, attempt, max_retries)
             wait(wait_s)
             return None, usage
         _record_cost(lg, sname, usage, last)
         kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
-        output_text = auth_evidence or str(last.get("text") or "")
         return failed(
-            f"agent session reported a GitHub authentication failure: {_failure_tail(reason_text)} (session {sid})",
+            f"agent session reported a GitHub authentication failure: {_failure_tail(output_text)} (session {sid})",
             kind,
             usage=usage,
             output=_cap(output_text),
@@ -1386,7 +1391,8 @@ def _run_agent_attempt(run: _AgentRun, number: int) -> dict | None:
     if number > 0 and run.cancelable:
         run.wait(0)  # never start a retry session after a cancel request
     # Before every session (the first one included): a retry re-reads the token, an expiring one stops.
-    if (failure := _identity_attempt_failure(run.be, run.identity_role, number, run.emit)) is not None:
+    failure = _identity_attempt_failure(run.be, run.identity_role, number, run.timeout, run.emit)
+    if failure is not None:
         return failure
     attempt = _start_agent_attempt(run, number)
     if not _await_attempt(run, attempt):
