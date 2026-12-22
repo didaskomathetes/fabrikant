@@ -83,13 +83,18 @@ def _has_ref(repo: Path, ref: str) -> bool:
     return p.returncode == 0
 
 
-def _record(run_id: str, status: str = "fail", issue: str = "42", loop: str = LOOP, **fields) -> None:
+def _record(
+    run_id: str, status: str = "fail", issue: str = "42", loop: str = LOOP, pr_branch: str = "", **fields
+) -> None:
     """A run record in the store (the database adapter's chunks hang off it)."""
     started = f"2026-12-03T{run_id[9:11]}:00:00+00:00"
+    variables = {"issue_number": issue}
+    if pr_branch:
+        variables["pr_head_branch"] = pr_branch
     STORE.create(
         PROJECT,
         run_id,
-        {"id": run_id, "loop": loop, "status": status, "started": started, "vars": {"issue_number": issue}, **fields},
+        {"id": run_id, "loop": loop, "status": status, "started": started, "vars": variables, **fields},
     )
 
 
@@ -314,6 +319,41 @@ def test_recover_rebases_onto_a_moved_main(tmp_path, store):
     # The replayed commit gets a real committer date — the fixed snapshot dates are for commit-tree only.
     assert int(_sh(fresh, "log", "-1", "--format=%ct", rec.sha)) > 0
     assert _sh(fresh, "log", "-1", "--format=%cn", rec.sha) == "fabrikant"
+
+
+def test_recover_rebases_a_pr_branch_checkpoint_onto_the_remote_pr_branch(tmp_path, store):
+    """A PR-branch loop's worktree is detached at the project branch: recovery must descend from
+    origin/<PR branch>, not from that detached HEAD, so the recovered work stays fast-forward pushable."""
+    origin = _repo(tmp_path / "origin")
+    _sh(origin, "checkout", "-q", "-b", "fabrikant/k8s/573")
+    _write(origin, "pr.txt", "pr work\n")
+    pr_tip = _commit(origin, "pr work")
+    _sh(origin, "checkout", "-q", "main")
+    _write(origin, "main.txt", "main moved\n")
+    main_now = _commit(origin, "main moved")
+
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _sh(old_wt, "checkout", "-q", "-b", "fabrikant/k8s/573", "origin/fabrikant/k8s/573")
+    _write(old_wt, "file.txt", "unpushed work\n")
+    work_tip = _commit(old_wt, "wip")
+    _record(RUN_OLD, pr_branch="fabrikant/k8s/573")
+    _save(old_wt, store)
+
+    fresh = _clone(origin, tmp_path / "fresh")  # stands on main, like the engine's detached worktree
+    assert _sh(fresh, "rev-parse", "HEAD") == main_now
+
+    key = checkpoint.TargetKey("pr_head_branch", "fabrikant/k8s/573")
+    restore = checkpoint.restore_previous(PROJECT, LOOP, key, fresh)
+
+    assert restore.recovery is not None
+    rec = restore.recovery
+    assert rec.onto == pr_tip  # rebased onto origin/<PR branch>…
+    assert rec.source_tip == work_tip
+    assert rec.sha == work_tip  # …which is already an ancestor: no rewrite
+    assert _is_ancestor(fresh, pr_tip, rec.sha)  # a push to the PR branch is fast-forward
+    assert not _is_ancestor(fresh, main_now, rec.sha)  # not onto the detached project-branch HEAD
+    assert (fresh / "pr.txt").read_text() == "pr work\n"
+    assert (fresh / "file.txt").read_text() == "unpushed work\n"
 
 
 def _policy(action: str, *paths: str) -> PushPolicy:
@@ -952,7 +992,7 @@ def test_recover_checkpoint_skips_a_replay(tmp_path, monkeypatch):
     fresh_rn = make_run({})
     rec = engine._recover_checkpoint(fresh_rn, "develop", {"issue_number": "42"})  # type: ignore[arg-type]
     assert rec is not None and rec.sha == "deadbeef1234" and fresh_rn.checkpoint_source == source
-    assert looked_up == [("p", "develop", "42", tmp_path)]
+    assert looked_up == [("p", "develop", checkpoint.TargetKey("issue_number", "42"), tmp_path)]
 
     # A loop that produces no changes (no pushing step) neither: nothing of its own to resume.
     read_only = make_run({})
@@ -996,3 +1036,62 @@ def test_init_record_seeds_the_start_vars(runs_dir, tmp_path):
     )
 
     assert rec["vars"] == {"issue_number": "42"}  # decision_* and checkpoint* stay engine-only
+
+
+def test_target_key_and_find_checkpoint_match_pr_head_branch(runs_dir):
+    """Loops whose work lives on a PR branch key recovery on the PR head branch: pr_head_branch and pr_head_ref
+    name one normalized target, and a PR-branch loop prefers the branch over issue_number."""
+    branch = "fabrikant/k8s/573"
+    run_ref = "20261203T120000Z-ref"
+    _record(RUN_OLD, checkpoint_store="directory", checkpoint_sha="a" * 40)
+    STORE.create(
+        PROJECT,
+        RUN_NEW,
+        {
+            "id": RUN_NEW,
+            "loop": LOOP,
+            "status": "fail",
+            "started": "2026-12-03T11:00:00+00:00",
+            "vars": {"issue_number": "42", "pr_head_branch": branch},
+            "checkpoint_store": "database",
+            "checkpoint_sha": "b" * 40,
+        },
+    )
+    STORE.create(
+        PROJECT,
+        run_ref,
+        {
+            "id": run_ref,
+            "loop": LOOP,
+            "status": "fail",
+            "started": "2026-12-03T12:00:00+00:00",
+            "vars": {"issue_number": "42", "pr_head_ref": f" {branch} "},
+            "checkpoint_store": "database",
+            "checkpoint_sha": "c" * 40,
+        },
+    )
+    expected = checkpoint.Checkpoint(run_ref, "database", "c" * 40)
+
+    key = checkpoint.target_key({"pr_head_branch": branch, "issue_number": "42"})
+    assert key == checkpoint.TargetKey("pr_head_branch", branch)  # the PR branch wins for a PR-branch loop
+    assert key is not None
+    assert checkpoint.target_key({"pr_head_branch": branch, "issue_number": "42"}, prefer_pr=False) == (
+        checkpoint.TargetKey("issue_number", "42")
+    )
+    assert checkpoint.target_key({"pr_head_branch": f" {branch} "}) == checkpoint.TargetKey("pr_head_branch", branch)
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, key) == expected
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, branch) == expected
+    # PR key names are interchangeable and both sides are whitespace-normalized.
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, checkpoint.TargetKey("pr_head_ref", f" {branch} ")) == expected
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, f" {branch} ", "pr_head_ref") == expected
+    # The key category matters: an issue number equal to that branch must not match the PR-branch run.
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, checkpoint.TargetKey("issue_number", branch)) is None
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, branch, "issue_number") is None
+    # Another PR branch of the same issue must not match this branch's run through the issue number.
+    other = checkpoint.target_key({"issue_number": "42", "pr_head_branch": "fabrikant/k8s/other"})
+    assert other == checkpoint.TargetKey("pr_head_branch", "fabrikant/k8s/other")
+    assert other is not None
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, other) is None
+    # Empty / missing keys never resume.
+    assert checkpoint.target_key({}) is None
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, "") is None
