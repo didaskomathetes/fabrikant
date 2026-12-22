@@ -391,6 +391,15 @@ def test_request_link_is_relative_to_the_page(monkeypatch):
     assert runlink.request_link("dr_x") == "#/requests/dr_x"
 
 
+def test_external_links_use_the_public_base_url_when_configured(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
+    assert runlink.external_request_link("dr_x") == "#/requests/dr_x"
+    assert runlink.external_page_route("#/requests/run:r1") == "#/requests/run:r1"
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", " https://fab.example/ ")
+    assert runlink.external_request_link("dr_x") == "https://fab.example/#/requests/dr_x"
+    assert runlink.external_page_route("#/requests/run:r1") == "https://fab.example/#/requests/run:r1"
+
+
 MARKER_URL = "https://host.example/o/r/pull/7#issuecomment-1"
 
 
