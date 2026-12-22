@@ -97,9 +97,9 @@ After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restar
 
 ## Upgrading from 0.3.x (0.4.0)
 
-0.4.0 adds the top-level `dispatcher` and `chatMcp` values sections (both off by default). Helm's
-`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so those
-sections are missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
+0.4.0 adds the top-level `dispatcher` values section (off by default). Helm's
+`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so that
+section is missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
 values defaults are absent too. Across chart versions, prefer
 [`--reset-then-reuse-values`](https://helm.sh/docs/helm/helm_upgrade/#options) (Helm 3.14+), which merges
 the stored values over the new chart's defaults, over `--reuse-values`:
