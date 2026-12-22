@@ -21,13 +21,19 @@ existing gates.
 
 ```mermaid
 flowchart TD
-    A["alert source (Sentry / CloudWatch)"] --> B["intake: on_alert route (HMAC auth)"]
+    A["push source (Sentry / CloudWatch)"] --> B["intake: on_alert route (HMAC auth)"]
     B --> C{"auth / payload valid?"}
     C -- "no" --> X1["401 / 400 / 422"]
     C -- "yes" --> D["normalization to alerts.Alert (alert_* variables)"]
     D --> E{"CloudWatch state = ALARM?"}
     E -- "no" --> X2["200 ignored, no run"]
     E -- "yes" --> F["triage loop (llm step, read-only)"]
+    P["polled source (Datadog monitors, amendment)"] --> Q["scheduler poll (token from env, monitor allowlist)"]
+    Q -- "401 / 403 / no token" --> X4["trigger health (ADR 0077)"]
+    Q --> R{"new last_triggered_ts of a group?"}
+    R -- "no, or first poll (baseline)" --> X5["state updated, no run"]
+    R -- "yes" --> N["alert_* variables, dedup via trigger string"]
+    N --> F
     F --> G["category: bug / infra / noise / unknown"]
     G --> H["alert_route: deterministic mapping via spec table"]
     H -- "unmapped / unknown" --> X3["fallback (default none): no hotfix, run ends pass"]
@@ -98,4 +104,5 @@ unchanged.
 
 **Consequences:** the latency is up to the poll interval. Several triggers of one group between two polls give one run,
 because Datadog keeps only the latest timestamp. The alert's own status and value at trigger time are not available.
-Push remains possible as a further option for installations with a public address.
+Push remains possible as a further option for installations with a public address. The overview diagram shows the
+polled path next to the push path.
