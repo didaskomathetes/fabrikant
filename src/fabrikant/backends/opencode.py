@@ -37,7 +37,7 @@ from ..failures import classify_exception
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import cap_tool_arg
+from ._oneshot import auth_output_tail, cap_tool_arg
 
 
 def _default_permissions() -> list[dict]:
@@ -97,8 +97,12 @@ def tool_call_from_part(part: dict) -> dict | None:
     call: dict = {"tool": name, "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
     if state.get("status"):
         call["status"] = str(state["status"])
-    if isinstance(state.get("output"), str):
-        call["output_chars"] = len(state["output"])
+    output = state.get("output")
+    if isinstance(output, str):
+        call["output_chars"] = len(output)
+    evidence = auth_output_tail(output) or auth_output_tail(state.get("error"))
+    if evidence:
+        call["output_tail"] = evidence
     if isinstance(started, (int, float)):
         call["ts"] = datetime.fromtimestamp(started / 1000, tz=UTC).isoformat(timespec="seconds")
     return call
