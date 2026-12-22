@@ -1,4 +1,4 @@
-# ADR 0109: Work item history — an issue's runs as a timeline, the flow map overlay as an option
+# ADR 0109: Work item history — items in progress and their timelines, the flow map overlay as an option
 
 - Status: Proposed (pending the maintainer's decision)
 - Date: 2026-12-22
@@ -45,8 +45,8 @@ What the run store records today is still not enough to build that timeline with
 
 ## Decision
 
-The primary view is the **item timeline** (decision 5). The **flow map overlay** (decision 7) stays possible on the
-same records, but it's optional and comes later.
+The primary views are the **items in progress** list and the **item timeline** (decision 5). The **flow map
+overlay** (decision 7) stays possible on the same records, but it's optional and comes later.
 
 ### 1. A work item and its key
 
@@ -117,9 +117,47 @@ link is shown with its source, so an operator sees why two items are joined.
   instead of guessing from variable names. Old runs get no `changed` rows and no trigger index. Where an old run's
   hosts can't be resolved from its spec snapshot, the backfill skips it rather than assuming the current hosting.
 
-### 5. The item timeline
+### 5. The item views
 
-The timeline is the item's history in start order:
+Two views read the index: the **items in progress** list across the project, and the **timeline** of one item. Both
+show a **progress bar** per item.
+
+#### 5.1 Items in progress
+
+The list answers "what is being worked on, and what needs me":
+
+- **Which items:** every item with an index row from a run in a configurable window (default 7 days) that is still
+  open. "Open" is the item's state as the hosting layer reports it, read in one batch per page and cached, never
+  inferred from labels. A change request linked to an issue (decision 3) is shown under that issue; an unlinked change
+  request is its own row.
+- **Now:** the state of the item's latest run, its linked change requests' runs included: *running* (with the current
+  step), *waiting* (the gate, with a link to its decision request), *stopped* (the latest run failed and none
+  followed), or *idle* (the latest run passed and nothing runs).
+- **Per row:** the item and its linked change requests, "now", the progress bar (5.2), a strip of its runs' results in
+  start order (the latest twelve), the spec hash of its latest run with a note when it's older than the active
+  version, and the last activity.
+- **Order and filters:** waiting first, then running, stopped and idle, each by last activity. Counts per state head
+  the list and work as filters.
+- Each row opens the item's timeline (5.3).
+
+#### 5.2 Progress bar
+
+A fixed sequence of milestones, the same for every spec, each reached only by a recorded fact:
+
+| Milestone | Reached when |
+|---|---|
+| Change request opened | a `created` row for a change request linked to the issue |
+| Merged | a `changed` row that merged a linked change request, or the code host reports it merged |
+| Done | the hosting layer reports the issue closed |
+
+The current state from 5.1 (running, waiting, stopped) is drawn at the first milestone not yet reached. The bar has
+no per-loop stages and doesn't read loop or step names, so it means the same for every spec. Items that are change
+requests without an issue show only the last two milestones.
+
+#### 5.3 Timeline
+
+The timeline is the item's history in start order. It is shown as a table and as swimlanes, one lane per loop on a
+time axis, with long quiet stretches folded:
 
 - **One entry per run:** start and end time, loop, how it started (the trigger, or "manual" with who started it),
   which item the run was for (the issue itself or "change request #n", with the link's source from decision 3),
@@ -149,13 +187,13 @@ and for specs whose loops trigger each other.
 - The index is **derived data**. It has no retention policy of its own: it follows the run retention that #493
   settles, and it can be rebuilt from the run records at any time (the same code as the backfill). History older
   than the retained runs is simply gone.
-- Reading an item's timeline, and a run's spec snapshot, needs the same role as reading the project's runs. Only
+- Reading the items list, an item's timeline, and a run's spec snapshot, needs the same role as reading the project's runs. Only
   items of the project's own code repository and issue host are served. A key on any other host or repository
   returns nothing, not someone else's history.
 
 ### 7. The flow map overlay (optional, later)
 
-The overlay draws an item's history on the static flow map. It's not part of phases 1–5. It's built later, as its own
+The overlay draws an item's history on the static flow map. It's not part of phases 1–6. It's built later, as its own
 slice under #624, if the maintainer wants it once the timeline is in use. Decisions 2–4 already record what it needs.
 Its rules are fixed here so that it can't drift into guessing:
 
@@ -175,12 +213,14 @@ Its rules are fixed here so that it can't drift into guessing:
 - The overlay only highlights edges where the spec declares hand-offs. For other specs it shows runs on nodes, and the
   timeline remains the view that tells the story.
 
-### 8. Shape of the API and UI (fixed here, built in phases 3–5)
+### 8. Shape of the API and UI (fixed here, built in phases 3–6)
 
-- The API serves an item's timeline (#728). The item is named by its kind and number within the project, so callers
+- The API serves the items in progress, one page at a time with the counts per state, and an item's timeline (#728).
+  The item is named by its kind and number within the project, so callers
   never send a host or URL. A second read serves a run's stored spec snapshot, and the diff of two runs' snapshots.
-- The UI adds an item view with the timeline, reached from an item picker and from "history of this item" links on the
-  run view and on issue and change request references (#729, #730). User-visible texts go through `t()` with English
+- The UI adds an **Items** view with the list (5.1), the item view with the timeline (5.3), reached from the list,
+  an item picker and "history of this item" links on the run view and on issue and change request references (#729,
+  #730). User-visible texts go through `t()` with English
   and German keys. The UI uses the host-neutral words "issue" and "change request" where it doesn't show the host's
   own term.
 - If the overlay is built (decision 7), its API returns the static map unchanged plus an overlay keyed by node id and
@@ -193,19 +233,24 @@ records or shows. The slice issues of #624 are rescoped to match once this ADR i
 
 | Phase | Scope | Usable result | Issue |
 |---|---|---|---|
-| 1. Record | Index tables and migration; `subject` rows from `trigger_key`, from the start request and from a loop's `subject` declaration (declared in the bundled templates); `created` rows from the `pr` step and `created_issues`; `opening_run` links; trigger index on runs | New runs are attributed; a CLI command prints an item's runs as plain text | #727 |
+| 1. Record | Index tables and migration; `subject` rows from `trigger_key`, from the start request and from a loop's `subject` declaration (declared in the bundled templates); `created` rows from the `pr` step and `created_issues`; `changed` rows from `pr_merge`; `opening_run` links; trigger index on runs | New runs are attributed; a CLI command prints an item's runs as plain text | #727 |
 | 2. Backfill | Rebuild command (also the backfill) with the operator-given mapping for old manual runs | Existing history appears for retained runs | #727 |
-| 3. Timeline | Timeline API; item view in the UI with runs, status, failing step, waiting gate and decision request link; "history of this item" links from the run view and item references | The item timeline of decision 5, without spec marks and effects | #728, #729, #730 |
-| 4. Spec versions | Read endpoint for a run's spec snapshot and the diff of two; hash link, version id and change marks in the timeline | Spec changes visible and explained per entry | new slice |
-| 5. Effects and links | `changed` rows from all producer steps (pinned by a test against the step types); effects shown per entry; optional `CodeHost` closing-reference capability, first in the GitHub adapter | Labels, merges and closes visible; change requests opened by hand link to their issues where the host records it | new slice |
-| 6. Overlay (optional) | The flow map overlay of decision 7 | Taken hand-offs on the map, for specs that declare them | new slice, only if wanted |
+| 3. Items in progress | List API with counts; Items view with "now", progress bar, run strip and filters (5.1, 5.2) | One place that shows what is being worked on and what waits for a decision | #728, #729 |
+| 4. Timeline | Timeline API; item view with table and swimlanes, status, failing step, waiting gate and decision request link; "history of this item" links from the run view and item references | The timeline of 5.3, without spec marks and effects | #728, #729, #730 |
+| 5. Spec versions | Read endpoint for a run's spec snapshot and the diff of two; hash link, version id and change marks in the timeline | Spec changes visible and explained per entry | new slice |
+| 6. Effects and links | `changed` rows from all producer steps (pinned by a test against the step types); effects shown per entry; optional `CodeHost` closing-reference capability, first in the GitHub adapter | Labels, merges and closes visible; change requests opened by hand link to their issues where the host records it | new slice |
+| 7. Overlay (optional) | The flow map overlay of decision 7 | Taken hand-offs on the map, for specs that declare them | new slice, only if wanted |
 
-Phases 1 and 2 can ship in one release. Phase 3 needs phase 1. Phases 4 and 5 need phase 3 and are independent of
-each other. Phase 6 needs phases 1 and 5 (trigger index and `changed` rows) and is decided separately.
+Phases 1 and 2 can ship in one release. Phase 3 needs phase 1; it comes first among the views because it shows
+every item at a glance. Phase 4 needs phase 1. Phases 5 and 6 need phase 4 and are independent of each other. Phase 7
+needs phases 1 and 6 (trigger index and `changed` rows) and is decided separately.
 
 ## Consequences
 
 - An item's history is visible for every spec, whether its loops trigger each other or are started by hand.
+- The items list gives one place for what is being worked on and what waits for a decision, without opening runs.
+  It reads the items' open or closed state from the hosting layer, so the list costs host reads; they are batched
+  per page and cached.
 - The view shows only what the store can prove. Runs that the index can't attribute (old manual runs outside the
   backfill mapping, hand-offs a person made outside fabrikant) are missing or appear without a link, not as a made-up
   history.
