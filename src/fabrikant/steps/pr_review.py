@@ -762,7 +762,25 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     base = ctx["workdir"]
     status = _git(ctx, base, "status", "--porcelain")
     if not status.strip():
-        return failed(t("steps.pr_review.pr_review_fix_round_without"), FailureKind.OUTCOME)
+        # A fix round that changed nothing after changes_requested is anomalous: the agent either
+        # failed to act or is blocked on a decision only a human can make (e.g. an ADR change).
+        # Never kill the run silently — pause on a run gate that carries the agent's message.
+        from ..decisions import step_run  # loads the kind registry only when a request is made
+        from ..secrets import redact_cached
+
+        explanation = redact_cached(str(res.get("output") or "").strip())
+        why = _cap(explanation or t("steps.pr_review.pr_review_fix_round_no_message"))
+        findings_line = _cap(_summarize_findings(findings), 800)
+        what = _cap(
+            t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
+            step_run.TEXT_MAX_CHARS - len(t("context.truncated")),
+        )
+        return {
+            "ok": True,
+            "needs_approval": True,
+            "approval": {"reason": "gate", "why": why, "what": what},
+            "summary": t("steps.pr_review.pr_review_fix_round_without"),
+        }
     if bad := _run_fix_checks(ctx, step, emit):
         return bad
     # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
@@ -908,6 +926,8 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 usage=res.get("usage"),
             )
         fix = _fix_round(verdict["findings"], diff, ctx, step, emit)
+        if fix.get("needs_approval"):
+            return {**fix, "review": review_field, "usage": res.get("usage")}
         if not fix.get("ok"):
             return failed(
                 f"pr_review: fix round {round_i + 1} failed: {fix.get('summary', '')}",

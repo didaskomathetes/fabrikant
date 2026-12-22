@@ -25,7 +25,7 @@ def _ctx(tmp_path):
 PUSHED_SHA = "abc1234def"
 
 
-def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
+def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None, fix_output="fixed"):
     """Fake the GitHub API + agent backend + git. Count reviewer and fix calls separately.
 
     ``heads``: sequence of PR-head SHAs GitHub reports one after another
@@ -58,7 +58,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
         calls["prompts"].append(prompt)
         if "You are the developer" in prompt:  # fix round
             calls["fixes"] += 1
-            return {"ok": True, "output": "fixed", "usage": {"total_tokens": 1}}
+            return {"ok": True, "output": fix_output, "usage": {"total_tokens": 1}}
         calls["llm_reviews"] += 1  # review round
         v = verdicts[min(calls["llm_reviews"] - 1, len(verdicts) - 1)]
         return {"ok": True, "output": v, "usage": {"total_tokens": 1}}
@@ -235,11 +235,27 @@ def test_granted_rounds_do_not_leave_review_only(monkeypatch, tmp_path):
     assert res["review"]["verdict"] == "changes_requested"
 
 
-def test_fix_round_without_changes_fails(monkeypatch, tmp_path):
-    _patch(monkeypatch, [CHANGES], git_status="")
+def test_fix_round_without_changes_pauses_for_human_decision(monkeypatch, tmp_path):
+    """A no-change fix round is anomalous: pause on a run gate carrying the agent's message (issue #593)."""
+    message = "I made no changes. Both findings need a human decision (ADR amendment)."
+    _patch(monkeypatch, [CHANGES], git_status="", fix_output=message)
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is False
+    assert res["ok"] is True and res["needs_approval"] is True
     assert "ohne Änderungen" in res["summary"]
+    approval = res["approval"]
+    assert approval["reason"] == "gate"
+    assert (
+        message in approval["why"] and "bug in a.py" in approval["what"]
+    )  # message + findings travel with the question
+    assert res["review"]["verdict"] == "changes_requested"
+
+
+def test_fix_round_without_changes_and_without_message(monkeypatch, tmp_path):
+    """An empty agent message still yields a readable human gate (fallback explanation)."""
+    _patch(monkeypatch, [CHANGES], git_status="", fix_output="")
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True and res["needs_approval"] is True
+    assert "keine Begründung" in res["approval"]["why"]
 
 
 def test_unparseable_verdict_fails(monkeypatch, tmp_path):
