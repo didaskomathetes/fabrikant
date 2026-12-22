@@ -6,6 +6,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
+  post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
+
 ### Fixed
 
 - Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term

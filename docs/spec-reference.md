@@ -215,7 +215,7 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `source` | `sentry` \| `cloudwatch` | optional | on_alert: alert source (required). |
 | `token_env` | string | optional | on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec). |
 | `channels` | list of string | optional | on_slack: non-empty whitelist of channel IDs like C0123ABC (required). |
-| `pattern` | string | optional | on_slack: regex the alert text must match. |
+| `pattern` | string | optional | on_slack: regex the alert text (message text plus block and attachment text) must match. |
 | `max_pages` | → `numeric` | optional | on_slack: history pages per channel and poll (integer >= 1, default 20). |
 | `max_alert_chars` | → `numeric` | optional | on_slack: alert_text is truncated beyond this (integer >= 1, default 4000). |
 
