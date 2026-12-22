@@ -140,7 +140,8 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     for every test into a tmp directory. Without this, engine tests that
     only isolate PROJECTS_DIR would write run records into the real fabrikant/runs/ (visible
     in `fabrikant runs` / UI). Tests that need their own paths override them
-    afterwards per monkeypatch (e.g. fixture `runs_dir`)."""
+    afterwards per monkeypatch (e.g. fixture `runs_dir`). The default database is per test as well
+    (a PostgreSQL schema or a SQLite copy) and is dropped again after the test."""
     home = tmp_path / "_fabrikant_home"
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(config, "STATE_DIR", home / "state")
@@ -167,6 +168,8 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # secret cache belongs to the previous test's DB
+    yield
+    default_db.drop()
 
 
 #: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
