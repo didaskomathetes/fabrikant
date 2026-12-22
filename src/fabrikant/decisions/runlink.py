@@ -16,8 +16,10 @@ from ..approval import ApprovalRequest
 from ..runmodel import RunStatus
 from .model import DecisionRequest
 
-#: Hash route of a request's page in the web UI (the link used in chat replies and notifications).
+#: Hash route of a request's page in the web UI (relative in browser chat, prefixed for outside links).
 REQUEST_ROUTE = "#/requests/"
+#: Environment variable with the public base URL of the web UI (for links outside the browser).
+PUBLIC_URL_ENV = "FABRIKANT_PUBLIC_URL"
 #: ctx key of the decided request handed to the resumed step (only ever a DecisionRequest).
 DECISION_CTX = "_decision_request"
 #: ctx key of the answered ``human_input`` request of the run's item (ADR 0078, "Stage 2: ``human_input``"): set by
@@ -71,17 +73,31 @@ def waiting_on(record: Mapping[str, object]) -> str:
 
 
 def request_link(request_id: str) -> str:
-    """Link to a request's page in the approvals inbox (``FABRIKANT_URL`` as base)."""
-    from ..relay.config import fabrikant_url  # the one place that reads FABRIKANT_URL
+    """Relative link to a request's page in the approvals inbox, resolved against the browser's page."""
+    return f"{REQUEST_ROUTE}{request_id}"
 
-    return f"{fabrikant_url()}/{REQUEST_ROUTE}{request_id}"
+
+def _public_base() -> str:
+    """The configured public base URL of the web UI, without a trailing slash ("" when unset)."""
+    import os
+
+    return os.environ.get(PUBLIC_URL_ENV, "").strip().rstrip("/")
 
 
 def public_request_link(request_id: str) -> str:
-    """Link to a request's page for places outside fabrikant (a PR comment): only when a base URL is configured
-    (``FABRIKANT_URL``), since the loopback default would lead nowhere there; "" otherwise."""
-    import os
+    """Absolute link to a request's page for places outside fabrikant (a PR comment): only when the public base URL
+    is configured (``FABRIKANT_PUBLIC_URL``); "" otherwise."""
+    base = _public_base()
+    return f"{base}/{request_link(request_id)}" if base else ""
 
-    from ..relay.config import FABRIKANT_URL_ENV
 
-    return request_link(request_id) if os.environ.get(FABRIKANT_URL_ENV, "").strip() else ""
+def external_request_link(request_id: str) -> str:
+    """Link to a request's page outside the browser (CLI, MCP): absolute when ``FABRIKANT_PUBLIC_URL`` is
+    configured, else the relative route."""
+    return public_request_link(request_id) or request_link(request_id)
+
+
+def external_page_route(route: str) -> str:
+    """A web UI hash route for places outside the browser: prefixed with ``FABRIKANT_PUBLIC_URL`` when configured."""
+    base = _public_base()
+    return f"{base}/{route}" if base else route

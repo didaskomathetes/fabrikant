@@ -175,22 +175,32 @@ def _immutable_lifted(path: Path) -> Iterator[None]:
         _chattr(path, f"+{IMMUTABLE_ATTR}")
 
 
-def _write_token(env_file: Path, token: str, key: str = "GITHUB_TOKEN") -> None:
+def _write_token(env_file: Path, token: str, key: str = "GITHUB_TOKEN", expires_at: str | None = None) -> None:
     """Replace (or append) the `key` line, atomically via temp file + rename.
 
-    The file gets 0600 (only the owner can read the token) — chmod on the
-    temp file BEFORE the rename so the final path is never more permissive.
+    With `expires_at`, also replace (or append) `<key>_EXPIRES_AT`; without it, remove a stale expiry line so
+    the token file's metadata never disagrees with the token it carries. The file gets 0600 (only the owner
+    can read the token) — chmod on the temp file BEFORE the rename so the final path is never more permissive.
     An existing immutable attribute (`chattr +i`) is preserved."""
     lines = env_file.read_text().splitlines() if env_file.is_file() else []
-    out, replaced = [], False
+    expiry_key = f"{key}_EXPIRES_AT"
+    out, replaced, expiry_replaced = [], False, False
     for line in lines:
-        if line.strip().startswith(f"{key}="):
+        stripped = line.strip()
+        if stripped.startswith(f"{key}="):
             out.append(f"{key}={token}")
             replaced = True
+        elif stripped.startswith(f"{expiry_key}="):
+            if expires_at is not None:
+                out.append(f"{expiry_key}={expires_at}")
+                expiry_replaced = True
         else:
             out.append(line)
     if not replaced:
         out.append(f"{key}={token}")
+    if expires_at is not None and not expiry_replaced:
+        token_idx = next(i for i, line in enumerate(out) if line.strip().startswith(f"{key}="))
+        out.insert(token_idx + 1, f"{expiry_key}={expires_at}")
     env_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = env_file.with_suffix(env_file.suffix + ".tmp")
     tmp.write_text("\n".join(out) + "\n")
@@ -231,8 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     if not token:
         print(f"ERROR: no token in API response: {str(res)[:200]}", file=sys.stderr)
         return 1
-    _write_token(env_file, token, role.token_key)
-    expires = res.get("expires_at", "?")
+    expires_at = res.get("expires_at") if isinstance(res.get("expires_at"), str) else None
+    _write_token(env_file, token, role.token_key, expires_at=expires_at or None)
+    expires = expires_at or "?"
     print(f"OK: {role.token_key} written to {env_file} (valid until {expires})")
     return 0
 

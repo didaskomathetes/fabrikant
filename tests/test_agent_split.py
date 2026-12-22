@@ -1,7 +1,7 @@
-"""Agent split: extracted session/observability modules resolve through ``fabrikant.steps.agent``.
+"""Agent split: the extracted session/observability modules and the ``fabrikant.steps.agent`` facade.
 
-Covers re-export identity, shared module aliasing (``time``/``metrics`` etc. patches on the
-facade reach the moved code) and facade resolution of patchable collaborators.
+Covers re-export identity, shared module aliasing (``time``/``metrics`` patches on the facade
+reach the moved code), and facade resolution of the collaborators tests patch on the facade.
 """
 
 import ast
@@ -9,52 +9,35 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from fabrikant import config
-from fabrikant.failures import Failure, FailureKind
 from fabrikant.steps import agent, agent_observability, agent_session
 
-SESSION_NAMES = (
-    "_POLL_INTERVAL_MIN_S",
-    "_POLL_INTERVAL_MAX_S",
-    "RESULT_BRANCHES_KEY",
-    "_RUN_ID_PROMPT_NOTE",
-    "_apply_github_identity",
-    "_apply_run_id",
-    "_apply_result_anchors",
-    "_detected_billing",
-    "_cancel_and_flush_agent",
-    "_step_agent_backend",
-)
-OBSERVABILITY_NAMES = (
-    "_FAILURE_TEXT_CHARS",
-    "_FAILURE_TEXT_MIN_KEPT",
-    "_ELLIPSIS",
-    "_failure_tail",
-    "_emit_agent_prompt",
-    "_emit_agent_message",
-    "_emit_new_agent_messages",
-    "_tool_name",
-    "_has_model_output",
-    "_ToolCallCounter",
-    "_record_agent_messages",
-    "_session_failure",
-    "_restart_reason",
-    "_context_exhausted",
-    "_liveness",
-    "_emit_liveness",
-    "_emit_failure_evidence",
-    "_record_evidence",
-    "_session_failed",
-    "_Progress",
-    "_agent_usage",
-    "_record_cost",
-)
+_ACCESSORS = {"_a", "_oneshot"}  # facade accessors of agent_session, not moved code
+
+
+def _defined(module) -> set[str]:
+    source = (config.PACKAGE_DIR / "steps" / f"{module.__name__.rsplit('.', 1)[1]}.py").read_text(encoding="utf-8")
+    names: set[str] = set()
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
 
 
 def test_moved_names_reexported_identically():
-    for name in SESSION_NAMES:
-        assert getattr(agent, name) is getattr(agent_session, name), name
-    for name in OBSERVABILITY_NAMES:
-        assert getattr(agent, name) is getattr(agent_observability, name), name
+    for module in (agent_session, agent_observability):
+        for name in _defined(module) - _ACCESSORS:
+            assert getattr(agent, name) is getattr(module, name), name
+            assert name in agent.__all__, name
+
+
+def test_facade_no_longer_defines_moved_implementation():
+    moved = (_defined(agent_session) | _defined(agent_observability)) - _ACCESSORS
+    assert not ((_defined(agent) - {"__all__"}) & moved)
+    assert {"_step_agent", "_memory_offered", "_run_agent"} <= _defined(agent)
 
 
 def test_shared_module_aliases():
@@ -62,15 +45,13 @@ def test_shared_module_aliases():
     assert agent.metrics is agent_session.metrics is agent_observability.metrics
     assert agent.sandbox is agent_session.sandbox
     assert agent.cancellation is agent_session.cancellation
-    assert agent.config is agent_session.config is agent_observability.config
 
 
-def test_facades_resolve_to_agent():
+def test_session_resolves_patch_targets_through_facade():
     assert agent_session._a() is agent
-    assert agent_observability._a() is agent
 
 
-def test_session_resolves_oneshot_and_github_env_through_facade(monkeypatch):
+def test_github_identity_uses_patched_oneshot_and_github_env(monkeypatch):
     class FakeOneShot:
         def __init__(self):
             self.name = "cli"
@@ -80,57 +61,16 @@ def test_session_resolves_oneshot_and_github_env_through_facade(monkeypatch):
     monkeypatch.setattr(agent, "OneShotCliBackend", FakeOneShot)
     monkeypatch.setattr(agent, "github_env", lambda role: {"GH_TOKEN": role})
     be = FakeOneShot()
-    assert agent_session._apply_github_identity(be, {"github_identity": "dev"}) is None  # type: ignore[arg-type]
+    assert agent_session._apply_github_identity(cast(Any, be), {"github_identity": "dev"}) is None
     assert be.extra_env == {"GH_TOKEN": "dev"}
     assert be.retry_rejected_result is False
 
 
-def test_observability_resolves_failure_helpers_through_facade(monkeypatch):
-    seen = []
-    monkeypatch.setattr(
-        agent,
-        "_session_failure",
-        lambda last: seen.append(last) or Failure(FailureKind.TRANSIENT),
-    )
-    result = agent_observability._session_failed({"retryable": True}, "s1", {"prompt_tokens": 0}, lambda _m: None)
-    assert seen == [{"retryable": True}]
-    assert result["failure_kind"] == "transient"
-
-
-def test_cancel_flush_uses_facade_emitters(monkeypatch):
-    emitted = []
-    monkeypatch.setattr(agent, "_emit_new_agent_messages", lambda emit, msgs, n, flush=False: n)
-    monkeypatch.setattr(agent, "_emit_failure_evidence", lambda emit, evidence: "tail")
-    monkeypatch.setattr(agent, "OneShotCliBackend", type("FakeOneShot", (), {}))
-    be = cast(
-        Any,
-        SimpleNamespace(
-            cancel=lambda sid, workdir: None,
-            transcript=lambda sid, workdir: [],
-            partial_output=lambda sid: {"stdout_tail": "x"},
-        ),
-    )
-    agent_session._cancel_and_flush_agent(
-        be,
-        "s1",
-        "/tmp",
-        emitted.append,
-        None,
-        "agent",
-        0,
-        0,
-        object(),
-        {},  # type: ignore[arg-type]
-    )
-    assert emitted == []
-
-
-def test_agent_facade_no_longer_defines_moved_implementation():
-    source = (config.PACKAGE_DIR / "steps" / "agent.py").read_text(encoding="utf-8")
-    defined = {
-        node.name
-        for node in ast.parse(source).body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    }
-    moved = set(SESSION_NAMES) | set(OBSERVABILITY_NAMES)
-    assert not (defined & moved)
+def test_abort_uses_patched_cancel_and_flush(monkeypatch):
+    flushed: list[str] = []
+    monkeypatch.setattr(agent, "_cancel_and_flush_agent", lambda _be, sid, *_args: flushed.append(sid))
+    run = SimpleNamespace(be=object(), workdir="/tmp", emit=lambda _m: None, lg=None, sname="agent")
+    state = SimpleNamespace(emitted_n=0, recorded_n=0, last={})
+    attempt = SimpleNamespace(sid="s1", state=state, tool_counter=object())
+    agent_session._flush_canceled_attempt(cast(Any, run), cast(Any, attempt))
+    assert flushed == ["s1"]

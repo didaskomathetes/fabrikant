@@ -883,7 +883,39 @@ def _checkout_root(ctx: dict) -> Path | None:
     return top if top is not None and origin_url(top) else None
 
 
-def _merge_directly(  # noqa: C901 - pre-existing (#904)
+def _apply_update_branch(
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    approval_head: str,
+    step: dict,
+    checks_timeout_s: int,
+    deadline: float | None,
+    reader: _RequiredChecksReader,
+    merge: _QueueMerge,
+    ctx: dict | None,
+) -> tuple[str, str, dict | None]:
+    """Run the spec's ``update_branch`` before merging; returns (updated_head, note, failure)."""
+    if not step.get("update_branch"):
+        return "", "", None
+    try:
+        # merge only the head the update created (a later push by anyone else fails the step)
+        updated_head = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx)
+        if updated_head and updated_head != approval_head:
+            merge.accept_own_head(updated_head)
+        return updated_head, "", None
+    except HostingNotSupported:
+        return "", t("steps.pr_merge.no_update_branch"), None
+    except _UpdateBranchError as e:
+        return "", "", e.failure
+    except HostingRefused as e:
+        # the adapter translated a rejected credential into the port error (ADR 0076)
+        return "", "", failed(f"pr_merge: update-branch failed (HTTP {e.status})", FailureKind.ENVIRONMENT)
+    except urllib.error.HTTPError as e:
+        return "", "", failed(f"pr_merge: update-branch failed (HTTP {e.code})", classify_http(e.code, e.headers))
+
+
+def _merge_directly(
     provider: Provider,
     repo: str,
     pr_number: int,
@@ -901,29 +933,17 @@ def _merge_directly(  # noqa: C901 - pre-existing (#904)
     A merge the host refuses because required checks are still in progress is retried within the same
     timeout instead of failing at once."""
     approval_head = approved_head(ctx, pr_number)
-    updated_head = ""
-    note = ""
     checks_timeout = step.get(UPDATE_CHECKS_TIMEOUT_KEY)  # an int >= 0 (validated at spec load)
     checks_timeout_s = _UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout is None else int(checks_timeout)
     # One deadline for every checks wait of this step — the update-branch wait, the pre-merge wait and
     # any 405 retry wait share it (None = timeout 0: no waiting anywhere, a 405 fails at once).
     deadline = time.monotonic() + checks_timeout_s if checks_timeout_s > 0 else None
     reader = _RequiredChecksReader(provider, repo, pr_number)
-    if step.get("update_branch"):
-        try:
-            # merge only the head the update created (a later push by anyone else fails the step)
-            updated_head = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx)
-            if updated_head and updated_head != approval_head:
-                merge.accept_own_head(updated_head)
-        except HostingNotSupported:
-            note = t("steps.pr_merge.no_update_branch")
-        except _UpdateBranchError as e:
-            return e.failure
-        except HostingRefused as e:
-            # the adapter translated a rejected credential into the port error (ADR 0076)
-            return failed(f"pr_merge: update-branch failed (HTTP {e.status})", FailureKind.ENVIRONMENT)
-        except urllib.error.HTTPError as e:
-            return failed(f"pr_merge: update-branch failed (HTTP {e.code})", classify_http(e.code, e.headers))
+    updated_head, note, failure = _apply_update_branch(
+        provider, repo, pr_number, approval_head, step, checks_timeout_s, deadline, reader, merge, ctx
+    )
+    if failure is not None:
+        return failure
     sha: str | None = updated_head or approval_head or None
     if not updated_head:
         # No head was created (and waited on) by an update-branch: wait for the current head's checks here.

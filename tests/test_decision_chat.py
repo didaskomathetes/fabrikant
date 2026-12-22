@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 from helpers import put_run
 
-from fabrikant import chat, mcp_server
+from fabrikant import chat, cli, mcp_server
 from fabrikant.decisions import model, store
 from fabrikant.decisions.model import DecisionRequest
 from fabrikant.runmodel import DecisionStatus
@@ -60,6 +60,32 @@ def test_run_approve_is_refused_and_links_the_request(waiting):
     reply, resumed = chat._chat_resume("p", RUN_ID, True, actor="ann")
     assert resumed is False and started == []
     assert f"#/requests/{req.id}" in reply
+
+
+def test_a_pre_stage_two_run_gate_links_its_relative_page(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_URL", "http://127.0.0.1:8321")
+    put_run(
+        "p",
+        {
+            "id": "20260101T000000Z-g",
+            "project": "p",
+            "loop": "s",
+            "status": "needs_approval",
+            "approval": {"reason": "gate"},
+        },
+    )
+    reply = chat._chat("approve 20260101T000000Z-g", project_hint="p")
+    assert "#/requests/run:20260101T000000Z-g" in reply and "http://" not in reply
+
+
+def test_cli_and_mcp_links_use_the_public_url_when_configured(waiting, monkeypatch):
+    req, _ = waiting
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", " https://fab.example/ ")
+    public = f"https://fab.example/#/requests/{req.id}"
+    assert public in chat._chat(f"approve {req.id}", external_links=True)
+    assert public in cli._record_decision_result("p", RUN_ID, True)[0]
+    relative = chat._chat(f"approve {req.id}")
+    assert f"#/requests/{req.id}" in relative and "https://fab.example" not in relative
 
 
 def test_mcp_offers_no_approve_or_reject_tool():

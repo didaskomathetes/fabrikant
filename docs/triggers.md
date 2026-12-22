@@ -94,6 +94,15 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   following polls (warning in the log) — no alert is lost, only the order across polls is then not
   chronological. `pattern` always checks the full text, truncation happens only afterwards.
 
+  The alert text is the message `text` plus the text of its blocks and attachments, one part per line, so
+  integration bots that post with an empty `text` (monitoring notifications, for example) count too:
+  `header`/`section`/`context` blocks (section fields and context elements included), then per attachment
+  `pretext`, `title`, `title_link`, `text` and `fields` as `title: value` (plus the attachment's own blocks),
+  or its `fallback` if all of these are empty. Empty and repeated parts are dropped; a message with only `text`
+  yields that text unchanged. A message counts as an alert when this combined text is non-empty, and `pattern`
+  matches it (`^` anchors at the first part, e.g. an attachment title like `Triggered: …`). Links from
+  attachments stay plain text and are never followed.
+
 | Trigger | Source | Mechanism | Auth |
 |---|---|---|---|
 | `on_issue` | GitHub/GitLab issues | polling | GitHub/GitLab token |

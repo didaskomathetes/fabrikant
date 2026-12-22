@@ -40,3 +40,6 @@ class SqliteFromTemplate:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self._template, target)
         return self._default_url()
+
+    def drop(self) -> None:
+        """Nothing to drop: the database file lives in the test's tmp directory."""

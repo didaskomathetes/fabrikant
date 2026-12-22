@@ -1,70 +1,79 @@
 """Step: agent (pluggable backend, e.g. opencode; legacy CLI via cmd).
 
-Module layout: this module keeps the step entrypoint and prompt/context/memory handling;
-backend session execution lives in :mod:`fabrikant.steps.agent_session` and session
-observability (transcripts, progress, evidence, usage/cost) in
-:mod:`fabrikant.steps.agent_observability`. Moved names are re-exported here as identical
-objects and patchable collaborators are resolved through this facade.
+Agent backend session execution lives in :mod:`fabrikant.steps.agent_session` and its
+observability in :mod:`fabrikant.steps.agent_observability`; every moved name is re-exported
+here as the identical object, and the imports below stay on this module so existing patch
+targets (``create_backend``, ``github_env``, ``OneShotCliBackend``, ``time`` …) keep working.
 """
 
 from __future__ import annotations
 
-import contextlib as contextlib
-import json as json
-import os as os
-import time as time  # patched by tests via the facade; shared module object with the split modules
-from dataclasses import dataclass as dataclass
+import contextlib
+import json
+import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from .. import cancellation as cancellation
-from .. import config, pushpolicy
-from .. import metrics as metrics
-from .. import sandbox as sandbox
-from ..backends import AgentBackend as AgentBackend
-from ..backends import agent_backend_name
-from ..backends import create_backend as create_backend
-from ..backends import known_backends as known_backends
-from ..backends._oneshot import OneShotCliBackend as OneShotCliBackend
-from ..billing import Billing as Billing
+from .. import cancellation, config, metrics, pushpolicy, sandbox
+from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
+from ..backends._oneshot import OneShotCliBackend
+from ..billing import Billing
 from ..billing import for_step as billing_for_step
-from ..context import _PLACEHOLDER_RE as _PLACEHOLDER_RE
-from ..context import _cap as _cap
-from ..context import _substitute, step_workdir
-from ..execution.port import DIAGNOSTICS_MARKER as DIAGNOSTICS_MARKER
-from ..failures import ConfigError as ConfigError
-from ..failures import Failure as Failure
-from ..failures import classify_agent_output as classify_agent_output
-from ..failures import describe_exit as describe_exit
-from ..failures import failed
-from ..failures import from_result as from_result
-from ..failures import is_context_exhausted as is_context_exhausted
-from ..gitops import cleared_tokens as cleared_tokens
-from ..gitops import github_env as github_env
-from ..gitops import subprocess_env as subprocess_env
-from ..gitops import token_overrides as token_overrides
+from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
+from ..execution.port import DIAGNOSTICS_MARKER
+from ..failures import (
+    ConfigError,
+    Failure,
+    classify_agent_output,
+    describe_exit,
+    failed,
+    from_result,
+    github_auth_blocked,
+    github_auth_excerpt,
+    is_context_exhausted,
+    is_github_auth_failure,
+    is_strong_github_auth_failure,
+)
+from ..gitops import cleared_tokens, github_env, subprocess_env, token_expiry_problem, token_overrides
 from ..i18n import t as _t
 from ..memory import gateway as memory_gateway
 from ..memory import run_proposals as memory_proposals
-from ..runmodel import FailureKind as FailureKind
-from ..runmodel import StepStatus as StepStatus
-from ..secrets import _redact as _redact
+from ..runmodel import FailureKind, StepStatus
+from ..secrets import _redact
 from ..spec_sources import resolve_relative
-from ..tokens import TokenCounts as TokenCounts
-from ..validation import validate_branch_name as validate_branch_name
+from ..tokens import TokenCounts
+from ..validation import validate_branch_name
 from .agent_observability import (
+    _AUTH_EVIDENCE_KEYS,
+    _AUTH_TAIL_KEYS,
     _ELLIPSIS,
     _FAILURE_TEXT_CHARS,
     _FAILURE_TEXT_MIN_KEPT,
+    _GITHUB_COMMAND,
+    _GITHUB_TOOL,
+    _SHELL_TOOL,
     _agent_usage,
+    _auth_excerpt,
+    _auth_text,
     _context_exhausted,
+    _done_session_summary,
     _emit_agent_message,
     _emit_agent_prompt,
     _emit_failure_evidence,
     _emit_liveness,
     _emit_new_agent_messages,
     _failure_tail,
+    _github_auth_blocked,
+    _github_auth_evidence,
     _has_model_output,
     _liveness,
+    _log_final_text,
+    _may_reach_github,
+    _message_tool_candidates,
     _Progress,
     _record_agent_messages,
     _record_cost,
@@ -72,62 +81,194 @@ from .agent_observability import (
     _restart_reason,
     _session_failed,
     _session_failure,
+    _tool_call_auth_evidence,
+    _tool_call_completed_ok,
     _tool_name,
     _ToolCallCounter,
 )
 from .agent_session import (
+    _ERROR_BACKOFF_MAX_S,
+    _ERROR_BACKOFF_STEP_S,
     _POLL_INTERVAL_MAX_S,
     _POLL_INTERVAL_MIN_S,
     _RUN_ID_PROMPT_NOTE,
     RESULT_BRANCHES_KEY,
+    _abort_agent_session,
+    _agent_timeout_evidence,
+    _agent_timeout_kind,
+    _agent_timeout_result,
+    _AgentAttempt,
+    _AgentPollState,
+    _AgentRun,
     _apply_github_identity,
     _apply_result_anchors,
     _apply_run_id,
+    _attempt_done,
+    _attempt_failed,
+    _attempt_timeout,
+    _await_attempt,
     _cancel_and_flush_agent,
     _detected_billing,
+    _emit_agent_retry,
+    _finish_done_agent_session,
+    _flush_agent_messages,
+    _flush_agent_timeout_transcript,
+    _flush_canceled_attempt,
+    _handle_failed_agent_session,
+    _identity_attempt_failure,
+    _poll_agent_session,
+    _poll_attempt,
+    _refresh_identity_env,
+    _resolve_agent_stale_after,
+    _run_agent_attempt,
+    _sandbox_github_token_error,
+    _start_agent_attempt,
     _step_agent_backend,
+    _validate_agent_backend_config,
+    _wait_in_attempt,
 )
 from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
-from .shell import RUN_ID_ENV as RUN_ID_ENV
-from .shell import _step_shell
-from .shell import run_id_env as run_id_env
+from .shell import RUN_ID_ENV, _step_shell, run_id_env
 
 __all__ = [
-    "billing_for_step",
-    "RESULT_BRANCHES_KEY",
-    "_ELLIPSIS",
-    "_FAILURE_TEXT_CHARS",
-    "_FAILURE_TEXT_MIN_KEPT",
-    "_POLL_INTERVAL_MAX_S",
-    "_POLL_INTERVAL_MIN_S",
-    "_Progress",
-    "_RUN_ID_PROMPT_NOTE",
-    "_ToolCallCounter",
+    "_abort_agent_session",
+    "agent_backend_name",
+    "_agent_timeout_evidence",
+    "_agent_timeout_kind",
+    "_agent_timeout_result",
     "_agent_usage",
+    "_AgentAttempt",
+    "AgentBackend",
+    "_AgentPollState",
+    "_AgentRun",
+    "annotations",
+    "Any",
     "_apply_github_identity",
     "_apply_result_anchors",
     "_apply_run_id",
+    "_attempt_done",
+    "_attempt_failed",
+    "_attempt_timeout",
+    "_AUTH_EVIDENCE_KEYS",
+    "_auth_excerpt",
+    "_AUTH_TAIL_KEYS",
+    "_auth_text",
+    "_await_attempt",
+    "Billing",
+    "billing_for_step",
+    "Callable",
     "_cancel_and_flush_agent",
+    "cancellation",
+    "_cap",
+    "classify_agent_output",
+    "cleared_tokens",
+    "config",
+    "ConfigError",
     "_context_exhausted",
+    "contextlib",
+    "create_backend",
+    "dataclass",
+    "describe_exit",
     "_detected_billing",
+    "DIAGNOSTICS_MARKER",
+    "_done_session_summary",
+    "_ELLIPSIS",
     "_emit_agent_message",
     "_emit_agent_prompt",
+    "_emit_agent_retry",
     "_emit_failure_evidence",
     "_emit_liveness",
     "_emit_new_agent_messages",
+    "_ERROR_BACKOFF_MAX_S",
+    "_ERROR_BACKOFF_STEP_S",
+    "failed",
+    "Failure",
     "_failure_tail",
+    "_FAILURE_TEXT_CHARS",
+    "_FAILURE_TEXT_MIN_KEPT",
+    "FailureKind",
+    "field",
+    "_finish_done_agent_session",
+    "_flush_agent_messages",
+    "_flush_agent_timeout_transcript",
+    "_flush_canceled_attempt",
+    "from_result",
+    "_github_auth_blocked",
+    "github_auth_blocked",
+    "_github_auth_evidence",
+    "github_auth_excerpt",
+    "_GITHUB_COMMAND",
+    "github_env",
+    "_GITHUB_TOOL",
+    "_handle_failed_agent_session",
     "_has_model_output",
+    "_identity_attempt_failure",
+    "is_context_exhausted",
+    "is_github_auth_failure",
+    "is_strong_github_auth_failure",
+    "json",
+    "known_backends",
     "_liveness",
+    "_log_final_text",
+    "_may_reach_github",
+    "memory_gateway",
+    "_memory_offered",
+    "memory_proposals",
+    "_message_tool_candidates",
+    "metrics",
+    "OneShotCliBackend",
+    "os",
+    "Path",
+    "_PLACEHOLDER_RE",
+    "_poll_agent_session",
+    "_poll_attempt",
+    "_POLL_INTERVAL_MAX_S",
+    "_POLL_INTERVAL_MIN_S",
+    "_Progress",
+    "pushpolicy",
+    "re",
     "_record_agent_messages",
     "_record_cost",
     "_record_evidence",
+    "_redact",
+    "_refresh_identity_env",
+    "render_extra_context",
+    "_resolve_agent_stale_after",
+    "resolve_relative",
     "_restart_reason",
+    "RESULT_BRANCHES_KEY",
     "_run_agent",
-    "_session_failure",
+    "_run_agent_attempt",
+    "RUN_ID_ENV",
+    "run_id_env",
+    "_RUN_ID_PROMPT_NOTE",
+    "sandbox",
+    "_sandbox_github_token_error",
     "_session_failed",
+    "_session_failure",
+    "_SHELL_TOOL",
+    "_start_agent_attempt",
     "_step_agent",
     "_step_agent_backend",
+    "_step_shell",
+    "step_workdir",
+    "StepStatus",
+    "subprocess_env",
+    "_substitute",
+    "_t",
+    "time",
+    "token_expiry_problem",
+    "token_overrides",
+    "TokenCounts",
+    "_tool_call_auth_evidence",
+    "_tool_call_completed_ok",
     "_tool_name",
+    "_ToolCallCounter",
+    "unresolved_issue_vars_failure",
+    "_validate_agent_backend_config",
+    "validate_branch_name",
+    "_wait_in_attempt",
+    "with_human_decision",
 ]
 
 

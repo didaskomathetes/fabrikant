@@ -141,6 +141,7 @@ class FakeHost(BaseProvider):
 def _english(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
 
 
 @pytest.fixture
@@ -285,7 +286,7 @@ def test_a_builder_marker_becomes_a_request_and_the_answer_reaches_the_runs_as_t
 
 
 def test_a_the_url_of_the_inbox_is_in_the_notification_when_a_public_base_url_is_configured(host, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_URL", "https://fabrikant.example")
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", "https://fabrikant.example")
     _rec, request_id = _waiting(host)
     assert f"https://fabrikant.example/#/requests/{request_id}" in host.notices(7, "asked")[0]
 

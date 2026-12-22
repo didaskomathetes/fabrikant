@@ -42,9 +42,10 @@ from ..agentenv import build_agent_env
 from ..billing import Billing
 from ..execution.port import DIAGNOSTICS_MARKER, Execution, ExecutionRequest
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
-from ..failures import ENVIRONMENT_EXIT_CODES
+from ..failures import ENVIRONMENT_EXIT_CODES, github_auth_excerpt, is_strong_github_auth_failure
 from ..i18n import t
 from ..runmodel import FailureKind
+from ..secrets import _redact
 from ..tokens import TokenCounts
 
 # Tail of stderr carried by a `failed` result — large enough for a crash banner including
@@ -53,6 +54,9 @@ STDERR_TAIL_CHARS = 4000
 # Tail of stdout carried alongside: on a hang/timeout the CLI's last JSONL events are
 # the evidence that used to be discarded unflushed with the drain buffer (#427).
 STDOUT_TAIL_CHARS = 4000
+# Bounded, redacted evidence of a GitHub auth failure kept on a tool call (so the agent step can tell that a
+# deliverable never landed even when the final answer looks successful, #534).
+AUTH_OUTPUT_TAIL_CHARS = 500
 # Seconds to wait for a killed process's pipes to reach EOF when refreshing the partial
 # snapshot in `cancel()` — a grandchild holding the pipe must not stall the cancel.
 _CANCEL_DRAIN_JOIN_S = 2.0
@@ -108,6 +112,16 @@ def _tail(text: str, limit: int = STDERR_TAIL_CHARS) -> str:
     cut = text[-limit:]
     newline = cut.find("\n")
     return cut[newline + 1 :] if newline != -1 else cut
+
+
+def auth_output_tail(output: object) -> str:
+    """Bounded, redacted part of tool output that shows a GitHub auth failure; ``""`` when it reports none.
+
+    Only auth failures are retained on tool calls, so the trace dicts stay unchanged for ordinary output."""
+    if output is None:
+        return ""
+    # Redacted before the cut: half a secret at the edge would no longer be recognized.
+    return github_auth_excerpt(_redact(output if isinstance(output, str) else str(output)), AUTH_OUTPUT_TAIL_CHARS)
 
 
 class _PipeDrain:
@@ -583,10 +597,13 @@ class OneShotCliBackend:
 
     @staticmethod
     def _with_exit(res: dict, returncode: int, err: str) -> dict:
-        """Add `exit_code` and `stderr_tail` to a `failed` result (module docstring)."""
-        if res.get("status") != "failed":
-            return res
-        return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+        """Add `exit_code` and `stderr_tail` to a `failed` result (module docstring); a `done` result keeps a
+        `stderr_tail` only when stderr reports a GitHub auth failure (#534)."""
+        if res.get("status") == "failed":
+            return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+        if res.get("status") == "done" and is_strong_github_auth_failure(err):
+            return {**res, "stderr_tail": github_auth_excerpt(_redact(err), STDERR_TAIL_CHARS)}
+        return res
 
     def _annotate_refusal(self, res: dict) -> dict:
         """A failed result whose text shows a proxy refusal gets the hint it needs

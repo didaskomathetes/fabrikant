@@ -689,6 +689,30 @@ def test_parse_traces_tool_calls_paired_by_call_id():
     assert r["tools"] == ["bash", "apply_patch", "view"]
 
 
+def test_parse_keeps_auth_output_evidence_on_tool_call():
+    events = [
+        {
+            "type": "tool.execution_start",
+            "data": {"toolCallId": "call_1", "toolName": "bash", "arguments": {"command": "gh pr comment 1"}},
+        },
+        {
+            "type": "tool.execution_complete",
+            "data": {
+                "toolCallId": "call_1",
+                "success": False,
+                "result": {"content": "remote: token expired"},
+            },
+        },
+        {"type": "assistant.message", "data": {"content": "done", "toolRequests": []}},
+        {"type": "result", "exitCode": 0},
+    ]
+    r = CopilotBackend()._parse(_jsonl(events), "", 0)
+    assert r["status"] == "done"
+    assert r["tool_calls"][0]["status"] == "failed"
+    assert r["tool_calls"][0]["output_chars"] == len("remote: token expired")
+    assert r["tool_calls"][0]["output_tail"] == "remote: token expired"
+
+
 def test_parse_failed_session_keeps_tool_calls():
     r = CopilotBackend()._parse(_jsonl(_TOOL_EVENTS[:3]), "boom", 1)
     assert r["status"] == "failed" and [c["tool"] for c in r["tool_calls"]] == ["bash"]

@@ -115,7 +115,16 @@ NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 # read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
 # startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
 # Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
-_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+_ROTATING_TOKEN_KEYS = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GITHUB_REVIEWER_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN_EXPIRES_AT",
+        "GITHUB_REVIEWER_TOKEN_EXPIRES_AT",
+        "GH_TOKEN_EXPIRES_AT",
+    }
+)
 
 
 def _load_env_file(p: Path):
@@ -614,9 +623,16 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_URL",
         _S,
-        "Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat "
-        "replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id",
+        "Base URL of the running API, used by the relay dispatcher and as the default for "
+        "`FABRIKANT_MEMORY_GATEWAY_SERVER_URL`; not used for links to the web UI",
         "`http://127.0.0.1:8321`",
+    ),
+    EnvVar(
+        "FABRIKANT_PUBLIC_URL",
+        _S,
+        "Public base URL of the web UI; when set, links to a decision request in comments on PRs and issues "
+        "(escalations), CLI output and MCP results use it, otherwise comments name the request id and chat links "
+        "are relative",
     ),
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),

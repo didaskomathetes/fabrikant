@@ -1,17 +1,16 @@
-"""Agent session observability: transcripts, progress, evidence, usage and cost.
+"""Agent session observability (extracted from :mod:`fabrikant.steps.agent`).
 
-Extracted from :mod:`fabrikant.steps.agent`. Functions that tests patch on the
-agent facade (``time``, ``metrics``, failure/context helpers) resolve through
-that facade at call time so existing monkeypatches reach the moved code.
+Owns transcript emission and recording, tool-call and progress tracking, GitHub auth
+evidence, failure-evidence tails and liveness formatting, and usage/billing/cost bookkeeping.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
 from dataclasses import dataclass
-from types import ModuleType
 
 from .. import config, metrics
 from ..billing import Billing
@@ -19,30 +18,31 @@ from ..context import _cap
 from ..execution.port import DIAGNOSTICS_MARKER
 from ..failures import (
     Failure,
-    FailureKind,
     classify_agent_output,
     describe_exit,
     failed,
     from_result,
+    github_auth_blocked,
+    github_auth_excerpt,
     is_context_exhausted,
+    is_github_auth_failure,
+    is_strong_github_auth_failure,
 )
 from ..i18n import t as _t
+from ..runmodel import FailureKind
 from ..secrets import _redact
 from ..tokens import TokenCounts
 
 # Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
 # trim their `text` to the last ~300 characters (see `_FAILURE_TEXT_MAX`, opencode CLI).
 _FAILURE_TEXT_CHARS = 300
+
+
 # Snapping a cut failure text to the next word may drop at most this much of the budget.
 _FAILURE_TEXT_MIN_KEPT = 260
+
+
 _ELLIPSIS = "…"
-
-
-def _a() -> ModuleType:
-    """The :mod:`fabrikant.steps.agent` facade, resolved lazily (it imports this module)."""
-    from . import agent
-
-    return agent
 
 
 def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
@@ -183,12 +183,137 @@ def _record_agent_messages(
     return complete_n
 
 
-def _session_failure(last: dict) -> Failure:
+def _github_auth_blocked(final_txt: str) -> str | None:
+    """Blocked/failure marker when the final answer reports blocked GitHub auth (#534).
+
+    Normal prose mentioning an auth word or 401 (e.g. a fixed handler, a test name) names no failed push or reply
+    in the same sentence and returns ``None``."""
+    return github_auth_blocked(final_txt)
+
+
+def _auth_text(value: object) -> str:
+    """Text form of tool evidence (strings direct, structured values as JSON/str)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list, tuple)):
+        with contextlib.suppress(Exception):
+            return json.dumps(value)
+    return str(value)
+
+
+def _tool_call_completed_ok(call: dict) -> bool:
+    """Whether a tool call itself reports success (status completed/success or exit code 0)."""
+    exit_code = call.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if exit_code != 0:
+            return False
+        if not str(call.get("status") or "").strip():
+            return True
+    return str(call.get("status") or "").strip().lower() in ("completed", "success", "ok")
+
+
+# Excerpts a backend keeps because they show an auth failure, and the raw result fields of a call.
+_AUTH_TAIL_KEYS = ("output_tail", "stderr_tail", "stdout_tail")
+
+
+_AUTH_EVIDENCE_KEYS = (*_AUTH_TAIL_KEYS, "output", "error", "aggregated_output", "result")
+
+
+# Commands that talk to the code host; the output of any other command (grep, a test run) proves nothing about it.
+_GITHUB_COMMAND = re.compile(
+    r"\bgit\b[^\n|;&]*\b(?:push|fetch|pull|clone|ls-remote)\b|\bgh\s+[a-z]|\bapi\.github\.com\b|\bfabrikant\.push\b"
+)
+
+
+_SHELL_TOOL = re.compile(r"bash|shell|command_execution|terminal", re.IGNORECASE)
+
+
+_GITHUB_TOOL = re.compile(r"(?:^|[^a-z])(?:github|gh)(?:[^a-z]|$)", re.IGNORECASE)  # e.g. mcp__github__add_comment
+
+
+def _may_reach_github(call: dict) -> bool:
+    """Whether a tool call can have talked to GitHub: a git/gh command or a GitHub tool, not a read, search or edit.
+
+    A call without a tool name, and a shell call whose command is missing or cut by the trace, stay candidates."""
+    args = call.get("input")
+    command = _auth_text(args.get("command")) if isinstance(args, dict) else ""
+    if command:
+        return command.endswith(_ELLIPSIS) or _GITHUB_COMMAND.search(command) is not None
+    name = str(call.get("tool") or "")
+    return not name or _SHELL_TOOL.search(name) is not None or _GITHUB_TOOL.search(name) is not None
+
+
+def _tool_call_auth_evidence(call: object) -> str:
+    """GitHub auth failure evidence carried by one tool call that can have reached GitHub, else ``""``.
+
+    A call that reports success (e.g. a pipeline that swallowed the exit code) only counts with an error line in the
+    excerpt its backend kept; its raw output is ordinary data."""
+    if not isinstance(call, dict):
+        return ""
+    state = call.get("state")
+    if isinstance(state, dict):
+        call = {**call, **state}
+    if not _may_reach_github(call):
+        return ""
+    completed = _tool_call_completed_ok(call)
+    reports_failure = is_strong_github_auth_failure if completed else is_github_auth_failure
+    for key in _AUTH_TAIL_KEYS if completed else _AUTH_EVIDENCE_KEYS:
+        text = _auth_text(call.get(key))
+        if reports_failure(text):
+            return text
+    return ""
+
+
+def _message_tool_candidates(message: object) -> list[object]:
+    """Tool calls carried by one transcript message: `tool_calls`, tool `parts`, or the message itself."""
+    if not isinstance(message, dict):
+        return []
+    found: list[object] = []
+    message_calls = message.get("tool_calls")
+    if isinstance(message_calls, list):
+        found.extend(message_calls)
+    parts = message.get("parts")
+    if isinstance(parts, list):
+        found.extend(part for part in parts if isinstance(part, dict) and part.get("type") == "tool")
+    elif "tool" in message:
+        found.append(message)
+    return found
+
+
+def _github_auth_evidence(last: dict, messages: list[dict]) -> str:
+    """Redacted GitHub auth evidence from tool calls, transcript tool parts or stderr — never final prose."""
+    raw_calls = last.get("tool_calls")
+    candidates: list[object] = list(raw_calls) if isinstance(raw_calls, list) else []
+    for message in messages or []:
+        candidates.extend(_message_tool_candidates(message))
+    for call in candidates:
+        text = _tool_call_auth_evidence(call)
+        if text:
+            return _auth_excerpt(text)
+    for key in _AUTH_TAIL_KEYS:
+        text = _auth_text(last.get(key))
+        if is_strong_github_auth_failure(text):  # CLIs echo the prompt on stderr: a bare phrase proves nothing
+            return _auth_excerpt(text)
+    return ""
+
+
+def _auth_excerpt(text: str) -> str:
+    """The auth failure in ``text``, redacted and short enough for a summary."""
+    return github_auth_excerpt(_redact(text), _FAILURE_TEXT_CHARS)
+
+
+def _session_failure(last: dict, *, auth_retryable: bool = False, auth_evidence: str = "") -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
     otherwise text fallback for the agent CLI output. A session that ended with model prose
     instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
     ``outcome``: no usable verdict. The agent step still restarts such a session (the worktree
-    keeps the work), see :func:`_step_agent_backend`."""
+    keeps the work), see :func:`_step_agent_backend`. A GitHub auth failure with a configured identity
+    is ``transient``: a fresh token can heal it (#534)."""
+    text = str(last.get("text") or "")
+    if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
+        return Failure(FailureKind.TRANSIENT)
     reported = from_result(last)
     if reported.kind is not FailureKind.UNKNOWN:
         return reported
@@ -196,7 +321,9 @@ def _session_failure(last: dict) -> Failure:
         return Failure(FailureKind.TRANSIENT)
     if last.get("prose_failure"):
         return Failure(FailureKind.OUTCOME)
-    return classify_agent_output(str(last.get("text") or ""))
+    if auth_evidence and not is_github_auth_failure(text):
+        return Failure(FailureKind.ENVIRONMENT)
+    return classify_agent_output(text)
 
 
 def _restart_reason(last: dict, failure: Failure) -> str | None:
@@ -290,7 +417,9 @@ def _record_evidence(evidence: dict, base: str = "") -> str:
     return "\n".join(blocks)
 
 
-def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
+def _session_failed(
+    last: dict, sid: str, usage: dict, emit, *, auth_retryable: bool = False, auth_evidence: str = ""
+) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
     (with the liveness/pod-diagnostics evidence appended, see :func:`_record_evidence`) —
@@ -315,13 +444,18 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     base = model_output if last.get("prose_failure") and model_output else (tail or model_output)
     if record := _record_evidence(last, base):
         extra["output"] = _cap(record)
+    elif auth_evidence:
+        extra["output"] = _cap(auth_evidence)
     liveness = _emit_liveness(emit, last)
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
     text = str(last.get("text") or "")
     exhausted = is_context_exhausted(text)
-    a = _a()
-    failure = a._context_exhausted(sid, emit) if exhausted else a._session_failure(last)
+    failure = (
+        _context_exhausted(sid, emit)
+        if exhausted
+        else _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+    )
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(
@@ -415,3 +549,31 @@ def _record_cost(lg, step_name: str, usage: dict, last: dict | None = None) -> N
                     call=i,
                     tokens=finish.get("tokens") or {},
                 )
+
+
+def _log_final_text(emit, lg, sname: str, final_txt: str, messages: list[dict]) -> None:
+    """Log the session's final text (as a message event when the transcript has none) and echo it capped."""
+    if not final_txt:
+        return
+    if lg is not None and not messages:
+        lg.event("message", step_name=sname, step_type="agent", text=final_txt)
+    cap = config.AGENT_LOG_TEXT_CAP
+    emit(f"  agent final: {final_txt[:cap]}{'…' if len(final_txt) > cap else ''}")
+
+
+def _done_session_summary(last: dict, usage: dict, t0: float) -> str:
+    """One-line summary of a finished session: duration, tokens, model calls, cost, premium requests, tools."""
+    tools = last.get("tools") or []
+    premium = last.get("premium_requests")
+    cost = usage.get("cost_usd")
+    calls = int(last.get("model_calls") or 0)
+    parts = [f"{round(time.time() - t0, 1)}s", TokenCounts.from_usage(usage).summary()]
+    if calls:
+        parts.append(f"{calls} model calls")
+    if cost:
+        parts.append(f"${cost:.2f}")
+    if premium is not None:
+        parts.append(f"{premium} premium requests")
+    if tools:
+        parts.append(f"tools: {', '.join(tools[:5])}")
+    return " · ".join(parts)
