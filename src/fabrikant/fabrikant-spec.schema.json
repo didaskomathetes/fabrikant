@@ -836,7 +836,7 @@
           "items": { "type": "string", "pattern": "^C[0-9A-Z]+$" },
           "description": "on_slack: non-empty whitelist of channel IDs like C0123ABC (required)."
         },
-        "pattern": { "x-types": ["on_slack"], "type": "string", "description": "on_slack: regex the alert text must match." },
+        "pattern": { "x-types": ["on_slack"], "type": "string", "description": "on_slack: regex the alert text (message text plus block and attachment text) must match." },
         "max_pages": { "x-types": ["on_slack"], "$ref": "#/$defs/numeric", "description": "on_slack: history pages per channel and poll (integer >= 1, default 20)." },
         "max_alert_chars": { "x-types": ["on_slack"], "$ref": "#/$defs/numeric", "description": "on_slack: alert_text is truncated beyond this (integer >= 1, default 4000)." }
       },
