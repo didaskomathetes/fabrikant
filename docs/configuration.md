@@ -414,7 +414,9 @@ If the spec lives as `.fabrikant/fabrikant.yaml` in the repo, the prompts sit ne
 the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the QA app (`REVIEWER_APP_ID`,
 `REVIEWER_APP_KEY_FILE`, `REVIEWER_INSTALLATION_ID` → `GITHUB_REVIEWER_TOKEN`). One cron line each, every 30
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
-runs.
+runs. The script also writes `<KEY>_EXPIRES_AT`: a sandboxed step with `github_identity` does not start (`transient`)
+when its token expires within 5 minutes, or, for a token that is not in the token file and so is never refreshed in the
+sandbox, within the step's `timeout` plus 5 minutes.
 
 **Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
 permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a

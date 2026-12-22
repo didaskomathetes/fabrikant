@@ -27,6 +27,7 @@ STEP_MODULES = {t: f"steps.{t}" for t in config.STEP_TYPES if t != "report"}
 #: Module that reads step keys on behalf of several types → those types.
 SHARED_MODULES = {
     "steps.agent": SESSION_TYPES,
+    "steps.agent_session": SESSION_TYPES,
     "steps.shell": ("agent",),  # the legacy `cmd` agent runs through the shell step
     "specs": (
         "agent",

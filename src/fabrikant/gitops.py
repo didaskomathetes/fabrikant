@@ -21,6 +21,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeGuard, cast
 
@@ -179,14 +180,114 @@ def _gh_token_safe(role: str = "dev") -> str:
     return token_from_env_file(token_env_file(), env_key)
 
 
-def token_from_env_file(env_file: Path, env_key: str) -> str:
-    """The value of ``env_key`` in the token file ``env_file``; empty if the file or the key is missing."""
+def _env_file_value(env_file: Path, key: str) -> str:
+    """The value of ``key`` in an env file; empty if the file or the key is missing."""
     if env_file.is_file():
         for line in env_file.read_text().splitlines():
-            m = re.match(rf'^{env_key}=["\']?([^"\']+)', line)
+            m = re.match(rf'^{re.escape(key)}=["\']?([^"\']+)', line)
             if m:
                 return m.group(1)
     return ""
+
+
+def token_from_env_file(env_file: Path, env_key: str) -> str:
+    """The value of ``env_key`` in the token file ``env_file``; empty if the file or the key is missing."""
+    return _env_file_value(env_file, env_key)
+
+
+# Safety margin before a sandbox step starts: a token this close to expiry would otherwise fail mid-run (#534).
+TOKEN_EXPIRY_MARGIN_S = 300.0
+# GitHub App installation tokens (`ghs_…`) live one hour from minting. Without `<KEY>_EXPIRES_AT` metadata (older
+# refresher versions) the token file's mtime gives the latest possible expiry: every write to the file bumps it, also
+# one of another role's token, so it can prove a token stale but never fresh.
+_INSTALLATION_TOKEN_LIFETIME_S = 3600.0
+
+
+def parse_token_expiry(value: object) -> float | None:
+    """Token expiry metadata → UTC epoch seconds; ISO-8601 (``Z``, offset or naive UTC) and epoch numbers."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        pass
+    else:
+        return number if math.isfinite(number) else None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def token_expiry_from_env_file(env_file: Path, env_key: str, token: str) -> float | None:
+    """Expiry of a file-sourced token: its own ``<KEY>_EXPIRES_AT``, else for ``ghs_`` tokens the latest possible
+    one (file mtime + 1h)."""
+    explicit = parse_token_expiry(_env_file_value(env_file, f"{env_key}_EXPIRES_AT"))
+    if explicit is not None:
+        return explicit
+    if token.startswith("ghs_") and env_file.is_file():
+        try:
+            return env_file.stat().st_mtime + _INSTALLATION_TOKEN_LIFETIME_S
+        except OSError:
+            return None
+    return None
+
+
+def _token_and_expiry(role: str = "dev") -> tuple[str, float | None]:
+    """Token and its expiry, following the same precedence as :func:`_gh_token_safe`."""
+    env_key = GH_TOKEN_ENV.get(role)
+    if env_key is None:
+        raise ValueError(f"unknown GitHub role: {role!r} (allowed: {list(GH_TOKEN_ENV)})")
+    project = _current().env_file
+    env_tok = "" if project else os.environ.get(env_key, "").strip()
+    if env_tok:
+        expiry = parse_token_expiry(os.environ.get(f"{env_key}_EXPIRES_AT"))
+        if expiry is None:
+            file = token_env_file()
+            if token_from_env_file(file, env_key) == env_tok:
+                expiry = token_expiry_from_env_file(file, env_key, env_tok)
+        return env_tok, expiry
+    file = token_env_file()
+    tok = token_from_env_file(file, env_key)
+    if not tok:
+        return "", None
+    return tok, token_expiry_from_env_file(file, env_key, tok)
+
+
+def token_expiry(role: str = "dev") -> float | None:
+    """Expiry (UTC epoch seconds) of the role's current token, or ``None`` when unknown."""
+    return _token_and_expiry(role)[1]
+
+
+def token_expiry_problem(
+    role: str = "dev",
+    *,
+    timeout_s: float = 0.0,
+    margin_s: float = TOKEN_EXPIRY_MARGIN_S,
+    now: float | None = None,
+) -> str | None:
+    """Why a sandbox step of ``timeout_s`` must not start with this role's token, or ``None`` if fresh/unknown.
+
+    The token must outlive the step by ``margin_s``, so finished work never meets an expired one (#534). A token the
+    token file carries only needs the margin: the sandbox runtimes deliver its rotations while the step runs (#573),
+    and a 1h installation token could never cover a longer step."""
+    tok, expiry = _token_and_expiry(role)
+    if not tok or expiry is None:
+        return None
+    remaining = expiry - (time.time() if now is None else now)
+    refreshed_in_step = bool(token_from_env_file(token_env_file(), GH_TOKEN_ENV[role]))
+    if remaining > margin_s + (0.0 if refreshed_in_step else timeout_s):
+        return None
+    seconds = int(max(0.0, math.ceil(remaining)))
+    return t("gitops.github_token_expiring", role=role, seconds=seconds)
 
 
 def token_source(env: Mapping[str, str]) -> tuple[str, str]:
