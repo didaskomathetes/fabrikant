@@ -525,6 +525,7 @@
   "inbox.checkState.red": "rot",
   "inbox.checkState.pending": "ausstehend",
   "inbox.checkState.not_started": "nicht gestartet",
+  "inbox.checkState.neutral": "neutral",
   "nav.memory": "Memory",
   "memory.title": "Projekt-Memory — freigegebene Fakten und Entscheidungen",
   "memory.intro": "Was Runs neben dem Repository und dem Issue bekommen. Jeder Eintrag wurde von einem Menschen freigegeben; Änderungen laufen über memory_change-Anfragen in der Freigabe-Inbox.",

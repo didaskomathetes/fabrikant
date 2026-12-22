@@ -829,6 +829,8 @@ def _check_state_label(state: object) -> str:
         return t("cli.check_state.pending")
     if state == "not_started":
         return t("cli.check_state.not_started")
+    if state == "neutral":
+        return t("cli.check_state.neutral")
     return str(state or "")
 
 

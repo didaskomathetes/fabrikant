@@ -270,3 +270,43 @@ def test_a_host_reporting_no_check_result_opens_with_unavailable(project, monkey
 def test_an_unknown_check_state_is_printed_verbatim(capsys):
     cli._print_head_checks({"head_sha": HEAD, "checks": [{"name": "test", "state": "odd"}]})
     assert "  test: odd" in capsys.readouterr().out
+
+
+def test_checks_snapshot_is_bounded_to_the_stored_limits():
+    checks = RequiredChecks(
+        head_sha=HEAD,
+        passed=tuple(f"check-{i:03d}" for i in range(step_run.HEAD_CHECKS_MAX + 5)),
+        neutral=("a" * (step_run.SHORT_MAX_CHARS + 10),),
+    )
+    snapshot = step_run.checks_snapshot(checks, HEAD)
+    assert len(snapshot["checks"]) == step_run.HEAD_CHECKS_MAX
+    assert snapshot["checks"][0] == {"name": "a" * step_run.SHORT_MAX_CHARS, "state": "neutral"}
+    assert all(len(c["name"]) <= step_run.SHORT_MAX_CHARS for c in snapshot["checks"])
+    stored = step_run.StepRun().validate(
+        {"run_id": "r1", "loop": "l", "step": "s", "gate": "approval", "head_checks": snapshot},
+        project="p",
+        run_id="r1",
+    )
+    assert stored["head_checks"] == snapshot
+
+
+def test_an_oversized_host_snapshot_still_opens_the_gate(project, monkeypatch):
+    checks = RequiredChecks(
+        head_sha=HEAD,
+        passed=tuple(f"check-{i:03d}" for i in range(step_run.HEAD_CHECKS_MAX + 5)),
+        neutral=("a" * (step_run.SHORT_MAX_CHARS + 10),),
+    )
+    _install(monkeypatch, _Host(checks))
+    _rec, req = _run("merge_self", pr_number="7")
+    snapshot = req.subject["head_checks"]
+    assert snapshot["head_sha"] == HEAD
+    assert len(snapshot["checks"]) == step_run.HEAD_CHECKS_MAX
+    assert snapshot["checks"][0]["name"] == "a" * step_run.SHORT_MAX_CHARS
+
+
+def test_a_neutral_check_is_shown_as_neutral(project, monkeypatch, capsys):
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, neutral=("cancelled",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    assert req.subject["head_checks"]["checks"] == [{"name": "cancelled", "state": "neutral"}]
+    cli.main(["requests", "show", req.id])
+    assert "  cancelled: neutral" in capsys.readouterr().out

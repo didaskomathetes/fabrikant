@@ -1547,7 +1547,8 @@ class TestGitHubRequiredChecks:
         )
         assert checks == RequiredChecks(
             head_sha="abc",
-            passed=("lint", "superseded"),
+            passed=("lint",),
+            neutral=("superseded",),
             failed=("ci/legacy", "e2e", "test"),
             pending=("build", "ci/deploy"),
         )
@@ -1573,6 +1574,28 @@ class TestGitHubRequiredChecks:
             ),
         )
         assert checks.passed == () and checks.failed == ("test",) and checks.pending == ()
+
+    def test_a_queued_rerun_without_a_timestamp_wins_regardless_of_order(self, monkeypatch):
+        red = _check_run("test", conclusion="FAILURE")
+        red["startedAt"] = "2026-01-01T00:00:00Z"
+        queued = _check_run("test", status="QUEUED", conclusion=None)
+        assert queued.get("startedAt") is None and queued.get("completedAt") is None
+        for contexts in ((queued, red), (red, queued)):
+            checks, _ = self._ask(monkeypatch, _rollup_answer(*contexts))
+            assert checks.passed == () and checks.failed == () and checks.pending == ("test",)
+
+    def test_neutral_conclusions_are_not_green(self, monkeypatch):
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("ok", conclusion="SUCCESS"),
+                *(_check_run(n, conclusion=n.upper()) for n in ("cancelled", "skipped", "neutral", "stale")),
+            ),
+        )
+        assert checks.passed == ("ok",)
+        assert checks.neutral == ("cancelled", "neutral", "skipped", "stale")
+        assert checks.failed == () and checks.pending == ()
+        assert checks.check_states()["cancelled"] == "neutral"
 
     def test_no_checks_yet(self, monkeypatch):
         checks, _ = self._ask(monkeypatch, {"data": {"repository": {"pullRequest": {"commits": {"nodes": []}}}}})

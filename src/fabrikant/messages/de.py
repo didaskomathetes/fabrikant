@@ -1221,6 +1221,7 @@ MESSAGES: dict[str, str] = {
     "cli.check_state.red": "rot",
     "cli.check_state.pending": "ausstehend",
     "cli.check_state.not_started": "nicht gestartet",
+    "cli.check_state.neutral": "neutral",
     "specs.step_push_gate_replaced": "{where}: {key} am Step wurde durch die Projekt-Schlüssel protected_paths und push_identity ersetzt (ADR-Vorschlag 0078)",
     "engine.human_answer_unreadable": "⚠ die Antwort eines Menschen zu diesem Item war nicht lesbar: {error}",
     "engine.human_answer_received": "Antwort eines Menschen {id} (von {by}) zu diesem Item: im Prompt als vertrauenswürdige Eingabe",

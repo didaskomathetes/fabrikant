@@ -525,6 +525,7 @@
   "inbox.checkState.red": "red",
   "inbox.checkState.pending": "pending",
   "inbox.checkState.not_started": "not started",
+  "inbox.checkState.neutral": "neutral",
   "nav.memory": "Memory",
   "memory.title": "Project memory — approved facts and decisions",
   "memory.intro": "What runs will be given beside the repository and the issue. Every entry was approved by a human; changes go through memory_change requests in the approvals inbox.",

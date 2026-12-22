@@ -242,19 +242,34 @@ query($owner: String!, $name: String!, $number: Int!) {{
 """
 _CHECK_RUN_COMPLETED = "COMPLETED"  # CheckStatusState: any other status is still running
 # CheckConclusionState values that are a red result. CANCELLED is not: a superseded run (a concurrency group) is
-# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either.
+# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either. They are neutral, not green.
 _CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
 _STATUS_FAILED = frozenset({"FAILURE", "ERROR"})  # StatusState
 _STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
+_CHECK_RUN_SUCCEEDED = "SUCCESS"
+_STATUS_SUCCEEDED = "SUCCESS"
 
 
-def _check_state(node: dict) -> tuple[str, bool, bool]:
-    """(name, failed, pending) of one ``statusCheckRollup`` context (a ``CheckRun`` or a ``StatusContext``)."""
+def _check_state(node: dict) -> tuple[str, str]:
+    """(name, state) of one ``statusCheckRollup`` context: ``passed``, ``neutral``, ``failed`` or ``pending``.
+
+    ``neutral`` is a completed run that neither succeeded nor failed (CANCELLED, SKIPPED, NEUTRAL, STALE): it does
+    not block the merge, but it is not reported as green."""
     if node.get("__typename") == "StatusContext":
+        name = str(node.get("context") or "")
         state = str(node.get("state") or "")
-        return str(node.get("context") or ""), state in _STATUS_FAILED, state in _STATUS_PENDING
-    pending = str(node.get("status") or "") != _CHECK_RUN_COMPLETED
-    return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
+        if state in _STATUS_FAILED:
+            return name, "failed"
+        if state in _STATUS_PENDING:
+            return name, "pending"
+        return name, "passed" if state == _STATUS_SUCCEEDED else "neutral"
+    name = str(node.get("name") or "")
+    if str(node.get("status") or "") != _CHECK_RUN_COMPLETED:
+        return name, "pending"
+    conclusion = str(node.get("conclusion") or "")
+    if conclusion in _CHECK_RUN_FAILED:
+        return name, "failed"
+    return name, "passed" if conclusion == _CHECK_RUN_SUCCEEDED else "neutral"
 
 
 def _check_stamp(node: dict) -> str:
@@ -292,27 +307,30 @@ def _required_checks_from(
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
     states: dict[str, str] = {}
-    stamps: dict[str, str] = {}
+    ranks: dict[str, tuple[bool, str]] = {}
     present: set[str] = set()
     for node in contexts:
         if not isinstance(node, dict):
             continue
-        name, is_failed, is_pending = _check_state(node)
+        name, state = _check_state(node)
         if name:
             present.add(name)
         if not name or node.get("isRequired") is not True:
             continue
-        # A re-run check is decided by its newest run: by host timestamp when reported, else later in the rollup.
+        # A re-run check is decided by its newest run: by host timestamp when both report one; a run without a
+        # timestamp (e.g. a queued re-run) counts as newest, otherwise later in the rollup wins.
         stamp = _check_stamp(node)
-        previous = stamps.get(name, "")
-        if previous and stamp and stamp < previous:
+        rank = (not stamp, stamp)
+        previous = ranks.get(name)
+        if previous is not None and rank < previous:
             continue
-        stamps[name] = stamp or previous
-        states[name] = "failed" if is_failed else "pending" if is_pending else "passed"
+        ranks[name] = rank
+        states[name] = state
     missing = {str(name) for name in required_names or () if name} - present
     return RequiredChecks(
         head_sha=str(commit.get("oid") or ""),
         passed=tuple(sorted(name for name, state in states.items() if state == "passed")),
+        neutral=tuple(sorted(name for name, state in states.items() if state == "neutral")),
         failed=tuple(sorted(name for name, state in states.items() if state == "failed")),
         pending=tuple(sorted(name for name, state in states.items() if state == "pending")),
         missing=tuple(sorted(missing)),

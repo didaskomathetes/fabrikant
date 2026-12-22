@@ -268,6 +268,7 @@ def test_a_merge_gate_page_shows_the_stored_check_snapshot_and_head(page, fabrik
                 {"name": "lint", "state": "pending"},
                 {"name": "test", "state": "red"},
                 {"name": "deploy", "state": "not_started"},
+                {"name": "skipped", "state": "neutral"},
             ],
         }
     )
@@ -278,6 +279,7 @@ def test_a_merge_gate_page_shows_the_stored_check_snapshot_and_head(page, fabrik
     assert "test" in text and page.evaluate("t('inbox.checkState.red')") in text
     assert "lint" in text and page.evaluate("t('inbox.checkState.pending')") in text
     assert "deploy" in text and page.evaluate("t('inbox.checkState.not_started')") in text
+    assert "skipped" in text and page.evaluate("t('inbox.checkState.neutral')") in text
 
 
 def test_a_merge_gate_page_says_when_the_check_state_is_unavailable(page, fabrikant_url, checked_gate):

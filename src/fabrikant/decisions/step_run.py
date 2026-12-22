@@ -64,7 +64,7 @@ WHY_MAX_CHARS = config.MAX_STEP_OUTPUT + 1_000
 PERMISSIONS_MAX = 50
 VALUES_MAX = 20
 HEAD_CHECKS_MAX = 100
-CHECK_STATES = ("green", "red", "pending", "not_started")
+CHECK_STATES = ("green", "red", "pending", "not_started", "neutral")
 #: Scan depth when looking up the earlier decisions of a loop and trigger key (newest first).
 LOOKUP_PAGES = 5
 
@@ -195,11 +195,17 @@ def _short_texts(raw: object, key: str, limit: int) -> list[str]:
 
 
 def checks_snapshot(checks: Any, head_sha: str) -> dict[str, Any]:
-    """The stored check snapshot of a merge gate: the required checks of ``head_sha`` with their latest state."""
-    return {
-        "head_sha": str(head_sha or ""),
-        "checks": [{"name": name, "state": state} for name, state in checks.check_states().items()],
-    }
+    """The stored check snapshot of a merge gate: the required checks of ``head_sha`` with their latest state.
+
+    Bounded to what :func:`_head_checks` accepts (at most ``HEAD_CHECKS_MAX`` checks, names truncated to
+    ``SHORT_MAX_CHARS``), so a host answer cannot make gate creation fail."""
+    items = list(checks.check_states().items())[:HEAD_CHECKS_MAX]
+    items_out: list[dict[str, str]] = []
+    for name, state in items:
+        name = str(name)[:SHORT_MAX_CHARS]
+        if name:
+            items_out.append({"name": name, "state": state})
+    return {"head_sha": str(head_sha or ""), "checks": items_out}
 
 
 def _head_checks(raw: object) -> dict[str, Any] | None:

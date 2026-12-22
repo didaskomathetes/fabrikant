@@ -1221,6 +1221,7 @@ MESSAGES: dict[str, str] = {
     "cli.check_state.red": "red",
     "cli.check_state.pending": "pending",
     "cli.check_state.not_started": "not started",
+    "cli.check_state.neutral": "neutral",
     "specs.step_push_gate_replaced": "{where}: {key} on a step was replaced by the project keys protected_paths and push_identity (ADR proposal 0078)",
     "engine.human_answer_unreadable": "⚠ the human's answer about this item could not be read: {error}",
     "engine.human_answer_received": "human answer {id} (by {by}) for this item: in the prompt as trusted input",
