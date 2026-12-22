@@ -12,18 +12,17 @@ from pathlib import Path
 from typing import NamedTuple
 
 try:
-    from ._pr_status_common import HUMAN_LABEL, REVIEW_MARKER_RE, ReasonCode, _strip_markers, has_label
+    from ._pr_status_common import HUMAN_LABEL, REVIEW_MARKER_RE, RUN_ID_ENV, ReasonCode, _strip_markers, has_label
     from ._pr_status_gh import _gh_json, _gh_text, _login, fetch_paged, reviewer_login, warn
     from ._pr_status_replies import IssueRef, RefContext, closing_issues, defuse_issue_refs, resolve_issues
 except ImportError:
     _dir = str(Path(__file__).resolve().parent)
     if _dir not in sys.path:
         sys.path.insert(0, _dir)
-    from _pr_status_common import HUMAN_LABEL, REVIEW_MARKER_RE, ReasonCode, _strip_markers, has_label  # pyright: ignore[reportMissingImports]
+    from _pr_status_common import HUMAN_LABEL, REVIEW_MARKER_RE, RUN_ID_ENV, ReasonCode, _strip_markers, has_label  # pyright: ignore[reportMissingImports]
     from _pr_status_gh import _gh_json, _gh_text, _login, fetch_paged, reviewer_login, warn  # pyright: ignore[reportMissingImports]
     from _pr_status_replies import IssueRef, RefContext, closing_issues, defuse_issue_refs, resolve_issues  # pyright: ignore[reportMissingImports]
 
-RUN_ID_ENV = "FABRIKANT_RUN_ID"  # env a shell/one-shot agent step (or the operator) carries the current run id in
 
 VERDICT_APPROVED = "approved"
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -147,11 +146,6 @@ def latest_plain_review_state(reviews: list[dict]) -> str:
         if state in plain:
             return state
     return ""
-
-
-def has_label(item: dict, label: str) -> bool:
-    """Does the PR/issue (gh JSON or REST, `labels: [{name}]`) carry the label?"""
-    return label in {str(lbl.get("name", "")) for lbl in item.get("labels") or []}
 
 
 def merge_decision(pr: dict, reviewer: str, open_threads: int, human_label: str = HUMAN_LABEL) -> dict:
