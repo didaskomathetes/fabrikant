@@ -153,7 +153,7 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
 
 
-def _step_shell(ctx: dict, step: dict, emit) -> dict:
+def _step_shell(ctx: dict, step: dict, emit) -> dict:  # noqa: C901 - pre-existing (#904)
     raw_cmd = step["cmd"]
     env_step = step.get("env") or {}
     # Guard (issue #62): fail fast only on real danger — an
