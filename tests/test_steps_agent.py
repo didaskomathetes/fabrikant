@@ -1986,6 +1986,56 @@ def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
     assert cancels == ["ses_fake", "ses_fake"]
 
 
+def test_auth_failure_is_logged_and_not_retried(monkeypatch):
+    """Issue #543: an auth failure names the fix and is never restarted."""
+    from fabrikant.runmodel import FailureKind
+
+    events = []
+    calls = []
+
+    class AuthBackend:
+        name = "claude_code"
+        extra_env = {}
+        result_refs = ()
+        retry_rejected_result = True
+
+        def health(self):
+            return True
+
+        def create_task(self, *a):
+            calls.append(a)
+            return "s1"
+
+        def send_prompt(self, *a):
+            pass
+
+        def poll(self, *a):
+            return {
+                "status": "failed",
+                "text": "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY",
+                "failure_kind": "auth",
+            }
+
+        def transcript(self, *a):
+            return []
+
+        def cancel(self, *a):
+            pass
+
+    monkeypatch.setattr(agent_step, "known_backends", lambda: ["claude_code"])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a: AuthBackend())
+    step = {"name": "agent", "type": "agent", "backend": "claude_code", "model": "opus", "prompt": "hi", "retries": 2}
+    res = agent_step._step_agent_backend(
+        {"project": "p", "run_id": "r", "spec_path": "/tmp"}, step, events.append, "claude_code", "hi"
+    )
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.AUTH.value
+    assert len(calls) == 1  # no retry
+    assert any(
+        "ANTHROPIC_API_KEY" in line and "authentication failed" in line.lower() or "authentifizierung" in line.lower()
+        for line in events
+    )
+
+
 def _agent_run(ctx: dict) -> agent_step._AgentRun:
     """An `_AgentRun` for the helper tests; its backend is never called."""
     return agent_step._AgentRun(

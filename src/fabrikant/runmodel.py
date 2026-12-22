@@ -101,6 +101,7 @@ class FailureKind(StrEnum):
     INTERRUPTED = "interrupted"  # aborted from outside (reaper, dead-man's switch)
     TRANSIENT = "transient"  # external dependency briefly unavailable
     ENVIRONMENT = "environment"  # environment/configuration broken — needs a human
+    AUTH = "auth"  # authentication/credentials rejected — needs a human (ADR 0035 amendment needed)
     OUTCOME = "outcome"  # genuine negative outcome (tests red, quality gate, review)
     UNKNOWN = "unknown"  # not classified — never handle automatically
 

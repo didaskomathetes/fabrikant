@@ -271,7 +271,8 @@ modal), the history filters by it.
 |---|---|---|
 | `interrupted` | aborted from outside | server restart (reaper), dead-man's switch |
 | `transient` | external dependency briefly gone | exit 75 (`EX_TEMPFAIL`), network error, HTTP 429/5xx (except 501/505), `git fetch` without network, agent backend unreachable, hanging session |
-| `environment` | environment/configuration broken — needs a human | exit 126/127/78 (`EX_CONFIG`), missing file, invalid step configuration, project/loop unknown, HTTP 401/403, token missing |
+| `environment` | environment/configuration broken — needs a human | exit 126/127/78 (`EX_CONFIG`), missing file, invalid step configuration, project/loop unknown, HTTP 403, token missing |
+| `auth` | authentication/credentials rejected — needs a human | expired/revoked OAuth token, invalid API key, HTTP 401 or another agent authentication failure |
 | `outcome` | genuine negative result | tests red (`failure_kind: outcome` on the step), review `changes_requested`, merge rejected, agent context window exhausted |
 | `unknown` | not classified (default, also legacy data) | everything else |
 
@@ -347,7 +348,7 @@ GraphQL mutation) is replayed only if it never reached the server (name resoluti
 timeout or reset may follow a committed POST, so it fails the step instead of creating a duplicate.
 
 Only classes in `on` (always a subset of `interrupted`/`transient`) trigger a retry;
-`unknown`/`outcome`/`environment` end the chain. Every attempt passes all gates again (approval, blockers) and
+`unknown`/`outcome`/`environment`/`auth` end the chain. Every attempt passes all gates again (approval, blockers) and
 fetches fresh trigger variables from GitHub. If the chain exhausts the budget, the job is listed in the UI under
 **Shelved** (class, last error, attempt count) with the actions **retry now** (run with the full budget; without
 a free slot it waits with priority like other manual runs) and **discard**. A running cron tick is skipped as long

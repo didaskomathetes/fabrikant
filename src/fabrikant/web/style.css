@@ -618,7 +618,7 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 /* Failure kind (ADR 0035): environment needs a human → highlighted. */
 .badge.kind { margin-left: 4px; color: var(--dim); border-style: dashed; }
 .badge.kind.transient, .badge.kind.interrupted { color: var(--run); border-color: var(--run); }
-.badge.kind.environment { color: #fff; background: var(--err); border-color: var(--err); border-style: solid; font-weight: 700; }
+.badge.kind.auth, .badge.kind.environment { color: #fff; background: var(--err); border-color: var(--err); border-style: solid; font-weight: 700; }
 .badge.kind.outcome { color: var(--err); border-color: var(--err); }
 /* Verdict: business outcome next to the (technical) run status — filled so it stands out from the status badge. */
 .badge.verdict { margin-left: 4px; color: var(--dim); }

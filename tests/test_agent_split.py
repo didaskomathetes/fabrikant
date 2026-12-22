@@ -8,6 +8,8 @@ import ast
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
+
 from fabrikant import config
 from fabrikant.steps import agent, agent_observability, agent_session
 
@@ -49,6 +51,23 @@ def test_shared_module_aliases():
 
 def test_session_resolves_patch_targets_through_facade():
     assert agent_session._a() is agent
+
+
+def test_backend_creation_uses_patched_create_backend(monkeypatch):
+    created: list[str] = []
+
+    def fake_create(name, *_args):
+        created.append(name)
+        raise RuntimeError("stop after creation")
+
+    monkeypatch.setattr(agent, "known_backends", lambda: ["fake"])
+    monkeypatch.setattr(agent_session, "known_backends", lambda: ["fake"])
+    monkeypatch.setattr(agent, "create_backend", fake_create)
+    step = {"name": "agent", "type": "agent", "backend": "fake", "model": "m", "prompt": "hi"}
+    ctx = {"project": "p", "run_id": "r", "spec_path": "/tmp"}
+    with pytest.raises(RuntimeError, match="stop after creation"):
+        agent_session._step_agent_backend(ctx, step, lambda _m: None, "fake", "hi")
+    assert created == ["fake"]
 
 
 def test_github_identity_uses_patched_oneshot_and_github_env(monkeypatch):
