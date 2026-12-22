@@ -69,6 +69,7 @@ def register_target(path: str | Path, *, paused: bool = False, actor: str = "unk
         raise ValueError(t("spec_sources.no_spec_found", spec=spec))
     known = [str(p) for p in registered_targets()]
     added = str(root) not in known
+    registry_existed = config.REGISTRY_FILE.exists()
     from . import specs  # local import: specs imports spec_sources at module level
 
     project = specs.load_spec(spec)["name"]  # validate before touching the registry
@@ -81,7 +82,10 @@ def register_target(path: str | Path, *, paused: bool = False, actor: str = "unk
             pause.set_state(project, None, pause.PAUSED, actor=actor)
         except Exception:
             if added:
-                _write_registry(known)  # no partial registration
+                if registry_existed:
+                    _write_registry(known)  # restore the previous entries
+                else:
+                    config.REGISTRY_FILE.unlink(missing_ok=True)  # no file before registering
             raise
     return spec
 

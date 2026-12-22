@@ -152,6 +152,25 @@ def test_register_target_paused_rolls_back_registry_on_failure(tmp_path, monkeyp
     assert not config.REGISTRY_FILE.exists()
 
 
+def test_register_target_paused_restores_existing_registry_on_failure(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    first, second = tmp_path / "a", tmp_path / "b"
+    for repo in (first, second):
+        _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    spec_sources.register_target(first)
+    before = config.REGISTRY_FILE.read_text()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pause, "set_state", boom)
+    with pytest.raises(RuntimeError):
+        spec_sources.register_target(second, paused=True, actor="t")
+    assert spec_sources.registered_targets() == [first.resolve()]
+    assert config.REGISTRY_FILE.read_text() == before
+
+
 def test_register_target_paused_rejects_broken_spec_without_registering(tmp_path):
     repo = tmp_path / "svc"
     _write(repo / ".fabrikant" / "fabrikant.yaml", "loops: {l1: {steps: [{type: nope}]}}\n")
