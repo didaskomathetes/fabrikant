@@ -121,6 +121,99 @@ def test_cli_project_add(tmp_path, capsys):
         cli.main(["project", "add", str(tmp_path / "empty")])
 
 
+def test_cli_project_add_paused(tmp_path, capsys):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    cli.main(["project", "add", str(repo), "--paused"])
+    assert "pausiert" in capsys.readouterr().out
+    assert pause.effective_state("svc", "l1") == "paused"
+    assert pause.audit_entries()[-1]["actor"].startswith("cli:")
+    # Already registered projects can be paused with the same command.
+    cli.main(["resume", "svc"])
+    cli.main(["project", "add", str(repo), "--paused"])
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_register_target_paused_rolls_back_registry_on_failure(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pause, "set_state", boom)
+    with pytest.raises(RuntimeError):
+        spec_sources.register_target(repo, paused=True, actor="t")
+    assert spec_sources.registered_targets() == []
+    assert not config.REGISTRY_FILE.exists()
+
+
+def test_register_target_paused_restores_existing_registry_on_failure(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    first, second = tmp_path / "a", tmp_path / "b"
+    for repo in (first, second):
+        _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    spec_sources.register_target(first)
+    before = config.REGISTRY_FILE.read_text()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pause, "set_state", boom)
+    with pytest.raises(RuntimeError):
+        spec_sources.register_target(second, paused=True, actor="t")
+    assert spec_sources.registered_targets() == [first.resolve()]
+    assert config.REGISTRY_FILE.read_text() == before
+
+
+def test_register_target_paused_rejects_broken_spec_without_registering(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", "loops: {l1: {steps: [{type: nope}]}}\n")
+    with pytest.raises(ValueError):
+        spec_sources.register_target(repo, paused=True)
+    assert spec_sources.registered_targets() == []
+
+
+def test_register_target_paused_persists_pause_before_registry(tmp_path, monkeypatch):
+    """A scheduler tick between registry write and pause must never see the project active."""
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    write = spec_sources._write_registry
+    seen = []
+
+    def checking_write(roots):
+        seen.append(pause.effective_state("svc", "l1"))
+        write(roots)
+
+    monkeypatch.setattr(spec_sources, "_write_registry", checking_write)
+    spec_sources.register_target(repo, paused=True, actor="t")
+    assert seen == ["paused"]
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_register_target_paused_rolls_back_pause_when_registry_write_fails(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+
+    def boom(roots):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(spec_sources, "_write_registry", boom)
+    with pytest.raises(OSError):
+        spec_sources.register_target(repo, paused=True, actor="t")
+    assert spec_sources.registered_targets() == []
+    assert pause.effective_state("svc", "l1") == "active"
+
+
 # ---------------------------------------------------------------- Conflicts
 def test_conflict_first_source_wins_and_is_reported(tmp_path, monkeypatch, projects_dir):
     env_dir = tmp_path / "envdir"
