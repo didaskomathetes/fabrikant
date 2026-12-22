@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from urllib3.exceptions import HTTPError as Urllib3Error
 
@@ -40,6 +40,33 @@ _WATCH_BACKOFF_MAX_S = 30.0  # cap of the exponential backoff
 _CANCEL_RECORD_WAIT_S = cancellation.CANCEL_RECORD_WAIT_S
 _CANCEL_GRACE_S = 30.0  # wait for the Job to end on its own after a cancel request before deleting it
 _JOB_CLEANUP_FAILED = "k8s.launcher.job_cleanup_failed"
+_WatchAction: TypeAlias = Literal["done", "timeout", "reconnect", "events", "empty"]
+
+
+@dataclass
+class _WatchPacing:
+    """Deadline-aware sleep and exponential reconnect backoff of one ``wait`` call."""
+
+    deadline: float | None
+    sleep: Callable[[float], None]
+    initial: float
+    backoff: float
+
+    def pause(self, delay: float) -> None:
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            delay = min(delay, remaining)
+        if delay > 0:
+            self.sleep(delay)
+
+    def grow(self) -> None:
+        if self.backoff > 0:
+            self.backoff = min(self.backoff * 2, _WATCH_BACKOFF_MAX_S)
+
+    def reset(self) -> None:
+        self.backoff = self.initial
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -195,7 +222,49 @@ class K8sJobLauncher:
             raise RuntimeError(t("launcher.shut_down"))
         return RunHandle(request.run_id, request.project, self.name)
 
-    def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:  # noqa: C901 - pre-existing (#904)
+    def _missing_job_has_outcome(self, handle: RunHandle, owned: bool) -> bool:
+        """Whether a gone Job still has an outcome to finish (terminal or active running record)."""
+        return _terminal_record(handle.run_id, handle.project) is not None or (
+            owned and self._running_record(handle.run_id, handle.project) is not None
+        )
+
+    def _watch_once(
+        self,
+        handle: RunHandle,
+        entry: _Job,
+        job_name: str,
+        key: tuple[str, str],
+        version: str,
+        deadline: float | None,
+    ) -> tuple[RunOutcome | None, str, _WatchAction, bool]:
+        """Watch one event stream; returns (outcome, version, action, yielded_any_event).
+
+        ``action`` is ``done``/``timeout`` with an outcome or None, ``reconnect`` on a transport error,
+        or ``events``/``empty`` for a normally ended watch; ``ClusterNotFound`` propagates to the caller.
+        """
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return None, version, "timeout", False
+        yielded = False
+        try:
+            for event_job in self._cluster.watch_job(
+                job_name, version, remaining if remaining is not None else float(cluster.WATCH_WINDOW_S)
+            ):
+                yielded = True
+                version = _resource_version(event_job) or version
+                entry.version = version
+                if job_ended(event_job):
+                    return self._finish(handle, entry, job_name, key), version, "done", yielded
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, version, "timeout", yielded
+        except (cluster.ClusterUnavailable, Urllib3Error, OSError) as e:
+            log.warning("%s", t("k8s.launcher.watch_reconnect", name=job_name, error=e))
+            if deadline is not None and time.monotonic() >= deadline:
+                return None, version, "timeout", yielded
+            return None, version, "reconnect", yielded
+        return None, version, "events" if yielded else "empty", yielded
+
+    def wait(self, handle: RunHandle, timeout: float | None = None) -> RunOutcome | None:
         """Watch the Job until it ends and return the run-store outcome; ``None`` when ``timeout`` expires."""
         key = (handle.project, handle.run_id)
         entry: _Job | None = None
@@ -211,22 +280,8 @@ class K8sJobLauncher:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         job_name = entry.name
         version = entry.version
-        initial_backoff = max(0.0, _WATCH_BACKOFF_S)
-        backoff = initial_backoff
-
-        def pause(delay: float) -> None:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return
-                delay = min(delay, remaining)
-            if delay > 0:
-                self._sleep(delay)
-
-        def grow() -> None:
-            nonlocal backoff
-            if backoff > 0:
-                backoff = min(backoff * 2, _WATCH_BACKOFF_MAX_S)
+        initial = max(0.0, _WATCH_BACKOFF_S)
+        pacing = _WatchPacing(deadline=deadline, sleep=self._sleep, initial=initial, backoff=initial)
 
         while True:
             if deadline is not None and time.monotonic() >= deadline:
@@ -236,53 +291,38 @@ class K8sJobLauncher:
             except (cluster.ClusterUnavailable, Urllib3Error, OSError):
                 if deadline is not None and time.monotonic() >= deadline:
                     return None
-                pause(backoff)
-                grow()
+                pacing.pause(pacing.backoff)
+                pacing.grow()
                 continue
             except cluster.ClusterNotFound:
                 # The Job is gone (404/deleted); a terminal store record still holds the outcome,
                 # and an active Job whose run is still running is booked interrupted/canceled.
-                if _terminal_record(handle.run_id, handle.project) is not None or (
-                    owned and self._running_record(handle.run_id, handle.project)
-                ):
+                if self._missing_job_has_outcome(handle, owned):
                     return self._finish(handle, entry, job_name, key)
                 raise
             if job_ended(job):
                 return self._finish(handle, entry, job_name, key)
             version = _resource_version(job) or version
             entry.version = version
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return None
             try:
-                yielded = False
-                for event_job in self._cluster.watch_job(
-                    job_name, version, remaining if remaining is not None else float(cluster.WATCH_WINDOW_S)
-                ):
-                    yielded = True
-                    backoff = initial_backoff
-                    version = _resource_version(event_job) or version
-                    entry.version = version
-                    if job_ended(event_job):
-                        return self._finish(handle, entry, job_name, key)
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return None
-            except (cluster.ClusterUnavailable, Urllib3Error, OSError) as e:
-                log.warning("%s", t("k8s.launcher.watch_reconnect", name=job_name, error=e))
-                if deadline is not None and time.monotonic() >= deadline:
-                    return None
-                pause(backoff)
-                grow()
-                continue
+                outcome, version, action, yielded = self._watch_once(handle, entry, job_name, key, version, deadline)
             except cluster.ClusterNotFound:
-                if _terminal_record(handle.run_id, handle.project) is not None or (
-                    owned and self._running_record(handle.run_id, handle.project)
-                ):
+                if self._missing_job_has_outcome(handle, owned):
                     return self._finish(handle, entry, job_name, key)
                 raise
-            if not yielded:
-                backoff = initial_backoff
-                pause(initial_backoff)
+            if outcome is not None:
+                return outcome
+            if action == "timeout":
+                return None
+            if action == "reconnect":
+                if yielded:
+                    pacing.reset()
+                pacing.pause(pacing.backoff)
+                pacing.grow()
+                continue
+            pacing.reset()
+            if action == "empty":
+                pacing.pause(pacing.initial)
 
     def _running_record(self, run_id: str, project: str) -> dict[str, Any] | None:
         """The stored run record if it exists and is still ``running``."""
