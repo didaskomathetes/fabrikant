@@ -403,6 +403,27 @@ def _stream(*events) -> str:
     return "\n".join(e if isinstance(e, str) else json.dumps(e) for e in events)
 
 
+def test_parse_stream_keeps_auth_tool_result_evidence():
+    out = _stream(
+        _tool_use("t1", "Bash", {"command": "gh pr comment 1"}),
+        _tool_result("t1", "remote: token expired", is_error=True),
+        SUCCESS_JSON,
+    )
+    result, calls = claude_code.parse_stream(out)
+    assert result == SUCCESS_JSON
+    assert calls[0]["status"] == "error"
+    assert calls[0]["output_chars"] == len("remote: token expired")
+    assert calls[0]["output_tail"] == "remote: token expired"
+
+
+def test_parse_stream_keeps_auth_evidence_of_a_content_list():
+    """The error line keeps its line start, which a successful call needs to count as evidence (#534)."""
+    blocks = [{"type": "text", "text": "pushing"}, {"type": "text", "text": "remote: token expired"}, "odd"]
+    out = _stream(_tool_use("t1", "Bash", {"command": "git push"}), _tool_result("t1", blocks), SUCCESS_JSON)
+    _, calls = claude_code.parse_stream(out)
+    assert calls[0]["output_tail"] == "pushing\nremote: token expired"
+
+
 def test_parse_stream_without_result_line_keeps_calls():
     """Crash mid-run: no `result` line, but the tool calls so far survive."""
     out = _stream({"type": "system"}, _tool_use("t1", "Read", {"file_path": "a"}), _tool_result("t1"))
@@ -502,3 +523,25 @@ def test_parse_partial_exposes_tools_and_text_while_running():
     assert partial["tokens"] == {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     done = _backend()._parse_partial(out + "\n" + json.dumps(SUCCESS_JSON), "")
     assert done["text"] == "pong" and done["tokens"]["output"] == 4 and done["cost"] == 0.13
+
+
+def test_stream_events_skips_lines_that_are_no_json_object():
+    assert list(claude_code._stream_events('noise\n[1]\n{"type": "a"}\n\n{"type": "b"}')) == [
+        {"type": "a"},
+        {"type": "b"},
+    ]
+
+
+@pytest.mark.parametrize("event", [{}, {"message": "text"}, {"message": {}}, {"message": {"content": "text"}}])
+def test_content_blocks_without_a_content_list(event):
+    assert claude_code._content_blocks(event) == []
+
+
+def test_content_blocks_skips_odd_blocks():
+    assert claude_code._content_blocks({"message": {"content": ["x", {"type": "text"}, None]}}) == [{"type": "text"}]
+
+
+def test_stream_text_joins_only_text_blocks():
+    blocks = [{"type": "text", "text": "a"}, {"type": "tool_use"}, {"type": "text", "text": 1}]
+    out = "\n".join(json.dumps({"message": {"content": b}}) for b in (blocks, [{"type": "text", "text": "b"}]))
+    assert claude_code._stream_text(out) == "a\nb"

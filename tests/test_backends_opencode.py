@@ -467,6 +467,28 @@ def test_poll_not_stale_when_stale_after_zero(monkeypatch):
     assert r.get("retryable") is not True
 
 
+def test_tool_call_from_part_keeps_auth_output_evidence():
+    from fabrikant.backends.opencode import tool_call_from_part
+
+    call = tool_call_from_part(
+        {
+            "tool": "bash",
+            "state": {
+                "status": "error",
+                "input": {"command": "gh pr comment 1"},
+                "output": "remote: token expired",
+            },
+        }
+    )
+    assert call["status"] == "error"
+    assert call["output_chars"] == len("remote: token expired")
+    assert call["output_tail"] == "remote: token expired"
+    error_call = tool_call_from_part(
+        {"tool": "bash", "state": {"status": "error", "error": "fatal: remote: 401 Unauthorized"}}
+    )
+    assert error_call["output_tail"] == "fatal: remote: 401 Unauthorized"
+
+
 def test_poll_running_on_tool_calls_finish(monkeypatch):
     r = _poll_v1(monkeypatch, [_v1_msg(finish="tool-calls", parts=[], created=1e12)])
     assert r["status"] == "running"

@@ -400,6 +400,7 @@ MESSAGES: dict[str, str] = {
     "gitops.fabrikant_warning_missing_in": "[fabrikant] Warning: {v1} missing in {v2}",
     "gitops.subpath_does_not_exist_in": "Subpath {sub} does not exist in worktree {wt}",
     "gitops.not_available_env_or": "{env_key} not available (env or {v2})",
+    "gitops.github_token_expiring": "the GitHub token for role '{role}' expires in {seconds}s or has already expired — refusing to start a sandbox step whose GitHub work would fail mid-run; retry with a fresh token",
     "httpsafe.url_scheme_not_allowed_http": "URL scheme {v1!r} not allowed (http/https only): {url}",
     "httpsafe.url_scheme_empty": "(empty)",
     "llm.ui_connections_unreadable_env_providers": "UI connections unreadable — env providers only",
