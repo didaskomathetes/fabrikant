@@ -96,8 +96,8 @@ def test_render_prometheus_skips_undefined_values():
     assert 'fabrikant_kpi_cycle_time_avg_seconds{project="p",loop="a\\"b"} 5.0' in text
     assert 'fabrikant_kpi_defects_caught{project="p",loop="a\\"b"} 0' in text
     assert "fabrikant_kpi_judge_veto_rate{" not in text  # no review → no sample
-    # KPI gauges + profiling families (step histogram, agent sessions/attempts/tokens).
-    assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES) + 4
+    # KPI gauges + profiling families (step/round histograms, rounds, agent sessions/attempts/tokens).
+    assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES) + 6
 
 
 def test_counter_render_unchanged_by_shared_helper():
@@ -249,3 +249,109 @@ def test_prometheus_text_is_cached_within_ttl(monkeypatch):
     kpis.prometheus_text()
     assert len(calls) == 2
     kpis.reset_prometheus_cache()
+
+
+def _extra(name, type="agent", duration=None, status=StepStatus.PASS):
+    return Step(name=name, type=type, status=status, duration_s=duration)
+
+
+def test_gate_fix_rounds_reported_per_step_and_loop_without_summary_parsing():
+    gate = Step(
+        name="test",
+        type="shell",
+        status=StepStatus.FAIL,
+        duration_s=5.0,
+        summary="FAIL: invisible summary (round 99)",
+        extra_records=(
+            _extra("test · fix 1", duration=4.0),
+            _extra("test · retry 1", type="shell", duration=1.0),
+            _extra("test · fix 2", duration=6.0),
+            _extra("test · retry 2", type="shell", duration=1.0),
+        ),
+    )
+    plain = Step(name="lint", type="shell", status=StepStatus.PASS, summary="needed 5 rounds")
+    out = kpis.kpi_report([_run("1", RunStatus.PASS, "2026-01-01T10:00:00", "2026-01-01T10:01:00", [gate, plain])])
+    loop = out["projects"]["p"]["loops"]["l"]
+    assert loop["rounds"] == 2 and loop["rounds_by_step"] == {"test": 2}
+    assert loop["round_duration_s"] == {"count": 2, "total": 10.0, "avg": 5.0, "max": 6.0}
+    assert loop["round_duration_s_by_step"]["test"]["count"] == 2
+    assert out["total"]["rounds"] == 2
+
+
+def test_pr_review_rounds_from_extra_records_only():
+    from fabrikant.i18n import t
+
+    review = Step(
+        name="review",
+        type="pr_review",
+        status=StepStatus.FAIL,
+        summary="approved (round 3)",
+        extra_records=(
+            _extra(t("steps.pr_review.fix_record_name", step_name="review", n=1), duration=3.0),
+            _extra(t("steps.pr_review.round_record_name", step_name="review", n=2), duration=1.0),
+            _extra(t("steps.pr_review.fix_record_name", step_name="review", n=2), duration=5.0),
+            _extra(t("steps.pr_review.check_record_name", step_name="review", n=1), type="shell", duration=0.5),
+        ),
+    )
+    review_only = Step(
+        name="review2",
+        type="pr_review",
+        status=StepStatus.PASS,
+        extra_records=(_extra(t("steps.pr_review.round_record_name", step_name="review2", n=2), duration=2.0),),
+    )
+    out = kpis.kpi_report([_run("1", RunStatus.FAIL, steps=[review, review_only])])
+    loop = out["projects"]["p"]["loops"]["l"]
+    assert loop["rounds"] == 2 and loop["rounds_by_step"] == {"review": 2}
+    assert loop["round_duration_s"]["total"] == 8.0
+
+
+def test_pr_review_rounds_match_all_message_catalogs_and_invalid_durations():
+    from fabrikant.messages import de, en  # noqa: F401
+
+    review = Step(
+        name="review",
+        type="pr_review",
+        status=StepStatus.PASS,
+        extra_records=(
+            _extra("review · Fix 1", duration=float("nan")),  # German catalog wording, invalid duration
+            _extra("review · fix 2", duration=-1.0),
+            _extra("review · fix 3", duration=2.0),
+        ),
+    )
+    count, durations = kpis.step_rounds(review)
+    assert (count, durations) == (3, [2.0])
+    # A shell gate's agent extra records are fix sessions even if their name is not a known template.
+    gate = Step(
+        name="test",
+        type="shell",
+        status=StepStatus.PASS,
+        extra_records=(_extra("custom repair", duration=None), _extra("retry", type="shell", duration=1.0)),
+    )
+    assert kpis.step_rounds(gate) == (1, [])
+    assert kpis.loop_kpis([_run("1", steps=[review])]).rounds == 3
+    merged = kpis.KpiTotals()
+    merged.merge(kpis.loop_kpis([_run("1", steps=[review])]))
+    merged.merge(kpis.loop_kpis([_run("2", steps=[review])]))
+    assert merged.rounds == 6 and merged.rounds_by_step == {"review": 6}
+    assert merged.round_durations_by_step["review"] == [2.0, 2.0]
+
+
+def test_prometheus_rounds_and_duration_series():
+    gate = Step(
+        name="test",
+        type="shell",
+        status=StepStatus.FAIL,
+        extra_records=(
+            _extra("test · fix 1", duration=4.0),
+            _extra("test · retry 1", type="shell", duration=1.0),
+            _extra("test · fix 2", duration=6.0),
+        ),
+    )
+    text = kpis.render_prometheus([_run("1", steps=[gate])])
+    assert 'fabrikant_kpi_rounds_total{project="p",loop="l"} 2' in text
+    assert 'fabrikant_step_rounds_total{project="p",loop="l",step="test"} 2' in text
+    assert 'fabrikant_step_round_duration_seconds_count{project="p",loop="l",step="test"} 2' in text
+    assert 'fabrikant_step_round_duration_seconds_sum{project="p",loop="l",step="test"} 10.0' in text
+    # Steps without fix rounds emit no per-step rounds series.
+    other = kpis.render_prometheus([_run("1", steps=[Step(name="test", type="shell", status=StepStatus.PASS)])])
+    assert "fabrikant_step_rounds_total{" not in other

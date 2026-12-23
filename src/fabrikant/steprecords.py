@@ -12,14 +12,20 @@ surface the same way.
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from .failures import from_result
-from .runmodel import FAILED_STEP_STATUSES, StepStatus
+from .messages import de, en
+from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus
 
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
+_FIX_RECORD_NAME_KEYS = ("gate_fix.fix_name", "steps.pr_review.fix_record_name")  # localized fix-session names
+_MESSAGE_CATALOGS = (en.MESSAGES, de.MESSAGES)
 RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
 
@@ -140,3 +146,48 @@ def effective_summary(step_record: Mapping[str, Any]) -> str:
     """Summary of the deciding attempt (the extra re-run when there is one, else the step's own)."""
     extra = _deciding_extra(step_record)
     return str(extra.get("summary") or "") if extra is not None else str(step_record.get("summary") or "")
+
+
+def _name_pattern(template: str) -> re.Pattern[str]:
+    """Regex matching one localized record-name template (``{gate}``/``{step_name}`` and ``{n}``)."""
+    pattern = re.escape(template)
+    for placeholder, group in (("{n}", r"\d+"), ("{gate}", r".+?"), ("{step_name}", r".+?")):
+        pattern = pattern.replace(re.escape(placeholder), group)
+    return re.compile(pattern)
+
+
+@lru_cache(maxsize=1)
+def _fix_name_patterns() -> tuple[re.Pattern[str], ...]:
+    """All fix-session record-name patterns across the supported message catalogs."""
+    templates = {catalog[key] for catalog in _MESSAGE_CATALOGS for key in _FIX_RECORD_NAME_KEYS if key in catalog}
+    return tuple(_name_pattern(template) for template in sorted(templates))
+
+
+def is_fix_round(step_type: str, record: Step) -> bool:
+    """True if ``record`` is a fix session of a gate-fix or ``pr_review`` round.
+
+    Fix sessions are ``agent`` extra records (ADR 0097, ADR 0039). On a shell gate every agent extra
+    record is a fix session; on a ``pr_review`` step the localized fix-session name separates it from
+    review-round records (never summary or output text)."""
+    if record.type != "agent":
+        return False
+    if any(pattern.fullmatch(record.name) for pattern in _fix_name_patterns()):
+        return True
+    return step_type == "shell"
+
+
+def step_rounds(step: Step) -> tuple[int, list[float]]:
+    """Fix rounds of a stored step and the round durations its fix-session records carry.
+
+    Counts one round per fix session (a gate fix round also has a gate re-run record, not counted
+    again); review iterations and retries are never rounds. Missing, non-finite or negative
+    durations are omitted from the duration list."""
+    count = 0
+    durations: list[float] = []
+    for record in step.extra_records:
+        if not is_fix_round(step.type, record):
+            continue
+        count += 1
+        if record.duration_s is not None and math.isfinite(record.duration_s) and record.duration_s >= 0:
+            durations.append(record.duration_s)
+    return count, durations

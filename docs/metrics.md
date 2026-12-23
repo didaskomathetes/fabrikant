@@ -15,7 +15,8 @@
 ## KPI gauges
 
 `fabrikant_kpi_*` per `{project, loop}`: cycle-time average, judge veto rate, defects
-caught/escaped and escape rate, failed runs, summed runtime, tokens and cost of all stored runs.
+caught/escaped and escape rate, failed runs, summed runtime, tokens and cost of all stored runs,
+and fix rounds used (`fabrikant_kpi_rounds_total`).
 
 ## Per-step duration
 
@@ -26,6 +27,17 @@ caught/escaped and escape rate, failed runs, summed runtime, tokens and cost of 
 One observation per stored step with a recorded, finite, non-negative `duration_s`.
 Answers *which step dominates the cycle time* (e.g. a test step that runs long, a lint step
 that re-runs). Steps without a recorded duration (skipped/waiting) are excluded.
+
+## Fix rounds
+
+Derived from stored extra step records (ADR 0097, ADR 0039): one round per gate fix session and
+per `pr_review` fix session; gate retries, review iterations and total executions are not rounds.
+Steps with no fix rounds emit no rounds series.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_rounds_total` | gauge | `project`, `loop`, `step` | fix rounds of the step |
+| `fabrikant_step_round_duration_seconds` | histogram | `project`, `loop`, `step` | duration of each fix-session record (`_sum`/`_count`) |
 
 ## Agent backend metrics
 
