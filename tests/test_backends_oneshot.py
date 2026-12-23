@@ -14,10 +14,10 @@ from kubernetes.stream.ws_client import STDERR_CHANNEL
 
 from fabrikant import egress, sandbox
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
-from fabrikant.backends._oneshot import _PipeDrain, _pod_diagnostics_from_stderr
+from fabrikant.backends._oneshot import _PipeDrain, _pod_diagnostics_from_stderr, _sandbox_not_started
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.execution.exchange import ExchangeExecution
-from fabrikant.execution.port import DIAGNOSTICS_MARKER
+from fabrikant.execution.port import DIAGNOSTICS_MARKER, NOT_STARTED_MARKER
 from fabrikant.i18n import t as _t
 from fabrikant.runmodel import FailureKind
 
@@ -218,7 +218,9 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["execution"] = _RecordingExecution("result rejected: path '.git/x' touches .git")
+    be._sessions[sid]["execution"] = _RecordingExecution(
+        sandbox.SandboxResultRejected("result rejected: path '.git/x' touches .git")
+    )
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -227,6 +229,118 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
     assert r["status"] == "failed" and "touches .git" in r["text"]
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
     assert r["result_rejected"] is True  # the exit code must not reclassify it (#1012)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sandbox.SandboxError("exchange broken"),
+        sandbox.SandboxUnavailable("pod vanished"),
+    ],
+)
+def test_temporary_sandbox_failure_is_not_a_result_rejection(tmp_path, error):
+    """#1013: only a permanent result validation rejection is `result_rejected`; a generic/temporary
+    sandbox failure stays a plain failed session (its exit code is not a verdict about the result)."""
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid]["execution"] = _RecordingExecution(error)
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and str(error) in r["text"]
+    assert "result_rejected" not in r and "retryable" not in r
+
+
+@pytest.mark.parametrize(
+    ("err", "found", "clean"),
+    [
+        (f"{NOT_STARTED_MARKER} fabrikant k8s: unavailable\n", True, "fabrikant k8s: unavailable\n"),
+        (f"noise\n{NOT_STARTED_MARKER} boom\n", True, "noise\nboom\n"),
+        (f"noise {NOT_STARTED_MARKER} boom\n", False, f"noise {NOT_STARTED_MARKER} boom\n"),
+        ("plain error\n", False, "plain error\n"),
+        (f"{NOT_STARTED_MARKER}{NOT_STARTED_MARKER} boom", True, f"{NOT_STARTED_MARKER} boom"),
+    ],
+)
+def test_sandbox_not_started_detects_and_strips_only_a_line_start_marker(err, found, clean):
+    assert _sandbox_not_started(err) == (found, clean)
+
+
+def test_not_started_marker_marks_failed_result_and_is_stripped(tmp_path):
+    class _NotStarted(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read(); "
+                f"sys.stderr.write({NOT_STARTED_MARKER!r} + ' fabrikant k8s: unavailable\\n'); "
+                "sys.exit(75)"
+            )
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "failed", "text": err.strip() or "failed"}
+
+    r = _final(_NotStarted(), tmp_path)
+    assert r["status"] == "failed" and r["exit_code"] == 75
+    assert r["sandbox_not_started"] is True
+    assert r["text"] == "fabrikant k8s: unavailable"
+    assert r["stderr_tail"] == "fabrikant k8s: unavailable"
+    assert NOT_STARTED_MARKER not in r["stderr_tail"]
+
+
+def test_not_started_marker_mid_line_is_not_stripped(tmp_path):
+    class _MidLine(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read(); "
+                f"sys.stderr.write('prefix ' + {NOT_STARTED_MARKER!r} + ' boom\\n'); "
+                "sys.exit(75)"
+            )
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "failed", "text": err.strip()}
+
+    r = _final(_MidLine(), tmp_path)
+    assert r["status"] == "failed" and r["exit_code"] == 75
+    assert "sandbox_not_started" not in r
+    assert NOT_STARTED_MARKER in r["stderr_tail"] and "prefix" in r["stderr_tail"]
+
+
+def test_not_started_marker_marks_isolated_environment_exit(tmp_path):
+    class _IsolatedNotStarted(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read(); "
+                f"sys.stderr.write({NOT_STARTED_MARKER!r} + ' image shell missing\\n'); "
+                "sys.exit(127)"
+            )
+            return [sys.executable, "-c", script]
+
+    be = _IsolatedNotStarted()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid].update(execution=_RecordingExecution(), isolated=True)
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["failure_kind"] == FailureKind.ENVIRONMENT.value
+    assert r["sandbox_not_started"] is True
+    assert NOT_STARTED_MARKER not in r["stderr_tail"]
+
+
+@pytest.mark.parametrize(
+    ("res", "rc"),
+    [({"status": "done", "text": "ok"}, 0), ({"status": "failed", "text": "boom"}, 75)],
+)
+def test_with_exit_marks_only_when_the_runtime_proved_never_started(res, rc):
+    out = OneShotCliBackend._with_exit(dict(res), rc, "stderr", sandbox_not_started=True)
+    assert out["sandbox_not_started"] is True
+    plain = OneShotCliBackend._with_exit(dict(res), rc, "stderr")
+    assert "sandbox_not_started" not in plain
 
 
 def test_failed_isolated_session_reports_the_client_exit_code(tmp_path):

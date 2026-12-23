@@ -56,6 +56,7 @@ from ..hosting.select import HOSTING_KEY
 from ..relay.config import expand_loops as expand_relay_loops
 from ..runs import LOCK_KEY_SEP
 from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
+    RESTART_ON_LOST_SANDBOX_KEY,
     RESULT_BRANCHES_KEY,
     STEP_IMAGE_KEY,
 )
@@ -812,6 +813,11 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
     errs += _validate_step_image(st, where)
     if RESULT_BRANCHES_KEY in st and st.get("type") != "agent":
         errs.append(_t("specs.result_branches_only_for_agent", where=where))
+    if RESTART_ON_LOST_SANDBOX_KEY in st:
+        if st.get("type") != "agent":
+            errs.append(_t("specs.restart_on_lost_sandbox_only_for_agent", where=where))
+        elif not isinstance(st[RESTART_ON_LOST_SANDBOX_KEY], bool):
+            errs.append(_t("specs.restart_on_lost_sandbox_must_be_bool", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     if "helpers" in st:

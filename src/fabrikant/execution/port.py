@@ -17,7 +17,9 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   back. A failure of the runtime itself is a non-zero exit **without** a result; callers that need a
   result detect it by ``finish() is False``, never by the exit code alone. Without a result, the exit
   code :data:`EX_UNAVAILABLE` says the runtime was unavailable — unreachable, or the execution pod/exec
-  session went away (the step is ``transient``).
+  session went away (the step is ``transient``). When the runtime knows the command never started, its
+  client prefixes stderr with :data:`NOT_STARTED_MARKER`; callers treat its absence as "may have
+  started" and never guess it from a generic error.
 - :meth:`Execution.discard` (timeout, cancel, start failure) stops the execution and drops its result;
   :meth:`SandboxRuntime.stop` is idempotent and leaves nothing of the execution running.
 - Optional (not part of the protocol, so existing adapters/fakes stay valid): an execution may offer
@@ -56,6 +58,11 @@ EX_UNAVAILABLE = EX_TEMPFAIL
 # Written on stderr before execution diagnostics by a runtime whose client process can only report them
 # there (Kubernetes, ADR 0081); the backend splits them off again.
 DIAGNOSTICS_MARKER = "fabrikant pod diagnostics:"
+
+# Written on stderr by a runtime client that failed with EX_UNAVAILABLE *before the command started*
+# (#1016). Absent means the command may have started (uncertain status counts as started: retrying a
+# session with a GitHub identity could repeat pushes or replies).
+NOT_STARTED_MARKER = "fabrikant sandbox not started:"
 
 
 @dataclass(frozen=True)

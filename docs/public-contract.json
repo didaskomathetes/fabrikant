@@ -644,6 +644,7 @@
   "spec/$defs/step/remove_labels": {"types": ["array"]},
   "spec/$defs/step/remove_labels/[]": {"types": ["string"]},
   "spec/$defs/step/repo": {"types": ["string"]},
+  "spec/$defs/step/restart_on_lost_sandbox": {"types": ["boolean"]},
   "spec/$defs/step/result_branches": {"types": ["array", "string"]},
   "spec/$defs/step/retries": {},
   "spec/$defs/step/routes": {"types": ["object"]},

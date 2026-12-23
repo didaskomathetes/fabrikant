@@ -540,6 +540,11 @@
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
           "description": "agent: branches (templated, e.g. [\"{pr_head_ref}\"]) whose head on the host (refs/remotes/origin/<name>, pinned at exchange start) the sandboxed result may descend from besides the base commit — for prompts that check out that branch in the container (#581, ADR 0054 amendment 2026-12-16). Unresolved or unknown branches are skipped."
         },
+        "restart_on_lost_sandbox": {
+          "x-types": ["agent"],
+          "type": "boolean",
+          "description": "agent: opt in to restarting the session after a sandbox lost midway (e.g. exit 75, a lost exec session) even when the step has `github_identity` (#1016). Without it such a failure stays `unknown` so a restart or run retry cannot repeat the agent's GitHub actions (pushes, comments, reviews, replies). A sandbox proven never-started restarts regardless of this setting. When a restarted session follows one that may have acted on GitHub, its prompt warns that the earlier session was interrupted and to check remote branches, comments and replies before repeating actions."
+        },
         "allow_agent_token": {
           "x-types": ["agent", "shell"],
           "type": "boolean",

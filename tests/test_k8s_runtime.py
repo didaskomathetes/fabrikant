@@ -38,7 +38,7 @@ from websocket import ABNF  # noqa: E402
 from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
-from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
+from fabrikant.execution.port import EX_UNAVAILABLE, NOT_STARTED_MARKER  # noqa: E402
 from fabrikant.i18n import t  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
@@ -573,7 +573,9 @@ def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, error):
     monkeypatch.setattr(client, "execute", boom)
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
     assert client.main([_req().to_json()]) == EX_UNAVAILABLE
-    assert str(error) in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert str(error) in err
+    assert NOT_STARTED_MARKER not in err  # no command_started attribute → uncertain counts as started
 
 
 @pytest.mark.parametrize(
@@ -597,7 +599,8 @@ def test_only_a_temporary_dns_failure_of_the_proxy_exits_unavailable(monkeypatch
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
     assert client.main([_req().to_json()]) == code
     message = t("k8s.settings.proxy_unresolved", host="egress.steps.svc", error=error)
-    assert capsys.readouterr().err == f"fabrikant k8s: {message}\n"
+    prefix = f"{NOT_STARTED_MARKER} " if code == EX_UNAVAILABLE else ""
+    assert capsys.readouterr().err == f"{prefix}fabrikant k8s: {message}\n"
 
 
 def test_main_reports_unexpected_client_errors_as_runtime_failure(monkeypatch, capsys):
@@ -1281,6 +1284,7 @@ def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatc
     assert "ClusterExecLost" in err and "Evicted" in err and "EmptyDir" in err
     low = err.lower()
     assert ("exec session" in low or "exec-sitzung" in low) and "runtime" in low
+    assert NOT_STARTED_MARKER not in err  # a lost exec session certainly started
 
 
 def test_a_gate_refusal_before_start_exits_runtime_not_unavailable(tmp_path, monkeypatch, capsys):
@@ -1393,6 +1397,109 @@ def test_execute_refuses_an_environment_larger_than_the_memory_volume(tmp_path, 
     with pytest.raises(cluster.ClusterError, match=str(manifests.SECRETS_VOLUME_BYTES)):
         client.execute(_req(), SETTINGS, b"", big, {})
     assert fake.calls == []  # refused before a pod exists
+
+
+def test_execute_annotates_command_started_before_and_after_pod_run(tmp_path, monkeypatch):
+    """#1016: failures before pod.run prove the command never started; a failure during/after it is started."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def upload_fails(*a):
+        raise cluster.ClusterError("input upload refused")
+
+    monkeypatch.setattr(fake, "upload", upload_fails)
+    with pytest.raises(cluster.ClusterError, match="input upload refused") as before:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert before.value.command_started is False  # type: ignore[attr-defined]
+
+    fake2 = _FakeCluster(None)
+    fake2.install(monkeypatch)
+
+    def broken_run(*args):
+        raise cluster.ClusterError("stream lost")
+
+    monkeypatch.setattr(fake2, "run", broken_run)
+    with pytest.raises(cluster.ClusterError, match="stream lost") as after:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert after.value.command_started is True  # type: ignore[attr-defined]
+
+
+def test_execute_annotates_proxy_resolution_failure_as_not_started(monkeypatch):
+    def unresolvable(*a, **kw):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    settings = K8sSettings(namespace="ns", proxy_url="http://egress.steps.svc:8888", gate_image="img@sha256:1")
+    with pytest.raises(SettingsError) as e:
+        client.execute(_req(), settings, b"", {}, {})
+    assert e.value.command_started is False  # type: ignore[attr-defined]
+
+
+def test_main_marks_unavailable_before_execute_as_not_started(monkeypatch, capsys):
+    """#1016: an EX_UNAVAILABLE failure before execute is known not-started; execute never ran."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client, "execute", lambda *a: pytest.fail("execute must not run"))
+
+    def boom():
+        raise ConnectionError("stdin read failed")
+
+    monkeypatch.setattr(client, "_read_stdin", boom)
+    assert client.main([_req().to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert err.startswith(f"{NOT_STARTED_MARKER} fabrikant k8s:") and "ConnectionError" in err
+
+
+def test_main_marks_unavailable_failure_before_pod_run_as_not_started(tmp_path, monkeypatch, capsys):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def wait_lost(*args):
+        raise ConnectionError("api gone while waiting")
+
+    monkeypatch.setattr(fake, "wait_pod", wait_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert f"{NOT_STARTED_MARKER} fabrikant k8s:" in err and "ConnectionError" in err
+    assert not any(c[0] == "run" for c in fake.calls)
+
+
+def test_main_does_not_mark_a_failure_after_pod_run_as_not_started(tmp_path, monkeypatch, capsys):
+    """#1016: once pod.run was entered the status is uncertain/started — no never-started marker."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def run_lost(command, sinks, limit):
+        fake.calls.append(("run", command[-1]))
+        raise ConnectionError("stream dropped after start")
+
+    monkeypatch.setattr(fake, "run", run_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ConnectionError" in err and NOT_STARTED_MARKER not in err
+    assert any(c[0] == "run" for c in fake.calls)
 
 
 # ── #573: a fresh GitHub token for `github_identity` runs > 1h (two-phase, simulated rotation) ──

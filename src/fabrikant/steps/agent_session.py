@@ -278,6 +278,7 @@ def _handle_failed_agent_session(
     attempt: int,
     max_retries: int,
     wait,
+    restart_on_lost_sandbox: bool = False,
 ) -> tuple[dict | None, dict]:
     """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result."""
     be.cancel(sid, workdir)
@@ -289,7 +290,11 @@ def _handle_failed_agent_session(
     auth_retryable = acts_on_github and (is_github_auth_failure(text) or bool(auth_evidence))
     exhausted = is_context_exhausted(text)
     failure = _session_failure(
-        last, auth_retryable=auth_retryable, auth_evidence=auth_evidence, acts_on_github=acts_on_github
+        last,
+        auth_retryable=auth_retryable,
+        auth_evidence=auth_evidence,
+        acts_on_github=acts_on_github,
+        restart_on_lost_sandbox=restart_on_lost_sandbox,
     )
     reason = _restart_reason(last, failure)
     if reason and not exhausted and attempt < max_retries:
@@ -320,6 +325,7 @@ def _handle_failed_agent_session(
         auth_retryable=auth_retryable,
         auth_evidence=auth_evidence,
         acts_on_github=acts_on_github,
+        restart_on_lost_sandbox=restart_on_lost_sandbox,
     )
     return result, carry
 
@@ -621,6 +627,8 @@ class _AgentRun:
     max_retries: int
     sid: str | None = None  # latest session, aborted when an exception ends the step
     carry: dict = field(default_factory=dict)  # consumption of discarded attempts
+    restart_on_lost_sandbox: bool = False  # opt-in: restart a lost-midway sandbox with a GitHub identity (#1016)
+    prior_session_started: bool = False  # a previous attempt may already have acted on GitHub (#1016)
 
     @property
     def lg(self):
@@ -667,7 +675,10 @@ def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
         f"  agent({run.backend_name}): session {sid} model={run.model or '-'} cwd={run.workdir}"
         + (f" [attempt {number + 1}/{run.max_retries + 1}]" if run.max_retries else "")
     )
-    run.be.send_prompt(sid, run.prompt, run.workdir)
+    prompt = run.prompt
+    if number > 0 and run.identity_role and run.prior_session_started:
+        prompt += _t("steps.agent.earlier_session_interrupted")
+    run.be.send_prompt(sid, prompt, run.workdir)
     if number == 0:
         _emit_agent_prompt(run.emit, run.prompt)
         if run.lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
@@ -800,7 +811,10 @@ def _attempt_failed(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         attempt.number,
         run.max_retries,
         run.wait,
+        restart_on_lost_sandbox=run.restart_on_lost_sandbox,
     )
+    if result is None and not attempt.state.last.get("sandbox_not_started"):
+        run.prior_session_started = True
     return result
 
 
@@ -826,6 +840,8 @@ def _attempt_done(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         run.max_retries,
         run.wait,
     )
+    if result is None:
+        run.prior_session_started = True
     return result
 
 
@@ -856,7 +872,10 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     - **Status errors** (`poll()` → `failed` + `retryable`), a session that ended
       with prose instead of an error (`prose_failure`), and errors classified as
       transient by their text or exit code restart the session (`step.retries`, default 2 → max. 3
-      attempts, backoff 5s, 15s, …).
+      attempts, backoff 5s, 15s, …). A proven never-started sandbox restarts even with
+      `github_identity`; a sandbox lost midway with an identity only when the step sets
+      `restart_on_lost_sandbox` (#1016), and the fresh prompt warns that the earlier session
+      may already have pushed or replied.
     """
     stale_after = _resolve_agent_stale_after(step)
     endpoint = (step.get("endpoint") or os.environ.get("FABRIKANT_AGENT_ENDPOINT", "")).strip()
@@ -894,6 +913,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         # `step.retries` = number of RESTARTS after the first attempt (default 2
         # → max. 3 attempts). Backoff between attempts: 5s, 15s, …
         max_retries=max(0, int(step.get("retries", 2))),
+        restart_on_lost_sandbox=bool(step.get(sandbox.RESTART_ON_LOST_SANDBOX_KEY, False)),
     )
     try:
         for number in range(run.max_retries + 1):

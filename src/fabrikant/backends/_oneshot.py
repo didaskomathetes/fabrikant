@@ -40,7 +40,7 @@ from typing import TypedDict, cast
 from .. import egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
-from ..execution.port import DIAGNOSTICS_MARKER, Execution, ExecutionRequest
+from ..execution.port import DIAGNOSTICS_MARKER, NOT_STARTED_MARKER, Execution, ExecutionRequest
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
 from ..failures import ENVIRONMENT_EXIT_CODES, github_auth_excerpt, is_strong_github_auth_failure
 from ..i18n import t
@@ -86,6 +86,21 @@ def _pod_diagnostics_from_stderr(err: str) -> str:
     # The last occurrence: the client appends after the CLI's own output, which may quote the marker.
     idx = err.rfind(DIAGNOSTICS_MARKER)
     return err[idx + len(DIAGNOSTICS_MARKER) :].strip("\n") if idx >= 0 else ""
+
+
+def _sandbox_not_started(err: str) -> tuple[bool, str]:
+    """Whether the runtime client marked that the command never started (#1016), and stderr without the marker.
+
+    Only a marker at the start of a line counts (the client writes its own line); the message after it stays."""
+    start = 0
+    while (idx := err.find(NOT_STARTED_MARKER, start)) >= 0:
+        if idx == 0 or err[idx - 1] == "\n":
+            rest = err[:idx] + err[idx + len(NOT_STARTED_MARKER) :]
+            if rest.startswith(" ", idx):
+                rest = rest[:idx] + rest[idx + 1 :]
+            return True, rest
+        start = idx + 1
+    return False, err
 
 
 def cap_tool_arg(value: object) -> object:
@@ -532,6 +547,7 @@ class OneShotCliBackend:
         err = err_b.decode(errors="replace") if isinstance(err_b, bytes) else (err_b or "")
         execution: Execution | None = s.pop("execution", None)
         partial = drain.snapshot()
+        sandbox_not_started, err = _sandbox_not_started(err)
         # Capture pod/execution diagnostics before finish() discards the sandbox (ADR 0081):
         # after the discard the pod (OOMKilled, restarts, log) no longer exists to ask. The
         # Kubernetes client usually already wrote them to stderr before deleting its pod —
@@ -566,18 +582,19 @@ class OneShotCliBackend:
                     **live,
                     "status": "failed",
                     "text": f"{self.name}: Sandbox — {e}",
-                    "result_rejected": True,  # the cause; the CLI's exit code says nothing about it
                     **partial,
                 }
-                if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
-                    if self.retry_rejected_result:
-                        # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
-                        res["retryable"] = True
-                    else:
-                        # #595: the agent acted on GitHub; a restart would redo that — fail as an outcome.
-                        res["text"] += " — " + t("backends._oneshot.result_rejected_not_restarted")
-                        res["failure_kind"] = FailureKind.OUTCOME.value
-                return self._with_exit(res, rc, err)
+                if isinstance(e, sandbox.SandboxResultRejected):
+                    res["result_rejected"] = True  # the cause; the CLI's exit code says nothing about it
+                    if e.retryable:
+                        if self.retry_rejected_result:
+                            # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
+                            res["retryable"] = True
+                        else:
+                            # #595: the agent acted on GitHub; a restart would redo that — fail as an outcome.
+                            res["text"] += " — " + t("backends._oneshot.result_rejected_not_restarted")
+                            res["failure_kind"] = FailureKind.OUTCOME.value
+                return self._with_exit(res, rc, err, sandbox_not_started=sandbox_not_started)
         if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
             # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
             text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
@@ -591,11 +608,11 @@ class OneShotCliBackend:
                 "failure_kind": FailureKind.ENVIRONMENT.value,
                 **partial,
             }
-            return self._with_exit(failure, rc, err)
+            return self._with_exit(failure, rc, err, sandbox_not_started=sandbox_not_started)
         parsed = self._annotate_refusal(self._parse(out, parse_err, rc))
         if parsed.get("status") == "failed":
             parsed = {**parsed, **{k: v for k, v in partial.items() if v}}
-        return self._with_exit(parsed, rc, err)
+        return self._with_exit(parsed, rc, err, sandbox_not_started=sandbox_not_started)
 
     @staticmethod
     def _empty_partial(idle: float) -> PartialOutput:
@@ -603,9 +620,12 @@ class OneShotCliBackend:
         return {"stdout_tail": "", "stderr_tail": "", "idle_s": round(float(idle), 1), "output_bytes": 0}
 
     @staticmethod
-    def _with_exit(res: dict, returncode: int, err: str) -> dict:
+    def _with_exit(res: dict, returncode: int, err: str, *, sandbox_not_started: bool = False) -> dict:
         """Add `exit_code` and `stderr_tail` to a `failed` result (module docstring); a `done` result keeps a
-        `stderr_tail` only when stderr reports a GitHub auth failure (#534)."""
+        `stderr_tail` only when stderr reports a GitHub auth failure (#534). The runtime's explicit
+        never-started marker becomes `sandbox_not_started` (#1016)."""
+        if sandbox_not_started:
+            res = {**res, "sandbox_not_started": True}
         if res.get("status") == "failed":
             return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
         if res.get("status") == "done" and is_strong_github_auth_failure(err):
