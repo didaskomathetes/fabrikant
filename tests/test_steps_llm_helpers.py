@@ -220,3 +220,41 @@ def test_step_emits_untrusted_count(provider, monkeypatch):
     _answer(monkeypatch, '{"a": 1}')
     _, lines = _run({"prompt": "x", "untrusted": ["b"]}, {"b": "y"})
     assert "1 untrusted-Blöcke" in lines[0]
+
+
+def test_step_llm_surfaces_copilot_structured_error(provider, monkeypatch, tmp_path):
+    """A quota `session.error` of the Copilot CLI reaches the llm step as `environment`."""
+    import json
+
+    from fabrikant import llm_cli
+
+    stream = (
+        "\n".join(
+            [
+                json.dumps({"type": "session.start", "data": {"sessionId": "s1"}}),
+                json.dumps(
+                    {
+                        "type": "session.error",
+                        "data": {"errorType": "quota", "message": "You have exceeded your monthly quota"},
+                    }
+                ),
+                json.dumps({"type": "result", "exitCode": 1, "usage": {}}),
+            ]
+        )
+        + "\n"
+    )
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        return backend._parse(stream, "copilot exited with code 1", 1)
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    monkeypatch.setattr(llm_cli, "_WORKDIR", tmp_path / "llm-cli")
+    monkeypatch.setattr(
+        llm_step,
+        "_resolve_provider",
+        lambda step: {"name": "copilot", "url": "", "cli": "copilot", "model": "m", "key": ""},
+    )
+    res, _ = _run({"prompt": "x"})
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT.value
+    assert "You have exceeded your monthly quota" in res["summary"]

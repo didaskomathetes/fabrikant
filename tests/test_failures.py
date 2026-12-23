@@ -18,6 +18,7 @@ from fabrikant.failures import (
     GitError,
     SetupError,
     StepFailure,
+    classify_agent_error,
     classify_agent_output,
     classify_exception,
     classify_exit_code,
@@ -130,6 +131,7 @@ def test_describe_exit(code, text):
         (408, K.TRANSIENT),
         (401, K.ENVIRONMENT),
         (403, K.ENVIRONMENT),
+        (402, K.ENVIRONMENT),  # payment required / quota exhausted
         (404, K.UNKNOWN),
         (422, K.UNKNOWN),  # Real: PR step "HTTP Error 422: Unprocessable Entity"
     ],
@@ -172,6 +174,7 @@ def test_github_rate_limited_403_is_transient_with_reset():
     [
         (http_error(503), K.TRANSIENT),
         (http_error(401), K.ENVIRONMENT),
+        (http_error(402), K.ENVIRONMENT),
         (HostingRefused(401), K.ENVIRONMENT),
         (HostingRefused(403), K.ENVIRONMENT),
         (urllib.error.URLError("Name or service not known"), K.TRANSIENT),
@@ -316,6 +319,64 @@ def test_git_output(stderr, kind):
     ],
 )
 def test_agent_output(text, kind):
+    assert classify_agent_output(text).kind is kind
+
+
+@pytest.mark.parametrize(
+    ("error_type", "error_code", "kind"),
+    [
+        ("quota", "", K.ENVIRONMENT),
+        ("authentication", "", K.AUTH),
+        ("authorization", "", K.ENVIRONMENT),
+        ("policy", "", K.ENVIRONMENT),
+        ("context_limit", "", K.OUTCOME),
+        ("rate_limit", "", K.TRANSIENT),
+        ("rate_limit", "user_weekly_rate_limited", K.ENVIRONMENT),
+        ("rate_limit", "user_monthly_rate_limited", K.ENVIRONMENT),
+        ("rate_limit", "user_yearly_rate_limited", K.ENVIRONMENT),
+    ],
+)
+def test_structured_agent_error_types(error_type, error_code, kind):
+    failure = classify_agent_error(error_type, error_code)
+    assert failure.kind is kind
+    assert failure.retry_after is None  # structured fields carry no reset time
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (429, K.TRANSIENT),
+        (500, K.TRANSIENT),
+        (503, K.TRANSIENT),
+        (401, K.AUTH),
+        (403, K.ENVIRONMENT),
+        (402, K.ENVIRONMENT),
+    ],
+)
+def test_structured_agent_error_status_fallback(status, kind):
+    assert classify_agent_error("query", "", status).kind is kind
+    assert classify_agent_error(None, None, str(status)).kind is kind
+
+
+def test_structured_agent_error_falls_through_to_text():
+    # `query` and unrecognised types are not usable signals; an unknown status falls through too.
+    assert classify_agent_error("query", "", 404, "You have exceeded your monthly quota").kind is K.ENVIRONMENT
+    assert classify_agent_error("nonsense", "", None, "429 Too Many Requests").kind is K.TRANSIENT
+    assert classify_agent_error(None, None, True, "context window exceeded").kind is K.OUTCOME
+    assert classify_agent_error(None, None, "nope", "unknown error").kind is K.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("You have exceeded your monthly quota", K.ENVIRONMENT),
+        ("You have exceeded your weekly quota", K.ENVIRONMENT),
+        ("You have exceeded the yearly quota", K.ENVIRONMENT),
+        ("You have exceeded your monthly quota. Limit will reset in 10 minutes.", K.TRANSIENT),
+        ("You have exceeded your monthly quota; prompt is too long", K.OUTCOME),
+    ],
+)
+def test_quota_wording_and_precedence(text, kind):
     assert classify_agent_output(text).kind is kind
 
 
