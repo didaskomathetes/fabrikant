@@ -882,10 +882,30 @@ def test_approved_resumes_of_a_limited_loop_run_one_after_another(limit, monkeyp
         assert finish[resume_id].wait(10)
 
     monkeypatch.setattr(chat, "run_loop", fake_run_loop)
+    original_claim = engine.claim_run
+    entered_wait = threading.Event()
+    claim_errors: list[str] = []
+
+    def observing_claim(project, loop, variables=None, *, blocking=False, registered=False, exclude_run_id=None):
+        is_resume_wait = blocking and exclude_run_id == "r2"
+        if is_resume_wait:
+            entered_wait.set()
+        claim = original_claim(
+            project, loop, variables, blocking=blocking, registered=registered, exclude_run_id=exclude_run_id
+        )
+        if is_resume_wait and (claim is None or not finish["r1"].is_set()):
+            claim_errors.append("r2 claimed the loop slot while r1 was still running")
+        return claim
+
+    monkeypatch.setattr(engine, "claim_run", observing_claim)
     assert chat._start_resume_worker("looplim1", stored_run("r1", "looplim1"))
     assert started["r1"].wait(5)
     assert chat._start_resume_worker("looplim1", stored_run("r2", "looplim1"))
-    time.sleep(0.2)
+    assert entered_wait.wait(5)  # r2's worker reached its blocking claim for the loop slot
+    deadline = time.monotonic() + 5
+    while runs.has_priority_waiter("looplim1") and time.monotonic() < deadline:
+        time.sleep(0.01)  # yield once the loop-slot-only wait stopped holding back other loops
+    assert not runs.has_priority_waiter("looplim1")
     assert not started["r2"].is_set()  # the loop slot is taken by r1
     assert engine.pool_status()["busy"] == 0  # the waiting resume holds no worker
     queued = stored_run("r2", "looplim1")
@@ -896,6 +916,7 @@ def test_approved_resumes_of_a_limited_loop_run_one_after_another(limit, monkeyp
     other.release()
     finish["r1"].set()
     assert started["r2"].wait(5)
+    assert claim_errors == []
     finish["r2"].set()
     assert calls == [("approve", "r1"), ("approve", "r2")]  # resumed, no new run asking for approval
 
