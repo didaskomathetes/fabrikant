@@ -809,6 +809,7 @@ class TestGitHubSubIssuesAndMilestones:
         calls = self._record(monkeypatch, {"number": 13, "id": 113, "milestone": {"number": 7}})
         out = GitHubProvider().create_issue("o/r", "child", "body", ["a"], milestone=7)
         assert out.milestone == 7
+        assert out.id == 113
         assert calls == [
             (
                 "POST",
@@ -821,7 +822,14 @@ class TestGitHubSubIssuesAndMilestones:
         calls = self._record(monkeypatch, {"number": 13})
         out = GitHubProvider().create_issue("o/r", "child")
         assert out.milestone is None
+        assert out.id is None
         assert calls == [("POST", "/repos/o/r/issues", {"title": "child", "body": ""})]
+
+    @pytest.mark.parametrize("raw_id", [None, True, "?", 9])
+    def test_issue_id_from_mapping_is_lenient(self, monkeypatch, raw_id):
+        self._record(monkeypatch, {"number": 13, "id": raw_id})
+        out = GitHubProvider().get_issue("o/r", 13)
+        assert out.id == (9 if raw_id == 9 else None)
 
     def test_set_issue_milestone_patches_issue(self, monkeypatch):
         calls = self._record(monkeypatch, {})
@@ -1065,7 +1073,16 @@ def test_repo_ref_slug_property():
 
 def test_issue_defaults():
     i = Issue(number=1, title="t", body="", state="open", labels=[], url="")
-    assert i.is_pr is False and i.raw == {}
+    assert i.is_pr is False and i.milestone is None and i.id is None and i.raw == {}
+
+
+def test_issue_positional_raw_does_not_land_in_optional_fields():
+    raw = {"number": 1}
+    i = Issue(1, "t", "", "open", [], "", True, raw)
+    assert i.is_pr is True
+    assert i.milestone is None
+    assert i.id is None
+    assert i.raw == raw
 
 
 def test_pull_request_defaults():

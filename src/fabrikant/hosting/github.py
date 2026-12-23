@@ -106,6 +106,17 @@ def _milestone_number(raw: dict) -> int | None:
         return None
 
 
+def _issue_id(raw: dict) -> int | None:
+    """The host's database id from a GitHub issue payload; ``None`` when unset or malformed."""
+    value = raw.get("id")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _issue_from(raw: dict) -> Issue:
     # Lenient: partial responses (e.g. a body-only GET) must not crash the parse.
     return Issue(
@@ -117,6 +128,7 @@ def _issue_from(raw: dict) -> Issue:
         url=str(raw.get("html_url", "")),
         is_pr="pull_request" in raw,
         milestone=_milestone_number(raw),
+        id=_issue_id(raw),
         raw=raw,
     )
 

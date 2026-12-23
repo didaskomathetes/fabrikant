@@ -108,7 +108,8 @@ class Issue:
     labels: list[str]
     url: str
     is_pr: bool = False
-    milestone: int | None = None
+    milestone: int | None = field(default=None, kw_only=True)
+    id: int | None = field(default=None, kw_only=True)
     raw: dict = field(default_factory=dict, repr=False)
 
 
