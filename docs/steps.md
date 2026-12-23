@@ -132,6 +132,58 @@ agent's CLI; credentials never live in an image (they reach the step through the
 The image only applies where the step runs isolated: a shell step needs `sandboxed: true`, an agent step a
 backend (a legacy `cmd` runs on the host).
 
+## Agent results: base commit and `result_branches`
+
+A sandboxed `agent` step's result is accepted only when its commits descend from the base commit (the
+worktree commit at exchange start) **or** from a branch named in `result_branches` (ADR 0054). Otherwise
+the result is rejected with:
+
+> Result rejected: does not descend from the base commit
+
+**Preferred setup: check the branch out before the agent starts.** A separate `git` step checks the branch
+out, so the worktree (and therefore the base commit) is already on it when the agent runs. The prompt does
+not need to check anything out, and the agent's commits descend from the base commit:
+
+```yaml
+loops:
+  reply:
+    triggers:
+      - type: on_pr
+        repo: owner/name
+    steps:
+      - name: prepare
+        type: git
+        branch: "{pr_head_ref}"      # checked out before the agent starts
+      - name: fix
+        type: agent
+        backend: opencode
+        model: <model>
+        prompt: "Fix the review findings on this branch."
+```
+
+**Alternative: the prompt checks out the branch itself.** If the agent must run `git checkout` inside its
+sandbox (e.g. the prompt works on `origin/{pr_head_ref}`), name that branch in `result_branches` so its
+head on the host is pinned as an allowed ancestor at exchange start:
+
+```yaml
+loops:
+  reply:
+    triggers:
+      - type: on_pr
+        repo: owner/name
+    steps:
+      - name: fix
+        type: agent
+        backend: opencode
+        model: <model>
+        prompt: "Check out origin/{pr_head_ref} and fix the review findings."
+        result_branches: ["{pr_head_ref}"]
+```
+
+An unresolved branch template or a branch the host does not know is skipped, so only the base commit
+counts then. `result_branches` values are branch names (not refs), templated with run variables; the host
+looks up `refs/remotes/origin/<name>` at exchange start.
+
 ## `ci_run`
 
 Starts a CI run and waits for its result. On GitHub, the first supported host, `workflow` names a GitHub Actions
