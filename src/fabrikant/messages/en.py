@@ -945,6 +945,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.breaking_ask_paused": "pr_merge: PR #{pr_number}: the PR text does not mark a breaking change, but breaking commits were found — waiting for a decision (breaking_mismatch: ask)",
     "steps.pr_merge.breaking_ask_what_title": "pr_merge: breaking change mismatch for PR #{pr_number} — PR title: {title}",
     "steps.pr_merge.breaking_ask_what_commit": "- {sha} {subject} (breaking footer: {footer})",
+    "steps.pr_merge.breaking_ask_what_more": "… and {count} more breaking commit(s) not listed",
     "steps.pr_merge.breaking_ask_approved": "pr_merge: breaking_mismatch: ask — approved as-is (no breaking change): {note}",
     "steps.pr_merge.breaking_ask_approved_note": " (approved as-is: {note})",
     "steps.pr_merge.breaking_title_unmarked": "pr_merge: squash title {title!r} is not a Conventional Commit subject — left unchanged (could not mark it)",

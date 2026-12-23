@@ -22,9 +22,26 @@ def _commit(sha: str, message: str, parents: list[str] | None = None) -> Commit:
     return Commit(sha=sha, message=message, parents=parents or [], committed_at="")
 
 
-def _pr(title: str = "feat: x", body: str = "", head: str = "h" * 40) -> PullRequest:
+def _pr(
+    title: str = "feat: x",
+    body: str = "",
+    head: str = "h" * 40,
+    *,
+    head_ref: str = "b",
+    from_fork: bool | None = None,
+) -> PullRequest:
     return PullRequest(
-        7, title, body, "open", [], "https://host/o/r/pull/7", "b", head, "main", raw={"mergeable_state": "clean"}
+        7,
+        title,
+        body,
+        "open",
+        [],
+        "https://host/o/r/pull/7",
+        head_ref,
+        head,
+        "main",
+        raw={"mergeable_state": "clean"},
+        from_fork=from_fork,
     )
 
 
@@ -41,10 +58,17 @@ class _Host:
         self.commits = list(commits or [])
         self.commits_exc = commits_exc
         self.merged: list[dict[str, object]] = []
+        self.deleted: list[str] = []
         self.commit_reads = 0
 
     def get_pr(self, repo, number):
         return self.prs.pop(0) if len(self.prs) > 1 else self.prs[0]
+
+    def delete_branch(self, repo, branch):
+        self.deleted.append(branch)
+
+    def default_branch(self, repo):
+        return "main"
 
     def pr_commits(self, repo, number):
         self.commit_reads += 1
@@ -350,6 +374,14 @@ def test_unknown_breaking_mismatch_fails_at_runtime(monkeypatch):
     assert "breaking_mismatch" in res["summary"]
 
 
+def test_ask_pause_keeps_the_work_branch_with_default_delete_branch(monkeypatch):
+    pr = _pr("feat: x", "body", head_ref="work", from_fork=False)
+    host = _Host(prs=[pr], commits=[_commit(SHA1, "feat!: drop")])
+    res = _run(monkeypatch, host, ctx={"branch": "work"})
+    assert res["ok"] is True and res["needs_approval"] is True
+    assert host.deleted == []
+
+
 def test_ask_default_pauses_without_merging_and_lists_commits_and_title(monkeypatch):
     lines: list[str] = []
     host = _Host(
@@ -363,6 +395,7 @@ def test_ask_default_pauses_without_merging_and_lists_commits_and_title(monkeypa
     what = res["approval"]["what"]
     assert SHA1[:12] in what and "feat!: drop" in what and "old api" in what
     assert "feat: x" in what and res["approval"]["pr_title"] == "feat: x"
+    assert res["approval"]["head_sha"] == "h" * 40
     assert SHA1[:12] in res["output"] and "feat!: drop" in res["output"]
     assert "PR text marks a breaking change: no" in res["output"]
     assert ctx[pr_merge.BREAKING_MISMATCH_CHECKED_CTX].startswith(f"7:{'h' * 40}:{SHA1}")
@@ -412,7 +445,8 @@ def test_ask_asks_again_for_a_new_breaking_commit(monkeypatch):
 # ---------------------------------------------------------------- engine gate behaviour
 
 
-def _engine_project(projects_dir, tmp_path) -> str:
+def _engine_project(projects_dir, tmp_path, *, delete_branch: bool = False) -> str:
+    delete = "" if delete_branch else ", delete_branch: false"
     (projects_dir / "askproj.fabrikant.yaml").write_text(
         f"""name: askproj
 root: {tmp_path}
@@ -420,7 +454,7 @@ github: o/r
 loops:
   s:
     steps:
-      - {{name: merge, type: pr_merge, repo: o/r, pr: "{{pr_number}}", delete_branch: false}}
+      - {{name: merge, type: pr_merge, repo: o/r, pr: "{{pr_number}}"{delete}}}
 """
     )
     return "askproj"
@@ -454,6 +488,7 @@ def test_ask_gate_request_lists_commits_and_rejecting_ends_run_without_merging(
     assert request_id
     subject = service.get(request_id).subject
     assert subject["pr_title"] == "feat: x"
+    assert subject["head_sha"] == "h" * 40
     assert all(text in subject["what"] for text in (SHA1[:12], "feat!: drop", "old api", "feat: x"))
 
     service.respond(request_id, "reject", "not merging", actor=Actor.human("ann", "operator"))
@@ -503,6 +538,58 @@ def test_ask_gate_approved_after_pr_text_correction_merges_corrected_text(
     assert host.merged[0]["commit_title"] == "feat!: x"
     assert host.merged[0]["commit_message"] == "body\n\nBREAKING CHANGE: old api"
     assert resumed["vars"]["decision_note"] == "fixed text"
+
+
+def test_ask_gate_pause_keeps_the_work_branch_with_default_delete_branch(runs_dir, projects_dir, tmp_path, monkeypatch):
+    from fabrikant.decisions import service
+    from fabrikant.decisions.model import Actor
+    from fabrikant.decisions.runlink import waiting_on
+    from fabrikant.engine import run_loop
+
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    name = _engine_project(projects_dir, tmp_path, delete_branch=True)
+    # A repo-less run sets the branch variable to "-"; matching the PR head makes a stray deletion observable.
+    pr = _pr("feat: x", "body", head_ref="-", from_fork=False)
+    host = _Host(prs=[pr], commits=[_commit(SHA1, "feat!: drop")])
+    _engine_host(monkeypatch, host)
+    paused = run_loop(name, "s", initial_vars={"pr_number": "7"})
+    assert paused["status"] == "needs_approval" and host.merged == []
+    assert host.deleted == []
+
+    service.respond(waiting_on(paused), "approve", "confirmed no break", actor=Actor.human("ann", "operator"))
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+    assert resumed["status"] == "pass"
+    assert host.deleted == ["-"]
+
+
+def test_breaking_gate_what_omits_whole_entries_and_names_the_remaining_count(monkeypatch):
+    commits = [_commit(f"{i:012d}", f"feat!: change {i}\n\nBREAKING CHANGE: " + "x" * 180) for i in range(40)]
+    host = _Host(prs=[_pr("feat: x", "body")], commits=commits)
+    res = _run(monkeypatch, host)
+    what = res["approval"]["what"]
+    assert len(what) <= pr_merge._BREAKING_REQUEST_MAX_CHARS
+    lines = what.splitlines()
+    assert lines[0].startswith("pr_merge: breaking change mismatch")
+    assert "more breaking commit(s) not listed" in lines[-1]
+    assert all("(breaking footer: " in line and line.endswith("x)") for line in lines[1:-1])
+    shown = len(lines) - 2
+    assert f"and {len(commits) - shown} more" in lines[-1]
+
+    huge = _Host(
+        prs=[_pr("feat: x", "body")],
+        commits=[_commit(SHA1, "feat!: drop\n\nBREAKING CHANGE: " + "y" * 3000)],
+    )
+    what_huge = _run(monkeypatch, huge)["approval"]["what"]
+    assert len(what_huge) <= pr_merge._BREAKING_REQUEST_MAX_CHARS
+    assert what_huge.splitlines()[-1].endswith("and 1 more breaking commit(s) not listed")
+
+    long_title = _Host(
+        prs=[_pr("feat: " + "t" * 3000, "body")],
+        commits=[_commit(SHA1, "feat!: drop")],
+    )
+    what_title = _run(monkeypatch, long_title)["approval"]["what"]
+    assert len(what_title) <= pr_merge._BREAKING_REQUEST_MAX_CHARS
+    assert what_title.splitlines()[-1].endswith("and 1 more breaking commit(s) not listed")
 
 
 def test_spec_schema_validates_breaking_mismatch():

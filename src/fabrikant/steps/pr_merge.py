@@ -857,7 +857,12 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
     approval_head = approved_head(ctx, pr_number)
     merge = _QueueMerge(provider, repo, pr_number, step, emit, _trigger_head(ctx, pr_number), approval_head, ctx=ctx)
     res = _merge(merge, provider, repo, pr_number, step, method, queue_mode, ctx)
-    if res.get("ok") and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED and step.get(DELETE_BRANCH_KEY, True):
+    if (
+        res.get("ok")
+        and not res.get("needs_approval")
+        and res.get("verdict", VERDICT_MERGED) == VERDICT_MERGED
+        and step.get(DELETE_BRANCH_KEY, True)
+    ):
         res["summary"] += _delete_work_branch(ctx, provider, repo, pr_number, emit)
     return res
 
@@ -1005,14 +1010,57 @@ def _mismatch_signature(pr_number: int, pr: PullRequest, found: list[tuple[Commi
 
 
 def _breaking_gate_what(pr_number: int, pr: PullRequest, found: list[tuple[Commit, BreakingInfo]]) -> str:
-    """The decision request text for an unmarked PR with breaking commits (bounded to the subject limit)."""
-    lines = [t("steps.pr_merge.breaking_ask_what_title", pr_number=pr_number, title=pr.title)]
-    for commit, info in found:
+    """The decision request text for an unmarked PR with breaking commits (bounded to the subject limit).
+
+    Entries are kept whole in commit order; commits that do not fit are named by an explicit remaining-count
+    marker instead of slicing an entry (or the marker) off."""
+    total = len(found)
+    title = t("steps.pr_merge.breaking_ask_what_title", pr_number=pr_number, title=pr.title)
+    heading = t("steps.pr_merge.breaking_ask_what_more", count=total)
+    if len(title) + 1 + len(heading) > _BREAKING_REQUEST_MAX_CHARS:
+        title = title[: max(0, _BREAKING_REQUEST_MAX_CHARS - len(heading) - 1)].rstrip()
+    lines = [title] if title else []
+    used = len(title)
+    for index, (commit, info) in enumerate(found):
         footer = breaking.breaking_footer_text(commit, info)
-        lines.append(
-            t("steps.pr_merge.breaking_ask_what_commit", sha=commit.sha[:12], subject=info.subject, footer=footer)
-        )
-    return "\n".join(lines)[:_BREAKING_REQUEST_MAX_CHARS]
+        entry = t("steps.pr_merge.breaking_ask_what_commit", sha=commit.sha[:12], subject=info.subject, footer=footer)
+        remaining = total - index
+        marker = t("steps.pr_merge.breaking_ask_what_more", count=remaining - 1) if remaining > 1 else ""
+        if used + 1 + len(entry) + (len(marker) + 1 if marker else 0) > _BREAKING_REQUEST_MAX_CHARS:
+            lines.append(t("steps.pr_merge.breaking_ask_what_more", count=remaining))
+            break
+        lines.append(entry)
+        used += 1 + len(entry)
+    return "\n".join(lines)
+
+
+def _breaking_ask_decision(
+    pr_number: int,
+    pr: PullRequest,
+    found: list[tuple[Commit, BreakingInfo]],
+    ctx: dict | None,
+    note: Callable[[str], None],
+) -> tuple[dict | None, str]:
+    """The ``breaking_mismatch: ask`` case: a gate once per checked mismatch, or merge after an approval.
+
+    Returns ``(result, summary_note)``: the ``needs_approval`` gate result, or ``None`` with the approval-note
+    suffix when a human already approved this same mismatch as-is."""
+    signature = _mismatch_signature(pr_number, pr, found)
+    if ctx is not None and str(ctx.get(BREAKING_MISMATCH_CHECKED_CTX) or "") == signature:
+        # Resumed after the human approved as-is: merge the unchanged PR text, record the note.
+        approval_note = str(ctx.get("decision_note") or "").strip()
+        note(t("steps.pr_merge.breaking_ask_approved", note=approval_note or "-"))
+        return None, t("steps.pr_merge.breaking_ask_approved_note", note=approval_note or "-")
+    if ctx is not None:
+        ctx[BREAKING_MISMATCH_CHECKED_CTX] = signature
+    message = t("steps.pr_merge.breaking_ask_paused", pr_number=pr_number)
+    note(message)
+    approval = {
+        "what": _breaking_gate_what(pr_number, pr, found),
+        "pr_title": pr.title,
+        "head_sha": pr.head_sha,
+    }
+    return {"ok": True, "needs_approval": True, "approval": approval, "summary": message}, ""
 
 
 def _breaking_check(
@@ -1041,8 +1089,8 @@ def _breaking_check(
         return None, pr.title, pr.body, report, ""
     found = breaking.breaking_commits(commits)
     pr_info = breaking.pr_text_breaking_info(pr.title, pr.body)
+    listing = "; ".join(f"{c.sha[:12]} {info.subject}" for c, info in found)
     if found:
-        listing = "; ".join(f"{c.sha[:12]} {info.subject}" for c, info in found)
         note(t("steps.pr_merge.breaking_commits", commits=listing))
     else:
         note(t("steps.pr_merge.breaking_commits_none"))
@@ -1050,7 +1098,6 @@ def _breaking_check(
     if not found or pr_info.breaks:
         return None, pr.title, pr.body, report, ""
     mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
-    listing = "; ".join(f"{c.sha[:12]} {info.subject}" for c, info in found)
     if mode == BREAKING_MISMATCH_FAIL:
         message = t("steps.pr_merge.breaking_mismatch_fail", commits=listing)
         note(message)
@@ -1062,38 +1109,8 @@ def _breaking_check(
         body = breaking.append_breaking_footers(pr.body, breaking.breaking_footers(found))
         return None, title, body, report, ""
     if mode == BREAKING_MISMATCH_ASK:
-        signature = _mismatch_signature(pr_number, pr, found)
-        if ctx is not None and str(ctx.get(BREAKING_MISMATCH_CHECKED_CTX) or "") == signature:
-            # Resumed after the human approved as-is: merge the unchanged PR text, record the note.
-            approval_note = str(ctx.get("decision_note") or "").strip()
-            note(t("steps.pr_merge.breaking_ask_approved", note=approval_note or "-"))
-            return (
-                None,
-                pr.title,
-                pr.body,
-                report,
-                t("steps.pr_merge.breaking_ask_approved_note", note=approval_note or "-"),
-            )
-        if ctx is not None:
-            ctx[BREAKING_MISMATCH_CHECKED_CTX] = signature
-        message = t("steps.pr_merge.breaking_ask_paused", pr_number=pr_number)
-        note(message)
-        approval = {
-            "what": _breaking_gate_what(pr_number, pr, found),
-            "pr_title": pr.title,
-        }
-        return (
-            {
-                "ok": True,
-                "needs_approval": True,
-                "approval": approval,
-                "summary": message,
-            },
-            pr.title,
-            pr.body,
-            report,
-            "",
-        )
+        result, summary_note = _breaking_ask_decision(pr_number, pr, found, ctx, note)
+        return result, pr.title, pr.body, report, summary_note
     note(t("steps.pr_merge.breaking_ignored", commits=listing))
     return None, pr.title, pr.body, report, ""
 
