@@ -27,6 +27,7 @@ import yaml
 from fabrikant import context, gitops, spec_expand, specs
 from fabrikant.engine import _approval_condition
 from fabrikant.steps import issue
+from fabrikant.steps.escalation import escalation_label
 
 SPEC_PATH = Path(__file__).resolve().parent.parent / "projects" / "fabrikant.fabrikant.yaml"
 REPO = "didaskomathetes/fabrikant"
@@ -603,3 +604,19 @@ def test_prompts_do_not_hardcode_the_repository():
     """The repo comes from the spec (`{repo}`), so the same prompts serve a fork or a renamed repository."""
     for prompt in PROMPTS.glob("fabrikant-*.md"):
         assert "didaskomathetes/fabrikant" not in prompt.read_text(), prompt.name
+
+
+def test_failed_develop_fix_round_reaches_an_escalation_loop():
+    """The develop review step escalates a red fix check, and an escalation loop waits for exactly those PRs."""
+    spec = _spec()
+    steps = {st["name"]: st for st in spec["loops"]["develop"]["steps"]}
+    assert steps["review"]["escalate_on_fix_failure"] is True
+    assert not [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+    labels = {*steps["pr"]["labels"], escalation_label(spec, REPO)}
+    waiting = [
+        name
+        for name, loop in spec["loops"].items()
+        if any(st["type"] == "escalation" for st in loop["steps"])
+        and any(set(trigger["labels"]) <= labels for trigger in loop["triggers"])
+    ]
+    assert waiting == ["escalation-develop"]

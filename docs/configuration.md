@@ -250,6 +250,7 @@ loops:
       builder_model: builder-model
       reviewer_model: reviewer-model
       skip_blocked: false  # GitLab has no issue dependencies
+      escalate_on_fix_failure: false  # true needs an escalation loop
 ```
 
 and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
@@ -401,7 +402,11 @@ vars: {repo: acme/app, builder_model: claude-sonnet-5-5, reviewer_model: gpt-5.6
 loops:
   develop:
     use: develop
-    with: {prompt_file: develop.prompt.md, lint_cmd: make lint, test_cmd: make test}
+    with:
+      prompt_file: develop.prompt.md
+      lint_cmd: make lint
+      test_cmd: make test
+      escalate_on_fix_failure: false  # true needs an escalation loop
   review-pr: {use: review-pr, with: {prompt_file: review.prompt.md}}
 ```
 

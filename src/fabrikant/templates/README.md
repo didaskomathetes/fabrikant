@@ -21,6 +21,11 @@ then `fabrikant validate`.
 
 Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs sandboxed before `lint` and before every review fix push: put formatter fixes and generators there.
 
+When a check is red after a review fix round, `develop` and `hotfix` also ask a human: an escalation comment and the
+project's escalation label on the pull request. This needs an `escalation` loop whose `item_label` is the `pr_label` of
+these pull requests (`fabrikant-develop`, `fabrikant-hotfix`; the default is `fabrikant`). Without one, set
+`escalate_on_fix_failure: false`.
+
 The builder identity has no GitHub `workflows` permission, so a change under `.github/workflows/` fails the agent step
 early as `outcome` (before lint/test); a push refused by the host for the missing permission is classified as
 `environment` with the refused path in the summary. Let `develop` change workflows only with a `protected_paths`
@@ -104,6 +109,7 @@ loops:
       builder_model: llama/my-model
       reviewer_model: llama/other-model
       base: release/1.0                          # required — release branch
+      escalate_on_fix_failure: false             # true (default) needs an escalation loop
 ```
 
 Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass

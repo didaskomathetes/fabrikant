@@ -4,9 +4,10 @@
 import pytest
 import yaml
 
-from fabrikant import config, pushtarget, templates
+from fabrikant import config, pushtarget, specs, templates
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
+from fabrikant.steps.escalation import escalation_label
 
 
 # The unresolved-placeholder guard scopes the trigger part to the template's own trigger types
@@ -396,3 +397,45 @@ def test_custom_autofix_cmd_reaches_step_and_fix_checks(name):
     steps = {s["name"]: s for s in _expanded_steps(name, autofix_cmd="ruff format .", lint_cmd="L", test_cmd="T")}
     assert steps["autofix"]["cmd"] == "ruff format ."
     assert steps["review"]["fix_checks"] == ["ruff format .", "L", "T"]
+
+
+def _escalation_warnings(spec: dict) -> list[str]:
+    return [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+
+
+def _review_step(spec: dict, loop: str) -> dict:
+    return next(s for s in spec["loops"][loop]["steps"] if s["type"] == "pr_review")
+
+
+@pytest.mark.parametrize("name", ["develop", "hotfix"])
+def test_fix_failure_escalates_by_default_and_can_be_turned_off(name):
+    def expand(extra, **loops):
+        return expand_spec({"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name] | extra}, **loops}})
+
+    default = expand({})
+    assert _review_step(default, name)["escalate_on_fix_failure"] is True
+    assert len(_escalation_warnings(default)) == 1
+    assert _escalation_warnings(expand({}, esc={"use": "escalation", "with": SAMPLE_PARAMS["escalation"]})) == []
+
+    off = expand({"escalate_on_fix_failure": False})
+    assert _review_step(off, name)["escalate_on_fix_failure"] is False  # a boolean, not the text "False"
+    assert validate_spec(off) == [] and _escalation_warnings(off) == []
+
+
+def test_review_pr_runs_no_fix_rounds_and_does_not_escalate_them():
+    spec = expand_spec({"name": "t", "loops": {"r": {"use": "review-pr", "with": SAMPLE_PARAMS["review-pr"]}}})
+    step = _review_step(spec, "r")
+    assert step["max_rounds"] == 0 and "escalate_on_fix_failure" not in step
+
+
+@pytest.mark.parametrize("human_label", [None, "ask me"])
+def test_fix_failure_label_is_the_one_the_escalation_template_waits_for(human_label):
+    extra = {"human_label": human_label} if human_label else {}
+    loops = {
+        "develop": {"use": "develop", "with": SAMPLE_PARAMS["develop"]},
+        "esc": {"use": "escalation", "with": SAMPLE_PARAMS["escalation"] | extra},
+    }
+    spec = expand_spec({"name": "t", "loops": loops})
+    label = escalation_label(spec, "o/r")
+    assert label == (human_label or config.HUMAN_LABEL)
+    assert label in spec["loops"]["esc"]["triggers"][0]["labels"]

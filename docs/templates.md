@@ -161,6 +161,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
 | `commit_add` | `[":/"]` | repo root — workdir can be a subpath |
 | `review_rounds` | `2` | fix rounds after the reviewer requests changes |
+| `escalate_on_fix_failure` | `true` | a red check after a fix round asks a human: escalation comment and label on the PR; needs an `escalation` loop for these PRs, set false without one |
 | `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
 | `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
 | `test_timeout` | `1800` | timeout of the test step and of each fix check of the PR review, in seconds |
@@ -239,6 +240,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
 | `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
 | `review_rounds` | `1` | fix rounds after the reviewer requests changes |
+| `escalate_on_fix_failure` | `true` | a red check after a fix round asks a human: escalation comment and label on the PR; needs an `escalation` loop for these PRs, set false without one |
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |
@@ -259,6 +261,26 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 
 <!-- [[[end]]] -->
+
+**Failed fix rounds (`develop`, `hotfix`):** when a check is red after a fix round of the review step, the run fails and
+the step also asks a human: it posts an escalation comment on the pull request and adds the project's escalation label
+([escalations](runs.md#escalations-human_input-requests)). An `escalation` loop turns that into a request. Its
+`item_label` must match the `pr_label` of the loop that opened the pull request, and its default `fabrikant` does not:
+
+```yaml
+loops:
+  escalation-develop:
+    use: escalation
+    with:
+      repo: owner/name
+      item_label: fabrikant-develop  # pr_label of `develop`; `hotfix`: fabrikant-hotfix
+```
+
+The answer removes the label, but no bundled loop continues a `develop` or `hotfix` pull request after it: do that by hand.
+
+Without an `escalation` loop, set `escalate_on_fix_failure: false` under `with:`; otherwise validation warns that nothing
+picks the escalation up. The label is the one the project's `escalation` loop uses (its `human_label`), or `needs human`
+without such a loop; the `human_label` of `develop` does not change it. Use the same `human_label` in all loops.
 
 **Workflow files (`develop`):** the builder identity deliberately has no GitHub `workflows` permission
 ([configuration](configuration.md#github-identity-and-commits)). A change under `.github/workflows/` therefore fails
@@ -306,6 +328,7 @@ loops:
       builder_model: llama/my-model
       reviewer_model: llama/other-model
       base: release/1.0                          # required — release branch
+      escalate_on_fix_failure: false             # true (default) needs an escalation loop
 ```
 
 The work branch starts at `origin/<base>`, so the pull request carries only the fix, whatever branch the project

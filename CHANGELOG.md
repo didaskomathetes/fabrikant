@@ -11,6 +11,10 @@ All notable changes to fabrikant are documented here. The format follows
 - **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
   `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
   hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
+- **The `develop` and `hotfix` templates escalate a failed fix round by default**: when a check is red after a fix
+  round, the review step posts an escalation comment on the pull request and adds the escalation label. Add an
+  `escalation` loop whose `item_label` is the `pr_label` of these pull requests, or set the new template parameter
+  `escalate_on_fix_failure: false`; a project without an `escalation` step otherwise gets a validation warning.
 
 ### Added
 

@@ -646,6 +646,13 @@ loops:
     with:
       poll: "{fast_poll}"
 
+  # Same for develop PRs, which carry their own label: a failed fix round of the review step escalates.
+  escalation-develop:
+    use: escalation
+    with:
+      item_label: fabrikant-develop  # pr_label of the develop template
+      poll: "{fast_poll}"
+
   # ── 8. Approval (ADR 0011): ADR PR 'needs approval' → pause → human approves (UI/CLI) → merge ADR PR ──
   # Resolves the deadlock from ADR 0011: an agent (pr-reply) that needs a change
   # requiring human approval (ADR/spec, architecture) creates the
