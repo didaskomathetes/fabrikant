@@ -335,7 +335,7 @@ def run_request(
         project=name,
         loop=lname,
         trigger=trigger,
-        run_id=resume_id or run_id or f"{config.now_id()}-{lname}",
+        run_id=resume_id or run_id or config.new_run_id(lname),
         initial_vars=dict(initial_vars or {}),
         attempt=attempt,
         retry_of=retry_of,
@@ -458,7 +458,7 @@ def start_run(
             name,
             lname,
             trigger,
-            run_id=run_id or f"{config.now_id()}-{lname}",
+            run_id=run_id or config.new_run_id(lname),
             note=note,
             initial_vars=initial_vars,
             actor=actor,
@@ -466,7 +466,7 @@ def start_run(
 
     if config.execution_is_dispatcher():
         # Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record.
-        run_id = run_id or f"{config.now_id()}-{lname}"
+        run_id = run_id or config.new_run_id(lname)
         if persist:
             _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
         _run_callback(on_claimed, name, lname)
@@ -495,7 +495,7 @@ def start_run(
         _eng()._queued_triggers[qkey] = time.time()
         _eng()._inflight_triggers[qkey] = finished
 
-    run_id = run_id or f"{config.now_id()}-{lname}"
+    run_id = run_id or config.new_run_id(lname)
     if persist:
         try:
             _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)

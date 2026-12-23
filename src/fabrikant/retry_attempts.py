@@ -425,7 +425,7 @@ def start_due_attempts(projects: dict[str, dict] | None = None) -> list[str]:
         # Derive the attempt number from the last run (ADR 0036, decision 3).
         last = _rc().get_run(chain.last_run_id, chain.project) if chain.last_run_id else None
         attempt = attempt_of(last) + 1
-        run_id = f"{config.now_id()}-{chain.loop}"
+        run_id = config.new_run_id(chain.loop)
         if not store.claim(chain.project, chain.loop, chain.trigger_key, run_id, now):
             continue  # another starter got the attempt
         started.append(run_id)

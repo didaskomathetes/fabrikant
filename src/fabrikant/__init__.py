@@ -29,7 +29,7 @@ Module layout:
 from . import config, llm  # noqa: F401
 from .backends import OpenCodeBackend
 from .chat import _chat, _chat_alert_test, _chat_resume, _chat_start_run
-from .config import now_id, utcnow
+from .config import new_run_id, now_id, utcnow
 from .engine import _get_run_pool, _safe_run, _WorkerPool, run_loop
 from .launcher import InProcessLauncher, RunLauncher, create_launcher
 from .observability import redact_run_record
@@ -55,6 +55,7 @@ __all__ = [
     "load_projects",
     "load_spec",
     "InProcessLauncher",
+    "new_run_id",
     "now_id",
     "run_loop",
     "runs_dir_for",
