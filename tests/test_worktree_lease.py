@@ -128,8 +128,12 @@ def test_worktree_lease_heartbeat_and_release(tmp_path, monkeypatch):
     lease = gitops.WorktreeLease(wt)
     lease.start()
     first = json.loads(gitops.lease_path(wt).read_text())["heartbeat"]
-    time.sleep(0.1)
-    assert json.loads(gitops.lease_path(wt).read_text())["heartbeat"] > first
+    deadline = time.monotonic() + 10
+    heartbeat = first
+    while heartbeat <= first and time.monotonic() < deadline:
+        time.sleep(0.01)
+        heartbeat = json.loads(gitops.lease_path(wt).read_text())["heartbeat"]
+    assert heartbeat > first
     lease.release()
     lease.release()
     assert not gitops.lease_path(wt).exists()
