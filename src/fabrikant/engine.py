@@ -766,7 +766,7 @@ def _init_record(
         if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
     else:
-        run_id = run_id or f"{config.now_id()}-{loop_name}"
+        run_id = run_id or config.new_run_id(loop_name)
         spec_hash = ""
         with contextlib.suppress(Exception):
             spec_hash = hashlib.sha256(Path(spec["_path"]).read_bytes()).hexdigest()[:12]
@@ -1744,7 +1744,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
 
     # Fix the id up front: the liveness lease must exist before the record says `running`, so a
     # starting server never reaps this run while it is alive (run_lease).
-    run_id = resume_id or run_id or f"{config.now_id()}-{loop_name}"
+    run_id = resume_id or run_id or config.new_run_id(loop_name)
     with (
         project_github(spec),  # GitHub identities
         hosting.spec_context(spec),  # hosting provider (ADR 0062)

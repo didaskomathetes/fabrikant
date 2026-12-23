@@ -90,7 +90,7 @@ def _chat_start_run(name: str, lname: str, note: str, actor: str | None = None) 
     blocked = pause.manual_block_reason(name, lname)
     if blocked:
         return f"⊘ {blocked}"
-    run_id = f"{config.now_id()}-{lname}"
+    run_id = config.new_run_id(lname)
     try:
         queued = start_priority_run(name, lname, "chat", run_id=run_id, note=note, actor=actor)
     except RuntimeError as e:

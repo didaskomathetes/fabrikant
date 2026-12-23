@@ -542,7 +542,7 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
     reason = pause.manual_block_reason(project, loop)
     if reason:
         raise RetryBlocked(reason)
-    run_id = f"{config.now_id()}-{loop}"
+    run_id = config.new_run_id(loop)
     if not store.claim(project, loop, trigger_key, run_id, config.utcnow(), force=True):
         return None
     log.info("Retry chain %s: retrying now (%s, run %s)", chain.key, actor or "api", run_id)

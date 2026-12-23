@@ -334,7 +334,7 @@ def _report_enqueue_error(project: str, loop: str, run_id: str, error: Exception
 
 def _enqueue_dispatcher_run(args, vars: dict) -> NoReturn:
     """Dispatcher mode (ADR 0102): the CLI only enqueues; `fabrikant dispatch` claims and executes."""
-    run_id = f"{config.now_id()}-{args.loop}"
+    run_id = config.new_run_id(args.loop)
     try:
         start_priority_run(
             args.project,
