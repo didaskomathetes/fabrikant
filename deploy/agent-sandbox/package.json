@@ -1,0 +1,11 @@
+{
+  "name": "fabrikant-agent-sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Agent CLIs installed in the fabrikant agent sandbox image",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.322",
+    "@openai/codex": "0.167.0",
+    "@github/copilot": "1.0.108"
+  }
+}
