@@ -268,19 +268,6 @@ class TestGitLabBehaviour:
         with pytest.raises(HostingNotSupported):
             GitLabProvider().issue_dependencies("o/n", 1)
 
-    @pytest.mark.parametrize(
-        "call",
-        [
-            lambda: GitLabProvider().add_sub_issue("o/n", 1, sub_issue_id=101),
-            lambda: GitLabProvider().issue_milestone("o/n", 1),
-            lambda: GitLabProvider().set_issue_milestone("o/n", 1, 7),
-            lambda: GitLabProvider().create_issue("o/n", "t", milestone=7),
-        ],
-    )
-    def test_sub_issue_and_milestone_not_supported(self, call):
-        with pytest.raises(HostingNotSupported):
-            call()
-
     def test_compare_uses_two_directions(self, monkeypatch):
         calls: list[str] = []
 
@@ -424,6 +411,66 @@ class TestGitLabApiSurface:
         rec = _Recorder({"/issues/7": {"iid": 7, "title": "t"}})
         _install(monkeypatch, rec)
         assert GitLabProvider().get_issue("o/n", 7).number == 7
+
+    def test_issue_from_milestone_and_id(self):
+        from fabrikant.hosting.gitlab import _issue_from
+
+        out = _issue_from({"iid": 5, "id": 105, "milestone": {"id": 7, "iid": 1}})
+        assert out.milestone == 7 and out.id == 105
+        assert _issue_from({"iid": 5}).id == 5
+        assert _issue_from({"iid": 5, "milestone": {"id": True}}).milestone is None
+        assert _issue_from({"iid": 5, "milestone": {"id": "x"}}).milestone is None
+        assert _issue_from({"iid": 5, "milestone": None}).milestone is None
+
+    def test_create_issue_with_milestone(self, monkeypatch):
+        rec = _Recorder({"/issues": {"iid": 3, "id": 103, "milestone": {"id": 7}}})
+        _install(monkeypatch, rec)
+        out = GitLabProvider().create_issue("o/n", "t", milestone=7)
+        assert out.milestone == 7
+        assert rec.calls[0][2] == {"title": "t", "description": "", "milestone_id": 7}
+
+    def test_issue_milestone_and_set(self, monkeypatch):
+        rec = _Recorder({"/issues/7": {"iid": 7, "milestone": {"id": 7}}, "/issues/8": {"iid": 8, "project_id": 42}})
+        _install(monkeypatch, rec)
+        p = GitLabProvider()
+        assert p.issue_milestone("o/n", 7) == 7
+        p.set_issue_milestone("o/n", 8, 7)
+        assert rec.calls[-1][:2] == ("PUT", "/projects/o%2Fn/issues/8")
+        assert rec.calls[-1][2] == {"milestone_id": 7}
+        p.set_issue_milestone("o/n", 8, None)
+        assert rec.calls[-1][2] == {"milestone_id": 0}
+
+    def test_add_sub_issue_links_related_issue(self, monkeypatch):
+        rec = _Recorder(
+            {
+                "/issues/10": {"iid": 10, "id": 1010, "project_id": 42},
+                "/issues": {"iid": 11, "id": 1011, "project_id": 42},
+            }
+        )
+        _install(monkeypatch, rec)
+        p = GitLabProvider()
+        p.get_issue("o/n", 10)
+        child = p.create_issue("o/n", "child")
+        assert child.id is not None
+        p.add_sub_issue("o/n", 10, sub_issue_id=child.id)
+        method, path, payload = rec.calls[-1]
+        assert (method, path) == ("POST", "/projects/o%2Fn/issues/10/links")
+        assert payload == {"target_project_id": 42, "target_issue_iid": 11, "link_type": "relates_to"}
+
+    def test_add_sub_issue_fetches_project_id_and_uses_id_as_iid(self, monkeypatch):
+        rec = _Recorder({"/projects/o%2Fn": {"id": 42}})
+        _install(monkeypatch, rec)
+        GitLabProvider().add_sub_issue("o/n", 10, sub_issue_id=11)
+        assert rec.calls[0][:2] == ("GET", "/projects/o%2Fn")
+        assert rec.calls[1][2]["target_project_id"] == 42
+        assert rec.calls[1][2]["target_issue_iid"] == 11
+
+    def test_add_sub_issue_project_id_fallback(self, monkeypatch):
+        rec = _Recorder()
+        _install(monkeypatch, rec)
+        p = GitLabProvider()
+        p.add_sub_issue("o/n", 10, sub_issue_id=11)
+        assert rec.calls[-1][2]["target_project_id"] == "o%2Fn"
 
     def test_edit_issue_title_body(self, monkeypatch):
         rec = _Recorder({"/issues/7": {"iid": 7}})
