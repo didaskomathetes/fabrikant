@@ -437,6 +437,7 @@ MESSAGES: dict[str, str] = {
     "oidc.too_many_open_login_attempts": "zu viele offene Login-Versuche — bitte später erneut versuchen",
     "oidc.id_token_invalid": "ID-Token ungültig: {e}",  # nosec B105 # i18n message text, not a credential
     "oidc.discovery_document_without": "Discovery-Dokument ohne '{key}'",
+    "oidc.token_endpoint_without_supported_client_auth": "Token-Endpunkt unterstützt weder client_secret_post noch client_secret_basic",
     "pause.is_disabled_no_manual_runs": "{v1} ist deaktiviert (disabled) — keine manuellen Runs",
     "pause.by": " (von {actor})",
     "pause.until_is_not_in_the": "until liegt nicht in der Zukunft",

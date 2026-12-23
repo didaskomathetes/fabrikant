@@ -53,6 +53,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_OIDC_ROLE_MAP` | — | `group=role,...` (required for `oidc`) |
 | `FABRIKANT_OIDC_SCOPES` | `openid profile email` | Requested OIDC scopes |
 | `FABRIKANT_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
+| `FABRIKANT_OIDC_USERNAME_CLAIM` | — | ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub` |
 | `FABRIKANT_WEBHOOK_ORIGIN` | — | Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off |
 | `FABRIKANT_MCP_HTTP` | — | Truthy: `fabrikant serve` also serves the hosted MCP endpoint `/api/mcp` (per-user API tokens, ADR 0064); refused with `FABRIKANT_AUTH=none` |
 

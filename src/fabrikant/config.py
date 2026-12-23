@@ -660,6 +660,11 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_OIDC_SCOPES", _S, "Requested OIDC scopes", "`openid profile email`"),
     EnvVar("FABRIKANT_OIDC_GROUPS_CLAIM", _S, "ID token claim that holds the groups", "`groups`"),
     EnvVar(
+        "FABRIKANT_OIDC_USERNAME_CLAIM",
+        _S,
+        "ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub`",
+    ),
+    EnvVar(
         "FABRIKANT_WEBHOOK_ORIGIN",
         _S,
         "Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off",
