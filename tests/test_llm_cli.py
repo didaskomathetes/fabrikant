@@ -572,3 +572,45 @@ def test_opencode_chat_refusal_names_the_builtin_host_only_where_it_can_be_refus
     other.egress = sandbox.EGRESS_AGENT
     res = other._annotate_refusal(refused)
     assert "opencode.ai" not in res["text"] and egress.ALLOWLIST_VAR in res["text"]
+
+
+# ---------------------------------------------------------------- Copilot structured session.error events
+def _copilot_session_error_stream(error_type=None, error_code=None, status_code=None, message="failed"):
+    data = {"message": message}
+    if error_type is not None:
+        data["errorType"] = error_type
+    if error_code is not None:
+        data["errorCode"] = error_code
+    if status_code is not None:
+        data["statusCode"] = status_code
+    return (
+        "\n".join(
+            [
+                json.dumps({"type": "session.start", "data": {"sessionId": "s1"}}),
+                json.dumps({"type": "session.error", "data": data}),
+                json.dumps({"type": "result", "exitCode": 1, "usage": {}}),
+            ]
+        )
+        + "\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("error_type", "error_code", "kind"),
+    [
+        ("quota", None, FailureKind.ENVIRONMENT),
+        ("rate_limit", None, FailureKind.TRANSIENT),
+        ("rate_limit", "user_weekly_rate_limited", FailureKind.ENVIRONMENT),
+    ],
+)
+def test_complete_copilot_session_error_class(clean_llm_env, monkeypatch, error_type, error_code, kind):
+    stream = _copilot_session_error_stream(error_type, error_code, message="You have exceeded your monthly quota")
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        return backend._parse(stream, "copilot exited with code 1", 1)
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    with pytest.raises(llm_cli.LlmCliError) as exc:
+        llm_cli.complete("copilot", "m", "s", "u", 10)
+    assert exc.value.failure.kind is kind
+    assert "You have exceeded your monthly quota" in str(exc.value)

@@ -35,6 +35,8 @@ _EXIT_CODE_KINDS = {
 # HTTP statuses where a later attempt plausibly changes something (timeout, rate limit, server error).
 TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429})
 AUTH_HTTP_STATUSES = frozenset({401, 403})
+# Payment required: quota/billing exhausted, an operator has to intervene.
+PAYMENT_REQUIRED_HTTP_STATUS = 402
 _SERVER_ERROR_MIN = 500
 # 5xx that a retry does not heal (method or HTTP version not supported by the server).
 _PERMANENT_SERVER_STATUSES = frozenset({501, 505})
@@ -186,12 +188,12 @@ def classify_http(status: int, headers: Headers | None = None, now: datetime | N
     """HTTP status (+ headers) → class.
 
     408/425/429/5xx (except 501/505) and rate-limited 403 → ``transient`` (with ``retry_after`` from the header);
-    other 401/403 → ``environment``; the rest (404, 409, 422, 501, …) → ``unknown`` (domain-specific per step)."""
+    other 401/403/402 → ``environment``; the rest (404, 409, 422, 501, …) → ``unknown`` (domain-specific per step)."""
     now = now or datetime.now(UTC)
     server_error = status >= _SERVER_ERROR_MIN and status not in _PERMANENT_SERVER_STATUSES
     if status in TRANSIENT_HTTP_STATUSES or server_error or (status == 403 and _rate_limited(headers)):
         return Failure(_F.TRANSIENT, _retry_after_header(headers, now))
-    if status in AUTH_HTTP_STATUSES:
+    if status in AUTH_HTTP_STATUSES or status == PAYMENT_REQUIRED_HTTP_STATUS:
         return Failure(_F.ENVIRONMENT)
     return Failure(_F.UNKNOWN)
 
@@ -224,6 +226,60 @@ def classify_exception(exc: BaseException) -> Failure:
         return Failure(_F.ENVIRONMENT)  # missing tool/file or missing permissions
     # Remainder, also subprocess.TimeoutExpired: whether a command hung or was merely slow is open.
     return Failure(_F.UNKNOWN)
+
+
+# ---------------------------------------------------------------- structured agent CLI errors
+# Copilot CLI `session.error` event (`errorType`/`errorCode`/`statusCode`): structured fields win over text.
+_STRUCTURED_AGENT_ERROR_TYPES = {
+    "quota": _F.ENVIRONMENT,
+    "authentication": _F.AUTH,
+    "authorization": _F.ENVIRONMENT,
+    "policy": _F.ENVIRONMENT,
+    "context_limit": _F.OUTCOME,
+}
+# A rate limit that names a long window (e.g. `user_weekly_rate_limited`) does not heal on a short retry.
+_LONG_WINDOW_RATE_LIMIT = re.compile(r"weekly|monthly|yearly", re.IGNORECASE)
+
+
+def _parse_status_code(value: object) -> int | None:
+    """Structured HTTP status field → int; missing or malformed → None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def classify_agent_error(
+    error_type: object = None,
+    error_code: object = None,
+    status_code: object = None,
+    text: str = "",
+) -> Failure:
+    """Structured agent-CLI error fields → class, falling back to HTTP status and then text.
+
+    Recognized ``error_type`` values map directly (``rate_limit`` with a long-window ``error_code`` is
+    ``environment``); ``query`` or unknown values fall through. Without a usable type, ``status_code``
+    decides (401 → ``auth``, 402/403 → ``environment``, 429/5xx → ``transient``); other statuses fall
+    through to :func:`classify_agent_output`. Structured fields carry no reset time, so no ``retry_after``.
+    """
+    etype = str(error_type or "").strip().lower()
+    if etype == "rate_limit":
+        if _LONG_WINDOW_RATE_LIMIT.search(str(error_code or "")):
+            return Failure(_F.ENVIRONMENT)
+        return Failure(_F.TRANSIENT)
+    if (kind := _STRUCTURED_AGENT_ERROR_TYPES.get(etype)) is not None:
+        return Failure(kind)
+    status = _parse_status_code(status_code)
+    if status is not None:
+        if status == 401:
+            return Failure(_F.AUTH)
+        failure = classify_http(status)
+        if failure.kind is not _F.UNKNOWN:
+            return failure
+    return classify_agent_output(text)
 
 
 # ---------------------------------------------------------------- text fallback (foreign CLIs only)
@@ -283,6 +339,7 @@ _AGENT_ENVIRONMENT = re.compile(
     r"insufficient_quota|check your (?:plan and )?billing|billing (?:details|issue|error|problem)"
     r"|credit balance is too low|payment required|quota exceeded|usage limit reached"
     r"|hit your usage limit|usage_limit_reached|credits_depleted"
+    r"|\bexceeded\s+(?:(?:your|the)\s+)?(?:\w+\s+)?quota\b"
     r"|model \S+ (?:from --model flag )?is not available|model not found",
     re.IGNORECASE,
 )

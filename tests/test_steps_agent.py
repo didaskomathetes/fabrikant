@@ -2092,3 +2092,73 @@ def test_cancel_while_waiting_flushes_the_session(monkeypatch):
     with pytest.raises(agent_step.cancellation.RunCanceled):
         agent_step._wait_in_attempt(_agent_run({"project": "p", "run_id": "r"}), attempt, 1)
     assert flushed == ["ses_1"]
+
+
+# ---------------------------------------------------------------- Copilot structured session.error events
+def _copilot_event(error_type=None, error_code=None, status_code=None, message="failed"):
+    data = {"message": message}
+    if error_type is not None:
+        data["errorType"] = error_type
+    if error_code is not None:
+        data["errorCode"] = error_code
+    if status_code is not None:
+        data["statusCode"] = status_code
+    stream = (
+        json.dumps({"type": "session.start", "data": {"sessionId": "s1"}})
+        + "\n"
+        + json.dumps({"type": "session.error", "data": data})
+        + "\n"
+        + json.dumps({"type": "result", "exitCode": 1, "usage": {}})
+        + "\n"
+    )
+    from fabrikant.backends.copilot import CopilotBackend
+
+    return CopilotBackend()._parse(stream, "", 1)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "kind"),
+    [
+        ("quota", "environment"),
+        ("authentication", "auth"),
+        ("authorization", "environment"),
+        ("policy", "environment"),
+        ("context_limit", "outcome"),
+    ],
+)
+def test_agent_copilot_structured_error_kind_no_restart(monkeypatch, error_type, kind):
+    failed = _copilot_event(error_type, message="provider rejected the request")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
+    assert res["ok"] is False
+    assert res["failure_kind"] == kind
+    assert fake.attempt == 1  # environment/auth/outcome never restart
+
+
+def test_agent_copilot_quota_message_stays_visible(monkeypatch):
+    failed = _copilot_event("quota", message="You have exceeded your monthly quota")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]]))
+    assert res["failure_kind"] == "environment"
+    assert "You have exceeded your monthly quota" in res["summary"]
+    assert fake.attempt == 1
+
+
+def test_agent_copilot_short_rate_limit_restarts(monkeypatch):
+    failed = _copilot_event("rate_limit", message="You have exceeded your monthly quota")
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
+    assert res["ok"] is True and fake.attempt == 2
+    assert "Retry" in "\n".join(emits)
+
+
+def test_agent_copilot_long_window_rate_limit_does_not_restart(monkeypatch):
+    failed = _copilot_event("rate_limit", "user_weekly_rate_limited", message="Weekly limit reached")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
+    assert res["failure_kind"] == "environment"
+    assert fake.attempt == 1
+
+
+def test_agent_copilot_status_401_is_auth_without_restart(monkeypatch):
+    failed = _copilot_event("query", status_code=401, message="bad token")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
+    assert res["failure_kind"] == "auth"
+    assert fake.attempt == 1
