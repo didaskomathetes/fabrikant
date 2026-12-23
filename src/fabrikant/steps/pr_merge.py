@@ -23,8 +23,10 @@ merges (the merge call's `sha`):
   `mergeable_state` `blocked`/`unknown` as a secondary signal; a branch behind its base also keeps the wait).
   A red required check fails the step at once (`outcome`). Structured review signals fail at once (`outcome`) too:
   unresolved review threads when the base requires conversation resolution (the summary names the count, e.g.
-  "3 unresolved review threads"), changes requested, or a missing/dismissed required review; a merge conflict
-  fails at once as well. A host that reports none of these signals (GitLab) keeps the old fallback (merge at
+  "3 unresolved review threads") or, when no readable source says whether resolution is required, when the PR
+  stays `blocked` with every required check green, the review approved and threads unresolved (the unresolved
+  threads are named as the probable blocker), changes requested, or a missing/dismissed required review; a merge
+  conflict fails at once as well. A host that reports none of these signals (GitLab) keeps the old fallback (merge at
   once, the host decides). A host error during the wait (5xx, 401, rate limit) is retried with backoff inside the
   step. When the deadline passes with a blocker still there (checks still pending, a 405 "required status checks
   are in progress", or a base that kept moving past the update rounds) the step fails `transient` (ADR 0036
@@ -240,8 +242,10 @@ _MERGEABLE_STATE_DIRTY = "dirty"  # GitHub's `mergeable_state` for a branch that
 # ("blocked") or mergeability is still being computed ("unknown"): the merge API would refuse (HTTP 405).
 _MERGEABLE_STATES_PENDING = frozenset({"blocked", "unknown"})
 _MERGEABLE_STATE_BEHIND = "behind"  # GitHub's `mergeable_state` once the base moved on past the head
+_MERGEABLE_STATE_BLOCKED = "blocked"  # GitHub's `mergeable_state` while a merge requirement is unmet
 _REVIEW_CHANGES_REQUESTED = "CHANGES_REQUESTED"
 _REVIEW_REQUIRED = "REVIEW_REQUIRED"
+_REVIEW_APPROVED = "APPROVED"
 _UPDATE_HOST_ERROR_BACKOFF_S = 1.0  # first retry delay after a host error during a wait (doubles up to max)
 _UPDATE_HOST_ERROR_BACKOFF_MAX_S = 30.0  # cap for the in-step host-error backoff
 
@@ -432,7 +436,26 @@ def _checks_for_head(checks: RequiredChecks | None, head_sha: str) -> RequiredCh
     return checks
 
 
-def _review_failure(pr_number: int, checks: RequiredChecks | None) -> dict | None:
+def _all_required_checks_green(checks: RequiredChecks) -> bool:
+    """Whether every required check reported on the head is green (none failed, pending, missing or neutral)."""
+    return not (checks.failed or checks.pending or checks.missing or checks.neutral)
+
+
+def _probable_unresolved_threads(pr: PullRequest | None, checks: RequiredChecks) -> bool:
+    """Whether unresolved review threads are the probable blocker: the host gives no readable
+    conversation-resolution setting (``None``), every required check is green, the review is approved,
+    and the host still reports the merge ``blocked`` while threads remain unresolved."""
+    return (
+        pr is not None
+        and bool(checks.unresolved_threads)
+        and checks.requires_conversation_resolution is None
+        and pr.raw.get("mergeable_state") == _MERGEABLE_STATE_BLOCKED
+        and checks.review_decision.upper() == _REVIEW_APPROVED
+        and _all_required_checks_green(checks)
+    )
+
+
+def _review_failure(pr_number: int, checks: RequiredChecks | None, pr: PullRequest | None = None) -> dict | None:
     """An ``outcome`` failure for a review blocker the host reports (``None``: none reported)."""
     if checks is None:
         return None
@@ -444,6 +467,11 @@ def _review_failure(pr_number: int, checks: RequiredChecks | None) -> dict | Non
     if checks.requires_conversation_resolution and checks.unresolved_threads:
         return failed(
             t("steps.pr_merge.unresolved_threads", pr_number=pr_number, count=checks.unresolved_threads),
+            FailureKind.OUTCOME,
+        )
+    if _probable_unresolved_threads(pr, checks):
+        return failed(
+            t("steps.pr_merge.unresolved_threads_probable", pr_number=pr_number, count=checks.unresolved_threads),
             FailureKind.OUTCOME,
         )
     return None
@@ -539,7 +567,7 @@ def _wait_before_merge(
                 ),
                 pr,
             )
-        review = _review_failure(pr_number, checks)
+        review = _review_failure(pr_number, checks, pr)
         if review is not None:
             return review, pr
         blocker = _pending_blocker(pr, checks, include_behind=True)
@@ -713,7 +741,7 @@ class _BranchUpdate:
                         FailureKind.OUTCOME,
                     )
                 )
-            review = _review_failure(self.pr_number, checks)
+            review = _review_failure(self.pr_number, checks, pr)
             if review is not None:
                 raise _UpdateBranchError(review)
             blocker = _pending_blocker(pr, checks)

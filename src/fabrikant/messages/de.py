@@ -924,6 +924,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.update_base_kept_moving": "pr_merge: PR #{pr_number}: die Base bewegt sich weiter — nach {rounds} update-branch-Runden noch immer hinterher; nicht gemerged, der nächste Run versucht es erneut",
     "steps.pr_merge.conflict_with_base": "Merge-Konflikt mit der Base",
     "steps.pr_merge.unresolved_threads": "pr_merge: PR #{pr_number}: {count} offene Review-Threads — nicht gemerged; zuerst auflösen",
+    "steps.pr_merge.unresolved_threads_probable": "pr_merge: PR #{pr_number}: {count} offene Review-Threads — blockieren wahrscheinlich den Merge (keine lesbare Anforderung zur Konversationsauflösung; Checks sind grün und das Review ist genehmigt) — nicht gemerged; zuerst auflösen",
     "steps.pr_merge.review_changes_requested": "pr_merge: PR #{pr_number}: Änderungen angefordert — nicht gemerged; zuerst erledigen",
     "steps.pr_merge.review_required": "pr_merge: PR #{pr_number}: ein erforderliches Review fehlt oder wurde verworfen — nicht gemerged",
     "steps.pr_merge.wait_timeout": "pr_merge: PR #{pr_number}: nach {timeout}s noch blockiert ({blocker}) — nicht gemerged; später erneut versuchen",

@@ -1782,7 +1782,11 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_api", api)
         checks = GitHubProvider().required_checks("o/r", 7)
         assert checks == RequiredChecks(
-            head_sha="abc", passed=("lint",), pending=("e2e",), missing=("build", "deploy", "docs", "test")
+            head_sha="abc",
+            passed=("lint",),
+            pending=("e2e",),
+            missing=("build", "deploy", "docs", "test"),
+            requires_conversation_resolution=False,
         )
         assert [url for _, url in seen] == [
             "https://api.github.com/graphql",
@@ -1813,7 +1817,13 @@ class TestGitHubRequiredChecks:
         provider = GitHubProvider()
         first = provider.required_checks("o/r", 7)
         second = provider.required_checks("o/r", 7)
-        assert first == second == RequiredChecks(head_sha="abc", passed=("lint",), missing=("deploy", "test"))
+        assert (
+            first
+            == second
+            == RequiredChecks(
+                head_sha="abc", passed=("lint",), missing=("deploy", "test"), requires_conversation_resolution=False
+            )
+        )
         assert seen.count("https://api.github.com/graphql") == 2  # the rollup is re-read every poll
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
         assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
@@ -1845,9 +1855,11 @@ class TestGitHubRequiredChecks:
         first = provider.required_checks("o/r", 7)
         second = provider.required_checks("o/r", 7)
         assert first == RequiredChecks(
-            head_sha="abc", passed=("lint",), missing=("deploy",)
+            head_sha="abc", passed=("lint",), missing=("deploy",), requires_conversation_resolution=None
         )  # rules failed transiently
-        assert second == RequiredChecks(head_sha="abc", passed=("lint",), missing=("deploy", "test"))
+        assert second == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy", "test"), requires_conversation_resolution=False
+        )
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 2  # re-read, not pinned
 
     def test_hosting_error_config_failure_is_not_cached(self, monkeypatch):
@@ -1873,9 +1885,11 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         provider = GitHubProvider()
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",), missing=("test",))
         assert provider.required_checks("o/r", 7) == RequiredChecks(
-            head_sha="abc", passed=("lint",), missing=("deploy", "test")
+            head_sha="abc", passed=("lint",), missing=("test",), requires_conversation_resolution=None
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy", "test"), requires_conversation_resolution=False
         )
 
     def test_permanent_config_failure_is_cached(self, monkeypatch):
@@ -1917,7 +1931,9 @@ class TestGitHubRequiredChecks:
 
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
-        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), requires_conversation_resolution=None
+        )
 
     def test_missing_from_malformed_config_payloads(self, monkeypatch):
         """A shape-changed config answer (error dict instead of a list, no required_status_checks) yields
@@ -1934,7 +1950,9 @@ class TestGitHubRequiredChecks:
 
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
-        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), requires_conversation_resolution=False
+        )
 
     def test_graphql_error_is_a_host_error(self, monkeypatch):
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -2017,7 +2035,46 @@ class TestGitHubRequiredSignals:
             rules={"message": "unexpected"},
             protection={"required_conversation_resolution": {"enabled": False}},
         )
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", requires_conversation_resolution=False
+        )
+
+    def test_unreadable_classic_protection_leaves_resolution_unknown(self, monkeypatch):
+        from fabrikant.hosting import HostingRefused
+
+        provider = self._provider(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("test", conclusion="SUCCESS"),
+                oid="abc",
+                base="main",
+                review_decision="APPROVED",
+                review_threads={"nodes": [{"isResolved": False}, {"isResolved": False}]},
+            ),
+            rules=[],
+            protection=HostingRefused(403, "Forbidden"),
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc",
+            passed=("test",),
+            review_decision="APPROVED",
+            unresolved_threads=2,
+            requires_conversation_resolution=None,
+        )
+
+    def test_missing_classic_protection_with_readable_rules_is_known_not_required(self, monkeypatch):
+        import urllib.error
+        from email.message import Message
+
+        provider = self._provider(
+            monkeypatch,
+            _rollup_answer(oid="abc", base="main"),
+            rules=[],
+            protection=urllib.error.HTTPError("https://api.github.com/x", 404, "Not Found", Message(), None),
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", requires_conversation_resolution=False
+        )
 
     def test_boolean_protection_flag_requires_resolution(self, monkeypatch):
         answer = _rollup_answer(
