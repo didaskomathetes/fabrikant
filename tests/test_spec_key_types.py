@@ -22,8 +22,12 @@ TRIGGER = docgen.schema_definition("trigger")
 
 #: Types that start an agent session and hand their step mapping to the backend.
 SESSION_TYPES = ("agent", "review", "pr_review")
-#: Step type → the module that implements it. ``report`` is inline in the engine's dispatch.
-STEP_MODULES = {t: f"steps.{t}" for t in config.STEP_TYPES if t != "report"}
+#: Step type → the modules that implement it. ``report`` is inline in the engine's dispatch.
+STEP_MODULES = {
+    **{t: (f"steps.{t}",) for t in config.STEP_TYPES if t not in ("report", "pr_review")},
+    # pr_review is split across a facade and internal modules (see test_pr_review_split.py).
+    "pr_review": ("steps.pr_review", "steps.pr_review_fix", "steps.pr_review_loop", "steps.pr_review_posting"),
+}
 #: Module that reads step keys on behalf of several types → those types.
 SHARED_MODULES = {
     "steps.agent": SESSION_TYPES,
@@ -68,7 +72,8 @@ def keys_read(source: str, names: set[str], constants: dict | None = None) -> se
     def literal(node: ast.expr) -> str | None:
         if isinstance(node, ast.Constant):
             return node.value if isinstance(node.value, str) else None
-        value = constants.get(node.id) if isinstance(node, ast.Name) else None
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+        value = constants.get(name) if name else None
         return value if isinstance(value, str) else None
 
     def is_mapping(node: ast.expr) -> bool:
@@ -108,8 +113,9 @@ def step_keys_by_type() -> dict[str, set[str]]:
     """Step type → schema keys the code reads for it."""
     read = {t: set() for t in config.STEP_TYPES}
     read["report"] = _inline_report_keys()
-    for step_type, module in STEP_MODULES.items():
-        read[step_type] |= module_keys(module, _STEP_NAMES)
+    for step_type, modules in STEP_MODULES.items():
+        for module in modules:
+            read[step_type] |= module_keys(module, _STEP_NAMES)
     for module, step_types in SHARED_MODULES.items():
         keys = module_keys(module, _STEP_NAMES)
         for step_type in step_types:
@@ -139,8 +145,8 @@ def test_required_keys_belong_to_their_type(definition, types):
 @pytest.mark.parametrize("step_type", config.STEP_TYPES)
 def test_every_key_a_step_module_reads_is_annotated_for_its_type(step_type):
     """A step starting to read a key must list its type, or the docs table lacks it."""
-    module = STEP_MODULES.get(step_type)
-    read = module_keys(module, _STEP_NAMES) if module else _inline_report_keys()
+    modules = STEP_MODULES.get(step_type)
+    read = set().union(*(module_keys(module, _STEP_NAMES) for module in modules)) if modules else _inline_report_keys()
     for key in sorted(read & set(STEP["properties"])):
         assert step_type in _types_of(STEP, key, config.STEP_TYPES), key
 
