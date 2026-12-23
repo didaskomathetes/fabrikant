@@ -65,7 +65,12 @@ def test_failed_run_also_cleans_up(runs_dir, projects_dir, tmp_path, monkeypatch
 def test_parallel_runs_get_distinct_worktrees(runs_dir, projects_dir, tmp_path, monkeypatch):
     name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'sleep 0.3; pwd'}")
     results = []
-    threads = [threading.Thread(target=lambda: results.append(run_loop(name, "s"))) for _ in range(3)]
+
+    def run(issue: int) -> None:
+        results.append(run_loop(name, "s", initial_vars={"issue_number": str(issue)}))
+
+    # Distinct issue references: each direct entry point claims its own run key.
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(3)]
     for t in threads:
         t.start()
     for t in threads:

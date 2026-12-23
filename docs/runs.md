@@ -144,7 +144,13 @@ the state; the `needs human` label and a comment on the item are its notificatio
   cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
   host, and its `repo` must be one of the project's repositories (`github`, trigger or escalation step `repo`). The
   label is the one the project's escalation step configures. The run that asks does not wait: it is a script inside a step, may work
-  on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts).
+  on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts). A
+  `pr_review` step with `escalate_on_fix_failure: true` (default off) asks on the host side when a fix round's
+  `fix_checks` fail with a red `outcome` check (nothing committed or pushed): it posts one `fabrikant-escalate
+  kind=exhausted` marker comment naming the check, its summary and the round's findings, and sets the project's
+  escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment or
+  transient check failures, and failed marker/label writes, do not change that failure. The escalation run turns the
+  marker into the `human_input` request as usual.
 - **Answering:** on the request's page — a choice (button) or a free-text answer, plus an optional note — or
   `fabrikant requests answer <id> --response TEXT [--note …]`. Only a human operator answers; agents, MCP sessions
   and `FABRIKANT_TOKEN` never do. A PR or issue comment is never an answer. Every text is an answer (`reject` too);

@@ -16,3 +16,24 @@ updates:
     directory: /deploy/agent-sandbox
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /deploy/agent-sandbox
+    schedule:
+      interval: weekly
+    groups:
+      agent-clis:
+        patterns:
+          - "@anthropic-ai/claude-code"
+          - "@anthropic-ai/claude-code-*"
+          - "@openai/codex"
+          - "@openai/codex-*"
+          - "@github/copilot"
+          - "@github/copilot-*"
+  - package-ecosystem: docker
+    directory: /deploy/agent-sandbox-godot
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /tests/sandbox_stub
+    schedule:
+      interval: weekly

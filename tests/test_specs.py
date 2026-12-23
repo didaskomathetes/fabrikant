@@ -256,6 +256,29 @@ def test_validate_fix_checks_sandboxed(tmp_path):
             specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
 
 
+def test_validate_escalate_on_fix_failure(tmp_path):
+    ok = {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": True}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), ok))
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "pr_review", "repo": "o/r", "model": "m"}))
+    for bad in (
+        {**ok, "escalate_on_fix_failure": "yes"},
+        {"type": "shell", "cmd": "true", "escalate_on_fix_failure": True},
+    ):
+        with pytest.raises(ValueError, match="escalate_on_fix_failure gilt nur für pr_review"):
+            specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
+
+
+def test_escalate_on_fix_failure_warns_without_escalation_step(tmp_path):
+    spec = _step(
+        _valid_spec(str(tmp_path)),
+        {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": True},
+    )
+    warnings = [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+    assert len(warnings) == 1 and "escalation" in warnings[0]
+    spec["loops"]["l1"]["steps"].append({"type": "escalation", "repo": "o/r"})
+    assert not [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+
+
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])
 def test_validate_agent_tool_lists(tmp_path, key):
     base = _valid_spec(str(tmp_path))
