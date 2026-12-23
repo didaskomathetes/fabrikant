@@ -925,8 +925,9 @@ def _check_state_label(state: object) -> str:
     return str(state or "")
 
 
-def _print_head_checks(snapshot: dict) -> None:
-    """Show the check snapshot stored with a merge gate (or that the check state is unavailable)."""
+def _print_head_checks(snapshot: dict, change: dict | None = None) -> None:
+    """Show the check snapshot stored with a merge gate (or that the check state is unavailable), and optionally
+    the display-only change marker against the current code-host state (#924)."""
     head = str(snapshot.get("head_sha") or "-")
     if snapshot.get("unavailable"):
         print(t("cli.head_checks_unavailable", head=head))
@@ -934,6 +935,33 @@ def _print_head_checks(snapshot: dict) -> None:
     print(t("cli.head_checks_title", head=head))
     for check in snapshot.get("checks") or []:
         print(t("cli.head_check", name=check.get("name", ""), state=_check_state_label(check.get("state"))))
+    if not change:
+        return
+    print(t("cli.head_checks_changed"))
+    if head_change := change.get("head"):
+        print(
+            t(
+                "cli.head_checks_changed_head",
+                snapshot=head_change.get("snapshot", ""),
+                current=head_change.get("current", ""),
+            )
+        )
+    for check in change.get("checks") or []:
+        name = check.get("name", "")
+        before, after = check.get("snapshot"), check.get("current")
+        if before is None:
+            print(t("cli.head_checks_changed_appeared", name=name, current=_check_state_label(after)))
+        elif after is None:
+            print(t("cli.head_checks_changed_disappeared", name=name, snapshot=_check_state_label(before)))
+        else:
+            print(
+                t(
+                    "cli.head_checks_changed_check",
+                    name=name,
+                    snapshot=_check_state_label(before),
+                    current=_check_state_label(after),
+                )
+            )
 
 
 _REQUEST_FIELDS = (
@@ -972,7 +1000,7 @@ def _print_request_review(detail: dict) -> None:
     """Print the review section of a decision request."""
     review = detail.get("review") or {}
     if isinstance(review.get("head_checks"), dict):
-        _print_head_checks(review["head_checks"])
+        _print_head_checks(review["head_checks"], review.get("head_checks_change"))
     if review.get("message"):
         print("\n" + review["message"] + "\n")
     _print_review_files(review)

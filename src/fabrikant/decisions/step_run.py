@@ -33,6 +33,7 @@ from ..approval import ApprovalRequest
 from ..i18n import t
 from ..runmodel import TIER_APPROVAL_STEP, ApprovalReason, DecisionStatus
 from ..secrets import secret_shapes
+from . import gate_checks
 from . import store as _store
 from .kinds import EffectClass, Kind, get_kind, register_kind
 from .model import Actor, DecisionRequest, RequestInvalid
@@ -402,6 +403,54 @@ def item_stale_reason(req: DecisionRequest) -> str:
     if pull_request and pinned and head and pr_reconciles_per_head(spec, loop) and head != pinned.group(1):
         return t("step_run.stale_head_moved", item=where, old=pinned.group(1)[:12], new=head[:12])
     return ""
+
+
+def live_check_change(req: DecisionRequest) -> dict[str, Any] | None:
+    """Display-only change marker for a pending merge gate: re-read the PR's current head and check state and
+    compare them with the stored snapshot (#924). ``None`` when the snapshot is absent or unavailable, the gate is
+    not a merge gate, the PR/repository cannot be resolved, the host does not support checks, or the read fails —
+    an unknown current state is never treated as a change. Nothing is stored."""
+    if req.kind != KIND or not req.is_open:
+        return None
+    try:
+        snapshot = _head_checks(req.subject.get("head_checks"))
+        if not snapshot or snapshot.get("unavailable") or not req.project:
+            return None
+        from .. import hosting
+        from ..specs import load_project
+
+        spec = load_project(req.project)
+        if not isinstance(spec, dict) or spec.get("_error"):
+            return None
+        loop = str(req.subject.get("loop") or "")
+        if not gate_checks.gate_leads_to_merge(
+            spec, loop, str(req.subject.get("step") or ""), req.subject.get("step_index")
+        ):
+            return None
+        repo = gate_checks.gate_repo(spec, loop)
+        if not repo:
+            from ..retry_triggers import parse_trigger_key
+
+            key = parse_trigger_key(str(req.subject.get("trigger_key") or ""))
+            if key is not None and key[0] == "pr":
+                repo = key[1]
+        number = gate_checks.gate_pr_number(req.subject, repo)
+        if not repo or not number.isdigit():
+            return None
+        provider = hosting.get_provider(repo, spec=spec)
+        read = getattr(provider, "required_checks", None)
+        if read is None:
+            return None
+        checks = read(repo, int(number))
+        if checks is None:
+            return None
+        head = str(getattr(checks, "head_sha", "") or "").strip()
+        if not head:
+            return None
+        return gate_checks.check_change(snapshot, checks_snapshot(checks, head))
+    except Exception as e:  # noqa: BLE001 — a failed/unsupported read shows no marker; the request stays as it is
+        log.info("step_run %s: current checks could not be read: %s", req.id, e)
+        return None
 
 
 def _closed_since(item: Any, requested_at: str) -> bool:
