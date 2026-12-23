@@ -19,8 +19,9 @@ import time
 import urllib.error
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
+from typing import Literal, overload
 
-from . import config
+from . import config, procs
 from .failures import FailureKind, classify_git_output
 from .i18n import t
 
@@ -67,6 +68,28 @@ def may_replay(method: str, exc: BaseException, url: str = "", data: object = No
     return isinstance(reason, (socket.gaierror, ConnectionRefusedError))
 
 
+@overload
+def run_git(
+    cmd: list[str],
+    *,
+    timeout: float,
+    text: Literal[True] = True,
+    sleep: Callable[[float], None] = time.sleep,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]: ...
+
+
+@overload
+def run_git(
+    cmd: list[str],
+    *,
+    timeout: float,
+    text: Literal[False],
+    sleep: Callable[[float], None] = time.sleep,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]: ...
+
+
 def run_git(
     cmd: list[str],
     *,
@@ -74,17 +97,18 @@ def run_git(
     text: bool = True,
     sleep: Callable[[float], None] = time.sleep,
     env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    """`subprocess.run` for a git network command (fetch, push): retry on transient stderr
-    (:func:`classify_git_output`). Returns the last result — the caller checks `returncode` as
-    usual. Fetch/push are repeatable (a push that already went through reports "up to date" the
-    second time)."""
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    """`subprocess.run` for a git network command (fetch, push) in its own process group, so a
+    timeout kills the whole tree (credential helpers, ssh, transport children). Retries a
+    transient stderr (:func:`classify_git_output`); a timeout propagates and is not retried.
+    Returns the last result — the caller checks `returncode` as usual. Fetch/push are repeatable
+    (a push that already went through reports "up to date" the second time)."""
     waits = delays()
     for attempt in range(len(waits) + 1):
-        p = subprocess.run(cmd, capture_output=True, text=text, timeout=timeout, env=env)
+        p = procs.run_group(cmd, timeout=timeout, text=text, env=env)
         if p.returncode == 0 or attempt == len(waits):
             return p
-        stderr = p.stderr if text else p.stderr.decode(errors="replace")
+        stderr = p.stderr if isinstance(p.stderr, str) else p.stderr.decode(errors="replace")
         if classify_git_output(stderr) is not FailureKind.TRANSIENT:
             return p
         # Log only the subcommand: fetch URLs can contain a token.
