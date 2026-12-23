@@ -10,7 +10,7 @@ import types
 
 import pytest
 
-from fabrikant import config, engine, filelock, gitops
+from fabrikant import config, engine, filelock, gitops, procs
 from fabrikant.i18n import t
 from fabrikant.observability import Level
 
@@ -543,7 +543,7 @@ def test_remove_worktree_releases_lease_on_git_failure(tmp_path, monkeypatch):
     wt = _wt(tmp_path)
     gitops.write_lease(wt)
     failed = types.SimpleNamespace(returncode=1, args=["git"], stdout="", stderr="boom")
-    monkeypatch.setattr(gitops.subprocess, "run", lambda *a, **k: failed)
+    monkeypatch.setattr(procs, "run_group", lambda *a, **k: failed)
     with pytest.raises(gitops.subprocess.CalledProcessError):
         gitops.remove_worktree(tmp_path, wt)
     assert not gitops.lease_path(wt).exists()
@@ -561,7 +561,7 @@ def test_remove_worktree_keeps_lease_renewed_meanwhile(tmp_path, monkeypatch):
         wt.rmdir()
         return types.SimpleNamespace(returncode=0, args=argv, stdout="", stderr="")
 
-    monkeypatch.setattr(gitops.subprocess, "run", renew_then_remove)
+    monkeypatch.setattr(procs, "run_group", renew_then_remove)
     assert gitops.remove_worktree(tmp_path, wt)
     assert gitops.lease_path(wt).exists()
 
