@@ -7,7 +7,6 @@ import contextlib
 import glob as globmod
 import logging
 import os
-import re
 import threading
 import time
 from collections.abc import Iterator
@@ -43,6 +42,9 @@ from .hosting.compat import as_provider
 from .i18n import t as _t
 from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .observability_live import OrchestratorKillSwitch
+from .retry_triggers import _pr_run_trigger
+from .retry_triggers import _pr_trigger as _pr_trigger
+from .retry_triggers import _pr_update_trigger as _pr_update_trigger
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
@@ -123,32 +125,6 @@ def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) ->
         if len(prs) < GH_PER_PAGE:
             break
     return out
-
-
-_UPDATE_KEY_RE = re.compile(r"[^0-9TZ]")
-
-
-def _pr_update_trigger(num: int, updated_at: str) -> str:
-    """Trigger string for `reconcile: updated`: ``on_pr:#N@u<compact updated_at>``
-    (e.g. ``@u20261113T142820Z``); without `updated_at` the PR key ``on_pr:#N``."""
-    stamp = _UPDATE_KEY_RE.sub("", updated_at)
-    return f"on_pr:#{num}@u{stamp}" if stamp else f"on_pr:#{num}"
-
-
-def _pr_trigger(num: int, head_sha: str = "") -> str:
-    """Trigger string of an on_pr run: ``on_pr:#N`` or ``on_pr:#N@<sha>`` (ADR 0023).
-
-    Without SHA (missing in the API response) → PR key ``on_pr:#N``; the caller
-    then additionally matches it against all ``on_pr:#N@…`` records."""
-    return f"on_pr:#{num}@{head_sha}" if head_sha else f"on_pr:#{num}"
-
-
-def _pr_run_trigger(num: int, head_sha: str, updated_at: str, *, per_head: bool, per_update: bool) -> str:
-    """Trigger string of an on_pr run per reconcile mode: per change (`updated`), per head
-    (`head`, ADR 0023) or per PR. `updated` without `updated_at` keys on the head."""
-    if per_update and updated_at:
-        return _pr_update_trigger(num, updated_at)
-    return _pr_trigger(num, head_sha if per_head or per_update else "")
 
 
 def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:

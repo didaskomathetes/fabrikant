@@ -1,15 +1,20 @@
-"""Retry-chains split: the extracted modules keep resolving through ``fabrikant.retry_chains``.
+"""Retry package layout: facade re-exports, compatibility aliases and import seams.
 
-Covers the re-export identity, the import seams (store/triggers stay free of
-``runs``/``engine``) and the attempt module resolving its patchable collaborators
-through the facade (so ``retry_chains.*`` patches reach the moved code).
+Covers the re-export identity, the alias modules resolving to the same module objects as
+their ``fabrikant.retry.*`` counterparts, the import seams (store/triggers stay free of
+``runs``/``engine``/``scheduler``/``chains``/``attempts``) and the attempt module resolving
+its patchable collaborators through the facade (so ``retry_chains.*`` patches reach the
+moved code).
 """
 
 import ast
+import importlib
 
 import pytest
 
-from fabrikant import config, retry_attempts, retry_chain_store, retry_chains, retry_triggers
+import fabrikant
+from fabrikant import config, retry, retry_attempts, retry_chain_store, retry_chains, retry_triggers
+from fabrikant.retry import attempts, chain_store, chains, policy, triggers
 
 STORE_NAMES = (
     "ChainState",
@@ -55,13 +60,59 @@ def test_public_surface_resolves():
         assert hasattr(retry_chains, name), name
 
 
-@pytest.mark.parametrize("module_name", ["retry_chain_store", "retry_triggers"])
+def test_retry_package_public_surface_resolves():
+    for name in retry.__all__:
+        assert hasattr(retry, name), name
+    for name in ("RetryPolicy", "parse_duration", "format_duration", "DEFAULT_MAX", "DEFAULT_BACKOFF"):
+        assert getattr(retry, name) is getattr(policy, name), name
+
+
+@pytest.mark.parametrize(
+    ("alias_name", "target"),
+    [
+        ("retry_chains", chains),
+        ("retry_attempts", attempts),
+        ("retry_chain_store", chain_store),
+        ("retry_triggers", triggers),
+    ],
+)
+def test_compatibility_aliases_are_same_module_objects(alias_name, target):
+    alias = importlib.import_module(f"fabrikant.{alias_name}")
+    assert alias is target
+    assert getattr(fabrikant, alias_name) is target
+
+
+def test_alias_attribute_rebinding_reaches_live_code(monkeypatch):
+    def marker():
+        return None
+
+    monkeypatch.setattr(retry_chain_store, "ChainStore", marker)
+    assert chain_store.ChainStore is marker
+    assert retry_chains.ChainStore is not marker  # facade owns its patchable symbol
+    monkeypatch.setattr(retry_chains, "ChainStore", lambda: marker)
+    assert chains.ChainStore() is marker
+    assert attempts._rc() is chains
+
+
+@pytest.mark.parametrize("alias_name", ["retry_chains", "retry_attempts", "retry_chain_store", "retry_triggers"])
+def test_top_level_files_are_alias_shims_only(alias_name):
+    source = (config.PACKAGE_DIR / f"{alias_name}.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    assert not [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+
+
+@pytest.mark.parametrize("module_name", ["retry.chain_store", "retry.triggers"])
 def test_store_and_triggers_do_not_import_runs_or_engine(module_name):
-    source = (config.PACKAGE_DIR / f"{module_name}.py").read_text(encoding="utf-8")
-    imported = {
-        node.module for node in ast.parse(source).body if isinstance(node, ast.ImportFrom) and node.module is not None
-    }
-    assert not imported & {"runs", "engine", "scheduler", "retry_chains", "retry_attempts"}
+    source = (config.PACKAGE_DIR / f"{module_name.replace('.', '/')}.py").read_text(encoding="utf-8")
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported.add(node.module.split(".")[-1])
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+    assert not imported & {"runs", "engine", "scheduler", "chains", "attempts", "retry_chains", "retry_attempts"}
 
 
 def test_attempts_resolve_collaborators_through_facade(monkeypatch, tmp_path):

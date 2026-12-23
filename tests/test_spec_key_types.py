@@ -52,8 +52,8 @@ SHARED_MODULES = {
 BORROWED_KEYS = {("human_gate", "pr"): "steps.pr_review._resolve_pr_number"}
 TRIGGER_MODULES = (
     "alerts",
-    "retry_chains",
-    "retry_triggers",
+    "retry.chains",
+    "retry.triggers",
     "scheduler",
     "server",
     "datadog",
