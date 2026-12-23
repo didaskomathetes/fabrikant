@@ -145,11 +145,11 @@ out, so the worktree (and therefore the base commit) is already on it when the a
 not need to check anything out, and the agent's commits descend from the base commit:
 
 ```yaml
-triggers:
-  - type: on_pr
-    repo: owner/name
 loops:
   reply:
+    triggers:
+      - type: on_pr
+        repo: owner/name
     steps:
       - name: prepare
         type: git
@@ -166,11 +166,11 @@ sandbox (e.g. the prompt works on `origin/{pr_head_ref}`), name that branch in `
 head on the host is pinned as an allowed ancestor at exchange start:
 
 ```yaml
-triggers:
-  - type: on_pr
-    repo: owner/name
 loops:
   reply:
+    triggers:
+      - type: on_pr
+        repo: owner/name
     steps:
       - name: fix
         type: agent
