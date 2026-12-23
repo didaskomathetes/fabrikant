@@ -94,6 +94,21 @@ def _approval_stale_failure(pr_number: int, expected: str, actual: str) -> dict:
     )
 
 
+def _head_moved_failure(pr_number: int, expected: str, actual: str, *, approved: bool) -> dict:
+    """A bound head (gate-approved or checked by this run) moved: ``outcome`` naming both heads, never a merge."""
+    if approved:
+        return _approval_stale_failure(pr_number, expected, actual)
+    return failed(
+        t(
+            "steps.pr_merge.checked_head_moved",
+            pr_number=pr_number,
+            expected=expected[:12],
+            head=(actual or "?")[:12],
+        ),
+        FailureKind.OUTCOME,
+    )
+
+
 def update_branch_edges(raw: object) -> list[tuple[str, str]]:
     """Parse recorded update-branch edges (``old>new,old>new``)."""
     out: list[tuple[str, str]] = []
@@ -401,6 +416,8 @@ def _wait_before_merge(
     timeout_s: int | None = None,
     expected_head: str = "",
     ctx: dict | None = None,
+    *,
+    expected_approved: bool | None = None,
 ) -> tuple[dict | None, PullRequest | None]:
     """Wait (until ``deadline`` on the monotonic clock) until the head being merged has no blocker.
 
@@ -413,6 +430,8 @@ def _wait_before_merge(
     retries it). ``deadline=None`` disables the wait entirely (``update_branch_checks_timeout: 0``).
 
     Returns ``(failure, last_pr)``: ``failure`` is the finished step result, else ``None`` (merge now).
+    ``expected_head`` pins the commit being merged: a different current head fails ``outcome`` naming both heads
+    (approval stale when ``expected_approved`` is not ``False``, checked-head moved otherwise).
     ``last_pr`` is the freshest PR read (``known_pr`` when never re-read, ``None`` when a read failed):
     the caller keeps it as the current read so a merge-queue refusal enqueues the head this wait ended on."""
     if deadline is None:
@@ -432,7 +451,10 @@ def _wait_before_merge(
         if pr.merged:
             return None, pr
         if expected_head and pr.head_sha and pr.head_sha != expected_head:
-            return _approval_stale_failure(pr_number, expected_head, pr.head_sha), pr
+            return (
+                _head_moved_failure(pr_number, expected_head, pr.head_sha, approved=expected_approved is not False),
+                pr,
+            )
         if conflicts_with_base(pr):
             return _conflict(repo, pr_number, t("steps.pr_merge.conflict_with_base")), pr
         try:
@@ -485,9 +507,11 @@ class _BranchUpdate:
         reader: _RequiredChecksReader | None = None,
         ctx: dict | None = None,
         bound_head: str = "",
+        approved: bool = True,
     ) -> None:
         self.provider, self.repo, self.pr_number = provider, repo, pr_number
         self.bound_head = bound_head
+        self.approved = approved
         self.checks_timeout_s = checks_timeout_s
         self._ctx = ctx
         # The one checks deadline of the step (computed by the caller before any wait): every update
@@ -506,7 +530,9 @@ class _BranchUpdate:
         """Update while the PR is behind (at most ``_UPDATE_MAX_ROUNDS`` times); returns :attr:`head`."""
         pr = self.provider.get_pr(self.repo, self.pr_number)
         if self.bound_head and pr.head_sha and pr.head_sha != self.bound_head:
-            raise _UpdateBranchError(_approval_stale_failure(self.pr_number, self.bound_head, pr.head_sha))
+            raise _UpdateBranchError(
+                _head_moved_failure(self.pr_number, self.bound_head, pr.head_sha, approved=self.approved)
+            )
         for _ in range(_pm()._UPDATE_MAX_ROUNDS):
             self._ensure_own_head(pr)
             if conflicts_with_base(pr):
@@ -543,7 +569,9 @@ class _BranchUpdate:
                 except _HOST_ERRORS:
                     current = None
                 if current is not None and current.head_sha and current.head_sha != old_sha:
-                    raise _UpdateBranchError(_approval_stale_failure(self.pr_number, old_sha, current.head_sha)) from e
+                    raise _UpdateBranchError(
+                        _head_moved_failure(self.pr_number, old_sha, current.head_sha, approved=self.approved)
+                    ) from e
                 why = t("steps.pr_merge.update_rejected", status=e.code)
                 raise _UpdateBranchError(_conflict(self.repo, self.pr_number, why)) from e
             raise
@@ -652,7 +680,9 @@ class _BranchUpdate:
         """A head other than the one update-branch created was pushed by someone else: never merge it."""
         if self.head and pr.head_sha != self.head:
             if self.bound_head:
-                raise _UpdateBranchError(_approval_stale_failure(self.pr_number, self.head, pr.head_sha or "?"))
+                raise _UpdateBranchError(
+                    _head_moved_failure(self.pr_number, self.head, pr.head_sha or "?", approved=self.approved)
+                )
             raise _UpdateBranchError(
                 failed(
                     t(
@@ -678,8 +708,12 @@ def _update_branch_if_behind(
 ) -> str:
     """Bring the PR branch up to the base if it is behind; returns the head to merge ("" = unchanged).
 
-    ``bound_head``: the approved head; a different current head fails stale. When omitted, an approved head in
-    ``ctx`` binds the update. See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
+    ``bound_head``: an explicit bound head (an approved head); a different current head fails stale. When omitted,
+    the approved head in ``ctx`` binds the update, else the head the run checked for this PR (verified fix push or
+    trigger head). See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
     timeout_s = _pm()._UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout_s is None else checks_timeout_s
-    bound = bound_head or approved_head(ctx, pr_number)
-    return _BranchUpdate(provider, repo, pr_number, timeout_s, deadline, reader, ctx, bound).run()
+    approved = approved_head(ctx, pr_number)
+    bound = bound_head or approved or _pm()._trigger_head(ctx or {}, pr_number)
+    return _BranchUpdate(
+        provider, repo, pr_number, timeout_s, deadline, reader, ctx, bound, approved=bool(bound_head or approved)
+    ).run()

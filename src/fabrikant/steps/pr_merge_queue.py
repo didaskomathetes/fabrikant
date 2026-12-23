@@ -104,16 +104,19 @@ def detect_merge_queue(provider: Provider, repo: str, branch: str) -> MergeQueue
 
 
 def _trigger_head(ctx: dict, pr_number: int) -> str:
-    """The head the merge queue may get for the trigger's own PR ("" for another PR or a run without a PR trigger).
+    """The checked head the run may bind a merge to for ``pr_number`` ("" for another PR or no checked head).
 
-    The trigger's ``pr_head_sha``: earlier steps (checks, gates) judged this commit, so a push after the trigger must
-    not be queued in its place. A head this run pushed itself and checked again (:data:`VERIFIED_HEAD_CTX`, set by an
-    approving ``pr_review`` after its fix rounds) replaces it; a push by anyone else still does not."""
+    Precedence, shared by the merge-queue and direct paths: a gate-approved head (advanced through the run's own
+    update-branch edges), then a head this run pushed itself and checked again (:data:`VERIFIED_HEAD_CTX`, set by an
+    approving ``pr_review`` after its fix rounds), then the trigger's ``pr_head_sha`` (advanced through the run's own
+    update-branch edges). The trigger head was judged by earlier steps (checks, gates), so a push after the trigger
+    must not be merged or queued in its place. A head someone else pushed is never a checked head of this run."""
     if str(ctx.get("pr_number") or "").strip() != str(pr_number):
         return ""
-    return str(
+    head = str(
         _pm().approved_head(ctx, pr_number) or ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or ""
     ).strip()
+    return _pm().advance_update_branch_head(head, ctx.get(_pm().UPDATE_BRANCH_EDGES_CTX))
 
 
 def _host_failure(e: Exception, pr_number: int) -> dict:
