@@ -24,7 +24,14 @@ TRIGGER = docgen.schema_definition("trigger")
 SESSION_TYPES = ("agent", "review", "pr_review")
 #: Step type → the modules that implement it. ``report`` is inline in the engine's dispatch.
 STEP_MODULES = {
-    **{t: (f"steps.{t}",) for t in config.STEP_TYPES if t not in ("report", "pr_review")},
+    **{t: (f"steps.{t}",) for t in config.STEP_TYPES if t not in ("report", "pr_review", "pr_merge")},
+    # pr_merge is split across a facade and internal modules (see test_pr_merge_split.py).
+    "pr_merge": (
+        "steps.pr_merge",
+        "steps.pr_merge_direct",
+        "steps.pr_merge_queue",
+        "steps.pr_merge_update",
+    ),
     # pr_review is split across a facade and internal modules (see test_pr_review_split.py).
     "pr_review": ("steps.pr_review", "steps.pr_review_fix", "steps.pr_review_loop", "steps.pr_review_posting"),
 }
