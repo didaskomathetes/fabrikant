@@ -62,6 +62,20 @@ def test_green_gate_without_issues_is_headline_table_footer_only():
     assert text.rstrip().endswith("Details: http://sonar/dashboard</sub>")
 
 
+def test_cognitive_complexity_row_uses_period_value_and_missing_placeholder():
+    text = _report(
+        measures=[
+            {"metric": "new_cognitive_complexity", "period": {"value": "17"}},
+            {"metric": "new_violations", "value": "0"},
+        ]
+    ).comment(LINK)
+    assert "| New issues | 0 |" in text
+    assert "| Cognitive complexity on new code | 17 |" in text
+
+    missing = _report(measures=[{"metric": "new_violations", "value": "0"}]).comment(LINK)
+    assert f"| Cognitive complexity on new code | {sr.MISSING} |" in missing
+
+
 def test_red_gate_lists_failed_conditions_only():
     conditions = [
         {

@@ -251,7 +251,7 @@ PR="${SONAR_PR:-}"
 AUTO=auto
 REPORT_FILE="${SONAR_REPORT_FILE:-}"
 COMMENT_FILE="${SONAR_COMMENT_FILE:-}"
-REPORT_METRICS="new_coverage,new_duplicated_lines_density,new_violations,new_security_hotspots,coverage"
+REPORT_METRICS="new_coverage,new_duplicated_lines_density,new_violations,new_cognitive_complexity,new_security_hotspots,coverage"
 REPORT_MAX_ISSUES=100
 # Unresolved spec placeholders (`{pr_number}` in a cron run) mean "unset".
 case "$BRANCH" in "{"*) BRANCH="" ;; esac

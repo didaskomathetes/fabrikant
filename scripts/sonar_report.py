@@ -28,6 +28,7 @@ METRIC_ROWS = (
     ("new_violations", "New issues", False),
     ("new_coverage", "Coverage on new code", True),
     ("new_duplicated_lines_density", "Duplication on new code", True),
+    ("new_cognitive_complexity", "Cognitive complexity on new code", False),
     ("new_security_hotspots", "Security hotspots", False),
 )
 
