@@ -281,6 +281,8 @@ def _issue_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
     else:
         head = t("intent.issue_repo", repo=step.get("repo", ""))
     action = step.get("action", "")
+    if action == "create_from_file":
+        return t("intent.issue_from_file", head=head, file=step.get("file", ""))
     if action != "label":
         return t("intent.issue_action", head=head, action=action)
     diff = [f"+{lbl}" for lbl in _intent_list(step.get("labels"))]

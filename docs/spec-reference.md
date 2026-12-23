@@ -140,10 +140,10 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `message` | string | optional | notify: message text (template allowed). |
 | `slack` | string / object | optional | notify: Slack webhook URL (string or {url: ...}). |
 | `webhooks` | list of object | optional | notify: generic webhook targets (Datadog, CloudWatch, ...). |
-| `action` | string | optional | state: get\|set\|add on the state file. issue: create\|edit\|label\|close\|list\|block. (Other step types ignore the field; the per-type enum is enforced below.) |
+| `action` | string | optional | state: get\|set\|add on the state file. issue: create\|create_from_file\|edit\|label\|close\|list\|block. (Other step types ignore the field; the per-type enum is enforced below.) |
 | `key` | string | optional | state: state key (required). |
 | `value` | None | optional | state: value to set/add (any JSON type). |
-| `file` | string | optional | state: state file path (default: project state dir). |
+| `file` | string | optional | state: state file path (default: project state dir). issue (create_from_file): JSON issue file path relative to the step workdir (must not escape it). |
 | `checks` | list of → `step` | optional | verify: check-list of steps that must all pass. |
 | `target` | string | optional | review: review target (default: the worktree diff). |
 | `max_rounds` | → `numeric` | optional | pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039). |
@@ -163,7 +163,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `queue` | `auto` \| `always` \| `never` | optional | pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message. |
 | `delete_branch` | boolean | optional | pr_merge: delete the run's work branch on the host (and its local branch and tracking ref) after a confirmed merge, so a later feed starts from the base (default true; a failed deletion only warns). |
 | `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds (integer >= 0) to wait for the required checks and review blockers on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). Pending or missing required checks, a branch behind its base and host errors (5xx, 401, rate limit) are retried with backoff inside the timeout; when the timeout runs out with a blocker still there the step fails `transient` (a red required check, unresolved review threads on a base requiring conversation resolution, changes requested or a missing/dismissed required review, a conflict, or a push by someone else fail `outcome` at once). A host that reports no such signals keeps the old fallback. |
-| `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
+| `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). create_from_file: parent issue number (default: the triggering issue). |
 | `remove_labels` | list of string | optional | issue: labels to remove. |
 | `inherit_labels` | list of string | optional | issue (create): whitelist of labels inherited from the referenced issue (e.g. priority). |
 | `limit` | → `numeric` | optional | issue: max items for list (integer >= 1, default 100). |

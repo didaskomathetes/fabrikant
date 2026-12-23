@@ -18,9 +18,10 @@ issues, so the step addresses the merge request instead of the issue that happen
 
 Step def:
     type: issue
-    action: create | edit | label | close | list | block
+    action: create | create_from_file | edit | label | close | list | block
     repo: owner/name
-    number: {issue_number}   # required except for create/list
+    number: {issue_number}   # required except for create/list (create_from_file: parent number)
+    file: issues.json        # create_from_file: JSON array relative to the step workdir
     title: ...               # create (required), edit (optional)
     body: ...                # create/edit; edit + append: true appends to the existing body
     labels: [a, b]           # create/label: add (list or "a,b")
@@ -45,25 +46,37 @@ All string fields are {vars}-substituted. `create` sets `issue_number`
 (+ `issue_url`; with `emit` only the number in `emit`) in the variable store and registers the issue
 in `created_issues` as `repo#N` (the tier gate lists it), `list` the `emit` variable, `block` `blockers`
 (actually linked blockers, e.g. "#12, #14").
+
+`create_from_file` files a JSON array of `{title, body, labels, depends_on}` entries as sub-issues of
+the parent `number` (default: the run's `issue_number`), with the parent's milestone and native
+`blocked_by` links. `depends_on` entries are earlier entry indices or existing open issues as `#N`.
+The file is validated completely before anything is created. Limits: at most
+`FILE_MAX_BYTES` bytes, `FILE_MAX_ENTRIES` entries, `FILE_TITLE_MAX_CHARS` title chars and
+`FILE_BODY_MAX_CHARS` body chars. Each body carries a marker naming parent and entry, so a retry
+recognises existing issues, creates only missing ones and completes missing links. Created issues
+are registered in `created_issues`; the parent's `issue_number` is left unchanged.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import urllib.error
 import urllib.parse
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 
-from ..context import _cond_matches, _substitute
+from ..context import _cond_matches, _substitute, step_workdir
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import Provider, get_provider
-from ..hosting.base import HostingRefused
+from ..hosting.base import HostingRefused, Issue
 from ..i18n import t
 from ..runmodel import FailureKind, register_created_issues
 from .pr import normalize_labels
 
-ACTIONS = ("create", "edit", "label", "close", "list", "block")
+ACTIONS = ("create", "create_from_file", "edit", "label", "close", "list", "block")
 _NUMBERLESS = ("create", "list")  # actions without a required `number`
 _STATES = ("open", "closed")
 _CLOSE_REASONS = ("completed", "not_planned", "duplicate")
@@ -76,6 +89,16 @@ LIST_BODY_CHARS = 200  # list: body excerpt per issue
 MAX_BLOCKERS = 5
 _REF_RE = re.compile(r"#?(\d+)")
 PR_NUMBER_REF = "{pr_number}"  # `number:` naming the run's pull request
+# create_from_file limits (enforced before anything is created)
+FILE_MAX_BYTES = 1_000_000
+FILE_MAX_ENTRIES = 100
+FILE_TITLE_MAX_CHARS = 256
+FILE_BODY_MAX_CHARS = 65_536
+_MARKER_LIST_MAX_PAGES = 20  # retry marker lookup: at most 2000 recently updated issues
+_FILE_KEYS = frozenset({"title", "body", "labels", "depends_on"})
+_TITLE_FORBIDDEN_PREFIX = "#"
+_EXISTING_REF_RE = re.compile(r"#(\d+)")
+_MARKER_RE = re.compile(r"<!--\s*fabrikant-issue-file parent=(\d+) entry=(\d+)\s*-->")
 
 
 def _labels(value: object, ctx: Mapping[str, object]) -> list[str]:
@@ -205,6 +228,259 @@ def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -
     if emit == "issue_number" and issue.url:
         ctx["issue_url"] = issue.url
     return {"ok": True, "summary": f"Issue #{issue.number} created {issue.url}".strip()}
+
+
+@dataclass(frozen=True)
+class _Dependency:
+    """One `depends_on` item: an earlier file entry or an existing issue number."""
+
+    index: int | None = None
+    issue_number: int | None = None
+
+
+@dataclass(frozen=True)
+class _FileEntry:
+    """A validated entry of a create_from_file JSON file."""
+
+    index: int
+    title: str
+    body: str
+    labels: list[str]
+    depends_on: list[_Dependency]
+
+
+def _file_error(msg: str) -> ValueError:
+    return ValueError(t("steps.issue.file_invalid", msg=msg))
+
+
+def _read_issue_file(step: dict, ctx: dict) -> str:
+    """Read the relative issue file from the step workdir, enforcing path and size limits."""
+    raw = _text(step, "file", ctx) or ""
+    if not raw.strip():
+        raise _file_error(t("steps.issue.file_missing"))
+    rel = Path(raw)
+    if rel.is_absolute():
+        raise _file_error(t("steps.issue.file_absolute_not_allowed", v1=raw))
+    root = Path(step_workdir(ctx, step)).resolve()
+    path = (root / rel).resolve()
+    if path == root or root not in path.parents:
+        raise _file_error(t("steps.issue.file_leaves_workdir", v1=raw))
+    try:
+        size = path.stat().st_size
+        if size > FILE_MAX_BYTES:
+            raise _file_error(t("steps.issue.file_too_large", v1=size, v2=FILE_MAX_BYTES))
+        data = path.read_bytes()
+    except ValueError:
+        raise
+    except OSError as e:
+        raise _file_error(t("steps.issue.file_unreadable", v1=raw, v2=e.strerror or str(e))) from e
+    if len(data) > FILE_MAX_BYTES:
+        raise _file_error(t("steps.issue.file_too_large", v1=len(data), v2=FILE_MAX_BYTES))
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise _file_error(t("steps.issue.file_not_utf8")) from e
+
+
+def _parse_labels(raw: object, index: int) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
+        raise _file_error(t("steps.issue.file_labels_invalid", index=index))
+    return normalize_labels(raw)
+
+
+def _parse_depends_on(raw: object, index: int) -> list[_Dependency]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise _file_error(t("steps.issue.file_depends_invalid", index=index))
+    out: list[_Dependency] = []
+    seen: set[tuple[str, int]] = set()
+    for item in raw:
+        if type(item) is int:
+            if item < 0 or item >= index:
+                raise _file_error(t("steps.issue.file_depends_bad_index", index=index, dep=item))
+            key = ("entry", item)
+            dep = _Dependency(index=item)
+        elif isinstance(item, str):
+            match = _EXISTING_REF_RE.fullmatch(item)
+            if not match or int(match.group(1)) <= 0:
+                raise _file_error(t("steps.issue.file_depends_bad_ref", index=index, dep=item))
+            issue_number = int(match.group(1))
+            key = ("issue", issue_number)
+            dep = _Dependency(issue_number=issue_number)
+        else:
+            raise _file_error(t("steps.issue.file_depends_bad_ref", index=index, dep=item))
+        if key in seen:
+            raise _file_error(t("steps.issue.file_depends_duplicate", index=index, dep=item))
+        seen.add(key)
+        out.append(dep)
+    return out
+
+
+def _parse_entry(raw: object, index: int) -> _FileEntry:
+    if not isinstance(raw, dict):
+        raise _file_error(t("steps.issue.file_entry_not_object", index=index))
+    unknown = sorted(set(raw) - _FILE_KEYS)
+    if unknown:
+        raise _file_error(t("steps.issue.file_unknown_key", index=index, key=unknown[0]))
+    title = raw.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise _file_error(t("steps.issue.file_title_missing", index=index))
+    title = title.strip()
+    if title.startswith(_TITLE_FORBIDDEN_PREFIX):
+        raise _file_error(t("steps.issue.file_title_hashes", index=index))
+    if len(title) > FILE_TITLE_MAX_CHARS:
+        raise _file_error(t("steps.issue.file_title_too_long", index=index, v1=len(title), v2=FILE_TITLE_MAX_CHARS))
+    body = raw.get("body", "")
+    if body is None:
+        body = ""
+    if not isinstance(body, str):
+        raise _file_error(t("steps.issue.file_body_not_string", index=index))
+    if len(body) > FILE_BODY_MAX_CHARS:
+        raise _file_error(t("steps.issue.file_body_too_long", index=index, v1=len(body), v2=FILE_BODY_MAX_CHARS))
+    return _FileEntry(
+        index=index,
+        title=title,
+        body=body,
+        labels=_parse_labels(raw.get("labels"), index),
+        depends_on=_parse_depends_on(raw.get("depends_on"), index),
+    )
+
+
+def _parse_issue_file(text: str) -> list[_FileEntry]:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise _file_error(t("steps.issue.file_json_invalid", v1=e.msg)) from e
+    if not isinstance(data, list):
+        raise _file_error(t("steps.issue.file_not_array"))
+    if len(data) > FILE_MAX_ENTRIES:
+        raise _file_error(t("steps.issue.file_too_many_entries", v1=len(data), v2=FILE_MAX_ENTRIES))
+    return [_parse_entry(raw, index) for index, raw in enumerate(data)]
+
+
+def _existing_dependency(repo: str, entry_index: int, issue_number: int, provider: Provider) -> Issue:
+    """Validate an existing `#N` dependency (exists, open, not a PR) before any creation."""
+    try:
+        dep = provider.get_issue(repo, issue_number)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            raise _file_error(t("steps.issue.file_depends_missing", index=entry_index, ref=f"#{issue_number}")) from e
+        raise
+    if dep.is_pr:
+        raise _file_error(t("steps.issue.file_depends_pr", index=entry_index, ref=f"#{issue_number}"))
+    if dep.state != "open":
+        raise _file_error(t("steps.issue.file_depends_closed", index=entry_index, ref=f"#{issue_number}"))
+    return dep
+
+
+def _marker(parent: str, entry_index: int) -> str:
+    return f"<!-- fabrikant-issue-file parent={parent} entry={entry_index} -->"
+
+
+def _marked_body(body: str, parent: str, entry_index: int) -> str:
+    marker = _marker(parent, entry_index)
+    return f"{body}\n\n{marker}" if body else marker
+
+
+def _find_existing(repo: str, parent: int, provider: Provider) -> dict[int, Issue]:
+    """Issues already created for this parent from a file, keyed by entry index."""
+    found: dict[int, Issue] = {}
+    for page in range(1, _MARKER_LIST_MAX_PAGES + 1):
+        items = provider.list_issues(repo, state="all", sort="updated", direction="desc", page=page, per_page=_PER_PAGE)
+        for item in items:
+            if item.is_pr:
+                continue
+            for match in _MARKER_RE.finditer(item.body or ""):
+                if int(match.group(1)) == parent:
+                    found.setdefault(int(match.group(2)), item)
+        if len(items) < _PER_PAGE:
+            break
+    return found
+
+
+def _issue_id(provider: Provider, repo: str, issue: Issue) -> int | None:
+    if issue.id is not None:
+        return issue.id
+    return provider.get_issue(repo, issue.number).id
+
+
+def _create_from_file(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> dict:
+    """Create issues from a validated JSON file, idempotently, linked to the parent."""
+    try:
+        entries = _parse_issue_file(_read_issue_file(step, ctx))
+        parent = int(number)
+        parent_milestone = provider.issue_milestone(repo, parent)
+        existing_deps: dict[int, Issue] = {}
+        for entry in entries:
+            for dep in entry.depends_on:
+                if dep.issue_number is not None and dep.issue_number not in existing_deps:
+                    existing_deps[dep.issue_number] = _existing_dependency(
+                        repo, entry.index, dep.issue_number, provider
+                    )
+    except ValueError as e:
+        return _fail(str(e), Failure(FailureKind.OUTCOME))
+
+    existing = _find_existing(repo, parent, provider)
+    created: dict[int, Issue] = {}
+    created_count = 0
+    linked_count = 0
+    for entry in entries:
+        existing_issue = existing.get(entry.index)
+        if existing_issue is None:
+            issue = provider.create_issue(
+                repo,
+                entry.title,
+                _marked_body(entry.body, number, entry.index),
+                entry.labels or None,
+                milestone=parent_milestone,
+            )
+            is_new = True
+            created_count += 1
+        else:
+            issue = existing_issue
+            is_new = False
+            if parent_milestone is not None and issue.milestone != parent_milestone:
+                provider.set_issue_milestone(repo, issue.number, parent_milestone)
+        created[entry.index] = issue
+        register_created_issues(ctx, [f"{repo}#{issue.number}"])
+        issue_id = _issue_id(provider, repo, issue)
+        if issue_id is None:
+            return _fail(t("steps.issue.file_issue_without_id", number=issue.number), Failure(FailureKind.OUTCOME))
+        try:
+            provider.add_sub_issue(repo, parent, sub_issue_id=issue_id)
+        except urllib.error.HTTPError as e:
+            # A retry may find the sub-issue link already present.
+            if is_new or e.code not in (409, 422):
+                raise
+        if is_new:
+            current_deps: set[int] = set()
+        else:
+            current_deps = {b.number for b in provider.issue_dependencies(repo, issue.number)}
+        for dep in entry.depends_on:
+            if dep.index is not None:
+                target = created[dep.index]
+            else:
+                assert dep.issue_number is not None
+                target = existing_deps[dep.issue_number]
+            if target.number in current_deps:
+                continue
+            target_id = _issue_id(provider, repo, target)
+            if target_id is None:
+                return _fail(t("steps.issue.file_issue_without_id", number=target.number), Failure(FailureKind.OUTCOME))
+            provider.add_issue_dependency(repo, issue.number, blocker_id=target_id)
+            current_deps.add(target.number)
+            linked_count += 1
+    summary = t(
+        "steps.issue.file_created",
+        v1=created_count,
+        v2=len(entries),
+        v3=len(existing) if existing else 0,
+        v4=linked_count,
+    )
+    return {"ok": True, "summary": summary}
 
 
 def _edit(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> dict:
@@ -371,4 +647,12 @@ def _block(ctx: dict, step: dict, repo: str, number: str, provider: Provider) ->
     return {"ok": True, "summary": summary}
 
 
-_HANDLERS = {"create": _create, "edit": _edit, "label": _label, "close": _close, "list": _list, "block": _block}
+_HANDLERS = {
+    "create": _create,
+    "create_from_file": _create_from_file,
+    "edit": _edit,
+    "label": _label,
+    "close": _close,
+    "list": _list,
+    "block": _block,
+}
