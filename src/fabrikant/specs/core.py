@@ -831,29 +831,36 @@ def _validate_step_state(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+def _validate_verify_check(chk: object, where: str, spec: dict) -> list[str]:
+    """Errors of one ``verify`` check: a known type, the common step keys and the nested rules of its type."""
+    t = chk.get("type") if isinstance(chk, dict) else None
+    errs = []
+    if t not in step_registry.known_types():
+        errs.append(_t("specs.needs_type_in_is", cwhere=where, v2=list(step_registry.known_types()), t=t))
+    if not isinstance(chk, dict):
+        return errs
+    # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
+    if extra_context.KEY in chk:
+        errs += extra_context.validate(chk[extra_context.KEY], where, t)
+    errs += _validate_step_common(chk, where)
+    if t == "pr_review":  # nested pr_review needs repo or project github too
+        errs += _validate_step_pr_review(chk, where, spec)
+    elif t == "verify":  # nested verify: validate its checks recursively
+        errs += _validate_step_verify(chk, where, spec)
+    elif t == ci_run.STEP_TYPE:  # a check has no approval gate of its own
+        errs.append(_t("steps.ci_run.not_in_verify", where=where))
+    elif t == "git":  # nested git: same rules as a top-level git step (detach)
+        errs += _validate_step_git(chk, where, spec)
+    return errs
+
+
 def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
     checks = st.get("checks")
     if not isinstance(checks, list):
         return [_t("specs.verify_needs_checks_as_a", where=where)]
     errs = []
     for j, chk in enumerate(checks):
-        cwhere = f"{where}: verify-Check {j}"
-        t = chk.get("type") if isinstance(chk, dict) else None
-        if t not in step_registry.known_types():
-            errs.append(_t("specs.needs_type_in_is", cwhere=cwhere, v2=list(step_registry.known_types()), t=t))
-        # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
-        if isinstance(chk, dict) and extra_context.KEY in chk:
-            errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
-        if isinstance(chk, dict):
-            errs += _validate_step_common(chk, cwhere)
-            if t == "pr_review":  # nested pr_review needs repo or project github too
-                errs += _validate_step_pr_review(chk, cwhere, spec)
-            elif t == "verify":  # nested verify: validate its checks recursively
-                errs += _validate_step_verify(chk, cwhere, spec)
-            elif t == ci_run.STEP_TYPE:  # a check has no approval gate of its own
-                errs.append(_t("steps.ci_run.not_in_verify", where=cwhere))
-            elif t == "git":  # nested git: same rules as a top-level git step (detach)
-                errs += _validate_step_git(chk, cwhere, spec)
+        errs += _validate_verify_check(chk, f"{where}: verify-Check {j}", spec)
     return errs
 
 

@@ -449,11 +449,10 @@
           "description": "shell: files this step produces for later steps of the same run, stored after a successful step via the run-artifacts port with the worktree tree hash. Each entry is `{kind, path}`; kind is a free name (e.g. coverage) and path is relative to the step workdir. Never put secrets in artifacts; the port's size cap applies."
         },
         "inputs": {
-          "x-types": ["shell", "ci_run"],
-          "type": ["array", "object"],
+          "x-types": ["shell"],
+          "type": "array",
           "items": { "$ref": "#/$defs/step_artifact" },
-          "additionalProperties": { "type": ["string", "number", "boolean"] },
-          "description": "shell (a list): artifacts this step needs from an earlier step, placed into the step workdir before it runs only when the stored artifact's worktree tree hash matches the current tree; otherwise the file is absent (never stale data) and the run log says why. ci_run (a mapping): inputs of the CI run; templates allowed. An empty value is left out, an unknown variable fails the step (see `optional_inputs`)."
+          "description": "shell: artifacts this step needs from an earlier step, placed into the step workdir before it runs only when the stored artifact's worktree tree hash matches the current tree; otherwise the file is absent (never stale data) and the run log says why."
         },
         "helpers": {
           "x-types": ["shell"],
@@ -709,7 +708,8 @@
         },
         "workflow": { "x-types": ["ci_run"], "type": "string", "description": "ci_run: the workflow to start (literal, no variables). The code host decides whether it is required and which names are valid. GitHub: required, a workflow file name, e.g. eval.yml." },
         "ref": { "x-types": ["ci_run"], "type": "string", "description": "ci_run: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch." },
-        "optional_inputs": { "x-types": ["ci_run"], "type": "array", "items": { "type": "string" }, "description": "ci_run: names of `inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes." },
+        "ci_inputs": { "x-types": ["ci_run"], "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] }, "description": "ci_run: inputs of the CI run; templates allowed. An empty value is left out, an unknown variable fails the step (see `optional_inputs`)." },
+        "optional_inputs": { "x-types": ["ci_run"], "type": "array", "items": { "type": "string" }, "description": "ci_run: names of `ci_inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes." },
         "fallback": { "x-types": ["alert_route"], "type": "string", "description": "alert_route: target loop for unknown categories." },
         "item": { "x-types": ["escalation"], "type": "string", "description": "escalation: the item to escalate (issue/PR reference, template allowed)." },
         "label": { "x-types": ["escalation"], "type": "string", "description": "escalation: label to apply (default: needs human, ADR 0059)." },
@@ -718,7 +718,7 @@
       "allOf": [
         {
           "if": { "properties": { "type": { "const": "shell" } } },
-          "then": { "required": ["cmd"], "properties": { "inputs": { "type": "array" } } }
+          "then": { "required": ["cmd"] }
         },
         {
           "if": { "properties": { "type": { "const": "http" } } },
@@ -763,7 +763,7 @@
         },
         {
           "if": { "properties": { "type": { "const": "ci_run" } } },
-          "then": { "required": ["ref"], "properties": { "inputs": { "type": "object" } } }
+          "then": { "required": ["ref"] }
         },
         {
           "if": { "properties": { "type": { "const": "pr_merge" } } },

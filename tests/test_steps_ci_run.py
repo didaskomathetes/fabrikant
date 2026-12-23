@@ -23,7 +23,7 @@ STEP = {
     "approval": True,
     "workflow": "eval.yml",
     "ref": "main",
-    "inputs": {"branch": "{pr_head_ref}", "datasets": "{datasets}"},
+    "ci_inputs": {"branch": "{pr_head_ref}", "datasets": "{datasets}"},
 }
 URL = "https://github.com/acme/app/actions/runs/9"
 
@@ -89,6 +89,18 @@ def test_starts_the_workflow_and_waits_for_success(run_step):
 
 
 @pytest.mark.parametrize(
+    ("value", "sent"),
+    [(True, "true"), (False, "false"), (3, "3"), (0, "0"), (0.5, "0.5"), ("True", "True"), ("007", "007")],
+)
+def test_booleans_and_numbers_are_sent_as_json_text(run_step, value, sent):
+    host = FakeHost(done("success"))
+
+    run_step(host, {**STEP, "ci_inputs": {"value": value}})
+
+    assert host.dispatched[0][-1] == {"value": sent}
+
+
+@pytest.mark.parametrize(
     ("run", "kind", "conclusion", "shown"),
     [
         (done("failure"), "outcome", "failure", "failure"),
@@ -145,8 +157,8 @@ def test_a_canceled_run_dispatches_nothing(run_step, monkeypatch):
 @pytest.mark.parametrize(
     ("step", "match"),
     [
-        ({**STEP, "inputs": {"pr": "{pr_number}"}}, "pr_number"),
-        ({**STEP, "inputs": ["x"]}, "mapping"),
+        ({**STEP, "ci_inputs": {"pr": "{pr_number}"}}, "pr_number"),
+        ({**STEP, "ci_inputs": ["x"]}, "mapping"),
         ({**STEP, "approval": False}, "approval"),
     ],
 )
@@ -251,14 +263,14 @@ def test_a_correct_step_is_valid_but_not_inside_verify():
         (STEP, True),
         ({k: v for k, v in STEP.items() if k != "workflow"}, True),  # the host's rule, not the schema's
         ({k: v for k, v in STEP.items() if k != "ref"}, False),
-        ({**STEP, "inputs": [{"kind": "coverage", "path": "coverage.xml"}]}, False),
+        ({**STEP, "ci_inputs": [{"kind": "coverage", "path": "coverage.xml"}]}, False),
         ({"type": "shell", "cmd": "true", "inputs": [{"kind": "coverage", "path": "coverage.xml"}]}, True),
         ({"type": "shell", "cmd": "true", "inputs": {"branch": "main"}}, False),
     ],
 )
 @pytest.mark.parametrize("nested", [False, True])
-def test_the_schema_ties_the_shape_of_inputs_to_the_step_type(step, valid, nested):
-    """``inputs`` is a list of artifacts for ``shell`` and a mapping for ``ci_run``."""
+def test_the_schema_checks_the_step_keys(step, valid, nested):
+    """``ci_inputs`` is a mapping; ``inputs`` stays the ``shell`` step's list of artifacts."""
     steps = [{"type": "verify", "checks": [step]}] if nested else [step]
 
     errors = validate_spec({"project": "p", "workdir": ".", "loops": {"l": {"steps": steps}}})
@@ -269,12 +281,12 @@ def test_the_schema_ties_the_shape_of_inputs_to_the_step_type(step, valid, neste
 def test_the_approval_card_shows_the_filled_in_inputs():
     text = registry.intent_for({**STEP, "repo": "acme/app"}, {"pr_head_ref": "feat/x", "datasets": "a,b"})
 
-    assert text == "Start CI run eval.yml on main — acme/app (inputs: branch=feat/x, datasets=a,b)"
-    assert "inputs: -" in registry.intent_for({**STEP, "inputs": {}}, {})
+    assert text == 'Start CI run eval.yml on main — acme/app (inputs: branch="feat/x", datasets="a,b")'
+    assert "inputs: -" in registry.intent_for({**STEP, "ci_inputs": {}}, {})
 
 
 def test_an_optional_input_without_its_variable_is_left_out_of_the_card_and_the_dispatch(run_step):
-    step = {**STEP, "inputs": {"branch": "{pr_head_ref}", "only": "{chosen}"}, "optional_inputs": ["only"]}
+    step = {**STEP, "ci_inputs": {"branch": "{pr_head_ref}", "only": "{chosen}"}, "optional_inputs": ["only"]}
     unset, chosen = FakeHost(done("success")), FakeHost(done("success"))
 
     run_step(unset, step)
@@ -282,9 +294,41 @@ def test_an_optional_input_without_its_variable_is_left_out_of_the_card_and_the_
 
     assert unset.dispatched[0][-1] == {"branch": "feat/x"}
     assert chosen.dispatched[0][-1] == {"branch": "feat/x", "only": "a"}
-    assert "(inputs: branch=feat/x)" in registry.intent_for(step, {"pr_head_ref": "feat/x"})
+    assert '(inputs: branch="feat/x")' in registry.intent_for(step, {"pr_head_ref": "feat/x"})
     # A value that looks like a placeholder is still shown: only an unset variable hides an input.
-    assert "only={odd}" in registry.intent_for(step, {"pr_head_ref": "feat/x", "chosen": "{odd}"})
+    assert 'only="{odd}"' in registry.intent_for(step, {"pr_head_ref": "feat/x", "chosen": "{odd}"})
+
+
+def _card_inputs(step, ctx):
+    """The inputs the approval card lists, read back from its text."""
+    listed = registry.intent_for(step, ctx).partition("(inputs: ")[2].removesuffix(")")
+    values, decoder = {}, json.JSONDecoder()
+    while listed not in ("", "-"):
+        name, _, rest = listed.partition("=")
+        values[name], end = decoder.raw_decode(rest)
+        listed = rest[end:].removeprefix(", ")
+    return values
+
+
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        {"pr_head_ref": "feat/x", "datasets": ""},
+        {"pr_head_ref": "  feat/x\n", "datasets": " \t"},
+        {"pr_head_ref": "", "datasets": ""},
+        {"pr_head_ref": 'x", datasets="all', "datasets": "a, only=b"},
+        {"pr_head_ref": "{datasets}", "datasets": "{run_id}"},
+        {"pr_head_ref": "a\nb\u202ec", "datasets": "ä"},
+    ],
+)
+def test_the_approval_card_lists_exactly_the_inputs_that_are_sent(run_step, ctx):
+    host = FakeHost(done("success"))
+    step = {**STEP, "ci_inputs": {**STEP["ci_inputs"], "flag": True}}
+
+    _, used = run_step(host, step, **ctx)
+
+    assert _card_inputs(step, used) == host.dispatched[0][-1]
+    assert "\u202e" not in registry.intent_for(step, used)  # a character that reorders the line is shown escaped
 
 
 @pytest.fixture

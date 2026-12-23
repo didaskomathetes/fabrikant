@@ -6,7 +6,7 @@ or a sandbox. The step always waits for a human first: spec validation requires 
 step inside ``verify``, whose checks have no gate of their own; the handler checks it again.
 
 ``workflow`` and ``ref`` are literals, so run variables (which may hold agent or issue text) reach the CI run only
-as ``inputs``, which the approval card shows. Whether ``workflow`` is required and what names one is the code host's
+as ``ci_inputs``, which the approval card shows. Whether ``workflow`` is required and what names one is the code host's
 rule (:meth:`~fabrikant.hosting.CiRunner.workflow_error`), checked at spec load.
 
 Later steps read ``{ci_run_url}`` and ``{ci_conclusion}`` (a :class:`~fabrikant.hosting.CiConclusion` value, the
@@ -14,6 +14,7 @@ same on every host, or ``timed_out_waiting`` when the wait ended first), also wi
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Mapping
@@ -27,6 +28,7 @@ from ..hosting.select import HOSTING_KEY
 from ..i18n import t
 
 IDENTITY_KEY = "ci_identity"
+INPUTS_KEY = "ci_inputs"
 STEP_TYPE = "ci_run"
 DEFAULT_TIMEOUT_S = 3600
 POLL_INTERVAL_S = 30
@@ -89,27 +91,38 @@ def workflow_label(step: Mapping[str, object]) -> str:
     return str(step.get("workflow") or "-")
 
 
-def input_templates(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
-    """The inputs this run sends, not filled in yet: without each ``optional_inputs`` one whose variable is unset.
+def _input_text(value: object) -> str:
+    """An input value as the text a CI run gets: a string as it is, a boolean or number as JSON (``true``, ``0.5``).
 
-    Also the source of the approval card, so the card and the started run agree on what is left out."""
-    raw = step.get("inputs") or {}
+    ``str`` would send Python's ``True``, which a boolean workflow input does not accept."""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _input_templates(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
+    """The inputs of this run, not filled in yet: without each ``optional_inputs`` one whose variable is unset."""
+    raw = step.get(INPUTS_KEY) or {}
     if not isinstance(raw, Mapping):
         raise ConfigError(t("steps.ci_run.inputs_mapping"))
     optional = step.get("optional_inputs")
     names = optional if isinstance(optional, list) else []
-    return {str(k): str(v) for k, v in raw.items() if k not in names or not missing_vars(str(v), ctx)}
+    templates = {str(k): _input_text(v) for k, v in raw.items()}
+    return {k: v for k, v in templates.items() if k not in names or not missing_vars(v, ctx)}
 
 
-def _inputs(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
-    """The inputs with run variables filled in; an empty value is left out, an unknown variable refused."""
-    values = {}
-    for name, template in input_templates(step, ctx).items():
+def filled_inputs(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
+    """The inputs with run variables filled in, without the empty ones; an unknown variable stays as written.
+
+    The approval card and the started run both use this, so a human approves exactly what is sent."""
+    filled = {name: _substitute(template, ctx).strip() for name, template in _input_templates(step, ctx).items()}
+    return {name: value for name, value in filled.items() if value}
+
+
+def _inputs_to_send(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
+    """:func:`filled_inputs`, but an unknown variable is refused."""
+    for name, template in _input_templates(step, ctx).items():
         if missing := missing_vars(template, ctx):
             raise ConfigError(t("steps.ci_run.unknown_vars", name=name, names=", ".join(missing)))
-        if value := _substitute(template, ctx).strip():
-            values[name] = value
-    return values
+    return filled_inputs(step, ctx)
 
 
 def _result(ctx: dict, run: CiRun) -> dict:
@@ -134,7 +147,7 @@ def _step_ci_run(ctx: dict, step: dict, emit) -> dict:
         raise ConfigError(t("steps.ci_run.host_unsupported"))
     repo, identity = _repo(step, spec), str(spec[IDENTITY_KEY])
     timeout = int(step.get("timeout", DEFAULT_TIMEOUT_S))
-    inputs = _inputs(step, ctx)
+    inputs = _inputs_to_send(step, ctx)
     run_ref = {"project": ctx.get("project"), "run_id": ctx.get("run_id")}
     cancellation.wait(0, **run_ref)  # a cancel recorded before the side effect wins
     try:

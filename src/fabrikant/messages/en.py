@@ -1168,7 +1168,7 @@ MESSAGES: dict[str, str] = {
     "steps.ci_run.needs_identity": "{where}: ci_run needs the project key `{key}`",
     "steps.ci_run.identity_is_pusher": "{where}: {key} must not be the push_identity: one app must not both change and run CI definitions",
     "steps.ci_run.not_in_verify": "{where}: ci_run cannot be a verify check (a check has no approval gate)",
-    "steps.ci_run.inputs_mapping": "ci_run: inputs must be a mapping",
+    "steps.ci_run.inputs_mapping": "ci_run: ci_inputs must be a mapping",
     "steps.ci_run.unknown_vars": "ci_run: input {name!r} uses unknown variables: {names}",
     "steps.ci_run.host_unsupported": "ci_run: the code host cannot start CI runs as a separate identity",
     "steps.ci_run.not_started": "CI run not started, or its id is unknown: {error}",
