@@ -174,7 +174,14 @@ from .sessionlog import SessionLog
 from .spec_env import missing_env_message, missing_env_references, run_env_names
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
-from .steprecords import EXTRA_RECORDS_KEY, ExtraRecord, append_extra, effective_status
+from .steprecords import (
+    EXTRA_RECORDS_KEY,
+    RUNNING_STEP_CTX,
+    ExtraRecord,
+    RunningStep,
+    append_extra,
+    effective_status,
+)
 from .steps import (
     _notify,
     _step_agent,
@@ -469,12 +476,20 @@ def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None
 
 
 def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
-    """Dispatch a step with its stored extra record names visible (for numbering after a resume)."""
+    """Dispatch a step with its stored extra record names visible (for numbering after a resume) and with
+    :class:`RunningStep`, for a step whose output must be stored while it runs."""
+
+    def save_output(output: str) -> None:
+        step_record["output"] = output
+        STORE.update_fields(rn.project, rn.run_id, {"steps": rn.record["steps"]})
+
     rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
+    rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
     try:
         return _dispatch_step(rn.ctx, eff, rn.emit)
     finally:
         rn.ctx.pop(_EXISTING_EXTRAS_CTX, None)
+        rn.ctx.pop(RUNNING_STEP_CTX, None)
 
 
 def _step_event_result(res: dict, stored_base: dict | None, dur: float) -> tuple[dict, float]:

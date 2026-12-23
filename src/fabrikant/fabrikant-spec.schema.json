@@ -97,7 +97,7 @@
     },
     "ci_identity": {
       "type": "string",
-      "description": "Code-host identity that starts CI runs for `ci_run` steps. On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID with only `Actions: write`; it must not be the `push_identity`. Its token is minted per call and never given to agents or steps."
+      "description": "Code-host identity that starts CI runs for `ci_run` steps. On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID with only the permissions `Actions: read and write` and `Metadata: read`; it must not be the `push_identity`. Its token is minted per call (`actions: write` to start, `actions: read` for each poll) and never given to agents or steps. The token is not limited to one workflow: fabrikant's code starts only the step's `workflow`, and the app's installation limits the repositories."
     },
     "push_identity": {
       "type": "string",
@@ -763,7 +763,7 @@
         },
         {
           "if": { "properties": { "type": { "const": "ci_run" } } },
-          "then": { "required": ["ref"] }
+          "then": { "required": ["ref", "approval"], "properties": { "approval": { "const": true } } }
         },
         {
           "if": { "properties": { "type": { "const": "pr_merge" } } },

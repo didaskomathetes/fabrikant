@@ -10,7 +10,10 @@ as ``ci_inputs``, which the approval card shows. Whether ``workflow`` is require
 rule (:meth:`~fabrikant.hosting.CiRunner.workflow_error`), checked at spec load.
 
 Later steps read ``{ci_run_url}`` and ``{ci_conclusion}`` (a :class:`~fabrikant.hosting.CiConclusion` value, the
-same on every host, or ``timed_out_waiting`` when the wait ended first), also with ``gate: false``."""
+same on every host, or ``timed_out_waiting`` when the wait ended first), also with ``gate: false``.
+
+A step starts at most one CI run, over all attempts of its run: it stores a :class:`StartNote` before and after the
+start, and a retry (``retry_of``) or resume that finds one waits for that run."""
 
 from __future__ import annotations
 
@@ -18,14 +21,26 @@ import json
 import re
 import time
 from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 
 from .. import cancellation, pushpolicy
 from ..context import _substitute, missing_vars
 from ..failures import ConfigError, FailureKind, failed
 from ..gitauth import project_remote
-from ..hosting import CiConclusion, CiRun, CiRunner, HostingError, ci_runner_host, current_spec, repo_host
+from ..hosting import (
+    CiConclusion,
+    CiRun,
+    CiRunner,
+    HostingConfigError,
+    HostingError,
+    ci_runner_host,
+    current_spec,
+    repo_host,
+)
 from ..hosting.select import HOSTING_KEY
 from ..i18n import t
+from ..runs import get_run, linked_runs
+from ..steprecords import RUNNING_STEP_CTX, RunningStep
 
 IDENTITY_KEY = "ci_identity"
 INPUTS_KEY = "ci_inputs"
@@ -44,28 +59,42 @@ def _repo(step: Mapping[str, object], spec: Mapping[str, object]) -> str:
     return str(step.get("repo") or spec.get("github") or "")
 
 
-def _host(step: Mapping[str, object], spec: Mapping[str, object]) -> CiRunner | None:
+def _host(step: Mapping[str, object], spec: Mapping[str, object]) -> CiRunner:
     """The code host that runs the step's CI. Without ``hosting:`` the repository picks it when it is a URL, else
-    the project's origin does: a bare ``owner/name`` names no host."""
+    the project's origin does: a bare ``owner/name`` names no host. :class:`HostingConfigError` if the host lacks the
+    capability: spec validation refuses the step then, before a human approves a run that cannot start."""
     repo = _repo(step, spec)
     remote = repo if spec.get(HOSTING_KEY) or repo_host(repo) else project_remote(spec)
-    return ci_runner_host(dict(spec), remote)
+    if (host := ci_runner_host(dict(spec), remote)) is None:
+        raise HostingConfigError(t("steps.ci_run.host_unsupported"))
+    return host
 
 
 def _workflow_error(step: Mapping[str, object], spec: Mapping[str, object]) -> str | None:
-    """What is wrong with ``workflow``: it is a literal on every host, the rest is the host's rule."""
+    """What is wrong with ``workflow`` or its host: a literal on every host, the rest is the host's rule."""
     workflow = step.get("workflow")
     if workflow is not None and not (isinstance(workflow, str) and workflow.strip() and not missing_vars(workflow, {})):
         return t("steps.ci_run.workflow_literal")
     try:
-        host = _host(step, spec)
+        return _host(step, spec).workflow_error(workflow)
     except HostingError as e:
         return str(e)
-    return host.workflow_error(workflow) if host else None  # a host without the capability is refused by the step
+
+
+def validate_identity(spec: Mapping[str, object]) -> list[str]:
+    """Spec errors of the project key ``ci_identity``, checked with or without a ``ci_run`` step."""
+    identity = spec.get(IDENTITY_KEY)
+    if identity is None:
+        return []
+    if error := pushpolicy.identity_name_error(identity, key=IDENTITY_KEY):
+        return [error]
+    if identity == spec.get(pushpolicy.PUSH_IDENTITY_KEY):
+        return [t("steps.ci_run.identity_is_pusher", key=IDENTITY_KEY)]
+    return []
 
 
 def validate_step(step: Mapping[str, object], spec: Mapping[str, object], where: str) -> list[str]:
-    """Spec errors of a ``ci_run`` step."""
+    """Spec errors of a ``ci_run`` step. Those of the identity itself: :func:`validate_identity`."""
     errs = []
     if step.get("approval") is not True:
         errs.append(t("steps.ci_run.needs_approval", where=where))
@@ -76,13 +105,8 @@ def validate_step(step: Mapping[str, object], spec: Mapping[str, object], where:
         errs.append(t("steps.ci_run.ref_literal", where=where))
     if not _repo(step, spec):
         errs.append(t("steps.ci_run.needs_repo", where=where))
-    identity = spec.get(IDENTITY_KEY)
-    if identity is None:
+    if spec.get(IDENTITY_KEY) is None:
         errs.append(t("steps.ci_run.needs_identity", where=where, key=IDENTITY_KEY))
-    elif error := pushpolicy.identity_name_error(identity, key=IDENTITY_KEY):
-        errs.append(f"{where}: {error}")
-    elif identity == spec.get(pushpolicy.PUSH_IDENTITY_KEY):
-        errs.append(t("steps.ci_run.identity_is_pusher", where=where, key=IDENTITY_KEY))
     return errs
 
 
@@ -100,8 +124,10 @@ def _input_text(value: object) -> str:
 
 def _input_templates(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
     """The inputs of this run, not filled in yet: without each ``optional_inputs`` one whose variable is unset."""
-    raw = step.get(INPUTS_KEY) or {}
-    if not isinstance(raw, Mapping):
+    raw = step.get(INPUTS_KEY)
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):  # also an empty list, which is no "no inputs"
         raise ConfigError(t("steps.ci_run.inputs_mapping"))
     optional = step.get("optional_inputs")
     names = optional if isinstance(optional, list) else []
@@ -125,6 +151,45 @@ def _inputs_to_send(step: Mapping[str, object], ctx: Mapping[str, object]) -> di
     return filled_inputs(step, ctx)
 
 
+@dataclass(frozen=True)
+class StartNote:
+    """What the step durably records about its start, as its output: before the start without a run, then with it.
+
+    A retry or resume that finds the note waits for its run, or refuses when the start's outcome is unknown."""
+
+    repo: str
+    workflow: str
+    ref: str
+    run_id: str = ""
+    url: str = ""
+
+    def to_output(self) -> str:
+        return json.dumps({STEP_TYPE: asdict(self)})
+
+    @classmethod
+    def from_output(cls, output: str) -> StartNote | None:
+        """The note in a step's output; ``None`` if it holds none."""
+        try:
+            return cls(**json.loads(output)[STEP_TYPE])
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def same_start(self, other: StartNote) -> bool:
+        """Whether both start the same workflow. Inputs do not count: they may name the attempt (``{run_id}``)."""
+        return (self.repo, self.workflow, self.ref) == (other.repo, other.workflow, other.ref)
+
+
+def _earlier_start(ctx: Mapping[str, object], step: RunningStep, wanted: StartNote) -> StartNote | None:
+    """The start this step already made, in this run or in the nearest run it retries."""
+    project, run_id = str(ctx["project"]), str(ctx["run_id"])
+    own = get_run(run_id, project)
+    for record in ([own] if own else []) + linked_runs(run_id, project, "retry_of"):
+        note = StartNote.from_output(step.output_in(record))
+        if note and note.same_start(wanted):
+            return note
+    return None
+
+
 def _result(ctx: dict, run: CiRun) -> dict:
     """Step result of a completed run. Only ``failure`` is the CI run's own verdict (``outcome``).
 
@@ -137,33 +202,52 @@ def _result(ctx: dict, run: CiRun) -> dict:
     return failed(summary, FailureKind.OUTCOME if conclusion is CiConclusion.FAILURE else FailureKind.ENVIRONMENT)
 
 
-def _step_ci_run(ctx: dict, step: dict, emit) -> dict:
-    """Start the CI run, then poll it until it completes or ``timeout`` seconds passed."""
-    spec = current_spec()
-    if errors := validate_step(step, spec, STEP_TYPE):
-        raise ConfigError("; ".join(errors))
-    host = _host(step, spec)
-    if host is None:
-        raise ConfigError(t("steps.ci_run.host_unsupported"))
-    repo, identity = _repo(step, spec), str(spec[IDENTITY_KEY])
-    timeout = int(step.get("timeout", DEFAULT_TIMEOUT_S))
-    inputs = _inputs_to_send(step, ctx)
-    run_ref = {"project": ctx.get("project"), "run_id": ctx.get("run_id")}
-    cancellation.wait(0, **run_ref)  # a cancel recorded before the side effect wins
-    try:
-        run = host.start_ci_run(repo, identity, step.get("workflow"), step["ref"], inputs)
-    except (HostingError, OSError) as e:
-        # Never retried automatically: the host may have started the run before the connection broke.
-        return failed(t("steps.ci_run.not_started", error=e), FailureKind.ENVIRONMENT)
-    ctx[RUN_URL_VAR], ctx[CONCLUSION_VAR] = run.url, STILL_RUNNING
-    emit(t("steps.ci_run.started", workflow=workflow_label(step), url=run.url))
+def _wait(ctx: dict, step: Mapping[str, object], host: CiRunner, note: StartNote, emit) -> dict:
+    """Poll the run of ``note`` until it completes or ``timeout`` seconds passed."""
+    ctx[RUN_URL_VAR], ctx[CONCLUSION_VAR] = note.url, STILL_RUNNING
+    identity = str(current_spec()[IDENTITY_KEY])
+    timeout = int(str(step.get("timeout", DEFAULT_TIMEOUT_S)))
     deadline = time.monotonic() + timeout
+    run = CiRun(note.run_id, note.url)
     while not run.completed:
         if time.monotonic() >= deadline:
             return failed(t("steps.ci_run.timeout", timeout=timeout, url=run.url), FailureKind.ENVIRONMENT)
-        cancellation.wait(POLL_INTERVAL_S, **run_ref, deadline=deadline)
+        cancellation.wait(POLL_INTERVAL_S, project=ctx["project"], run_id=ctx["run_id"], deadline=deadline)
         try:
-            run = host.ci_run(repo, identity, run.id)
+            run = host.ci_run(note.repo, identity, note.run_id)
         except (HostingError, OSError) as e:
             emit(t("steps.ci_run.poll_failed", error=e))
     return _result(ctx, run)
+
+
+def _step_ci_run(ctx: dict, step: dict, emit) -> dict:
+    """Start the CI run, or find the one an interrupted attempt started, and wait for it."""
+    spec = current_spec()
+    if errors := validate_step(step, spec, STEP_TYPE) + validate_identity(spec):
+        raise ConfigError("; ".join(errors))
+    host, running = _host(step, spec), ctx[RUNNING_STEP_CTX]
+    note = StartNote(_repo(step, spec), str(step.get("workflow") or ""), step["ref"])
+    if earlier := _earlier_start(ctx, running, note):
+        running.save_output(earlier.to_output())  # the next attempt finds it here too
+        if not earlier.run_id:
+            return _kept(failed(t("steps.ci_run.start_unknown"), FailureKind.ENVIRONMENT), earlier)
+        emit(t("steps.ci_run.resumed", workflow=workflow_label(step), url=earlier.url))
+        return _kept(_wait(ctx, step, host, earlier, emit), earlier)
+    inputs = _inputs_to_send(step, ctx)
+    cancellation.wait(0, project=ctx["project"], run_id=ctx["run_id"])  # a cancel before the side effect wins
+    # Stored before the start: a process that dies in between leaves a trace, so no attempt starts a second run.
+    running.save_output(note.to_output())
+    try:
+        run = host.start_ci_run(note.repo, str(spec[IDENTITY_KEY]), step.get("workflow"), note.ref, inputs)
+    except (HostingError, OSError) as e:
+        # Never tried again: the host may have started the run before the connection broke.
+        return _kept(failed(t("steps.ci_run.not_started", error=e), FailureKind.ENVIRONMENT), note)
+    note = replace(note, run_id=run.id, url=run.url)
+    running.save_output(note.to_output())
+    emit(t("steps.ci_run.started", workflow=workflow_label(step), url=run.url))
+    return _kept(_wait(ctx, step, host, note, emit), note)
+
+
+def _kept(result: dict, note: StartNote) -> dict:
+    """``result`` with ``note`` as its output, which the engine would otherwise clear on a failure."""
+    return {**result, "output": note.to_output()}

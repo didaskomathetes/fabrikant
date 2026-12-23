@@ -55,7 +55,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
-| `ci_run` | `ref` | `timeout`, `repo`, `workflow`, `ci_inputs`, `optional_inputs` |
+| `ci_run` | `ref`, `approval` | `timeout`, `repo`, `workflow`, `ci_inputs`, `optional_inputs` |
 
 <!-- [[[end]]] -->
 
@@ -138,7 +138,7 @@ Starts a CI run and waits for its result. On GitHub, the first supported host, `
 workflow that declares `on: workflow_dispatch`:
 
 ```yaml
-ci_identity: ci_starter                  # project key: a GitHub App with only "Actions: write"
+ci_identity: ci_starter                  # project key: a GitHub App, see "Setup" below
 loops:
   eval:
     steps:
@@ -169,7 +169,10 @@ loops:
   | `other` | any other end, e.g. GitHub's `timed_out`, `skipped` or `action_required` | fails as `environment` |
   | `timed_out_waiting` | still running after `timeout` | fails as `environment` |
 
-- Cancelling the fabrikant run stops the wait, not the CI run. A CI run is never started again automatically.
+- Cancelling the fabrikant run stops the wait, not the CI run.
+- The step starts at most one CI run, over all retries and resumes of the fabrikant run: it records the CI run's id
+  before it waits, and a retry or resume waits for that run, also when it has already finished. If it is unknown whether
+  the start worked, a retry fails and starts nothing. To start another CI run, start a new fabrikant run.
 - It cannot be a `verify` check, and `ci_identity` must differ from `push_identity`. Setup:
   [configuration](configuration.md). GitLab is not supported.
 

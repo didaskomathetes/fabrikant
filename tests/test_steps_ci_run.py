@@ -6,15 +6,18 @@ import json
 import subprocess
 
 import pytest
-from helpers import http_error
+from helpers import approve_gate, http_error, stored_run
 
-from fabrikant import ghapp, gitops, hosting
+from fabrikant import engine, ghapp, gitops, hosting
 from fabrikant.cancellation import RunCanceled
+from fabrikant.engine import run_loop
 from fabrikant.failures import ConfigError
 from fabrikant.hosting import CiConclusion, CiRun, GitHubProvider, HostingConfigError, HostingError
 from fabrikant.hosting.github import DISPATCH_API_VERSION, DISPATCH_PERMISSIONS, RUN_READ_PERMISSIONS
-from fabrikant.specs.core import _validate_step_verify
+from fabrikant.runstore import STORE
+from fabrikant.specs.core import _STEP_VALIDATORS, _validate_step_verify, load_spec
 from fabrikant.specs.schema import validate_spec
+from fabrikant.steprecords import RUNNING_STEP_CTX, RunningStep
 from fabrikant.steps import ci_run, registry
 
 SPEC = {"github": "acme/app", "ci_identity": "dispatcher", "push_identity": "workflow_pusher"}
@@ -53,7 +56,7 @@ class FakeHost:
 
     def ci_run(self, repo, identity, run_id):
         state = self.states.pop(0)
-        if isinstance(state, Exception):
+        if isinstance(state, BaseException):
             raise state
         return state
 
@@ -70,6 +73,7 @@ def run_step(monkeypatch):
     def run(host, step=STEP, spec=SPEC, **ctx):
         monkeypatch.setattr(ci_run, "ci_runner_host", lambda _spec, _remote: host)
         context = {"project": "p", "run_id": "r", "pr_head_ref": "feat/x", "datasets": "", **ctx}
+        context[RUNNING_STEP_CTX] = RunningStep("eval", "ci_run", 0, lambda _output: None)
         with hosting.spec_context(spec):
             return ci_run._step_ci_run(context, step, lambda _line: None), context
 
@@ -159,6 +163,7 @@ def test_a_canceled_run_dispatches_nothing(run_step, monkeypatch):
     [
         ({**STEP, "ci_inputs": {"pr": "{pr_number}"}}, "pr_number"),
         ({**STEP, "ci_inputs": ["x"]}, "mapping"),
+        ({**STEP, "ci_inputs": []}, "mapping"),
         ({**STEP, "approval": False}, "approval"),
     ],
 )
@@ -201,9 +206,10 @@ def test_the_host_comes_from_hosting_then_the_repo_url_then_the_origin(tmp_path,
     if origin:
         subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", origin], check=True)
 
-    host = ci_run._host({**STEP, **step}, {**SPEC, "root": str(tmp_path), **spec})
+    errors = ci_run.validate_step({**STEP, **step}, {**SPEC, "root": str(tmp_path), **spec}, "w")
 
-    assert (host is not None) is supported
+    assert (errors == []) is supported, errors
+    assert supported or "code host" in errors[0]
 
 
 @pytest.mark.parametrize(
@@ -222,14 +228,67 @@ def test_the_host_comes_from_hosting_then_the_repo_url_then_the_origin(tmp_path,
         ({"ref": None}, {}, "`ref`"),
         ({}, {"github": None}, "`repo`"),
         ({}, {"ci_identity": None}, "ci_identity"),
-        ({}, {"ci_identity": "builder"}, "ci_identity must not be an everyday identity"),
-        ({}, {"ci_identity": "workflow_pusher"}, "must not be the push_identity"),
     ],
 )
 def test_validation_names_the_problem(step, spec, match):
     errors = ci_run.validate_step({**STEP, **step}, {**SPEC, **spec}, "loop l step 1")
 
     assert len(errors) == 1 and match in errors[0]
+
+
+WRONG_IDENTITIES = [
+    ("Dispatcher!", "ci_identity must match"),
+    ("builder", "ci_identity must not be an everyday identity"),
+    ("workflow_pusher", "ci_identity must not be the push_identity"),
+]
+
+
+def _load(tmp_path, step=None, **project):
+    """Load a project with one loop (a ``shell`` step unless ``step`` is given) from a spec file."""
+    spec = {"name": "p", "root": str(tmp_path), **project}
+    spec["loops"] = {"l": {"trigger": {"type": "manual"}, "steps": [step or {"type": "shell", "cmd": "true"}]}}
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(json.dumps(spec), encoding="utf-8")  # JSON is YAML
+    return load_spec(path)
+
+
+@pytest.mark.parametrize(("identity", "match"), WRONG_IDENTITIES)
+def test_the_identity_is_validated_without_a_ci_run_step(tmp_path, identity, match):
+    with pytest.raises(ValueError, match=match):
+        _load(tmp_path, ci_identity=identity, push_identity="workflow_pusher")
+    assert _load(tmp_path, ci_identity="dispatcher", push_identity="workflow_pusher")
+
+
+@pytest.mark.parametrize(("identity", "match"), WRONG_IDENTITIES)
+def test_the_step_checks_the_identity_again(run_step, identity, match):
+    host = FakeHost()
+
+    with pytest.raises(ConfigError, match=match):
+        run_step(host, spec={**SPEC, "ci_identity": identity})
+    assert host.dispatched == []
+
+
+@pytest.mark.parametrize(
+    ("step", "project", "match"),
+    [
+        ({}, {"hosting": "gitlab"}, "loop l step 0: ci_run needs a code host"),
+        ({"timeout": 0}, {}, "timeout"),
+        ({"approval": False}, {}, "approval"),
+        ({"ci_inputs": []}, {}, "ci_inputs"),
+    ],
+)
+def test_a_wrong_step_is_refused_at_load(tmp_path, step, project, match):
+    assert _load(tmp_path, STEP, **SPEC)
+    with pytest.raises(ValueError, match=match):
+        _load(tmp_path, {**STEP, **step}, **SPEC, **project)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, "60"])
+def test_the_timeout_is_a_positive_number_of_seconds(timeout):
+    errors = _STEP_VALIDATORS["ci_run"]({**STEP, "timeout": timeout}, "w", SPEC)
+
+    assert len(errors) == 1 and "timeout" in errors[0]
+    assert _STEP_VALIDATORS["ci_run"]({**STEP, "timeout": 1}, "w", SPEC) == []
 
 
 def test_the_host_decides_about_the_workflow(run_step):
@@ -263,6 +322,9 @@ def test_a_correct_step_is_valid_but_not_inside_verify():
         (STEP, True),
         ({k: v for k, v in STEP.items() if k != "workflow"}, True),  # the host's rule, not the schema's
         ({k: v for k, v in STEP.items() if k != "ref"}, False),
+        ({k: v for k, v in STEP.items() if k != "approval"}, False),
+        ({**STEP, "approval": False}, False),
+        ({"type": "shell", "cmd": "true", "approval": False}, True),
         ({**STEP, "ci_inputs": [{"kind": "coverage", "path": "coverage.xml"}]}, False),
         ({"type": "shell", "cmd": "true", "inputs": [{"kind": "coverage", "path": "coverage.xml"}]}, True),
         ({"type": "shell", "cmd": "true", "inputs": {"branch": "main"}}, False),
@@ -329,6 +391,106 @@ def test_the_approval_card_lists_exactly_the_inputs_that_are_sent(run_step, ctx)
 
     assert _card_inputs(step, used) == host.dispatched[0][-1]
     assert "\u202e" not in registry.intent_for(step, used)  # a character that reorders the line is shown escaped
+
+
+class Killed(BaseException):
+    """The run's worker dies: nothing after it runs, and the run record stays as it was stored."""
+
+
+NAME = "ci_repeat"
+EVAL = {**STEP, "name": "eval", "ci_inputs": {"attempt": "{run_id}"}}
+
+
+@pytest.fixture
+def attempt(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """Run one attempt of a loop through the engine up to its end, or until ``Killed`` interrupts it."""
+    monkeypatch.setattr(ci_run, "POLL_INTERVAL_S", 0)
+
+    def run(host, *steps, retry_of="", kill=False):
+        monkeypatch.setattr(ci_run, "ci_runner_host", lambda _spec, _remote: host)
+        spec = {"name": NAME, "root": str(tmp_path), **SPEC, "loops": {"s": {"worktree": False}}}
+        spec["loops"]["s"]["steps"] = list(steps or (EVAL,))
+        (projects_dir / f"{NAME}.fabrikant.yaml").write_text(json.dumps(spec), encoding="utf-8")
+        record = run_loop(NAME, "s", retry_of=retry_of, attempt=int(bool(retry_of)))
+        while record["status"] == "needs_approval":
+            approve_gate(NAME, record["id"])
+            if kill:
+                engine._enter_launcher_runner()  # in this thread: a dead pool worker would affect later tests
+                with pytest.raises(Killed):
+                    run_loop(NAME, "s", resume_id=record["id"])
+                return STORE.reap(NAME, record["id"], error="process died")
+            record = run_loop(NAME, "s", resume_id=record["id"])
+        return stored_run(record["id"], NAME)
+
+    return run
+
+
+def _notes(record):
+    """The CI run ids the ``ci_run`` steps of a run recorded."""
+    return [json.loads(s["output"])["ci_run"]["run_id"] for s in record["steps"] if s["type"] == "ci_run"]
+
+
+def test_a_retry_after_an_interrupt_waits_for_the_run_already_started(attempt):
+    first_host, second_host, third_host = FakeHost(Killed()), FakeHost(Killed()), FakeHost(done("success"))
+
+    first = attempt(first_host, kill=True)
+    second = attempt(second_host, retry_of=first["id"], kill=True)
+    third = attempt(third_host, retry_of=second["id"])
+
+    assert first["failure_kind"] == "interrupted" and _notes(first) == ["9"]  # stored while the step waited
+    assert third["status"] == "pass" and _notes(third) == ["9"]
+    assert third["vars"]["ci_run_url"] == URL and third["vars"]["ci_conclusion"] == "success"
+    assert [len(h.dispatched) for h in (first_host, second_host, third_host)] == [1, 0, 0]
+
+
+@pytest.mark.parametrize("error", [Killed(), HostingError("named no run")])
+def test_a_start_with_an_unknown_outcome_is_not_repeated(attempt, error):
+    first = attempt(FakeHost(dispatch_error=error), kill=isinstance(error, Killed))
+    host = FakeHost()
+
+    second = attempt(host, retry_of=first["id"])
+    third = attempt(host, retry_of=second["id"])
+
+    assert _notes(first) == _notes(second) == _notes(third) == [""]
+    assert third["status"] == "fail" and "may have started" in third["steps"][0]["summary"]
+    assert host.dispatched == []
+
+
+def test_a_retry_after_a_timeout_waits_again(attempt, monkeypatch):
+    host = FakeHost()
+    monkeypatch.setattr(host, "ci_run", lambda *_: CiRun("9", URL))
+    first = attempt(host, {**EVAL, "timeout": 1})
+
+    second = attempt(FakeHost(done("success")), retry_of=first["id"])
+
+    assert first["status"] == "fail" and "still going" in first["steps"][0]["summary"]
+    assert second["status"] == "pass" and len(host.dispatched) == 1
+
+
+@pytest.mark.parametrize("change", [{"workflow": "other.yml"}, {"ref": "v1"}, {"repo": "acme/other"}, {"name": "new"}])
+def test_another_step_or_a_new_run_starts_its_own_ci_run(attempt, change):
+    first = attempt(FakeHost(done("success")))
+    changed, new_run = FakeHost(done("success")), FakeHost(done("success"))
+
+    attempt(changed, {**EVAL, **change}, retry_of=first["id"])
+    attempt(new_run)
+
+    assert len(changed.dispatched) == len(new_run.dispatched) == 1
+
+
+def test_steps_of_the_same_name_each_start_one_run(attempt):
+    host, retry_host = FakeHost(done("success"), done("success")), FakeHost(done("success"), done("success"))
+
+    first = attempt(host, EVAL, EVAL)
+    second = attempt(retry_host, EVAL, EVAL, retry_of=first["id"])
+
+    assert len(host.dispatched) == 2 and retry_host.dispatched == []
+    assert first["status"] == second["status"] == "pass"
+
+
+@pytest.mark.parametrize("output", ["", "text", "[]", "{}", '{"ci_run": 1}', '{"ci_run": {"other": "x"}}'])
+def test_an_output_without_a_start_note_is_none(output):
+    assert ci_run.StartNote.from_output(output) is None
 
 
 @pytest.fixture

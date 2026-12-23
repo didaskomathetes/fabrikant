@@ -772,6 +772,7 @@
   "spec/step-type/alert_route": {},
   "spec/step-type/alert_route/routes": {"constraint": true, "required": true},
   "spec/step-type/ci_run": {},
+  "spec/step-type/ci_run/approval": {"constraint": true, "required": true, "values": ["true"]},
   "spec/step-type/ci_run/ref": {"constraint": true, "required": true},
   "spec/step-type/escalation": {},
   "spec/step-type/git": {},

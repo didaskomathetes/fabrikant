@@ -1055,6 +1055,7 @@ def _validate_spec_metadata(spec: dict, *, check_root: bool) -> list[str]:
     if extra_context.KEY in spec:
         errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
+    errs += ci_run.validate_identity(spec)
     errs += branchprotection.validate(spec)
     errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
     mp = spec.get("max_parallel")

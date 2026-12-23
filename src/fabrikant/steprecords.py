@@ -12,7 +12,7 @@ surface the same way.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +20,7 @@ from .failures import from_result
 from .runmodel import FAILED_STEP_STATUSES, StepStatus
 
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
+RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
 
 
@@ -76,6 +77,33 @@ class ExtraRecord:
         if self.usage is not None:
             out["usage"] = self.usage
         return out
+
+
+@dataclass(frozen=True)
+class RunningStep:
+    """The step a handler runs for: how it stores output that must outlive the process, and finds it again.
+
+    Step names need not be unique, so ``occurrence`` counts the steps of the same name and type before this one."""
+
+    name: str
+    type: str
+    occurrence: int
+    save_output: Callable[[str], None]  # writes the step's output to the run store at once, not at the step's end
+
+    @classmethod
+    def last_of(cls, steps: Sequence[Mapping[str, Any]], save_output: Callable[[str], None]) -> RunningStep:
+        """The step whose record is the last of ``steps``, the run's step records so far."""
+        name, step_type = str(steps[-1].get("name")), str(steps[-1].get("type"))
+        return cls(name, step_type, len(_same_steps(steps, name, step_type)) - 1, save_output)
+
+    def output_in(self, record: Mapping[str, Any]) -> str:
+        """The stored output of this step in ``record``, a run of the same loop ("" if there is none)."""
+        same = _same_steps(record.get("steps") or [], self.name, self.type)
+        return str(same[self.occurrence].get("output") or "") if self.occurrence < len(same) else ""
+
+
+def _same_steps(steps: Sequence[Mapping[str, Any]], name: str, step_type: str) -> list[Mapping[str, Any]]:
+    return [s for s in steps if s.get("name") == name and s.get("type") == step_type]
 
 
 def append_extra(step_record: dict, extra: ExtraRecord) -> None:
