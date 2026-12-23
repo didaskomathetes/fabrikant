@@ -23,13 +23,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..runs import get_run
+from ..runs import get_run, linked_runs
 from .model import KINDS, MemoryVersion, content_hash, significant_words, valid_memory_id
 from .run_store import MemoryGap, MemoryRef, RunMemoryStore, StoredProposal, run_memory_store
 from .store import MemoryStore, memory_store
 
-#: How far a replay or retry chain is followed at most (guards a broken record that links in a circle).
-CHAIN_MAX = 50
 #: Most active memories one scope (global or project) contributes to a live run's readable set. Deliberately separate
 #: from the memory store's similarity scan cap; a truncated set is reported in the tool result.
 READABLE_SET_MAX = 1_000
@@ -42,23 +40,7 @@ GAP_SEALED = "sealed"
 
 def retry_chain(run_id: str, project: str) -> tuple[str, ...]:
     """The ids of the runs linked before ``run_id`` by ``retry_of``, nearest first."""
-    return tuple(str(r["id"]) for r in _chain(run_id, project, "retry_of"))
-
-
-def _chain(run_id: str, project: str, link: str) -> list[dict[str, Any]]:
-    """The records linked from ``run_id`` by ``link`` (``replay_of`` or ``retry_of``), nearest first."""
-    out: list[dict[str, Any]] = []
-    seen = {run_id}
-    current = get_run(run_id, project)
-    while current is not None and len(out) < CHAIN_MAX:
-        target = str(current.get(link) or "")
-        if not target or target in seen:
-            break
-        seen.add(target)
-        current = get_run(target, project)
-        if current is not None:
-            out.append(current)
-    return out
+    return tuple(str(r["id"]) for r in linked_runs(run_id, project, "retry_of"))
 
 
 @dataclass(frozen=True)
@@ -77,7 +59,7 @@ class RunScope:
         if record is None:
             return None
         project = str(record.get("project") or "")
-        replays = _chain(run_id, project, "replay_of")
+        replays = linked_runs(run_id, project, "replay_of")
         return cls(
             run_id=run_id,
             project=project,

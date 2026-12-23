@@ -802,6 +802,26 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
         return None
 
 
+#: How far a replay or retry chain is followed at most (guards a broken record that links in a circle).
+CHAIN_MAX = 50
+
+
+def linked_runs(run_id: str, project: str, link: str) -> list[dict]:
+    """The records linked from ``run_id`` by ``link`` (``replay_of`` or ``retry_of``), nearest first."""
+    out: list[dict] = []
+    seen = {run_id}
+    current = get_run(run_id, project)
+    while current is not None and len(out) < CHAIN_MAX:
+        target = str(current.get(link) or "")
+        if not target or target in seen:
+            break
+        seen.add(target)
+        current = get_run(target, project)
+        if current is not None:
+            out.append(current)
+    return out
+
+
 def export_run(run_id: str, project: str | None = None) -> dict | None:
     """Run record + session log as a JSON-capable dict (``fabrikant runs export``).
 

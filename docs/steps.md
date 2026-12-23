@@ -18,6 +18,7 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 | `notify` | `message`, `slack`, `webhooks`                                | Notification as a step; without channels = log only |
 | `state`  | `action` (`get`\|`set`\|`add`), `key`, `value` (substitution allowed), `file` (default `state/<project>.json`) | Persistent state across runs (JSON, atomic write). Emits `state_value` as a variable. For "already processed" counters, round caps, last-seen in cron loops. See [examples](#state-examples) |
 | `alert_route` | `routes: {category: loop}`, `fallback` | Deterministic routing `{category}` → hotfix loop (no LLM); unmapped → `fallback` or no hotfix. Targets (`none` or another loop of the project) and route cycles are checked at spec load. See [Incident round trip](triggers.md#incident-round-trip) |
+| `ci_run` | `workflow`, `ref`, `ci_inputs`, `repo`, `timeout` (default 3600 s) | After an approval, start a CI run as the project's `ci_identity` and wait for its result. See [`ci_run`](#ci_run) |
 | `verify` | `checks: [{type, ...}]` (each check a normal step def: `shell`\|`http`\|...) | Check-list semantics: all checks are run, output per check goes into the run record. All green → `pass`; one red → `fail` with check name + output. **Caution:** sub-checks have full step semantics — `llm` checks mutate the ctx, `state` checks persist. LLM judges / screenshot diffs may be added later as check types |
 | `issue`  | `action` (`create`\|`create_from_file`\|`edit`\|`label`\|`close`\|`list`\|`block`), `repo`, `number` (except `create`/`list`; default `{issue_number}`), `file`, `title`, `body`, `labels`, `remove_labels`, `state`, `comment`, `append`, `unless_contains`, `only_if`, `skip_if_empty` | Native GitHub issue operation (REST, no shell/`gh`, no LLM); see [`issue` step](#issue-step) |
 | `review` | `model` (required), `backend`/`endpoint` (as `agent`), `target` (optional), `prompt_file` (optional; resolved as for `agent`) | Cross-model cold critic (ADR 0003): agent session with a **different model** than the builder step (engine check). The reviewer answers with a JSON verdict (`approved`\|`changes_requested` + findings, optional `acceptance` — AC verification `[{criterion, status: met\|unmet\|unverifiable, evidence}]`, ADR 0013; invalid → no verdict). Finding text is mapped from common alternative keys (`description`, `title`, …); a finding without text under any of them → no verdict (an empty `- [severity]` line is never posted). → lands in the run record (`step.review`). `changes_requested` → run `fail`. `target` default: output of the last agent step. See [example](#review-example) |
@@ -54,6 +55,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
+| `ci_run` | `ref`, `approval` | `timeout`, `repo`, `workflow`, `ci_inputs`, `optional_inputs` |
 
 <!-- [[[end]]] -->
 
@@ -129,6 +131,58 @@ agent's CLI; credentials never live in an image (they reach the step through the
 
 The image only applies where the step runs isolated: a shell step needs `sandboxed: true`, an agent step a
 backend (a legacy `cmd` runs on the host).
+
+## `ci_run`
+
+Starts a CI run and waits for its result. On GitHub, the first supported host, `workflow` names a GitHub Actions
+workflow that declares `on: workflow_dispatch`:
+
+```yaml
+ci_identity: ci_starter                  # project key: a GitHub App, see "Setup" below
+loops:
+  eval:
+    steps:
+      - name: eval
+        type: ci_run
+        approval: true                   # required
+        workflow: eval.yml               # literal; GitHub requires a workflow file name
+        ref: main                        # literal: whose version of the workflow runs
+        ci_inputs: {branch: "{pr_head_ref}", sha: "{pr_head_sha}"}
+        timeout: 10800
+        gate: false                      # optional: a red run does not fail the loop
+```
+
+- An input whose run variable is not set fails the step, unless `optional_inputs: [name]` lists it: then it is left out
+  and the workflow's own default applies. A name that is not in `ci_inputs` is refused when the spec loads, and so is a
+  `ref` that git does not accept (`a..b`, a trailing `/`, `x.lock`).
+- The code host decides whether `workflow` is required and which names are valid; a wrong one is refused when the spec
+  loads. GitHub requires the file name of a workflow, without a path.
+- Only `ci_inputs` may use run variables; the approval card shows exactly the inputs that are sent, each value as a JSON
+  string. An empty value is left out. The workflow must treat them as untrusted.
+- Later steps can use `{ci_run_url}` and `{ci_conclusion}`, whose values are the same on every code host. The step summary
+  shows the host's own value:
+
+  | `{ci_conclusion}` | Meaning | Step |
+  |---|---|---|
+  | `success` | the run is green | passes |
+  | `failure` | the run is red | fails as `outcome` |
+  | `canceled` | the run was cancelled | fails as `environment` |
+  | `other` | any other end, e.g. GitHub's `timed_out`, `skipped` or `action_required` | fails as `environment` |
+  | `timed_out_waiting` | the wait ended first: still running after `timeout`, or its state cannot be read | fails as `environment` |
+
+- While waiting, network errors, server errors and rate limits are tried again until `timeout`. A permanent error (GitHub:
+  HTTP 401, 403 or 404, e.g. a deleted run) fails the step at once; a retry reads the same CI run again.
+- Cancelling the fabrikant run stops the wait, not the CI run.
+- The step starts at most one CI run, over all retries and resumes of the fabrikant run: it records the CI run's id
+  before it waits, and a retry or resume waits for that run, also when it has already finished. If it is unknown whether
+  the start worked (a broken connection, a server error, an answer without a run id), a retry fails and starts nothing.
+  If the start was definitely refused (GitHub: HTTP 401, 403, 404 or 422, e.g. a wrong `ref`), no CI run exists and a
+  retry starts one. To start another CI run, start a new fabrikant run.
+- A retry whose filled-in inputs differ (a changed spec, or an input that names the attempt, such as `{run_id}`) also
+  waits for the CI run already started. The run log and the step summary then say that the result belongs to the run
+  started with other inputs. The step output keeps a digest of the inputs that were sent, not their values.
+- It cannot be a `verify` check, and `ci_identity` must differ from `push_identity`. Setup:
+  [configuration](configuration.md). GitLab is not supported.
 
 ## `pr_merge` and merge queues
 
