@@ -297,9 +297,9 @@ def _review_record_summary(round_i: int, verdict: dict | None, res: dict) -> str
     number = round_i + 1
     if verdict is None:
         detail = str(res.get("summary") or _pr().t("steps.pr_review.unreadable_output"))
-        return f"Review round {number}: no valid verdict — {detail}"
+        return _pr().t("steps.pr_review.review_round_summary_no_verdict", n=number, detail=detail)
     label = str(verdict.get("verdict") or "")
-    lines = [f"Review round {number}: {label}"]
+    lines = [_pr().t("steps.pr_review.review_round_summary", n=number, verdict=label)]
     summary = str(verdict.get("summary") or "").strip()
     if summary:
         lines.append(summary)
@@ -330,7 +330,7 @@ def _record_review(
     step_name = str(step.get("name") or step.get("type") or "pr_review")
     _pr()._extras(ctx).append(
         ExtraRecord.from_result(
-            f"{step_name} · round {round_i + 1}",
+            _pr().t("steps.pr_review.round_record_name", step_name=step_name, n=round_i + 1),
             "agent",
             {**res, "summary": summary},
             duration,
@@ -365,7 +365,15 @@ def _review_round(
     if (target := _pr().pushtarget.current()) is not None:
         target.bind_pr_head(pr.head_ref)  # an unbound PR loop: the host names the branch its fixes go to
     diff = dev_provider.pr_diff(repo, pr_number)
-    emit(f"  Review round {round_i + 1}/{max_rounds + 1} (PR #{pr_number}, Diff {len(diff)} chars)")
+    emit(
+        _pr().t(
+            "steps.pr_review.review_round_progress",
+            round=round_i + 1,
+            total=max_rounds + 1,
+            pr_number=pr_number,
+            chars=len(diff),
+        )
+    )
     t0 = time.monotonic()
     verdict, res = _pr()._review_diff(diff, ctx, step, emit, state.previous)
     duration = time.monotonic() - t0
@@ -438,7 +446,8 @@ def _post_round(
                 review=review_field,
                 usage=usage,
             )
-        emit(f"  = {posted.get('reason', _pr().t('steps.pr_review.not_posted'))}")  # already reviewed (idempotency)
+        reason = posted.get("reason", _pr().t("steps.pr_review.not_posted"))
+        emit(_pr().t("steps.pr_review.not_posted_line", reason=reason))  # already reviewed (idempotency)
     # Idempotency: report the verdict that is already posted for this head, not this run's.
     effective_verdict = posted.get("verdict", verdict["verdict"])
     if effective_verdict != verdict["verdict"]:
@@ -459,9 +468,13 @@ def _record_own_head(ctx: dict, pr_number: int, head_sha: str, pushed_sha: str) 
 def _approved_result(reviewed: _Reviewed, posted: _Posted, ctx: dict, pr_number: int, state: _LoopState) -> dict:
     """The step result for an approved round."""
     _pr()._record_own_head(ctx, pr_number, reviewed.head_sha, state.pushed_sha)
+    summary = _pr().t("steps.pr_review.approved_summary", n=reviewed.round_i + 1)
+    detail = str(posted.review_field.get("summary") or "").strip()
+    if detail:
+        summary = f"{summary} · {detail}"
     return {
         "ok": True,
-        "summary": f"approved (round {reviewed.round_i + 1}) · {posted.review_field['summary']}".strip(" ·"),
+        "summary": summary,
         "review": posted.review_field,
         "usage": reviewed.res.get("usage"),
     }
@@ -554,4 +567,4 @@ def _review_loop(
         if result is not None:
             return result
     # unreachable (max_rounds >= 0 guarantees a return above)
-    return {"ok": False, "summary": "pr_review: unexpected flow"}
+    return {"ok": False, "summary": _pr().t("steps.pr_review.unexpected_flow")}

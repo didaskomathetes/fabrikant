@@ -18,6 +18,7 @@ from fabrikant.decisions import service
 from fabrikant.decisions.model import Actor
 from fabrikant.decisions.runlink import waiting_on
 from fabrikant.engine import run_loop
+from fabrikant.i18n import t
 from fabrikant.runstore import parse_run
 from fabrikant.steps import pr_review
 
@@ -170,12 +171,14 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
     assert paused_step["status"] == "waiting"
     assert paused_step["output"] == CHANGES and "bug in a.py" in paused_step["summary"]
     assert paused_step["usage"] == {"total_tokens": 1}
-    assert [e["name"] for e in paused_step["extra_records"]] == ["review · fix 1"]
+    assert [e["name"] for e in paused_step["extra_records"]] == [
+        t("steps.pr_review.fix_record_name", step_name="review", n=1)
+    ]
     assert [e["type"] for e in paused_step["extra_records"]] == ["agent"]
     assert paused_step["extra_records"][0]["status"] == "pass"
     assert paused_step["extra_records"][0]["usage"] == {"total_tokens": 1}
-    assert "Changed files:" in paused_step["extra_records"][0]["output"]
-    assert "no changes" in paused_step["extra_records"][0]["output"]
+    assert t("steps.pr_review.fix_record_changed_files") in paused_step["extra_records"][0]["output"]
+    assert t("steps.pr_review.fix_record_no_changes") in paused_step["extra_records"][0]["output"]
 
     request_id = waiting_on(paused)
     assert request_id
@@ -223,9 +226,9 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
     assert resumed_step["output"] == CHANGES and "bug in a.py" in resumed_step["summary"]
     assert resumed_step["usage"] == {"total_tokens": 1}
     assert [e["name"] for e in resumed_step["extra_records"]] == [
-        "review · fix 1",
-        "review · fix 2",
-        "review · round 2",
+        t("steps.pr_review.fix_record_name", step_name="review", n=1),
+        t("steps.pr_review.fix_record_name", step_name="review", n=2),
+        t("steps.pr_review.round_record_name", step_name="review", n=2),
     ]
     assert [e["type"] for e in resumed_step["extra_records"]] == ["agent", "agent", "agent"]
     assert [e["status"] for e in resumed_step["extra_records"]] == ["pass", "pass", "pass"]
@@ -241,10 +244,13 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
         (e["step_name"], e["status"], json.loads(e["data"]).get("usage")) for e in events if e["kind"] == "step_done"
     ]
     assert done.count(("review", "pass", {"total_tokens": 1})) == 1
-    for name in ("review · fix 1", "review · fix 2", "review · round 2"):
+    fix1 = t("steps.pr_review.fix_record_name", step_name="review", n=1)
+    fix2 = t("steps.pr_review.fix_record_name", step_name="review", n=2)
+    round2 = t("steps.pr_review.round_record_name", step_name="review", n=2)
+    for name in (fix1, fix2, round2):
         assert done.count((name, "pass", {"total_tokens": 1})) == 1
     starts = [e["step_name"] for e in events if e["kind"] == "step_start"]
-    assert starts.count("review · fix 1") == 1 and starts.count("review · round 2") == 1
+    assert starts.count(fix1) == 1 and starts.count(round2) == 1
 
 
 def test_pr_review_exhausted_rounds_fail_after_recording_every_round(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -257,10 +263,14 @@ def test_pr_review_exhausted_rounds_fail_after_recording_every_round(runs_dir, p
     assert step["name"] == "review" and step["status"] == "fail"
     assert "changes_requested" in step["summary"]
     assert step["output"] == CHANGES and step["usage"] == {"total_tokens": 1}
-    assert [e["name"] for e in step["extra_records"]] == ["review · fix 1", "review · round 2"]
+    assert [e["name"] for e in step["extra_records"]] == [
+        t("steps.pr_review.fix_record_name", step_name="review", n=1),
+        t("steps.pr_review.round_record_name", step_name="review", n=2),
+    ]
     assert [e["status"] for e in step["extra_records"]] == ["pass", "pass"]
     fix_rec, round_rec = step["extra_records"]
-    assert "committed and pushed" in fix_rec["output"] and fix_rec["usage"] == {"total_tokens": 1}
+    assert t("steps.pr_review.fix_outcome_committed_pushed", pushed="") in fix_rec["output"]
+    assert fix_rec["usage"] == {"total_tokens": 1}
     assert "changes_requested" in round_rec["summary"] and "bug in a.py" in round_rec["summary"]
     assert round_rec["usage"] == {"total_tokens": 1}
     assert len(calls["pushes"]) == 1 and calls["reviews"][-1][1]["event"] == "REQUEST_CHANGES"
