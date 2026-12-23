@@ -1560,10 +1560,42 @@ class _QueueMerge:
         _remember_queue(self.provider, self.repo, pr.base_ref, queue)
         return self.enqueue(pr, queue)
 
+    def _check_breaking_before_queue(self, pr: PullRequest) -> tuple[dict | None, str, str]:
+        """Run the breaking-marker check before enqueueing: ``(result, report_text, summary_note)``.
+
+        The queue builds its squash commit from the PR title, so with ``breaking_mismatch: commits`` the PR title
+        is edited to carry ``!`` before enqueueing; the log notes that the body and its footers could not be set.
+        A failed edit is an ``outcome`` failure and nothing is enqueued."""
+        result, title, body, report, summary_note = _breaking_check(
+            self.provider, self.repo, self.pr_number, pr, self.step, self.emit, self._ctx
+        )
+        if result is not None:
+            return _with_output(result, "\n".join(report)), "", summary_note
+        mode = str(self.step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
+        if mode == BREAKING_MISMATCH_COMMITS and (title != pr.title or body != pr.body):
+            if title != pr.title:
+                try:
+                    self.provider.edit_pr(self.repo, self.pr_number, title=title)
+                except _HOST_ERRORS as e:
+                    message = t(
+                        "steps.pr_merge.queue_breaking_title_edit_failed",
+                        pr_number=self.pr_number,
+                        detail=str(e)[:300],
+                    )
+                    self.emit(message)
+                    report.append(message)
+                    return _with_output(failed(message, FailureKind.OUTCOME), "\n".join(report)), "", summary_note
+            note_line = t("steps.pr_merge.queue_breaking_body_not_set")
+            self.emit(note_line)
+            report.append(note_line)
+        return None, "\n".join(report), summary_note
+
     def enqueue(self, pr: PullRequest, queue: MergeQueue, *, cached: bool = False) -> dict:
         """Idempotent: a merged PR is confirmed, a queued one left alone, a removed head reported; else enqueue.
 
-        ``cached``: ``queue`` may be stale; a rejected enqueue then raises :class:`_StaleQueue` instead of failing."""
+        Before enqueueing, runs the same breaking-marker check and ``breaking_mismatch`` decision as a direct
+        merge (a PR already queued or merged is reported without the check). ``cached``: ``queue`` may be stale;
+        a rejected enqueue then raises :class:`_StaleQueue` instead of failing."""
         notes = self._notes(queue)
         try:
             status = self.provider.merge_queue_status(self.repo, self.pr_number)
@@ -1588,17 +1620,23 @@ class _QueueMerge:
             return failed(t("steps.pr_merge.queue_no_head", pr_number=n), FailureKind.UNKNOWN)
         if (failure := self._head_moved_failure(pr.head_sha)) is not None:
             return failure
+        breaking_failure, report_text, summary_note = self._check_breaking_before_queue(pr)
+        if breaking_failure is not None:
+            return breaking_failure
         _ensure_not_canceled(self._ctx)
         try:
             entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
         except EnqueueRejected as e:
             if cached:
                 raise _StaleQueue(e.detail) from e
-            return failed(t("steps.pr_merge.queue_rejected", pr_number=n, detail=e.detail[:300]), FailureKind.OUTCOME)
+            return _with_output(
+                failed(t("steps.pr_merge.queue_rejected", pr_number=n, detail=e.detail[:300]), FailureKind.OUTCOME),
+                report_text,
+            )
         except _HOST_ERRORS as e:
-            return _host_failure(e, n)
+            return _with_output(_host_failure(e, n), report_text)
         text = t("steps.pr_merge.queue_queued", pr_number=n, position=_position(entry.position))
-        return self._passed(f"{text}{notes} {pr.url}".rstrip(), VERDICT_QUEUED)
+        return _with_output(self._passed(f"{text}{notes}{summary_note} {pr.url}".rstrip(), VERDICT_QUEUED), report_text)
 
     def _head_moved_failure(self, actual: str) -> dict | None:
         """A failure when ``actual`` is a known head other than the bound one (``None``: no binding or no head)."""
