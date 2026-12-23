@@ -981,6 +981,61 @@ def test_agent_transient_stream_error_retries_exhausted_stays_transient(monkeypa
     assert fake.attempt == 3
 
 
+_LOST_SANDBOX = {"status": "failed", "text": "fabrikant k8s: exec session ended", "exit_code": 75}
+
+
+def test_agent_lost_sandbox_exit_code_restarts_the_session(monkeypatch):
+    """#1012: exit 75 without another statement is transient and uses the step's session restarts."""
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[_LOST_SANDBOX], [done]]))
+    assert res["ok"] is True and fake.attempt == 2
+
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[_LOST_SANDBOX]] * 2), {"retries": 1})
+    assert res["ok"] is False and res["failure_kind"] == "transient" and res["exit_code"] == 75
+    assert fake.attempt == 2
+
+
+def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
+    """#595/#1012: the agent may have pushed or replied; neither a session restart nor a run retry
+    (`retry.on: [transient]`) may repeat that because of the exit code alone."""
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_LOST_SANDBOX]] * 3)
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert fake.attempt == 1
+
+
+@pytest.mark.parametrize(
+    ("last", "kind", "restart"),
+    [
+        ({"text": "", "exit_code": 75}, "transient", "transient"),
+        ({"text": "boom", "exit_code": 127}, "environment", None),
+        ({"text": "boom", "exit_code": 1}, "unknown", None),
+        ({"text": "boom", "exit_code": 125}, "unknown", None),
+        ({"text": "boom", "exit_code": 137}, "unknown", None),  # signals are not restarted
+        ({"text": "boom", "exit_code": -9}, "unknown", None),
+        ({"text": "boom"}, "unknown", None),  # backend without exit code
+        # A more specific statement wins over the exit code.
+        ({"text": "invalid api key", "exit_code": 75}, "auth", None),
+        ({"text": "boom", "failure_kind": "outcome", "exit_code": 75}, "outcome", None),
+        ({"text": "all done", "prose_failure": True, "exit_code": 75}, "outcome", "prose"),
+        ({"text": "Sandbox: path touches .git", "result_rejected": True, "exit_code": 75}, "unknown", None),
+    ],
+)
+def test_session_failure_uses_the_exit_code_last(last, kind, restart):
+    failure = agent_step._session_failure(last)
+    assert failure.kind == kind
+    assert agent_step._restart_reason(last, failure) == restart
+
+
+def test_session_failure_exit_code_for_an_agent_acting_on_github():
+    """Only the temporary class is withheld; a text-classified transient error restarts as before."""
+    assert agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True).kind == "unknown"
+    assert agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True).kind == "environment"
+    last = {"text": "connection reset", "exit_code": 75}
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
+
+
 def _identity_retry_step(role="reviewer"):
     return {
         "name": "agent",

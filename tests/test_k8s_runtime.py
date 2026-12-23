@@ -39,6 +39,7 @@ from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
+from fabrikant.i18n import t  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
 from fabrikant.k8s.settings import (  # noqa: E402
@@ -573,6 +574,30 @@ def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, error):
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
     assert client.main([_req().to_json()]) == EX_UNAVAILABLE
     assert str(error) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"), EX_UNAVAILABLE),
+        (socket.gaierror(socket.EAI_NONAME, "Name or service not known"), client.EX_RUNTIME),
+        (OSError("no such host"), client.EX_RUNTIME),
+    ],
+)
+def test_only_a_temporary_dns_failure_of_the_proxy_exits_unavailable(monkeypatch, capsys, error, code):
+    """#1012: EAI_AGAIN may heal; an unknown proxy host stays a configuration error. Same message for both."""
+    env = {**_BASE_ENV, "FABRIKANT_K8S_PROXY_URL": "http://egress.steps.svc:8888"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    def unresolvable(*a, **kw):
+        raise error
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    assert client.main([_req().to_json()]) == code
+    message = t("k8s.settings.proxy_unresolved", host="egress.steps.svc", error=error)
+    assert capsys.readouterr().err == f"fabrikant k8s: {message}\n"
 
 
 def test_main_reports_unexpected_client_errors_as_runtime_failure(monkeypatch, capsys):

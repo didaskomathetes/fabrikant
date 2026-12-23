@@ -561,7 +561,14 @@ class OneShotCliBackend:
                 # not book a session that burned tokens as zero (the `_parse` below never
                 # runs on this path, and the agent-step carry would accumulate zeros).
                 live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
-                res = {**base, **live, "status": "failed", "text": f"{self.name}: Sandbox — {e}", **partial}
+                res = {
+                    **base,
+                    **live,
+                    "status": "failed",
+                    "text": f"{self.name}: Sandbox — {e}",
+                    "result_rejected": True,  # the cause; the CLI's exit code says nothing about it
+                    **partial,
+                }
                 if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
                     if self.retry_rejected_result:
                         # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)

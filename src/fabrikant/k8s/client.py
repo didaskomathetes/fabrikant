@@ -4,7 +4,8 @@ Behaves like ``docker run -i`` (the port contract in :mod:`fabrikant.execution.p
 execution's pod, streams the input in (bundle, stdin, helper files, environment), runs the command over
 an exec stream and forwards its stdout and stderr **while it runs**, copies the result bundle back,
 deletes the pod and exits with the command's code. A failure of the runtime itself exits with
-:data:`EX_RUNTIME` and writes no result bundle; when the cluster could not be reached, with
+:data:`EX_RUNTIME` and writes no result bundle; when the cluster could not be reached, the pod was lost
+or the egress proxy's name could not be resolved for the moment, with
 :data:`~fabrikant.execution.port.EX_UNAVAILABLE` (the step is ``transient``, ADR 0075).
 
 The execution environment comes from this process's environment under its own prefix
@@ -41,7 +42,7 @@ from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE
 from ..i18n import t
 from . import cluster, manifests
 from .request import PodRequest, pod_name
-from .settings import ClientProcessEnv, K8sSettings, SettingsError
+from .settings import ClientProcessEnv, K8sSettings, ProxyTemporarilyUnresolved, SettingsError
 
 EX_RUNTIME = 125  # like `docker run` when the container cannot be run
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024  # stdout and stderr together; the Docker path has no tighter bound
@@ -273,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
         return EX_UNAVAILABLE
     except _UNAVAILABLE_ERRORS as e:
         sys.stderr.write(f"fabrikant k8s: {t('k8s.client.unavailable', error=_describe(e))}\n")
+        return EX_UNAVAILABLE
+    except ProxyTemporarilyUnresolved as e:
+        sys.stderr.write(f"fabrikant k8s: {e}\n")
         return EX_UNAVAILABLE
     except (cluster.ClusterError, SettingsError, OSError, ValueError, IndexError) as e:
         sys.stderr.write(f"fabrikant k8s: {e}\n")

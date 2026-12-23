@@ -23,7 +23,8 @@ class AgentBackend(Protocol):
     `name` is a class attribute (backend identifier, e.g. "copilot").
     `poll` returns `{status: running|done|failed, text, tokens, cost, tools}`; on `failed` optionally
     `retryable` (transient, session restart worthwhile) or `failure_kind`/`retry_after` (ADR 0035).
-    One-shot CLIs add `exit_code` and `stderr_tail` on `failed` (end of stderr, for crashes).
+    One-shot CLIs add `exit_code` and `stderr_tail` on `failed` (end of stderr, for crashes), and
+    `result_rejected` when the sandbox result could not be taken over (then `exit_code` is not the cause).
     Optional: `billing() -> fabrikant.billing.Billing` (billing mode derived from the given auth);
     if absent, `unknown` applies.
 
