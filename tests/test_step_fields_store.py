@@ -152,7 +152,18 @@ SCENARIOS = {
 
 
 # builtin step types whose results carry none of ``engine.STEP_RESULT_FIELDS``
-NO_RESULT_FIELDS = {"alert_route", "escalation", "git", "http", "issue", "notify", "pr", "pr_merge", "state"}
+NO_RESULT_FIELDS = {
+    "alert_route",
+    "escalation",
+    "git",
+    "http",
+    "issue",
+    "notify",
+    "pr",
+    "pr_merge",
+    "state",
+    "workflow_dispatch",
+}
 
 
 def test_every_builtin_step_type_is_covered_by_the_guard():

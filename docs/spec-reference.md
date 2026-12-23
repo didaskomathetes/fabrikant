@@ -34,6 +34,7 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `protected` | list of string | optional | Branch names the loops must not touch (legacy, informational — the engine does not enforce it; use `protected_branches`). |
 | `protected_branches` | list of string | optional | Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host; GitHub), `main`, `master` and branches the host's rulesets restrict (GitHub). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests. |
 | `protected_paths` | list of object | optional | Repository paths an agent's push may not change on its own (ADR proposal 0078): every push fabrikant makes is checked. A path is covered if it or a parent directory matches a glob. `block` refuses the push; `decide` turns it into a `git_push` decision request that a human approves in the approvals inbox, after which the patch is pushed as `push_identity`. |
+| `dispatch_identity` | string | optional | Code-host identity that starts CI workflows for `workflow_dispatch` steps. On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID with only `Actions: write`; it must not be the `push_identity`. Its token is minted per call and never given to agents or steps. |
 | `push_identity` | string | optional | Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078). |
 | `notify` | object | optional | Alert channels for run events (run_failed, run_exhausted, run_passed). |
 | `notify_events` | list of `run_failed` \| `run_exhausted` \| `run_passed` | optional | Legacy top-level form of notify.events. |
@@ -71,7 +72,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 
 | Field | Type | Status | Description |
 |---|---|---|---|
-| `type` | string | required | Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time. |
+| `type` | string | required | Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation, workflow_dispatch) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time. |
 | `name` | string | optional | Step name (run log, insert anchors, reports). |
 | `gate` | boolean | optional | false = a failure of this step does NOT stop the run (default true). |
 | `approval` | boolean | optional | true = pause the run for human approval before this step (ADR 0015). |
@@ -85,7 +86,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `helpers` | list of string | optional | shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused. |
 | `extra_context` | list of → `context_source` | optional | Step-level prompt context sources for LLM steps (ADR 0008); false disables the project-level context for this step. |
 | `cmd` | string | optional | shell: command (sh -c in the workdir; {variables} substituted). |
-| `timeout` | → `numeric` | optional | Step timeout in seconds (>= 0; shell, http, llm, agent). |
+| `timeout` | → `numeric` | optional | Step timeout in seconds (>= 0; shell, http, llm, agent). workflow_dispatch: how long to wait for the run (>= 1, default 3600); the run itself goes on. |
 | `env` | object | optional | shell: extra environment variables for the command. |
 | `branch` | string | optional | git: branch to create/checkout (template allowed). |
 | `commit` | object | optional | git: commit the worktree changes (add = pathspecs, message = commit message). |
@@ -94,7 +95,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `track` | boolean | optional | git: track the branch. |
 | `detach` | boolean | optional | git: check out the commit of `branch` on origin as a detached HEAD instead of creating a local branch. For read-only loops (review, scan, probe): never collides with another worktree that holds the branch. Not with `commit`, `push` or `track: false`. |
 | `protected` | boolean | optional | git/pr_review: deprecated, no effect (a warning at load): protected branches are always refused; configure them with the project key `protected_branches`. |
-| `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:). |
+| `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation/workflow_dispatch: GitHub repo as owner/name (default: project-level github:). |
 | `title` | string | optional | pr: PR title. issue (create/edit): issue title. Templates allowed. |
 | `body` | string | optional | http: request body (template allowed). |
 | `head` | string | optional | pr: head branch (default: the run branch). |
@@ -184,6 +185,9 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `adr_paths` | list of string | optional | human_gate: paths whose touch always makes the gate critical (default: docs/adr). |
 | `llm` | boolean | optional | human_gate: use an LLM critique in addition to the heuristics. |
 | `routes` | object | optional | alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic. |
+| `workflow` | string | optional | workflow_dispatch: workflow file name, e.g. eval.yml (literal, no variables). |
+| `ref` | string | optional | workflow_dispatch: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch. |
+| `workflow_inputs` | object | optional | workflow_dispatch: inputs of the workflow; templates allowed. An empty value is left out, an unknown variable fails the step. |
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
 | `item` | string | optional | escalation: the item to escalate (issue/PR reference, template allowed). |
 | `label` | string | optional | escalation: label to apply (default: needs human, ADR 0059). |
@@ -281,6 +285,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `review` | `model` |
 | `pr_review` | `model` |
 | `alert_route` | `routes` |
+| `workflow_dispatch` | `workflow`, `ref` |
 
 ## Trigger types: required fields
 

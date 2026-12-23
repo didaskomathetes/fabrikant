@@ -19,7 +19,7 @@ the raw provider payload in :attr:`raw` for the rare field that has no common na
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -735,6 +735,34 @@ class SignedPush(ABC):
         only, never forced. ``create``: the branch must not exist yet; otherwise its remote head must still be
         ``base``. Returns the new commit sha;
         raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    """One run of a CI workflow. ``conclusion`` is the host's result, empty until ``completed``."""
+
+    id: str
+    url: str
+    completed: bool = False
+    conclusion: str = ""
+
+
+class WorkflowDispatch(ABC):
+    """Code-host capability: start a CI workflow as a separate dispatch identity and read its run.
+
+    Optional like :class:`SignedPush`, with the same rule for credentials (ADR 0078, decision 9): minted on demand,
+    narrowed to the repository and the one permission needed, never outside the server process. The identity is not
+    the push identity: whoever can write workflow files must not hold the right to run and erase them too."""
+
+    @abstractmethod
+    def dispatch_workflow(
+        self, repo: str, identity: str, workflow: str, ref: str, inputs: Mapping[str, str]
+    ) -> WorkflowRun:
+        """Start ``workflow`` (file name) at ``ref`` and return the run it started. Raises :class:`HostingError`."""
+
+    @abstractmethod
+    def workflow_run(self, repo: str, identity: str, run_id: str) -> WorkflowRun:
+        """The current state of run ``run_id``. Raises :class:`HostingError`."""
 
 
 class BaseProvider(Provider):

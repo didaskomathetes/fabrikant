@@ -45,6 +45,8 @@ from .base import (
     RequiredChecks,
     Review,
     SignedPush,
+    WorkflowDispatch,
+    WorkflowRun,
 )
 from .registry import register_provider
 
@@ -514,12 +516,20 @@ def push_permissions(workflows: bool) -> dict[str, str]:
     return dict(PUSH_PERMISSIONS if workflows else PUSH_PERMISSIONS_NO_WORKFLOWS)
 
 
+# What a dispatch identity's token may do: start workflows, or only read their runs while waiting.
+DISPATCH_PERMISSIONS = {"actions": "write", "metadata": "read"}
+RUN_READ_PERMISSIONS = {"actions": "read", "metadata": "read"}
+# The version whose dispatch response names the started run; GitHub's default version may answer without a body.
+DISPATCH_API_VERSION = "2026-03-10"
+RUN_COMPLETED = "completed"
+
+
 def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
     """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
     return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
 
 
-class GitHubProvider(Provider, SignedPush):
+class GitHubProvider(Provider, SignedPush, WorkflowDispatch):
     """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
 
     :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
@@ -964,6 +974,43 @@ class GitHubProvider(Provider, SignedPush):
         token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
         register_secret(token)  # masked in every log line from here on
         return PushCredential(identity=identity, repo=ref.slug, token=token)
+
+    # -- workflow dispatch as a separate identity ----------------------------
+    def _actions_api(self, method: str, repo: str, identity: str, path: str, payload: dict | None = None) -> dict:
+        """An Actions REST call with a token of ``identity`` minted for it (a wait can outlast one token).
+
+        Every failure is a :class:`HostingError` with GitHub's message, never the request."""
+        from .. import ghapp
+        from ..secrets import register_secret
+
+        app = self._app_identity(identity)
+        ref = self.parse_repo(repo)
+        permissions = RUN_READ_PERMISSIONS if method == "GET" else DISPATCH_PERMISSIONS
+        try:
+            token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
+            register_secret(token)  # masked in every log line from here on
+            url = f"{self.API}/repos/{ref.slug}/actions/{path}"
+            return gitops._gh_api(method, url, token, payload, api_version=DISPATCH_API_VERSION)
+        except urllib.error.HTTPError as e:
+            raise HostingError(f"HTTP {e.code}: {ghapp.http_error_message(e)}") from e
+        except RuntimeError as e:
+            raise HostingError(str(e)) from e
+
+    def dispatch_workflow(self, repo, identity, workflow, ref, inputs):
+        path = f"workflows/{urllib.parse.quote(workflow, safe='')}/dispatches"
+        raw = self._actions_api("POST", repo, identity, path, {"ref": ref, "inputs": dict(inputs)})
+        if not raw.get("workflow_run_id"):
+            raise HostingError("GitHub accepted the dispatch but named no run; look for it in the Actions tab")
+        return WorkflowRun(id=str(raw["workflow_run_id"]), url=str(raw.get("html_url") or ""))
+
+    def workflow_run(self, repo, identity, run_id):
+        raw = self._actions_api("GET", repo, identity, f"runs/{urllib.parse.quote(run_id, safe='')}")
+        return WorkflowRun(
+            id=run_id,
+            url=str(raw.get("html_url") or ""),
+            completed=raw.get("status") == RUN_COMPLETED,
+            conclusion=str(raw.get("conclusion") or ""),
+        )
 
     def push_commit(self, root, repo, branch, commit, *, base, create, credential):
         from ..apicommit import ApiPusher  # apicommit imports the hosting package

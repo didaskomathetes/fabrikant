@@ -95,6 +95,10 @@
         }
       }
     },
+    "dispatch_identity": {
+      "type": "string",
+      "description": "Code-host identity that starts CI workflows for `workflow_dispatch` steps. On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID with only `Actions: write`; it must not be the `push_identity`. Its token is minted per call and never given to agents or steps."
+    },
     "push_identity": {
       "type": "string",
       "description": "Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078)."
@@ -378,7 +382,7 @@
         "type": {
           "x-types": "all",
           "type": "string",
-          "description": "Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time."
+          "description": "Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation, workflow_dispatch) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time."
         },
         "name": { "x-types": "all", "type": "string", "description": "Step name (run log, insert anchors, reports)." },
         "gate": {
@@ -463,7 +467,7 @@
           "description": "Step-level prompt context sources for LLM steps (ADR 0008); false disables the project-level context for this step."
         },
         "cmd": { "x-types": ["shell", "agent"], "type": "string", "description": "shell: command (sh -c in the workdir; {variables} substituted)." },
-        "timeout": { "x-types": ["shell", "http", "llm", "agent", "review", "pr_review", "human_gate"], "$ref": "#/$defs/numeric", "description": "Step timeout in seconds (>= 0; shell, http, llm, agent)." },
+        "timeout": { "x-types": ["shell", "http", "llm", "agent", "review", "pr_review", "human_gate", "workflow_dispatch"], "$ref": "#/$defs/numeric", "description": "Step timeout in seconds (>= 0; shell, http, llm, agent). workflow_dispatch: how long to wait for the run (>= 1, default 3600); the run itself goes on." },
         "env": {
           "x-types": ["shell"],
           "type": "object",
@@ -486,7 +490,7 @@
         "track": { "x-types": ["git"], "type": "boolean", "description": "git: track the branch." },
         "detach": { "x-types": ["git"], "type": "boolean", "description": "git: check out the commit of `branch` on origin as a detached HEAD instead of creating a local branch. For read-only loops (review, scan, probe): never collides with another worktree that holds the branch. Not with `commit`, `push` or `track: false`." },
         "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "deprecated": true, "description": "git/pr_review: deprecated, no effect (a warning at load): protected branches are always refused; configure them with the project key `protected_branches`." },
-        "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },
+        "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation", "workflow_dispatch"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation/workflow_dispatch: GitHub repo as owner/name (default: project-level github:)." },
         "title": { "x-types": ["pr", "issue"], "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },
         "body": { "x-types": ["pr", "http", "issue"], "type": "string", "description": "pr: PR body. issue (create/edit): issue body. Templates allowed." },
         "head": { "x-types": ["pr"], "type": "string", "description": "pr: head branch (default: the run branch)." },
@@ -702,6 +706,9 @@
           "additionalProperties": { "type": "string" },
           "description": "alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic."
         },
+        "workflow": { "x-types": ["workflow_dispatch"], "type": "string", "description": "workflow_dispatch: workflow file name, e.g. eval.yml (literal, no variables)." },
+        "ref": { "x-types": ["workflow_dispatch"], "type": "string", "description": "workflow_dispatch: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch." },
+        "workflow_inputs": { "x-types": ["workflow_dispatch"], "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] }, "description": "workflow_dispatch: inputs of the workflow; templates allowed. An empty value is left out, an unknown variable fails the step." },
         "fallback": { "x-types": ["alert_route"], "type": "string", "description": "alert_route: target loop for unknown categories." },
         "item": { "x-types": ["escalation"], "type": "string", "description": "escalation: the item to escalate (issue/PR reference, template allowed)." },
         "label": { "x-types": ["escalation"], "type": "string", "description": "escalation: label to apply (default: needs human, ADR 0059)." },
@@ -752,6 +759,10 @@
         {
           "if": { "properties": { "type": { "const": "alert_route" } } },
           "then": { "required": ["routes"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "workflow_dispatch" } } },
+          "then": { "required": ["workflow", "ref"] }
         },
         {
           "if": { "properties": { "type": { "const": "pr_merge" } } },

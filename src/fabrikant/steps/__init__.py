@@ -17,6 +17,7 @@ from .review import _step_review
 from .shell import _step_shell
 from .state import _step_state
 from .verify import _step_verify
+from .workflow_dispatch import _step_workflow_dispatch
 
 __all__ = [
     "_git",
@@ -39,5 +40,6 @@ __all__ = [
     "_step_shell",
     "_step_state",
     "_step_verify",
+    "_step_workflow_dispatch",
     "_validate_schema",
 ]
