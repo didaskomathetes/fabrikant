@@ -26,8 +26,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .. import config
-from ..context import _substitute
+from ..context import _cap, _substitute
 from ..i18n import t
+from ..secrets import redact_cached
 
 if TYPE_CHECKING:
     from ..flowmap import EffectsFn
@@ -162,9 +163,10 @@ def load_entry_points(*, force: bool = False) -> None:
 # ---------------------------------------------------------------- approval intents
 # One builder per built-in step type, next to the registry that owns the types:
 # a new built-in type cannot be added to config.STEP_TYPES without its intent
-# (tests assert BUILTIN_INTENTS covers STEP_TYPES). Builders are pure and
-# deterministic (no host/LLM calls); run_ctx resolves {variables} first for the
-# fields that decide the wording (PR numbers), intent_for resolves the rest.
+# (tests assert BUILTIN_INTENTS covers STEP_TYPES). Builders are deterministic
+# (no host/LLM calls; the issue preview only reads and validates the local file);
+# run_ctx resolves {variables} first for the fields that decide the wording (PR
+# numbers), intent_for resolves the rest.
 
 
 def _intent_list(value: object) -> list[object]:
@@ -274,18 +276,73 @@ def _pr_merge_intent(step: dict, run_ctx: dict[str, object] | None = None) -> st
     return t("intent.pr_merge", base=base, method=method, repo=repo)
 
 
+class _ResolvedIntent(str):
+    """Intent text already finalized: remaining ``{...}`` is literal, not a run variable."""
+
+
+#: Cap for a ``create_from_file`` gate preview; ``step_run`` stores ``what`` up to 2,000 characters.
+_FILE_PREVIEW_MAX_CHARS = 1_500
+
+
+def _preview_title(title: str) -> str:
+    """Untrusted file title on one plain line (newlines and control characters collapsed)."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in title).split())
+
+
+def _issue_preview_entry(entry: Any, title: str) -> str:
+    """One preview line for a validated file entry: its index, title and dependencies."""
+    deps = [
+        t("intent.issue_file_dep_entry", index=dep.index) if dep.index is not None else f"#{dep.issue_number}"
+        for dep in entry.depends_on
+    ]
+    if deps:
+        return t("intent.issue_file_entry_deps", index=entry.index, title=title, deps=", ".join(deps))
+    return t("intent.issue_file_entry", index=entry.index, title=title)
+
+
+def _issue_from_file_preview(step: dict, ctx: dict[str, object], head: str) -> str:
+    """Gate-time preview of a ``create_from_file`` step: file path and structurally validated entries.
+
+    Reads and parses the local file only — nothing is created or changed on the host. Existing
+    ``#N`` dependencies are checked against the host after approval, before anything is created.
+    Untrusted titles are collapsed to one line and redacted, and the preview is capped so the
+    ``step_run`` request stays within its ``what`` limit and never trips the secret refusal.
+    """
+    from .issue import _parse_issue_file, _read_issue_file  # local: avoid an import cycle
+
+    file = _substitute(str(step.get("file", "")), ctx)
+    base = t("intent.issue_from_file", head=head, file=file)
+    try:
+        entries = _parse_issue_file(_read_issue_file(step, ctx))
+    except ValueError as e:
+        text = t("intent.issue_from_file_invalid", head=head, file=file, error=str(e))
+        return _cap(redact_cached(text), _FILE_PREVIEW_MAX_CHARS)
+    lines = [base, t("intent.issue_file_entries", count=len(entries))]
+    lines += [_issue_preview_entry(entry, _preview_title(entry.title)) for entry in entries]
+    return _cap(redact_cached("\n".join(lines)), _FILE_PREVIEW_MAX_CHARS)
+
+
 def _issue_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
-    """Issue step: number + label diff, so the approver sees what changes."""
+    """Issue step: number + label diff, so the approver sees what changes.
+
+    A ``create_from_file`` step also previews the structurally validated file entries (titles
+    and dependencies) at gate time; an invalid file shows as invalid instead.
+    """
+    ctx = run_ctx or {}
     if step.get("number"):
-        head = t("intent.issue_number", number=step["number"])
+        head = t("intent.issue_number", number=_substitute(str(step["number"]), ctx))
     else:
-        head = t("intent.issue_repo", repo=step.get("repo", ""))
-    action = step.get("action", "")
+        head = t("intent.issue_repo", repo=_substitute(str(step.get("repo", "")), ctx))
+    action = _substitute(str(step.get("action", "")), ctx)
+    if action == "create_from_file":
+        return _ResolvedIntent(_issue_from_file_preview(step, ctx, head))
     if action != "label":
-        return t("intent.issue_action", head=head, action=action)
-    diff = [f"+{lbl}" for lbl in _intent_list(step.get("labels"))]
-    diff += [f"−{lbl}" for lbl in _intent_list(step.get("remove_labels"))]
-    return t("intent.issue_labels", head=head, diff=" ".join(diff) or t("intent.issue_labels_unchanged"))
+        return _ResolvedIntent(t("intent.issue_action", head=head, action=action))
+    diff = [f"+{_substitute(str(lbl), ctx)}" for lbl in _intent_list(step.get("labels"))]
+    diff += [f"−{_substitute(str(lbl), ctx)}" for lbl in _intent_list(step.get("remove_labels"))]
+    return _ResolvedIntent(
+        t("intent.issue_labels", head=head, diff=" ".join(diff) or t("intent.issue_labels_unchanged"))
+    )
 
 
 def _human_gate_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
@@ -363,6 +420,6 @@ def intent_for(step: dict, run_ctx: dict[str, object] | None = None) -> str:
         plugin = get_step(str(step.get("type")))
         builder = plugin.intent if plugin is not None and plugin.intent is not None else default_intent
     intent = builder(step, run_ctx)
-    if run_ctx:
+    if run_ctx and not isinstance(intent, _ResolvedIntent):
         intent = _substitute(intent, run_ctx)
-    return intent
+    return str(intent)

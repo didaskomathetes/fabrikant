@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1190,3 +1191,28 @@ def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch,
 
     assert "no docker" in result
     assert not (tmp_path / "host-marker").exists()
+
+
+def test_verify_host_timeout_kills_grandchildren(tmp_path):
+    """The host verify path kills the whole process group, not just the shell."""
+    pidfile = tmp_path / "pid"
+    command = f"sleep 30 & echo $! > '{pidfile}'; wait"
+    started = time.time()
+
+    assert commands.run_verify(command, tmp_path, 1) == "timeout after 1s"
+    assert time.time() - started < 3
+
+    deadline = time.time() + 3
+    while not (pidfile.is_file() and pidfile.read_text().strip()):
+        assert time.time() < deadline, "grandchild wrote no PID"
+        time.sleep(0.02)
+    pid = int(pidfile.read_text())
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"grandchild {pid} survived the timeout")

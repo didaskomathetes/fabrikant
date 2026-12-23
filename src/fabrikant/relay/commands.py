@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from .. import httpsafe, runs, sandbox
+from .. import httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
@@ -373,11 +373,12 @@ def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.Complet
     """Run the verify command where the agent ran: it executes files the session just changed.
 
     With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
-    GitHub token; otherwise on the host, like the agent itself."""
+    GitHub token; otherwise on the host, like the agent itself. The host path runs in its own
+    process group (`procs.run_group`), so a timeout kills the whole command tree."""
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    return subprocess.run(["sh", "-c", command], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout)
 
 
 def run_verify(command: str, cwd: Path, timeout: int) -> str:

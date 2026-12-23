@@ -44,7 +44,7 @@ Defaults for missing or wrongly typed fields:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -236,6 +236,31 @@ def _failure_kind(d: Mapping[str, Any], failed: bool) -> FailureKind | None:
     return parse_kind(d.get("failure_kind")) if failed else None
 
 
+def _total_usage(base: Usage | None, extras: Sequence[Step]) -> Usage | None:
+    """Usage of a step including its extra visible executions, each counted once.
+
+    The stored base record carries the step's own execution usage; extra records carry theirs
+    (ADR 0097). The read model and cost rollup expose the summed total as the step's usage."""
+    usages = [base, *(e.usage for e in extras)] if base is not None else [e.usage for e in extras]
+    present = [u for u in usages if u is not None]
+    if not present:
+        return None
+    if len(present) == 1:
+        return present[0]
+    costs = [u.cost_usd for u in present if u.cost_usd is not None]
+    return Usage(
+        model=next((u.model for u in present if u.model), ""),
+        provider=next((u.provider for u in present if u.provider), ""),
+        prompt_tokens=sum(u.prompt_tokens for u in present),
+        completion_tokens=sum(u.completion_tokens for u in present),
+        total_tokens=sum(u.total_tokens or u.prompt_tokens + u.completion_tokens for u in present),
+        cost_usd=sum(costs) if costs else None,
+        cache_read_tokens=sum(u.cache_read_tokens for u in present),
+        cache_write_tokens=sum(u.cache_write_tokens for u in present),
+        billing=next((u.billing for u in present if u.billing), ""),
+    )
+
+
 def _parse_step(d: Mapping[str, Any], index: int) -> Step:
     _enum(StepStatus, d.get("status"), f"Step {index}")
     extras = tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY)))
@@ -249,7 +274,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         duration_s=_num(d.get("duration_s")),
         summary=effective_summary(d),
         output=_text(d.get("output")),
-        usage=_parse_usage(d.get("usage")),
+        usage=_total_usage(_parse_usage(d.get("usage")), extras),
         review=_parse_review(d.get("review")),
         verify=tuple(
             VerifyCheck(_text(c.get("name")), bool(c.get("ok")), _text(c.get("output")))

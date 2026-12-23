@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -588,3 +589,713 @@ def test_issue_number_on_gitlab_stays_the_issue(monkeypatch):
     issue._step_issue({"pr_number": "7", "issue_number": "7"}, {"repo": "o/r", "action": "label", "labels": ["x"]})
 
     assert calls == [("PUT", "/issues/7", {"add_labels": "x"})]
+
+
+# ---------------------------------------------------------------- create_from_file (#734)
+
+
+class _FileApi:
+    """Stateful fake GitHub API for create_from_file (issues, sub-issues, dependencies)."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.issues: dict[int, dict] = {}
+        self.by_id: dict[int, int] = {}
+        self.sub_issues: dict[int, set[int]] = {}
+        self.sub_calls: list[tuple[int, int]] = []
+        self.deps: dict[int, list[int]] = {}
+        self.dep_calls: list[tuple[int, int]] = []
+        self.next_number = 101
+        self.reject_duplicate_sub = False
+        self.fail_create_before: int | None = None
+        self.fail_sub_for: set[int] = set()
+        self.create_without_id = False
+        self.store_without_id = False
+
+    def add_issue(self, number: int, **extra) -> dict:
+        raw = {
+            "number": number,
+            "id": 1000 + number,
+            "title": f"T{number}",
+            "body": "",
+            "state": "open",
+            "html_url": f"https://gh/o/r/issues/{number}",
+            "labels": [],
+            **extra,
+        }
+        self.issues[number] = raw
+        self.by_id[int(raw["id"])] = number
+        return raw
+
+    def __call__(self, method, url, token, payload=None, accept=None):
+        assert token == "tok-dev"
+        self.calls.append((method, url, payload))
+        data = payload or {}
+        path = url.split("/repos/o/r", 1)[1]
+        if method == "GET" and path.startswith("/issues?"):
+            return list(self.issues.values())
+        if method == "GET" and "/dependencies/blocked_by" in path:
+            number = int(path.split("/issues/")[1].split("/")[0])
+            return [self.issues[b] for b in self.deps.get(number, []) if b in self.issues]
+        if method == "POST" and path.endswith("/dependencies/blocked_by"):
+            number = int(path.split("/issues/")[1].split("/")[0])
+            blocker = self.by_id[int(data["issue_id"])]
+            self.dep_calls.append((number, blocker))
+            self.deps.setdefault(number, []).append(blocker)
+            return {}
+        if method == "POST" and path.endswith("/sub_issues"):
+            parent = int(path.split("/issues/")[1].split("/")[0])
+            child = self.by_id[int(data["sub_issue_id"])]
+            self.sub_calls.append((parent, child))
+            if self.fail_sub_for and child in self.fail_sub_for:
+                self.fail_sub_for.remove(child)
+                raise http_error(500, url, "err", body=b"boom")
+            linked = self.sub_issues.setdefault(parent, set())
+            if child in linked and self.reject_duplicate_sub:
+                raise http_error(422, url, "err", body=b"already")
+            linked.add(child)
+            return {}
+        match = re.fullmatch(r"/issues/(\d+)", path)
+        if match:
+            number = int(match.group(1))
+            if number not in self.issues:
+                raise http_error(404, url, "not found", body=b"missing")
+            raw = self.issues[number]
+            if method == "GET":
+                return raw
+            if method == "PATCH":
+                for key in ("title", "body", "state"):
+                    if key in data:
+                        raw[key] = data[key]
+                if "milestone" in data:
+                    raw["milestone"] = {"number": data["milestone"]} if data["milestone"] is not None else None
+                return raw
+        if method == "POST" and path == "/issues":
+            if self.fail_create_before is not None:
+                self.fail_create_before -= 1
+                if self.fail_create_before < 0:
+                    raise http_error(500, url, "err", body=b"boom")
+            number = self.next_number
+            self.next_number += 1
+            milestone = data.get("milestone")
+            raw = self.add_issue(
+                number,
+                title=data["title"],
+                body=data["body"],
+                labels=[{"name": lbl} for lbl in data.get("labels", [])],
+                milestone={"number": milestone} if milestone is not None else None,
+            )
+            if self.store_without_id:
+                raw["id"] = None
+            if self.create_without_id:
+                return {**raw, "id": None}
+            return raw
+        raise AssertionError(f"unexpected call {method} {url} {payload}")
+
+
+@pytest.fixture
+def file_api(monkeypatch):
+    fake = _FileApi()
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok-dev")
+    monkeypatch.setattr(gitops, "_gh_api", fake)
+    return fake
+
+
+def _write(tmp_path: Path, entries: object, name: str = "issues.json") -> None:
+    (tmp_path / name).write_text(json.dumps(entries), encoding="utf-8")
+
+
+def test_create_from_file_creates_sub_issues_milestone_and_blocks(file_api, tmp_path):
+    file_api.add_issue(10, milestone={"number": 7})
+    _write(
+        tmp_path,
+        [
+            {"title": "first", "body": "b1", "labels": ["a", "a"]},
+            {"title": "second", "body": None, "depends_on": [0]},
+            {"title": "third", "depends_on": [0]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+
+    assert res["ok"] is True
+    assert sorted(file_api.issues) == [10, 101, 102, 103]
+    assert [file_api.issues[n]["milestone"] for n in (101, 102, 103)] == [{"number": 7}] * 3
+    assert file_api.sub_issues[10] == {101, 102, 103}
+    assert file_api.deps == {102: [101], 103: [101]}
+    assert file_api.dep_calls == [(102, 101), (103, 101)]
+    assert [lbl["name"] for lbl in file_api.issues[101]["labels"]] == ["a"]
+    for n, idx in ((101, 0), (102, 1), (103, 2)):
+        assert f"fabrikant-issue-file parent=10 entry={idx}" in file_api.issues[n]["body"]
+    assert ctx["issue_number"] == "10"
+    assert ctx["created_issues"] == "o/r#101\no/r#102\no/r#103"
+    post_create = [c[2] for c in file_api.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert post_create[0]["body"].startswith("b1\n\n<!--")
+    assert "labels" not in post_create[1] and "milestone" not in post_create
+
+
+def test_create_from_file_uses_explicit_number_as_parent(file_api, tmp_path):
+    file_api.add_issue(10)
+    file_api.add_issue(20)
+    _write(tmp_path, [{"title": "x"}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "number": "20", "file": "issues.json"})
+    assert res["ok"] is True
+    assert file_api.sub_issues[20] == {101} and ctx["issue_number"] == "10"
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [{"title": "ok", "extra": 1}],
+        [{"title": "a"}, {"title": "b", "depends_on": [2]}],
+        [{"title": "a", "depends_on": [0]}],
+        [{"title": "a"}, {"title": "b", "depends_on": [0, 0]}],
+        [{"title": "#not allowed"}],
+        [{"title": "   "}],
+        [{"body": "no title"}],
+        [{"title": 3}],
+        [{"title": "a", "body": 3}],
+        [{"title": "a", "labels": "x"}],
+        [{"title": "a", "labels": [""]}],
+        [{"title": "a", "depends_on": "x"}],
+        [{"title": "a", "depends_on": [True]}],
+        [{"title": "a", "depends_on": ["12"]}],
+        [{"title": "a", "depends_on": ["#0"]}],
+        [{"title": "a", "depends_on": [-1]}],
+        ["not an object"],
+    ],
+)
+def test_create_from_file_invalid_entries_fail_without_creating(file_api, tmp_path, entries):
+    file_api.add_issue(10)
+    _write(tmp_path, entries)
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert file_api.issues.keys() == {10}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"{bad json",
+        b'{"a": 1}',
+        b"\xff\xfe",
+    ],
+)
+def test_create_from_file_invalid_file_content_fails(file_api, tmp_path, content):
+    file_api.add_issue(10)
+    (tmp_path / "issues.json").write_bytes(content)
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert file_api.issues.keys() == {10}
+
+
+@pytest.mark.parametrize(
+    ("field", "limit", "value"),
+    [
+        ("FILE_MAX_BYTES", 20, [{"title": "x" * 100}]),
+        ("FILE_MAX_ENTRIES", 1, [{"title": "a"}, {"title": "b"}]),
+        ("FILE_TITLE_MAX_CHARS", 3, [{"title": "abcd"}]),
+        ("FILE_BODY_MAX_CHARS", 3, [{"title": "a", "body": "abcd"}]),
+    ],
+)
+def test_create_from_file_limits(monkeypatch, file_api, tmp_path, field, limit, value):
+    monkeypatch.setattr(issue, field, limit)
+    file_api.add_issue(10)
+    _write(tmp_path, value)
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert file_api.issues.keys() == {10}
+
+
+def test_create_from_file_path_and_read_errors(monkeypatch, file_api, tmp_path):
+    file_api.add_issue(10)
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    base = {"action": "create_from_file", "repo": "o/r"}
+    for file_value in ("", "/etc/passwd", "../outside.json", "missing.json"):
+        res = issue._step_issue(ctx, base | {"file": file_value})
+        assert res["ok"] is False and res["failure_kind"] == "outcome"
+    (tmp_path / "dir").mkdir()
+    res = issue._step_issue(ctx, base | {"file": "dir"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    # size check after read catches a file that grew between stat and read
+    target = tmp_path / "big.json"
+    target.write_text('[{"title": "a"}]')
+    real_read = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: b"x" * 100 if self == target else real_read(self))
+    monkeypatch.setattr(issue, "FILE_MAX_BYTES", 50)
+    res = issue._step_issue(ctx, base | {"file": "big.json"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
+def test_create_from_file_existing_dependency_links(file_api, tmp_path):
+    file_api.add_issue(10, milestone={"number": 7})
+    file_api.add_issue(50, state="open")
+    _write(tmp_path, [{"title": "x", "depends_on": ["#50"]}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is True
+    assert file_api.deps == {101: [50]}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"state": "closed"},
+        {"pull_request": {}},
+    ],
+)
+def test_create_from_file_invalid_existing_dependency(file_api, tmp_path, extra):
+    file_api.add_issue(10)
+    file_api.add_issue(50, **extra)
+    _write(tmp_path, [{"title": "x", "depends_on": ["#50"]}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert file_api.issues.keys() == {10, 50}
+
+
+def test_create_from_file_missing_existing_dependency_and_other_error(file_api, tmp_path):
+    file_api.add_issue(10)
+    _write(tmp_path, [{"title": "x", "depends_on": ["#404"]}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/r", "file": "issues.json"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is False and res["failure_kind"] == "outcome" and file_api.issues.keys() == {10}
+
+    # a 500 while validating does not create anything either
+    file_api.issues[404] = {"number": 404, "id": 1404, "state": "open"}
+    orig = file_api.__call__
+
+    def failing(method, url, token, payload=None, accept=None):
+        if url.endswith("/issues/404"):
+            raise http_error(500, url, "err", body=b"boom")
+        return orig(method, url, token, payload, accept)
+
+    gitops._gh_api = failing
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is False and file_api.issues.keys() == {10, 404}
+
+
+def test_create_from_file_retry_creates_missing_and_completes_links(file_api, tmp_path):
+    file_api.add_issue(10, milestone={"number": 7})
+    # issue for entry 0 from an earlier partial run, without milestone/sub-issue/dependency link
+    file_api.add_issue(
+        101,
+        body="first\n\n<!-- fabrikant-issue-file parent=10 entry=0 -->",
+        milestone=None,
+    )
+    file_api.next_number = 102
+    _write(
+        tmp_path,
+        [
+            {"title": "first"},
+            {"title": "second", "depends_on": [0]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is True
+    assert file_api.issues.keys() == {10, 101, 102}
+    assert file_api.issues[101]["milestone"] == {"number": 7}
+    assert file_api.sub_issues[10] == {101, 102}
+    assert file_api.deps == {102: [101]}
+    assert ctx["created_issues"] == "o/r#101\no/r#102"
+
+
+def test_create_from_file_retry_already_linked_is_idempotent(file_api, tmp_path):
+    file_api.add_issue(10, milestone={"number": 7})
+    file_api.add_issue(
+        101,
+        body="x\n<!-- fabrikant-issue-file parent=10 entry=0 -->",
+        milestone={"number": 7},
+    )
+    file_api.next_number = 102
+    file_api.add_issue(50)
+    file_api.sub_issues[10] = {101}
+    file_api.deps[101] = [50]
+    file_api.reject_duplicate_sub = True
+    _write(tmp_path, [{"title": "x", "depends_on": ["#50"]}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is True
+    assert file_api.issues.keys() == {10, 50, 101}
+    assert file_api.dep_calls == []
+    assert file_api.sub_calls == [(10, 101)]
+
+
+def test_create_from_file_partial_and_sub_issue_failure_then_retry(file_api, tmp_path):
+    file_api.add_issue(10)
+    _write(tmp_path, [{"title": "a"}, {"title": "b", "depends_on": [0]}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/r", "file": "issues.json"}
+    file_api.fail_sub_for.add(102)
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is False and "500" in res["summary"]
+    # retry: 102 exists already via marker lookup; sub-issue and dependency links are completed
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert file_api.issues.keys() == {10, 101, 102}
+    assert file_api.sub_issues[10] == {101, 102}
+    assert file_api.deps == {102: [101]}
+
+
+def test_create_from_file_issue_id_fallback_and_missing(file_api, tmp_path):
+    file_api.add_issue(10)
+    _write(tmp_path, [{"title": "a"}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/r", "file": "issues.json"}
+    file_api.create_without_id = True
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True  # get_issue fallback supplies the id
+
+    # a missing host id fails cleanly before linking
+    file_api.issues.clear()
+    file_api.add_issue(10)
+    file_api.create_without_id = False
+    file_api.store_without_id = True
+    file_api.next_number = 201
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
+def test_find_existing_skips_prs_other_parents_and_paginates():
+    from fabrikant.hosting.base import Issue
+
+    def item(body: str, *, pr: bool = False) -> Issue:
+        return Issue(number=1, title="", body=body, state="open", labels=[], url="", is_pr=pr)
+
+    pages = [
+        [
+            item("<!-- fabrikant-issue-file parent=10 entry=0 -->", pr=True),
+            item("<!-- fabrikant-issue-file parent=11 entry=0 -->"),
+            *[item("no marker") for _ in range(98)],
+        ],
+        [item("<!-- fabrikant-issue-file parent=10 entry=1 -->")],
+    ]
+
+    class StubProvider:
+        def __init__(self):
+            self.calls: list[int] = []
+
+        def list_issues(self, repo, **kw):
+            self.calls.append(kw["page"])
+            return pages[kw["page"] - 1]
+
+    provider = StubProvider()
+    found = issue._find_existing("o/r", 10, provider)  # type: ignore[arg-type]
+    assert list(found) == [1]
+    assert provider.calls == [1, 2]
+
+
+def test_create_from_file_intent_names_file():
+    from fabrikant.steps.registry import _issue_intent
+
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "slices.json"}
+    out = _issue_intent(step)
+    assert "slices.json" in out and "#10" in out
+
+
+def test_create_from_file_intent_previews_entries(monkeypatch, api, tmp_path):
+    """The gate text lists validated titles and dependencies, read locally only."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.steps.registry import _issue_intent
+
+    _write(
+        tmp_path,
+        [
+            {"title": "first"},
+            {"title": "second {issue_number}", "depends_on": [0, "#50"]},
+        ],
+        name="slices.json",
+    )
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "slices.json"}
+    out = _issue_intent(step, {"issue_number": "42", "workdir": str(tmp_path)})
+    assert "slices.json" in out and "#10" in out
+    assert "first" in out
+    assert "second {issue_number}" in out  # untrusted title is not run-var substituted
+    assert "entry 0" in out and "#50" in out
+    assert api.calls == []
+
+
+def test_create_from_file_intent_shows_invalid_file(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.steps.registry import _issue_intent
+
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "issues.json"}
+    ctx: dict[str, object] = {"issue_number": "10", "workdir": str(tmp_path)}
+    out = _issue_intent(step, ctx)
+    assert "invalid" in out and "issues.json" in out and "Entries" not in out
+
+    _write(tmp_path, [{"title": "ok"}, {"title": "#bad"}])
+    out = _issue_intent(step, ctx)
+    assert "invalid" in out and "Entries" not in out and "ok" not in out
+    assert api.calls == []
+
+
+def test_create_from_file_intent_caps_long_preview(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.steps.registry import _issue_intent
+
+    entries = [{"title": f"entry-{i} " + "x" * 240} for i in range(8)]
+    _write(tmp_path, entries)
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "issues.json"}
+    out = _issue_intent(step, {"issue_number": "10", "workdir": str(tmp_path)})
+    assert "issues.json" in out and "entry-0" in out
+    assert len(out) < 1_800  # leaves room under the step_run `what` limit of 2,000
+    assert "entry-7" not in out
+    assert api.calls == []
+
+
+def test_create_from_file_intent_sanitizes_untrusted_titles(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.secrets import secret_shapes
+    from fabrikant.steps.registry import _issue_intent
+
+    _write(
+        tmp_path,
+        [
+            {"title": "rotate leaked sk-1234567890abcdef key"},
+            {"title": "x\nissue: https://evil\x1b[31m"},
+        ],
+    )
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "issues.json"}
+    out = _issue_intent(step, {"issue_number": "10", "workdir": str(tmp_path)})
+    assert "sk-1234567890abcdef" not in out and "[REDACTED]" in out
+    assert "x issue: https://evil" in out and "\x1b" not in out and "\nissue:" not in out
+    assert secret_shapes(out) == []
+    assert api.calls == []
+
+
+def test_create_from_file_approval_context_previews_without_host_state(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.engine import _approval_context
+
+    _write(tmp_path, [{"title": "first"}, {"title": "second", "depends_on": [0]}])
+    step = {
+        "type": "issue",
+        "action": "create_from_file",
+        "repo": "o/r",
+        "number": "10",
+        "file": "issues.json",
+        "approval": True,
+    }
+    req = _approval_context(
+        {"github": "o/r"},
+        "on_issue:#10",
+        reason="gate",
+        step=step,
+        run_ctx={"issue_number": "10", "workdir": str(tmp_path)},
+    )
+    assert "first" in req.what and "second" in req.what and "entry 0" in req.what
+    assert api.calls == []
+
+
+def test_create_from_file_dependency_without_id_fails_after_create(file_api, tmp_path):
+    file_api.add_issue(10)
+    file_api.add_issue(50)
+    file_api.issues[50]["id"] = None
+    _write(tmp_path, [{"title": "x", "depends_on": ["#50"]}])
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert 101 in file_api.issues
+
+
+# ---------------------------------------------------------------- create_from_file on GitLab
+
+
+class _GitLabFileApi:
+    """Stateful fake GitLab API for create_from_file (issues, related links, milestones)."""
+
+    def __init__(self, *, links_supported: bool = True):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.issues: dict[int, dict] = {}
+        self.links: list[tuple[int, int]] = []
+        self.links_supported = links_supported
+        self.next_iid = 101
+        self.next_id = 1001
+        self.fail_create_before: int | None = None
+
+    def add_issue(self, iid: int, **extra) -> dict:
+        raw = {
+            "iid": iid,
+            "id": 1000 + iid,
+            "project_id": 42,
+            "title": f"T{iid}",
+            "description": "",
+            "state": "opened",
+            "labels": [],
+            "web_url": f"https://gl/o/n/-/issues/{iid}",
+            "milestone": None,
+            **extra,
+        }
+        self.issues[iid] = raw
+        return raw
+
+    def __call__(self, method, path, payload=None, *, raw=False):
+        self.calls.append((method, path, payload))
+        data = payload or {}
+        path_only, _, query = path.partition("?")
+        if method == "GET" and path_only == "/projects/o%2Fn/issues":
+            return list(self.issues.values())
+        if method == "GET" and path_only.startswith("/projects/o%2Fn/issues/"):
+            iid = int(path_only.rsplit("/", 1)[1])
+            if iid not in self.issues:
+                raise http_error(404, path, "missing", body=b"missing")
+            return self.issues[iid]
+        if method == "POST" and path_only == "/projects/o%2Fn/issues":
+            if self.fail_create_before is not None:
+                self.fail_create_before -= 1
+                if self.fail_create_before < 0:
+                    self.fail_create_before = None
+                    raise http_error(500, path, "boom", body=b"boom")
+            iid = self.next_iid
+            self.next_iid += 1
+            mid = data.get("milestone_id")
+            raw = self.add_issue(
+                iid,
+                id=self.next_id,
+                title=data["title"],
+                description=data.get("description", ""),
+                labels=data.get("labels", "").split(",") if data.get("labels") else [],
+                milestone={"id": mid} if mid is not None else None,
+            )
+            self.next_id += 1
+            return raw
+        if method == "PUT" and path_only.startswith("/projects/o%2Fn/issues/"):
+            iid = int(path_only.rsplit("/", 1)[1])
+            raw = self.issues[iid]
+            if "description" in data:
+                raw["description"] = data["description"]
+            if "milestone_id" in data:
+                mid = data["milestone_id"]
+                raw["milestone"] = {"id": mid} if mid else None
+            return raw
+        if method == "POST" and path_only.endswith("/links"):
+            if not self.links_supported:
+                raise http_error(405, path, "unsupported", body=b"no links")
+            parent = int(path_only.split("/issues/")[1].split("/")[0])
+            child = int(data["target_issue_iid"])
+            if (parent, child) in self.links:
+                raise http_error(409, path, "already linked", body=b"exists")
+            self.links.append((parent, child))
+            return {}
+        raise AssertionError(f"unexpected GitLab call {method} {path} {payload}")
+
+
+def _gitlab_file_api(monkeypatch, **kw):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    fake = _GitLabFileApi(**kw)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_request",
+        lambda self, method, path, payload=None, *, raw=False: fake(method, path, payload, raw=raw),
+    )
+    monkeypatch.setattr(issue, "get_provider", lambda repo: GitLabProvider())
+    return fake
+
+
+def test_create_from_file_gitlab_links_related_milestone_and_blocks(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch)
+    fake.add_issue(10, milestone={"id": 7})
+    fake.add_issue(50, state="opened")
+    _write(
+        tmp_path,
+        [
+            {"title": "first", "body": "b1"},
+            {"title": "second", "depends_on": [0, "#50"]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/n", "file": "issues.json"})
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    assert fake.issues[101]["milestone"] == {"id": 7}
+    assert fake.issues[102]["milestone"] == {"id": 7}
+    assert fake.links == [(10, 101), (10, 102)]
+    assert fake.issues[102]["description"].count("Blocked by #101") == 1
+    assert fake.issues[102]["description"].count("Blocked by #50") == 1
+    assert "Part of #10" not in fake.issues[101]["description"]
+    assert ctx["created_issues"] == "o/n#101\no/n#102"
+
+
+def test_create_from_file_gitlab_body_fallback_without_links(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch, links_supported=False)
+    fake.add_issue(10, milestone={"id": 7})
+    fake.add_issue(50, state="opened")
+    _write(
+        tmp_path,
+        [
+            {"title": "first", "body": "b1"},
+            {"title": "second", "depends_on": [0, "#50"]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/n", "file": "issues.json"})
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    assert "Part of #10" in fake.issues[101]["description"]
+    assert "Part of #10" in fake.issues[102]["description"]
+    assert "Blocked by #101" in fake.issues[102]["description"]
+    assert "Blocked by #50" in fake.issues[102]["description"]
+    assert all("fabrikant-issue-file" in fake.issues[n]["description"] for n in (101, 102))
+    assert fake.links == []
+
+
+def test_create_from_file_gitlab_retry_completes_links_and_body_without_duplicates(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch, links_supported=False)
+    fake.add_issue(10, milestone={"id": 7})
+    fake.add_issue(
+        101,
+        description="first\n\n<!-- fabrikant-issue-file parent=10 entry=0 -->",
+        milestone=None,
+    )
+    fake.add_issue(50, state="opened")
+    fake.next_iid = 102
+    _write(
+        tmp_path,
+        [
+            {"title": "first"},
+            {"title": "second", "depends_on": [0, "#50"]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/n", "file": "issues.json"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    assert fake.issues[101]["milestone"] == {"id": 7}
+    assert "Part of #10" in fake.issues[101]["description"]
+    assert "Part of #10" in fake.issues[102]["description"]
+    assert "Blocked by #101" in fake.issues[102]["description"]
+    assert "Blocked by #50" in fake.issues[102]["description"]
+    # retry is idempotent: no duplicate links or body lines
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    for n in (101, 102):
+        assert fake.issues[n]["description"].count("Part of #10") == 1
+    assert fake.issues[102]["description"].count("Blocked by #101") == 1
+    assert fake.issues[102]["description"].count("Blocked by #50") == 1
+
+
+def test_create_from_file_gitlab_partial_failure_then_retry_supported(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch)
+    fake.add_issue(10, milestone={"id": 7})
+    _write(tmp_path, [{"title": "a"}, {"title": "b", "depends_on": [0]}])
+    fake.fail_create_before = 1
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/n", "file": "issues.json"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is False and "500" in res["summary"]
+    assert sorted(fake.issues) == [10, 101]
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 101, 102]
+    assert fake.links == [(10, 101), (10, 102)]
+    assert "Blocked by #101" in fake.issues[102]["description"]

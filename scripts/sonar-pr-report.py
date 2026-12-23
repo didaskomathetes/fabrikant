@@ -90,6 +90,7 @@ METRIC_LABELS = {
 }
 SEVERITY_ORDER = ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")
 ISSUE_PAGE_SIZE = 500
+METRIC_SEARCH_PAGE_SIZE = 500  # the API's maximum; a longer (truncated) list means: request all metrics
 MAX_ISSUE_PAGES = 20  # upper bound: 10k issues are enough for a PR report
 HTTP_TIMEOUT_S = 30
 MAX_LISTED_ISSUES = 50
@@ -456,12 +457,37 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
     return issues
 
 
+def known_metrics(host: str, token: str) -> frozenset[str] | None:
+    """Metric keys the instance defines, or None when the list is unreadable, empty or truncated.
+
+    The measures API rejects the whole request (404) when one requested key is unknown, and not every
+    SonarQube edition or version defines every `new_*` metric (e.g. `new_cognitive_complexity`)."""
+    try:
+        data = sonar_get(host, token, "/api/metrics/search", {"ps": METRIC_SEARCH_PAGE_SIZE})
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("metrics"), list):
+        return None
+    metrics: list[object] = data["metrics"]
+    paging = data.get("paging")
+    total = paging.get("total") if isinstance(paging, dict) else None
+    if isinstance(total, int) and total > len(metrics):
+        return None  # truncated list: a defined metric could be missing from it
+    keys = frozenset(str(m.get("key")) for m in metrics if isinstance(m, dict) and m.get("key"))
+    # Same rules as the metric filter in scripts/sonar-scan.sh: empty or unreadable -> request all.
+    return keys or None
+
+
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
     """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
     PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values.
+    Only metrics the instance defines are requested (`known_metrics`; all of them when the list is
+    unreadable), so an unknown one is reported as not measured instead of failing the call.
     Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
-    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
+    known = known_metrics(host, token)
+    requested = [m for m in METRICS if known is None or m in known] or list(METRICS)  # none defined: request all
+    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(requested), "pullRequest": pull_request}
     try:
         data = sonar_get(host, token, "/api/measures/component", params)
     except (OSError, ValueError):

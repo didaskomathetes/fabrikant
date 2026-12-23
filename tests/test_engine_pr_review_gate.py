@@ -12,11 +12,13 @@ import json
 
 from helpers import gate_context
 
-from fabrikant import gitops
+from fabrikant import gitops, sessionlog
+from fabrikant.costs import run_cost
 from fabrikant.decisions import service
 from fabrikant.decisions.model import Actor
 from fabrikant.decisions.runlink import waiting_on
 from fabrikant.engine import run_loop
+from fabrikant.runstore import parse_run
 from fabrikant.steps import pr_review
 
 REPO = "o/r"
@@ -31,7 +33,7 @@ CHANGES = json.dumps(
 )
 
 
-def _write_spec(projects_dir, tmp_path, name):
+def _write_spec(projects_dir, tmp_path, name, max_rounds=2):
     root = tmp_path / f"root-{name}"
     root.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -44,7 +46,7 @@ def _write_spec(projects_dir, tmp_path, name):
         "        type: pr_review",
         "        repo: o/r",
         "        model: review-model",
-        "        max_rounds: 2",
+        f"        max_rounds: {max_rounds}",
         "      - name: merge",
         "        type: pr_merge",
         "        repo: o/r",
@@ -54,7 +56,8 @@ def _write_spec(projects_dir, tmp_path, name):
     (projects_dir / f"{name}.fabrikant.yaml").write_text("\n".join(lines) + "\n")
 
 
-def _patch_externals(monkeypatch):
+def _patch_externals(monkeypatch, *, verdicts=None, clean_first_status=True):
+    verdicts = list(verdicts or [CHANGES, APPROVED])
     state = {"head": OLD_HEAD, "status_calls": 0, "review_n": 0}
     calls = {"reviews": [], "merge": [], "agent": [], "prompts": [], "git": [], "pushes": []}
 
@@ -102,7 +105,7 @@ def _patch_externals(monkeypatch):
         state["review_n"] += 1
         return {
             "ok": True,
-            "output": CHANGES if state["review_n"] == 1 else APPROVED,
+            "output": verdicts[min(state["review_n"] - 1, len(verdicts) - 1)],
             "usage": {"total_tokens": 1},
         }
 
@@ -110,7 +113,7 @@ def _patch_externals(monkeypatch):
         calls["git"].append(args)
         if args == ("status", "--porcelain"):
             state["status_calls"] += 1
-            return "" if state["status_calls"] == 1 else "M f.txt"
+            return ("" if state["status_calls"] == 1 else "M f.txt") if clean_first_status else "M f.txt"
         if args == ("rev-parse", "--abbrev-ref", "HEAD"):
             return PR_HEAD_REF
         if args == ("rev-parse", "HEAD"):
@@ -161,6 +164,18 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
     assert pending["head"] == OLD_HEAD
     assert pending["round"] == 0
     assert pending["findings"] == [{"severity": "high", "text": "bug in a.py"}]
+    # The own record stays the first review round (own output/summary/usage, status waiting);
+    # the paused fix session is already visible under it.
+    paused_step = paused["steps"][0]
+    assert paused_step["status"] == "waiting"
+    assert paused_step["output"] == CHANGES and "bug in a.py" in paused_step["summary"]
+    assert paused_step["usage"] == {"total_tokens": 1}
+    assert [e["name"] for e in paused_step["extra_records"]] == ["review · fix 1"]
+    assert [e["type"] for e in paused_step["extra_records"]] == ["agent"]
+    assert paused_step["extra_records"][0]["status"] == "pass"
+    assert paused_step["extra_records"][0]["usage"] == {"total_tokens": 1}
+    assert "Changed files:" in paused_step["extra_records"][0]["output"]
+    assert "no changes" in paused_step["extra_records"][0]["output"]
 
     request_id = waiting_on(paused)
     assert request_id
@@ -202,3 +217,52 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
     assert pr_review.APPROVED_HEAD_CTX not in resumed["vars"]
     assert pr_review.APPROVED_HEAD_NUMBER_CTX not in resumed["vars"]
     assert resumed["vars"][pr_review.VERIFIED_HEAD_CTX] == NEW_HEAD
+    # The resumed step keeps its pre-pause record and appended executions, never duplicating fix 1.
+    resumed_step = resumed["steps"][0]
+    assert resumed_step["status"] == "pass" and resumed_step["type"] == "pr_review"
+    assert resumed_step["output"] == CHANGES and "bug in a.py" in resumed_step["summary"]
+    assert resumed_step["usage"] == {"total_tokens": 1}
+    assert [e["name"] for e in resumed_step["extra_records"]] == [
+        "review · fix 1",
+        "review · fix 2",
+        "review · round 2",
+    ]
+    assert [e["type"] for e in resumed_step["extra_records"]] == ["agent", "agent", "agent"]
+    assert [e["status"] for e in resumed_step["extra_records"]] == ["pass", "pass", "pass"]
+    assert [e["usage"] for e in resumed_step["extra_records"]] == [{"total_tokens": 1}] * 3
+    # Typed run model and cost rollup count all four sessions once (base round 1 + fix 1 + fix 2 + round 2).
+    typed = parse_run(resumed, "p")
+    assert typed.steps[0].usage and typed.steps[0].usage.total_tokens == 4
+    assert [e.name for e in typed.steps[0].extra_records] == [e["name"] for e in resumed_step["extra_records"]]
+    assert run_cost(typed).totals.total_tokens == 4
+    # The trace has one step block per execution: base review and each extra record, each with its own usage.
+    events = sessionlog.session_log_dump(resumed["id"])["events"]
+    done = [
+        (e["step_name"], e["status"], json.loads(e["data"]).get("usage")) for e in events if e["kind"] == "step_done"
+    ]
+    assert done.count(("review", "pass", {"total_tokens": 1})) == 1
+    for name in ("review · fix 1", "review · fix 2", "review · round 2"):
+        assert done.count((name, "pass", {"total_tokens": 1})) == 1
+    starts = [e["step_name"] for e in events if e["kind"] == "step_start"]
+    assert starts.count("review · fix 1") == 1 and starts.count("review · round 2") == 1
+
+
+def test_pr_review_exhausted_rounds_fail_after_recording_every_round(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """Intermediate changes_requested don't fail early; after max_rounds the step fails with all rounds recorded."""
+    calls = _patch_externals(monkeypatch, verdicts=[CHANGES], clean_first_status=False)
+    _write_spec(projects_dir, tmp_path, "review_exhausted", max_rounds=1)
+    rec = run_loop("review_exhausted", "review", trigger="on_pr:#7", initial_vars=_initial_vars())
+    assert rec["status"] == "fail"
+    step = rec["steps"][0]
+    assert step["name"] == "review" and step["status"] == "fail"
+    assert "changes_requested" in step["summary"]
+    assert step["output"] == CHANGES and step["usage"] == {"total_tokens": 1}
+    assert [e["name"] for e in step["extra_records"]] == ["review · fix 1", "review · round 2"]
+    assert [e["status"] for e in step["extra_records"]] == ["pass", "pass"]
+    fix_rec, round_rec = step["extra_records"]
+    assert "committed and pushed" in fix_rec["output"] and fix_rec["usage"] == {"total_tokens": 1}
+    assert "changes_requested" in round_rec["summary"] and "bug in a.py" in round_rec["summary"]
+    assert round_rec["usage"] == {"total_tokens": 1}
+    assert len(calls["pushes"]) == 1 and calls["reviews"][-1][1]["event"] == "REQUEST_CHANGES"
+    assert len(calls["reviews"]) == 2
+    assert parse_run(rec, "p").steps[0].usage.total_tokens == 3

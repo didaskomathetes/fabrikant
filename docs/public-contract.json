@@ -769,7 +769,7 @@
   "spec/step-type/http/url": {"constraint": true, "required": true},
   "spec/step-type/human_gate": {},
   "spec/step-type/issue": {},
-  "spec/step-type/issue/action": {"constraint": true, "values": ["\"block\"", "\"close\"", "\"create\"", "\"edit\"", "\"label\"", "\"list\""]},
+  "spec/step-type/issue/action": {"constraint": true, "values": ["\"block\"", "\"close\"", "\"create\"", "\"create_from_file\"", "\"edit\"", "\"label\"", "\"list\""]},
   "spec/step-type/llm": {},
   "spec/step-type/llm/prompt": {"constraint": true, "required": true},
   "spec/step-type/notify": {},

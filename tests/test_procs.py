@@ -41,6 +41,21 @@ def test_run_group_returns_output_and_code():
     assert not procs._live  # no longer registered after exit
 
 
+def test_run_group_bytes_mode():
+    p = procs.run_group(["sh", "-c", "printf out; printf err >&2; exit 3"], timeout=10, text=False)
+    assert (p.returncode, p.stdout, p.stderr) == (3, b"out", b"err")
+    assert not procs._live
+
+
+def test_run_group_bytes_mode_cancel_decodes_partial_output():
+    from fabrikant.cancellation import RunCanceled
+
+    with pytest.raises(RunCanceled) as ei:
+        procs.run_group(["sh", "-c", "printf out; sleep 30"], timeout=10, text=False, cancel=lambda: True)
+    assert ei.value.output == "out" and ei.value.stderr == ""
+    assert not procs._live
+
+
 @pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_run_group_timeout_kills_grandchildren(tmp_path):
     """Regression: subprocess.run killed only `sh`; the actual command kept running."""
