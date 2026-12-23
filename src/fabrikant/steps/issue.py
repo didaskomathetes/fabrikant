@@ -49,12 +49,13 @@ in `created_issues` as `repo#N` (the tier gate lists it), `list` the `emit` vari
 
 `create_from_file` files a JSON array of `{title, body, labels, depends_on}` entries as sub-issues of
 the parent `number` (default: the run's `issue_number`), with the parent's milestone and native
-`blocked_by` links. `depends_on` entries are earlier entry indices or existing open issues as `#N`.
-The file is validated completely before anything is created. Limits: at most
-`FILE_MAX_BYTES` bytes, `FILE_MAX_ENTRIES` entries, `FILE_TITLE_MAX_CHARS` title chars and
-`FILE_BODY_MAX_CHARS` body chars. Each body carries a marker naming parent and entry, so a retry
-recognises existing issues, creates only missing ones and completes missing links. Created issues
-are registered in `created_issues`; the parent's `issue_number` is left unchanged.
+`blocked_by` links. Hosts without native child/related issues or native dependencies (GitLab) get
+explicit `Part of #N` / `Blocked by #N` lines in the created body. `depends_on` entries are earlier
+entry indices or existing open issues as `#N`. The file is validated completely before anything is
+created. Limits: at most `FILE_MAX_BYTES` bytes, `FILE_MAX_ENTRIES` entries, `FILE_TITLE_MAX_CHARS`
+title chars and `FILE_BODY_MAX_CHARS` body chars. Each body carries a marker naming parent and entry,
+so a retry recognises existing issues, creates only missing ones and completes missing links.
+Created issues are registered in `created_issues`; the parent's `issue_number` is left unchanged.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ from pathlib import Path
 from ..context import _cond_matches, _substitute, step_workdir
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import Provider, get_provider
-from ..hosting.base import HostingRefused, Issue
+from ..hosting.base import HostingNotSupported, HostingRefused, Issue
 from ..i18n import t
 from ..runmodel import FailureKind, register_created_issues
 from .pr import normalize_labels
@@ -407,6 +408,98 @@ def _issue_id(provider: Provider, repo: str, issue: Issue) -> int | None:
     return provider.get_issue(repo, issue.number).id
 
 
+def _with_body_lines(body: str, lines: list[str]) -> tuple[str, int]:
+    """Add missing explicit fallback lines, keeping the file marker at the end. Returns (body, added)."""
+    present = set(body.splitlines())
+    missing = [line for line in lines if line not in present]
+    if not missing:
+        return body, 0
+    addition = "\n".join(missing)
+    marker_pos = body.rfind("<!-- fabrikant-issue-file ")
+    if marker_pos >= 0:
+        before = body[:marker_pos].rstrip()
+        after = body[marker_pos:]
+        return (f"{before}\n\n{addition}\n\n{after}" if before else f"{addition}\n\n{after}"), len(missing)
+    return (f"{body}\n\n{addition}" if body else addition), len(missing)
+
+
+def _dep_targets(entry: _FileEntry, created: dict[int, Issue], existing_deps: dict[int, Issue]) -> list[Issue]:
+    targets: list[Issue] = []
+    for dep in entry.depends_on:
+        if dep.index is not None:
+            targets.append(created[dep.index])
+        else:
+            assert dep.issue_number is not None
+            targets.append(existing_deps[dep.issue_number])
+    return targets
+
+
+def _link_parent(provider: Provider, repo: str, parent: int, issue_id: int, is_new: bool) -> bool:
+    """Link the issue to the parent; return False when the host has no native parent relation."""
+    try:
+        provider.add_sub_issue(repo, parent, sub_issue_id=issue_id)
+    except HostingNotSupported:
+        return False
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405):  # endpoint not available on this host → body fallback
+            return False
+        # A retry may find the sub-issue link already present.
+        if is_new or e.code not in (400, 409, 422):
+            raise
+    return True
+
+
+def _link_dependencies(
+    provider: Provider,
+    repo: str,
+    issue: Issue,
+    targets: list[Issue],
+    is_new: bool,
+    native_deps: bool | None,
+) -> tuple[bool | None, int, list[str], int | None]:
+    """Link ``targets`` natively or return explicit body lines; also returns an unresolved target number."""
+    fallback_lines: list[str] = []
+    linked_count = 0
+    if native_deps is False:
+        current_deps: set[int] = set()
+    elif is_new:
+        current_deps = set()
+    else:
+        try:
+            current_deps = {b.number for b in provider.issue_dependencies(repo, issue.number)}
+        except HostingNotSupported:
+            native_deps = False
+            current_deps = set()
+    for target in targets:
+        if native_deps is False:
+            fallback_lines.append(f"Blocked by #{target.number}")
+            continue
+        if target.number in current_deps:
+            continue
+        target_id = _issue_id(provider, repo, target)
+        if target_id is None:
+            return native_deps, linked_count, fallback_lines, target.number
+        try:
+            provider.add_issue_dependency(repo, issue.number, blocker_id=target_id)
+        except HostingNotSupported:
+            native_deps = False
+            fallback_lines.append(f"Blocked by #{target.number}")
+            continue
+        current_deps.add(target.number)
+        linked_count += 1
+    return native_deps, linked_count, fallback_lines, None
+
+
+def _write_fallback_body(provider: Provider, repo: str, issue: Issue, body: str, fallback_lines: list[str]) -> int:
+    """Add explicit fallback lines to ``issue``'s body when missing; returns how many lines were added."""
+    if not fallback_lines:
+        return 0
+    new_body, added = _with_body_lines(body, fallback_lines)
+    if added:
+        provider.edit_issue(repo, issue.number, body=new_body)
+    return added
+
+
 def _create_from_file(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> dict:
     """Create issues from a validated JSON file, idempotently, linked to the parent."""
     try:
@@ -427,13 +520,24 @@ def _create_from_file(ctx: dict, step: dict, repo: str, number: str, provider: P
     created: dict[int, Issue] = {}
     created_count = 0
     linked_count = 0
+    native_parent: bool | None = None
+    native_deps: bool | None = None
     for entry in entries:
+        targets = _dep_targets(entry, created, existing_deps)
         existing_issue = existing.get(entry.index)
+        fallback_before = []
+        if native_parent is False:
+            fallback_before.append(f"Part of #{parent}")
+        if native_deps is False:
+            fallback_before.extend(f"Blocked by #{target.number}" for target in targets)
         if existing_issue is None:
+            initial_body = _marked_body(entry.body, number, entry.index)
+            if fallback_before:
+                initial_body, _ = _with_body_lines(initial_body, fallback_before)
             issue = provider.create_issue(
                 repo,
                 entry.title,
-                _marked_body(entry.body, number, entry.index),
+                initial_body,
                 entry.labels or None,
                 milestone=parent_milestone,
             )
@@ -449,30 +553,22 @@ def _create_from_file(ctx: dict, step: dict, repo: str, number: str, provider: P
         issue_id = _issue_id(provider, repo, issue)
         if issue_id is None:
             return _fail(t("steps.issue.file_issue_without_id", number=issue.number), Failure(FailureKind.OUTCOME))
-        try:
-            provider.add_sub_issue(repo, parent, sub_issue_id=issue_id)
-        except urllib.error.HTTPError as e:
-            # A retry may find the sub-issue link already present.
-            if is_new or e.code not in (409, 422):
-                raise
-        if is_new:
-            current_deps: set[int] = set()
-        else:
-            current_deps = {b.number for b in provider.issue_dependencies(repo, issue.number)}
-        for dep in entry.depends_on:
-            if dep.index is not None:
-                target = created[dep.index]
-            else:
-                assert dep.issue_number is not None
-                target = existing_deps[dep.issue_number]
-            if target.number in current_deps:
-                continue
-            target_id = _issue_id(provider, repo, target)
-            if target_id is None:
-                return _fail(t("steps.issue.file_issue_without_id", number=target.number), Failure(FailureKind.OUTCOME))
-            provider.add_issue_dependency(repo, issue.number, blocker_id=target_id)
-            current_deps.add(target.number)
-            linked_count += 1
+
+        fallback_lines: list[str] = []
+        if native_parent is None or native_parent:
+            native_parent = _link_parent(provider, repo, parent, issue_id, is_new)
+        if native_parent is False:
+            fallback_lines.append(f"Part of #{parent}")
+
+        native_deps, linked, fallback_deps, missing = _link_dependencies(
+            provider, repo, issue, targets, is_new, native_deps
+        )
+        linked_count += linked
+        fallback_lines.extend(fallback_deps)
+        if missing is not None:
+            return _fail(t("steps.issue.file_issue_without_id", number=missing), Failure(FailureKind.OUTCOME))
+        body = initial_body if is_new else issue.body
+        linked_count += _write_fallback_body(provider, repo, issue, body, fallback_lines)
     summary = t(
         "steps.issue.file_created",
         v1=created_count,
