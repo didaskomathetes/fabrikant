@@ -85,6 +85,15 @@ WAIT_POLL_S = 1.0
 #: Seconds between ``--wait`` progress notices ("still waiting — is a server running?").
 WAIT_NOTICE_S = 60.0
 
+# Repeated message keys (SonarQube python:S1192): referenced as module constants.
+MSG_CLI_ERROR = "cli.error"
+MSG_RUN_LIMIT = "cli.run_limit"
+MSG_RUN_NOT_FOUND = "chat.run_not_found"
+MSG_RUN_NOT_FOUND_SHORT = "cli.run_not_found_short"
+MSG_REPLAY_SIDE_EFFECTS = "cli.replay.side_effects"
+MSG_APPROVE_RECORDED = "cli.approve_recorded"
+MSG_MEMORY_GLOBAL = "memory.global"
+
 
 def cmd_init(args):
     """Scaffold a user project directory (ADR 0069)."""
@@ -245,38 +254,47 @@ def cmd_project(args):
     try:
         spec = spec_sources.register_target(args.path, paused=args.paused, actor=_cli_actor())
     except ValueError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     print(t("cli.registered", spec=spec))
     if args.paused:
         print(t("cli.project_paused", project=load_spec(spec)["name"]))
 
 
-def cmd_template(args):
-    """template list / template create — template library (ADR 0067)."""
-    if args.template_cmd == "list":
-        broken = False
-        for tpl in templates.list_templates():
-            if tpl.error:
-                broken = True
-                print(t("templates.list_error", name=tpl.name, source=tpl.source, error=tpl.error))
-                continue
-            print(t("templates.list_ok", name=tpl.name, source=tpl.source, description=tpl.description))
-            print(t("templates.list_required", items=", ".join(tpl.required) or t("templates.list_none")))
-            if tpl.defaults:
-                print(t("templates.list_defaults", items=", ".join(tpl.defaults)))
-        if broken:
-            sys.exit(1)
-        return
-    # create
+def _print_template_list() -> None:
+    """``template list``: print every template, exiting non-zero if one is broken."""
+    broken = False
+    for tpl in templates.list_templates():
+        if tpl.error:
+            broken = True
+            print(t("templates.list_error", name=tpl.name, source=tpl.source, error=tpl.error))
+            continue
+        print(t("templates.list_ok", name=tpl.name, source=tpl.source, description=tpl.description))
+        print(t("templates.list_required", items=", ".join(tpl.required) or t("templates.list_none")))
+        if tpl.defaults:
+            print(t("templates.list_defaults", items=", ".join(tpl.defaults)))
+    if broken:
+        sys.exit(1)
+
+
+def _create_template(args) -> None:
+    """``template create NAME``: scaffold a new project spec from a template."""
     project = args.project or args.name
     out = args.out or str(config.PROJECTS_DIR)
     try:
         path = templates.scaffold_spec(args.name, project, out, force=args.force)
     except (ValueError, FileExistsError) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     print(t("templates.created", path=path, project=project))
+
+
+def cmd_template(args):
+    """template list / template create — template library (ADR 0067)."""
+    if args.template_cmd == "list":
+        _print_template_list()
+        return
+    _create_template(args)
 
 
 def _cli_actor() -> str:
@@ -328,7 +346,7 @@ def _report_enqueue_error(project: str, loop: str, run_id: str, error: Exception
             )
         )
         sys.exit(1 if status in FAILED_RUN_STATUSES else 0)
-    print(t("cli.error", error=error))
+    print(t(MSG_CLI_ERROR, error=error))
     sys.exit(1)
 
 
@@ -353,33 +371,34 @@ def _enqueue_dispatcher_run(args, vars: dict) -> NoReturn:
     sys.exit(0)
 
 
-def cmd_run(args):
+def _parse_run_vars(raw_vars: list[str]) -> dict:
+    """Parse ``--var K=V`` arguments; exit 1 on a malformed value."""
     vars = {}
-    for kv in args.var:
+    for kv in raw_vars:
         if "=" not in kv:
             print(t("cli.var_format", kv=kv))
             sys.exit(1)
         k, v = kv.split("=", 1)
         vars[k] = v
+    return vars
+
+
+def _validate_run_request(args, vars: dict) -> None:
+    """Reject a run that conflicts with the spec or is manually blocked."""
     # A --var that names a spec `vars:` key would be silently ignored (spec_expand substitutes it
     # when the spec loads) — refuse the run before any claim is taken (no --force).
     conflict = run_var_conflict(args.project, vars)
     if conflict:
-        print(t("cli.error", error=t("runs.var_is_spec_var", var=conflict)))
+        print(t(MSG_CLI_ERROR, error=t("runs.var_is_spec_var", var=conflict)))
         sys.exit(1)
     blocked = pause.manual_block_reason(args.project, args.loop)
     if blocked:
-        print(t("cli.error", error=blocked))
+        print(t(MSG_CLI_ERROR, error=blocked))
         sys.exit(1)
-    if config.execution_is_dispatcher():
-        # Dispatcher mode (ADR 0102): like every other start path the CLI only enqueues — the
-        # dispatcher claims the record and executes it (the run-slot claim happens there, not here).
-        # Executing in this process would bypass the dispatcher and run without its sandbox env.
-        _enqueue_dispatcher_run(args, vars)
-    claim = claim_run(args.project, args.loop, vars or None)
-    if claim is None:
-        print(t("cli.run_limit", project=args.project, loop=args.loop))
-        sys.exit(1)
+
+
+def _run_claimed_loop(args, vars: dict, claim) -> dict:
+    """Execute a claimed run, print its summary and exit with its status code."""
     try:
         rec = run_loop(
             args.project,
@@ -391,7 +410,7 @@ def cmd_run(args):
             actor=_cli_actor(),
         )
     except Exception as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     finally:
         claim.release()
@@ -402,6 +421,21 @@ def cmd_run(args):
     sys.exit(0 if rec["status"] == "pass" else 1)
 
 
+def cmd_run(args):
+    vars = _parse_run_vars(args.var)
+    _validate_run_request(args, vars)
+    if config.execution_is_dispatcher():
+        # Dispatcher mode (ADR 0102): like every other start path the CLI only enqueues — the
+        # dispatcher claims the record and executes it (the run-slot claim happens there, not here).
+        # Executing in this process would bypass the dispatcher and run without its sandbox env.
+        _enqueue_dispatcher_run(args, vars)
+    claim = claim_run(args.project, args.loop, vars or None)
+    if claim is None:
+        print(t(MSG_RUN_LIMIT, project=args.project, loop=args.loop))
+        sys.exit(1)
+    _run_claimed_loop(args, vars, claim)
+
+
 def cmd_dispatch(_args):
     """Standalone dispatcher: claim queued runs from the store and start them (no HTTP, no listening port)."""
     from .dispatch import Dispatcher
@@ -409,7 +443,7 @@ def cmd_dispatch(_args):
     try:
         dispatcher = Dispatcher()
     except (ValueError, RunStoreError) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     previous = {}
 
@@ -422,7 +456,7 @@ def cmd_dispatch(_args):
     try:
         dispatcher.run_forever()
     except RunStoreError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     finally:
         dispatcher.stop()
@@ -439,12 +473,12 @@ def cmd_run_job(_args):
     try:
         request = RunRequest.from_json(raw)
     except ValueError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     try:
         rec = run_request(request)
     except Exception as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     print(f"{rec['status'].upper()}  {rec['project']}/{rec['loop']}  ({rec['id']})")
 
@@ -477,9 +511,9 @@ def cmd_replay(args):
         print(t("replay.sandbox_unknown", run_id=args.run_id))
     blocked = pause.manual_block_reason(project, loop)
     if blocked:
-        print(t("cli.error", error=blocked))
+        print(t(MSG_CLI_ERROR, error=blocked))
         sys.exit(1)
-    print(t("cli.replay.side_effects"))
+    print(t(MSG_REPLAY_SIDE_EFFECTS))
     if not _confirm_replay(args):
         print(t("cli.replay.aborted"))
         sys.exit(1)
@@ -497,10 +531,10 @@ def cmd_replay(args):
             allow_unknown_environment=allow_unknown,
         )
     except ReplayEnvironmentError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(EXIT_ERROR)
     except Exception as e:  # ReplayError (not replaceable) and engine errors are reported the same way
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     finally:
         claim.release()
@@ -511,22 +545,26 @@ def cmd_replay(args):
     sys.exit(0 if rec["status"] == "pass" else 1)
 
 
-def cmd_golden(args):
-    """Golden runs (roadmap #130): ``capture`` pins a golden, ``show`` lists them.
-
-    Exit codes: ``EXIT_OK`` on success, ``EXIT_ERROR`` on usage/infrastructure errors."""
+def _capture_golden_command(args) -> None:
+    """``golden capture``: capture a run as a named golden and save it."""
     try:
-        if args.golden_cmd == "capture":
-            g = capture_golden(args.project, args.loop, args.run_id)
-            gname = args.name or args.loop
-            other = current_mark(args.project, args.run_id)
-            if other and other != gname and not getattr(args, "force", False):
-                # A run carries at most one golden name (ADR 0068): re-marking would drop the other mark.
-                print(t("cli.golden_other_mark", run=args.run_id, other=other, name=gname))
-                sys.exit(EXIT_ERROR)
-            p = save_golden(args.project, gname, g)
-            print(f"✔ golden '{args.name or args.loop}' for {args.project}/{args.loop} from run {args.run_id} → {p}")
-            return
+        g = capture_golden(args.project, args.loop, args.run_id)
+        gname = args.name or args.loop
+        other = current_mark(args.project, args.run_id)
+        if other and other != gname and not getattr(args, "force", False):
+            # A run carries at most one golden name (ADR 0068): re-marking would drop the other mark.
+            print(t("cli.golden_other_mark", run=args.run_id, other=other, name=gname))
+            sys.exit(EXIT_ERROR)
+        p = save_golden(args.project, gname, g)
+        print(f"✔ golden '{args.name or args.loop}' for {args.project}/{args.loop} from run {args.run_id} → {p}")
+    except GoldenError as e:
+        print(f"Error: {e}")
+        sys.exit(EXIT_ERROR)
+
+
+def _show_goldens(args) -> None:
+    """``golden show [NAME]``: print the selected or all goldens of a project."""
+    try:
         goldens = {args.name: get_golden(args.project, args.name)} if args.name else load_goldens(args.project)
     except GoldenError as e:
         print(f"Error: {e}")
@@ -540,6 +578,16 @@ def cmd_golden(args):
         for s in exp.get("steps", []):
             print(f"    - {s.get('name')} [{s.get('status')}]  verdict={s.get('verdict') or '—'}")
         print(f"    status={exp.get('status')}")
+
+
+def cmd_golden(args):
+    """Golden runs (roadmap #130): ``capture`` pins a golden, ``show`` lists them.
+
+    Exit codes: ``EXIT_OK`` on success, ``EXIT_ERROR`` on usage/infrastructure errors."""
+    if args.golden_cmd == "capture":
+        _capture_golden_command(args)
+        return
+    _show_goldens(args)
 
 
 def _confirm_eval(args) -> bool:
@@ -557,15 +605,25 @@ def _confirm_eval(args) -> bool:
     )
 
 
-def cmd_eval(args):
-    """Eval (roadmap #130): compare a loop re-run against its golden baseline.
+def _resolve_eval_from_golden_run(golden_run: str) -> tuple[str, str, str, dict]:
+    """Resolve project/loop/name from a run marked as a golden (ADR 0068)."""
+    resolved = golden_for_run(golden_run)
+    if resolved is None:
+        print(f"Error: run {golden_run!r} is unknown or not marked as a golden")
+        sys.exit(EXIT_ERROR)
+    project, name = resolved
+    g = get_golden(project, name)
+    if g.get("baseline_run") != golden_run:  # the mark is stale: the golden was re-captured
+        print(
+            f"Error: run {golden_run!r} is no longer the baseline of golden {name!r} "
+            f"(current baseline: {g.get('baseline_run')!r})"
+        )
+        sys.exit(EXIT_ERROR)
+    return project, g["loop"], name, g
 
-    Two forms: ``fabrikant eval <project> <loop> [--name NAME]`` or
-    ``fabrikant eval --golden <run-id>`` (resolves project/loop/name from the run
-    store's golden mark, ADR 0068).
 
-    Exit codes: ``EXIT_OK`` no regression, ``EXIT_REGRESSION`` real diffs against the golden,
-    ``EXIT_ERROR`` infrastructure/usage problem or inconclusive run (e.g. waiting for approval)."""
+def _resolve_eval_target(args) -> tuple[str, str, str, dict]:
+    """Resolve the eval arguments (positional or ``--golden``) to project, loop, name and golden."""
     golden_run = getattr(args, "golden_run", None)
     if golden_run is not None and not golden_run.strip():
         print(t("cli.eval_empty_golden"))
@@ -575,59 +633,58 @@ def cmd_eval(args):
         sys.exit(EXIT_ERROR)
     try:
         if golden_run:
-            resolved = golden_for_run(golden_run)
-            if resolved is None:
-                print(f"Error: run {golden_run!r} is unknown or not marked as a golden")
-                sys.exit(EXIT_ERROR)
-            project, name = resolved
-            g = get_golden(project, name)
-            if g.get("baseline_run") != golden_run:  # the mark is stale: the golden was re-captured
-                print(
-                    f"Error: run {golden_run!r} is no longer the baseline of golden {name!r} "
-                    f"(current baseline: {g.get('baseline_run')!r})"
-                )
-                sys.exit(EXIT_ERROR)
-            loop = g["loop"]
-        else:
-            if not (args.project and args.loop):
-                print("Error: provide `project loop` or `--golden RUN_ID`")
-                sys.exit(EXIT_ERROR)
-            project, loop = args.project, args.loop
-            name = args.name or loop
-            g = get_golden(project, name)
-            loop = g["loop"]
+            return _resolve_eval_from_golden_run(golden_run)
+        if not (args.project and args.loop):
+            print("Error: provide `project loop` or `--golden RUN_ID`")
+            sys.exit(EXIT_ERROR)
+        project, loop = args.project, args.loop
+        name = args.name or loop
+        g = get_golden(project, name)
+        return project, g["loop"], name, g
     except (GoldenError, KeyError) as e:
         print(f"Error: {e}")
         sys.exit(EXIT_ERROR)
+
+
+def _confirm_eval_start(args, project: str, loop: str) -> None:
+    """Refuse blocked runs/missing confirmation before an eval re-run starts."""
     blocked = pause.manual_block_reason(project, loop)
     if blocked:
         print(f"Error: {blocked}")
         sys.exit(EXIT_ERROR)
-    print(t("cli.replay.side_effects"))
+    print(t(MSG_REPLAY_SIDE_EFFECTS))
     if not _confirm_eval(args):
         print("Aborted.")
         sys.exit(EXIT_ERROR)
-    allow_unknown = getattr(args, "allow_unknown_environment", False)
+
+
+def _eval_baseline(args, project: str, name: str, g: dict) -> dict | None:
+    """Load the golden's baseline run and warn when its sandbox environment is unknown."""
     baseline = get_run(g.get("baseline_run", ""), project)  # its issue/PR is what the eval works on
     if baseline is None:
         print(t("cli.eval_baseline_unreadable"))
-    if allow_unknown and (
+    if getattr(args, "allow_unknown_environment", False) and (
         sandbox.SandboxEnvironment.from_dict(g.get("sandbox")) is None
         or (baseline is not None and sandbox.SandboxEnvironment.from_dict(baseline.get("sandbox")) is None)
     ):
         print(t("golden.sandbox_unknown", name=name))
+    return baseline
+
+
+def _run_eval_command(args, project: str, loop: str, name: str, baseline: dict | None):
+    """Claim the run slot, execute the eval and always release the claim."""
     claim = claim_run(project, loop, (baseline or {}).get("vars"))
     if claim is None:
-        print(t("cli.run_limit", project=project, loop=loop))
+        print(t(MSG_RUN_LIMIT, project=project, loop=loop))
         sys.exit(EXIT_ERROR)
     try:
-        golden, baseline, record, diffs = run_eval(
+        return run_eval(
             project,
             loop,
             name,
             actor=_cli_actor(),
             held_scope=claim.scope,
-            allow_unknown_environment=allow_unknown,
+            allow_unknown_environment=getattr(args, "allow_unknown_environment", False),
         )
     except (GoldenError, ReplayError) as e:
         print(f"Error: {e}")
@@ -638,6 +695,10 @@ def cmd_eval(args):
         sys.exit(EXIT_ERROR)
     finally:
         claim.release()
+
+
+def _report_eval(record: dict, name: str, golden: dict, baseline: dict, diffs) -> None:
+    """Print the eval report and exit with the regression/inconclusive/ok exit code."""
     print(f"eval  {record['project']}/{record['loop']}  ({record['id']})  [golden {name}]")
     _print_steps(record)
     print()
@@ -648,19 +709,35 @@ def cmd_eval(args):
     sys.exit(EXIT_REGRESSION if diffs else EXIT_OK)
 
 
+def cmd_eval(args):
+    """Eval (roadmap #130): compare a loop re-run against its golden baseline.
+
+    Two forms: ``fabrikant eval <project> <loop> [--name NAME]`` or
+    ``fabrikant eval --golden <run-id>`` (resolves project/loop/name from the run
+    store's golden mark, ADR 0068).
+
+    Exit codes: ``EXIT_OK`` no regression, ``EXIT_REGRESSION`` real diffs against the golden,
+    ``EXIT_ERROR`` infrastructure/usage problem or inconclusive run (e.g. waiting for approval)."""
+    project, loop, name, g = _resolve_eval_target(args)
+    _confirm_eval_start(args, project, loop)
+    baseline = _eval_baseline(args, project, name, g)
+    golden, baseline, record, diffs = _run_eval_command(args, project, loop, name, baseline)
+    _report_eval(record, name, golden, baseline, diffs)
+
+
 def cmd_runs(args):
     """Run history; `show`/`export` show a single run (record + session log)."""
     if args.runs_cmd == "show":
         out = show_run(args.run_id, args.show_project)
         if out is None:
-            print(t("cli.run_not_found_short", run_id=args.run_id))
+            print(t(MSG_RUN_NOT_FOUND_SHORT, run_id=args.run_id))
             sys.exit(1)
         print(out)
         return
     if args.runs_cmd == "export":
         rec = export_run(args.run_id, args.export_project)
         if rec is None:
-            print(t("cli.run_not_found_short", run_id=args.run_id))
+            print(t(MSG_RUN_NOT_FOUND_SHORT, run_id=args.run_id))
             sys.exit(1)
         print(json.dumps(rec, indent=2, ensure_ascii=False))
         return
@@ -673,7 +750,7 @@ def cmd_serve(args):
     try:
         serve(args.port, args.host)
     except (auth.AuthError, sandbox.SandboxError, ValueError) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
 
 
@@ -698,34 +775,36 @@ def cmd_memory_gateway(args):
     try:
         gateway_service.serve()
     except (ValueError, OSError) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
 
 
-def _record_decision_result(project: str, run_id: str, approve: bool, note: str = "") -> tuple[str, bool]:
-    """Like :func:`_record_decision`, also returning whether this call recorded a decision."""
-    run = get_run(run_id, project)
-    if not run:
-        return t("chat.run_not_found", run_id=run_id), False
-    if run["status"] != "needs_approval":
-        return t("chat.not_needs_approval", run_id=run["id"], status=run["status"]), False
-    if request_id := waiting_on(run):
-        try:
-            decided = decision_service.get(request_id)
-        except DecisionError as e:
-            return t("cli.error", error=e), False
-        if not decided.is_open and decided.status is not DecisionStatus.APPROVED:
-            # Already decided, only its wake was lost. Ending a run whose request was not approved is
-            # bookkeeping only (no step runs), so do it here and say so; an approved request is left for
-            # the server's sweep to resume — the CLI records nothing new and executes nothing.
-            if step_run.ends_run(
-                decided
-            ):  # rejected, stale, withdrawn or failed: the run ends there, it does not resume
-                with contextlib.suppress(PreconditionError):  # ended meanwhile by another waker
-                    end_rejected_gate(project, run, decided, lambda msg: _append_run_log(project, run["id"], msg))
-                return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status), False
-            return t("chat.request_decided_resuming", run_id=run["id"], id=request_id), False
-        return t("chat.run_waits_on_request", run_id=run["id"], link=external_request_link(request_id)), False
+def _decided_request_reply(project: str, run: dict, request_id: str, decided: DecisionRequest) -> tuple[str, bool]:
+    """Reply for a run whose request is already decided: end a rejected gate, or report the deferred wake."""
+    if not decided.is_open and decided.status is not DecisionStatus.APPROVED:
+        # Already decided, only its wake was lost. Ending a run whose request was not approved is
+        # bookkeeping only (no step runs), so do it here and say so; an approved request is left for
+        # the server's sweep to resume — the CLI records nothing new and executes nothing.
+        if step_run.ends_run(decided):  # rejected, stale, withdrawn or failed: the run ends there, it does not resume
+            with contextlib.suppress(PreconditionError):  # ended meanwhile by another waker
+                end_rejected_gate(project, run, decided, lambda msg: _append_run_log(project, run["id"], msg))
+            return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status), False
+        return t("chat.request_decided_resuming", run_id=run["id"], id=request_id), False
+    return t("chat.run_waits_on_request", run_id=run["id"], link=external_request_link(request_id)), False
+
+
+def _record_request_decision(project: str, run: dict) -> tuple[str, bool]:
+    """Record an approve/reject decision for a run waiting on a decision request."""
+    request_id = waiting_on(run)
+    try:
+        decided = decision_service.get(request_id)
+    except DecisionError as e:
+        return t(MSG_CLI_ERROR, error=e), False
+    return _decided_request_reply(project, run, request_id, decided)
+
+
+def _record_approval_decision(project: str, run: dict, run_id: str, approve: bool, note: str) -> tuple[str, bool]:
+    """Record an approve/reject decision for a pre-stage-2 approval gate (no request of its own)."""
     detail = _approval_detail(run.get("approval") or {})
     if not approve:
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
@@ -739,7 +818,19 @@ def _record_decision_result(project: str, run_id: str, approve: bool, note: str 
         STORE.mark_approval_queued(project, run_id, run, _cli_actor())
     except PreconditionError as e:
         return t("chat.cannot_approve", run_id=run["id"], error=e), False
-    return t("cli.approve_recorded", run_id=run["id"]), True
+    return t(MSG_APPROVE_RECORDED, run_id=run["id"]), True
+
+
+def _record_decision_result(project: str, run_id: str, approve: bool, note: str = "") -> tuple[str, bool]:
+    """Like :func:`_record_decision`, also returning whether this call recorded a decision."""
+    run = get_run(run_id, project)
+    if not run:
+        return t(MSG_RUN_NOT_FOUND, run_id=run_id), False
+    if run["status"] != "needs_approval":
+        return t("chat.not_needs_approval", run_id=run["id"], status=run["status"]), False
+    if waiting_on(run):
+        return _record_request_decision(project, run)
+    return _record_approval_decision(project, run, run_id, approve, note)
 
 
 def _record_decision(project: str, run_id: str, approve: bool, note: str = "") -> str:
@@ -786,7 +877,7 @@ def _wait_for_run(project: str, run_id: str, timeout: float | None = None) -> di
         time.sleep(WAIT_POLL_S)
         rec = get_run(run_id, project)
     if rec is None:
-        print(t("chat.run_not_found", run_id=run_id))
+        print(t(MSG_RUN_NOT_FOUND, run_id=run_id))
         return None
     _print_steps(rec)
     print(f"■ {rec['status'].upper()} — {rec['loop']}")
@@ -845,23 +936,46 @@ def _print_head_checks(snapshot: dict) -> None:
         print(t("cli.head_check", name=check.get("name", ""), state=_check_state_label(check.get("state"))))
 
 
-def _print_request(detail: dict) -> None:
-    """``requests show``: the request, its decision and the review — for git_push the whole patch."""
-    for key in ("id", "kind", "project", "status", "source", "run_id", "requested_at", "decided_by", "note", "result"):
+_REQUEST_FIELDS = (
+    "id",
+    "kind",
+    "project",
+    "status",
+    "source",
+    "run_id",
+    "requested_at",
+    "decided_by",
+    "note",
+    "result",
+)
+
+
+def _print_request_fields(detail: dict) -> None:
+    """Print the scalar fields and summary of a decision request."""
+    for key in _REQUEST_FIELDS:
         if detail.get(key):
             print(f"{key}: {detail[key]}")
     print(detail.get("summary", ""))
     if detail.get("stale_reason"):
         print(t("cli.request_stale", reason=detail["stale_reason"]))
+
+
+def _print_review_files(review: dict) -> None:
+    """Print the reviewed files and their patches."""
+    for f in review.get("files") or []:
+        mark = t("cli.request_protected") if f.get("protected") else ""
+        print(f"=== {f['path']} {mark} (+{f['additions']} -{f['deletions']})")
+        print(f["patch"])
+
+
+def _print_request_review(detail: dict) -> None:
+    """Print the review section of a decision request."""
     review = detail.get("review") or {}
     if isinstance(review.get("head_checks"), dict):
         _print_head_checks(review["head_checks"])
     if review.get("message"):
         print("\n" + review["message"] + "\n")
-    for f in review.get("files") or []:
-        mark = t("cli.request_protected") if f.get("protected") else ""
-        print(f"=== {f['path']} {mark} (+{f['additions']} -{f['deletions']})")
-        print(f["patch"])
+    _print_review_files(review)
     if detail.get("kind") == "memory_change":
         _print_memory_review(review)
     if review.get("diff") is not None:  # spec_change: the whole diff of the spec file (secret values masked)
@@ -870,6 +984,12 @@ def _print_request(detail: dict) -> None:
         spec = review.get("spec") or {}
         print(f"=== {spec.get('path', '')} ({spec.get('source', '')})")
         print("\n".join(review["diff"]))
+
+
+def _print_request(detail: dict) -> None:
+    """``requests show``: the request, its decision and the review — for git_push the whole patch."""
+    _print_request_fields(detail)
+    _print_request_review(detail)
 
 
 def _print_memory_review(review: dict) -> None:
@@ -885,35 +1005,71 @@ def _print_memory_review(review: dict) -> None:
         print(t("cli.memory_similar", id=entry["memory_id"], title=entry["title"]))
 
 
+def _print_memory_list(args) -> None:
+    """``memory list``: print the filtered current memories."""
+    params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
+    for item in memory_api.list_payload(params)["items"]:
+        where = item["project"] or t(MSG_MEMORY_GLOBAL)
+        print(f"{item['memory_id']}  v{item['version']}  {item['status']}  {item['kind']}  {where}  {item['title']}")
+
+
+def _print_memory_detail(memory_id: str) -> None:
+    """``memory show ID``: print every version and open change request of a memory."""
+    detail = memory_api.detail_payload(memory_id)
+    for version in detail["history"]:
+        print(
+            f"--- v{version['version']} {version['status']} {version['created_at']} "
+            f"({version['created_by']}, {t('cli.memory_approved_by', by=version['approved_by'])})"
+        )
+        print(f"{version['kind']}: {version['title']}\n{version['body']}")
+    for req in detail["open_requests"]:
+        print(t("cli.memory_open_request", id=req["id"], summary=req["summary"]))
+
+
 def cmd_memory(args):
     """Project memories (ADR 0079): list | show <id> (every version).
     Memories are written through ``memory_change`` decision requests only (``fabrikant requests``)."""
     try:
         if args.action == "list":
-            params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
-            for item in memory_api.list_payload(params)["items"]:
-                where = item["project"] or t("memory.global")
-                print(
-                    f"{item['memory_id']}  v{item['version']}  {item['status']}  {item['kind']}  {where}  {item['title']}"
-                )
+            _print_memory_list(args)
             return
         if not args.id:
             print(t("cli.memory_id_required"))
             sys.exit(2)
         if args.action == "show":  # the only other action
-            detail = memory_api.detail_payload(args.id)
-            for version in detail["history"]:
-                print(
-                    f"--- v{version['version']} {version['status']} {version['created_at']} "
-                    f"({version['created_by']}, {t('cli.memory_approved_by', by=version['approved_by'])})"
-                )
-                print(f"{version['kind']}: {version['title']}\n{version['body']}")
-            for req in detail["open_requests"]:
-                print(t("cli.memory_open_request", id=req["id"], summary=req["summary"]))
-            return
+            _print_memory_detail(args.id)
     except (DecisionError, ValueError) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
+
+
+def _print_request_list(args) -> None:
+    """``requests list``: print the filtered decision requests."""
+    params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
+    for item in decision_api.list_payload(params)["items"]:
+        where = item["project"] or "-"
+        print(f"{item['id']}  {item['status']}  {item['kind']}  {where}  {item['requested_at']}  {item['summary']}")
+
+
+def _request_response(args) -> tuple[str | None, bool]:
+    """Resolve the response value and give-up flag for ``requests approve/reject/answer``."""
+    give_up = args.action == "reject"  # the explicit rejection: gives up a human_input question
+    if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text
+        if not (args.response or "").strip():
+            print(t("cli.request_answer_required"))
+            sys.exit(2)
+        return args.response, give_up
+    return ("approve" if args.action == "approve" else None), give_up
+
+
+def _respond_to_request(args, actor: Actor) -> None:
+    """Record the decision of a request and print its resulting status."""
+    response, give_up = _request_response(args)
+    req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_cli_wake)
+    status = decision_service.status_label(req)
+    print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
+    if args.action == "answer" and human_input.is_escalation(req):
+        print(t("cli.request_answer_posted"))
 
 
 def cmd_requests(args):
@@ -927,12 +1083,7 @@ def cmd_requests(args):
     actor = Actor.human(_cli_actor(), auth.OPERATOR)
     try:
         if args.action == "list":
-            params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
-            for item in decision_api.list_payload(params)["items"]:
-                where = item["project"] or "-"
-                print(
-                    f"{item['id']}  {item['status']}  {item['kind']}  {where}  {item['requested_at']}  {item['summary']}"
-                )
+            _print_request_list(args)
             return
         if not args.id:
             print(t("cli.request_id_required"))
@@ -940,22 +1091,32 @@ def cmd_requests(args):
         if args.action == "show":
             _print_request(decision_service.detail(args.id, wake=_cli_wake))
             return
-        give_up = args.action == "reject"  # the explicit rejection: gives up a human_input question
-        if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text
-            if not (args.response or "").strip():
-                print(t("cli.request_answer_required"))
-                sys.exit(2)
-            response = args.response
-        else:
-            response = "approve" if args.action == "approve" else None
-        req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_cli_wake)
-        status = decision_service.status_label(req)
-        print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
-        if args.action == "answer" and human_input.is_escalation(req):
-            print(t("cli.request_answer_posted"))
+        _respond_to_request(args, actor)
     except (DecisionError, ValueError) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
+
+
+def _decide_pending_request_gate(run: dict, approve: bool, note: str) -> bool:
+    """Decide a run whose request is still pending; return whether the decision was recorded."""
+    actor = Actor.human(_cli_actor(), auth.OPERATOR)
+    try:
+        reply, resumed = decide_run_gate(
+            run["project"],
+            run["id"],
+            approve,
+            note or None,
+            actor=actor,
+            wake=_cli_wake,
+            external_links=True,
+        )
+    except DecisionError as e:
+        print(t(MSG_CLI_ERROR, error=e))
+        sys.exit(1)
+    print(reply)
+    if approve and resumed:
+        print(t(MSG_APPROVE_RECORDED, run_id=run["id"]))
+    return resumed if approve else True
 
 
 def _decide_gate(args, approve: bool) -> None:
@@ -965,7 +1126,7 @@ def _decide_gate(args, approve: bool) -> None:
     ``--note``. ``--wait`` only follows the run until it finishes (and is skipped when nothing was recorded)."""
     run = get_run(args.run_id, args.project)
     if not run:
-        print(t("cli.run_not_found_short", run_id=args.run_id))
+        print(t(MSG_RUN_NOT_FOUND_SHORT, run_id=args.run_id))
         sys.exit(1)
     note = (args.note or "").strip()
     if not approve and not note:
@@ -975,24 +1136,7 @@ def _decide_gate(args, approve: bool) -> None:
         reply, recorded = _record_decision_result(run["project"], args.run_id, approve, note)
         print(reply)
     else:
-        actor = Actor.human(_cli_actor(), auth.OPERATOR)
-        try:
-            reply, resumed = decide_run_gate(
-                run["project"],
-                run["id"],
-                approve,
-                note or None,
-                actor=actor,
-                wake=_cli_wake,
-                external_links=True,
-            )
-        except DecisionError as e:
-            print(t("cli.error", error=e))
-            sys.exit(1)
-        print(reply)
-        if approve and resumed:
-            print(t("cli.approve_recorded", run_id=run["id"]))
-        recorded = resumed if approve else True
+        recorded = _decide_pending_request_gate(run, approve, note)
     if getattr(args, "wait", False) and recorded:
         _wait_for_run(run["project"], run["id"], timeout=getattr(args, "timeout", None))
 
@@ -1012,12 +1156,12 @@ def cmd_cancel(args):
     orchestrator of the running server acts on the request between steps / while it waits."""
     run = get_run(args.run_id, args.project)
     if not run:
-        print(t("cli.run_not_found_short", run_id=args.run_id))
+        print(t(MSG_RUN_NOT_FOUND_SHORT, run_id=args.run_id))
         sys.exit(1)
     try:
         cancellation.request_cancel(run["project"], run["id"], actor=_cli_actor(), note=getattr(args, "note", None))
     except PreconditionError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     print(t("cli.cancel_requested", run_id=run["id"], project=run["project"]))
 
@@ -1028,7 +1172,7 @@ def cmd_state(args):
     try:
         pause.set_state(args.project, args.loop, state, until=args.until, actor=_cli_actor())
     except ValueError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     scope = f"{args.project}/{args.loop}" if args.loop else args.project
     print(f"✔ {scope}: {state}" + (t("cli.state_until", until=args.until) if args.until else ""))
@@ -1059,7 +1203,7 @@ def cmd_user(args):
         else:
             raise auth.AuthError(t("cli.role_required"))
     except auth.AuthError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
     print(f"✔ user {args.action}: {args.name}")
 
@@ -1082,7 +1226,7 @@ def cmd_token(args):
             token = api_tokens.revoke(args.id, revoked_by=_cli_actor())
             print(t("cli.token_revoked", id=token.id, user=token.user))
     except api_tokens.TokenError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
 
 
@@ -1141,15 +1285,13 @@ def cmd_egress(args):
             else:
                 print(egress.status(profile))
     except RuntimeError as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
 
 
-def cmd_fetch(args):
-    """Research fetcher (ADR 0060): fetch a page, clean it, injection scan,
-    write source/quarantine + provenance ledger. Auto-approvals; profiles
-    via ``--spec``/``--loop`` (stage 3)."""
-    from .fetch import DetectorUnavailable, Fetcher, build_detectors, fetcher_config_for, resolve_profiles
+def _fetch_settings(args) -> tuple[list[str], list[str], str | None]:
+    """Resolve fetch approvals from flags and an optional spec/loop profile."""
+    from .fetch import fetcher_config_for, resolve_profiles
     from .specs import load_spec_raw
 
     domains = [d.strip() for d in (args.approved_domains or "").split(",") if d.strip()]
@@ -1163,44 +1305,65 @@ def cmd_fetch(args):
             if d not in domains:
                 domains.append(d)
         loop_note = f"loop={loop} profile={[p.name for p in profs]}"
+    return domains, urls, loop_note
+
+
+def _fetch_detectors(args):
+    """Build the configured injection detectors or exit 1 on an invalid/unavailable detector."""
+    from .fetch import DetectorUnavailable, build_detectors
+
     try:
-        detectors = build_detectors(
-            [n.strip() for n in args.detectors.split(",") if n.strip()] if args.detectors else None
-        )
+        names = [n.strip() for n in args.detectors.split(",") if n.strip()] if args.detectors else None
+        return build_detectors(names)
     except (ValueError, DetectorUnavailable) as e:
-        print(t("cli.error", error=e))
+        print(t(MSG_CLI_ERROR, error=e))
         sys.exit(1)
+
+
+def _fetch_json_payload(res) -> dict:
+    """Serialize a fetch result for ``fetch --json``."""
+    return {
+        "url": res.url,
+        "status": res.status,
+        "reason": res.reason,
+        "content_type": res.content_type,
+        "fetched_at": res.fetched_at,
+        "source_path": str(res.source_path) if res.source_path else None,
+        "findings": [{"rule": f.rule, "severity": f.severity, "snippet": f.snippet} for f in res.findings],
+    }
+
+
+def _print_fetch_result(res, loop_note: str | None) -> None:
+    """Print the human-readable fetch outcome."""
+    print(f"{res.status.upper():<14} {res.url}")
+    if loop_note:
+        print(f"  {loop_note}")
+    if res.reason:
+        print(f"  reason: {res.reason}")
+    if res.findings:
+        print(f"  findings: {len(res.findings)}")
+        for f in res.findings:
+            print(f"    {f.severity:<11} {f.rule}: {f.snippet}")
+    if res.source_path:
+        print(f"  -> {res.source_path}")
+
+
+def cmd_fetch(args):
+    """Research fetcher (ADR 0060): fetch a page, clean it, injection scan,
+    write source/quarantine + provenance ledger. Auto-approvals; profiles
+    via ``--spec``/``--loop`` (stage 3)."""
+    from .fetch import Fetcher
+
+    domains, urls, loop_note = _fetch_settings(args)
+    detectors = _fetch_detectors(args)
     fetcher = Fetcher(
         approved_domains=domains, approved_urls=urls, out_dir=args.out, ledger_path=args.ledger, detectors=detectors
     )
     res = fetcher.fetch(args.url, requested_by=_cli_actor())
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "url": res.url,
-                    "status": res.status,
-                    "reason": res.reason,
-                    "content_type": res.content_type,
-                    "fetched_at": res.fetched_at,
-                    "source_path": str(res.source_path) if res.source_path else None,
-                    "findings": [{"rule": f.rule, "severity": f.severity, "snippet": f.snippet} for f in res.findings],
-                },
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps(_fetch_json_payload(res), ensure_ascii=False))
     else:
-        print(f"{res.status.upper():<14} {res.url}")
-        if loop_note:
-            print(f"  {loop_note}")
-        if res.reason:
-            print(f"  reason: {res.reason}")
-        if res.findings:
-            print(f"  findings: {len(res.findings)}")
-            for f in res.findings:
-                print(f"    {f.severity:<11} {f.rule}: {f.snippet}")
-        if res.source_path:
-            print(f"  -> {res.source_path}")
+        _print_fetch_result(res, loop_note)
     sys.exit(0 if res.status == "clean" else 1)
 
 
@@ -1480,12 +1643,12 @@ def main(argv=None):
         # Composition root: resolve profile and adapters once at startup (ADR 0056)
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))
     except (profiles.ProfileError, NotImplementedError) as e:
-        sys.exit(t("cli.error", error=e))
+        sys.exit(t(MSG_CLI_ERROR, error=e))
     try:
         if args.cmd != "migrate-runs":  # the rejection hint points at migrate-runs: the escape hatch is not blocked
             config.reject_run_store_env()
     except ValueError as e:
-        sys.exit(t("cli.error", error=e))
+        sys.exit(t(MSG_CLI_ERROR, error=e))
     set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
     args.func(args)
 
