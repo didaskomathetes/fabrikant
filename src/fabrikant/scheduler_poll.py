@@ -262,19 +262,20 @@ def _unprocessed_issues(
     `exclude` (`exclude_labels`): issues with one of these labels are skipped without
     occupying quota; they fire as soon as the label is removed.
     """
+    sched = _sched()
     todo: list[Issue] = []
-    for it in _iter_open_issues_oldest_first(repo, provider, labels):
-        if f"on_issue:#{it.number}" in done or not _without_excluded([it], exclude or []):
+    for it in sched._iter_open_issues_oldest_first(repo, provider, labels):
+        if f"on_issue:#{it.number}" in done or not sched._without_excluded([it], exclude or []):
             continue
         if blocked is not None:
-            blockers = _unresolved_blockers(repo, provider, it)
+            blockers = sched._unresolved_blockers(repo, provider, it)
             if blockers:
                 blocked[it.number] = blockers
                 continue
         todo.append(it)
         if not priority_labels and len(todo) >= limit:
             break
-    return _by_priority(todo, priority_labels or [])[:limit]
+    return sched._by_priority(todo, priority_labels or [])[:limit]
 
 
 def _log_blocked(st: IssueState, repo: str, blocked: dict[int, list[str]] | None) -> None:
