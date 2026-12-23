@@ -41,6 +41,9 @@ PENDING_FIX_CTX = "pr_review_pending_fix"
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
+ESCALATE_ON_FIX_FAILURE_KEY = (
+    "escalate_on_fix_failure"  # step key (bool): write an exhausted escalation on red fix_checks
+)
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _EXTRAS_CTX = "_pr_review_extras"  # ctx key (list[ExtraRecord]): records of this invocation
 _BASE_CTX = "_pr_review_base"  # ctx key (dict): fields of the step's own (first) round record
@@ -194,7 +197,54 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     return None
 
 
-def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, extra_name: str | None = None) -> dict:
+def _escalate_fix_failure(
+    ctx: dict,
+    step: dict,
+    emit,
+    provider: Provider | None,
+    repo: str,
+    pr_number: int,
+    findings: list[dict],
+    bad: dict,
+) -> None:
+    """Write the ``exhausted`` escalation marker comment and the project's label after a red fix check.
+
+    The step is the host side (the fix agent holds no token). Best effort: an already labelled PR gets no
+    duplicate marker, and a failed write is logged without replacing the original ``outcome`` failure."""
+    if not repo or not pr_number:
+        return
+    label = _pr().escalation_label(_pr().current_spec(), repo)
+    try:
+        host = provider if provider is not None else _pr().get_provider(repo)
+        if label in host.get_pr(repo, pr_number).labels:
+            return
+        findings_text = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
+        why = _pr().t(
+            "steps.pr_review.fix_escalation_why",
+            summary=str(bad.get("summary") or ""),
+            findings=findings_text,
+        )
+        body = _pr().t("steps.pr_review.fix_escalation_comment", why=why)
+        host.create_pr_comment(repo, pr_number, body)
+        host.add_pr_labels(repo, pr_number, [label])
+    except Exception as e:  # noqa: BLE001 — an escalation write must never replace the step failure
+        if isinstance(e, _pr().cancellation.RunCanceled):
+            raise
+        emit(_pr().t("steps.pr_review.fix_escalation_failed", error=str(e)))
+
+
+def _fix_round(
+    findings: list[dict],
+    diff: str,
+    ctx: dict,
+    step: dict,
+    emit,
+    extra_name: str | None = None,
+    *,
+    provider: Provider | None = None,
+    repo: str = "",
+    pr_number: int = 0,
+) -> dict:
     """Developer agent (builder) fixes the findings in the worktree + commit + push (→ ``sha``).
 
     Work counts when the tree is dirty or ``HEAD`` moved during the session: a builder-made commit is
@@ -273,6 +323,8 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
         }
     if bad := _pr()._run_fix_checks(ctx, step, emit):
         outcome(_pr().t("steps.pr_review.fix_outcome_check_failed"), str(bad.get("summary") or ""))
+        if step.get(_pr().ESCALATE_ON_FIX_FAILURE_KEY) is True and bad.get("failure_kind") == _pr().FailureKind.OUTCOME:
+            _pr()._escalate_fix_failure(ctx, step, emit, provider, repo, pr_number, findings, bad)
         return bad
     if dirty:
         # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
@@ -423,6 +475,9 @@ def _resume_pending_fix(
         step,
         emit,
         extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+        provider=dev_provider,
+        repo=repo,
+        pr_number=pr_number,
     )
     state = _pr()._LoopState()
     return state, _pr()._after_fix_round(fix, ctx, state, pending)

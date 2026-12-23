@@ -566,6 +566,7 @@
   "spec/$defs/step/endpoint": {"types": ["string"]},
   "spec/$defs/step/env": {"types": ["object"]},
   "spec/$defs/step/env/*": {"types": ["string"]},
+  "spec/$defs/step/escalate_on_fix_failure": {"types": ["boolean"]},
   "spec/$defs/step/expect": {"types": ["object"]},
   "spec/$defs/step/expect/status": {"types": ["integer"]},
   "spec/$defs/step/extra_context": {"types": ["array"]},

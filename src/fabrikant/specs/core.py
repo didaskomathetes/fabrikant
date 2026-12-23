@@ -687,8 +687,9 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
     (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
-    project repository with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never
-    validation errors.
+    project repository with the permissions it needs (:func:`push_identity_warnings`); a ``pr_review``
+    ``escalate_on_fix_failure`` without any ``escalation`` step in the project
+    (:func:`_fix_escalation_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -708,7 +709,20 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec)
+    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec)
+
+
+def _fix_escalation_warnings(spec: dict) -> list[str]:
+    """pr_review steps with ``escalate_on_fix_failure`` when the project has no ``escalation`` step: the marker
+    would have no escalation run to turn it into a ``human_input`` request (warning only, never an error)."""
+    steps = list(_walk_spec_steps(spec))
+    if any(st.get("type") == "escalation" for _, st in steps):
+        return []
+    return [
+        _t("specs.escalate_on_fix_failure_needs_escalation", where=where)
+        for where, st in steps
+        if st.get("type") == "pr_review" and st.get("escalate_on_fix_failure") is True
+    ]
 
 
 def _host_image_warnings(spec: dict) -> list[str]:
@@ -766,6 +780,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
     if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
         errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "escalate_on_fix_failure", "pr_review"):
+        errs.append(_t("specs.escalate_on_fix_failure_only_for_pr_review", where=where))
     if not _is_flag_of(st, "comment_only", "pr_review"):
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.

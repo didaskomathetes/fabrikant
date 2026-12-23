@@ -734,6 +734,8 @@ MESSAGES: dict[str, str] = {
     "specs.allow_agent_token_must_be_bool": "{where}: allow_agent_token muss ein Boolean sein (true/false)",  # nosec B105 # i18n message text, not a credential
     "specs.comment_only_only_for_pr_review": "{where}: comment_only gilt nur für pr_review-Steps und muss true/false sein",
     "specs.fix_checks_sandboxed_only_for_pr_review": "{where}: fix_checks_sandboxed gilt nur für pr_review-Steps und muss true/false sein",
+    "specs.escalate_on_fix_failure_only_for_pr_review": "{where}: escalate_on_fix_failure gilt nur für pr_review-Steps und muss true/false sein",
+    "specs.escalate_on_fix_failure_needs_escalation": "{where}: escalate_on_fix_failure ist an, aber kein Loop des Projekts nutzt einen escalation-Step; der exhausted-Marker hätte keinen escalation-Lauf, der ihn in eine Anfrage verwandelt",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed gilt nur für shell-Steps und muss true/false sein",
     "specs.github_identity_only_for_step_types": "{where}: github_identity gilt nur für {v2}-Steps",
     "specs.agent_workdir_must_be_a": "{where}: agent workdir muss String sein",
@@ -1019,6 +1021,9 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.fix_outcome_committed_pushed": "committet und gepusht ({pushed})",
     "steps.pr_review.fix_round_committed": "Fix-Runde: Commit + {pushed}",
     "steps.pr_review.fix_round_failed": "pr_review: Fix-Runde {round} fehlgeschlagen: {summary}",
+    "steps.pr_review.fix_escalation_why": "Ein fix_check einer Fix-Runde ist rot, daher wurde nichts committet oder gepusht.\n\n{summary}\n\nFindings dieser Fix-Runde:\n{findings}",
+    "steps.pr_review.fix_escalation_comment": "**fabrikant: an einen Menschen eskaliert** (`exhausted`)\n\n{why}\n\n<!-- fabrikant-escalate kind=exhausted -->",
+    "steps.pr_review.fix_escalation_failed": "pr_review: Schreiben der Eskalation nach fehlgeschlagenem fix_check schlug fehl: {error}",
     "steps.review.without_findings": "ohne Findings",
     "steps.review.model_missing_required": "{label}: model fehlt (Pflicht)",
     "steps.review.model_must_be_builder_model": "{label}: model muss ≠ Builder-Modell sein ({model}) — Cold Critic ist der Punkt",

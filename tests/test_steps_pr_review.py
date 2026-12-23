@@ -2053,3 +2053,185 @@ def test_fix_session_record_lists_really_changed_files(monkeypatch, tmp_path):
     changed = fix_rec["output"].split(t("steps.pr_review.fix_record_changed_files") + "\n", 1)[1]
     changed = changed.split("\n\n" + t("steps.pr_review.fix_record_outcome", outcome=""), 1)[0]
     assert changed.splitlines() == ["a.txt", "new.txt"]
+
+
+# ---------------------------------------------------------------- escalate_on_fix_failure
+def _escalation_api(monkeypatch, labels=()):
+    """Wrap the faked GitHub API to record escalation comments/labels and serve PR labels."""
+    inner = gitops._gh_api
+    seen = {"comments": [], "labels": []}
+
+    def _api(method, url, token, payload=None, accept=None):
+        if method == "POST" and url.endswith("/issues/7/comments"):
+            seen["comments"].append(payload["body"])
+            return {}
+        if method == "POST" and url.endswith("/issues/7/labels"):
+            seen["labels"].append(payload["labels"])
+            return {}
+        res = inner(method, url, token, payload, accept)
+        if method == "GET" and url.endswith("/pulls/7") and isinstance(res, dict):
+            return {**res, "labels": [{"name": name} for name in labels]}
+        return res
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    return seen
+
+
+_RED_CHECK = {
+    "ok": False,
+    "summary": "exit 1: boom",
+    "exit_code": 1,
+    "output": "FAILED test_x",
+    "failure_kind": "outcome",
+}
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_fix_check_failure_without_flag_does_not_escalate(monkeypatch, tmp_path, flag):
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint", "test"]}
+    if flag is not None:
+        step["escalate_on_fix_failure"] = flag
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert seen == {"comments": [], "labels": []}
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+
+
+def test_fix_check_failure_escalates_with_marker_and_label(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint", "test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+    [body] = seen["comments"]
+    assert "<!-- fabrikant-escalate kind=exhausted -->" in body
+    assert "test" in body and "exit 1: boom" in body and "bug in a.py" in body
+    assert seen["labels"] == [["needs human"]]
+    from fabrikant.steps import escalation
+
+    esc = escalation.Escalation.from_comments([{"body": body, "html_url": "u"}])
+    assert esc.kind == "exhausted" and "bug in a.py" in esc.why
+
+
+def test_fix_check_escalation_uses_project_escalation_label(monkeypatch, tmp_path):
+    from fabrikant.hosting import spec_context
+
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    spec = {
+        "github": "o/r",
+        "loops": {"e": {"steps": [{"type": "escalation", "repo": "o/r", "label": "custom label"}]}},
+    }
+    with spec_context(spec):
+        step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+        pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert seen["labels"] == [["custom label"]]
+
+
+def test_fix_check_escalation_skips_already_labelled_pr(monkeypatch, tmp_path):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=("needs human",))
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert seen == {"comments": [], "labels": []}
+
+
+@pytest.mark.parametrize("kind", ["environment", "transient"])
+def test_fix_check_non_outcome_failure_keeps_class_and_does_not_escalate(monkeypatch, tmp_path, kind):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    red = {**_RED_CHECK, "failure_kind": kind}
+    _fake_shell(monkeypatch, {"test": red})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == kind
+    assert seen == {"comments": [], "labels": []}
+
+
+def test_fix_check_escalation_write_failure_keeps_outcome_and_is_logged(monkeypatch, tmp_path):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    inner = gitops._gh_api
+
+    def _api(method, url, token, payload=None, accept=None):
+        if method == "POST" and url.endswith("/issues/7/comments"):
+            raise RuntimeError("host down")
+        return inner(method, url, token, payload, accept)
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    emitted = []
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, emitted.append)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert any(t("steps.pr_review.fix_escalation_failed", error="host down") in line for line in emitted)
+
+
+def test_fix_check_escalation_on_resumed_fix_round(monkeypatch, tmp_path):
+    _patch(monkeypatch, [APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json()}
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(ctx, step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert len(seen["comments"]) == 1 and "persisted bug in b.py" in seen["comments"][0]
+    assert seen["labels"] == [["needs human"]]
+
+
+def test_fix_check_green_with_escalation_flag_still_pushes(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is True
+    assert ("push", "origin", "dev") in calls["git"]
+    assert seen == {"comments": [], "labels": []}
+
+
+def test_escalate_fix_failure_skips_without_pr_context():
+    pr_review._escalate_fix_failure({}, {}, lambda _m: None, None, "", 0, [], {})
+
+
+class _EscalationHost:
+    def __init__(self, *, labels=(), fail=None):
+        self.labels = list(labels)
+        self.fail = fail
+        self.comments = []
+        self.added = []
+
+    def get_pr(self, repo, number):
+        if self.fail == "cancel":
+            raise pr_review.cancellation.RunCanceled()
+        return type("PR", (), {"labels": self.labels})()
+
+    def create_pr_comment(self, repo, number, body):
+        self.comments.append(body)
+
+    def add_pr_labels(self, repo, number, labels):
+        self.added.append(labels)
+
+
+def test_escalate_fix_failure_resolves_provider_and_handles_no_findings(monkeypatch):
+    host = _EscalationHost()
+    monkeypatch.setattr(pr_review, "get_provider", lambda repo: host)
+    pr_review._escalate_fix_failure({}, {}, lambda _m: None, None, "o/r", 7, [], {"summary": "lint red"})
+    assert len(host.comments) == 1 and "lint red" in host.comments[0]
+    assert pr_review.t("steps.pr_review.no_findings") in host.comments[0]
+    assert host.added == [["needs human"]]
+
+
+def test_escalate_fix_failure_reraises_cancellation(monkeypatch):
+    host = _EscalationHost(fail="cancel")
+    with pytest.raises(pr_review.cancellation.RunCanceled):
+        pr_review._escalate_fix_failure(
+            {}, {}, lambda _m: None, cast(Any, host), "o/r", 7, [{"severity": "high", "text": "x"}], {"summary": "red"}
+        )
