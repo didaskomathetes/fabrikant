@@ -22,14 +22,14 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 from ruamel.yaml import YAML
 
-from .i18n import t as _t
+from ..i18n import t as _t
 
 try:
     import yaml
 except ImportError:
     yaml = None
 
-from . import (
+from .. import (
     alerts,
     billing,
     branches,
@@ -41,33 +41,31 @@ from . import (
     pushtarget,
     sandbox,
     slack,
-    spec_snapshot,
-    spec_sources,
-    specschema,
     step_artifacts,
     webhook,
 )
-from .backends import agent_backend_name, known_backends
-from .backends._oneshot import csv_arg
-from .backends.registry import BACKEND_ENV_VAR
-from .failures import SPEC_FAILURE_KINDS
-from .fetch import profiles as access_profiles
-from .gitauth import origin_url
-from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
-from .hosting import registered_providers
-from .hosting.select import HOSTING_KEY
-from .relay.config import expand_loops as expand_relay_loops
-from .runs import LOCK_KEY_SEP
-from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
+from ..backends import agent_backend_name, known_backends
+from ..backends._oneshot import csv_arg
+from ..backends.registry import BACKEND_ENV_VAR
+from ..failures import SPEC_FAILURE_KINDS
+from ..fetch import profiles as access_profiles
+from ..gitauth import origin_url
+from ..gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
+from ..hosting import registered_providers
+from ..hosting.select import HOSTING_KEY
+from ..relay.config import expand_loops as expand_relay_loops
+from ..runs import LOCK_KEY_SEP
+from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
     RESULT_BRANCHES_KEY,
     STEP_IMAGE_KEY,
 )
-from .secrets import redact_text
-from .spec_expand import expand_spec
-from .spec_yaml import load_yaml
-from .steps import extra_context
-from .steps import registry as step_registry
-from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+from ..secrets import redact_text
+from ..steps import extra_context
+from ..steps import registry as step_registry
+from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+from . import schema, snapshot, sources
+from .expand import expand_spec
+from .yaml import load_yaml
 
 
 class SpecConflict(ValueError):
@@ -326,8 +324,8 @@ def load_spec(path: Path, *, check_root: bool = True) -> dict:
         raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
     data = expand_spec(data, path)
     if not data.get("name"):
-        data["name"] = spec_sources.default_name(path)
-    if not data.get("root") and path.parent.name in spec_sources.TARGET_SPEC_DIR_NAMES:
+        data["name"] = sources.default_name(path)
+    if not data.get("root") and path.parent.name in sources.TARGET_SPEC_DIR_NAMES:
         data["root"] = str(path.parent.parent)  # Spec in the target repo: the repo is the project
     if data.get("root"):
         # Resolve `~` and env-var paths once here, so all consumers
@@ -535,14 +533,14 @@ def _validate_retry_block(raw: object, where: str) -> list[str]:
     """Validate a ``retry:`` block (ADR 0036) via :meth:`RetryPolicy.parse`.
 
     ``max: 0`` is not an error (disables retry); broken blocks are reported."""
-    from .retry import RetryPolicy
+    from ..retry import RetryPolicy
 
     errs: list[str] = []
     RetryPolicy.parse(raw, where, errs)
     return errs
 
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("fabrikant.specs")
 _logged_retry_warnings: set[str] = set()
 
 
@@ -555,7 +553,7 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
     every scheduler tick and request — each warning is therefore logged only
     once per process. Logged (stderr), not printed: stdout carries the
     protocol of ``fabrikant list --json`` and ``fabrikant mcp``."""
-    from .retry_chains import policy_for, validate_retry_cron
+    from ..retry_chains import policy_for, validate_retry_cron
 
     policy = policy_for(spec, lname)
     errs, warns = validate_retry_cron(spec, lname, ldef, policy)
@@ -688,7 +686,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
-    (:func:`fabrikant.spec_sources.script_drift_warnings`); a push identity whose installation does not reach the
+    (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
     project repository with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never
     validation errors.
 
@@ -707,7 +705,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     if not sandbox.sandbox_enabled():
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
     if isinstance(path := spec.get("_path"), str) and path:
-        found += spec_sources.script_drift_warnings(path)
+        found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
     return found + _host_image_warnings(spec)
@@ -1063,7 +1061,7 @@ def _validate_spec_metadata(spec: dict, *, check_root: bool) -> list[str]:
 def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     # Structural schema (issue #131): types/enums/required fields from
     # src/fabrikant/fabrikant-spec.schema.json; semantic checks follow below.
-    errs = specschema.validate_spec(spec)
+    errs = schema.validate_spec(spec)
     errs += _validate_spec_metadata(spec, check_root=check_root)
     loops = spec.get("loops")
     if not isinstance(loops, dict) or not loops:
@@ -1102,7 +1100,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     # Spec snapshot (ADR 0075 stage 2): a referenced file that cannot be part of the run's snapshot
     # (missing prompt, outside the spec directory, symlink, oversized…) refuses the spec at load time
     # instead of failing as "No such file" in a pod that never had the server's spec directory.
-    errs += spec_snapshot.load_snapshot_errors(spec)
+    errs += snapshot.load_snapshot_errors(spec)
     if errs:
         raise ValueError(_t("specs.spec_invalid") + "\n  ".join(errs))
 
@@ -1202,7 +1200,7 @@ def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
 
 
 def collect_projects(files: list[Path] | None = None, *, check_root: bool = True) -> tuple[dict[str, dict], list[str]]:
-    """Specs of all sources (spec_sources.spec_files) + name conflicts.
+    """Specs of all sources (sources.spec_files) + name conflicts.
 
     On equal names the source with the higher priority wins; every shadowed
     spec produces a conflict message (``fabrikant validate`` then fails).
@@ -1211,11 +1209,11 @@ def collect_projects(files: list[Path] | None = None, *, check_root: bool = True
     """
     projects: dict[str, dict] = {}
     conflicts: list[str] = []
-    for f in spec_sources.spec_files() if files is None else files:
+    for f in sources.spec_files() if files is None else files:
         try:
             spec = load_spec(f, check_root=check_root)
         except Exception as e:
-            spec = {"name": spec_sources.default_name(f), "_error": str(e)}
+            spec = {"name": sources.default_name(f), "_error": str(e)}
         name = spec["name"]
         if name in projects:
             conflicts.append(
@@ -1233,7 +1231,7 @@ def _declared_name(path: Path) -> str:
         name = load_spec_raw(path).get("name")
     except Exception:
         name = None
-    return str(name) if name else spec_sources.default_name(path)
+    return str(name) if name else sources.default_name(path)
 
 
 def load_project(name: str) -> dict | None:
@@ -1241,7 +1239,7 @@ def load_project(name: str) -> dict | None:
 
     The first source file declaring ``name`` wins (same priority as :func:`collect_projects`); a broken
     spec is returned marked with ``_error``; unknown → ``None``."""
-    for f in spec_sources.spec_files():
+    for f in sources.spec_files():
         if _declared_name(f) != name:
             continue
         try:
