@@ -747,11 +747,13 @@ _REPORT_API = {
 }
 
 
-def _report_stub() -> type[BaseHTTPRequestHandler]:
+def _report_stub(seen: list[str] | None = None) -> type[BaseHTTPRequestHandler]:
     """SonarQube stub for the full run: Health GREEN + fixed answers per API path."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler-API
+            if seen is not None:
+                seen.append(self.path)
             path = self.path.split("?", 1)[0]
             body = json.dumps(_REPORT_API.get(path, {"health": "GREEN", "status": "UP"})).encode()
             self.send_response(200)
@@ -797,6 +799,31 @@ def test_report_file_is_written_even_when_gate_is_red(tmp_path):
     assert issue["severity"] == "HIGH"  # highest impact severity instead of legacy MINOR
     assert data["dashboard"].endswith("dashboard?id=fabrikant")
     assert "[src/x.py:3](https://github.com/o/r/blob/abc/src/x.py#L3)" in comment.read_text()
+
+
+def test_report_requests_new_cognitive_complexity(tmp_path):
+    """Main/branch scan asks SonarQube for the new-code cognitive complexity measure."""
+    report = tmp_path / "out" / "report.json"
+    seen: list[str] = []
+    uv = (
+        'case "$*" in *"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://x/api/ce/task?id=abc-123"; exit 0;; *) exit 0;; esac'
+    )
+    with _serve(_report_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            uv=uv,
+            extra_env={
+                "SONAR_REPORT_FILE": str(report),
+                "SONAR_PROJECT_KEY": "fabrikant",
+            },
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    measure_requests = [path for path in seen if path.startswith("/api/measures/component?")]
+    assert len(measure_requests) == 1
+    assert "new_cognitive_complexity" in measure_requests[0]
 
 
 # --- External projects (SONAR_PROJECT_DIR, SONAR_TEST_CMD, SONAR_SCANNER, SONAR_SCANNER_ARGS) ------------

@@ -73,11 +73,19 @@ DEFAULT_HOST = "http://127.0.0.1:9000"
 DEFAULT_BASE = "main"
 DEFAULT_LINT_DIR = Path(".fabrikant/sonar/lint")
 # PR-scoped metrics (new_* = the PR's new code) + overall coverage.
-METRICS = ("new_violations", "new_coverage", "new_duplicated_lines_density", "coverage")
+COGNITIVE_COMPLEXITY_METRIC = "new_cognitive_complexity"
+METRICS = (
+    "new_violations",
+    "new_coverage",
+    "new_duplicated_lines_density",
+    COGNITIVE_COMPLEXITY_METRIC,
+    "coverage",
+)
 METRIC_LABELS = {
     "new_violations": "New violations",
     "new_coverage": "Coverage of new code",
     "new_duplicated_lines_density": "Duplicated lines density (new)",
+    COGNITIVE_COMPLEXITY_METRIC: "Cognitive complexity (new)",
     "coverage": "Coverage",
 }
 SEVERITY_ORDER = ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")
@@ -93,6 +101,8 @@ COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
 GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
 # Shown instead of the metrics table when the PR analysis returned none of the expected metrics.
 NO_MEASURES = "PR analysis computed no measures — the scan could not scope findings to the diff"
+# Shown in the complexity row when the metrics table renders but the instance does not provide the measure.
+COGNITIVE_COMPLEXITY_NOT_MEASURED = "not measured"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -321,13 +331,17 @@ class QualityReport:
 
     def _render_metrics(self) -> list[str]:
         rows = []
+        measured = 0
         for metric in METRICS:
-            if metric not in self.measures:
-                continue
             if metric in COVERAGE_METRICS and not self.coverage_measured:
                 continue
+            if metric not in self.measures:
+                if metric == COGNITIVE_COMPLEXITY_METRIC:
+                    rows.append((METRIC_LABELS[metric], COGNITIVE_COMPLEXITY_NOT_MEASURED))
+                continue
+            measured += 1
             rows.append((METRIC_LABELS.get(metric, metric), self.measures[metric]))
-        if not rows:
+        if not measured:
             return ["", f"- {NO_MEASURES}"]
         lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
         lines += [f"| {label} | {value} |" for label, value in rows]

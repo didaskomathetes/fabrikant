@@ -62,6 +62,7 @@
   "run.cancel": "Cancel run",
   "run.cancelConfirm": "Cancel run {runId}?",
   "chat.title": "fabrikant-copilot",
+  "chat.resizeTitle": "Resize chat panel",
   "chat.helpHint": "· `help` for commands",
   "chat.llm": "LLM",
   "chat.llmTitle": "Chat model (active LLM provider)",
