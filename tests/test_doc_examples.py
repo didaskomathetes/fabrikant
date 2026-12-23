@@ -1,7 +1,8 @@
 """The YAML examples in the docs are valid specs or spec fragments (issue #105).
 
 A fragment (a loop, a list of steps, a block such as ``retry:``) is completed to a whole spec, then loaded like any
-spec: schema, semantic checks, template expansion. Keys the loader would ignore (typos) fail too.
+spec: schema, semantic checks, template expansion. Keys the loader would ignore (typos) fail too. YAML blocks with an
+extra info tag (e.g. ```yaml helm-values``) document something other than specs and are skipped.
 """
 
 import re
@@ -24,7 +25,7 @@ PAGES = [
     *sorted((REPO_ROOT / "docs").glob("*.md")),
     config.PACKAGE_DIR / "templates" / "README.md",
 ]
-_YAML_BLOCK = re.compile(r"^( *)```ya?ml[^\n]*\n(.*?)^\1```", re.MULTILINE | re.DOTALL)
+_YAML_BLOCK = re.compile(r"^( *)```ya?ml[ \t]*\n(.*?)^\1```", re.MULTILINE | re.DOTALL)
 
 NOOP = {"name": "noop", "type": "report", "text": "noop"}
 #: Top-level spec keys that a fragment may show on their own.

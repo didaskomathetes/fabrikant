@@ -99,7 +99,7 @@ is needed.
 Helm chart values (the client secret comes from a pre-created Secret, never from the values
 file):
 
-```yaml
+```yaml helm-values
 auth:
   mode: oidc
 existingSecret: fabrikant-oidc  # contains FABRIKANT_OIDC_CLIENT_SECRET
