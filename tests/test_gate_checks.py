@@ -310,3 +310,242 @@ def test_a_neutral_check_is_shown_as_neutral(project, monkeypatch, capsys):
     assert req.subject["head_checks"]["checks"] == [{"name": "cancelled", "state": "neutral"}]
     cli.main(["requests", "show", req.id])
     assert "  cancelled: neutral" in capsys.readouterr().out
+
+
+# ── change marker against the current code-host state (#924) ────────────────
+
+
+def _snapshot(**kwargs) -> dict:
+    return {"head_sha": HEAD, "checks": [{"name": "test", "state": "red"}]}
+
+
+def test_a_moved_head_and_changed_checks_mark_the_gate_while_keeping_the_snapshot(project, monkeypatch, capsys):
+    old = RequiredChecks(head_sha=HEAD, passed=("build",), pending=("lint",), failed=("test",), missing=("deploy",))
+    host = _install(monkeypatch, _Host(old))
+    _rec, req = _run("merge_self", pr_number="7")
+    snapshot = req.subject["head_checks"]
+    new_head = "b" * 40
+    host.checks = RequiredChecks(
+        head_sha=new_head,
+        passed=("lint", "extra"),
+        failed=("build",),
+        neutral=("deploy",),
+        missing=("test",),
+    )
+
+    cli.main(["requests", "show", req.id])
+    out = capsys.readouterr().out
+    assert f"required checks on head {HEAD}:" in out
+    assert f"  head: {HEAD} → {new_head}" in out
+    assert "  check build: green → red" in out
+    assert "  check lint: pending → green" in out
+    assert "  check test: red → not started" in out
+    assert "  check deploy: not started → neutral" in out
+    assert "  check extra: appeared (green)" in out
+    # The stored snapshot is shown unchanged and is not rewritten.
+    assert "  test: red" in out
+    assert service.get(req.id).subject["head_checks"] == snapshot
+    assert service.get(req.id).status is DecisionStatus.PENDING
+    assert service.respondable(service.get(req.id))
+    assert host.calls == 2
+
+
+def test_a_disappearing_check_is_marked(project, monkeypatch, capsys):
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, failed=("gone",), passed=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha=HEAD, passed=("test",))
+    review = service.detail(req.id)["review"]
+    assert review["head_checks_change"] == {"checks": [{"name": "gone", "snapshot": "red", "current": None}]}
+    cli.main(["requests", "show", req.id])
+    assert "  check gone: disappeared (was red)" in capsys.readouterr().out
+
+
+def test_an_unchanged_head_and_check_state_shows_no_marker(project, monkeypatch, capsys):
+    checks = RequiredChecks(head_sha=HEAD, passed=("build",), pending=("lint",))
+    _install(monkeypatch, _Host(checks))
+    _rec, req = _run("merge_self", pr_number="7")
+    assert "head_checks_change" not in service.detail(req.id)["review"]
+    cli.main(["requests", "show", req.id])
+    assert "changed since" not in capsys.readouterr().out
+
+
+def test_a_pending_to_green_check_stays_pending_and_approvable(project, monkeypatch):
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha=HEAD, passed=("test",))
+    out = service.detail(req.id)
+    assert out["review"]["head_checks_change"] == {
+        "checks": [{"name": "test", "snapshot": "pending", "current": "green"}]
+    }
+    assert out["status"] == "pending"
+    stored = service.get(req.id)
+    assert stored.status is DecisionStatus.PENDING
+    assert stored.subject["head_checks"]["checks"] == [{"name": "test", "state": "pending"}]
+
+
+@pytest.mark.parametrize("error", [HostingNotSupported("required_checks"), RuntimeError("502")])
+def test_a_failed_or_unsupported_reread_shows_no_marker(project, monkeypatch, error):
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha=HEAD, passed=("test",))
+    host.error = error
+    assert "head_checks_change" not in service.detail(req.id)["review"]
+    assert service.get(req.id).status is DecisionStatus.PENDING
+
+
+def test_missing_or_headless_current_result_shows_no_marker(project, monkeypatch):
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = None
+    assert "head_checks_change" not in service.detail(req.id)["review"]
+    host.checks = RequiredChecks(head_sha="", failed=("test",))
+    assert "head_checks_change" not in service.detail(req.id)["review"]
+
+
+def test_an_unavailable_snapshot_is_never_reread(project, monkeypatch):
+    host = _install(monkeypatch, _Host(error=HostingNotSupported("required_checks")))
+    _rec, req = _run("merge_self", pr_number="7")
+    assert req.subject["head_checks"] == {"head_sha": HEAD, "unavailable": True}
+    host.error = None
+    host.checks = RequiredChecks(head_sha="b" * 40, passed=("test",))
+    review = service.detail(req.id)["review"]
+    assert "head_checks_change" not in review
+    assert host.calls == 1
+
+
+def test_a_decided_gate_does_not_reread_or_mark(project, monkeypatch):
+    from fabrikant.decisions.model import Actor
+
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha="b" * 40, passed=("test",))
+    service.respond(req.id, "reject", "no", actor=Actor.human("ann", "operator"), wake=lambda _r: None)
+    calls = host.calls
+    review = service.detail(req.id)["review"]
+    assert "head_checks_change" not in review
+    assert host.calls == calls
+
+
+def test_agent_detail_and_other_kinds_do_not_reread(project, monkeypatch):
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha=HEAD, passed=("test",))
+    calls = host.calls
+    assert "head_checks_change" not in service.detail_for_agent(req.id)["review"]
+    assert host.calls == calls
+    from dataclasses import replace
+
+    other = replace(req, kind="human_input", subject=dict(req.subject))
+    assert step_run.live_check_change(other) is None
+
+
+def test_live_check_resolution_and_unresolvable_cases(project, monkeypatch):
+    from dataclasses import replace
+
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha=HEAD, passed=("test",))
+    # No PR link and no trigger key: unresolvable PR number, no re-read.
+    early = replace(req, subject={**req.subject, "pr": ""})
+    calls = host.calls
+    assert step_run.live_check_change(early) is None
+    assert host.calls == calls
+    # Trigger-key fallback resolves the PR.
+    keyed = replace(req, subject={**req.subject, "pr": "", "trigger_key": "pr:o/r#7"})
+    assert step_run.live_check_change(keyed) == {
+        "checks": [{"name": "test", "snapshot": "pending", "current": "green"}]
+    }
+    # No project or unknown project: no marker.
+    assert step_run.live_check_change(replace(req, project=None)) is None
+    assert step_run.live_check_change(replace(req, project="missing")) is None
+    # A gate that does not lead to a merge: no marker.
+    non_merge = replace(req, subject={**req.subject, "loop": "plain"})
+    assert step_run.live_check_change(non_merge) is None
+    # A subject without a snapshot or with an unavailable one: no marker.
+    assert step_run.live_check_change(replace(req, subject={"run_id": "r"})) is None
+    unavailable = replace(req, subject={**req.subject, "head_checks": {"head_sha": HEAD, "unavailable": True}})
+    assert step_run.live_check_change(unavailable) is None
+
+
+def test_provider_without_required_checks_shows_no_marker(project, monkeypatch):
+
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.required_checks = None  # type: ignore[assignment]
+    assert step_run.live_check_change(req) is None
+
+
+def test_the_marker_renders_in_german_in_cli(project, monkeypatch, capsys):
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    new_head = "b" * 40
+    host.checks = RequiredChecks(head_sha=new_head, passed=("test",), failed=("extra",))
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    cli.main(["requests", "show", req.id])
+    out = capsys.readouterr().out
+    assert "seit dieser Anfrage geändert:" in out
+    assert f"Head: {HEAD} → {new_head}" in out
+    assert "Check test: ausstehend → grün" in out
+    assert "Check extra: neu aufgetreten (rot)" in out
+
+
+def test_gate_checks_helpers_cover_resolution_and_comparison():
+    from fabrikant.decisions import gate_checks
+
+    spec = {
+        "loops": {
+            "with_trigger": {"triggers": [{"type": "on_pr", "repo": "t/r"}], "steps": []},
+            "step_repo": {"steps": [{"name": "work", "type": "shell", "repo": "s/r"}]},
+            "merge": {"steps": [{"name": "gate", "approval": True}, {"name": "pr_merge"}]},
+            "single": {"steps": [{"name": "merge", "type": "pr_merge"}]},
+        },
+    }
+    assert gate_checks.gate_repo(spec, "with_trigger") == "t/r"
+    assert gate_checks.gate_repo(spec, "step_repo") == "s/r"
+    assert gate_checks.gate_repo(spec, "missing") == ""
+    assert gate_checks.gate_repo({**spec, "github": "o/r"}, "missing") == "o/r"
+    assert gate_checks.gate_repo({"loops": {}}, "missing") == ""
+    assert gate_checks.gate_leads_to_merge(spec, "merge", "gate", 1)
+    assert not gate_checks.gate_leads_to_merge(spec, "merge", "nope", None)
+    assert gate_checks.gate_leads_to_merge(spec, "merge", "gate", None)
+    assert gate_checks.gate_leads_to_merge(spec, "single", "merge", 1)
+    assert gate_checks.gate_leads_to_merge(spec, "single", "pr_merge", 99)
+    assert not gate_checks.gate_leads_to_merge(spec, "missing", "gate", 1)
+    assert gate_checks.gate_pr_number({"pr": "https://github.com/o/r/pull/9"}) == "9"
+    assert gate_checks.gate_pr_number({"trigger_key": "pr:o/r#7"}, "o/r") == "7"
+    assert gate_checks.gate_pr_number({"trigger_key": "pr:o/r#7"}, "x/y") == ""
+    assert gate_checks.gate_pr_number({"trigger_key": "issue:o/r#7"}) == ""
+    assert gate_checks.check_change(_snapshot(), _snapshot()) is None
+    both = gate_checks.check_change(
+        _snapshot(),
+        {"head_sha": "b" * 40, "checks": [{"name": "test", "state": "green"}]},
+    )
+    assert both == {
+        "head": {"snapshot": HEAD, "current": "b" * 40},
+        "checks": [{"name": "test", "snapshot": "red", "current": "green"}],
+    }
+    assert gate_checks.check_change(
+        _snapshot(), {"head_sha": "b" * 40, "checks": [{"name": "test", "state": "red"}]}
+    ) == {"head": {"snapshot": HEAD, "current": "b" * 40}}
+    assert gate_checks.check_change(_snapshot(), {"head_sha": HEAD, "checks": []}) == {
+        "checks": [{"name": "test", "snapshot": "red", "current": None}]
+    }
+
+
+def test_a_trigger_key_resolves_the_repository_when_the_spec_has_none(project, monkeypatch):
+    from dataclasses import replace
+
+    from fabrikant import specs
+
+    host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, pending=("test",))))
+    _rec, req = _run("merge_self", pr_number="7")
+    host.checks = RequiredChecks(head_sha=HEAD, passed=("test",))
+    monkeypatch.setattr(
+        specs,
+        "load_project",
+        lambda name: {"loops": {"merge_self": {"steps": [{"name": "merge", "type": "pr_merge"}]}}},
+    )
+    keyed = replace(req, subject={**req.subject, "pr": "", "trigger_key": f"pr:{REPO}#7"})
+    assert step_run.live_check_change(keyed) == {
+        "checks": [{"name": "test", "snapshot": "pending", "current": "green"}]
+    }

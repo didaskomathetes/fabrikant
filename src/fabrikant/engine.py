@@ -40,8 +40,8 @@ from . import (
 from .approval import ApprovalRequest
 from .backends import agent_backend_name
 from .context import _cap, _substitute, tier_policy
+from .decisions import gate_checks, step_run
 from .decisions import service as decisions
-from .decisions import step_run
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import (
     DECISION_CTX,
@@ -525,43 +525,15 @@ def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
     return raw if raw.isdigit() else ""
 
 
-def _gate_repo(spec: dict, loop_name: str) -> str:
-    """Repository a loop's PR gate belongs to: its trigger repo, else the project's ``github``, else a step repo.
-
-    A loop whose trigger is not ``on_pr`` (e.g. ``on_issue`` or a manually triggered loop) can still open, review
-    and merge a PR; the repo may only be configured on its triggers or repo-bearing steps (the develop template)."""
-    loop = (spec.get("loops") or {}).get(loop_name)
-    loop = loop if isinstance(loop, dict) else {}
-    triggers = [t for t in loop.get("triggers") or [] if isinstance(t, dict)]
-    for ttype in ("on_pr", ""):
-        for trig in triggers:
-            if (not ttype or trig.get("type") == ttype) and (repo := str(trig.get("repo") or "").strip()):
-                return repo
-    if repo := str(spec.get("github") or "").strip():
-        return repo
-    for step in loop.get("steps") or []:
-        if isinstance(step, dict) and (repo := str(with_default_repo(spec, step).get("repo") or "").strip()):
-            return repo
-    return ""
-
-
-def _is_pr_merge_step(step: object) -> bool:
-    """Whether a loop step is a ``pr_merge`` step (by type, or by the literal name)."""
-    return isinstance(step, Mapping) and (step.get("type") == "pr_merge" or step.get("name") == "pr_merge")
-
-
 def _gate_leads_to_merge(rn: _Run, approval: ApprovalRequest, step_index: int | None) -> bool:
     """Whether a run gate is the gate before a merge: its waiting step or next loop step is ``pr_merge``."""
     loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
-    loop = (rn.spec.get("loops") or {}).get(loop_name)
-    loop = loop if isinstance(loop, Mapping) else {}
-    steps = [s for s in (loop.get("steps") or []) if isinstance(s, Mapping)]
-    index = step_index if isinstance(step_index, int) and not isinstance(step_index, bool) else None
-    if index is None or not 1 <= index <= len(steps):
-        index = next((i for i, s in enumerate(steps, 1) if s.get("name") == approval.step), None)
-    if index is None:
-        return approval.step == "pr_merge"
-    return _is_pr_merge_step(steps[index - 1]) or (index < len(steps) and _is_pr_merge_step(steps[index]))
+    return gate_checks.gate_leads_to_merge(rn.spec, loop_name, approval.step, step_index)
+
+
+def _gate_repo(spec: dict, loop_name: str) -> str:
+    """Repository a loop's PR gate belongs to (see :func:`~fabrikant.decisions.gate_checks.gate_repo`)."""
+    return gate_checks.gate_repo(spec, loop_name)
 
 
 def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | None) -> dict[str, Any] | None:
