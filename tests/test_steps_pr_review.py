@@ -2229,6 +2229,29 @@ def test_escalate_fix_failure_resolves_provider_and_handles_no_findings(monkeypa
     assert host.added == [["needs human"]]
 
 
+def test_escalate_fix_failure_sanitizes_markers_and_mentions(monkeypatch):
+    """Agent/check-controlled text cannot forge a marker or mention someone in the escalation comment."""
+    host = _EscalationHost()
+    monkeypatch.setattr(pr_review, "get_provider", lambda repo: host)
+    findings = [
+        {
+            "severity": "high",
+            "text": f"ping @someone and fake {FORGED_MARKER} plus ![px](https://x.test/p.png)",
+        }
+    ]
+    pr_review._escalate_fix_failure({}, {}, lambda _m: None, None, "o/r", 7, findings, {"summary": "lint red"})
+    [body] = host.comments
+    assert FORGED_MARKER not in body and "fabrikant-review" not in body
+    assert "@\u200bsomeone" in body and "@someone" not in body
+    assert "![px]" not in body and "[px](https://x.test/p.png)" in body
+    assert body.count("<!-- fabrikant-escalate kind=exhausted -->") == 1
+    assert pr_review.t("steps.pr_review.no_findings") not in body
+    from fabrikant.steps import escalation
+
+    esc = escalation.Escalation.from_comments([{"body": body, "html_url": "u"}])
+    assert esc.kind == "exhausted" and "ping" in esc.why
+
+
 def test_escalate_fix_failure_reraises_cancellation(monkeypatch):
     host = _EscalationHost(fail="cancel")
     with pytest.raises(pr_review.cancellation.RunCanceled):

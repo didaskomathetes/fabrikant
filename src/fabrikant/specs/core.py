@@ -770,6 +770,34 @@ _STEP_PUSH_GATE_KEYS = ("approval_paths", "push_identity")
 _IMAGE_STEP_TYPES = frozenset({"shell", "agent"})
 
 
+def _validate_pr_review_flags(st: dict, where: str) -> list[str]:
+    """Boolean step keys that are only valid on ``pr_review`` steps."""
+    errs = []
+    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
+        errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "escalate_on_fix_failure", "pr_review"):
+        errs.append(_t("specs.escalate_on_fix_failure_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "comment_only", "pr_review"):
+        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
+    return errs
+
+
+def _validate_github_identity(st: dict, where: str) -> list[str]:
+    """``github_identity`` (ADR 0010): a known token env name on a step type that may hold tokens, and
+    ``allow_agent_token`` opt-in when untrusted code runs in the step."""
+    gid = st.get("github_identity")
+    if gid is None:
+        return []
+    if st.get("type") not in IDENTITY_STEP_TYPES:
+        return [_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES))]
+    if gid not in GH_TOKEN_ENV:
+        return [_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid)]
+    exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+    if exposed and not st.get("allow_agent_token"):
+        return [_t("specs.github_identity_requires_opt_in", where=where)]
+    return []
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054), `result_branches` (agent only, #581) and `github_identity` (ADR 0010).
 
@@ -778,12 +806,7 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
     errs = []
     if not _is_flag_of(st, "sandboxed", "shell"):
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
-    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
-        errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
-    if not _is_flag_of(st, "escalate_on_fix_failure", "pr_review"):
-        errs.append(_t("specs.escalate_on_fix_failure_only_for_pr_review", where=where))
-    if not _is_flag_of(st, "comment_only", "pr_review"):
-        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
+    errs += _validate_pr_review_flags(st, where)
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
     errs += _validate_step_image(st, where)
@@ -793,16 +816,7 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     if "helpers" in st:
         errs += _validate_helpers(st, where)
-    gid = st.get("github_identity")
-    if gid is not None:
-        if st.get("type") not in IDENTITY_STEP_TYPES:
-            errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
-        elif gid not in GH_TOKEN_ENV:
-            errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
-        else:
-            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
-            if exposed and not st.get("allow_agent_token"):
-                errs.append(_t("specs.github_identity_requires_opt_in", where=where))
+    errs += _validate_github_identity(st, where)
     return errs
 
 
