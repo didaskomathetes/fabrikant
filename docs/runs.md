@@ -377,7 +377,9 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `run_artifacts`, `run_checkpoints` — written by the session-log sink of the observability pipeline, redacted
   once at emit, ADR 0091; the run record's evidence goes through the same redaction as a `run.record` event,
   and `/api/run/{id}` and `/api/runs` mask secret-looking keys of `vars`/`queued_vars`, which the store keeps for the run
-  to read back); the DB enforces status, required fields and foreign keys. The schema
+  to read back; `queued_vars` holds the trigger variables while a run is queued, and once started the run keeps them as
+  `vars` — run meta falls back to `queued_vars` while no started variables exist); the DB enforces status, required
+  fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs go through the run log port (ADR 0083): files (`runs/<project>/<id>.log`, or under
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on

@@ -172,6 +172,7 @@ def pr_vars(pr: PullRequest) -> dict:
         "pr_number": pr.number,
         "pr_title": pr.title,
         "pr_url": pr.url,
+        "pr_author": pr.author or "",
         "pr_head_ref": pr.head_ref,
         "pr_head_sha": pr.head_sha,
         "pr_updated_at": pr.updated_at,
