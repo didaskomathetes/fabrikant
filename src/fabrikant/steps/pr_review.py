@@ -109,26 +109,35 @@ from ..pushpolicy import PushNeedsDecision, PushRefused
 from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
 from ..spec_sources import resolve_relative
+from ..steprecords import EXTRA_RECORDS_KEY
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
 from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
 from .pr_merge import APPROVED_HEAD_CTX, APPROVED_HEAD_NUMBER_CTX, VERIFIED_HEAD_CTX
 from .pr_review_fix import (
+    _BASE_CTX,
     _CHECK_TAIL_LINES,
+    _EXTRAS_CTX,
     _FIX_TEMPLATE,
     DEFAULT_FIX_CHECK_TIMEOUT_S,
     DEFAULT_FIX_TIMEOUT_S,
     FIX_CHECKS_SANDBOXED_KEY,
     PENDING_FIX_CTX,
     _after_fix_round,
+    _changed_files,
     _decode_pending_fix,
     _encode_pending_fix,
+    _extras,
+    _fix_record_output,
     _fix_round,
     _fix_step,
+    _next_extra_name,
     _PendingFix,
+    _record_fix,
     _resume_pending_fix,
     _run_fix_checks,
+    _snapshot_files,
     _take_pending_fix,
 )
 from .pr_review_loop import (
@@ -151,14 +160,17 @@ from .pr_review_loop import (
     _approved_result,
     _exhausted_result,
     _LoopState,
+    _merge_usage,
     _post_round,
     _Posted,
     _record_own_head,
+    _record_review,
     _resolve_pr_number,
     _review_base_template,
     _review_diff,
     _review_loop,
     _review_only_result,
+    _review_record_summary,
     _review_round,
     _Reviewed,
     _reviewer_step,
@@ -251,8 +263,19 @@ __all__ = [
     "VERIFIED_HEAD_CTX",
     "ZWSP",
     "_ANY_FABRIKANT_MARKER_RE",
+    "_BASE_CTX",
     "_CHECK_TAIL_LINES",
     "_EXPLICIT_TOOL_KEYS",
+    "_EXTRAS_CTX",
+    "_changed_files",
+    "_extras",
+    "_fix_record_output",
+    "_merge_usage",
+    "_next_extra_name",
+    "_record_fix",
+    "_record_review",
+    "_review_record_summary",
+    "_snapshot_files",
     "_FIX_TEMPLATE",
     "_HEAD_SYNC_INTERVAL_S",
     "_HEAD_SYNC_TIMEOUT_S",
@@ -364,14 +387,33 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     # ADR 0071 s.2: max_rounds 0 = review-only (a posted changes_requested is a successful run).
     # A grant adds fix rounds, but must not turn a review-only loop into one without a builder step.
     review_only = base_rounds == 0
-    pending = _take_pending_fix(ctx, max_rounds, review_only)
-    state = _LoopState()
-    if pending is not None:
-        resumed, early = _resume_pending_fix(pending, ctx, step, emit, dev_provider, repo, pr_number)
-        if resumed is not None:
-            state = resumed
-            if early is not None:
-                return early
-    return _review_loop(
-        ctx, step, emit, dev_provider, reviewer_provider, repo, pr_number, max_rounds, review_only, state
-    )
+    ctx[_EXTRAS_CTX] = []
+    ctx[_BASE_CTX] = {}
+    try:
+        pending = _take_pending_fix(ctx, max_rounds, review_only)
+        state = _LoopState()
+        early: dict | None = None
+        if pending is not None:
+            resumed, early = _resume_pending_fix(pending, ctx, step, emit, dev_provider, repo, pr_number)
+            if resumed is not None:
+                state = resumed
+        if early is not None:
+            res = early
+        else:
+            res = _review_loop(
+                ctx, step, emit, dev_provider, reviewer_provider, repo, pr_number, max_rounds, review_only, state
+            )
+        extras = ctx.get(_EXTRAS_CTX) or []
+        base = ctx.get(_BASE_CTX)
+    finally:
+        ctx.pop(_EXTRAS_CTX, None)
+        ctx.pop(_BASE_CTX, None)
+    if base:
+        first_summary = str(base.get("summary") or "")
+        final_summary = str(res.get("summary") or "")
+        if final_summary and first_summary and final_summary != first_summary:
+            base = {**base, "summary": f"{final_summary} · {first_summary}"}
+        res["_base_record"] = base
+    if extras:
+        res[EXTRA_RECORDS_KEY] = [extra.to_dict() for extra in extras]
+    return res

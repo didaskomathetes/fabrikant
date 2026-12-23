@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -1757,3 +1758,100 @@ def test_pending_fix_ignored_in_review_only(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert calls["llm_reviews"] == 1 and calls["fixes"] == 0
     assert pr_review.PENDING_FIX_CTX not in ctx
+
+
+# ---------------------------------------------------------------- extra records for review/fix/check executions
+def test_multi_round_records_review_fix_and_checks_with_usage(monkeypatch, tmp_path):
+    """Every review round, fix session and executed fix check is visible with its own usage."""
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    ran = _fake_shell(monkeypatch, {"lint": {"ok": True, "summary": "exit 0", "output": "lint ok"}})
+    step = {"name": "review", "repo": "o/r", "model": "critic", "fix_checks": ["lint"]}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is True
+    assert ran == [("lint", pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S)]
+    extras = res["extra_records"]
+    assert [e["name"] for e in extras] == ["review · fix 1", "review · check 1", "review · round 2"]
+    assert [e["type"] for e in extras] == ["agent", "shell", "agent"]
+    assert [e["status"] for e in extras] == ["pass", "pass", "pass"]
+    fix_rec, check_rec, round_rec = extras
+    assert "Changed files:" in fix_rec["output"] and "committed and pushed" in fix_rec["output"]
+    assert "Fix round: commit +" in fix_rec["summary"] and fix_rec["usage"] == {"total_tokens": 1}
+    assert "lint: passed" in check_rec["summary"] and check_rec["output"] == "lint ok"
+    assert "approved" in round_rec["summary"] and "Review round 2" in round_rec["summary"]
+    assert round_rec["usage"] == {"total_tokens": 1}
+    base = res["_base_record"]
+    assert "changes_requested" in base["summary"] and "bug in a.py" in base["summary"]
+    assert "approved" in base["summary"]  # final outcome is kept on the own record too
+    assert CHANGES in base["output"] and base["usage"] == {"total_tokens": 1}
+    assert base["duration_s"] >= 0
+
+
+def test_retried_verdict_attempts_sum_usage_once(monkeypatch, tmp_path):
+    """A retried review verdict aggregates the attempts' usage in the round record (not only the last)."""
+    _patch(monkeypatch, ["no json here", APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"name": "review", "repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert res["usage"]["total_tokens"] == 2
+    assert res["_base_record"]["usage"]["total_tokens"] == 2
+    assert "no valid verdict" not in res["_base_record"]["summary"]  # final valid verdict is recorded
+
+
+def test_fix_session_record_captures_changed_files_and_check_failure(monkeypatch, tmp_path):
+    """A fix session's record captures the files changed before/after and a red check blocks the push."""
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    _fake_shell(
+        monkeypatch,
+        {"test": {"ok": False, "summary": "exit 1", "output": "FAILED test_x", "failure_kind": "outcome"}},
+    )
+    step = {"name": "review", "repo": "o/r", "model": "critic", "fix_checks": ["test"]}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False
+    extras = res["extra_records"]
+    assert [e["name"] for e in extras] == ["review · fix 1", "review · check 1"]
+    fix_rec, check_rec = extras
+    assert "not committed or pushed — fix check failed" in fix_rec["output"]
+    assert "Changed files:" in fix_rec["output"]
+    assert check_rec["status"] == "fail" and check_rec["failure_kind"] == "outcome"
+    assert "test: failed" in check_rec["summary"] and "FAILED test_x" in check_rec["output"]
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+
+
+def test_fix_session_record_lists_really_changed_files(monkeypatch, tmp_path):
+    """Changed files in a fix session's record come from real before/after worktree snapshots."""
+    from fabrikant.steps.git import _git as real_git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "dev", str(repo)], check=True, capture_output=True)
+    (repo / "a.txt").write_text("old\n")
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+
+    def _git(ctx, base, *args):
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return "dev"
+        if args == ("rev-parse", "HEAD"):
+            return PUSHED_SHA
+        return real_git(ctx, Path(base), *args)
+
+    monkeypatch.setattr(pr_review, "_git", _git)
+    inner = pr_review._step_agent_backend
+
+    def _agent(ctx, step, emit, backend, prompt):
+        if "You are the developer" in prompt:
+            (repo / "a.txt").write_text("changed\n")
+            (repo / "new.txt").write_text("fresh\n")
+        return inner(ctx, step, emit, backend, prompt)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    res = pr_review._step_pr_review(_ctx(repo), {"name": "review", "repo": "o/r", "model": "critic"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["fixes"] == 1 and calls["llm_reviews"] == 2
+    fix_rec = res["extra_records"][0]
+    assert fix_rec["name"] == "review · fix 1"
+    changed = fix_rec["output"].split("Changed files:\n", 1)[1].split("\n\nOutcome:", 1)[0]
+    assert changed.splitlines() == ["a.txt", "new.txt"]

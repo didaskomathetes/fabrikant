@@ -174,7 +174,7 @@ from .sessionlog import SessionLog
 from .spec_env import missing_env_message, missing_env_references, run_env_names
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
-from .steprecords import ExtraRecord, append_extra, effective_status
+from .steprecords import EXTRA_RECORDS_KEY, ExtraRecord, append_extra, effective_status
 from .steps import (
     _notify,
     _step_agent,
@@ -385,6 +385,112 @@ class _Run:
 # Fields of a step result that are copied into the step's run-record entry (tracing building
 # blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
 STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
+_BASE_RECORD_KEY = "_base_record"  # step result: fields of the step's own (first) sub-execution record
+_BASE_RECORD_FIELDS = ("summary", "output", "duration_s", "usage")
+_EXISTING_EXTRAS_CTX = "_step_existing_extras"  # engine-internal ctx: stored extra records before this invocation
+
+
+def _log_extra_record(rn: _Run, extra: ExtraRecord) -> None:
+    """Emit and log one extra visible execution as its own step block in the run trace."""
+    rn.emit(f"▶ {extra.name} [{extra.type}]")
+    rn.log.event("step_start", step_name=extra.name, step_type=extra.type)
+    rn.emit(f"{'✔' if extra.status == 'pass' else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
+    data = {"usage": extra.usage} if extra.usage else {}
+    rn.log.event(
+        "step_done",
+        step_name=extra.name,
+        step_type=extra.type,
+        status=extra.status,
+        duration_s=extra.duration_s,
+        **data,
+    )
+
+
+def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
+    """Move a step result's declared extra records into ``step_record`` (append-only).
+
+    Generic ADR 0097 mechanism: the handler returns records in execution order under ``extra_records``;
+    the engine appends them (never overwriting stored ones, e.g. after a resume). Logging is deferred
+    to :func:`_log_extra_records` after the base record's trace block (or before pausing)."""
+    raw = res.pop(EXTRA_RECORDS_KEY, None)
+    records: list[ExtraRecord] = []
+    if not isinstance(raw, list):
+        return records
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        duration = item.get("duration_s")
+        usage = item.get("usage") if isinstance(item.get("usage"), dict) and item.get("usage") else {}
+        extra = ExtraRecord(
+            name=str(item.get("name") or ""),
+            type=str(item.get("type") or ""),
+            status=str(item.get("status") or "pass"),
+            duration_s=round(float(duration), 2) if isinstance(duration, (int, float)) else 0.0,
+            summary=str(item.get("summary") or ""),
+            output=str(item.get("output") or ""),
+            failure_kind=item.get("failure_kind"),
+            usage=usage or None,
+        )
+        append_extra(step_record, extra)
+        records.append(extra)
+    return records
+
+
+def _log_extra_records(rn: _Run, records: list[ExtraRecord]) -> None:
+    for extra in records:
+        _log_extra_record(rn, extra)
+
+
+def _stored_base_record(step_record: dict, reused_waiting: bool) -> dict | None:
+    """The own-record fields captured before a pause (None for a fresh/gate-placeholder record)."""
+    if not reused_waiting or not any(key in step_record for key in _BASE_RECORD_FIELDS):
+        return None
+    return {key: step_record[key] for key in _BASE_RECORD_FIELDS if key in step_record}
+
+
+def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None = None) -> None:
+    """Apply a handler's first-execution fields to its own record (kept as stored on resume)."""
+    base = res.pop(_BASE_RECORD_KEY, None)
+    if stored_base is not None:
+        for key in _BASE_RECORD_FIELDS:
+            step_record.pop(key, None)
+        step_record.update(stored_base)
+        return
+    if not isinstance(base, dict):
+        return
+    for key in _BASE_RECORD_FIELDS:
+        if key not in base:
+            continue
+        if key == "usage" and base[key] is None:
+            step_record.pop(key, None)
+        else:
+            step_record[key] = base[key]
+
+
+def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
+    """Dispatch a step with its stored extra record names visible (for numbering after a resume)."""
+    rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
+    try:
+        return _dispatch_step(rn.ctx, eff, rn.emit)
+    finally:
+        rn.ctx.pop(_EXISTING_EXTRAS_CTX, None)
+
+
+def _step_event_result(res: dict, stored_base: dict | None, dur: float) -> tuple[dict, float]:
+    """The base ``step_done`` event shows the own (first) execution's usage/duration, not later extras'."""
+    base = stored_base if stored_base is not None else res.get(_BASE_RECORD_KEY)
+    if not isinstance(base, dict):
+        return res, dur
+    event_res = dict(res)
+    if "usage" in base:
+        if base["usage"] is None:
+            event_res.pop("usage", None)
+        else:
+            event_res["usage"] = base["usage"]
+    if isinstance(base.get("duration_s"), (int, float)):
+        dur = base["duration_s"]
+    return event_res, dur
+
 
 # record["status"] on gate abort, per step outcome
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
@@ -1068,18 +1174,21 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     # On resume: reuse the waiting placeholder, do not duplicate. Name/type
     # from the current spec — it may have changed during the pause (PR #302).
-    if i - 1 < len(record["steps"]) and record["steps"][i - 1].get("status") == "waiting":
+    reused_waiting = i - 1 < len(record["steps"]) and record["steps"][i - 1].get("status") == "waiting"
+    if reused_waiting:
         step_record = record["steps"][i - 1]
     else:
         step_record = {}
         record["steps"].append(step_record)
+    stored_base = _stored_base_record(step_record, reused_waiting)
     step_record.update(name=sname, type=step["type"], status="running")
     t0 = time.time()
     try:
         eff = with_default_repo(rn.spec, step)
         eff = effective_step(rn.spec, eff)
-        res = _dispatch_step(rn.ctx, eff, rn.emit)
+        res = _dispatch_step_with_extras(rn, eff, step_record)
         dur = round(time.time() - t0, 2)
+        extra_records = _apply_extra_records(step_record, res)
         agent_session = res.get("agent_session")
         if agent_session and str(agent_session) not in rn.agent_sessions:
             rn.agent_sessions.append(str(agent_session))
@@ -1091,28 +1200,35 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             approval = _resolve_gate_head(rn, approval)
             if (reused := _reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
                 _apply_reused_approval(rn, reused, approval)
-                res = _dispatch_step(rn.ctx, eff, rn.emit)
+                res = _dispatch_step_with_extras(rn, eff, step_record)
                 dur = round(time.time() - t0, 2)
+                extra_records += _apply_extra_records(step_record, res)
                 agent_session = res.get("agent_session")
                 if agent_session and str(agent_session) not in rn.agent_sessions:
                     rn.agent_sessions.append(str(agent_session))
             if res.get("needs_approval"):
+                _apply_base_record(step_record, res, stored_base=stored_base)
+                _log_extra_records(rn, extra_records)
                 step_record.update(status="waiting")
                 _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
                 return "waiting"
         if (fixed := _gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
+            _log_extra_records(rn, extra_records)
             return fixed
         # Structured additional data from step results into the run record.
         for extra in STEP_RESULT_FIELDS:
             if extra in res:
                 step_record[extra] = res[extra]
         ok = res.get("ok", True)
+        event_res, event_dur = _step_event_result(res, stored_base, dur)
         if ok:
-            _step_pass(rn, step, step_record, i, res, dur)
+            _step_pass(rn, step, step_record, i, event_res, event_dur)
         else:
-            _step_fail(rn, step, step_record, res, dur)
-            if step.get("gate", True):
-                return "fail"
+            _step_fail(rn, step, step_record, event_res, event_dur)
+        _apply_base_record(step_record, res, stored_base=stored_base)
+        _log_extra_records(rn, extra_records)
+        if not ok and step.get("gate", True):
+            return "fail"
         rn.emit(f"✔ {sname} ({dur}s) {res.get('summary', '')}")
         if not ok:
             return "fail"

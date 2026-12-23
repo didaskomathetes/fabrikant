@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 
 from ..hosting import Provider, PullRequest
+from ..steprecords import ExtraRecord
 
 
 def _pr() -> ModuleType:
@@ -205,6 +206,11 @@ def _review_diff(
     backend = _pr()._resolve_backend(step)
     review_step = _pr()._reviewer_step(step, backend)  # read-only by default
     res: dict = {}
+    total_usage: dict | None = None
+
+    def merged(res: dict) -> dict:
+        return {**res, "usage": total_usage} if total_usage is not None else res
+
     # An unparseable verdict (no/broken JSON) is retried a bounded number of times —
     # local models occasionally deliver this (#80). Same for a session that exited non-zero
     # but delivered prose without an error event (`prose_failure`): the model produced no
@@ -214,18 +220,19 @@ def _review_diff(
         res = _pr().discarding_changes(
             ctx, emit, lambda: _pr()._step_agent_backend(ctx, review_step, emit, backend, prompt)
         )
+        total_usage = _merge_usage(total_usage, res.get("usage"))
         if not res.get("ok"):
             if not res.get("prose_failure"):
-                return None, res
+                return None, merged(res)
             # Class `outcome` (not `unknown`) — see `_session_failure` (agent step).
             emit(_pr().t("steps.pr_review.no_valid_json_verdict_attempt", v1=attempt + 1, v2=1 + _pr().VERDICT_RETRIES))
         verdict = _pr()._parse_verdict(res.get("output", ""))
         if verdict:
             _pr()._apply_acceptance_gate(verdict)  # unmet → changes_requested (ADR 0013), before the finding cap
             verdict["findings"] = _pr()._rank_findings(verdict["findings"], max_findings)
-            return verdict, res
+            return verdict, merged(res)
         emit(_pr().t("steps.pr_review.no_valid_json_verdict_attempt", v1=attempt + 1, v2=1 + _pr().VERDICT_RETRIES))
-    return None, res
+    return None, merged(res)
 
 
 @dataclass
@@ -258,6 +265,79 @@ class _Posted:
     effective_verdict: str
 
 
+def _merge_usage(total: dict | None, usage: object) -> dict | None:
+    """Aggregate the step-usage dicts of a review round's attempts (numeric fields summed once)."""
+    if not isinstance(usage, dict) or not usage:
+        return total
+    if total is None:
+        return dict(usage)
+    out = dict(total)
+    for key, value in usage.items():
+        if isinstance(value, dict):
+            continue
+        current = out.get(key)
+        if isinstance(value, bool):
+            if current is None:
+                out[key] = value
+        elif isinstance(value, (int, float)):
+            if isinstance(current, (int, float)) and not isinstance(current, bool):
+                out[key] = current + value
+            elif current is None:
+                out[key] = value
+        elif isinstance(value, str):
+            if not out.get(key):
+                out[key] = value
+        elif current is None and value is not None:
+            out[key] = value
+    return out
+
+
+def _review_record_summary(round_i: int, verdict: dict | None, res: dict) -> str:
+    """Visible summary of a review round: verdict, reviewer summary and findings (or the failure)."""
+    number = round_i + 1
+    if verdict is None:
+        detail = str(res.get("summary") or _pr().t("steps.pr_review.unreadable_output"))
+        return f"Review round {number}: no valid verdict — {detail}"
+    label = str(verdict.get("verdict") or "")
+    lines = [f"Review round {number}: {label}"]
+    summary = str(verdict.get("summary") or "").strip()
+    if summary:
+        lines.append(summary)
+    formatted = _pr()._format_findings(verdict.get("findings") or [])
+    if formatted:
+        lines.append(formatted)
+    return "\n".join(lines)
+
+
+def _record_review(
+    ctx: dict,
+    step: dict,
+    round_i: int,
+    verdict: dict | None,
+    res: dict,
+    duration: float,
+    summary: str,
+) -> None:
+    """Record the first review round in the step's own record fields, later rounds as extra records."""
+    if round_i == 0:
+        ctx[_pr()._BASE_CTX] = {
+            "summary": summary,
+            "output": str(res.get("output") or ""),
+            "duration_s": round(duration, 2),
+            "usage": res.get("usage"),
+        }
+        return
+    step_name = str(step.get("name") or step.get("type") or "pr_review")
+    _pr()._extras(ctx).append(
+        ExtraRecord.from_result(
+            f"{step_name} · round {round_i + 1}",
+            "agent",
+            {**res, "summary": summary},
+            duration,
+        )
+    )
+
+
 def _review_round(
     round_i: int,
     max_rounds: int,
@@ -286,7 +366,11 @@ def _review_round(
         target.bind_pr_head(pr.head_ref)  # an unbound PR loop: the host names the branch its fixes go to
     diff = dev_provider.pr_diff(repo, pr_number)
     emit(f"  Review round {round_i + 1}/{max_rounds + 1} (PR #{pr_number}, Diff {len(diff)} chars)")
+    t0 = time.monotonic()
     verdict, res = _pr()._review_diff(diff, ctx, step, emit, state.previous)
+    duration = time.monotonic() - t0
+    summary = _review_record_summary(round_i, verdict, res)
+    _pr()._record_review(ctx, step, round_i, verdict, res, duration, summary)
     if verdict is None:
         return _pr().failed(
             _pr().t(
@@ -427,7 +511,15 @@ def _settle_round(
         return _pr()._review_only_result(reviewed, posted)
     if reviewed.round_i >= max_rounds:
         return _pr()._exhausted_result(reviewed, posted, max_rounds)
-    fix = _pr()._fix_round(reviewed.verdict["findings"], reviewed.diff, ctx, step, emit)
+    step_name = str(step.get("name") or step.get("type") or "pr_review")
+    fix = _pr()._fix_round(
+        reviewed.verdict["findings"],
+        reviewed.diff,
+        ctx,
+        step,
+        emit,
+        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+    )
     pending = _pr()._PendingFix(
         findings=reviewed.verdict["findings"],
         head=reviewed.head_sha,

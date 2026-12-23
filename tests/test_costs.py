@@ -103,6 +103,55 @@ def test_search_rows_carry_cost(seeded):
     assert {r["cost"]["cost_usd"] for r in rows} == {1.0, 2.0}
 
 
+def test_run_cost_counts_base_and_extra_records_once():
+    from fabrikant.runstore import parse_run
+
+    rec = {
+        "id": "r1",
+        "project": "p",
+        "loop": "l",
+        "status": "pass",
+        "steps": [
+            {
+                "name": "review",
+                "type": "pr_review",
+                "status": "pass",
+                "usage": {
+                    "provider": "b",
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                    "cost_usd": 0.5,
+                },
+                "extra_records": [
+                    {
+                        "name": "review · fix 1",
+                        "type": "agent",
+                        "status": "pass",
+                        "usage": {"provider": "b", "prompt_tokens": 2, "completion_tokens": 3, "cost_usd": 0.25},
+                    },
+                    {
+                        "name": "review · round 2",
+                        "type": "agent",
+                        "status": "pass",
+                        "usage": {
+                            "provider": "b",
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "total_tokens": 2,
+                            "cost_usd": 0.25,
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    d = costs.run_cost(parse_run(rec, "p")).as_dict()
+    assert d["total_tokens"] == 15 + 5 + 2
+    assert d["cost_usd"] == pytest.approx(1.0)
+    assert len(d["steps"]) == 1  # the step is costed once with all its executions
+
+
 def test_totals_sum_cache_tokens_per_step_and_backend():
     u1 = Usage(
         provider="claude_code",

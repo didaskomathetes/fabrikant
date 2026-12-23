@@ -149,6 +149,81 @@ def test_step_extra_records_parsed():
     assert run.steps[1].extra_records == ()
 
 
+def test_step_extra_records_usage_sums_base_and_extras_once():
+    """The typed step usage is the sum of its own (first) execution and every extra execution."""
+    run = parse_run(
+        _rec(
+            steps=[
+                {
+                    "name": "review",
+                    "type": "pr_review",
+                    "status": "pass",
+                    "usage": {
+                        "model": "m",
+                        "provider": "b",
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15,
+                        "cost_usd": 0.1,
+                        "cache_read_tokens": 2,
+                    },
+                    "extra_records": [
+                        {
+                            "name": "review · fix 1",
+                            "type": "agent",
+                            "status": "pass",
+                            "usage": {
+                                "provider": "b",
+                                "prompt_tokens": 1,
+                                "completion_tokens": 2,
+                                "total_tokens": 3,
+                                "cost_usd": 0.2,
+                                "cache_write_tokens": 4,
+                            },
+                        },
+                        {
+                            "name": "review · round 2",
+                            "type": "agent",
+                            "status": "pass",
+                            "usage": {
+                                "model": "m",
+                                "provider": "b",
+                                "prompt_tokens": 4,
+                                "completion_tokens": 1,
+                                "cost_usd": 0.3,
+                                "billing": "api",
+                            },
+                        },
+                    ],
+                },
+                {
+                    "name": "no-base-usage",
+                    "type": "pr_review",
+                    "status": "pass",
+                    "extra_records": [
+                        {
+                            "name": "no-base-usage · round 2",
+                            "type": "agent",
+                            "status": "pass",
+                            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "billing": "subscription"},
+                        }
+                    ],
+                },
+            ]
+        )
+    )
+    u = run.steps[0].usage
+    assert u is not None
+    assert (u.model, u.provider, u.billing) == ("m", "b", "api")
+    assert (u.prompt_tokens, u.completion_tokens, u.total_tokens) == (15, 8, 23)
+    assert u.cost_usd == pytest.approx(0.6)
+    assert (u.cache_read_tokens, u.cache_write_tokens) == (2, 4)
+    # Without an own usage, the single extra usage is still exposed; unknown cost stays None.
+    only = run.steps[1].usage
+    assert only is not None and (only.prompt_tokens, only.completion_tokens) == (2, 3)
+    assert only.cost_usd is None and only.billing == "subscription"
+
+
 def test_canceled_step_after_a_failed_retry_parses_as_canceled():
     """The read model keeps a cancel written after a failed retry authoritative (ADR 0098)."""
     run = parse_run(

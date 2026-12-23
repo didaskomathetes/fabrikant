@@ -7,11 +7,16 @@ collaborators resolve through the :mod:`fabrikant.steps.pr_review` facade.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
+
+from ..steprecords import ExtraRecord
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -37,6 +42,76 @@ DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent d
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
+_EXTRAS_CTX = "_pr_review_extras"  # ctx key (list[ExtraRecord]): records of this invocation
+_BASE_CTX = "_pr_review_base"  # ctx key (dict): fields of the step's own (first) round record
+
+
+def _extras(ctx: dict) -> list[ExtraRecord]:
+    """The extra visible records collected during this pr_review step invocation."""
+    return ctx.setdefault(_EXTRAS_CTX, [])
+
+
+def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
+    """Next numbered record name for ``kind`` (continues stored records after a resume)."""
+    existing = ctx.get("_step_existing_extras") or []
+    names = [str(e.get("name") or "") if isinstance(e, dict) else str(getattr(e, "name", "")) for e in existing]
+    names += [str(e.name) for e in _extras(ctx)]
+    prefix = f"{step_name} · {kind} "
+    used = sum(1 for n in names if n.startswith(prefix) and n[len(prefix) :].isdigit())
+    return f"{prefix}{used + 1}"
+
+
+def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
+    """Dirty-path status codes and content digests before/after a fix session."""
+    root = Path(base)
+    out: dict[str, tuple[str, str | None]] = {}
+    # Use --porcelain=v1 (same output as --porcelain) so snapshot calls stay distinguishable from
+    # the post-session status gate in simple test fakes that match the plain form exactly.
+    try:
+        status = str(_pr()._git(ctx, base, "status", "--porcelain=v1", "--untracked-files=all") or "")
+    except Exception as e:  # noqa: BLE001 - not a git worktree / unavailable git: no changed-file detail
+        if isinstance(e, _pr().cancellation.RunCanceled):
+            raise
+        status = ""
+    for line in status.splitlines():
+        if not line.strip():
+            continue
+        # `_git` strips the output's leading whitespace, so the first line's XY prefix may have lost
+        # its leading space (`" M a.txt"` -> `"M a.txt"`); parse both stable formats.
+        if len(line) > 3 and line[2] == " ":
+            code, rel = line[:2], line[3:].strip()
+        elif len(line) > 2 and line[1] == " ":
+            code, rel = line[:1], line[2:].strip()
+        else:
+            code, _, rel = line.partition(" ")
+            rel = rel.strip()
+        if not rel:
+            continue
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1]
+        try:
+            digest = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+        except OSError:
+            digest = None
+        out[rel] = (code, digest)
+    return out
+
+
+def _changed_files(before: dict[str, tuple[str, str | None]], after: dict[str, tuple[str, str | None]]) -> list[str]:
+    """Paths a fix session created or changed (status code or content digest differs)."""
+    return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+
+
+def _fix_record_output(output: str, changed: list[str], outcome: str) -> str:
+    files = "\n".join(changed) if changed else "(no changes)"
+    return f"{output}\n\nChanged files:\n{files}\n\nOutcome: {outcome}".strip()
+
+
+def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float, output: str, summary: str) -> None:
+    """Replace a fix-session record once its commit/push outcome is known."""
+    extras[idx] = ExtraRecord.from_result(
+        extras[idx].name, extras[idx].type, {**res, "output": output, "summary": summary}, duration
+    )
 
 
 def _fix_step(ctx: dict, step: dict) -> dict:
@@ -66,13 +141,29 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     Uses the shell step (redaction, timeout group, exit-code classes); a red check is a
     real result (``outcome``), environment errors (126/127/75/78) keep their class. The checks execute
     code the fix agent wrote: ``fix_checks_sandboxed`` takes the shell step's sandbox path. The step def
-    handed over never carries a ``github_identity``."""
+    handed over never carries a ``github_identity``. Each executed command is recorded as a visible
+    extra shell record (status, output and duration), after the fix-session record."""
     timeout = int(step.get("fix_check_timeout") or _pr().DEFAULT_FIX_CHECK_TIMEOUT_S)
     sandboxed = step.get(_pr().FIX_CHECKS_SANDBOXED_KEY) is True
+    step_name = str(step.get("name") or step.get("type") or "pr_review")
     for cmd in step.get("fix_checks") or []:
         check = {"cmd": str(cmd), "timeout": timeout, "failure_kind": "outcome", _pr().SANDBOXED_KEY: sandboxed}
+        t0 = time.monotonic()
         res = _pr()._step_shell(ctx, check, emit)
-        if not res.get("ok"):
+        dur = time.monotonic() - t0
+        ok = bool(res.get("ok", True))
+        check_summary = f"{cmd}: {'passed' if ok else 'failed'}"
+        if res.get("summary"):
+            check_summary += f" — {res['summary']}"
+        _extras(ctx).append(
+            ExtraRecord.from_result(
+                _next_extra_name(ctx, step_name, "check"),
+                "shell",
+                {**res, "summary": check_summary},
+                dur,
+            )
+        )
+        if not ok:
             tail = "\n".join(str(res.get("output") or "").strip().splitlines()[-_pr()._CHECK_TAIL_LINES :])
             return _pr().failed(
                 f"pr_review: fix check '{cmd}' red — nothing pushed ({res.get('summary', '')})\n{tail}".rstrip(),
@@ -83,8 +174,11 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     return None
 
 
-def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> dict:
-    """Developer agent (builder) fixes the findings in the worktree + commit + push (→ ``sha``)."""
+def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, extra_name: str | None = None) -> dict:
+    """Developer agent (builder) fixes the findings in the worktree + commit + push (→ ``sha``).
+
+    When ``extra_name`` is given, the session is recorded as a visible extra record (agent output,
+    changed files captured before and after the session, usage, duration and commit/push outcome)."""
     flist = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
     prompt = (
         _pr()._FIX_TEMPLATE.replace("{findings}", flist).replace("{diff}", _pr()._cap(diff))
@@ -93,10 +187,42 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     )
     prompt = _pr().with_human_decision(prompt, ctx)
     fix_step = _pr()._fix_step(ctx, step)
-    res = _pr()._step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
-    if not res.get("ok"):
-        return res
     base = ctx["workdir"]
+    before = _snapshot_files(ctx, base)
+    t0 = time.monotonic()
+    res = _pr()._step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
+    agent_duration = time.monotonic() - t0
+    changed = _changed_files(before, _snapshot_files(ctx, base))
+    idx = -1
+    if extra_name is not None:
+        extras = _extras(ctx)
+        record = ExtraRecord.from_result(
+            extra_name,
+            "agent",
+            {
+                **res,
+                "output": _fix_record_output(str(res.get("output") or ""), changed, str(res.get("summary") or "")),
+                "summary": str(res.get("summary") or ""),
+            },
+            agent_duration,
+        )
+        extras.append(record)
+        idx = len(extras) - 1
+
+    def outcome(out: str, summary: str) -> None:
+        if idx >= 0:
+            _record_fix(
+                _extras(ctx),
+                idx,
+                res,
+                agent_duration,
+                _fix_record_output(str(res.get("output") or ""), changed, out),
+                summary,
+            )
+
+    if not res.get("ok"):
+        outcome("agent session failed", str(res.get("summary") or ""))
+        return res
     status = _pr()._git(ctx, base, "status", "--porcelain")
     if not status.strip():
         # A fix round that changed nothing after changes_requested is anomalous: the agent either
@@ -112,13 +238,16 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
             _pr().t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
             step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
         )
+        summary = _pr().t("steps.pr_review.pr_review_fix_round_without")
+        outcome("no changes — waiting for a human decision", summary)
         return {
             "ok": True,
             "needs_approval": True,
             "approval": {"reason": "gate", "why": why, "what": what},
-            "summary": _pr().t("steps.pr_review.pr_review_fix_round_without"),
+            "summary": summary,
         }
     if bad := _pr()._run_fix_checks(ctx, step, emit):
+        outcome("not committed or pushed — fix check failed", str(bad.get("summary") or ""))
         return bad
     # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
     _pr()._git(ctx, base, "add", _pr().STAGE_ALL)
@@ -129,14 +258,19 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     try:
         pushed = _pr().push_branch(base, branch)  # the push policy: the run's branch, never a protected one
     except _pr().PushRefused as e:
+        out = f"push refused: {e}"
+        outcome(out, f"Fix round: not pushed — {e}")
         return _pr().failed(
             _pr().t("steps.pr_review.pr_review_blocked_fix_push", branch=branch, reason=e),
             _pr().FailureKind.ENVIRONMENT,
         )
     except _pr().PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
+        outcome("push needs a human decision", "Fix round: push needs a decision")
         return _pr().request_push_decision(ctx, needs, wait=False)
     sha = _pr()._git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit
-    return {"ok": True, "sha": sha, "summary": f"Fix round: commit + {pushed}"}
+    summary = f"Fix round: commit + {pushed}"
+    outcome(f"committed and pushed ({pushed})", summary)
+    return {"ok": True, "sha": sha, "summary": summary}
 
 
 @dataclass(frozen=True)
@@ -243,6 +377,14 @@ def _resume_pending_fix(
     if (target := _pr().pushtarget.current()) is not None:
         target.bind_pr_head(pr.head_ref)
     diff = dev_provider.pr_diff(repo, pr_number)
-    fix = _pr()._fix_round(pending.findings, diff, ctx, step, emit)
+    step_name = str(step.get("name") or step.get("type") or "pr_review")
+    fix = _pr()._fix_round(
+        pending.findings,
+        diff,
+        ctx,
+        step,
+        emit,
+        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+    )
     state = _pr()._LoopState()
     return state, _pr()._after_fix_round(fix, ctx, state, pending)
