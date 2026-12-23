@@ -638,10 +638,13 @@ class GitLabProvider(Provider):
         items = self._request("GET", f"/projects/{self._pid(ref)}/merge_requests?{urllib.parse.urlencode(query)}")
         return [_pr_from(it) for it in (items or [])]
 
-    def merge_pr(self, ref, number, *, method="squash", sha=None):
+    def merge_pr(self, ref, number, *, method="squash", sha=None, commit_title=None, commit_message=None):
         # GitLab: merge method is a branch setting, not a per-merge parameter (gap). ``sha`` makes the host refuse
         # the merge if the source branch moved on, like GitHub's ``sha``.
         payload = {"sha": sha} if sha else {}
+        message = "\n\n".join(part for part in (commit_title, commit_message) if part)
+        if message:
+            payload["squash_commit_message"] = message
         self._wait_for_merge_status(ref, number)
         self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", payload)
         return self.get_pr(ref, number)

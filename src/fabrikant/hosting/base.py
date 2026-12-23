@@ -526,7 +526,19 @@ class Provider(ABC):
     ) -> list[PullRequest]: ...
 
     @abstractmethod
-    def merge_pr(self, ref: str, number: int, *, method: str = "squash", sha: str | None = None) -> PullRequest: ...
+    def merge_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        method: str = "squash",
+        sha: str | None = None,
+        commit_title: str | None = None,
+        commit_message: str | None = None,
+    ) -> PullRequest:
+        """Merge a pull/merge request. ``commit_title``/``commit_message`` set the squash commit's title
+        and message when the host can (direct squash merges); adapters without support ignore the gap and
+        the step calls them without these keywords."""
 
     @abstractmethod
     def update_branch(self, ref: str, number: int, *, expected_head_sha: str | None = None) -> None: ...
