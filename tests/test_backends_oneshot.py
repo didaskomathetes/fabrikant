@@ -226,6 +226,30 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "touches .git" in r["text"]
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
+    assert r["result_rejected"] is True  # the exit code must not reclassify it (#1012)
+
+
+def test_failed_isolated_session_reports_the_client_exit_code(tmp_path):
+    """The agent step classifies a lost sandbox by this exit code (#1012)."""
+
+    class _LostSandbox(_EnvBackend):
+        def _build_cmd(self) -> list[str]:
+            return [sys.executable, "-c", "import sys; sys.stdin.read(); sys.stderr.write('pod gone'); sys.exit(75)"]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "failed", "text": err}
+
+    be = _LostSandbox()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid].update(execution=_RecordingExecution(), isolated=True)
+    deadline = time.monotonic() + 10.0
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 75
+    assert "result_rejected" not in r
 
 
 @pytest.mark.parametrize("restart", [True, False])

@@ -285,9 +285,12 @@ def _handle_failed_agent_session(
     _flush_agent_messages(emit, lg, sname, messages, state, tool_counter)
     text = str(last.get("text") or "")
     auth_evidence = _github_auth_evidence(last, messages)
-    auth_retryable = bool(identity_role) and (is_github_auth_failure(text) or bool(auth_evidence))
+    acts_on_github = bool(identity_role)
+    auth_retryable = acts_on_github and (is_github_auth_failure(text) or bool(auth_evidence))
     exhausted = is_context_exhausted(text)
-    failure = _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+    failure = _session_failure(
+        last, auth_retryable=auth_retryable, auth_evidence=auth_evidence, acts_on_github=acts_on_github
+    )
     reason = _restart_reason(last, failure)
     if reason and not exhausted and attempt < max_retries:
         # Flush the evidence before restarting (#427): a stale session the retry heals must still
@@ -309,7 +312,16 @@ def _handle_failed_agent_session(
         return None, new_carry
     usage = _agent_usage(last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, last)
-    return _session_failed(last, sid, usage, emit, auth_retryable=auth_retryable, auth_evidence=auth_evidence), carry
+    result = _session_failed(
+        last,
+        sid,
+        usage,
+        emit,
+        auth_retryable=auth_retryable,
+        auth_evidence=auth_evidence,
+        acts_on_github=acts_on_github,
+    )
+    return result, carry
 
 
 def _finish_done_agent_session(
@@ -842,8 +854,8 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
       step keeps polling with backoff until the step timeout is reached. Only
       then is the persistent error reported.
     - **Status errors** (`poll()` → `failed` + `retryable`), a session that ended
-      with prose instead of an error (`prose_failure`), and text-classified
-      transient errors restart the session (`step.retries`, default 2 → max. 3
+      with prose instead of an error (`prose_failure`), and errors classified as
+      transient by their text or exit code restart the session (`step.retries`, default 2 → max. 3
       attempts, backoff 5s, 15s, …).
     """
     stale_after = _resolve_agent_stale_after(step)
