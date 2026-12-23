@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import logging
 import threading
 import urllib.error
@@ -36,6 +37,19 @@ def _with_auth_translation(method: Any) -> Any:
             raise
 
     return call
+
+
+def _accepts_keyword(method: Any, name: str) -> bool:
+    """Whether ``method`` accepts the keyword argument ``name`` (explicitly or through ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):  # builtins without an introspectable signature
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in parameters
+    )
 
 
 # Every public member of the port; what the wrapped adapter has of these replaces the default.
@@ -71,7 +85,10 @@ class CompatProvider(BaseProvider):
             if hasattr(adapter, attribute):
                 value = getattr(adapter, attribute)
                 if callable(value):
-                    return _with_auth_translation(value)
+                    wrapped = _with_auth_translation(value)
+                    if attribute == "create_issue" and not _accepts_keyword(value, "milestone"):
+                        return self._legacy_create_issue(wrapped)
+                    return wrapped
                 return value
         return object.__getattribute__(self, attribute)
 
@@ -102,11 +119,30 @@ class CompatProvider(BaseProvider):
     def _unsupported(self, operation: str) -> NoReturn:
         raise HostingNotSupported(f"{self.name}: {operation}")
 
+    def _legacy_create_issue(self, legacy_create_issue: Any) -> Any:
+        """Adapt an old adapter's ``create_issue`` that has no ``milestone`` parameter.
+
+        Without a milestone the old call is unchanged; with one the feature is a declared gap
+        (:class:`HostingNotSupported`), not a ``TypeError``.
+        """
+
+        @functools.wraps(legacy_create_issue)
+        def create_issue(
+            ref: str, title: str, body: str = "", labels: list[str] | None = None, milestone: int | None = None
+        ) -> Issue:
+            if milestone is not None:
+                self._unsupported("create_issue with milestone")
+            return legacy_create_issue(ref, title, body, labels)
+
+        return create_issue
+
     # The operations BaseProvider leaves to its subclasses.
     def parse_repo(self, ref: str) -> RepoRef:
         self._unsupported("parse_repo")
 
-    def create_issue(self, ref: str, title: str, body: str = "", labels: list[str] | None = None) -> Issue:
+    def create_issue(
+        self, ref: str, title: str, body: str = "", labels: list[str] | None = None, milestone: int | None = None
+    ) -> Issue:
         self._unsupported("create_issue")
 
     def get_issue(self, ref: str, number: int) -> Issue:

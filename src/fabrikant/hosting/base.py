@@ -108,6 +108,8 @@ class Issue:
     labels: list[str]
     url: str
     is_pr: bool = False
+    milestone: int | None = field(default=None, kw_only=True)
+    id: int | None = field(default=None, kw_only=True)
     raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -384,7 +386,15 @@ class Provider(ABC):
 
     # -- issues --------------------------------------------------------------
     @abstractmethod
-    def create_issue(self, ref: str, title: str, body: str = "", labels: list[str] | None = None) -> Issue: ...
+    def create_issue(
+        self,
+        ref: str,
+        title: str,
+        body: str = "",
+        labels: list[str] | None = None,
+        milestone: int | None = None,
+    ) -> Issue:
+        """Create an issue. ``milestone`` is the host's milestone number; ``None`` creates it without one."""
 
     @abstractmethod
     def get_issue(self, ref: str, number: int) -> Issue: ...
@@ -591,6 +601,19 @@ class Provider(ABC):
     def remove_issue_dependency(self, ref: str, number: int, *, blocker_id: int) -> None:
         """Remove a ``blocked_by`` relation (GitHub-only)."""
         raise HostingNotSupported(f"{self.name}: remove_issue_dependency")
+
+    # -- sub-issues and milestones (GitHub-only) -----------------------------
+    def add_sub_issue(self, ref: str, number: int, sub_issue_id: int) -> None:
+        """Attach the issue with ``sub_issue_id`` as a sub-issue of ``number`` (GitHub-only)."""
+        raise HostingNotSupported(f"{self.name}: add_sub_issue")
+
+    def issue_milestone(self, ref: str, number: int) -> int | None:
+        """The milestone number of issue ``number``, or ``None`` when it has none (GitHub-only)."""
+        raise HostingNotSupported(f"{self.name}: issue_milestone")
+
+    def set_issue_milestone(self, ref: str, number: int, milestone: int | None) -> None:
+        """Set (or clear) issue ``number``'s milestone by number (GitHub-only)."""
+        raise HostingNotSupported(f"{self.name}: set_issue_milestone")
 
     # -- API commits (commit_via: api) --------------------------------------
     @abstractmethod
@@ -799,6 +822,19 @@ class BaseProvider(Provider):
     def issue_dependencies(self, ref: str, number: int, *, kind: str = "blocked_by") -> list[Issue]:
         """No native issue dependencies on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: issue_dependencies")
+
+    # -- sub-issues and milestones (optional) --------------------------------
+    def add_sub_issue(self, ref: str, number: int, sub_issue_id: int) -> None:
+        """No sub-issues on this host (default); override to support it."""
+        raise HostingNotSupported(f"{self.name}: add_sub_issue")
+
+    def issue_milestone(self, ref: str, number: int) -> int | None:
+        """No milestones on this host (default); override to support it."""
+        raise HostingNotSupported(f"{self.name}: issue_milestone")
+
+    def set_issue_milestone(self, ref: str, number: int, milestone: int | None) -> None:
+        """No milestones on this host (default); override to support it."""
+        raise HostingNotSupported(f"{self.name}: set_issue_milestone")
 
     # -- API commits (optional) ----------------------------------------------
     def commit_files(
