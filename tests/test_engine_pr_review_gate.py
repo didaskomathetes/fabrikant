@@ -214,8 +214,8 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
     assert "bug in a.py" in fixes[1] and "forged finding" not in fixes[1]
     assert "The previous review round requested these changes" in reviews[1]
     assert "bug in a.py" in reviews[1]
-    # The stale gate binding was dropped: pr_merge merges the current verified head directly.
-    assert calls["merge"] == [("tok-dev", {"merge_method": "squash", "commit_title": "test PR"})]
+    # The stale gate binding was dropped: pr_merge pins the direct merge to the current verified head.
+    assert calls["merge"] == [("tok-dev", {"merge_method": "squash", "sha": NEW_HEAD, "commit_title": "test PR"})]
     assert pr_review.PENDING_FIX_CTX not in resumed["vars"]
     assert pr_review.APPROVED_HEAD_CTX not in resumed["vars"]
     assert pr_review.APPROVED_HEAD_NUMBER_CTX not in resumed["vars"]
