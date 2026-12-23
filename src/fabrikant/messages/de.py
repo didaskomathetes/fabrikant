@@ -954,6 +954,8 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.breaking_title_unmarked": "pr_merge: Squash-Titel {title!r} ist kein Conventional-Commit-Subject — unverändert gelassen (konnte nicht markiert werden)",
     "steps.pr_merge.breaking_not_passed": "pr_merge: Host kann Squash-Titel/-Nachricht nicht setzen — PR-Text nicht übergeben; Breaking-Check lief trotzdem",
     "steps.pr_merge.breaking_check_skipped": "pr_merge: PR-Commits konnten nicht gelesen werden ({detail}) — Breaking-Check übersprungen, Merge mit dem PR-Text",
+    "steps.pr_merge.queue_breaking_body_not_set": "pr_merge: die Merge-Queue nimmt nur den PR-Titel als Squash-Subject — Squash-Body und Breaking-Change-Footer konnten nicht gesetzt werden",
+    "steps.pr_merge.queue_breaking_title_edit_failed": "pr_merge: PR #{pr_number}: der PR-Titel konnte nicht markiert werden ({detail}) — nicht eingereiht",
     "steps.pr_merge.queue_never_refused": "pr_merge: PR #{pr_number}: der Base-Branch verlangt eine Merge-Queue, der Step hat `queue: never` — `queue: auto` (oder `always`) setzen, damit der PR in die Queue kommt",
     "steps.pr_merge.queue_always_without_queue": "pr_merge: PR #{pr_number}: `queue: always`, aber Branch '{branch}' hat keine Merge-Queue — nichts gemergt",
     "steps.pr_merge.queue_unsupported": "pr_merge: der Host unterstützt keine Merge-Queue ({detail}) — nichts gemergt",
