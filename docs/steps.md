@@ -153,7 +153,8 @@ loops:
 ```
 
 - An input whose run variable is not set fails the step, unless `optional_inputs: [name]` lists it: then it is left out
-  and the workflow's own default applies.
+  and the workflow's own default applies. A name that is not in `ci_inputs` is refused when the spec loads, and so is a
+  `ref` that git does not accept (`a..b`, a trailing `/`, `x.lock`).
 - The code host decides whether `workflow` is required and which names are valid; a wrong one is refused when the spec
   loads. GitHub requires the file name of a workflow, without a path.
 - Only `ci_inputs` may use run variables; the approval card shows exactly the inputs that are sent, each value as a JSON
@@ -167,12 +168,19 @@ loops:
   | `failure` | the run is red | fails as `outcome` |
   | `canceled` | the run was cancelled | fails as `environment` |
   | `other` | any other end, e.g. GitHub's `timed_out`, `skipped` or `action_required` | fails as `environment` |
-  | `timed_out_waiting` | still running after `timeout` | fails as `environment` |
+  | `timed_out_waiting` | the wait ended first: still running after `timeout`, or its state cannot be read | fails as `environment` |
 
+- While waiting, network errors, server errors and rate limits are tried again until `timeout`. A permanent error (GitHub:
+  HTTP 401, 403 or 404, e.g. a deleted run) fails the step at once; a retry reads the same CI run again.
 - Cancelling the fabrikant run stops the wait, not the CI run.
 - The step starts at most one CI run, over all retries and resumes of the fabrikant run: it records the CI run's id
   before it waits, and a retry or resume waits for that run, also when it has already finished. If it is unknown whether
-  the start worked, a retry fails and starts nothing. To start another CI run, start a new fabrikant run.
+  the start worked (a broken connection, a server error, an answer without a run id), a retry fails and starts nothing.
+  If the start was definitely refused (GitHub: HTTP 401, 403, 404 or 422, e.g. a wrong `ref`), no CI run exists and a
+  retry starts one. To start another CI run, start a new fabrikant run.
+- A retry whose filled-in inputs differ (a changed spec, or an input that names the attempt, such as `{run_id}`) also
+  waits for the CI run already started. The run log and the step summary then say that the result belongs to the run
+  started with other inputs. The step output keeps a digest of the inputs that were sent, not their values.
 - It cannot be a `verify` check, and `ci_identity` must differ from `push_identity`. Setup:
   [configuration](configuration.md). GitLab is not supported.
 

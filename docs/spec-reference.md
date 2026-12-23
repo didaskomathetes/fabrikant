@@ -187,9 +187,9 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `llm` | boolean | optional | human_gate: use an LLM critique in addition to the heuristics. |
 | `routes` | object | optional | alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic. |
 | `workflow` | string | optional | ci_run: the workflow to start (literal, no variables). The code host decides whether it is required and which names are valid. GitHub: required, a workflow file name, e.g. eval.yml. |
-| `ref` | string | optional | ci_run: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch. |
+| `ref` | string | optional | ci_run: branch or tag whose version of the workflow runs (literal, no variables; a name git accepts); use the protected default branch. |
 | `ci_inputs` | object | optional | ci_run: inputs of the CI run; templates allowed. An empty value is left out, an unknown variable fails the step (see `optional_inputs`). |
-| `optional_inputs` | list of string | optional | ci_run: names of `ci_inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes. |
+| `optional_inputs` | list of string | optional | ci_run: names of `ci_inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes. A name that is not in `ci_inputs` is refused. |
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
 | `item` | string | optional | escalation: the item to escalate (issue/PR reference, template allowed). |
 | `label` | string | optional | escalation: label to apply (default: needs human, ADR 0059). |

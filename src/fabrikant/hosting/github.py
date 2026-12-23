@@ -20,6 +20,7 @@ import re
 import urllib.error
 import urllib.parse
 from collections.abc import Callable, Mapping
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import gitops
@@ -521,6 +522,8 @@ def push_permissions(workflows: bool) -> dict[str, str]:
 # What a CI identity's token may do: start workflows, or only read their runs while waiting.
 DISPATCH_PERMISSIONS = {"actions": "write", "metadata": "read"}
 RUN_READ_PERMISSIONS = {"actions": "read", "metadata": "read"}
+# Answers to a dispatch (or to minting its token) after which certainly no run exists.
+DISPATCH_REFUSED_STATUSES = frozenset({401, 403, 404, 422})
 # The version whose dispatch response names the started run; GitHub's default version may answer without a body.
 DISPATCH_API_VERSION = "2026-03-10"
 RUN_COMPLETED = "completed"
@@ -537,6 +540,22 @@ WORKFLOW_FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml")
 def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
     """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
     return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
+
+
+def _is_definite_refusal(method: str, error: urllib.error.HTTPError) -> bool:
+    """Whether a failed Actions call certainly had no effect (a dispatch) or will never succeed (a read).
+
+    They differ for a rate-limited 403: it started nothing, but a later read may work."""
+    if method == "GET":
+        return error.code == HTTPStatus.NOT_FOUND or is_auth_rejection(error.code, error.headers)
+    return error.code in DISPATCH_REFUSED_STATUSES
+
+
+def _actions_error(method: str, cause: BaseException | None, message: str) -> HostingError:
+    """The port error for a failed Actions call: :class:`HostingRefused` if ``cause`` is a definite refusal."""
+    if isinstance(cause, urllib.error.HTTPError) and _is_definite_refusal(method, cause):
+        return HostingRefused(cause.code, message)
+    return HostingError(message)
 
 
 class GitHubProvider(Provider, SignedPush, CiRunner):
@@ -991,7 +1010,8 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
     def _actions_api(self, method: str, repo: str, identity: str, path: str, payload: dict | None = None) -> dict:
         """An Actions REST call with a token of ``identity`` minted for it (a wait can outlast one token).
 
-        Every failure is a :class:`HostingError` with GitHub's message, never the request."""
+        Every HTTP failure is a :class:`HostingError` with GitHub's message, never the request; a definite refusal, of
+        the token or of the call, is a :class:`HostingRefused`."""
         from .. import ghapp
 
         permissions = RUN_READ_PERMISSIONS if method == "GET" else DISPATCH_PERMISSIONS
@@ -1000,9 +1020,9 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
             url = f"{self.API}/repos/{self.parse_repo(repo).slug}/actions/{path}"
             return gitops._gh_api(method, url, token, payload, api_version=DISPATCH_API_VERSION)
         except urllib.error.HTTPError as e:
-            raise HostingError(f"HTTP {e.code}: {ghapp.http_error_message(e)}") from e
-        except RuntimeError as e:
-            raise HostingError(str(e)) from e
+            raise _actions_error(method, e, f"HTTP {e.code}: {ghapp.http_error_message(e)}") from e
+        except RuntimeError as e:  # no token; the cause is GitHub's answer, if it gave one
+            raise _actions_error(method, e.__cause__, str(e)) from e
 
     def workflow_error(self, workflow):
         """GitHub starts one workflow file, so the name is required."""

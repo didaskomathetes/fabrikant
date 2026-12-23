@@ -50,6 +50,8 @@ class HostingRefused(HostingError):
     translate the host's answer into this error, so callers classify an
     authentication/authorization failure without reading an HTTP status or a host
     payload. ``status`` and ``detail`` are for diagnostics only; callers use the type.
+
+    :class:`CiRunner` also raises it for the other definite refusals its methods name (e.g. HTTP 404).
     """
 
     failure_kind = FailureKind.ENVIRONMENT  # the error carries its class (no hosting import in failures)
@@ -776,12 +778,17 @@ class CiRunner(ABC):
     def start_ci_run(
         self, repo: str, identity: str, workflow: str | None, ref: str, inputs: Mapping[str, str]
     ) -> CiRun:
-        """Start ``workflow`` (valid per :meth:`workflow_error`) at ``ref`` and return the run it started. Raises
-        :class:`HostingError`."""
+        """Start ``workflow`` (valid per :meth:`workflow_error`) at ``ref`` and return the run it started.
+
+        :class:`HostingRefused` or :class:`HostingConfigError`: certainly no run was started, so the caller may try
+        again later. Any other :class:`HostingError` or an ``OSError``: a run may exist."""
 
     @abstractmethod
     def ci_run(self, repo: str, identity: str, run_id: str) -> CiRun:
-        """The current state of run ``run_id``. Raises :class:`HostingError`."""
+        """The current state of run ``run_id``.
+
+        :class:`HostingRefused` or :class:`HostingConfigError`: asking again gives the same answer (rejected
+        credentials, no such run). Any other :class:`HostingError` or an ``OSError`` may pass."""
 
 
 class BaseProvider(Provider):

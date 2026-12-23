@@ -12,8 +12,16 @@ from fabrikant import engine, ghapp, gitops, hosting
 from fabrikant.cancellation import RunCanceled
 from fabrikant.engine import run_loop
 from fabrikant.failures import ConfigError
-from fabrikant.hosting import CiConclusion, CiRun, GitHubProvider, HostingConfigError, HostingError
+from fabrikant.hosting import (
+    CiConclusion,
+    CiRun,
+    GitHubProvider,
+    HostingConfigError,
+    HostingError,
+    HostingRefused,
+)
 from fabrikant.hosting.github import DISPATCH_API_VERSION, DISPATCH_PERMISSIONS, RUN_READ_PERMISSIONS
+from fabrikant.runs import get_run_log_path
 from fabrikant.runstore import STORE
 from fabrikant.specs.core import _STEP_VALIDATORS, _validate_step_verify, load_spec
 from fabrikant.specs.schema import validate_spec
@@ -127,6 +135,24 @@ def test_a_failed_poll_is_tried_again(run_step):
     assert result["ok"]
 
 
+def test_a_finished_run_is_not_waited_for(run_step):
+    run_step(FakeHost(done("success")))
+    assert run_step.waits == [0]  # only the check for a cancel before the start
+
+    run_step(FakeHost(CiRun("9", URL), done("success")))
+    assert run_step.waits == [0, 0, ci_run.POLL_INTERVAL_S]
+
+
+@pytest.mark.parametrize("error", [HostingRefused(404, "HTTP 404: Not Found"), HostingConfigError("no identity")])
+def test_a_permanent_poll_error_ends_the_wait_at_once(run_step, error):
+    result, ctx = run_step(FakeHost(CiRun("9", URL), error))
+
+    assert result["failure_kind"] == "environment" and str(error) in result["summary"] and URL in result["summary"]
+    assert run_step.waits == [0, ci_run.POLL_INTERVAL_S]
+    assert ctx["ci_conclusion"] == ci_run.STILL_RUNNING
+    assert ci_run.StartNote.from_output(result["output"]).run_id == "9"  # a retry reads the same run
+
+
 def test_a_failed_dispatch_is_not_retried(run_step):
     host = FakeHost(dispatch_error=HostingError("HTTP 403: Resource not accessible"))
 
@@ -140,7 +166,7 @@ def test_a_run_still_going_at_the_timeout_is_reported(run_step, monkeypatch):
     clock = iter([0.0, 5.0, 11.0])
     monkeypatch.setattr(ci_run.time, "monotonic", lambda: next(clock))
 
-    result, ctx = run_step(FakeHost(CiRun("9", URL)), {**STEP, "timeout": 10})
+    result, ctx = run_step(FakeHost(CiRun("9", URL), CiRun("9", URL)), {**STEP, "timeout": 10})
 
     assert result["failure_kind"] == "environment" and URL in result["summary"]
     assert ctx["ci_conclusion"] == ci_run.STILL_RUNNING
@@ -226,6 +252,16 @@ def test_the_host_comes_from_hosting_then_the_repo_url_then_the_origin(tmp_path,
         ({}, {"hosting": "nowhere"}, "unknown hosting provider 'nowhere'"),
         ({"ref": "{pr_head_ref}"}, {}, "`ref`"),
         ({"ref": None}, {}, "`ref`"),
+        ({"ref": "a..b"}, {}, "`ref`"),
+        ({"ref": "release/"}, {}, "`ref`"),
+        ({"ref": "/release"}, {}, "`ref`"),
+        ({"ref": "a//b"}, {}, "`ref`"),
+        ({"ref": "main.lock"}, {}, "`ref`"),
+        ({"ref": "a.lock/b"}, {}, "`ref`"),
+        ({"ref": "main."}, {}, "`ref`"),
+        ({"ref": "-main"}, {}, "`ref`"),
+        ({"optional_inputs": ["branch", "dataset"]}, {}, "no input of `ci_inputs`: dataset"),
+        ({"ci_inputs": None, "optional_inputs": ["branch"]}, {}, "no input of `ci_inputs`: branch"),
         ({}, {"github": None}, "`repo`"),
         ({}, {"ci_identity": None}, "ci_identity"),
     ],
@@ -234,6 +270,13 @@ def test_validation_names_the_problem(step, spec, match):
     errors = ci_run.validate_step({**STEP, **step}, {**SPEC, **spec}, "loop l step 1")
 
     assert len(errors) == 1 and match in errors[0]
+
+
+@pytest.mark.parametrize("ref", ["main", "v1.2.3", "release/2026-12", "_x", "refs/heads/main", "a.locked"])
+def test_a_ref_git_accepts_is_valid(ref):
+    subprocess.run(["git", "check-ref-format", "--allow-onelevel", ref], check=True)
+
+    assert ci_run.validate_step({**STEP, "ref": ref, "optional_inputs": ["datasets"]}, SPEC, "w") == []
 
 
 WRONG_IDENTITIES = [
@@ -275,6 +318,8 @@ def test_the_step_checks_the_identity_again(run_step, identity, match):
         ({"timeout": 0}, {}, "timeout"),
         ({"approval": False}, {}, "approval"),
         ({"ci_inputs": []}, {}, "ci_inputs"),
+        ({"ref": "a..b"}, {}, "ref"),
+        ({"optional_inputs": ["other"]}, {}, "optional_inputs"),
     ],
 )
 def test_a_wrong_step_is_refused_at_load(tmp_path, step, project, match):
@@ -443,7 +488,7 @@ def test_a_retry_after_an_interrupt_waits_for_the_run_already_started(attempt):
     assert [len(h.dispatched) for h in (first_host, second_host, third_host)] == [1, 0, 0]
 
 
-@pytest.mark.parametrize("error", [Killed(), HostingError("named no run")])
+@pytest.mark.parametrize("error", [Killed(), HostingError("HTTP 502"), OSError("reset"), HostingError("named no run")])
 def test_a_start_with_an_unknown_outcome_is_not_repeated(attempt, error):
     first = attempt(FakeHost(dispatch_error=error), kill=isinstance(error, Killed))
     host = FakeHost()
@@ -454,6 +499,63 @@ def test_a_start_with_an_unknown_outcome_is_not_repeated(attempt, error):
     assert _notes(first) == _notes(second) == _notes(third) == [""]
     assert third["status"] == "fail" and "may have started" in third["steps"][0]["summary"]
     assert host.dispatched == []
+
+
+OTHER_INPUTS = "earlier attempt started with other inputs"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "differ"),
+    [
+        ({"mode": "fast"}, {"mode": "fast"}, False),
+        ({"a": "1", "b": "2"}, {"b": "2", "a": "1"}, False),
+        ({"mode": "fast"}, {"mode": "full"}, True),
+        ({"attempt": "{run_id}"}, {"attempt": "{run_id}"}, True),
+    ],
+)
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_a_retry_with_other_inputs_says_whose_result_it_reports(attempt, before, after, differ, conclusion):
+    first = attempt(FakeHost(Killed()), {**EVAL, "ci_inputs": before}, kill=True)
+    second_host, third_host = FakeHost(Killed()), FakeHost(done(conclusion))
+
+    second = attempt(second_host, {**EVAL, "ci_inputs": after}, retry_of=first["id"], kill=True)
+    third = attempt(third_host, {**EVAL, "ci_inputs": after}, retry_of=second["id"])
+
+    summary, log = third["steps"][0]["summary"], get_run_log_path(third["id"], NAME)
+    assert log and (OTHER_INPUTS in log.read_text(encoding="utf-8")) is differ
+    assert (OTHER_INPUTS in summary) is differ and f"finished: {conclusion}" in summary
+    assert _notes(third) == ["9"]
+    assert second_host.dispatched == third_host.dispatched == []
+
+
+def test_the_start_note_holds_a_digest_and_not_the_inputs(attempt):
+    record = attempt(FakeHost(done("success")), {**EVAL, "ci_inputs": {"mode": "secret-value"}})
+
+    note = json.loads(record["steps"][0]["output"])["ci_run"]
+    assert len(note["inputs_digest"]) == 64 and "secret-value" not in record["steps"][0]["output"]
+
+
+def test_a_retry_reports_an_unknown_variable_although_a_run_was_started(attempt):
+    first = attempt(FakeHost(Killed()), kill=True)
+    host = FakeHost()
+
+    second = attempt(host, {**EVAL, "ci_inputs": {"pr": "{no_such_variable}"}}, retry_of=first["id"])
+
+    assert second["status"] != "pass" and "no_such_variable" in json.dumps(second["steps"][0])
+    assert host.dispatched == []
+
+
+@pytest.mark.parametrize("error", [HostingRefused(422, "HTTP 422: No ref found"), HostingConfigError("no identity")])
+def test_a_retry_starts_again_after_a_definite_refusal(attempt, error):
+    first = attempt(FakeHost(dispatch_error=error))
+    host = FakeHost(done("success"))
+
+    second = attempt(host, retry_of=first["id"])
+
+    step = first["steps"][0]
+    assert first["status"] == "fail" and step["failure_kind"] == "environment" and str(error) in step["summary"]
+    assert not step.get("output")
+    assert second["status"] == "pass" and _notes(second) == ["9"] and len(host.dispatched) == 1
 
 
 def test_a_retry_after_a_timeout_waits_again(attempt, monkeypatch):
@@ -594,6 +696,76 @@ def test_github_errors_are_hosting_errors_with_the_message(github):
         host.start_ci_run("acme/app", "dispatcher", "eval.yml", "main", {})
     with pytest.raises(HostingError, match="named no run"):
         host.start_ci_run("acme/app", "dispatcher", "eval.yml", "main", {})
+
+
+def _start(host):
+    return host.start_ci_run("acme/app", "dispatcher", "eval.yml", "main", {})
+
+
+@pytest.mark.parametrize(
+    ("status", "refused"),
+    [(401, True), (403, True), (404, True), (422, True), (429, False), (500, False), (502, False)],
+)
+@pytest.mark.parametrize("minting", [False, True])
+def test_github_tells_a_refused_start_from_an_unknown_one(github, monkeypatch, status, refused, minting):
+    _, answers = github
+    error = http_error(status, body=b'{"message": "GitHub says no"}')
+    answers.append(error)
+    if minting:
+
+        def no_token(*_args, **_kwargs):
+            raise error
+
+        monkeypatch.setattr(gitops, "_gh_api", no_token)
+
+    with pytest.raises(HostingError, match="GitHub says no") as caught:
+        _start(GitHubProvider())
+
+    assert isinstance(caught.value, HostingRefused) is refused
+
+
+RATE_LIMITED = {"X-RateLimit-Remaining": "0"}
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "permanent"),
+    [
+        (401, None, True),
+        (403, None, True),
+        (404, None, True),
+        (403, RATE_LIMITED, False),
+        (429, None, False),
+        (500, None, False),
+        (503, None, False),
+    ],
+)
+def test_github_tells_a_permanent_read_error_from_a_passing_one(github, status, headers, permanent):
+    _, answers = github
+    answers.append(http_error(status, headers=headers))
+
+    with pytest.raises(HostingError, match=f"HTTP {status}") as caught:
+        GitHubProvider().ci_run("acme/app", "dispatcher", "9")
+
+    assert isinstance(caught.value, HostingRefused) is permanent
+
+
+def test_github_refuses_a_rate_limited_start(github):
+    _, answers = github
+    answers.append(http_error(403, headers=RATE_LIMITED))
+
+    with pytest.raises(HostingRefused, match="HTTP 403"):  # nothing was started, unlike a read it is not repeated
+        _start(GitHubProvider())
+
+
+def test_github_leaves_a_start_without_an_answer_or_a_run_id_unknown(github):
+    _, answers = github
+    answers += [{}, ConnectionResetError("reset")]
+
+    with pytest.raises(HostingError, match="named no run") as caught:
+        _start(GitHubProvider())
+    assert not isinstance(caught.value, HostingRefused)
+    with pytest.raises(ConnectionResetError):
+        _start(GitHubProvider())
 
 
 def test_github_names_a_missing_identity_and_a_refused_token(github, monkeypatch):
