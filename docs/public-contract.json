@@ -621,6 +621,8 @@
   "spec/$defs/step/number": {"types": ["string"]},
   "spec/$defs/step/only_if": {"types": ["object"]},
   "spec/$defs/step/only_if/*": {"types": ["array", "boolean", "integer", "string"]},
+  "spec/$defs/step/optional_inputs": {"types": ["array"]},
+  "spec/$defs/step/optional_inputs/[]": {"types": ["string"]},
   "spec/$defs/step/password": {"types": ["number", "string"]},
   "spec/$defs/step/permissions": {"types": ["array"]},
   "spec/$defs/step/permissions/[]": {"closed": true, "types": ["object"]},

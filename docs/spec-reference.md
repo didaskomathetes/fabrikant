@@ -187,7 +187,8 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `routes` | object | optional | alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic. |
 | `workflow` | string | optional | workflow_dispatch: workflow file name, e.g. eval.yml (literal, no variables). |
 | `ref` | string | optional | workflow_dispatch: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch. |
-| `workflow_inputs` | object | optional | workflow_dispatch: inputs of the workflow; templates allowed. An empty value is left out, an unknown variable fails the step. |
+| `workflow_inputs` | object | optional | workflow_dispatch: inputs of the workflow; templates allowed. An empty value is left out, an unknown variable fails the step (see `optional_inputs`). |
+| `optional_inputs` | list of string | optional | workflow_dispatch: names of `workflow_inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes. |
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
 | `item` | string | optional | escalation: the item to escalate (issue/PR reference, template allowed). |
 | `label` | string | optional | escalation: label to apply (default: needs human, ADR 0059). |

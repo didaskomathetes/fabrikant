@@ -384,8 +384,11 @@ def _alert_route_intent(step: dict, run_ctx: dict[str, object] | None = None) ->
 
 def _workflow_dispatch_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
     """Workflow dispatch step: the workflow, its ref, the repo and every input the workflow gets."""
+    from .workflow_dispatch import input_templates
+
     raw = step.get("workflow_inputs")
-    inputs = ", ".join(f"{k}={v}" for k, v in raw.items()) if isinstance(raw, dict) and raw else "-"
+    sent = input_templates(step, run_ctx or {}) if isinstance(raw, dict) else {}
+    inputs = ", ".join(f"{k}={v}" for k, v in sent.items()) or "-"
     return t(
         "intent.workflow_dispatch",
         workflow=step.get("workflow"),

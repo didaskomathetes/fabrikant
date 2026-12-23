@@ -55,7 +55,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
-| `workflow_dispatch` | `workflow`, `ref` | `timeout`, `repo`, `workflow_inputs` |
+| `workflow_dispatch` | `workflow`, `ref` | `timeout`, `repo`, `workflow_inputs`, `optional_inputs` |
 
 <!-- [[[end]]] -->
 
@@ -151,6 +151,8 @@ loops:
         gate: false                      # optional: a red run does not fail the loop
 ```
 
+- An input whose run variable is not set fails the step, unless `optional_inputs: [name]` lists it: then it is left out
+  and the workflow's own default applies.
 - Only `workflow_inputs` may use run variables; the approval card shows the filled-in values. The workflow must treat
   them as untrusted.
 - Result: `success` passes; `failure` fails as `outcome`; anything else (cancelled, still running after `timeout`) as

@@ -62,17 +62,26 @@ def validate_step(step: Mapping[str, object], spec: Mapping[str, object], where:
     return errs
 
 
-def _inputs(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
-    """The workflow inputs with run variables filled in; an empty value is left out, an unknown variable refused."""
+def input_templates(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
+    """The inputs this run sends, not filled in yet: without each ``optional_inputs`` one whose variable is unset.
+
+    Also the source of the approval card, so the card and the dispatch agree on what is left out."""
     raw = step.get("workflow_inputs") or {}
     if not isinstance(raw, Mapping):
         raise ConfigError(t("steps.workflow_dispatch.inputs_mapping"))
+    optional = step.get("optional_inputs")
+    names = optional if isinstance(optional, list) else []
+    return {str(k): str(v) for k, v in raw.items() if k not in names or not missing_vars(str(v), ctx)}
+
+
+def _inputs(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
+    """The workflow inputs with run variables filled in; an empty value is left out, an unknown variable refused."""
     values = {}
-    for name, template in raw.items():
-        if missing := missing_vars(str(template), ctx):
+    for name, template in input_templates(step, ctx).items():
+        if missing := missing_vars(template, ctx):
             raise ConfigError(t("steps.workflow_dispatch.unknown_vars", name=name, names=", ".join(missing)))
-        if value := _substitute(str(template), ctx).strip():
-            values[str(name)] = value
+        if value := _substitute(template, ctx).strip():
+            values[name] = value
     return values
 
 

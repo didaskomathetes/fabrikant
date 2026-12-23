@@ -186,6 +186,20 @@ def test_the_approval_card_shows_the_filled_in_inputs():
     assert "inputs: -" in registry.intent_for({**STEP, "workflow_inputs": {}}, {})
 
 
+def test_an_optional_input_without_its_variable_is_left_out_of_the_card_and_the_dispatch(run_step):
+    step = {**STEP, "workflow_inputs": {"branch": "{pr_head_ref}", "only": "{chosen}"}, "optional_inputs": ["only"]}
+    unset, chosen = FakeHost(done("success")), FakeHost(done("success"))
+
+    run_step(unset, step)
+    run_step(chosen, step, chosen="a")
+
+    assert unset.dispatched[0][-1] == {"branch": "feat/x"}
+    assert chosen.dispatched[0][-1] == {"branch": "feat/x", "only": "a"}
+    assert "(inputs: branch=feat/x)" in registry.intent_for(step, {"pr_head_ref": "feat/x"})
+    # A value that looks like a placeholder is still shown: only an unset variable hides an input.
+    assert "only={odd}" in registry.intent_for(step, {"pr_head_ref": "feat/x", "chosen": "{odd}"})
+
+
 @pytest.fixture
 def github(tmp_path, monkeypatch):
     """The GitHub provider with a configured identity; returns the recorded calls and the answers to give."""
