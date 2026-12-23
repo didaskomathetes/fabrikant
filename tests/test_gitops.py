@@ -302,6 +302,84 @@ def test_ensure_worktree_separate_per_run(tmp_path, monkeypatch):
     assert not (b / "only-a.txt").exists()
 
 
+def _git_out(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.mark.parametrize("subpath", [None, "sub"])
+def test_ensure_worktree_excludes_harness_dirs_at_root(tmp_path, monkeypatch, subpath):
+    """New run worktrees locally ignore harness dirs at the repo root (also from a sub-path base)."""
+    from fabrikant import agent_state, config
+
+    repo = _make_repo(tmp_path)
+    if subpath:
+        (repo / subpath).mkdir()
+        (repo / subpath / "nested.txt").write_text("x")
+        _git_out(repo, "add", ".")
+        _git_out(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "nested")
+        _git_out(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    spec = _spec(repo)
+    if subpath:
+        spec["repo"]["subpath"] = subpath
+    base = gitops.ensure_worktree(spec, "r1")
+    wt = base.parent if subpath else base
+    workdir = base if subpath else base
+    agent_state.seed("p", base)  # existing state/ protection still applies
+
+    for name in (".fabrikant-session/review/in.json", ".fabrikant-harness/plan.json"):
+        (wt / name).parent.mkdir(parents=True, exist_ok=True)
+        (wt / name).write_text("x")
+        _git_out(workdir, "check-ignore", str(wt / name))
+    (base / "state" / "local.json").parent.mkdir(parents=True, exist_ok=True)
+    (base / "state" / "local.json").write_text("x")
+    _git_out(base, "check-ignore", str(base / "state" / "local.json"))
+
+    _git_out(wt, "clean", "-fd", "-q")
+    assert (wt / ".fabrikant-session" / "review" / "in.json").is_file()
+    assert (wt / ".fabrikant-harness" / "plan.json").is_file()
+    assert (base / "state" / "local.json").is_file()
+    assert _git_out(wt, "status", "--porcelain") == ""
+
+    # Anchored at the root only: same-named directories elsewhere remain visible.
+    nested = wt / "nested" / ".fabrikant-session"
+    nested.mkdir(parents=True)
+    (nested / "file").write_text("x")
+    untracked = _git_out(wt, "ls-files", "--others", "--exclude-standard")
+    assert "nested/.fabrikant-session/file" in untracked
+    exclude = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert exclude.count("/.fabrikant-session/") == 1
+    assert exclude.count("/.fabrikant-harness/") == 1
+
+
+def test_ensure_worktree_resume_adds_harness_excludes_to_existing_worktree(tmp_path, monkeypatch):
+    from fabrikant import config
+
+    repo = _make_repo(tmp_path)
+    monkeypatch.setattr(config, "WORKTREES_DIR", tmp_path / "wt")
+    base = gitops.ensure_worktree(_spec(repo), "r1")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.write_text("", encoding="utf-8")  # simulate a worktree prepared before this fix
+    (base / "kept.txt").write_text("state")
+
+    assert gitops.ensure_worktree(_spec(repo), "r1") == base
+
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert lines == ["/.fabrikant-session/", "/.fabrikant-harness/"]
+    assert (base / "kept.txt").is_file()
+    for name in (".fabrikant-session/x", ".fabrikant-harness/y"):
+        (base / name).parent.mkdir(parents=True, exist_ok=True)
+        (base / name).write_text("x")
+    _git_out(base, "clean", "-fd", "-q")
+    assert (base / ".fabrikant-session" / "x").is_file()
+    assert (base / ".fabrikant-harness" / "y").is_file()
+
+
+def test_exclude_harness_dirs_outside_git_is_noop(tmp_path):
+    gitops.exclude_harness_dirs_locally(tmp_path)
+    assert not (tmp_path / ".git").exists()
+
+
 def test_ensure_worktree_resume_keeps_existing_state(tmp_path, monkeypatch):
     """Resume: an existing run worktree stays untouched (no fetch/reset)."""
     from fabrikant import config

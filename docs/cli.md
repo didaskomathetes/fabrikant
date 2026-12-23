@@ -118,6 +118,10 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 
 <!-- [[[end]]] -->
 
+`project add` and run worktree preparation add root-anchored `/.fabrikant-session/` and
+`/.fabrikant-harness/` entries to the target repository's common local exclude (`info/exclude`), preserving
+existing entries and never touching tracked files. Registration of a non-git directory still succeeds.
+
 ## Notes
 
 - `serve` listens on `127.0.0.1:8321` by default. `fabrikant-mcp` is the same server as `mcp` ([MCP](mcp.md)).
