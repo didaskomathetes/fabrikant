@@ -55,6 +55,7 @@ TRIGGER_MODULES = (
     "retry.chains",
     "retry.triggers",
     "scheduler",
+    "scheduler_poll",
     "server",
     "datadog",
     "slack",
