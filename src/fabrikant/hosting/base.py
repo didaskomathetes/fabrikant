@@ -764,9 +764,10 @@ class CiRun:
 class CiRunner(ABC):
     """Code-host capability: start a CI run as a separate CI identity and read its state.
 
-    Optional like :class:`SignedPush`, with the same rule for credentials (ADR 0078, decision 9): minted on demand,
-    narrowed to the repository and the one permission needed, never outside the server process. The identity is not
-    the push identity: whoever can change CI definitions must not hold the right to run them or delete their logs too."""
+    Optional like :class:`SignedPush`. The credential is minted on demand, narrowed to the repository and the one
+    permission needed, and stays in the process that executes the run: the server or the run job (ADR 0078, decision 9).
+    The identity is not the push identity: whoever can change CI definitions must not hold the right to run them or
+    delete their logs too."""
 
     @abstractmethod
     def workflow_error(self, workflow: str | None) -> str | None:

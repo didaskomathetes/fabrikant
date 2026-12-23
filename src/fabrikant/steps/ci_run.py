@@ -1,6 +1,6 @@
 """Step: ci_run (start a CI run as the project's CI identity and wait for its result).
 
-The credential is a server-side effect capability (:class:`~fabrikant.hosting.CiRunner`, as in ADR 0078
+The credential comes from an effect capability (:class:`~fabrikant.hosting.CiRunner`, ADR 0078
 decision 9): the identity's token is minted here, stays in this process and is never handed to an agent, a shell step
 or a sandbox. The step always waits for a human first: spec validation requires ``approval: true`` and refuses the
 step inside ``verify``, whose checks have no gate of their own; the handler checks it again.
