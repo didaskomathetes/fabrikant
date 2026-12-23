@@ -132,6 +132,12 @@ def test_valid_step_types(step):
     assert validate_spec(_with_step(step)) == []
 
 
+def test_restart_on_lost_sandbox_is_a_boolean():
+    assert validate_spec(_with_step({"type": "agent", "prompt": "p", "restart_on_lost_sandbox": True})) == []
+    errs = validate_spec(_with_step({"type": "agent", "prompt": "p", "restart_on_lost_sandbox": "yes"}))
+    assert any("restart_on_lost_sandbox" in e for e in errs)
+
+
 def test_valid_bundled_specs():
     """Parity: all bundled specs pass the schema."""
     for f in sorted(REPO_ROOT.glob("projects/*.fabrikant.*")):

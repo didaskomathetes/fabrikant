@@ -510,6 +510,8 @@ _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
 
 # Agent-step key naming branches an isolated result may descend from besides the base (#581, `Exchange.anchors`).
 RESULT_BRANCHES_KEY = "result_branches"
+# Agent-step opt-in (#1016): also restart after a sandbox that stopped midway with a GitHub identity.
+RESTART_ON_LOST_SANDBOX_KEY = "restart_on_lost_sandbox"
 
 
 def step_image_name(step: Mapping[str, object]) -> str:
@@ -903,9 +905,9 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
     No path under the private harness directory: the agent must not forge state there."""
     for path in paths:
         if any(part.lower() == ".git" for part in path.split("/")):
-            raise SandboxError(t("sandbox.result_rejected_path_touches_git", path=path))
+            raise SandboxResultRejected(t("sandbox.result_rejected_path_touches_git", path=path))
         if path.split("/", 1)[0] == HARNESS_PRIVATE_DIR:
-            raise SandboxError(f"result rejected: path {path!r} is in the private harness directory")
+            raise SandboxResultRejected(f"result rejected: path {path!r} is in the private harness directory")
 
 
 def _parse_raw_diff(raw: str) -> list[tuple[str, str]]:
@@ -926,7 +928,7 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
     for mode, path in entries:
         if mode in _FORBIDDEN_MODES:
             kind = "Symlink" if mode == "120000" else "Submodule"
-            raise SandboxError(f"result rejected: {kind} {path!r} (mode {mode})")
+            raise SandboxResultRejected(f"result rejected: {kind} {path!r} (mode {mode})")
 
 
 def _resolve_anchors(workdir: str, refs: tuple[str, ...]) -> tuple[str, ...]:
@@ -1023,17 +1025,18 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     the merge parents instead of squashing the merged-in commits into the run's own changes.
 
     Raises:
-        SandboxError: bundle invalid/not a regular file, result descends neither from the base
-            commit nor from an anchor, unsafe path or the diff cannot be applied."""
+        SandboxError: bundle invalid/not a regular file, unsafe path or the diff cannot be applied.
+        SandboxResultRejected: the result failed validation (a permanent rejection when ``retryable``
+            is false; a history rewrite is ``retryable``)."""
     _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
     st = os.lstat(bundle)
     if not stat.S_ISREG(st.st_mode):  # no symlink to host files
-        raise SandboxError(t("sandbox.result_rejected_result_bundle_is"))
+        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_is"))
     if st.st_size > MAX_BUNDLE_BYTES:
-        raise SandboxError(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
+        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
     _git(
         workdir,
         "-c",
@@ -1054,7 +1057,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     _reject_unsafe_entries(_parse_raw_diff(raw))
     patch = _git(workdir, "diff", "--binary", *diff_args).stdout
     if len(patch) > MAX_PATCH_BYTES:
-        raise SandboxError(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
+        raise SandboxResultRejected(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
     if patch:
         _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
     _record_merges(workdir, _result_merge_parents(ex, workdir))

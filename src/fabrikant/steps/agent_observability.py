@@ -306,15 +306,24 @@ def _auth_excerpt(text: str) -> str:
 
 
 def _session_failure(
-    last: dict, *, auth_retryable: bool = False, auth_evidence: str = "", acts_on_github: bool = False
+    last: dict,
+    *,
+    auth_retryable: bool = False,
+    auth_evidence: str = "",
+    acts_on_github: bool = False,
+    restart_on_lost_sandbox: bool = False,
 ) -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
     otherwise text fallback for the agent CLI output. A session that ended with model prose
     instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
     ``outcome``: no usable verdict. The agent step still restarts such a session (the worktree
     keeps the work), see :func:`_step_agent_backend`. A GitHub auth failure with a configured identity
-    is ``transient``: a fresh token can heal it (#534). When neither statement nor text names a cause, the
-    exit code decides (:func:`_exit_code_failure`, which explains ``acts_on_github``)."""
+    is ``transient``: a fresh token can heal it (#534). A runtime that proves the command never
+    started (``sandbox_not_started``, #1016) is ``transient`` even with a GitHub identity: no prior
+    action on GitHub is possible. When neither statement nor text names a cause, the exit code decides
+    (:func:`_exit_code_failure`, which explains ``acts_on_github`` and ``restart_on_lost_sandbox``)."""
+    if last.get("sandbox_not_started"):
+        return Failure(FailureKind.TRANSIENT)
     text = str(last.get("text") or "")
     if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
         return Failure(FailureKind.TRANSIENT)
@@ -329,21 +338,22 @@ def _session_failure(
         return Failure(FailureKind.ENVIRONMENT)
     failure = classify_agent_output(text)
     if failure.kind is FailureKind.UNKNOWN:
-        return _exit_code_failure(last, acts_on_github=acts_on_github)
+        return _exit_code_failure(last, acts_on_github=acts_on_github, restart_on_lost_sandbox=restart_on_lost_sandbox)
     return failure
 
 
-def _exit_code_failure(last: dict, *, acts_on_github: bool) -> Failure:
+def _exit_code_failure(last: dict, *, acts_on_github: bool, restart_on_lost_sandbox: bool = False) -> Failure:
     """Class of a failed session from its exit code alone, e.g. 75 (lost sandbox) → ``transient`` (#1012).
 
     A rejected sandbox result (``result_rejected``) stays ``unknown``: the rejection is the cause, whatever the
     exit code. So does a temporary failure of an agent that acts on GitHub itself (``github_identity``): it may
-    already have pushed or replied, and ``transient`` would repeat that in a new session or a run retry (#595)."""
+    already have pushed or replied, and ``transient`` would repeat that in a new session or a run retry (#595).
+    The agent step's explicit ``restart_on_lost_sandbox`` opt-in lifts that for its session restarts (#1016)."""
     code = last.get("exit_code")
     if last.get("result_rejected") or not isinstance(code, int):
         return Failure()
     kind = classify_exit_code(code)
-    if acts_on_github and kind is FailureKind.TRANSIENT:
+    if acts_on_github and kind is FailureKind.TRANSIENT and not restart_on_lost_sandbox:
         return Failure()
     return Failure(kind)
 
@@ -450,6 +460,7 @@ def _session_failed(
     auth_retryable: bool = False,
     auth_evidence: str = "",
     acts_on_github: bool = False,
+    restart_on_lost_sandbox: bool = False,
 ) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
@@ -486,7 +497,11 @@ def _session_failed(
         _context_exhausted(sid, emit)
         if exhausted
         else _session_failure(
-            last, auth_retryable=auth_retryable, auth_evidence=auth_evidence, acts_on_github=acts_on_github
+            last,
+            auth_retryable=auth_retryable,
+            auth_evidence=auth_evidence,
+            acts_on_github=acts_on_github,
+            restart_on_lost_sandbox=restart_on_lost_sandbox,
         )
     )
     if failure.kind is FailureKind.AUTH:

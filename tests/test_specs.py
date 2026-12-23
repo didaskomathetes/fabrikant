@@ -222,6 +222,28 @@ def test_validate_github_identity_rejected_on_other_step_types(tmp_path):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "git", "github_identity": "dev"}))
 
 
+def test_validate_agent_restart_on_lost_sandbox(tmp_path):
+    step = {"type": "agent", "prompt": "x", "restart_on_lost_sandbox": True}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), {**step, "restart_on_lost_sandbox": False}))
+    with pytest.raises(ValueError, match="restart_on_lost_sandbox muss ein Boolean"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {**step, "restart_on_lost_sandbox": "yes"}))
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"type": "shell", "cmd": "true", "restart_on_lost_sandbox": True},
+        {"type": "review", "model": "m", "restart_on_lost_sandbox": True},
+        {"type": "pr_review", "repo": "o/r", "model": "m", "restart_on_lost_sandbox": True},
+        {"type": "llm", "prompt": "x", "restart_on_lost_sandbox": False},
+    ],
+)
+def test_validate_restart_on_lost_sandbox_rejected_on_other_step_types(tmp_path, step):
+    with pytest.raises(ValueError, match="restart_on_lost_sandbox gilt nur für agent-Steps"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
 def test_validate_shell_sandboxed(tmp_path):
     specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "shell", "cmd": "true", "sandboxed": True}))
     for bad in (

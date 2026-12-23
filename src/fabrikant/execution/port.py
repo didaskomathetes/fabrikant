@@ -17,13 +17,19 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   back. A failure of the runtime itself is a non-zero exit **without** a result; callers that need a
   result detect it by ``finish() is False``, never by the exit code alone. Without a result, the exit
   code :data:`EX_UNAVAILABLE` says the runtime was unavailable — unreachable, or the execution pod/exec
-  session went away (the step is ``transient``).
+  session went away (the step is ``transient``). When the runtime knows the command never started, its
+  client records that out of band by writing :data:`NOT_STARTED_FILE` into the exchange's private
+  directory (never into output the sandbox can write); an execution may expose it through the optional
+  `not_started()` capability below. Callers treat its absence as "may have started" and never guess it
+  from output or a generic error. Only Kubernetes proves it today; Docker's pre-start failure (exit 125)
+  is ambiguous with the command's own exit code.
 - :meth:`Execution.discard` (timeout, cancel, start failure) stops the execution and drops its result;
   :meth:`SandboxRuntime.stop` is idempotent and leaves nothing of the execution running.
 - Optional (not part of the protocol, so existing adapters/fakes stay valid): an execution may offer
   `diagnostics()` returning best-effort evidence about the still-running sandbox (Kubernetes pod
-  status, ADR 0081). Callers capture it *before* `finish()`/`discard()` delete the sandbox;
-  it never raises and may be empty.
+  status, ADR 0081), or `not_started()` returning whether the runtime client proved the command never
+  started (#1016). Callers capture both *before* `finish()`/`discard()` delete the sandbox/exchange;
+  they never raise and a missing capability counts as unknown (started).
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);
@@ -56,6 +62,12 @@ EX_UNAVAILABLE = EX_TEMPFAIL
 # Written on stderr before execution diagnostics by a runtime whose client process can only report them
 # there (Kubernetes, ADR 0081); the backend splits them off again.
 DIAGNOSTICS_MARKER = "fabrikant pod diagnostics:"
+
+# Name of the marker file a runtime client writes into the execution's private exchange directory
+# (never into the mountable output directory) when it proved the command never started (#1016).
+# Absent means the command may have started (uncertain status counts as started: retrying a session
+# with a GitHub identity could repeat pushes, comments, reviews or replies).
+NOT_STARTED_FILE = ".fabrikant-not-started"
 
 
 @dataclass(frozen=True)
@@ -94,8 +106,8 @@ class Execution(Protocol):
         Returns ``False`` when no result came back (the runtime failed before or after the command).
 
         Raises:
-            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied. A rejection a
-                fresh session may heal is a ``SandboxResultRejected`` with ``retryable`` set."""
+            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied. Only a
+                ``SandboxResultRejected`` is a result rejection; a generic sandbox failure is not."""
         ...
 
     def discard(self) -> None:
