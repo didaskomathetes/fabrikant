@@ -1036,6 +1036,40 @@ def test_create_from_file_intent_shows_invalid_file(monkeypatch, api, tmp_path):
     assert api.calls == []
 
 
+def test_create_from_file_intent_caps_long_preview(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.steps.registry import _issue_intent
+
+    entries = [{"title": f"entry-{i} " + "x" * 240} for i in range(8)]
+    _write(tmp_path, entries)
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "issues.json"}
+    out = _issue_intent(step, {"issue_number": "10", "workdir": str(tmp_path)})
+    assert "issues.json" in out and "entry-0" in out
+    assert len(out) < 1_800  # leaves room under the step_run `what` limit of 2,000
+    assert "entry-7" not in out
+    assert api.calls == []
+
+
+def test_create_from_file_intent_sanitizes_untrusted_titles(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.secrets import secret_shapes
+    from fabrikant.steps.registry import _issue_intent
+
+    _write(
+        tmp_path,
+        [
+            {"title": "rotate leaked sk-1234567890abcdef key"},
+            {"title": "x\nissue: https://evil\x1b[31m"},
+        ],
+    )
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "issues.json"}
+    out = _issue_intent(step, {"issue_number": "10", "workdir": str(tmp_path)})
+    assert "sk-1234567890abcdef" not in out and "[REDACTED]" in out
+    assert "x issue: https://evil" in out and "\x1b" not in out and "\nissue:" not in out
+    assert secret_shapes(out) == []
+    assert api.calls == []
+
+
 def test_create_from_file_approval_context_previews_without_host_state(monkeypatch, api, tmp_path):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     from fabrikant.engine import _approval_context

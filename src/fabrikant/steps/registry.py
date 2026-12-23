@@ -26,8 +26,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .. import config
-from ..context import _substitute
+from ..context import _cap, _substitute
 from ..i18n import t
+from ..secrets import redact_cached
 
 if TYPE_CHECKING:
     from ..flowmap import EffectsFn
@@ -279,12 +280,53 @@ class _ResolvedIntent(str):
     """Intent text already finalized: remaining ``{...}`` is literal, not a run variable."""
 
 
+#: Cap for a ``create_from_file`` gate preview; ``step_run`` stores ``what`` up to 2,000 characters.
+_FILE_PREVIEW_MAX_CHARS = 1_500
+
+
+def _preview_title(title: str) -> str:
+    """Untrusted file title on one plain line (newlines and control characters collapsed)."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in title).split())
+
+
+def _issue_preview_entry(entry: Any, title: str) -> str:
+    """One preview line for a validated file entry: its index, title and dependencies."""
+    deps = [
+        t("intent.issue_file_dep_entry", index=dep.index) if dep.index is not None else f"#{dep.issue_number}"
+        for dep in entry.depends_on
+    ]
+    if deps:
+        return t("intent.issue_file_entry_deps", index=entry.index, title=title, deps=", ".join(deps))
+    return t("intent.issue_file_entry", index=entry.index, title=title)
+
+
+def _issue_from_file_preview(step: dict, ctx: dict[str, object], head: str) -> str:
+    """Gate-time preview of a ``create_from_file`` step: file path and structurally validated entries.
+
+    Reads and parses the local file only — nothing is created or changed on the host. Existing
+    ``#N`` dependencies are checked against the host after approval, before anything is created.
+    Untrusted titles are collapsed to one line and redacted, and the preview is capped so the
+    ``step_run`` request stays within its ``what`` limit and never trips the secret refusal.
+    """
+    from .issue import _parse_issue_file, _read_issue_file  # local: avoid an import cycle
+
+    file = _substitute(str(step.get("file", "")), ctx)
+    base = t("intent.issue_from_file", head=head, file=file)
+    try:
+        entries = _parse_issue_file(_read_issue_file(step, ctx))
+    except ValueError as e:
+        text = t("intent.issue_from_file_invalid", head=head, file=file, error=str(e))
+        return _cap(redact_cached(text), _FILE_PREVIEW_MAX_CHARS)
+    lines = [base, t("intent.issue_file_entries", count=len(entries))]
+    lines += [_issue_preview_entry(entry, _preview_title(entry.title)) for entry in entries]
+    return _cap(redact_cached("\n".join(lines)), _FILE_PREVIEW_MAX_CHARS)
+
+
 def _issue_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
     """Issue step: number + label diff, so the approver sees what changes.
 
-    A ``create_from_file`` step also previews the validated file entries (titles
-    and dependencies) at gate time. Reading and parsing is local only — nothing
-    is created or changed on the host. An invalid file shows as invalid instead.
+    A ``create_from_file`` step also previews the structurally validated file entries (titles
+    and dependencies) at gate time; an invalid file shows as invalid instead.
     """
     ctx = run_ctx or {}
     if step.get("number"):
@@ -293,27 +335,7 @@ def _issue_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
         head = t("intent.issue_repo", repo=_substitute(str(step.get("repo", "")), ctx))
     action = _substitute(str(step.get("action", "")), ctx)
     if action == "create_from_file":
-        file = _substitute(str(step.get("file", "")), ctx)
-        base = t("intent.issue_from_file", head=head, file=file)
-        from .issue import _parse_issue_file, _read_issue_file  # local: avoid an import cycle
-
-        try:
-            entries = _parse_issue_file(_read_issue_file(step, ctx))
-        except ValueError as e:
-            return _ResolvedIntent(t("intent.issue_from_file_invalid", head=head, file=file, error=str(e)))
-        lines = [base, t("intent.issue_file_entries", count=len(entries))]
-        for entry in entries:
-            deps = [
-                t("intent.issue_file_dep_entry", index=dep.index) if dep.index is not None else f"#{dep.issue_number}"
-                for dep in entry.depends_on
-            ]
-            if deps:
-                lines.append(
-                    t("intent.issue_file_entry_deps", index=entry.index, title=entry.title, deps=", ".join(deps))
-                )
-            else:
-                lines.append(t("intent.issue_file_entry", index=entry.index, title=entry.title))
-        return _ResolvedIntent("\n".join(lines))
+        return _ResolvedIntent(_issue_from_file_preview(step, ctx, head))
     if action != "label":
         return _ResolvedIntent(t("intent.issue_action", head=head, action=action))
     diff = [f"+{_substitute(str(lbl), ctx)}" for lbl in _intent_list(step.get("labels"))]
