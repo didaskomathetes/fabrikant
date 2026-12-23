@@ -84,6 +84,7 @@ _MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approv
 _MERGE_STATUS_WAIT_S = 60.0
 _MERGE_STATUS_POLL_S = 2.0
 _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
+_MILESTONES_UNSUPPORTED = "gitlab: issue milestones (GitHub-only, #734)"
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
@@ -428,7 +429,9 @@ class GitLabProvider(Provider):
         return RepoRef(self._host, owner, name.removesuffix(".git"))
 
     # -- issues --------------------------------------------------------------
-    def create_issue(self, ref, title, body="", labels=None):
+    def create_issue(self, ref, title, body="", labels=None, milestone=None):
+        if milestone is not None:
+            raise HostingNotSupported(_MILESTONES_UNSUPPORTED)
         payload: dict[str, Any] = {"title": title, "description": body}
         if labels:
             payload["labels"] = ",".join(labels)
@@ -716,6 +719,16 @@ class GitLabProvider(Provider):
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
         raise HostingNotSupported("gitlab: native issue dependencies (GitHub-only, ADR 0031)")
+
+    # -- sub-issues and milestones (GitHub-only) -----------------------------
+    def add_sub_issue(self, ref, number, sub_issue_id):
+        raise HostingNotSupported("gitlab: sub-issues (GitHub-only, #734)")
+
+    def issue_milestone(self, ref, number):
+        raise HostingNotSupported(_MILESTONES_UNSUPPORTED)
+
+    def set_issue_milestone(self, ref, number, milestone):
+        raise HostingNotSupported(_MILESTONES_UNSUPPORTED)
 
     # -- API commits (commit_via: api) ---------------------------------------
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
