@@ -793,7 +793,7 @@ class Scheduler(threading.Thread):
             if pause.effective_state(name, lname) == pause.DISABLED:
                 _logger.warning("One-time %s/%s discarded: disabled", name, lname)
                 continue
-            run_id = config.now_id() + "-" + lname
+            run_id = config.new_run_id(lname)
             try:
                 start_priority_run(
                     name,

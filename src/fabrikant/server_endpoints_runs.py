@@ -90,7 +90,7 @@ class RunEndpointsMixin(HandlerBase):
         # before the worker writes the record to disk. The UI needs the
         # id to follow the new run via /api/run/<id> — otherwise its
         # "newest run of the loop" finds the OLD run in a race.
-        run_id = f"{config.now_id()}-{lname}"
+        run_id = config.new_run_id(lname)
         # Busy project → queue instead of 409; the run waits with priority
         # over trigger runs (ADR 0015).
         try:

@@ -540,6 +540,15 @@ def now_id() -> str:
     return utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex
 
 
+def new_run_id(loop: str) -> str:
+    """Compose the id of a newly started run for ``loop``.
+
+    The single place defining the run-id format: timestamp, unique suffix, loop name.
+    Every start path mints new run ids through this helper.
+    """
+    return f"{now_id()}-{loop}"
+
+
 # --- Registry of environment variables (#105) ------------------------------------------------------
 # Every FABRIKANT_* variable the code reads is listed here: tests/test_env_registry.py fails otherwise,
 # and the table in docs/configuration.md is generated from this list. The registry describes; reading

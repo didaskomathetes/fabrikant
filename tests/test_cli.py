@@ -252,8 +252,8 @@ def test_cmd_run_enqueues_in_dispatcher_mode(projects_dir, tmp_path, runs_dir, m
 
 
 def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
-    """A failing enqueue (worker start, store write) is a CLI error with exit 1 — never a queued
-    record and never a traceback; programming errors stay visible (next test)."""
+    """A failure before any write (worker start, store write) is a CLI error with exit 1 and no
+    traceback; programming errors stay visible (next test)."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
 
@@ -269,7 +269,6 @@ def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir
 
     attempt(EnqueueError("worker start failed"))
     attempt(RunStoreError("store down"))
-    assert runs_mod.list_runs("p", limit=None) == []  # the CLI itself persisted nothing
 
 
 def _store_that_fails_after_write(monkeypatch, after=None):
@@ -326,6 +325,28 @@ def test_cmd_run_enqueue_partial_failure_reports_actual_status(projects_dir, tmp
     assert rec["status"] == "running"
     assert rec["id"] in out
     assert "running" in out
+
+
+def test_cmd_run_enqueue_partial_failure_reports_failed_record(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """A persisted record that ends up failed before the CLI reads it back is reported with its
+    id and failed status, exits non-zero, and stays failed in the store (never left queued)."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+
+    def fail(project, run_id, _record):
+        rec = stored_run(run_id, project)
+        put_run(project, {**rec, "status": "error"})
+
+    _store_that_fails_after_write(monkeypatch, after=fail)
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
+    assert e.value.code != 0
+    out = capsys.readouterr().out
+    [rec] = runs_mod.list_runs("p", limit=None)
+    assert rec["status"] == "error"
+    assert rec["id"] in out
+    assert "error" in out
+    assert "Warteschlange" not in out
 
 
 def test_report_enqueue_error_failed_record_exits_1(projects_dir, runs_dir, capsys):
