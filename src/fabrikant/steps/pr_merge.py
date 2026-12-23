@@ -1007,7 +1007,7 @@ def _breaking_check(
         note(t("steps.pr_merge.breaking_commits", commits=listing))
     else:
         note(t("steps.pr_merge.breaking_commits_none"))
-    note(t("steps.pr_merge.breaking_pr_marked" if pr_info.breaks else "steps.pr_merge.breaking_pr_unmarked"))
+    note(t("steps.pr_merge.breaking_pr_marked") if pr_info.breaks else t("steps.pr_merge.breaking_pr_unmarked"))
     if not found or pr_info.breaks:
         return None, pr.title, pr.body, report
     mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_PR).strip().lower()
