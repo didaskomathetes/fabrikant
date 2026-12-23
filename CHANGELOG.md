@@ -31,6 +31,9 @@ All notable changes to fabrikant are documented here. The format follows
 - `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
   re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
   approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
+- `pr_review`: a fix round whose builder committed its fix is detected by a moved `HEAD` and pushed through the
+  push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
+  top of the builder's commit (#457).
 
 ## [0.4.0] - 2026-12-21
 

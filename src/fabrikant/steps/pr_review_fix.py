@@ -177,6 +177,8 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
 def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, extra_name: str | None = None) -> dict:
     """Developer agent (builder) fixes the findings in the worktree + commit + push (→ ``sha``).
 
+    Work counts when the tree is dirty or ``HEAD`` moved during the session: a builder-made commit is
+    pushed without an extra engine commit, while uncommitted changes are committed by the engine.
     When ``extra_name`` is given, the session is recorded as a visible extra record (agent output,
     changed files captured before and after the session, usage, duration and commit/push outcome)."""
     flist = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
@@ -189,6 +191,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
     fix_step = _pr()._fix_step(ctx, step)
     base = ctx["workdir"]
     before = _snapshot_files(ctx, base)
+    head_before = _pr()._git(ctx, base, "rev-parse", "HEAD")
     t0 = time.monotonic()
     res = _pr()._step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
     agent_duration = time.monotonic() - t0
@@ -224,7 +227,9 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
         outcome("agent session failed", str(res.get("summary") or ""))
         return res
     status = _pr()._git(ctx, base, "status", "--porcelain")
-    if not status.strip():
+    head_after = _pr()._git(ctx, base, "rev-parse", "HEAD")
+    dirty = bool(status.strip())
+    if not dirty and head_after == head_before:
         # A fix round that changed nothing after changes_requested is anomalous: the agent either
         # failed to act or is blocked on a decision only a human can make (e.g. an ADR change).
         # Never kill the run silently — pause on a run gate that carries the agent's message.
@@ -249,11 +254,17 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
     if bad := _pr()._run_fix_checks(ctx, step, emit):
         outcome("not committed or pushed — fix check failed", str(bad.get("summary") or ""))
         return bad
-    # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
-    _pr()._git(ctx, base, "add", _pr().STAGE_ALL)
-    _pr()._git(
-        ctx, base, "commit", "-m", _pr()._substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx)
-    )
+    if dirty:
+        # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
+        # A builder that committed its fix and left a clean tree needs no engine commit.
+        _pr()._git(ctx, base, "add", _pr().STAGE_ALL)
+        _pr()._git(
+            ctx,
+            base,
+            "commit",
+            "-m",
+            _pr()._substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx),
+        )
     branch = _pr()._git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
     try:
         pushed = _pr().push_branch(base, branch)  # the push policy: the run's branch, never a protected one
