@@ -734,6 +734,8 @@ MESSAGES: dict[str, str] = {
     "specs.allow_agent_token_must_be_bool": "{where}: allow_agent_token must be a boolean (true/false)",  # nosec B105 # i18n message text, not a credential
     "specs.comment_only_only_for_pr_review": "{where}: comment_only applies only to pr_review steps and must be true/false",
     "specs.fix_checks_sandboxed_only_for_pr_review": "{where}: fix_checks_sandboxed applies only to pr_review steps and must be true/false",
+    "specs.escalate_on_fix_failure_only_for_pr_review": "{where}: escalate_on_fix_failure applies only to pr_review steps and must be true/false",
+    "specs.escalate_on_fix_failure_needs_escalation": "{where}: escalate_on_fix_failure is on, but no loop in the project uses an escalation step; the exhausted marker would have no escalation run to turn it into a request",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed applies only to shell steps and must be true/false",
     "specs.github_identity_only_for_step_types": "{where}: github_identity applies only to {v2} steps",
     "specs.agent_workdir_must_be_a": "{where}: agent workdir must be a string",
@@ -1025,6 +1027,9 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.fix_outcome_committed_pushed": "committed and pushed ({pushed})",
     "steps.pr_review.fix_round_committed": "Fix round: commit + {pushed}",
     "steps.pr_review.fix_round_failed": "pr_review: fix round {round} failed: {summary}",
+    "steps.pr_review.fix_escalation_why": "A fix round's fix check is red, so nothing was committed or pushed.\n\n{summary}\n\nFindings of that fix round:\n{findings}",
+    "steps.pr_review.fix_escalation_comment": "**fabrikant: escalated to a human** (`exhausted`)\n\n{why}\n\n<!-- fabrikant-escalate kind=exhausted -->",
+    "steps.pr_review.fix_escalation_failed": "pr_review: writing the fix-failure escalation failed: {error}",
     "steps.review.without_findings": "without findings",
     "steps.review.model_missing_required": "{label}: model missing (required)",
     "steps.review.model_must_be_builder_model": "{label}: model must be ≠ builder model ({model}) — the cold critic is the point",
