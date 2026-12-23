@@ -22,7 +22,7 @@ bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), ba
 
 `scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. Ruff checks
 the rule families E, W, F, I, B, UP, SIM, C4 and C90 (mccabe cyclomatic complexity, threshold 20 configured in
-`pyproject.toml`; pre-existing findings carry function-scoped `noqa: C901` comments). The spec
+`pyproject.toml`; no function is exempt). The spec
 reference is regenerated with `python scripts/generate-spec-reference.py` (check mode: `--check`).
 
 ### Running the tests on macOS
