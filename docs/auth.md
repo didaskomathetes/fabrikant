@@ -73,8 +73,8 @@ may live on another host/path than the issuer.
 1. Create a user pool in `eu-central-1` (issuer
    `https://cognito-idp.eu-central-1.amazonaws.com/<pool-id>`), and create groups, e.g.
    `fabrikant-admins` and `fabrikant-ops`, with users as members.
-2. General settings → App clients: create a confidential app client with a generated client
-   configure the OAuth flow in the app client (hosted UI / managed login domain). Enable the
+2. General settings → App clients: create a confidential app client with a generated client secret
+   and configure the OAuth flow in the app client (hosted UI / managed login domain). Enable the
    `openid` scope and set the callback URL to
    `https://fabrikant.example.com/api/oidc/callback`.
 3. Sign-in: Cognito puts the user name in `cognito:username` (often no `preferred_username`)
@@ -92,9 +92,10 @@ export FABRIKANT_OIDC_USERNAME_CLAIM=cognito:username
 export FABRIKANT_OIDC_ROLE_MAP="fabrikant-admins=admin,fabrikant-ops=operator"
 ```
 
-The user pool issuer serves discovery, token and JWKS endpoints; the managed login domain is
-the `authorization_endpoint` from that discovery document, so no separate hosted-login setting
-is needed.
+The user pool issuer serves discovery; all other endpoints come from the issuer's discovery
+document, which may name another host: for Cognito the managed login domain is the
+`authorization_endpoint`, and the token endpoint lives there too. No separate hosted-login
+setting is needed.
 
 Helm chart values (the client secret comes from a pre-created Secret, never from the values
 file):
