@@ -17,6 +17,7 @@ through the message catalog (``intent.*`` keys, en + de).
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -382,6 +383,27 @@ def _alert_route_intent(step: dict, run_ctx: dict[str, object] | None = None) ->
     return t("intent.alert_route")
 
 
+def _ci_run_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
+    """CI run step: the workflow, its ref, the repo and every input the run gets.
+
+    Each value is a JSON string (ASCII only), so a value cannot pass for further inputs or hide characters, and the
+    line is final: a ``{name}`` inside a value is sent as it is, so it is shown as it is."""
+    from .ci_run import INPUTS_KEY, filled_inputs, workflow_label
+
+    raw = step.get(INPUTS_KEY)
+    sent = filled_inputs(step, run_ctx or {}) if isinstance(raw, dict) else {}
+    inputs = ", ".join(f"{k}={json.dumps(v)}" for k, v in sent.items()) or "-"
+    return _ResolvedIntent(
+        t(
+            "intent.ci_run",
+            workflow=workflow_label(step),
+            ref=step.get("ref"),
+            repo=step.get("repo", ""),
+            inputs=inputs,
+        )
+    )
+
+
 def default_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
     """Intent for a step type without its own builder (unknown or plugin without one)."""
     return t("intent.unknown", type=step.get("type"))
@@ -406,6 +428,7 @@ BUILTIN_INTENTS: dict[str, IntentFn] = {
     "state": _state_intent,
     "verify": _verify_intent,
     "alert_route": _alert_route_intent,
+    "ci_run": _ci_run_intent,
 }
 
 

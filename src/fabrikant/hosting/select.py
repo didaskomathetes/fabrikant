@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .base import GITHUB_HOST, Provider, SignedPush, repo_host
+from .base import GITHUB_HOST, CiRunner, Provider, SignedPush, repo_host
 from .compat import as_provider
 from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
 from .registry import get_factory
@@ -96,12 +96,23 @@ def provider_for_remote(remote: str, spec: dict | None = None) -> Provider:
     return as_provider(get_factory(kind)(None, spec, "dev"))
 
 
+def _project_provider(spec: dict | None, remote: str | None) -> Provider:
+    """The project's provider, from ``remote`` if there is one, else from ``spec`` alone."""
+    return provider_for_remote(remote, spec) if remote else get_provider(spec=spec)
+
+
 def signed_push_host(spec: dict | None = None, remote: str | None = None) -> SignedPush | None:
     """The project's code host as :class:`SignedPush` (ADR proposal 0078, decision 9), ``None`` if its adapter
     lacks the capability. ``remote``: the project's origin URL, which picks the host when ``hosting:`` is unset."""
-    spec = spec if spec is not None else current_spec()
-    provider = provider_for_remote(remote, spec) if remote else get_provider(spec=spec)
+    provider = _project_provider(spec, remote)
     return provider if isinstance(provider, SignedPush) else None
+
+
+def ci_runner_host(spec: dict | None = None, remote: str | None = None) -> CiRunner | None:
+    """The project's code host as :class:`CiRunner`, ``None`` if its adapter lacks the capability. ``remote``: the
+    repository's URL, which picks the host when ``hosting:`` is unset."""
+    provider = _project_provider(spec, remote)
+    return provider if isinstance(provider, CiRunner) else None
 
 
 def subprocess_env(spec: dict | None = None) -> dict[str, str]:

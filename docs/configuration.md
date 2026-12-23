@@ -434,6 +434,17 @@ the repository and the permissions the patch needs, and keeps it in the server p
 environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
 `SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
 
+**CI identity for `ci_run` steps:** `ci_identity: <name>` names one more GitHub App,
+configured the same way (`<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with the repository
+permissions **Actions: read and write** and **Metadata: read** only, no events, installed on the target repository
+only. It must not be the push identity: an app that can write workflow files and also run them, cancel them and delete
+their logs is more than either job needs. Fabrikant mints its token per call, narrowed to the repository
+(`actions: write` to start, `actions: read` for each poll), in the process that executes the run: the server, or the
+run Job pod, which then needs this configuration too. It keeps the token in that process only (never in a file, an
+environment variable, a sandboxed step or an agent). The token itself is not limited to one workflow, GitHub has no
+such permission: that only the workflow in the spec is started is enforced by fabrikant's code, and the app's
+installation limits which repositories it reaches.
+
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
 steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env

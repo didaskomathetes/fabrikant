@@ -315,6 +315,7 @@ STEP_TYPES = (
     "human_gate",
     "alert_route",
     "escalation",
+    "ci_run",
 )
 TRIGGER_TYPES = ("manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack")
 # Polling trigger with `poll` interval (seconds, finite number >= 0); on_alert: only `source: datadog` polls.

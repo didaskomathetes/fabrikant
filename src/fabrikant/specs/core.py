@@ -49,7 +49,7 @@ from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
-from ..gitauth import origin_url
+from ..gitauth import origin_url, project_remote
 from ..gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from ..hosting import registered_providers
 from ..hosting.select import HOSTING_KEY
@@ -60,7 +60,7 @@ from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module
     STEP_IMAGE_KEY,
 )
 from ..secrets import redact_text
-from ..steps import extra_context
+from ..steps import ci_run, extra_context
 from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 from . import schema, snapshot, sources
@@ -861,27 +861,36 @@ def _validate_step_state(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+def _validate_verify_check(chk: object, where: str, spec: dict) -> list[str]:
+    """Errors of one ``verify`` check: a known type, the common step keys and the nested rules of its type."""
+    t = chk.get("type") if isinstance(chk, dict) else None
+    errs = []
+    if t not in step_registry.known_types():
+        errs.append(_t("specs.needs_type_in_is", cwhere=where, v2=list(step_registry.known_types()), t=t))
+    if not isinstance(chk, dict):
+        return errs
+    # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
+    if extra_context.KEY in chk:
+        errs += extra_context.validate(chk[extra_context.KEY], where, t)
+    errs += _validate_step_common(chk, where)
+    if t == "pr_review":  # nested pr_review needs repo or project github too
+        errs += _validate_step_pr_review(chk, where, spec)
+    elif t == "verify":  # nested verify: validate its checks recursively
+        errs += _validate_step_verify(chk, where, spec)
+    elif t == ci_run.STEP_TYPE:  # a check has no approval gate of its own
+        errs.append(_t("steps.ci_run.not_in_verify", where=where))
+    elif t == "git":  # nested git: same rules as a top-level git step (detach)
+        errs += _validate_step_git(chk, where, spec)
+    return errs
+
+
 def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
     checks = st.get("checks")
     if not isinstance(checks, list):
         return [_t("specs.verify_needs_checks_as_a", where=where)]
     errs = []
     for j, chk in enumerate(checks):
-        cwhere = f"{where}: verify-Check {j}"
-        t = chk.get("type") if isinstance(chk, dict) else None
-        if t not in step_registry.known_types():
-            errs.append(_t("specs.needs_type_in_is", cwhere=cwhere, v2=list(step_registry.known_types()), t=t))
-        # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
-        if isinstance(chk, dict) and extra_context.KEY in chk:
-            errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
-        if isinstance(chk, dict):
-            errs += _validate_step_common(chk, cwhere)
-            if t == "pr_review":  # nested pr_review needs repo or project github too
-                errs += _validate_step_pr_review(chk, cwhere, spec)
-            elif t == "verify":  # nested verify: validate its checks recursively
-                errs += _validate_step_verify(chk, cwhere, spec)
-            elif t == "git":  # nested git: same rules as a top-level git step (detach)
-                errs += _validate_step_git(chk, cwhere, spec)
+        errs += _validate_verify_check(chk, f"{where}: verify-Check {j}", spec)
     return errs
 
 
@@ -923,7 +932,7 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
 
 
 # Step types whose `repo` defaults to the project-level `github:`.
-REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"})
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation", "ci_run"})
 
 
 def with_default_repo(spec: dict, step: dict) -> dict:
@@ -940,6 +949,10 @@ def with_default_repo(spec: dict, step: dict) -> dict:
 
 def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
+
+
+def _validate_step_ci_run(st: dict, where: str, spec: dict) -> list[str]:
+    return ci_run.validate_step(st, spec, where) + _validate_int_field(st, "timeout", where, 1)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
@@ -991,6 +1004,7 @@ _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "pr_review": _validate_step_pr_review,
     "pr_merge": _validate_step_pr_merge,
     alerts.STEP_TYPE: _validate_step_alert_route,
+    ci_run.STEP_TYPE: _validate_step_ci_run,
 }
 
 
@@ -1019,9 +1033,7 @@ def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
     code host whose capability a `decide` rule needs, when `hosting:` does not name it."""
     if spec.get(pushpolicy.PROTECTED_PATHS_KEY) is None and spec.get(pushpolicy.PUSH_IDENTITY_KEY) is None:
         return []
-    root = spec.get("root")
-    remote = origin_url(Path(root)) if check_root and isinstance(root, str) and Path(root).is_dir() else ""
-    return pushpolicy.validate(spec, remote=remote or None)
+    return pushpolicy.validate(spec, remote=project_remote(spec) if check_root else None)
 
 
 def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:
@@ -1073,6 +1085,7 @@ def _validate_spec_metadata(spec: dict, *, check_root: bool) -> list[str]:
     if extra_context.KEY in spec:
         errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
+    errs += ci_run.validate_identity(spec)
     errs += branchprotection.validate(spec)
     errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
     mp = spec.get("max_parallel")
