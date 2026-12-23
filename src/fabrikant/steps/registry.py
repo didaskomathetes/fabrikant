@@ -162,9 +162,10 @@ def load_entry_points(*, force: bool = False) -> None:
 # ---------------------------------------------------------------- approval intents
 # One builder per built-in step type, next to the registry that owns the types:
 # a new built-in type cannot be added to config.STEP_TYPES without its intent
-# (tests assert BUILTIN_INTENTS covers STEP_TYPES). Builders are pure and
-# deterministic (no host/LLM calls); run_ctx resolves {variables} first for the
-# fields that decide the wording (PR numbers), intent_for resolves the rest.
+# (tests assert BUILTIN_INTENTS covers STEP_TYPES). Builders are deterministic
+# (no host/LLM calls; the issue preview only reads and validates the local file);
+# run_ctx resolves {variables} first for the fields that decide the wording (PR
+# numbers), intent_for resolves the rest.
 
 
 def _intent_list(value: object) -> list[object]:
@@ -274,20 +275,52 @@ def _pr_merge_intent(step: dict, run_ctx: dict[str, object] | None = None) -> st
     return t("intent.pr_merge", base=base, method=method, repo=repo)
 
 
+class _ResolvedIntent(str):
+    """Intent text already finalized: remaining ``{...}`` is literal, not a run variable."""
+
+
 def _issue_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
-    """Issue step: number + label diff, so the approver sees what changes."""
+    """Issue step: number + label diff, so the approver sees what changes.
+
+    A ``create_from_file`` step also previews the validated file entries (titles
+    and dependencies) at gate time. Reading and parsing is local only — nothing
+    is created or changed on the host. An invalid file shows as invalid instead.
+    """
+    ctx = run_ctx or {}
     if step.get("number"):
-        head = t("intent.issue_number", number=step["number"])
+        head = t("intent.issue_number", number=_substitute(str(step["number"]), ctx))
     else:
-        head = t("intent.issue_repo", repo=step.get("repo", ""))
-    action = step.get("action", "")
+        head = t("intent.issue_repo", repo=_substitute(str(step.get("repo", "")), ctx))
+    action = _substitute(str(step.get("action", "")), ctx)
     if action == "create_from_file":
-        return t("intent.issue_from_file", head=head, file=step.get("file", ""))
+        file = _substitute(str(step.get("file", "")), ctx)
+        base = t("intent.issue_from_file", head=head, file=file)
+        from .issue import _parse_issue_file, _read_issue_file  # local: avoid an import cycle
+
+        try:
+            entries = _parse_issue_file(_read_issue_file(step, ctx))
+        except ValueError as e:
+            return _ResolvedIntent(t("intent.issue_from_file_invalid", head=head, file=file, error=str(e)))
+        lines = [base, t("intent.issue_file_entries", count=len(entries))]
+        for entry in entries:
+            deps = [
+                t("intent.issue_file_dep_entry", index=dep.index) if dep.index is not None else f"#{dep.issue_number}"
+                for dep in entry.depends_on
+            ]
+            if deps:
+                lines.append(
+                    t("intent.issue_file_entry_deps", index=entry.index, title=entry.title, deps=", ".join(deps))
+                )
+            else:
+                lines.append(t("intent.issue_file_entry", index=entry.index, title=entry.title))
+        return _ResolvedIntent("\n".join(lines))
     if action != "label":
-        return t("intent.issue_action", head=head, action=action)
-    diff = [f"+{lbl}" for lbl in _intent_list(step.get("labels"))]
-    diff += [f"−{lbl}" for lbl in _intent_list(step.get("remove_labels"))]
-    return t("intent.issue_labels", head=head, diff=" ".join(diff) or t("intent.issue_labels_unchanged"))
+        return _ResolvedIntent(t("intent.issue_action", head=head, action=action))
+    diff = [f"+{_substitute(str(lbl), ctx)}" for lbl in _intent_list(step.get("labels"))]
+    diff += [f"−{_substitute(str(lbl), ctx)}" for lbl in _intent_list(step.get("remove_labels"))]
+    return _ResolvedIntent(
+        t("intent.issue_labels", head=head, diff=" ".join(diff) or t("intent.issue_labels_unchanged"))
+    )
 
 
 def _human_gate_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
@@ -365,6 +398,6 @@ def intent_for(step: dict, run_ctx: dict[str, object] | None = None) -> str:
         plugin = get_step(str(step.get("type")))
         builder = plugin.intent if plugin is not None and plugin.intent is not None else default_intent
     intent = builder(step, run_ctx)
-    if run_ctx:
+    if run_ctx and not isinstance(intent, _ResolvedIntent):
         intent = _substitute(intent, run_ctx)
-    return intent
+    return str(intent)

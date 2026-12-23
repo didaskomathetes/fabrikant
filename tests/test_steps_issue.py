@@ -999,6 +999,67 @@ def test_create_from_file_intent_names_file():
     assert "slices.json" in out and "#10" in out
 
 
+def test_create_from_file_intent_previews_entries(monkeypatch, api, tmp_path):
+    """The gate text lists validated titles and dependencies, read locally only."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.steps.registry import _issue_intent
+
+    _write(
+        tmp_path,
+        [
+            {"title": "first"},
+            {"title": "second {issue_number}", "depends_on": [0, "#50"]},
+        ],
+        name="slices.json",
+    )
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "slices.json"}
+    out = _issue_intent(step, {"issue_number": "42", "workdir": str(tmp_path)})
+    assert "slices.json" in out and "#10" in out
+    assert "first" in out
+    assert "second {issue_number}" in out  # untrusted title is not run-var substituted
+    assert "entry 0" in out and "#50" in out
+    assert api.calls == []
+
+
+def test_create_from_file_intent_shows_invalid_file(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.steps.registry import _issue_intent
+
+    step = {"type": "issue", "action": "create_from_file", "repo": "o/r", "number": "10", "file": "issues.json"}
+    ctx: dict[str, object] = {"issue_number": "10", "workdir": str(tmp_path)}
+    out = _issue_intent(step, ctx)
+    assert "invalid" in out and "issues.json" in out and "Entries" not in out
+
+    _write(tmp_path, [{"title": "ok"}, {"title": "#bad"}])
+    out = _issue_intent(step, ctx)
+    assert "invalid" in out and "Entries" not in out and "ok" not in out
+    assert api.calls == []
+
+
+def test_create_from_file_approval_context_previews_without_host_state(monkeypatch, api, tmp_path):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.engine import _approval_context
+
+    _write(tmp_path, [{"title": "first"}, {"title": "second", "depends_on": [0]}])
+    step = {
+        "type": "issue",
+        "action": "create_from_file",
+        "repo": "o/r",
+        "number": "10",
+        "file": "issues.json",
+        "approval": True,
+    }
+    req = _approval_context(
+        {"github": "o/r"},
+        "on_issue:#10",
+        reason="gate",
+        step=step,
+        run_ctx={"issue_number": "10", "workdir": str(tmp_path)},
+    )
+    assert "first" in req.what and "second" in req.what and "entry 0" in req.what
+    assert api.calls == []
+
+
 def test_create_from_file_dependency_without_id_fails_after_create(file_api, tmp_path):
     file_api.add_issue(10)
     file_api.add_issue(50)

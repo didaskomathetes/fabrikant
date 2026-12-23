@@ -239,6 +239,9 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 Forward, self and duplicate dependencies are invalid, as is a `#N` that does not exist, is closed or is a PR.
 The whole file is validated before anything is created; limits are 1,000,000 bytes, 100 entries, 256 title
 characters and 65,536 body characters. Invalid files fail the step with `outcome` and create nothing.
+With `approval` on the step, the gate text previews the file path and its validated entry titles and
+dependencies (or that the file is invalid) by reading the file at gate time, creating or changing nothing;
+the whole file is validated again before the first creation after approval.
 
 Each created body carries a per-entry marker naming the parent and entry index, so a retry creates only
 missing issues and completes missing sub-issue, milestone and `blocked_by` links without duplicates. All
