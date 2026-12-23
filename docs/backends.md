@@ -142,6 +142,34 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   silent tool you expect (or `0` to disable) rather than below it, or the retry would repeat the same
   silent step from scratch.
 
+### Amazon Bedrock
+
+`claude_code` can run on Amazon Bedrock through Claude Code's own Bedrock support; fabrikant has no separate
+Bedrock driver (ADR 0052 lists such drivers as out of scope). Set on the server:
+
+- `CLAUDE_CODE_USE_BEDROCK=1`
+- `AWS_REGION=<region>`
+- `AWS_BEARER_TOKEN_BEDROCK=<key>` (a Secret; on Kubernetes put all three in the chart's `existingSecret`)
+
+The agent env allowlist (ADR 0050) does not pass these variables to the CLI automatically. Add them to
+`FABRIKANT_AGENT_ENV_EXTRA=CLAUDE_CODE_USE_BEDROCK,AWS_REGION,AWS_BEARER_TOKEN_BEDROCK` (on Kubernetes the chart
+forwards the variables named there from `existingSecret` to the run-Job pods). In the sandbox, add
+`bedrock-runtime.<region>.amazonaws.com` to the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST` on Docker,
+`egressProxy.allowlist` on Kubernetes). Claude Code also tries the control-plane host
+`bedrock.<region>.amazonaws.com`; the proxy refuses it and the session still works, so the control plane can stay
+blocked.
+
+Pitfalls:
+
+- **Model names:** specs use Anthropic model names (e.g. `claude-opus-5-5`), but on Bedrock Claude Code needs a
+  Bedrock inference profile ID (e.g. `eu.anthropic.claude-opus-5-5`, `global.anthropic.…`). The same spec therefore
+  cannot run on both without editing `model` / `FABRIKANT_AGENT_MODEL`.
+- **Region prefixes:** `global.` profiles may route requests outside the region group; `eu.`/`us.` profiles keep
+  them inside it — relevant when data residency matters.
+- **Short-term keys:** short-term Bedrock API keys live at most 12 h (or until the session they were created from
+  ends). The server reads the environment only at start, so renewing the key requires a restart, which ends running
+  runs. Long-term keys or workload identity (issue #439) avoid that (see also #184).
+
 ## codex (OpenAI Codex CLI)
 
 One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
