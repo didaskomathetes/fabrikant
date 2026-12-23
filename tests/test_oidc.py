@@ -34,15 +34,21 @@ def _b64(n: int) -> str:
     return base64.urlsafe_b64encode(n.to_bytes((n.bit_length() + 7) // 8, "big")).rstrip(b"=").decode()
 
 
+_ABSENT = object()
+
+
 class FakeIdP:
     """Minimal IdP: discovery, JWKS, token endpoint (with PKCE check).
-    Tokens are controllable via ``claims``/``key``."""
+    Tokens are controllable via ``claims``/``key``; endpoint hosts and client auth methods are configurable."""
 
     def __init__(self):
         self.claims: dict = {}  # overrides/additions to the ID token claims; value None → remove the claim
         self.key = _KEY
         self.drop_id_token = False
         self.codes: dict[str, dict] = {}  # code → {challenge, nonce}
+        self.auth_methods: object = _ABSENT  # discovery token_endpoint_auth_methods_supported; _ABSENT → omit
+        self.endpoints: dict[str, str] = {}  # overrides for discovery endpoints
+        self.token_requests: list[dict] = []  # recorded token requests (form + headers)
         idp = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -68,21 +74,26 @@ class FakeIdP:
                     self._send({}, 404)
 
             def do_POST(self):
-                form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
-                self._send(*idp.token(form))
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+                form = dict(urllib.parse.parse_qsl(body))
+                self._send(*idp.token(form, dict(self.headers)))
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.issuer = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.issuer_override: str | None = None
         threading.Thread(target=self.server.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
 
-    def discovery_doc(self):
-        return {
+    def discovery_doc(self) -> dict[str, object]:
+        doc: dict[str, object] = {
             "issuer": self.issuer_override or self.issuer,
             "authorization_endpoint": f"{self.issuer}/authorize",
             "token_endpoint": f"{self.issuer}/token",
             "jwks_uri": f"{self.issuer}/jwks",
         }
+        doc.update(self.endpoints)
+        if self.auth_methods is not _ABSENT:
+            doc["token_endpoint_auth_methods_supported"] = self.auth_methods
+        return doc
 
     def authorize(self, url: str) -> tuple[str, str]:
         """Simulates the browser visit to the authorize URL; returns ``(code, state)``."""
@@ -92,9 +103,25 @@ class FakeIdP:
         self.codes[code] = {"challenge": q["code_challenge"], "nonce": q["nonce"]}
         return code, q["state"]
 
-    def token(self, form):
+    def _authorized(self, form, headers) -> bool:
+        methods = ["client_secret_post"] if not isinstance(self.auth_methods, list) else self.auth_methods
+        if (
+            "client_secret_post" in methods
+            and form.get("client_id") == CLIENT_ID
+            and form.get("client_secret") == "s3cret"
+        ):
+            return True
+        if "client_secret_basic" in methods:
+            expected = "Basic " + base64.b64encode(f"{CLIENT_ID}:s3cret".encode()).decode()
+            if headers.get("Authorization") == expected and "client_secret" not in form:
+                return True
+        return False
+
+    def token(self, form, headers=None):
+        headers = headers or {}
+        self.token_requests.append({"form": form, "headers": headers})
         entry = self.codes.get(form.get("code", ""))
-        if not entry or form.get("client_secret") != "s3cret" or form.get("client_id") != CLIENT_ID:
+        if not entry or not self._authorized(form, headers):
             return {"error": "invalid_grant"}, 400
         digest = hashlib.sha256(form["code_verifier"].encode()).digest()
         if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != entry["challenge"]:
@@ -130,6 +157,7 @@ def idp(monkeypatch):
     monkeypatch.setenv("FABRIKANT_OIDC_REDIRECT_URI", CALLBACK)
     monkeypatch.setenv("FABRIKANT_OIDC_ROLE_MAP", ROLE_MAP)
     monkeypatch.delenv("FABRIKANT_OIDC_GROUPS_CLAIM", raising=False)
+    monkeypatch.delenv("FABRIKANT_OIDC_USERNAME_CLAIM", raising=False)
     monkeypatch.delenv("FABRIKANT_OIDC_SCOPES", raising=False)
     oidc.reset_caches()
     auth._sessions.clear()
@@ -251,6 +279,67 @@ def test_username_falls_back_to_email_then_sub(idp):
     assert _login(idp)[0] == "a@x.org"
     idp.claims = {"preferred_username": None}
     assert _login(idp)[0] == "u-1"
+
+
+def test_username_claim_wins_when_set(idp, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_OIDC_USERNAME_CLAIM", "cognito:username")
+    idp.claims = {"cognito:username": "cog-user"}
+    assert _login(idp)[0] == "cog-user"
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_username_claim_absent_or_empty_falls_back(idp, monkeypatch, value):
+    monkeypatch.setenv("FABRIKANT_OIDC_USERNAME_CLAIM", "cognito:username")
+    idp.claims = {"preferred_username": None, "email": "a@x.org", "cognito:username": value}
+    assert _login(idp)[0] == "a@x.org"
+
+
+def test_username_claim_unset_ignores_other_claims(idp):
+    idp.claims = {"cognito:username": "cog-user", "preferred_username": "anna"}
+    assert _login(idp)[0] == "anna"
+
+
+def test_token_auth_prefers_post_when_both_supported(idp):
+    idp.auth_methods = ["client_secret_basic", "client_secret_post"]
+    assert _login(idp) == ("anna", "operator")
+    request = idp.token_requests[-1]
+    assert request["form"]["client_secret"] == "s3cret" and request["form"]["client_id"] == CLIENT_ID
+    assert "Authorization" not in request["headers"]
+
+
+def test_token_auth_uses_basic_when_only_basic_supported(idp):
+    idp.auth_methods = ["client_secret_basic"]
+    assert _login(idp) == ("anna", "operator")
+    request = idp.token_requests[-1]
+    expected = "Basic " + base64.b64encode(f"{CLIENT_ID}:s3cret".encode()).decode()
+    assert request["headers"]["Authorization"] == expected
+    assert "client_secret" not in request["form"] and "client_id" not in request["form"]
+
+
+def test_token_auth_no_supported_method_fails(idp):
+    idp.auth_methods = ["private_key_jwt"]
+    with pytest.raises(oidc.OidcError, match="client_secret_post.*client_secret_basic"):
+        _login(idp)
+    assert idp.token_requests == []
+
+
+@pytest.mark.parametrize("auth_methods", [_ABSENT, None, "client_secret_basic", {"a": 1}])
+def test_token_auth_missing_or_invalid_field_defaults_to_post(idp, auth_methods):
+    if auth_methods is not None:
+        idp.auth_methods = auth_methods
+    assert _login(idp) == ("anna", "operator")
+    request = idp.token_requests[-1]
+    assert request["form"]["client_secret"] == "s3cret"
+    assert "Authorization" not in request["headers"]
+
+
+def test_split_host_endpoints_come_from_discovery(idp):
+    idp.endpoints = {"authorization_endpoint": "http://localhost:9/oauth2/authorize"}
+    cfg = oidc.OidcConfig.from_env()
+    start = oidc.begin_login(cfg)
+    assert start.url.startswith("http://localhost:9/oauth2/authorize?")
+    code, state = idp.authorize(start.url)
+    assert oidc.complete_login(cfg, code, state, state) == ("anna", "operator")
 
 
 def test_expired_token_rejected(idp):
@@ -425,6 +514,35 @@ def test_http_flow_creates_session_with_role(oidc_url, idp):
     # the role also applies to protected routes; without a cookie 401
     assert _req(oidc_url + "/api/projects", headers={"Cookie": cookie})[0] == 200
     assert _req(oidc_url + "/api/projects")[0] == 401
+
+
+def test_http_flow_cognito_shape(oidc_url, idp, monkeypatch):
+    """Cognito-shaped discovery + ID token, basic-only client; session shows name and mapped role."""
+    monkeypatch.setenv("FABRIKANT_OIDC_GROUPS_CLAIM", "cognito:groups")
+    monkeypatch.setenv("FABRIKANT_OIDC_USERNAME_CLAIM", "cognito:username")
+    idp.auth_methods = ["client_secret_basic"]
+    idp.endpoints = {"authorization_endpoint": "https://eu-central-1.auth.example/oauth2/authorize"}
+    status, _, headers = _callback(
+        oidc_url,
+        idp,
+        preferred_username=None,
+        groups=None,
+        **{"cognito:username": "cog-anna", "cognito:groups": ["fab-admins"]},
+    )
+    assert status == 302
+    cookie = _session_cookie(headers)
+    session = json.loads(_req(oidc_url + "/api/session", headers={"Cookie": cookie})[1])
+    assert (session["mode"], session["user"], session["role"]) == ("oidc", "cog-anna", "admin")
+    request = idp.token_requests[-1]
+    assert request["headers"]["Authorization"].startswith("Basic ")
+    assert "client_secret" not in request["form"]
+
+
+def test_http_flow_rejects_unsupported_token_auth_method(oidc_url, idp):
+    idp.auth_methods = ["private_key_jwt"]
+    status, body, headers = _callback(oidc_url, idp)
+    assert status == 401 and "client_secret_basic" in json.loads(body)["error"]
+    assert "Set-Cookie" not in headers
 
 
 def test_http_viewer_cannot_write(oidc_url, idp):

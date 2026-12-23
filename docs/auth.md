@@ -45,6 +45,7 @@ redirect to the IdP again afterwards.
 | `FABRIKANT_OIDC_REDIRECT_URI` | must be registered at the IdP |
 | `FABRIKANT_OIDC_ROLE_MAP` | `group=role,...` (roles `viewer`/`operator`/`admin`; the highest wins) |
 | `FABRIKANT_OIDC_GROUPS_CLAIM` | Groups claim (default `groups`) |
+| `FABRIKANT_OIDC_USERNAME_CLAIM` | ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub` |
 | `FABRIKANT_OIDC_SCOPES` | Default `openid profile email` |
 
 Anyone not in a mapped group is rejected (403). Examples:
@@ -55,13 +56,67 @@ export FABRIKANT_OIDC_ISSUER=https://kc.example.com/realms/acme
 export FABRIKANT_OIDC_CLIENT_ID=fabrikant FABRIKANT_OIDC_CLIENT_SECRET=...
 export FABRIKANT_OIDC_ROLE_MAP="fabrikant-admins=admin,fabrikant-ops=operator"
 
-# AWS Cognito (issuer = user pool: https://cognito-idp.<region>.amazonaws.com/<pool-id>)
-export FABRIKANT_OIDC_ISSUER=https://cognito-idp.eu-central-1.amazonaws.com/eu-central-bla123f
-export FABRIKANT_OIDC_GROUPS_CLAIM=cognito:groups
-export FABRIKANT_OIDC_ROLE_MAP="fabrikant-admins=admin,fabrikant-ops=operator"
-
 # Entra ID (enable the groups claim in the app registration; groups arrive as object IDs)
 export FABRIKANT_OIDC_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0
 export FABRIKANT_OIDC_GROUPS_CLAIM=groups
 export FABRIKANT_OIDC_ROLE_MAP="11111111-aaaa-...=admin,22222222-bbbb-...=operator"
 ```
+
+The token request uses `client_secret_post` when the discovery document lists it, otherwise
+`client_secret_basic` (`Authorization` header). Without `token_endpoint_auth_methods_supported`
+it keeps `client_secret_post`; a list with neither method fails the login. Authorization,
+token and JWKS endpoints are always taken from the discovery document, so a hosted login domain
+may live on another host/path than the issuer.
+
+### AWS Cognito example
+
+1. Create a user pool in `eu-central-1` (issuer
+   `https://cognito-idp.eu-central-1.amazonaws.com/<pool-id>`), and create groups, e.g.
+   `fabrikant-admins` and `fabrikant-ops`, with users as members.
+2. General settings → App clients: create a confidential app client with a generated client secret
+   and configure the OAuth flow in the app client (hosted UI / managed login domain). Enable the
+   `openid` scope and set the callback URL to
+   `https://fabrikant.example.com/api/oidc/callback`.
+3. Sign-in: Cognito puts the user name in `cognito:username` (often no `preferred_username`)
+   and the groups in `cognito:groups`. Set both claims explicitly.
+
+```bash
+export FABRIKANT_AUTH=oidc
+export FABRIKANT_OIDC_ISSUER=https://cognito-idp.eu-central-1.amazonaws.com/eu-central-bla123f
+export FABRIKANT_OIDC_CLIENT_ID=<app-client-id>
+export FABRIKANT_OIDC_CLIENT_SECRET=<app-client-secret>
+export FABRIKANT_OIDC_REDIRECT_URI=https://fabrikant.example.com/api/oidc/callback
+export FABRIKANT_OIDC_SCOPES=openid
+export FABRIKANT_OIDC_GROUPS_CLAIM=cognito:groups
+export FABRIKANT_OIDC_USERNAME_CLAIM=cognito:username
+export FABRIKANT_OIDC_ROLE_MAP="fabrikant-admins=admin,fabrikant-ops=operator"
+```
+
+The user pool issuer serves discovery; all other endpoints come from the issuer's discovery
+document, which may name another host: for Cognito the managed login domain is the
+`authorization_endpoint`, and the token endpoint lives there too. No separate hosted-login
+setting is needed.
+
+Helm chart values (the client secret comes from a pre-created Secret, never from the values
+file):
+
+```yaml helm-values
+auth:
+  mode: oidc
+existingSecret: fabrikant-oidc  # contains FABRIKANT_OIDC_CLIENT_SECRET
+env:
+  FABRIKANT_OIDC_ISSUER: https://cognito-idp.eu-central-1.amazonaws.com/eu-central-bla123f
+  FABRIKANT_OIDC_CLIENT_ID: <app-client-id>
+  FABRIKANT_OIDC_REDIRECT_URI: https://fabrikant.example.com/api/oidc/callback
+  FABRIKANT_OIDC_SCOPES: openid
+  FABRIKANT_OIDC_GROUPS_CLAIM: cognito:groups
+  FABRIKANT_OIDC_USERNAME_CLAIM: cognito:username
+  FABRIKANT_OIDC_ROLE_MAP: fabrikant-admins=admin,fabrikant-ops=operator
+```
+
+```bash
+kubectl -n fabrikant create secret generic fabrikant-oidc \
+  --from-literal=FABRIKANT_OIDC_CLIENT_SECRET=<app-client-secret>
+```
+
+The chart needs an image with the `fabrikant[oidc]` extra.
