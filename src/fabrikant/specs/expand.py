@@ -50,6 +50,7 @@ RESERVED_VARS = frozenset(
         "pr_approved_head_sha",  # steps.pr_merge.APPROVED_HEAD_CTX
         "pr_approved_head_number",  # steps.pr_merge.APPROVED_HEAD_NUMBER_CTX
         "pr_update_branch_edges",  # steps.pr_merge.UPDATE_BRANCH_EDGES_CTX
+        "pr_breaking_mismatch_checked",  # steps.pr_merge.BREAKING_MISMATCH_CHECKED_CTX
         "pr_review_pending_fix",  # steps.pr_review.PENDING_FIX_CTX
         "pr_updated_at",
         "branch",

@@ -27,6 +27,7 @@ from ..failures import classify_http, is_auth_rejection
 from ..runmodel import FailureKind
 from .base import (
     Comment,
+    Commit,
     CompareResult,
     EnqueueRejected,
     FileChange,
@@ -159,6 +160,20 @@ def _pr_from(raw: dict) -> PullRequest:
         from_fork=_is_from_fork(head, base),
         updated_at=str(raw.get("updated_at") or ""),
         author=str((raw.get("user") or {}).get("login", "")),
+    )
+
+
+def _commit_from(raw: dict) -> Commit:
+    """Normalize one GitHub pull-request commit payload."""
+    commit = raw.get("commit") or {}
+    committer = commit.get("committer") or {}
+    parents = [str(p["sha"]) for p in raw.get("parents") or [] if isinstance(p, dict) and p.get("sha")]
+    return Commit(
+        sha=str(raw.get("sha", "")),
+        message=str(commit.get("message") or ""),
+        parents=parents,
+        committed_at=str(committer.get("date") or ""),
+        raw=raw,
     )
 
 
@@ -624,11 +639,29 @@ class GitHubProvider(Provider, SignedPush):
         items = self._api("GET", f"/repos/{ref}/pulls?{qs}")
         return _parse_list(items, _pr_from)
 
-    def merge_pr(self, ref, number, *, method="squash", sha=None):
+    def merge_pr(self, ref, number, *, method="squash", sha=None, commit_title=None, commit_message=None):
         payload: dict[str, Any] = {"merge_method": method}
         if sha:
             payload["sha"] = sha
+        if commit_title:
+            payload["commit_title"] = commit_title
+        if commit_message:
+            payload["commit_message"] = commit_message
         return _pr_from(self._api("PUT", f"/repos/{ref}/pulls/{number}/merge", payload))
+
+    def pr_commits(self, ref, number):
+        """All commits of a pull request, oldest first, with their full messages."""
+        commits: list[Commit] = []
+        page = 1
+        while True:
+            items = self._api("GET", f"/repos/{ref}/pulls/{number}/commits?per_page=100&page={page}")
+            if not isinstance(items, list) or not items:
+                break
+            commits.extend(_commit_from(item) for item in items if isinstance(item, dict))
+            if len(items) < 100:
+                break
+            page += 1
+        return commits
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         payload = {"expected_head_sha": expected_head_sha} if expected_head_sha else {}

@@ -153,7 +153,7 @@ def test_no_queue_auto_reads_the_pr_once_then_merges_directly(monkeypatch):
     host = QueueHost()
     res = _run(host, monkeypatch)
     assert res["ok"] is True and "verdict" not in res
-    assert host.calls == ["get_pr", "merge_pr"]  # one read (already merged?), no queue detection
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]  # pre-merge read, re-read just before merge
 
 
 def test_auto_confirms_a_pr_the_queue_merged_without_the_merge_api(monkeypatch):
@@ -188,7 +188,7 @@ def test_no_queue_never_merges_directly(monkeypatch):
     assert _run(host, monkeypatch, {"queue": "never"})["ok"] is True
     # `queue: never` skips the queue check and its read, but the engine still reads the PR once to
     # wait for the head's required checks before merging (this host cannot report any: no wait).
-    assert host.calls == ["get_pr", "merge_pr"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]
 
 
 def test_queue_on_another_branch_keeps_direct_merge(monkeypatch):
@@ -200,7 +200,7 @@ def test_queue_on_another_branch_keeps_direct_merge(monkeypatch):
     host.calls.clear()
     res = _run(host, monkeypatch)
     assert res["ok"] is True and "verdict" not in res
-    assert host.calls == ["get_pr", "merge_pr"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]
 
 
 # ---------------------------------------------------------------- enqueue
@@ -212,7 +212,7 @@ def test_auto_enqueues_after_queue_refusal_with_head_oid(monkeypatch):
     assert res["ok"] is True and res["verdict"] == "queued"
     assert "#7" in res["summary"] and "2" in res["summary"]
     # the PR read before the merge is reused: no second get_pr after the refusal
-    assert host.calls == ["get_pr", "merge_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
 
 
 def test_auto_refusal_after_checks_wait_enqueues_the_polled_head(monkeypatch):
@@ -253,7 +253,7 @@ def test_auto_refusal_after_checks_wait_enqueues_the_polled_head(monkeypatch):
     res = _run(host, monkeypatch)
     assert res["ok"] is True and res["verdict"] == "queued"
     assert f"enqueue_pr:{MOVED}" in host.calls  # the polled head, not the pre-wait HEAD
-    assert host.calls.count("get_pr") == 2  # queue-auto read + one wait poll; the refusal reuses that read
+    assert host.calls.count("get_pr") == 3  # queue-auto read, wait poll, and the pre-merge re-read
 
 
 def test_auto_second_run_skips_the_merge_api_and_is_idempotent(monkeypatch):
@@ -302,7 +302,7 @@ def test_push_after_the_reused_read_is_rejected_not_queued(monkeypatch):
     host.move_head_on_get = True
     res = _run(host, monkeypatch)
     assert res["ok"] is False and res["failure_kind"] == "outcome" and "Head sha" in res["summary"]
-    assert host.calls.count("get_pr") == 1 and host.entry is None
+    assert host.calls.count("get_pr") == 2 and host.entry is None
 
 
 def test_already_merged_by_the_queue_is_confirmed(monkeypatch):
@@ -346,7 +346,7 @@ def test_auto_with_update_branch_and_no_queue_updates_then_merges(monkeypatch):
     monkeypatch.setattr(pr_merge, "_update_branch_if_behind", lambda *a: host.calls.append("update_branch") or "")
     res = _run(host, monkeypatch, {"update_branch": True})
     assert res["ok"] is True and "verdict" not in res and host.merged
-    assert host.calls == ["get_pr", "merge_queue", "update_branch", "merge_pr"]
+    assert host.calls == ["get_pr", "merge_queue", "update_branch", "get_pr", "merge_pr"]
 
 
 def test_auto_with_update_branch_on_a_host_without_queues_merges_directly(monkeypatch):
@@ -511,7 +511,7 @@ def test_other_405_stays_the_old_refusal(monkeypatch):
     host.merge_pr = refuse  # type: ignore[method-assign]
     res = _run(host, monkeypatch)
     assert res["ok"] is False and res["failure_kind"] == "outcome" and "HTTP 405" in res["summary"]
-    assert host.calls == ["get_pr", "merge_pr"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]
 
 
 # ---------------------------------------------------------------- GitLab: no merge trains
