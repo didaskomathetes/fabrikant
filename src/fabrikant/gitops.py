@@ -558,6 +558,7 @@ def ensure_worktree(spec: dict, run_id: str) -> Path:
     base = wt / sub if sub else wt
     if not base.is_dir():
         raise SetupError(t("gitops.subpath_does_not_exist_in", sub=sub, wt=wt))
+    exclude_harness_dirs_locally(wt)
     return base
 
 
@@ -994,8 +995,11 @@ def _git_out(workdir: Path, *args: str) -> str | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
-def exclude_dir_locally(workdir: Path, dirname: str) -> None:
-    """Locally git-ignore the workdir's `<dirname>/` (`info/exclude`; no-op outside git).
+HARNESS_EXCLUDES = (config.HARNESS_DIR, config.HARNESS_PRIVATE_DIR)
+
+
+def exclude_dirs_locally(workdir: Path, dirnames: tuple[str, ...]) -> None:
+    """Locally git-ignore `<dirname>/` entries at ``workdir`` (`info/exclude`; no-op outside git).
 
     Anchored to the workdir path in the repo (`/<prefix><dirname>/`) so same-named
     project directories (e.g. Terraform `state/`) are not silently ignored."""
@@ -1006,13 +1010,29 @@ def exclude_dir_locally(workdir: Path, dirname: str) -> None:
     if exclude is None or prefix is None:
         return
     path = Path(exclude) if Path(exclude).is_absolute() else workdir / exclude
-    pattern = f"/{prefix}{dirname}/"
     lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-    if pattern in lines:
+    existing = set(lines)
+    missing = [f"/{prefix}{name}/" for name in dirnames if f"/{prefix}{name}/" not in existing]
+    if not missing:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(("\n" if lines and lines[-1] else "") + pattern + "\n")
+        fh.write(("\n" if lines and lines[-1] else "") + "".join(f"{pattern}\n" for pattern in missing))
+
+
+def exclude_dir_locally(workdir: Path, dirname: str) -> None:
+    """Locally git-ignore the workdir's `<dirname>/` (`info/exclude`; no-op outside git)."""
+    exclude_dirs_locally(workdir, (dirname,))
+
+
+def exclude_harness_dirs_locally(workdir: Path) -> None:
+    """Locally git-ignore `.fabrikant-session/` and `.fabrikant-harness/`, anchored at the repository root.
+
+    Accepts a repository sub-path (e.g. a run worktree's `repo.subpath`); the harness directories
+    always live at the worktree/repository root. No-op outside git."""
+    root = repo_toplevel(workdir)
+    if root is not None:
+        exclude_dirs_locally(root, HARNESS_EXCLUDES)
 
 
 GH_WRAPPER_DIR = config.STATE_DIR / "gh-wrapper"
