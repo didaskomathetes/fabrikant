@@ -4,14 +4,15 @@ nested-hotfix callers skip the claim."""
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 from helpers import approve_gate
 
-from fabrikant import engine, engine_worker, runs
+from fabrikant import RunRefusedError, engine, engine_worker, runs
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import service
-from fabrikant.engine import RunRefusedError, run_loop
+from fabrikant.engine import run_loop
 from fabrikant.failures import SetupError
 
 PROJECT = "claimloop"
@@ -237,6 +238,73 @@ def test_nested_under_refuses_a_parent_run_that_has_finished(runs_dir, projects_
     assert [r["id"] for r in runs.list_runs(PROJECT)] == [parent["id"]]
 
 
+def test_nested_alert_route_parent_on_main_thread_runs_hotfix_on_worker_thread(
+    runs_dir, projects_dir, tmp_path, monkeypatch
+):
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        {
+            "triage": {"steps": [{"name": "route", "type": "alert_route", "routes": {"bug": "hotfix"}}]},
+            "hotfix": {"steps": [{"name": "s", "type": "shell", "cmd": "true"}]},
+        },
+    )
+    threads: list[str] = []
+
+    def hotfix_shell(ctx, step, emit):
+        threads.append(threading.current_thread().name)
+        return {"ok": True, "summary": "ok"}
+
+    monkeypatch.setattr(engine, "_step_shell", hotfix_shell)
+    # Execute the parent on this (main) thread like the run-job entry point, so the nested
+    # hotfix is dispatched to a worker thread instead of running inline.
+    engine._enter_launcher_runner()
+    try:
+        triage = run_loop(PROJECT, "triage", initial_vars={"category": "bug"})
+    finally:
+        engine._leave_launcher_runner()
+
+    assert triage["status"] == "pass", triage
+    assert len(threads) == 1 and threads[0].startswith("fabrikant-worker-")
+    assert runs.slot_snapshot()["active"] == []
+
+
+def test_resume_from_another_thread_while_run_executes_still_needs_its_own_claim(
+    runs_dir, projects_dir, tmp_path, monkeypatch
+):
+    _write_spec(projects_dir, tmp_path, {"work": _work_loop()})
+    started, finish = threading.Event(), threading.Event()
+
+    def blocking_shell(ctx, step, emit):
+        started.set()
+        assert finish.wait(5)
+        return {"ok": True, "summary": "ok"}
+
+    monkeypatch.setattr(engine, "_step_shell", blocking_shell)
+    parent: list[dict] = []
+    errors: list[BaseException] = []
+
+    def run_parent() -> None:
+        try:
+            parent.append(run_loop(PROJECT, "work", run_id="running-parent", initial_vars={"pr_number": "7"}))
+        except BaseException as e:  # noqa: BLE001 - surfaced by the assertions below
+            errors.append(e)
+
+    thread = threading.Thread(target=run_parent)
+    thread.start()
+    try:
+        assert started.wait(5)
+        with pytest.raises(RunRefusedError):
+            run_loop(PROJECT, "work", resume_id="running-parent", initial_vars={"pr_number": "7"})
+    finally:
+        finish.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive() and not errors
+    assert parent and parent[0]["status"] == "pass"
+    assert runs.slot_snapshot()["active"] == []
+
+
 def test_nested_alert_route_still_runs_at_the_project_limit(runs_dir, projects_dir, tmp_path, monkeypatch):
     root = tmp_path / "root-alert"
     root.mkdir()
@@ -245,6 +313,7 @@ def test_nested_alert_route_still_runs_at_the_project_limit(runs_dir, projects_d
             {
                 "name": PROJECT,
                 "root": str(root),
+                "max_parallel": 1,
                 "loops": {
                     "triage": {
                         "steps": [
@@ -261,9 +330,11 @@ def test_nested_alert_route_still_runs_at_the_project_limit(runs_dir, projects_d
         )
     )
     ran: list[bool] = []
+    assert runs.max_parallel_for(PROJECT) == 1  # no repo: fixed at 1 (ADR 0028), stated explicitly in the spec
 
     def hotfix_shell(ctx, step, emit):
         # The triage run already holds the project's only slot while its hotfix starts nested.
+        assert runs.slot_snapshot()["slots_used"][PROJECT] == 1
         ran.append(runs.claim_run(PROJECT, "other") is None)
         return {"ok": True, "summary": "ok"}
 

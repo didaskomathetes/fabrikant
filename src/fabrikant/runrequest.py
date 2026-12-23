@@ -21,6 +21,7 @@ SCHEMA_VERSION = 1
 #: Environment variable carrying one serialized request to ``fabrikant run-job``.
 RUN_REQUEST_ENV = "FABRIKANT_RUN_REQUEST"
 _REQUIRED = ("version", "project", "loop", "trigger", "run_id", "initial_vars", "attempt")
+_INVALID_FIELD = "runrequest.invalid_field"
 _FIELDS = (
     "project",
     "loop",
@@ -43,6 +44,42 @@ _FIELDS = (
     "nested_under",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
+
+
+def _invalid_field(name: str) -> ValueError:
+    """Validation error naming the invalid ``RunRequest`` field."""
+    return ValueError(t(_INVALID_FIELD, field=name))
+
+
+def _require_non_empty_str(name: str, value: object) -> None:
+    """Refuse a missing, empty or non-string required field."""
+    if not isinstance(value, str) or not value:
+        raise _invalid_field(name)
+
+
+def _require_str(name: str, value: object) -> None:
+    """Refuse a non-string text field."""
+    if not isinstance(value, str):
+        raise _invalid_field(name)
+
+
+def _require_optional_str(name: str, value: object) -> None:
+    """Refuse a non-string optional text field (``None`` is allowed)."""
+    if value is not None and not isinstance(value, str):
+        raise _invalid_field(name)
+
+
+def _require_bool(name: str, value: object) -> None:
+    """Refuse a non-boolean flag."""
+    if not isinstance(value, bool):
+        raise _invalid_field(name)
+
+
+def _require_variables(value: object) -> dict[Any, Any]:
+    """Refuse variables that are not a mapping with string keys."""
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise _invalid_field("initial_vars")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,14 +118,10 @@ class RunRequest:
 
     def __post_init__(self) -> None:
         for name in ("project", "loop", "trigger", "run_id"):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not value:
-                raise ValueError(t("runrequest.invalid_field", field=name))
-        variables = self.initial_vars
-        if not isinstance(variables, dict) or not all(isinstance(key, str) for key in variables):
-            raise ValueError(t("runrequest.invalid_field", field="initial_vars"))
+            _require_non_empty_str(name, getattr(self, name))
+        variables = _require_variables(self.initial_vars)
         if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 0:
-            raise ValueError(t("runrequest.invalid_field", field="attempt"))
+            raise _invalid_field("attempt")
         for name in (
             "retry_of",
             "replay_of",
@@ -100,16 +133,11 @@ class RunRequest:
             "lease_token",
             "nested_under",
         ):
-            if not isinstance(getattr(self, name), str):
-                raise ValueError(t("runrequest.invalid_field", field=name))
+            _require_str(name, getattr(self, name))
         for name in ("actor", "resume_id"):
-            value = getattr(self, name)
-            if value is not None and not isinstance(value, str):
-                raise ValueError(t("runrequest.invalid_field", field=name))
-        if not isinstance(self.record_claimed, bool):
-            raise ValueError(t("runrequest.invalid_field", field="record_claimed"))
-        if not isinstance(self.claim_held, bool):
-            raise ValueError(t("runrequest.invalid_field", field="claim_held"))
+            _require_optional_str(name, getattr(self, name))
+        _require_bool("record_claimed", self.record_claimed)
+        _require_bool("claim_held", self.claim_held)
         if self.resume_id and not self.dispatch_id:
             object.__setattr__(self, "dispatch_id", uuid.uuid4().hex)
         object.__setattr__(self, "initial_vars", dict(variables))

@@ -214,24 +214,45 @@ _launcher_runner_state = threading.local()
 # Runs currently executing on this thread: an in-window wake resumes the same run from
 # inside its call and reuses the claim that call holds.
 _active_runs = threading.local()
+# Runs executing anywhere in this process (run id -> nesting depth): the nested alert_route
+# hotfix is validated on the thread that executes it, which can differ from its parent's
+# thread (e.g. the policy's main thread submits the hotfix to the worker pool). Kept
+# separate from the thread-local marker above: another thread must still take its own
+# claim when it resumes an executing run.
+_executing_runs: dict[str, int] = {}
+_executing_runs_lock = threading.Lock()
 
 
 @contextlib.contextmanager
 def _active_run(run_id: str):
-    """Mark ``run_id`` as executing on this thread for the duration of its call."""
+    """Mark ``run_id`` as executing on this thread and process-wide for the call's duration."""
     ids = getattr(_active_runs, "ids", None)
     if ids is None:
         _active_runs.ids = ids = []
     ids.append(run_id)
+    with _executing_runs_lock:
+        _executing_runs[run_id] = _executing_runs.get(run_id, 0) + 1
     try:
         yield
     finally:
+        with _executing_runs_lock:
+            depth = _executing_runs.get(run_id, 0) - 1
+            if depth > 0:
+                _executing_runs[run_id] = depth
+            else:
+                _executing_runs.pop(run_id, None)
         ids.pop()
 
 
 def _is_active_run(run_id: str | None) -> bool:
     """Is ``run_id`` executing on this thread right now (an in-window resume)?"""
     return bool(run_id) and run_id in getattr(_active_runs, "ids", ())
+
+
+def _is_executing_run(run_id: str) -> bool:
+    """Is ``run_id`` executing anywhere in this process right now (nested hotfix parent)?"""
+    with _executing_runs_lock:
+        return run_id in _executing_runs
 
 
 class RunRefusedError(RuntimeError):
@@ -1783,6 +1804,41 @@ def _check_run_env(spec: dict, loop_name: str) -> None:
         raise SetupError(missing_env_message(missing_env))
 
 
+def _dispatch_run_request(
+    project_name: str,
+    loop_name: str,
+    request: dict[str, Any],
+    *,
+    claim_held: bool,
+    resume_id: str | None,
+    nested_under: str,
+    held_scope: str | None,
+) -> dict:
+    """Dispatch one run through the launcher, self-claiming its slot unless held or nested."""
+    from . import engine_worker
+
+    if nested_under:
+        request["nested_under"] = nested_under
+        return engine_worker.run_request(project_name, loop_name, **request)
+    if claim_held or _is_active_run(resume_id):
+        request["claim_held"] = True
+        return engine_worker.run_request(project_name, loop_name, **request)
+    claim = claim_run(
+        project_name,
+        loop_name,
+        request.get("initial_vars"),
+        exclude_run_id=resume_id if resume_id else None,
+    )
+    if claim is None:
+        raise RunRefusedError(_t("engine.no_free_slot"))
+    try:
+        request["held_scope"] = held_scope if held_scope is not None else claim.scope
+        request["claim_held"] = True
+        return engine_worker.run_request(project_name, loop_name, **request)
+    finally:
+        claim.release()
+
+
 def run_loop(  # nosec B107 # empty default: no lease token, not a password
     project_name: str,
     loop_name: str,
@@ -1829,16 +1885,14 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     call returns; :class:`RunRefusedError` if none is available.
     nested_under: parent run id for the deliberate nested ``alert_route`` hotfix start
     (ADR 0045); marks the run as not taking a slot of its own. Refused unless that
-    parent run is currently executing in this process (:func:`_is_active_run`).
+    parent run is currently executing in this process (:func:`_is_executing_run`).
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
-    if nested_under and not _is_active_run(nested_under):
+    if nested_under and not _is_executing_run(nested_under):
         raise RunRefusedError(_t("engine.nested_under_not_running", parent_id=nested_under))
     if not _take_launcher_runner():
-        from . import engine_worker
-
-        request: dict = {
+        request: dict[str, Any] = {
             "trigger": trigger,
             "note": note,
             "resume_id": resume_id,
@@ -1853,26 +1907,15 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             "lease_token": lease_token,
             "record_claimed": record_claimed,
         }
-        if nested_under:
-            request["nested_under"] = nested_under
-            return engine_worker.run_request(project_name, loop_name, **request)
-        if claim_held or _is_active_run(resume_id):
-            request["claim_held"] = True
-            return engine_worker.run_request(project_name, loop_name, **request)
-        claim = claim_run(
+        return _dispatch_run_request(
             project_name,
             loop_name,
-            initial_vars,
-            exclude_run_id=resume_id if resume_id else None,
+            request,
+            claim_held=claim_held,
+            resume_id=resume_id,
+            nested_under=nested_under,
+            held_scope=held_scope,
         )
-        if claim is None:
-            raise RunRefusedError(_t("engine.no_free_slot"))
-        try:
-            request["held_scope"] = held_scope if held_scope is not None else claim.scope
-            request["claim_held"] = True
-            return engine_worker.run_request(project_name, loop_name, **request)
-        finally:
-            claim.release()
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
     # there. A resume runs the snapshot stored at start, never the meanwhile-changed spec (issue #67);
