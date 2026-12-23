@@ -130,6 +130,8 @@ existing entries and never touching tracked files. Registration of a non-git dir
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
 - `requests` lists, shows and decides decision requests, `spec_change` and `memory_change` included (ADR 0078).
+  A pending merge gate's detail (CLI `requests show` and the inbox) re-reads the PR head and required checks and marks
+  any difference from the stored snapshot (display only: the snapshot, status and waiting run stay unchanged).
 - `memory` lists and shows project memories (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`

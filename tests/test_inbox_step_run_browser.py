@@ -296,3 +296,44 @@ def test_a_merge_gate_page_says_when_no_required_checks_are_reported(page, fabri
     _goto(page, fabrikant_url, request_id)
     text = page.inner_text("#inbox .srchecks")
     assert head in text and page.evaluate("t('inbox.headChecksNone')") in text
+
+
+def test_a_merge_gate_page_marks_a_changed_head_and_checks(page, fabrikant_url, checked_gate, monkeypatch):
+    from fabrikant.decisions import step_run as step_run_mod
+
+    make, head = checked_gate
+    new_head = "b" * 40
+    request_id = make({"head_sha": head, "checks": [{"name": "build", "state": "red"}]})
+    monkeypatch.setattr(
+        step_run_mod,
+        "live_check_change",
+        lambda _req: {
+            "head": {"snapshot": head, "current": new_head},
+            "checks": [
+                {"name": "build", "snapshot": "red", "current": "green"},
+                {"name": "new", "snapshot": None, "current": "pending"},
+                {"name": "old", "snapshot": "neutral", "current": None},
+            ],
+        },
+    )
+    _goto(page, fabrikant_url, request_id)
+    text = page.inner_text("#inbox .srchecks")
+    js = f"t('inbox.headChecksChangedHead', {{snapshot: {head!r}, current: {new_head!r}}})"
+    assert page.evaluate("t('inbox.headChecksChangedTitle')") in text
+    assert page.evaluate(js) in text
+    assert (
+        page.evaluate(
+            "t('inbox.headChecksChangedCheck', {name: 'build', snapshot: t('inbox.checkState.red'), current: t('inbox.checkState.green')})"
+        )
+        in text
+    )
+    assert (
+        page.evaluate("t('inbox.headChecksChangedAppeared', {name: 'new', current: t('inbox.checkState.pending')})")
+        in text
+    )
+    assert (
+        page.evaluate("t('inbox.headChecksChangedDisappeared', {name: 'old', snapshot: t('inbox.checkState.neutral')})")
+        in text
+    )
+    assert page.evaluate("i18n.catalogs.en['inbox.headChecksChangedTitle']") == "Changed since this request was made:"
+    assert page.evaluate("i18n.catalogs.de['inbox.headChecksChangedTitle']") == "Seit dieser Anfrage geändert:"
