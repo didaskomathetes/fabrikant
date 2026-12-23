@@ -496,6 +496,17 @@ button.ghost.danger:hover:not(:disabled) { color: var(--err); border-color: var(
   box-shadow: 0 -12px 40px rgba(0,0,0,.5);
 }
 .chatpanel.hidden { display: none; }
+/* Drag handle on the top edge: resize the panel height (stored in localStorage). */
+.chatresize {
+  position: absolute; top: -4px; left: 0; right: 0; height: 8px; z-index: 2;
+  cursor: ns-resize; touch-action: none;
+}
+.chatresize::after {
+  content: ""; position: absolute; left: 50%; top: 3px;
+  width: 48px; height: 2px; margin-left: -24px; border-radius: 1px;
+  background: var(--line);
+}
+.chatresize:hover::after, .chatresize.dragging::after { background: var(--acc); }
 
 /* ---- Schedule-View (Cron-Ausblick + One-time-Overrides) ---- */
 .schedpanel {
