@@ -91,6 +91,7 @@ def test_fix_resolves_patch_targets_through_facade(monkeypatch):
     monkeypatch.setattr(pr_review, "_cap", lambda value: str(value))
     monkeypatch.setattr(pr_review, "_requirements", lambda ctx: "")
     monkeypatch.setattr(pr_review, "_fix_step", lambda ctx, step: called.append("step") or {"backend": "b"})
+    monkeypatch.setattr(pr_review, "_git", lambda ctx, base, *args: "")
     monkeypatch.setattr(
         pr_review, "_step_agent_backend", lambda ctx, step, emit, backend, prompt: {"ok": False, "summary": "stop"}
     )

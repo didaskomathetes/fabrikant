@@ -239,7 +239,7 @@ def test_granted_rounds_do_not_leave_review_only(monkeypatch, tmp_path):
 def test_fix_round_without_changes_pauses_for_human_decision(monkeypatch, tmp_path):
     """A no-change fix round is anomalous: pause on a run gate carrying the agent's message (issue #593)."""
     message = "I made no changes. Both findings need a human decision (ADR amendment)."
-    _patch(monkeypatch, [CHANGES], git_status="", fix_output=message)
+    calls = _patch(monkeypatch, [CHANGES], git_status="", fix_output=message)
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True and res["needs_approval"] is True
     assert "ohne Änderungen" in res["summary"]
@@ -249,6 +249,131 @@ def test_fix_round_without_changes_pauses_for_human_decision(monkeypatch, tmp_pa
         message in approval["why"] and "bug in a.py" in approval["what"]
     )  # message + findings travel with the question
     assert res["review"]["verdict"] == "changes_requested"
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+
+
+def _patch_moving_head(monkeypatch, *, before, after_fix, after_commit=None, git_status=""):
+    """``_patch`` whose built-in fake backend advances ``HEAD`` during the fix session."""
+    calls = _patch(monkeypatch, [CHANGES, APPROVED], git_status=git_status)
+    state = {"head": before}
+    orig_git = pr_review._git
+
+    def _git(ctx, base, *args):
+        if args == ("rev-parse", "HEAD"):
+            calls["git"].append(args)
+            return state["head"]
+        res = orig_git(ctx, base, *args)
+        if args and args[0] == "commit" and after_commit is not None:
+            state["head"] = after_commit
+        return res
+
+    monkeypatch.setattr(pr_review, "_git", _git)
+    inner_agent = pr_review._step_agent_backend
+
+    def _agent(ctx, step, emit, backend, prompt):
+        res = inner_agent(ctx, step, emit, backend, prompt)
+        if "You are the developer" in prompt:
+            state["head"] = after_fix
+        return res
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    return calls, state
+
+
+def test_fix_round_builder_commit_is_pushed_without_engine_commit(monkeypatch, tmp_path):
+    """A clean tree with a moved HEAD is work: push the builder's commit, no extra engine commit."""
+    calls, _state = _patch_moving_head(monkeypatch, before="0" * 40, after_fix=PUSHED_SHA)
+    ran = _fake_shell(monkeypatch, {})
+    ctx = _ctx(tmp_path)
+    step = {"repo": "o/r", "model": "m2", "fix_checks": ["lint"]}
+    res = pr_review._step_pr_review(ctx, step, lambda m: None)
+    assert res["ok"] is True
+    assert calls["fixes"] == 1 and len(calls["reviews"]) == 2
+    assert ran == [("lint", pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S)]
+    assert ("push", "origin", "dev") in calls["git"]
+    assert ("add", ":/") not in calls["git"]
+    assert not any(g[0] == "commit" for g in calls["git"])
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
+    assert calls["reviews"][1][1]["commit_id"] == PUSHED_SHA
+
+
+def test_fix_round_commits_remaining_changes_on_top_of_builder_commit(monkeypatch, tmp_path):
+    """A builder commit plus uncommitted changes: commit the rest on top, then push both."""
+    calls, _state = _patch_moving_head(
+        monkeypatch, before="0" * 40, after_fix="1" * 40, after_commit=PUSHED_SHA, git_status="M f.txt"
+    )
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert ("add", ":/") in calls["git"]
+    assert ("commit", "-m", "fabrikant: review fixes (r1)") in calls["git"]
+    assert ("push", "origin", "dev") in calls["git"]
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "Do NOT commit" in fix_prompt
+
+
+def test_fix_round_uncommitted_changes_use_canonical_commit_message(monkeypatch, tmp_path):
+    """Uncommitted changes with an unchanged HEAD keep the engine commit and canonical message."""
+    calls = _patch(monkeypatch, [CHANGES, APPROVED], git_status="M f.txt")
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert ("commit", "-m", "fabrikant: review fixes (r1)") in calls["git"]
+    assert ("push", "origin", "dev") in calls["git"]
+    assert "Do NOT commit" in next(p for p in calls["prompts"] if "You are the developer" in p)
+
+
+def test_builder_commit_not_pushed_when_fix_check_fails(monkeypatch, tmp_path):
+    """A red configured fix check stops a builder-made commit before any push."""
+    calls, _state = _patch_moving_head(monkeypatch, before="0" * 40, after_fix=PUSHED_SHA)
+    red = {"ok": False, "summary": "exit 1", "output": "FAILED test_x", "failure_kind": "outcome"}
+    _fake_shell(monkeypatch, {"test": red})
+    ctx = _ctx(tmp_path)
+    step = {"repo": "o/r", "model": "m2", "fix_checks": ["test"]}
+    res = pr_review._step_pr_review(ctx, step, lambda m: None)
+    assert res["ok"] is False
+    assert "fix check 'test' red" in res["summary"]
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+    assert pr_review.VERIFIED_HEAD_CTX not in ctx
+
+
+@pytest.mark.parametrize("policy_result", ["refused", "decision"])
+def test_builder_commit_push_uses_push_policy(monkeypatch, tmp_path, policy_result):
+    """A builder-made commit goes through the same push policy as an engine-made one."""
+    from fabrikant import pushpolicy
+
+    calls, _state = _patch_moving_head(monkeypatch, before="0" * 40, after_fix=PUSHED_SHA)
+    if policy_result == "refused":
+
+        def _push(base, branch):
+            raise pr_review.PushRefused("protected branch", "protected branch")
+
+        seen = {}
+    else:
+        plan = pushpolicy.PushPlan(tmp_path, "dev", PUSHED_SHA, "0" * 40, False)
+        needs = pushpolicy.PushNeedsDecision(plan, (".github/workflows/x",), pushpolicy.PushPolicy())
+
+        def _push(base, branch):
+            raise needs
+
+        seen = {}
+
+        def _request(ctx, n, wait):
+            seen.update(needs=n, wait=wait)
+            return {"ok": False, "summary": "push held"}
+
+        monkeypatch.setattr(pr_review, "request_push_decision", _request)
+    monkeypatch.setattr(pr_review, "push_branch", _push)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert pr_review.VERIFIED_HEAD_CTX not in ctx
+    assert not any(g[0] == "commit" for g in calls["git"])
+    if policy_result == "decision":
+        assert seen["wait"] is False and seen["needs"] is needs
+    else:
+        assert "push" not in [g[0] for g in calls["git"]]
 
 
 def test_fix_round_without_changes_and_without_message(monkeypatch, tmp_path):
