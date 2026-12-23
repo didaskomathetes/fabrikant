@@ -30,6 +30,8 @@ CALLBACK_PATH = "/api/oidc/callback"
 LOGIN_PATH = "/api/login/oidc"
 DEFAULT_SCOPES = "openid profile email"
 DEFAULT_GROUPS_CLAIM = "groups"
+TOKEN_AUTH_POST = "client_secret_post"  # nosec B105 # OAuth method name, not a credential
+TOKEN_AUTH_BASIC = "client_secret_basic"  # nosec B105 # OAuth method name, not a credential
 HTTP_TIMEOUT_S = 10
 PENDING_TTL_S = 600  # Time within which the user must complete the login at the IdP
 MAX_PENDING = 1000  # upper bound on pending login attempts (protects against memory flooding)
@@ -63,10 +65,11 @@ class OidcConfig:
     role_map: dict[str, str]
     scopes: str = DEFAULT_SCOPES
     groups_claim: str = DEFAULT_GROUPS_CLAIM
+    username_claim: str = ""
 
     @classmethod
     def from_env(cls) -> OidcConfig:
-        """Read the config from ``FABRIKANT_OIDC_ISSUER/_CLIENT_ID/_CLIENT_SECRET/_REDIRECT_URI/_ROLE_MAP[/_SCOPES/_GROUPS_CLAIM]``."""
+        """Read the config from ``FABRIKANT_OIDC_ISSUER/_CLIENT_ID/_CLIENT_SECRET/_REDIRECT_URI/_ROLE_MAP[/_SCOPES/_GROUPS_CLAIM/_USERNAME_CLAIM]``."""
         env = {k: os.environ.get(f"FABRIKANT_OIDC_{k}", "").strip() for k in _ENV_KEYS}
         missing = [f"FABRIKANT_OIDC_{k}" for k in _REQUIRED_ENV if not env[k]]
         if missing:
@@ -81,10 +84,20 @@ class OidcConfig:
             role_map=parse_role_map(env["ROLE_MAP"]),
             scopes=env["SCOPES"] or DEFAULT_SCOPES,
             groups_claim=env["GROUPS_CLAIM"] or DEFAULT_GROUPS_CLAIM,
+            username_claim=env["USERNAME_CLAIM"],
         )
 
 
-_ENV_KEYS = ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ROLE_MAP", "SCOPES", "GROUPS_CLAIM")
+_ENV_KEYS = (
+    "ISSUER",
+    "CLIENT_ID",
+    "CLIENT_SECRET",
+    "REDIRECT_URI",
+    "ROLE_MAP",
+    "SCOPES",
+    "GROUPS_CLAIM",
+    "USERNAME_CLAIM",
+)
 _REQUIRED_ENV = ("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ROLE_MAP")
 
 
@@ -125,9 +138,9 @@ def check_ready() -> OidcConfig:
 
 
 # ---------------------------------------------------------------- IdP communication
-def _http_json(url: str, form: dict[str, str] | None = None) -> dict[str, Any]:
+def _http_json(url: str, form: dict[str, str] | None = None, headers: dict[str, str] | None = None) -> dict[str, Any]:
     data = urllib.parse.urlencode(form).encode() if form is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Accept": "application/json"})
+    req = urllib.request.Request(url, data=data, headers={"Accept": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:  # noqa: S310  # nosec: B310 — scheme checked
             doc = json.loads(r.read())
@@ -294,6 +307,43 @@ def validate_id_token(cfg: OidcConfig, doc: dict[str, Any], id_token: str, nonce
     return claims
 
 
+def _token_auth_method(doc: dict[str, Any]) -> str:
+    """Pick the client authentication method from the discovery document.
+
+    Without a list in ``token_endpoint_auth_methods_supported`` the historical
+    ``client_secret_post`` is kept. A list with neither supported method is an error."""
+    supported = doc.get("token_endpoint_auth_methods_supported")
+    if not isinstance(supported, list):
+        return TOKEN_AUTH_POST
+    if TOKEN_AUTH_POST in supported:
+        return TOKEN_AUTH_POST
+    if TOKEN_AUTH_BASIC in supported:
+        return TOKEN_AUTH_BASIC
+    raise OidcError(t("oidc.token_endpoint_without_supported_client_auth"))
+
+
+def _exchange_code(cfg: OidcConfig, doc: dict[str, Any], form: dict[str, str]) -> dict[str, Any]:
+    """Token request with client authentication chosen from the discovery document."""
+    method = _token_auth_method(doc)
+    if method == TOKEN_AUTH_POST:
+        form = {**form, "client_id": cfg.client_id, "client_secret": cfg.client_secret}
+        return _http_json(doc["token_endpoint"], form)
+    credentials = base64.b64encode(
+        f"{urllib.parse.quote_plus(cfg.client_id)}:{urllib.parse.quote_plus(cfg.client_secret)}".encode()
+    ).decode()
+    headers = {"Authorization": f"Basic {credentials}", "Content-Type": "application/x-www-form-urlencoded"}
+    return _http_json(doc["token_endpoint"], form, headers=headers)
+
+
+def _username(claims: dict[str, Any], cfg: OidcConfig) -> str:
+    """User name from the configured claim first, then preferred_username, email, sub."""
+    candidates = (*((cfg.username_claim,) if cfg.username_claim else ()), *USERNAME_CLAIMS)
+    for claim in candidates:
+        if claims.get(claim):
+            return str(claims[claim])
+    return str(claims["sub"])
+
+
 def complete_login(cfg: OidcConfig, code: str, state: str, browser_state: str | None) -> tuple[str, str]:
     """Complete the callback: check state against browser, exchange code for token, verify ID token, map role.
 
@@ -301,14 +351,13 @@ def complete_login(cfg: OidcConfig, code: str, state: str, browser_state: str | 
     errors as ``OidcError`` (``NoRoleError`` without a role)."""
     pending = _take_pending(state, browser_state)
     doc = discovery(cfg)
-    tokens = _http_json(
-        doc["token_endpoint"],
+    tokens = _exchange_code(
+        cfg,
+        doc,
         {
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": cfg.redirect_uri,
-            "client_id": cfg.client_id,
-            "client_secret": cfg.client_secret,
             "code_verifier": pending.verifier,
         },
     )
@@ -317,5 +366,4 @@ def complete_login(cfg: OidcConfig, code: str, state: str, browser_state: str | 
         raise OidcError(t("oidc.token_response_without_id_token"))
     claims = validate_id_token(cfg, doc, id_token, pending.nonce)
     role = map_role(claims, cfg)
-    name = next((str(claims[c]) for c in USERNAME_CLAIMS if claims.get(c)), str(claims["sub"]))
-    return name, role
+    return _username(claims, cfg), role
