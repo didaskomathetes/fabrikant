@@ -16,6 +16,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The quality reports request only metrics the SonarQube instance defines. Since the new-code cognitive
+  complexity was added, a main/branch scan on an instance without that metric failed with "report data not
+  fetchable" and the PR report lost every measure; an undefined metric now shows as not measured.
 - An agent session whose push or reply GitHub rejected (expired or invalid token) no longer passes: it is retried with
   a fresh token and otherwise fails, and a sandboxed step does not start with a token that would expire under it (#534).
 - Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term

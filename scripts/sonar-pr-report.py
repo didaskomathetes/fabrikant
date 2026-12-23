@@ -90,7 +90,7 @@ METRIC_LABELS = {
 }
 SEVERITY_ORDER = ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")
 ISSUE_PAGE_SIZE = 500
-METRIC_SEARCH_PAGE_SIZE = 500  # one page holds every metric of an instance
+METRIC_SEARCH_PAGE_SIZE = 500  # the API's maximum; a longer (truncated) list means: request all metrics
 MAX_ISSUE_PAGES = 20  # upper bound: 10k issues are enough for a PR report
 HTTP_TIMEOUT_S = 30
 MAX_LISTED_ISSUES = 50
@@ -458,7 +458,7 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
 
 
 def known_metrics(host: str, token: str) -> frozenset[str] | None:
-    """Metric keys the instance defines, or None when the list cannot be read.
+    """Metric keys the instance defines, or None when the list is unreadable, empty or truncated.
 
     The measures API rejects the whole request (404) when one requested key is unknown, and not every
     SonarQube edition or version defines every `new_*` metric (e.g. `new_cognitive_complexity`)."""
@@ -466,10 +466,16 @@ def known_metrics(host: str, token: str) -> frozenset[str] | None:
         data = sonar_get(host, token, "/api/metrics/search", {"ps": METRIC_SEARCH_PAGE_SIZE})
     except (OSError, ValueError):
         return None
-    metrics = data.get("metrics") if isinstance(data, dict) else None
-    if not isinstance(metrics, list):
+    if not isinstance(data, dict) or not isinstance(data.get("metrics"), list):
         return None
-    return frozenset(str(m.get("key", "")) for m in metrics if isinstance(m, dict))
+    metrics: list = data["metrics"]
+    paging = data.get("paging")
+    total = paging.get("total") if isinstance(paging, dict) else None
+    if isinstance(total, int) and total > len(metrics):
+        return None  # truncated list: a defined metric could be missing from it
+    keys = frozenset(str(m.get("key")) for m in metrics if isinstance(m, dict) and m.get("key"))
+    # Same rules as the metric filter in scripts/sonar-scan.sh: empty or unreadable -> request all.
+    return keys or None
 
 
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:

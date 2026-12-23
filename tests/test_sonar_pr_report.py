@@ -407,6 +407,23 @@ def test_known_metrics_unreadable_requests_every_metric(mod, monkeypatch):
     assert mod.known_metrics("h", "t") is None
 
 
+def test_known_metrics_empty_malformed_or_truncated_means_request_all(mod, monkeypatch):
+    """An empty, malformed or truncated metric list is no evidence that a metric is undefined:
+    `known_metrics` returns None, so every metric is requested (same rules as sonar-scan.sh)."""
+    for answer in (
+        {"metrics": []},
+        {"metrics": ["new_violations", 3]},
+        {"metrics": [{"name": "no key"}]},
+        ["not", "a", "dict"],
+        {"metrics": [{"key": "new_violations"}], "paging": {"pageIndex": 1, "pageSize": 1, "total": 2}},
+    ):
+        monkeypatch.setattr(mod, "sonar_get", lambda *a, answer=answer: answer)
+        assert mod.known_metrics("h", "t") is None, answer
+    complete = {"metrics": [{"key": "new_violations"}], "paging": {"total": 1}}
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: complete)
+    assert mod.known_metrics("h", "t") == frozenset({"new_violations"})
+
+
 def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
     """A failed measures call leaves no measures instead of aborting the report."""
 
