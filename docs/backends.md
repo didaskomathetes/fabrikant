@@ -329,9 +329,11 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
   `opencode serve` down/restart), the step keeps polling with backoff — **within the step timeout** — instead of
   killing the run. A persistent error until the timeout → `fail` with the backend cause.
 - Restarts a session that ended only with prose instead of a result (`prose_failure`) or with a
-  text-classified transient error (e.g. a truncated stream without `finish_reason`) — up to `retries`
+  transient error, classified by its text (e.g. a truncated stream without `finish_reason`) or, when the text names
+  no cause, by exit code 75 of a one-shot CLI (e.g. a lost sandbox pod) — up to `retries`
   (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
-  restarted.
+  restarted. With a `github_identity`, exit code 75 alone neither restarts the session nor makes it `transient`: the
+  agent may already have pushed or replied.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

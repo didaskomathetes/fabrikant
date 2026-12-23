@@ -19,6 +19,7 @@ from ..execution.port import DIAGNOSTICS_MARKER
 from ..failures import (
     Failure,
     classify_agent_output,
+    classify_exit_code,
     describe_exit,
     failed,
     from_result,
@@ -304,13 +305,16 @@ def _auth_excerpt(text: str) -> str:
     return github_auth_excerpt(_redact(text), _FAILURE_TEXT_CHARS)
 
 
-def _session_failure(last: dict, *, auth_retryable: bool = False, auth_evidence: str = "") -> Failure:
+def _session_failure(
+    last: dict, *, auth_retryable: bool = False, auth_evidence: str = "", acts_on_github: bool = False
+) -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
     otherwise text fallback for the agent CLI output. A session that ended with model prose
     instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
     ``outcome``: no usable verdict. The agent step still restarts such a session (the worktree
     keeps the work), see :func:`_step_agent_backend`. A GitHub auth failure with a configured identity
-    is ``transient``: a fresh token can heal it (#534)."""
+    is ``transient``: a fresh token can heal it (#534). When neither statement nor text names a cause, the
+    exit code decides (:func:`_exit_code_failure`, which explains ``acts_on_github``)."""
     text = str(last.get("text") or "")
     if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
         return Failure(FailureKind.TRANSIENT)
@@ -323,13 +327,31 @@ def _session_failure(last: dict, *, auth_retryable: bool = False, auth_evidence:
         return Failure(FailureKind.OUTCOME)
     if auth_evidence and not is_github_auth_failure(text):
         return Failure(FailureKind.ENVIRONMENT)
-    return classify_agent_output(text)
+    failure = classify_agent_output(text)
+    if failure.kind is FailureKind.UNKNOWN:
+        return _exit_code_failure(last, acts_on_github=acts_on_github)
+    return failure
+
+
+def _exit_code_failure(last: dict, *, acts_on_github: bool) -> Failure:
+    """Class of a failed session from its exit code alone, e.g. 75 (lost sandbox) → ``transient`` (#1012).
+
+    A rejected sandbox result (``result_rejected``) stays ``unknown``: the rejection is the cause, whatever the
+    exit code. So does a temporary failure of an agent that acts on GitHub itself (``github_identity``): it may
+    already have pushed or replied, and ``transient`` would repeat that in a new session or a run retry (#595)."""
+    code = last.get("exit_code")
+    if last.get("result_rejected") or not isinstance(code, int):
+        return Failure()
+    kind = classify_exit_code(code)
+    if acts_on_github and kind is FailureKind.TRANSIENT:
+        return Failure()
+    return Failure(kind)
 
 
 def _restart_reason(last: dict, failure: Failure) -> str | None:
     """Why a failed session is worth restarting: ``"prose"`` (the model ended with prose instead
-    of a result), ``"transient"`` (retryable status or text-classified transient error, e.g. a
-    truncated stream), or ``None``. Context exhaustion is decided by the caller — it wins over
+    of a result), ``"transient"`` (retryable status or an error classified as transient, e.g. a
+    truncated stream or a lost sandbox), or ``None``. Context exhaustion is decided by the caller — it wins over
     both reasons."""
     if failure.kind is FailureKind.AUTH:
         return None  # stale credentials never heal by restarting a session
@@ -420,7 +442,14 @@ def _record_evidence(evidence: dict, base: str = "") -> str:
 
 
 def _session_failed(
-    last: dict, sid: str, usage: dict, emit, *, auth_retryable: bool = False, auth_evidence: str = ""
+    last: dict,
+    sid: str,
+    usage: dict,
+    emit,
+    *,
+    auth_retryable: bool = False,
+    auth_evidence: str = "",
+    acts_on_github: bool = False,
 ) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
@@ -456,7 +485,9 @@ def _session_failed(
     failure = (
         _context_exhausted(sid, emit)
         if exhausted
-        else _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+        else _session_failure(
+            last, auth_retryable=auth_retryable, auth_evidence=auth_evidence, acts_on_github=acts_on_github
+        )
     )
     if failure.kind is FailureKind.AUTH:
         emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))

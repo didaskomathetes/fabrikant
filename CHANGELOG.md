@@ -25,6 +25,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- An agent session that ends with exit 75 and no other stated cause (e.g. a lost Kubernetes sandbox) is `transient`
+  and restarts within the step's `retries` instead of failing as `unknown`; steps with a `github_identity` are not
+  restarted for it. A temporary DNS failure of the egress proxy host now exits with 75 instead of 125 (#1012).
 - The quality reports request only metrics the SonarQube instance defines. Since the new-code cognitive
   complexity was added, a main/branch scan on an instance without that metric failed with "report data not
   fetchable" and the PR report lost every measure; an undefined metric now shows as not measured.
