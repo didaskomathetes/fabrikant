@@ -9,6 +9,8 @@ import pytest
 from helpers import approve_gate
 
 from fabrikant import engine, engine_worker, runs
+from fabrikant.cli import _wake_sync
+from fabrikant.decisions import service
 from fabrikant.engine import RunRefusedError, run_loop
 from fabrikant.failures import SetupError
 
@@ -210,3 +212,96 @@ def test_run_loop_claim_held_does_not_claim_twice_or_release_the_callers_claim(r
     probe = runs.claim_run(PROJECT, "work", {"pr_number": "7"})
     assert probe is not None
     probe.release()
+
+
+def test_nested_under_refuses_a_parent_run_that_is_not_executing(runs_dir, projects_dir, tmp_path, monkeypatch):
+    _write_spec(projects_dir, tmp_path, {"work": _work_loop()})
+    dispatched: list = []
+    monkeypatch.setattr(engine_worker, "run_request", lambda *a, **k: dispatched.append((a, k)))
+
+    with pytest.raises(RunRefusedError):
+        run_loop(PROJECT, "work", initial_vars={"pr_number": "7"}, nested_under="not-running")
+
+    assert dispatched == []
+    assert runs.list_runs(PROJECT) == []
+
+
+def test_nested_under_refuses_a_parent_run_that_has_finished(runs_dir, projects_dir, tmp_path):
+    _write_spec(projects_dir, tmp_path, {"work": _work_loop()})
+    parent = run_loop(PROJECT, "work", initial_vars={"pr_number": "7"})
+    assert parent["status"] == "pass"
+
+    with pytest.raises(RunRefusedError):
+        run_loop(PROJECT, "work", initial_vars={"pr_number": "8"}, nested_under=parent["id"])
+
+    assert [r["id"] for r in runs.list_runs(PROJECT)] == [parent["id"]]
+
+
+def test_nested_alert_route_still_runs_at_the_project_limit(runs_dir, projects_dir, tmp_path, monkeypatch):
+    root = tmp_path / "root-alert"
+    root.mkdir()
+    (projects_dir / f"{PROJECT}.fabrikant.yaml").write_text(
+        json.dumps(
+            {
+                "name": PROJECT,
+                "root": str(root),
+                "loops": {
+                    "triage": {
+                        "steps": [
+                            {"name": "route", "type": "alert_route", "routes": {"bug": "hotfix"}},
+                        ]
+                    },
+                    "hotfix": {
+                        "steps": [
+                            {"name": "s", "type": "shell", "cmd": "true"},
+                        ]
+                    },
+                },
+            }
+        )
+    )
+    ran: list[bool] = []
+
+    def hotfix_shell(ctx, step, emit):
+        # The triage run already holds the project's only slot while its hotfix starts nested.
+        ran.append(runs.claim_run(PROJECT, "other") is None)
+        return {"ok": True, "summary": "ok"}
+
+    monkeypatch.setattr(engine, "_step_shell", hotfix_shell)
+
+    triage = run_loop(PROJECT, "triage", initial_vars={"category": "bug"})
+
+    assert triage["status"] == "pass", triage
+    assert ran == [True]
+    assert sorted(r["status"] for r in runs.list_runs(PROJECT)) == ["pass", "pass"]
+    assert runs.slot_snapshot()["active"] == []
+
+
+def test_wake_sync_prints_refusal_when_the_run_slot_is_occupied(runs_dir, projects_dir, tmp_path, monkeypatch, capsys):
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        {
+            "work": {
+                "worktree": False,
+                "max_parallel": 1,
+                "steps": [{"type": "shell", "name": "s", "cmd": "true", "approval": True}],
+            }
+        },
+    )
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    paused = run_loop(PROJECT, "work", initial_vars={"pr_number": "7"})
+    assert paused["status"] == "needs_approval"
+    request_id = paused["approval"]["decision_request"]
+    approve_gate(PROJECT, paused["id"])
+    held = runs.claim_run(PROJECT, "work", {"pr_number": "8"})
+    assert held is not None
+    try:
+        _wake_sync(service.get(request_id))
+    finally:
+        held.release()
+
+    out = capsys.readouterr().out
+    assert "parallel-run limit reached" in out and "work" in out
+    assert runs.get_run(paused["id"], PROJECT)["status"] == "needs_approval"
+    assert [r["id"] for r in runs.list_runs(PROJECT)] == [paused["id"]]

@@ -1828,10 +1828,13 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     the entry point takes a non-blocking claim before starting and releases it when the
     call returns; :class:`RunRefusedError` if none is available.
     nested_under: parent run id for the deliberate nested ``alert_route`` hotfix start
-    (ADR 0045); marks the run as not taking a slot of its own.
+    (ADR 0045); marks the run as not taking a slot of its own. Refused unless that
+    parent run is currently executing in this process (:func:`_is_active_run`).
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
+    if nested_under and not _is_active_run(nested_under):
+        raise RunRefusedError(_t("engine.nested_under_not_running", parent_id=nested_under))
     if not _take_launcher_runner():
         from . import engine_worker
 
