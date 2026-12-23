@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
+from typing import Literal, overload
 
 from .cancellation import RunCanceled
 
@@ -65,16 +66,41 @@ def kill_all() -> int:
 _CANCEL_POLL_S = 0.2
 
 
+@overload
 def run_group(
     argv: Sequence[str],
     *,
     timeout: float,
     cancel: Callable[[], bool] | None = None,
+    text: Literal[True] = True,
     **kwargs,
-) -> subprocess.CompletedProcess[str]:
-    """Like `subprocess.run(argv, capture_output=True, text=True, timeout=timeout)`, but in
+) -> subprocess.CompletedProcess[str]: ...
+
+
+@overload
+def run_group(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cancel: Callable[[], bool] | None = None,
+    text: Literal[False],
+    **kwargs,
+) -> subprocess.CompletedProcess[bytes]: ...
+
+
+def run_group(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cancel: Callable[[], bool] | None = None,
+    text: bool = True,
+    **kwargs,
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    """Like `subprocess.run(argv, capture_output=True, text=text, timeout=timeout)`, but in
     its own process group: on timeout (or abort) the whole group dies, afterwards
     `subprocess.TimeoutExpired` (with the output read so far) is re-raised.
+
+    ``text=False`` returns bytes stdout/stderr like `subprocess.run`; the default keeps text.
 
     ``cancel`` (ADR 0098): checked while waiting; when it returns True the process group is
     killed and :class:`~fabrikant.cancellation.RunCanceled` is raised."""
@@ -83,7 +109,7 @@ def run_group(
         argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=text,
         start_new_session=True,
         **kwargs,
     ) as proc:
@@ -110,8 +136,8 @@ def run_group(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     out, err = proc.communicate()
-                exc.output = out or ""
-                exc.stderr = err or ""
+                exc.output = out if isinstance(out, str) else (out or b"").decode(errors="replace")
+                exc.stderr = err if isinstance(err, str) else (err or b"").decode(errors="replace")
             else:
                 proc.wait()
             raise
