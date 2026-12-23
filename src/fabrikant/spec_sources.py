@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config
+from . import config, gitops
 from .i18n import t
 
 TARGET_SPEC_DIR_NAMES = frozenset(p.parent.name for p in config.TARGET_SPEC_RELPATHS)
@@ -74,6 +74,7 @@ def register_target(path: str | Path, *, paused: bool = False, actor: str = "unk
     from . import specs  # local import: specs imports spec_sources at module level
 
     project = specs.load_spec(spec)["name"]  # validate before touching the pause or the registry
+    gitops.exclude_harness_dirs_locally(root)
     previous = None
     if paused:
         from . import pause

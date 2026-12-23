@@ -78,6 +78,43 @@ def test_register_target_requires_spec(tmp_path):
         spec_sources.register_target(tmp_path)
 
 
+def _git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout
+
+
+def test_register_target_excludes_harness_dirs_locally(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("# keep me\n/other/\n", encoding="utf-8")
+    _git(repo, "add", ".fabrikant/fabrikant.yaml")
+    _git(repo, "commit", "-q", "-m", "spec")
+    tracked_before = _git(repo, "status", "--porcelain")
+
+    spec_sources.register_target(repo)
+    spec_sources.register_target(repo)  # idempotent
+
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert lines[:2] == ["# keep me", "/other/"]
+    assert lines.count("/.fabrikant-session/") == 1
+    assert lines.count("/.fabrikant-harness/") == 1
+    for probe in (".fabrikant-session/review/in.json", ".fabrikant-harness/plan.json"):
+        _git(repo, "check-ignore", probe)
+    assert _git(repo, "status", "--porcelain") == tracked_before
+
+
+def test_register_target_non_git_creates_no_exclude(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    spec_sources.register_target(repo)
+    assert not (repo / ".git").exists()
+    assert spec_sources.registered_targets() == [repo.resolve()]
+
+
 def test_registered_targets_tolerates_broken_registry():
     assert spec_sources.registered_targets() == []
     config.REGISTRY_FILE.parent.mkdir(parents=True)
