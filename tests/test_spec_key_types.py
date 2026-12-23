@@ -33,7 +33,7 @@ SHARED_MODULES = {
     "steps.agent": SESSION_TYPES,
     "steps.agent_session": SESSION_TYPES,
     "steps.shell": ("agent",),  # the legacy `cmd` agent runs through the shell step
-    "specs": (
+    "specs.core": (
         "agent",
         "shell",
     ),  # _validate_step_common reads cross-type keys (sandboxed, github_identity, allow_agent_token)
@@ -58,10 +58,10 @@ TRIGGER_MODULES = (
     "server",
     "datadog",
     "slack",
-    "specs",
+    "specs.core",
     "webhook",
 )
-_STEP_NAMES = {"step", "st"}  # st: the step-dict parameter name used in specs.py validation
+_STEP_NAMES = {"step", "st"}  # st: the step-dict parameter name used in specs/core.py validation
 _TRIGGER_NAMES = {"trig", "trigger", "t"}
 
 
