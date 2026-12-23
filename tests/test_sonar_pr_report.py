@@ -349,6 +349,25 @@ def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
     assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
 
 
+def test_fetch_measures_requests_cognitive_complexity(mod, monkeypatch):
+    """The PR measures request asks for the new-code cognitive complexity alongside the other metrics."""
+    seen = []
+
+    def _get(host, token, path, params):
+        seen.append(params)
+        return {"issues": [], "component": {"measures": []}}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert seen == [
+        {
+            "component": KEY,
+            "metricKeys": "new_violations,new_coverage,new_duplicated_lines_density,new_cognitive_complexity,coverage",
+            "pullRequest": 7,
+        }
+    ]
+
+
 def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
     """A failed measures call leaves no measures instead of aborting the report."""
 
@@ -359,6 +378,20 @@ def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
     assert mod.fetch_measures("h", "t", KEY, 7) == {}
     monkeypatch.setattr(mod, "sonar_get", lambda *a: {"component": None})
     assert mod.fetch_measures("h", "t", KEY, 7) == {}
+
+
+def test_render_cognitive_complexity_value_and_missing_placeholder(mod):
+    """The complexity row shows the PR value, or an explicit placeholder when the instance omits it."""
+    with_value = mod.QualityReport(
+        pr=7, sha=SHA, measures={"new_violations": "0", "new_cognitive_complexity": "12"}
+    ).render()
+    assert "| New violations | 0 |" in with_value
+    assert "| Cognitive complexity (new) | 12 |" in with_value
+
+    missing = mod.QualityReport(pr=7, sha=SHA, measures={"new_violations": "0"}).render()
+    assert "### Metrics (PR analysis)" in missing
+    assert f"| Cognitive complexity (new) | {mod.COGNITIVE_COMPLEXITY_NOT_MEASURED} |" in missing
+    assert missing.strip().endswith(f"<!-- fabrikant-quality sha={SHA} -->")
 
 
 def test_render_no_measures_states_it_explicitly(mod):
@@ -638,7 +671,8 @@ def test_build_report_default_unchanged(mod, monkeypatch, tmp_path):
     assert "- Coverage of changed lines: **55 %**" in body
     assert "| Coverage | 81.0 |" in body
     assert "- Analyzers on changed lines: ruff format **1**" in body
-    assert "not measured" not in body and "not run" not in body
+    assert mod.COVERAGE_NOT_MEASURED not in body and "**not run**" not in body
+    assert f"| Cognitive complexity (new) | {mod.COGNITIVE_COMPLEXITY_NOT_MEASURED} |" in body
 
 
 def test_finding_areas_group_by_file_with_top_rule(mod):

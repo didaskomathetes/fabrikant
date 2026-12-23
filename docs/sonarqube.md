@@ -147,7 +147,8 @@ calls keep it; unset = links from `SONAR_HOST_URL`, set to the empty string = no
 it turns the backlog into refactoring issues),
 analyzer findings on the changed lines (`scripts/`, Dockerfiles, workflows are in `sources` and also indexed
 by Sonar — read from the lint reports, the only source for the tools Sonar has no analyzer for: shell, GitHub
-Actions; only analyzers that ran and apply to the changed files are named, each with its finding count), coverage of the changed lines (`diff-cover`), PR key figures (without coverage rows when coverage was not
+Actions; only analyzers that ran and apply to the changed files are named, each with its finding count), coverage of the changed lines (`diff-cover`), PR key figures (new violations, coverage and duplication of new code, new cognitive complexity with a
+"not measured" placeholder when the instance does not return it; without coverage rows when coverage was not
 measured); a scan without a coverage report (e.g. `SONAR_TEST_CMD=true`) or without an analyzer stage
 (`SONAR_LINT_CMD=`) gets `--no-coverage` / `--no-lint` from `sonar-scan.sh` (its own state, never inferred from
 files or log text): without measured coverage there is one note that the PR scan does not measure coverage (no
