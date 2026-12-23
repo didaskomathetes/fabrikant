@@ -211,6 +211,31 @@ from .steps.pr_review import PENDING_FIX_CTX
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
 # the core body, which this guard recognises instead of starting another request.
 _launcher_runner_state = threading.local()
+# Runs currently executing on this thread: an in-window wake resumes the same run from
+# inside its call and reuses the claim that call holds.
+_active_runs = threading.local()
+
+
+@contextlib.contextmanager
+def _active_run(run_id: str):
+    """Mark ``run_id`` as executing on this thread for the duration of its call."""
+    ids = getattr(_active_runs, "ids", None)
+    if ids is None:
+        _active_runs.ids = ids = []
+    ids.append(run_id)
+    try:
+        yield
+    finally:
+        ids.pop()
+
+
+def _is_active_run(run_id: str | None) -> bool:
+    """Is ``run_id`` executing on this thread right now (an in-window resume)?"""
+    return bool(run_id) and run_id in getattr(_active_runs, "ids", ())
+
+
+class RunRefusedError(RuntimeError):
+    """A direct :func:`run_loop` call was refused because no run claim was available."""
 
 
 def _enter_launcher_runner() -> None:
@@ -314,6 +339,7 @@ __all__ = [
     "requeue_queued_runs",
     "restart_cron_gate",
     "run_loop",
+    "RunRefusedError",
     "set_decision_waker",
     "shutdown_launcher",
     "spawn_priority_worker",
@@ -1773,6 +1799,8 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     replay_of: str = "",
     lease_token: str = "",
     record_claimed: bool = False,
+    claim_held: bool = False,
+    nested_under: str = "",
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -1795,29 +1823,53 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     (handoff: this run adopts that lease instead of releasing it itself).
     record_claimed: the dispatcher already moved the queued record to ``running`` (also
     true for a remote orchestrator that acquired its own lease).
+    claim_held: the caller already holds the run slot claim (no second claim, and the
+    entry point does not release it). When neither claim_held nor nested_under is set,
+    the entry point takes a non-blocking claim before starting and releases it when the
+    call returns; :class:`RunRefusedError` if none is available.
+    nested_under: parent run id for the deliberate nested ``alert_route`` hotfix start
+    (ADR 0045); marks the run as not taking a slot of its own.
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
     if not _take_launcher_runner():
-        from .engine_worker import run_request
+        from . import engine_worker
 
-        return run_request(
+        request: dict = {
+            "trigger": trigger,
+            "note": note,
+            "resume_id": resume_id,
+            "initial_vars": initial_vars,
+            "run_id": run_id,
+            "held_scope": held_scope,
+            "actor": actor,
+            "attempt": attempt,
+            "retry_of": retry_of,
+            "chain_key": chain_key,
+            "replay_of": replay_of,
+            "lease_token": lease_token,
+            "record_claimed": record_claimed,
+        }
+        if nested_under:
+            request["nested_under"] = nested_under
+            return engine_worker.run_request(project_name, loop_name, **request)
+        if claim_held or _is_active_run(resume_id):
+            request["claim_held"] = True
+            return engine_worker.run_request(project_name, loop_name, **request)
+        claim = claim_run(
             project_name,
             loop_name,
-            trigger=trigger,
-            note=note,
-            resume_id=resume_id,
-            initial_vars=initial_vars,
-            run_id=run_id,
-            held_scope=held_scope,
-            actor=actor,
-            attempt=attempt,
-            retry_of=retry_of,
-            chain_key=chain_key,
-            replay_of=replay_of,
-            lease_token=lease_token,
-            record_claimed=record_claimed,
+            initial_vars,
+            exclude_run_id=resume_id if resume_id else None,
         )
+        if claim is None:
+            raise RunRefusedError(_t("engine.no_free_slot"))
+        try:
+            request["held_scope"] = held_scope if held_scope is not None else claim.scope
+            request["claim_held"] = True
+            return engine_worker.run_request(project_name, loop_name, **request)
+        finally:
+            claim.release()
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
     # there. A resume runs the snapshot stored at start, never the meanwhile-changed spec (issue #67);
@@ -1837,6 +1889,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
         project_github(spec),  # GitHub identities
         hosting.spec_context(spec),  # hosting provider (ADR 0062)
         run_lease.held(project_name, run_id, lease_token=lease_token) as lease,
+        _active_run(run_id),
     ):
         return _run_loop(
             spec,

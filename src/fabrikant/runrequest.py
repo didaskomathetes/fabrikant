@@ -39,6 +39,8 @@ _FIELDS = (
     "held_scope",
     "lease_token",
     "record_claimed",
+    "claim_held",
+    "nested_under",
 )
 _ALLOWED = frozenset(("version", *_FIELDS))
 
@@ -69,6 +71,13 @@ class RunRequest:
     # (whose own lease it acquired) must replace that record rather than a `queued` one.
     # Omitted from the serialized form when false.
     record_claimed: bool = False
+    # The submitting process already holds the run slot claim (or the caller does); the
+    # worker/job must not take a second claim and must not release it.
+    # Omitted from the serialized form when false.
+    claim_held: bool = False
+    # Parent run id of the deliberate nested alert_route hotfix start (ADR 0045). Not a
+    # general bypass; omitted when empty.
+    nested_under: str = ""
 
     def __post_init__(self) -> None:
         for name in ("project", "loop", "trigger", "run_id"):
@@ -89,6 +98,7 @@ class RunRequest:
             "dispatch_id",
             "held_scope",
             "lease_token",
+            "nested_under",
         ):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(t("runrequest.invalid_field", field=name))
@@ -98,6 +108,8 @@ class RunRequest:
                 raise ValueError(t("runrequest.invalid_field", field=name))
         if not isinstance(self.record_claimed, bool):
             raise ValueError(t("runrequest.invalid_field", field="record_claimed"))
+        if not isinstance(self.claim_held, bool):
+            raise ValueError(t("runrequest.invalid_field", field="claim_held"))
         if self.resume_id and not self.dispatch_id:
             object.__setattr__(self, "dispatch_id", uuid.uuid4().hex)
         object.__setattr__(self, "initial_vars", dict(variables))
@@ -126,6 +138,10 @@ class RunRequest:
             data["lease_token"] = self.lease_token
         if self.record_claimed:
             data["record_claimed"] = True
+        if self.claim_held:
+            data["claim_held"] = True
+        if self.nested_under:
+            data["nested_under"] = self.nested_under
         return data
 
     def to_json(self) -> str:
@@ -168,4 +184,6 @@ class RunRequest:
             held_scope=data.get("held_scope", ""),
             lease_token=data.get("lease_token", ""),
             record_claimed=data.get("record_claimed", False),
+            claim_held=data.get("claim_held", False),
+            nested_under=data.get("nested_under", ""),
         )
