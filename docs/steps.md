@@ -255,7 +255,11 @@ step enqueues unchanged; a PR already queued or merged is reported as before wit
 its title. When the step merges the PR that triggered the run, that head must also be the trigger's
 `pr_head_sha` — the commit earlier steps checked — or a head the run pushed itself and checked again: a `pr_review`
 fix round it approved (context variable `pr_verified_head_sha`) or the step's own update-branch. Anyone else's push
-after the trigger is an `outcome` failure ("head moved"), nothing is queued, and the next run checks the new head. GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
+after the trigger is an `outcome` failure ("head moved"), nothing is queued, and the next run checks the new head. The
+direct merge and `update_branch` use the same checked head (a gate-approved head takes precedence): the direct merge
+pins the merge API to it, `update_branch` starts from it, the pre-merge checks wait re-checks it, and a moved head
+fails `outcome` naming both heads without merging. A run without a recorded checked head for the PR being merged
+(for example a manual run with only `pr_number`) merges the current head as before. GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
 and it merges the PR once the queue's checks pass on the PR merged with the latest base.
 
 | `queue` | Without a queue | With a queue |

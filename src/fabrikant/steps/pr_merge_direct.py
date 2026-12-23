@@ -301,7 +301,8 @@ def _merge_pr_once(
     *,
     method: str,
     sha: str | None,
-    approval_head: str,
+    checked_head: str,
+    approved: bool,
     extra: dict[str, str | None],
     report_text: str,
     queue_mode: str,
@@ -326,12 +327,16 @@ def _merge_pr_once(
         detail = ""
         with contextlib.suppress(Exception):  # body read is best-effort
             detail = e.read().decode()[:300]
-        expected = sha or approval_head
+        expected = sha or checked_head
         if expected and e.code in (409, 422):
             with contextlib.suppress(*_HOST_ERRORS):
                 current = provider.get_pr(repo, pr_number)
                 if current.head_sha and current.head_sha != expected and not current.merged:
-                    return None, _pm()._approval_stale_failure(pr_number, expected, current.head_sha), False
+                    return (
+                        None,
+                        _pm()._head_moved_failure(pr_number, expected, current.head_sha, approved=approved),
+                        False,
+                    )
         if _is_queue_refusal(e.code, detail):
             if queue_mode == QUEUE_NEVER:
                 return (
@@ -361,7 +366,8 @@ def _merge_pr_once(
                 None,
                 reader,
                 checks_timeout_s,
-                expected_head=approval_head if sha == approval_head else "",
+                expected_head=expected,
+                expected_approved=approved,
                 ctx=ctx,
             )
             merge._read = last_pr
@@ -393,6 +399,8 @@ def _merge_directly(
     A merge the host refuses because required checks are still in progress is retried within the same
     timeout instead of failing at once."""
     approval_head = _pm().approved_head(ctx, pr_number)
+    checked_head = approval_head or _pm()._trigger_head(ctx or {}, pr_number)
+    approved = bool(approval_head)
     checks_timeout = step.get(UPDATE_CHECKS_TIMEOUT_KEY)  # an int >= 0 (validated at spec load)
     checks_timeout_s = _pm()._UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout is None else int(checks_timeout)
     # One deadline for every checks wait of this step — the update-branch wait, the pre-merge wait and
@@ -400,11 +408,11 @@ def _merge_directly(
     deadline = time.monotonic() + checks_timeout_s if checks_timeout_s > 0 else None
     reader = _pm()._RequiredChecksReader(provider, repo, pr_number)
     updated_head, note, failure = _pm()._apply_update_branch(
-        provider, repo, pr_number, approval_head, step, checks_timeout_s, deadline, reader, merge, ctx
+        provider, repo, pr_number, checked_head, step, checks_timeout_s, deadline, reader, merge, ctx
     )
     if failure is not None:
         return failure
-    sha: str | None = updated_head or approval_head or None
+    sha: str | None = updated_head or checked_head or None
     if not updated_head:
         # No head was created (and waited on) by an update-branch: wait for the current head's checks here.
         wait_failure, last_pr = _pm()._wait_before_merge(
@@ -415,8 +423,9 @@ def _merge_directly(
             merge._read,
             reader,
             checks_timeout_s,
-            expected_head=approval_head,
+            expected_head=checked_head,
             ctx=ctx,
+            expected_approved=approved,
         )
         merge._read = last_pr  # the freshest read (None after a failed poll read): never enqueue a stale head
         if wait_failure is not None:
@@ -430,13 +439,13 @@ def _merge_directly(
     while True:
         _pm()._ensure_not_canceled(ctx)
         current: PullRequest | None = None
-        if squash or (approval_head and sha):
+        if squash or sha:
             try:
                 current = provider.get_pr(repo, pr_number)
             except _HOST_ERRORS as e:
                 return _pm()._host_failure(e, pr_number)
-            if approval_head and sha and current.head_sha and current.head_sha != sha and not current.merged:
-                return _pm()._approval_stale_failure(pr_number, sha, current.head_sha)
+            if sha and current.head_sha and current.head_sha != sha and not current.merged:
+                return _pm()._head_moved_failure(pr_number, sha, current.head_sha, approved=approved)
         extra: dict[str, str | None] = {}
         if squash:
             assert current is not None  # read just above for every direct squash merge
@@ -459,7 +468,8 @@ def _merge_directly(
             pr_number,
             method=method,
             sha=sha,
-            approval_head=approval_head,
+            checked_head=checked_head,
+            approved=approved,
             extra=extra,
             report_text=report_text,
             queue_mode=queue_mode,

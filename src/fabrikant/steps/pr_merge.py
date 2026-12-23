@@ -123,6 +123,7 @@ from .pr_merge_update import (
     _checks_pending,
     _conflict,
     _ensure_not_canceled,
+    _head_moved_failure,
     _host_error_detail,
     _host_error_failure,
     _HostErrorBackoff,
@@ -213,6 +214,7 @@ __all__ = [
     "_direct_squash_text",
     "_ensure_not_canceled",
     "_forget_queue",
+    "_head_moved_failure",
     "_host_error_detail",
     "_host_error_failure",
     "_host_failure",
@@ -324,7 +326,7 @@ def _apply_update_branch(
     provider: Provider,
     repo: str,
     pr_number: int,
-    approval_head: str,
+    checked_head: str,
     step: dict,
     checks_timeout_s: int,
     deadline: float | None,
@@ -338,7 +340,7 @@ def _apply_update_branch(
     try:
         # merge only the head the update created (a later push by anyone else fails the step)
         updated_head = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s, deadline, reader, ctx)
-        if updated_head and updated_head != approval_head:
+        if updated_head and updated_head != checked_head:
             merge.accept_own_head(updated_head)
         return updated_head, "", None
     except HostingNotSupported:
