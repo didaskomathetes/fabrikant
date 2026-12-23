@@ -227,7 +227,9 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 
 `create_from_file` files a JSON array of entries as sub-issues of the parent `number` (default: the run's
 `issue_number`), gives them the parent's milestone and links every `depends_on` dependency with a native
-`blocked_by` relation (ADR 0031). Each entry is an object with only these keys:
+`blocked_by` relation (ADR 0031). On GitLab created issues are linked to the parent as related issues and
+inherit its milestone; hosts without native links carry `Part of #N` in the body and every `Blocked by #N`
+dependency is an explicit body line. Each entry is an object with only these keys:
 
 | Key | Required | Meaning |
 |-----|----------|---------|
@@ -241,8 +243,9 @@ The whole file is validated before anything is created; limits are 1,000,000 byt
 characters and 65,536 body characters. Invalid files fail the step with `outcome` and create nothing.
 
 Each created body carries a per-entry marker naming the parent and entry index, so a retry creates only
-missing issues and completes missing sub-issue, milestone and `blocked_by` links without duplicates. All
-created (and recognised) issues are registered in `created_issues`; the parent's `issue_number` is unchanged.
+missing issues and completes missing sub-issue/related-issue, milestone and `blocked_by` links (or explicit
+body lines) without duplicates. All created (and recognised) issues are registered in `created_issues`; the
+parent's `issue_number` is unchanged.
 
 ```yaml
 - {type: issue, action: create, repo: o/r, title: "refactor: {t}", body: "{b}", labels: [refactor]}

@@ -1008,3 +1008,199 @@ def test_create_from_file_dependency_without_id_fails_after_create(file_api, tmp
     res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/r", "file": "issues.json"})
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert 101 in file_api.issues
+
+
+# ---------------------------------------------------------------- create_from_file on GitLab
+
+
+class _GitLabFileApi:
+    """Stateful fake GitLab API for create_from_file (issues, related links, milestones)."""
+
+    def __init__(self, *, links_supported: bool = True):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.issues: dict[int, dict] = {}
+        self.links: list[tuple[int, int]] = []
+        self.links_supported = links_supported
+        self.next_iid = 101
+        self.next_id = 1001
+        self.fail_create_before: int | None = None
+
+    def add_issue(self, iid: int, **extra) -> dict:
+        raw = {
+            "iid": iid,
+            "id": 1000 + iid,
+            "project_id": 42,
+            "title": f"T{iid}",
+            "description": "",
+            "state": "opened",
+            "labels": [],
+            "web_url": f"https://gl/o/n/-/issues/{iid}",
+            "milestone": None,
+            **extra,
+        }
+        self.issues[iid] = raw
+        return raw
+
+    def __call__(self, method, path, payload=None, *, raw=False):
+        self.calls.append((method, path, payload))
+        data = payload or {}
+        path_only, _, query = path.partition("?")
+        if method == "GET" and path_only == "/projects/o%2Fn/issues":
+            return list(self.issues.values())
+        if method == "GET" and path_only.startswith("/projects/o%2Fn/issues/"):
+            iid = int(path_only.rsplit("/", 1)[1])
+            if iid not in self.issues:
+                raise http_error(404, path, "missing", body=b"missing")
+            return self.issues[iid]
+        if method == "POST" and path_only == "/projects/o%2Fn/issues":
+            if self.fail_create_before is not None:
+                self.fail_create_before -= 1
+                if self.fail_create_before < 0:
+                    self.fail_create_before = None
+                    raise http_error(500, path, "boom", body=b"boom")
+            iid = self.next_iid
+            self.next_iid += 1
+            mid = data.get("milestone_id")
+            raw = self.add_issue(
+                iid,
+                id=self.next_id,
+                title=data["title"],
+                description=data.get("description", ""),
+                labels=data.get("labels", "").split(",") if data.get("labels") else [],
+                milestone={"id": mid} if mid is not None else None,
+            )
+            self.next_id += 1
+            return raw
+        if method == "PUT" and path_only.startswith("/projects/o%2Fn/issues/"):
+            iid = int(path_only.rsplit("/", 1)[1])
+            raw = self.issues[iid]
+            if "description" in data:
+                raw["description"] = data["description"]
+            if "milestone_id" in data:
+                mid = data["milestone_id"]
+                raw["milestone"] = {"id": mid} if mid else None
+            return raw
+        if method == "POST" and path_only.endswith("/links"):
+            if not self.links_supported:
+                raise http_error(405, path, "unsupported", body=b"no links")
+            parent = int(path_only.split("/issues/")[1].split("/")[0])
+            child = int(data["target_issue_iid"])
+            if (parent, child) in self.links:
+                raise http_error(409, path, "already linked", body=b"exists")
+            self.links.append((parent, child))
+            return {}
+        raise AssertionError(f"unexpected GitLab call {method} {path} {payload}")
+
+
+def _gitlab_file_api(monkeypatch, **kw):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    fake = _GitLabFileApi(**kw)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_request",
+        lambda self, method, path, payload=None, *, raw=False: fake(method, path, payload, raw=raw),
+    )
+    monkeypatch.setattr(issue, "get_provider", lambda repo: GitLabProvider())
+    return fake
+
+
+def test_create_from_file_gitlab_links_related_milestone_and_blocks(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch)
+    fake.add_issue(10, milestone={"id": 7})
+    fake.add_issue(50, state="opened")
+    _write(
+        tmp_path,
+        [
+            {"title": "first", "body": "b1"},
+            {"title": "second", "depends_on": [0, "#50"]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/n", "file": "issues.json"})
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    assert fake.issues[101]["milestone"] == {"id": 7}
+    assert fake.issues[102]["milestone"] == {"id": 7}
+    assert fake.links == [(10, 101), (10, 102)]
+    assert fake.issues[102]["description"].count("Blocked by #101") == 1
+    assert fake.issues[102]["description"].count("Blocked by #50") == 1
+    assert "Part of #10" not in fake.issues[101]["description"]
+    assert ctx["created_issues"] == "o/n#101\no/n#102"
+
+
+def test_create_from_file_gitlab_body_fallback_without_links(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch, links_supported=False)
+    fake.add_issue(10, milestone={"id": 7})
+    fake.add_issue(50, state="opened")
+    _write(
+        tmp_path,
+        [
+            {"title": "first", "body": "b1"},
+            {"title": "second", "depends_on": [0, "#50"]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    res = issue._step_issue(ctx, {"action": "create_from_file", "repo": "o/n", "file": "issues.json"})
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    assert "Part of #10" in fake.issues[101]["description"]
+    assert "Part of #10" in fake.issues[102]["description"]
+    assert "Blocked by #101" in fake.issues[102]["description"]
+    assert "Blocked by #50" in fake.issues[102]["description"]
+    assert all("fabrikant-issue-file" in fake.issues[n]["description"] for n in (101, 102))
+    assert fake.links == []
+
+
+def test_create_from_file_gitlab_retry_completes_links_and_body_without_duplicates(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch, links_supported=False)
+    fake.add_issue(10, milestone={"id": 7})
+    fake.add_issue(
+        101,
+        description="first\n\n<!-- fabrikant-issue-file parent=10 entry=0 -->",
+        milestone=None,
+    )
+    fake.add_issue(50, state="opened")
+    fake.next_iid = 102
+    _write(
+        tmp_path,
+        [
+            {"title": "first"},
+            {"title": "second", "depends_on": [0, "#50"]},
+        ],
+    )
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/n", "file": "issues.json"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    assert fake.issues[101]["milestone"] == {"id": 7}
+    assert "Part of #10" in fake.issues[101]["description"]
+    assert "Part of #10" in fake.issues[102]["description"]
+    assert "Blocked by #101" in fake.issues[102]["description"]
+    assert "Blocked by #50" in fake.issues[102]["description"]
+    # retry is idempotent: no duplicate links or body lines
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 50, 101, 102]
+    for n in (101, 102):
+        assert fake.issues[n]["description"].count("Part of #10") == 1
+    assert fake.issues[102]["description"].count("Blocked by #101") == 1
+    assert fake.issues[102]["description"].count("Blocked by #50") == 1
+
+
+def test_create_from_file_gitlab_partial_failure_then_retry_supported(monkeypatch, tmp_path):
+    fake = _gitlab_file_api(monkeypatch)
+    fake.add_issue(10, milestone={"id": 7})
+    _write(tmp_path, [{"title": "a"}, {"title": "b", "depends_on": [0]}])
+    fake.fail_create_before = 1
+    ctx = {"issue_number": "10", "workdir": str(tmp_path)}
+    step = {"action": "create_from_file", "repo": "o/n", "file": "issues.json"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is False and "500" in res["summary"]
+    assert sorted(fake.issues) == [10, 101]
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert sorted(fake.issues) == [10, 101, 102]
+    assert fake.links == [(10, 101), (10, 102)]
+    assert "Blocked by #101" in fake.issues[102]["description"]
