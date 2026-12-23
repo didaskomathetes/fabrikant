@@ -19,6 +19,8 @@ from __future__ import annotations
 from .base import (
     GITHUB_HOST,
     BaseProvider,
+    CiRun,
+    CiRunner,
     Comment,
     Commit,
     CompareResult,
@@ -39,15 +41,13 @@ from .base import (
     RequiredChecks,
     SignedPush,
     WebhookEvent,
-    WorkflowDispatch,
-    WorkflowRun,
     change_key,
     repo_host,
 )
 from .github import GitHubProvider
 from .gitlab import GitLabProvider, gitlab_token
 from .registry import ENTRY_POINT_GROUP, get_factory, load_entry_points, register_provider, registered_providers
-from .select import current_spec, get_provider, signed_push_host, spec_context, subprocess_env, workflow_dispatch_host
+from .select import ci_runner_host, current_spec, get_provider, signed_push_host, spec_context, subprocess_env
 
 # Discover third-party providers (``fabrikant.hosting_provider`` entry point). Built-ins
 # already self-registered at import above; this adds any installed plugins.
@@ -78,9 +78,9 @@ __all__ = [
     "RepoRef",
     "RequiredChecks",
     "SignedPush",
-    "WorkflowDispatch",
-    "WorkflowRun",
-    "workflow_dispatch_host",
+    "CiRunner",
+    "CiRun",
+    "ci_runner_host",
     "WebhookEvent",
     "change_key",
     "current_spec",

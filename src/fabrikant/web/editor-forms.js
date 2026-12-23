@@ -11,7 +11,7 @@ var geOpenSteps;
 // Absence = field not set (deleted on save). bool with
 // opts.default: checkbox state = value (or default); to default → deleted.
 const GE_FIELD = { text: "text", area: "area", num: "num", float: "float", bool: "bool", sel: "sel", list: "list", json: "json" };
-const GE_STEP_TYPES = ["shell", "git", "pr", "agent", "report", "http", "llm", "notify", "state", "verify", "review", "pr_review", "pr_merge", "issue", "alert_route", "escalation", "human_gate", "workflow_dispatch"];
+const GE_STEP_TYPES = ["shell", "git", "pr", "agent", "report", "http", "llm", "notify", "state", "verify", "review", "pr_review", "pr_merge", "issue", "alert_route", "escalation", "human_gate", "ci_run"];
 const GE_TRIGGER_TYPES = ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack"];
 
 // reconcile (on_pr): true/false/"head" — as a select with conversion.

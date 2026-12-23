@@ -369,7 +369,7 @@ def test_step_validators_map_covers_all_inline_types():
         "pr_review",
         "pr_merge",
         "alert_route",
-        "workflow_dispatch",
+        "ci_run",
     }
 
 

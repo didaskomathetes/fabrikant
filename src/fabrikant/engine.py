@@ -179,6 +179,7 @@ from .steps import (
     _notify,
     _step_agent,
     _step_alert_route,
+    _step_ci_run,
     _step_escalation,
     _step_git,
     _step_http,
@@ -193,7 +194,6 @@ from .steps import (
     _step_shell,
     _step_state,
     _step_verify,
-    _step_workflow_dispatch,
     gate_fix,
 )
 from .steps import registry as step_registry
@@ -2054,7 +2054,7 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
         "state": _step_state,
         "verify": _step_verify,
         "alert_route": _step_alert_route,
-        "workflow_dispatch": _step_workflow_dispatch,
+        "ci_run": _step_ci_run,
     }
 
 

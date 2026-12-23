@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .base import GITHUB_HOST, Provider, SignedPush, WorkflowDispatch, repo_host
+from .base import GITHUB_HOST, CiRunner, Provider, SignedPush, repo_host
 from .compat import as_provider
 from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
 from .registry import get_factory
@@ -104,10 +104,10 @@ def signed_push_host(spec: dict | None = None, remote: str | None = None) -> Sig
     return provider if isinstance(provider, SignedPush) else None
 
 
-def workflow_dispatch_host(spec: dict | None = None) -> WorkflowDispatch | None:
-    """The project's code host as :class:`WorkflowDispatch`, ``None`` if its adapter lacks the capability."""
+def ci_runner_host(spec: dict | None = None) -> CiRunner | None:
+    """The project's code host as :class:`CiRunner`, ``None`` if its adapter lacks the capability."""
     provider = get_provider(spec=spec if spec is not None else current_spec())
-    return provider if isinstance(provider, WorkflowDispatch) else None
+    return provider if isinstance(provider, CiRunner) else None
 
 
 def subprocess_env(spec: dict | None = None) -> dict[str, str]:

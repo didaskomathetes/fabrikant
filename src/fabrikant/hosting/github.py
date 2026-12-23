@@ -26,6 +26,8 @@ from .. import gitops
 from ..failures import classify_http, is_auth_rejection
 from ..runmodel import FailureKind
 from .base import (
+    CiRun,
+    CiRunner,
     Comment,
     Commit,
     CompareResult,
@@ -45,8 +47,6 @@ from .base import (
     RequiredChecks,
     Review,
     SignedPush,
-    WorkflowDispatch,
-    WorkflowRun,
 )
 from .registry import register_provider
 
@@ -516,7 +516,7 @@ def push_permissions(workflows: bool) -> dict[str, str]:
     return dict(PUSH_PERMISSIONS if workflows else PUSH_PERMISSIONS_NO_WORKFLOWS)
 
 
-# What a dispatch identity's token may do: start workflows, or only read their runs while waiting.
+# What a CI identity's token may do: start workflows, or only read their runs while waiting.
 DISPATCH_PERMISSIONS = {"actions": "write", "metadata": "read"}
 RUN_READ_PERMISSIONS = {"actions": "read", "metadata": "read"}
 # The version whose dispatch response names the started run; GitHub's default version may answer without a body.
@@ -529,7 +529,7 @@ def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
     return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
 
 
-class GitHubProvider(Provider, SignedPush, WorkflowDispatch):
+class GitHubProvider(Provider, SignedPush, CiRunner):
     """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
 
     :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
@@ -975,7 +975,7 @@ class GitHubProvider(Provider, SignedPush, WorkflowDispatch):
         register_secret(token)  # masked in every log line from here on
         return PushCredential(identity=identity, repo=ref.slug, token=token)
 
-    # -- workflow dispatch as a separate identity ----------------------------
+    # -- CI runs (workflow_dispatch) as a separate identity ------------------
     def _actions_api(self, method: str, repo: str, identity: str, path: str, payload: dict | None = None) -> dict:
         """An Actions REST call with a token of ``identity`` minted for it (a wait can outlast one token).
 
@@ -996,16 +996,16 @@ class GitHubProvider(Provider, SignedPush, WorkflowDispatch):
         except RuntimeError as e:
             raise HostingError(str(e)) from e
 
-    def dispatch_workflow(self, repo, identity, workflow, ref, inputs):
+    def start_ci_run(self, repo, identity, workflow, ref, inputs):
         path = f"workflows/{urllib.parse.quote(workflow, safe='')}/dispatches"
         raw = self._actions_api("POST", repo, identity, path, {"ref": ref, "inputs": dict(inputs)})
         if not raw.get("workflow_run_id"):
             raise HostingError("GitHub accepted the dispatch but named no run; look for it in the Actions tab")
-        return WorkflowRun(id=str(raw["workflow_run_id"]), url=str(raw.get("html_url") or ""))
+        return CiRun(id=str(raw["workflow_run_id"]), url=str(raw.get("html_url") or ""))
 
-    def workflow_run(self, repo, identity, run_id):
+    def ci_run(self, repo, identity, run_id):
         raw = self._actions_api("GET", repo, identity, f"runs/{urllib.parse.quote(run_id, safe='')}")
-        return WorkflowRun(
+        return CiRun(
             id=run_id,
             url=str(raw.get("html_url") or ""),
             completed=raw.get("status") == RUN_COMPLETED,

@@ -738,8 +738,8 @@ class SignedPush(ABC):
 
 
 @dataclass(frozen=True)
-class WorkflowRun:
-    """One run of a CI workflow. ``conclusion`` is the host's result, empty until ``completed``."""
+class CiRun:
+    """One CI run. ``conclusion`` is the host's result, empty until ``completed``."""
 
     id: str
     url: str
@@ -747,21 +747,19 @@ class WorkflowRun:
     conclusion: str = ""
 
 
-class WorkflowDispatch(ABC):
-    """Code-host capability: start a CI workflow as a separate dispatch identity and read its run.
+class CiRunner(ABC):
+    """Code-host capability: start a CI run as a separate CI identity and read its state.
 
     Optional like :class:`SignedPush`, with the same rule for credentials (ADR 0078, decision 9): minted on demand,
     narrowed to the repository and the one permission needed, never outside the server process. The identity is not
-    the push identity: whoever can write workflow files must not hold the right to run and erase them too."""
+    the push identity: whoever can change CI definitions must not hold the right to run them or delete their logs too."""
 
     @abstractmethod
-    def dispatch_workflow(
-        self, repo: str, identity: str, workflow: str, ref: str, inputs: Mapping[str, str]
-    ) -> WorkflowRun:
+    def start_ci_run(self, repo: str, identity: str, workflow: str, ref: str, inputs: Mapping[str, str]) -> CiRun:
         """Start ``workflow`` (file name) at ``ref`` and return the run it started. Raises :class:`HostingError`."""
 
     @abstractmethod
-    def workflow_run(self, repo: str, identity: str, run_id: str) -> WorkflowRun:
+    def ci_run(self, repo: str, identity: str, run_id: str) -> CiRun:
         """The current state of run ``run_id``. Raises :class:`HostingError`."""
 
 

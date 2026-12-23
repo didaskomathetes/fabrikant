@@ -53,6 +53,8 @@ def _type_of(sub: dict) -> str:
     if "enum" in sub:
         return " \\| ".join(f"`{v}`" for v in sub["enum"])
     t = sub.get("type")
+    if isinstance(t, list):
+        return " / ".join(_type_of({**sub, "type": kind}) for kind in t)
     if t == "object":
         return "object"
     if t == "array":

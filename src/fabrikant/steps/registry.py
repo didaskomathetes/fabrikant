@@ -382,15 +382,15 @@ def _alert_route_intent(step: dict, run_ctx: dict[str, object] | None = None) ->
     return t("intent.alert_route")
 
 
-def _workflow_dispatch_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
-    """Workflow dispatch step: the workflow, its ref, the repo and every input the workflow gets."""
-    from .workflow_dispatch import input_templates
+def _ci_run_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
+    """CI run step: the workflow, its ref, the repo and every input the run gets."""
+    from .ci_run import input_templates
 
-    raw = step.get("workflow_inputs")
+    raw = step.get("inputs")
     sent = input_templates(step, run_ctx or {}) if isinstance(raw, dict) else {}
     inputs = ", ".join(f"{k}={v}" for k, v in sent.items()) or "-"
     return t(
-        "intent.workflow_dispatch",
+        "intent.ci_run",
         workflow=step.get("workflow"),
         ref=step.get("ref"),
         repo=step.get("repo", ""),
@@ -422,7 +422,7 @@ BUILTIN_INTENTS: dict[str, IntentFn] = {
     "state": _state_intent,
     "verify": _verify_intent,
     "alert_route": _alert_route_intent,
-    "workflow_dispatch": _workflow_dispatch_intent,
+    "ci_run": _ci_run_intent,
 }
 
 

@@ -60,7 +60,7 @@ from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module
     STEP_IMAGE_KEY,
 )
 from ..secrets import redact_text
-from ..steps import extra_context, workflow_dispatch
+from ..steps import ci_run, extra_context
 from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 from . import schema, snapshot, sources
@@ -850,8 +850,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
                 errs += _validate_step_pr_review(chk, cwhere, spec)
             elif t == "verify":  # nested verify: validate its checks recursively
                 errs += _validate_step_verify(chk, cwhere, spec)
-            elif t == workflow_dispatch.STEP_TYPE:  # a check has no approval gate of its own
-                errs.append(_t("steps.workflow_dispatch.not_in_verify", where=cwhere))
+            elif t == ci_run.STEP_TYPE:  # a check has no approval gate of its own
+                errs.append(_t("steps.ci_run.not_in_verify", where=cwhere))
             elif t == "git":  # nested git: same rules as a top-level git step (detach)
                 errs += _validate_step_git(chk, cwhere, spec)
     return errs
@@ -895,7 +895,7 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
 
 
 # Step types whose `repo` defaults to the project-level `github:`.
-REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation", "workflow_dispatch"})
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation", "ci_run"})
 
 
 def with_default_repo(spec: dict, step: dict) -> dict:
@@ -914,8 +914,8 @@ def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
 
 
-def _validate_step_workflow_dispatch(st: dict, where: str, spec: dict) -> list[str]:
-    return workflow_dispatch.validate_step(st, spec, where) + _validate_int_field(st, "timeout", where, 1)
+def _validate_step_ci_run(st: dict, where: str, spec: dict) -> list[str]:
+    return ci_run.validate_step(st, spec, where) + _validate_int_field(st, "timeout", where, 1)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
@@ -967,7 +967,7 @@ _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "pr_review": _validate_step_pr_review,
     "pr_merge": _validate_step_pr_merge,
     alerts.STEP_TYPE: _validate_step_alert_route,
-    workflow_dispatch.STEP_TYPE: _validate_step_workflow_dispatch,
+    ci_run.STEP_TYPE: _validate_step_ci_run,
 }
 
 

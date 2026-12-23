@@ -3,6 +3,7 @@ agent, http, issue, llm, notify, state, review, verify, alert_route)."""
 
 from .agent import _step_agent, _step_agent_backend
 from .alert_route import _step_alert_route
+from .ci_run import _step_ci_run
 from .escalation import _step_escalation
 from .git import _git, _step_git
 from .http import _step_http
@@ -17,7 +18,6 @@ from .review import _step_review
 from .shell import _step_shell
 from .state import _step_state
 from .verify import _step_verify
-from .workflow_dispatch import _step_workflow_dispatch
 
 __all__ = [
     "_git",
@@ -40,6 +40,6 @@ __all__ = [
     "_step_shell",
     "_step_state",
     "_step_verify",
-    "_step_workflow_dispatch",
+    "_step_ci_run",
     "_validate_schema",
 ]

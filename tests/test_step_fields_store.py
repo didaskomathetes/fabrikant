@@ -162,7 +162,7 @@ NO_RESULT_FIELDS = {
     "pr",
     "pr_merge",
     "state",
-    "workflow_dispatch",
+    "ci_run",
 }
 
 

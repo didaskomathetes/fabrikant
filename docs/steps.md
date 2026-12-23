@@ -18,7 +18,7 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 | `notify` | `message`, `slack`, `webhooks`                                | Notification as a step; without channels = log only |
 | `state`  | `action` (`get`\|`set`\|`add`), `key`, `value` (substitution allowed), `file` (default `state/<project>.json`) | Persistent state across runs (JSON, atomic write). Emits `state_value` as a variable. For "already processed" counters, round caps, last-seen in cron loops. See [examples](#state-examples) |
 | `alert_route` | `routes: {category: loop}`, `fallback` | Deterministic routing `{category}` → hotfix loop (no LLM); unmapped → `fallback` or no hotfix. Targets (`none` or another loop of the project) and route cycles are checked at spec load. See [Incident round trip](triggers.md#incident-round-trip) |
-| `workflow_dispatch` | `workflow`, `ref`, `workflow_inputs`, `repo`, `timeout` (default 3600 s) | After an approval, start a CI workflow as the project's `dispatch_identity` and wait for its result. See [`workflow_dispatch`](#workflow_dispatch) |
+| `ci_run` | `workflow`, `ref`, `inputs`, `repo`, `timeout` (default 3600 s) | After an approval, start a CI run as the project's `ci_identity` and wait for its result. See [`ci_run`](#ci_run) |
 | `verify` | `checks: [{type, ...}]` (each check a normal step def: `shell`\|`http`\|...) | Check-list semantics: all checks are run, output per check goes into the run record. All green → `pass`; one red → `fail` with check name + output. **Caution:** sub-checks have full step semantics — `llm` checks mutate the ctx, `state` checks persist. LLM judges / screenshot diffs may be added later as check types |
 | `issue`  | `action` (`create`\|`create_from_file`\|`edit`\|`label`\|`close`\|`list`\|`block`), `repo`, `number` (except `create`/`list`; default `{issue_number}`), `file`, `title`, `body`, `labels`, `remove_labels`, `state`, `comment`, `append`, `unless_contains`, `only_if`, `skip_if_empty` | Native GitHub issue operation (REST, no shell/`gh`, no LLM); see [`issue` step](#issue-step) |
 | `review` | `model` (required), `backend`/`endpoint` (as `agent`), `target` (optional), `prompt_file` (optional; resolved as for `agent`) | Cross-model cold critic (ADR 0003): agent session with a **different model** than the builder step (engine check). The reviewer answers with a JSON verdict (`approved`\|`changes_requested` + findings, optional `acceptance` — AC verification `[{criterion, status: met\|unmet\|unverifiable, evidence}]`, ADR 0013; invalid → no verdict). Finding text is mapped from common alternative keys (`description`, `title`, …); a finding without text under any of them → no verdict (an empty `- [severity]` line is never posted). → lands in the run record (`step.review`). `changes_requested` → run `fail`. `target` default: output of the last agent step. See [example](#review-example) |
@@ -55,7 +55,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
-| `workflow_dispatch` | `workflow`, `ref` | `timeout`, `repo`, `workflow_inputs`, `optional_inputs` |
+| `ci_run` | `workflow`, `ref` | `inputs`, `timeout`, `repo`, `optional_inputs` |
 
 <!-- [[[end]]] -->
 
@@ -132,33 +132,34 @@ agent's CLI; credentials never live in an image (they reach the step through the
 The image only applies where the step runs isolated: a shell step needs `sandboxed: true`, an agent step a
 backend (a legacy `cmd` runs on the host).
 
-## `workflow_dispatch`
+## `ci_run`
 
-Starts a GitHub Actions workflow that declares `on: workflow_dispatch` and waits for its run:
+Starts a CI run and waits for its result. On GitHub, the first supported host, `workflow` names a GitHub Actions
+workflow that declares `on: workflow_dispatch`:
 
 ```yaml
-dispatch_identity: workflow_dispatcher   # project key: a GitHub App with only "Actions: write"
+ci_identity: ci_starter                  # project key: a GitHub App with only "Actions: write"
 loops:
   eval:
     steps:
       - name: eval
-        type: workflow_dispatch
+        type: ci_run
         approval: true                   # required
         workflow: eval.yml               # literal
         ref: main                        # literal: whose version of the workflow runs
-        workflow_inputs: {branch: "{pr_head_ref}", sha: "{pr_head_sha}"}
+        inputs: {branch: "{pr_head_ref}", sha: "{pr_head_sha}"}
         timeout: 10800
         gate: false                      # optional: a red run does not fail the loop
 ```
 
 - An input whose run variable is not set fails the step, unless `optional_inputs: [name]` lists it: then it is left out
   and the workflow's own default applies.
-- Only `workflow_inputs` may use run variables; the approval card shows the filled-in values. The workflow must treat
+- Only `inputs` may use run variables; the approval card shows the filled-in values. The workflow must treat
   them as untrusted.
 - Result: `success` passes; `failure` fails as `outcome`; anything else (cancelled, still running after `timeout`) as
-  `environment`. Later steps can use `{workflow_run_url}` and `{workflow_conclusion}`.
-- Cancelling the fabrikant run stops the wait, not the workflow. A dispatch is never repeated automatically.
-- It cannot be a `verify` check, and `dispatch_identity` must differ from `push_identity`. Setup:
+  `environment`. Later steps can use `{ci_run_url}` and `{ci_conclusion}`.
+- Cancelling the fabrikant run stops the wait, not the CI run. A CI run is never started again automatically.
+- It cannot be a `verify` check, and `ci_identity` must differ from `push_identity`. Setup:
   [configuration](configuration.md). GitLab is not supported.
 
 ## `pr_merge` and merge queues
