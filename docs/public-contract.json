@@ -773,7 +773,6 @@
   "spec/step-type/ci_run": {},
   "spec/step-type/ci_run/inputs": {"constraint": true},
   "spec/step-type/ci_run/ref": {"constraint": true, "required": true},
-  "spec/step-type/ci_run/workflow": {"constraint": true, "required": true},
   "spec/step-type/escalation": {},
   "spec/step-type/git": {},
   "spec/step-type/http": {},

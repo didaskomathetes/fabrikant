@@ -384,14 +384,14 @@ def _alert_route_intent(step: dict, run_ctx: dict[str, object] | None = None) ->
 
 def _ci_run_intent(step: dict, run_ctx: dict[str, object] | None = None) -> str:
     """CI run step: the workflow, its ref, the repo and every input the run gets."""
-    from .ci_run import input_templates
+    from .ci_run import input_templates, workflow_label
 
     raw = step.get("inputs")
     sent = input_templates(step, run_ctx or {}) if isinstance(raw, dict) else {}
     inputs = ", ".join(f"{k}={v}" for k, v in sent.items()) or "-"
     return t(
         "intent.ci_run",
-        workflow=step.get("workflow"),
+        workflow=workflow_label(step),
         ref=step.get("ref"),
         repo=step.get("repo", ""),
         inputs=inputs,

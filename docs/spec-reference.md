@@ -185,7 +185,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `adr_paths` | list of string | optional | human_gate: paths whose touch always makes the gate critical (default: docs/adr). |
 | `llm` | boolean | optional | human_gate: use an LLM critique in addition to the heuristics. |
 | `routes` | object | optional | alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic. |
-| `workflow` | string | optional | ci_run: workflow file name, e.g. eval.yml (literal, no variables). |
+| `workflow` | string | optional | ci_run: the workflow to start (literal, no variables). The code host decides whether it is required and which names are valid. GitHub: required, a workflow file name, e.g. eval.yml. |
 | `ref` | string | optional | ci_run: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch. |
 | `optional_inputs` | list of string | optional | ci_run: names of `inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes. |
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
@@ -285,7 +285,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `review` | `model` |
 | `pr_review` | `model` |
 | `alert_route` | `routes` |
-| `ci_run` | `workflow`, `ref` |
+| `ci_run` | `ref` |
 
 ## Trigger types: required fields
 

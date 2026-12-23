@@ -49,7 +49,7 @@ from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
-from ..gitauth import origin_url
+from ..gitauth import origin_url, project_remote
 from ..gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from ..hosting import registered_providers
 from ..hosting.select import HOSTING_KEY
@@ -996,9 +996,7 @@ def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
     code host whose capability a `decide` rule needs, when `hosting:` does not name it."""
     if spec.get(pushpolicy.PROTECTED_PATHS_KEY) is None and spec.get(pushpolicy.PUSH_IDENTITY_KEY) is None:
         return []
-    root = spec.get("root")
-    remote = origin_url(Path(root)) if check_root and isinstance(root, str) and Path(root).is_dir() else ""
-    return pushpolicy.validate(spec, remote=remote or None)
+    return pushpolicy.validate(spec, remote=project_remote(spec) if check_root else None)
 
 
 def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:

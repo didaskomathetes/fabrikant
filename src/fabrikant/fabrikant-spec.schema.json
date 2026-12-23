@@ -707,7 +707,7 @@
           "additionalProperties": { "type": "string" },
           "description": "alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic."
         },
-        "workflow": { "x-types": ["ci_run"], "type": "string", "description": "ci_run: workflow file name, e.g. eval.yml (literal, no variables)." },
+        "workflow": { "x-types": ["ci_run"], "type": "string", "description": "ci_run: the workflow to start (literal, no variables). The code host decides whether it is required and which names are valid. GitHub: required, a workflow file name, e.g. eval.yml." },
         "ref": { "x-types": ["ci_run"], "type": "string", "description": "ci_run: branch or tag whose version of the workflow runs (literal, no variables); use the protected default branch." },
         "optional_inputs": { "x-types": ["ci_run"], "type": "array", "items": { "type": "string" }, "description": "ci_run: names of `inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes." },
         "fallback": { "x-types": ["alert_route"], "type": "string", "description": "alert_route: target loop for unknown categories." },
@@ -763,7 +763,7 @@
         },
         {
           "if": { "properties": { "type": { "const": "ci_run" } } },
-          "then": { "required": ["workflow", "ref"], "properties": { "inputs": { "type": "object" } } }
+          "then": { "required": ["ref"], "properties": { "inputs": { "type": "object" } } }
         },
         {
           "if": { "properties": { "type": { "const": "pr_merge" } } },

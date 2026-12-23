@@ -23,6 +23,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -737,14 +738,25 @@ class SignedPush(ABC):
         raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
 
 
+class CiConclusion(StrEnum):
+    """Result of a completed CI run, the same on every host; each adapter maps its own values to these."""
+
+    SUCCESS = "success"
+    FAILURE = "failure"  # the run's own verdict: it ran and is red
+    CANCELED = "canceled"
+    OTHER = "other"  # no verdict: timed out on the host, skipped, or a value the adapter does not know
+
+
 @dataclass(frozen=True)
 class CiRun:
-    """One CI run. ``conclusion`` is the host's result, empty until ``completed``."""
+    """One CI run. ``conclusion`` is set once it is ``completed``; ``raw_conclusion`` is the host's own word for it,
+    for people to read, never to compare."""
 
     id: str
     url: str
     completed: bool = False
-    conclusion: str = ""
+    conclusion: CiConclusion | None = None
+    raw_conclusion: str = ""
 
 
 class CiRunner(ABC):
@@ -755,8 +767,17 @@ class CiRunner(ABC):
     the push identity: whoever can change CI definitions must not hold the right to run them or delete their logs too."""
 
     @abstractmethod
-    def start_ci_run(self, repo: str, identity: str, workflow: str, ref: str, inputs: Mapping[str, str]) -> CiRun:
-        """Start ``workflow`` (file name) at ``ref`` and return the run it started. Raises :class:`HostingError`."""
+    def workflow_error(self, workflow: str | None) -> str | None:
+        """Why this host cannot start ``workflow`` (``None``: the spec names none), or ``None`` if it can.
+
+        The host decides whether a workflow is required and what names one. Called at spec load: no network."""
+
+    @abstractmethod
+    def start_ci_run(
+        self, repo: str, identity: str, workflow: str | None, ref: str, inputs: Mapping[str, str]
+    ) -> CiRun:
+        """Start ``workflow`` (valid per :meth:`workflow_error`) at ``ref`` and return the run it started. Raises
+        :class:`HostingError`."""
 
     @abstractmethod
     def ci_run(self, repo: str, identity: str, run_id: str) -> CiRun:

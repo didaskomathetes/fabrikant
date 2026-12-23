@@ -6,10 +6,11 @@ or a sandbox. The step always waits for a human first: spec validation requires 
 step inside ``verify``, whose checks have no gate of their own; the handler checks it again.
 
 ``workflow`` and ``ref`` are literals, so run variables (which may hold agent or issue text) reach the CI run only
-as ``inputs``, which the approval card shows.
+as ``inputs``, which the approval card shows. Whether ``workflow`` is required and what names one is the code host's
+rule (:meth:`~fabrikant.hosting.CiRunner.workflow_error`), checked at spec load.
 
-Later steps read ``{ci_run_url}`` and ``{ci_conclusion}`` (the host's value, ``timed_out_waiting`` when the
-wait ended first), also with ``gate: false``."""
+Later steps read ``{ci_run_url}`` and ``{ci_conclusion}`` (a :class:`~fabrikant.hosting.CiConclusion` value, the
+same on every host, or ``timed_out_waiting`` when the wait ended first), also with ``gate: false``."""
 
 from __future__ import annotations
 
@@ -20,25 +21,45 @@ from collections.abc import Mapping
 from .. import cancellation, pushpolicy
 from ..context import _substitute, missing_vars
 from ..failures import ConfigError, FailureKind, failed
-from ..hosting import CiRun, HostingError, ci_runner_host, current_spec
+from ..gitauth import project_remote
+from ..hosting import CiConclusion, CiRun, CiRunner, HostingError, ci_runner_host, current_spec, repo_host
+from ..hosting.select import HOSTING_KEY
 from ..i18n import t
 
 IDENTITY_KEY = "ci_identity"
 STEP_TYPE = "ci_run"
 DEFAULT_TIMEOUT_S = 3600
 POLL_INTERVAL_S = 30
-CONCLUSION_SUCCESS = "success"
-CONCLUSION_FAILURE = "failure"
+#: ``{ci_conclusion}`` when the wait ended before the run did; not a result of the run.
 STILL_RUNNING = "timed_out_waiting"
 RUN_URL_VAR = "ci_run_url"
 CONCLUSION_VAR = "ci_conclusion"
-#: A workflow file name, not a path; the host resolves it below its workflow directory.
-WORKFLOW_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml")
 REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
 
-def _is_literal(value: object, pattern: re.Pattern[str]) -> bool:
-    return isinstance(value, str) and pattern.fullmatch(value) is not None
+def _repo(step: Mapping[str, object], spec: Mapping[str, object]) -> str:
+    """The step's repository, else the project's; empty if neither names one."""
+    return str(step.get("repo") or spec.get("github") or "")
+
+
+def _host(step: Mapping[str, object], spec: Mapping[str, object]) -> CiRunner | None:
+    """The code host that runs the step's CI. Without ``hosting:`` the repository picks it when it is a URL, else
+    the project's origin does: a bare ``owner/name`` names no host."""
+    repo = _repo(step, spec)
+    remote = repo if spec.get(HOSTING_KEY) or repo_host(repo) else project_remote(spec)
+    return ci_runner_host(dict(spec), remote)
+
+
+def _workflow_error(step: Mapping[str, object], spec: Mapping[str, object]) -> str | None:
+    """What is wrong with ``workflow``: it is a literal on every host, the rest is the host's rule."""
+    workflow = step.get("workflow")
+    if workflow is not None and not (isinstance(workflow, str) and workflow.strip() and not missing_vars(workflow, {})):
+        return t("steps.ci_run.workflow_literal")
+    try:
+        host = _host(step, spec)
+    except HostingError as e:
+        return str(e)
+    return host.workflow_error(workflow) if host else None  # a host without the capability is refused by the step
 
 
 def validate_step(step: Mapping[str, object], spec: Mapping[str, object], where: str) -> list[str]:
@@ -46,11 +67,12 @@ def validate_step(step: Mapping[str, object], spec: Mapping[str, object], where:
     errs = []
     if step.get("approval") is not True:
         errs.append(t("steps.ci_run.needs_approval", where=where))
-    if not _is_literal(step.get("workflow"), WORKFLOW_RE):
-        errs.append(t("steps.ci_run.workflow_literal", where=where))
-    if not _is_literal(step.get("ref"), REF_RE):
+    if error := _workflow_error(step, spec):
+        errs.append(f"{where}: {error}")
+    ref = step.get("ref")
+    if not (isinstance(ref, str) and REF_RE.fullmatch(ref)):
         errs.append(t("steps.ci_run.ref_literal", where=where))
-    if not (step.get("repo") or spec.get("github")):
+    if not _repo(step, spec):
         errs.append(t("steps.ci_run.needs_repo", where=where))
     identity = spec.get(IDENTITY_KEY)
     if identity is None:
@@ -60,6 +82,11 @@ def validate_step(step: Mapping[str, object], spec: Mapping[str, object], where:
     elif identity == spec.get(pushpolicy.PUSH_IDENTITY_KEY):
         errs.append(t("steps.ci_run.identity_is_pusher", where=where, key=IDENTITY_KEY))
     return errs
+
+
+def workflow_label(step: Mapping[str, object]) -> str:
+    """The step's workflow for messages and the approval card; ``-`` on a host that needs none."""
+    return str(step.get("workflow") or "-")
 
 
 def input_templates(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, str]:
@@ -86,12 +113,15 @@ def _inputs(step: Mapping[str, object], ctx: Mapping[str, object]) -> dict[str, 
 
 
 def _result(ctx: dict, run: CiRun) -> dict:
-    """Step result of a completed run. Only ``failure`` is the CI run's own verdict (``outcome``)."""
-    ctx[CONCLUSION_VAR] = run.conclusion
-    summary = t("steps.ci_run.finished", conclusion=run.conclusion or "?", url=run.url)
-    if run.conclusion == CONCLUSION_SUCCESS:
+    """Step result of a completed run. Only ``failure`` is the CI run's own verdict (``outcome``).
+
+    The summary shows the host's own word, which says more than ``other``."""
+    conclusion = run.conclusion or CiConclusion.OTHER
+    ctx[CONCLUSION_VAR] = conclusion.value
+    summary = t("steps.ci_run.finished", conclusion=run.raw_conclusion or conclusion.value, url=run.url)
+    if conclusion is CiConclusion.SUCCESS:
         return {"ok": True, "summary": summary}
-    return failed(summary, FailureKind.OUTCOME if run.conclusion == CONCLUSION_FAILURE else FailureKind.ENVIRONMENT)
+    return failed(summary, FailureKind.OUTCOME if conclusion is CiConclusion.FAILURE else FailureKind.ENVIRONMENT)
 
 
 def _step_ci_run(ctx: dict, step: dict, emit) -> dict:
@@ -99,21 +129,21 @@ def _step_ci_run(ctx: dict, step: dict, emit) -> dict:
     spec = current_spec()
     if errors := validate_step(step, spec, STEP_TYPE):
         raise ConfigError("; ".join(errors))
-    host = ci_runner_host(spec)
+    host = _host(step, spec)
     if host is None:
         raise ConfigError(t("steps.ci_run.host_unsupported"))
-    repo, identity = str(step.get("repo") or spec.get("github")), str(spec[IDENTITY_KEY])
+    repo, identity = _repo(step, spec), str(spec[IDENTITY_KEY])
     timeout = int(step.get("timeout", DEFAULT_TIMEOUT_S))
     inputs = _inputs(step, ctx)
     run_ref = {"project": ctx.get("project"), "run_id": ctx.get("run_id")}
     cancellation.wait(0, **run_ref)  # a cancel recorded before the side effect wins
     try:
-        run = host.start_ci_run(repo, identity, step["workflow"], step["ref"], inputs)
+        run = host.start_ci_run(repo, identity, step.get("workflow"), step["ref"], inputs)
     except (HostingError, OSError) as e:
         # Never retried automatically: the host may have started the run before the connection broke.
         return failed(t("steps.ci_run.not_started", error=e), FailureKind.ENVIRONMENT)
     ctx[RUN_URL_VAR], ctx[CONCLUSION_VAR] = run.url, STILL_RUNNING
-    emit(t("steps.ci_run.started", workflow=step["workflow"], url=run.url))
+    emit(t("steps.ci_run.started", workflow=workflow_label(step), url=run.url))
     deadline = time.monotonic() + timeout
     while not run.completed:
         if time.monotonic() >= deadline:

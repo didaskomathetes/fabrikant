@@ -55,7 +55,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
-| `ci_run` | `workflow`, `ref` | `inputs`, `timeout`, `repo`, `optional_inputs` |
+| `ci_run` | `ref` | `inputs`, `timeout`, `repo`, `workflow`, `optional_inputs` |
 
 <!-- [[[end]]] -->
 
@@ -145,7 +145,7 @@ loops:
       - name: eval
         type: ci_run
         approval: true                   # required
-        workflow: eval.yml               # literal
+        workflow: eval.yml               # literal; GitHub requires a workflow file name
         ref: main                        # literal: whose version of the workflow runs
         inputs: {branch: "{pr_head_ref}", sha: "{pr_head_sha}"}
         timeout: 10800
@@ -154,10 +154,21 @@ loops:
 
 - An input whose run variable is not set fails the step, unless `optional_inputs: [name]` lists it: then it is left out
   and the workflow's own default applies.
+- The code host decides whether `workflow` is required and which names are valid; a wrong one is refused when the spec
+  loads. GitHub requires the file name of a workflow, without a path.
 - Only `inputs` may use run variables; the approval card shows the filled-in values. The workflow must treat
   them as untrusted.
-- Result: `success` passes; `failure` fails as `outcome`; anything else (cancelled, still running after `timeout`) as
-  `environment`. Later steps can use `{ci_run_url}` and `{ci_conclusion}`.
+- Later steps can use `{ci_run_url}` and `{ci_conclusion}`, whose values are the same on every code host. The step summary
+  shows the host's own value:
+
+  | `{ci_conclusion}` | Meaning | Step |
+  |---|---|---|
+  | `success` | the run is green | passes |
+  | `failure` | the run is red | fails as `outcome` |
+  | `canceled` | the run was cancelled | fails as `environment` |
+  | `other` | any other end, e.g. GitHub's `timed_out`, `skipped` or `action_required` | fails as `environment` |
+  | `timed_out_waiting` | still running after `timeout` | fails as `environment` |
+
 - Cancelling the fabrikant run stops the wait, not the CI run. A CI run is never started again automatically.
 - It cannot be a `verify` check, and `ci_identity` must differ from `push_identity`. Setup:
   [configuration](configuration.md). GitLab is not supported.

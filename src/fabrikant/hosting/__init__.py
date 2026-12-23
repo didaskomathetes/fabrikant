@@ -19,6 +19,7 @@ from __future__ import annotations
 from .base import (
     GITHUB_HOST,
     BaseProvider,
+    CiConclusion,
     CiRun,
     CiRunner,
     Comment,
@@ -80,6 +81,7 @@ __all__ = [
     "SignedPush",
     "CiRunner",
     "CiRun",
+    "CiConclusion",
     "ci_runner_host",
     "WebhookEvent",
     "change_key",
