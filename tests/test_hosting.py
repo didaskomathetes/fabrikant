@@ -268,6 +268,19 @@ class TestGitLabBehaviour:
         with pytest.raises(HostingNotSupported):
             GitLabProvider().issue_dependencies("o/n", 1)
 
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda: GitLabProvider().add_sub_issue("o/n", 1, sub_issue_id=101),
+            lambda: GitLabProvider().issue_milestone("o/n", 1),
+            lambda: GitLabProvider().set_issue_milestone("o/n", 1, 7),
+            lambda: GitLabProvider().create_issue("o/n", "t", milestone=7),
+        ],
+    )
+    def test_sub_issue_and_milestone_not_supported(self, call):
+        with pytest.raises(HostingNotSupported):
+            call()
+
     def test_compare_uses_two_directions(self, monkeypatch):
         calls: list[str] = []
 
@@ -756,6 +769,66 @@ class TestGitHubCompare:
         assert (res.ahead_by, res.behind_by) == (3, 1)
 
 
+# --------------------------------------------------------------------------- GitHub sub-issues and milestones
+
+
+class TestGitHubSubIssuesAndMilestones:
+    def _record(self, monkeypatch, *responses):
+        """Fake ``_api`` returning ``responses`` in order and recording calls."""
+        calls: list[tuple[str, str, dict | None]] = []
+        queue = list(responses)
+
+        def fake(self_, method, path, payload=None):
+            calls.append((method, path, payload))
+            return queue.pop(0) if queue else {}
+
+        monkeypatch.setattr(GitHubProvider, "_api", fake)
+        return calls
+
+    def test_add_sub_issue_posts_child_id_to_parent(self, monkeypatch):
+        calls = self._record(monkeypatch, {})
+        GitHubProvider().add_sub_issue("o/r", 12, sub_issue_id=101)
+        assert calls == [("POST", "/repos/o/r/issues/12/sub_issues", {"sub_issue_id": 101})]
+
+    def test_issue_milestone_returns_parent_milestone_number(self, monkeypatch):
+        calls = self._record(monkeypatch, {"number": 12, "milestone": {"number": 7, "title": "v1"}})
+        assert GitHubProvider().issue_milestone("o/r", 12) == 7
+        assert calls == [("GET", "/repos/o/r/issues/12", None)]
+
+    @pytest.mark.parametrize("raw", [{}, {"milestone": None}, {"milestone": {"title": "v1"}}, {"milestone": "?"}])
+    def test_issue_milestone_absent_or_malformed_is_none(self, monkeypatch, raw):
+        self._record(monkeypatch, raw)
+        assert GitHubProvider().issue_milestone("o/r", 12) is None
+
+    def test_issue_milestone_direct_number_and_bool_is_ignored(self, monkeypatch):
+        self._record(monkeypatch, {"milestone": "9"}, {"milestone": True})
+        assert GitHubProvider().issue_milestone("o/r", 12) == 9
+        assert GitHubProvider().issue_milestone("o/r", 12) is None
+
+    def test_create_issue_carries_milestone_when_present(self, monkeypatch):
+        calls = self._record(monkeypatch, {"number": 13, "id": 113, "milestone": {"number": 7}})
+        out = GitHubProvider().create_issue("o/r", "child", "body", ["a"], milestone=7)
+        assert out.milestone == 7
+        assert calls == [
+            (
+                "POST",
+                "/repos/o/r/issues",
+                {"title": "child", "body": "body", "labels": ["a"], "milestone": 7},
+            )
+        ]
+
+    def test_create_issue_without_milestone_omits_field(self, monkeypatch):
+        calls = self._record(monkeypatch, {"number": 13})
+        out = GitHubProvider().create_issue("o/r", "child")
+        assert out.milestone is None
+        assert calls == [("POST", "/repos/o/r/issues", {"title": "child", "body": ""})]
+
+    def test_set_issue_milestone_patches_issue(self, monkeypatch):
+        calls = self._record(monkeypatch, {})
+        GitHubProvider().set_issue_milestone("o/r", 13, 7)
+        assert calls == [("PATCH", "/repos/o/r/issues/13", {"milestone": 7})]
+
+
 # --------------------------------------------------------------------------- GitLab errors say what was rejected
 
 
@@ -1151,6 +1224,9 @@ class TestBaseProvider:
             lambda: p.post_review("o/n", 1, event="APPROVE"),
             lambda: p.compare("o/n", "a", "b"),
             lambda: p.issue_dependencies("o/n", 1),
+            lambda: p.add_sub_issue("o/n", 1, sub_issue_id=101),
+            lambda: p.issue_milestone("o/n", 1),
+            lambda: p.set_issue_milestone("o/n", 1, 7),
             lambda: p.commit_files("o/n", "b", "m", []),
         ):
             with pytest.raises(HostingNotSupported):

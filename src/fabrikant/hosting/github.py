@@ -93,6 +93,19 @@ def _labels_param(labels: list[str]) -> str:
     return ",".join(urllib.parse.quote(x, safe="") for x in labels)
 
 
+def _milestone_number(raw: dict) -> int | None:
+    """The milestone number from a GitHub issue payload; ``None`` when unset or malformed."""
+    milestone = raw.get("milestone")
+    if isinstance(milestone, dict):
+        milestone = milestone.get("number")
+    if milestone is None or isinstance(milestone, bool):
+        return None
+    try:
+        return int(milestone)
+    except (TypeError, ValueError):
+        return None
+
+
 def _issue_from(raw: dict) -> Issue:
     # Lenient: partial responses (e.g. a body-only GET) must not crash the parse.
     return Issue(
@@ -103,6 +116,7 @@ def _issue_from(raw: dict) -> Issue:
         labels=_label_names(raw),
         url=str(raw.get("html_url", "")),
         is_pr="pull_request" in raw,
+        milestone=_milestone_number(raw),
         raw=raw,
     )
 
@@ -526,10 +540,12 @@ class GitHubProvider(Provider, SignedPush):
         raise HostingConfigError(f"unparseable GitHub repo ref: {ref!r}")
 
     # -- issues --------------------------------------------------------------
-    def create_issue(self, ref, title, body="", labels=None):
+    def create_issue(self, ref, title, body="", labels=None, milestone=None):
         payload: dict[str, Any] = {"title": title, "body": body}
         if labels:
             payload["labels"] = list(labels)
+        if milestone is not None:
+            payload["milestone"] = milestone
         return _issue_from(self._api("POST", f"/repos/{ref}/issues", payload))
 
     def get_issue(self, ref, number):
@@ -778,6 +794,16 @@ class GitHubProvider(Provider, SignedPush):
 
     def remove_issue_dependency(self, ref, number, *, blocker_id):
         self._api("DELETE", f"/repos/{ref}/issues/{number}/dependencies/blocked_by/{blocker_id}")
+
+    # -- sub-issues and milestones (GitHub-only) -----------------------------
+    def add_sub_issue(self, ref, number, sub_issue_id):
+        self._api("POST", f"/repos/{ref}/issues/{number}/sub_issues", {"sub_issue_id": sub_issue_id})
+
+    def issue_milestone(self, ref, number):
+        return self.get_issue(ref, number).milestone
+
+    def set_issue_milestone(self, ref, number, milestone):
+        self._api("PATCH", f"/repos/{ref}/issues/{number}", {"milestone": milestone})
 
     # -- API commits (commit_via: api) ---------------------------------------
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):

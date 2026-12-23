@@ -428,7 +428,9 @@ class GitLabProvider(Provider):
         return RepoRef(self._host, owner, name.removesuffix(".git"))
 
     # -- issues --------------------------------------------------------------
-    def create_issue(self, ref, title, body="", labels=None):
+    def create_issue(self, ref, title, body="", labels=None, milestone=None):
+        if milestone is not None:
+            raise HostingNotSupported("gitlab: issue milestones (GitHub-only, #734)")
         payload: dict[str, Any] = {"title": title, "description": body}
         if labels:
             payload["labels"] = ",".join(labels)
@@ -716,6 +718,16 @@ class GitLabProvider(Provider):
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
         raise HostingNotSupported("gitlab: native issue dependencies (GitHub-only, ADR 0031)")
+
+    # -- sub-issues and milestones (GitHub-only) -----------------------------
+    def add_sub_issue(self, ref, number, sub_issue_id):
+        raise HostingNotSupported("gitlab: sub-issues (GitHub-only, #734)")
+
+    def issue_milestone(self, ref, number):
+        raise HostingNotSupported("gitlab: issue milestones (GitHub-only, #734)")
+
+    def set_issue_milestone(self, ref, number, milestone):
+        raise HostingNotSupported("gitlab: issue milestones (GitHub-only, #734)")
 
     # -- API commits (commit_via: api) ---------------------------------------
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
