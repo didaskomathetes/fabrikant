@@ -157,7 +157,16 @@ class CompatProvider(BaseProvider):
     def get_pr(self, ref: str, number: int) -> PullRequest:
         self._unsupported("get_pr")
 
-    def merge_pr(self, ref: str, number: int, *, method: str = "squash", sha: str | None = None) -> PullRequest:
+    def merge_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        method: str = "squash",
+        sha: str | None = None,
+        commit_title: str | None = None,
+        commit_message: str | None = None,
+    ) -> PullRequest:
         self._unsupported("merge_pr")
 
 

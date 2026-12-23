@@ -546,6 +546,7 @@
   "spec/$defs/step/blocked_by": {"types": ["string"]},
   "spec/$defs/step/body": {"types": ["string"]},
   "spec/$defs/step/branch": {"types": ["string"]},
+  "spec/$defs/step/breaking_mismatch": {"types": ["string"], "values": ["\"commits\"", "\"fail\"", "\"pr\""]},
   "spec/$defs/step/checks": {"types": ["array"]},
   "spec/$defs/step/checks/[]": {},
   "spec/$defs/step/cmd": {"types": ["string"]},

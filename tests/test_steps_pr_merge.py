@@ -262,9 +262,13 @@ def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
     assert res["ok"] is True
     upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
     merge = next(i for i, c in enumerate(calls) if c[1].endswith("/merge"))
-    # one poll finds the new head, verify it is the update merge, then straight to the merge — no check-wait polls
+    # one poll finds the new head, verify it is the update merge, then re-read the PR and its commits
+    # just before the direct squash merge — no check-wait polls
     assert calls[upd + 1] == ("GET", "/pulls/7", None)
-    assert calls[upd + 2] == ("GET", f"/commits/{NEW}", None) and merge == upd + 3
+    assert calls[upd + 2] == ("GET", f"/commits/{NEW}", None)
+    assert calls[upd + 3] == ("GET", "/pulls/7", None)
+    assert calls[merge - 1][0] == "GET" and "/pulls/7/commits" in calls[merge - 1][1]
+    assert merge == upd + 5
 
 
 def test_update_branch_checks_never_settle_merge_405_is_outcome(monkeypatch):
@@ -627,8 +631,9 @@ def test_update_branch_disabled_by_default(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)])
     pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
     # queue:auto reads the PR (already merged?), the engine reuses that read and polls the head's
-    # required checks once (nothing outstanding), then merges — still no update-branch anywhere.
-    assert [c[0] for c in calls] == ["GET", "GRAPHQL", "PUT"]
+    # required checks once (nothing outstanding), then re-reads the PR and its commits before the
+    # direct squash merge — still no update-branch anywhere.
+    assert [c[0] for c in calls] == ["GET", "GRAPHQL", "GET", "GET", "PUT"]
     assert not _updates(calls)
 
 

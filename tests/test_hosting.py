@@ -1514,11 +1514,9 @@ def test_gitlab_authenticated_login_and_note_order(monkeypatch):
 
 
 def test_port_defaults_for_commits():
-    from fabrikant.hosting.github import GitHubProvider
-
-    # pr_commits is not implemented by the GitHub adapter (port default → HostingNotSupported).
+    # pr_commits is optional on the port: a minimal BaseProvider keeps the documented gap.
     with pytest.raises(HostingNotSupported):
-        GitHubProvider().pr_commits("o/r", 1)
+        _MinimalProvider().pr_commits("o/r", 1)
 
 
 def test_github_commit_parents(monkeypatch):

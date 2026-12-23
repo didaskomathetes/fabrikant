@@ -91,6 +91,7 @@ never reach this, so their branches stay as the checkpoint-recovery source.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import threading
 import time
 import urllib.error
@@ -112,6 +113,7 @@ from ..hosting.base import (
 )
 from ..i18n import t
 from ..runmodel import FailureKind
+from . import pr_merge_breaking as breaking
 
 _MERGE_METHODS = ("squash", "merge", "rebase")
 _MERGE_REFUSED_STATUSES = frozenset({405, 409})  # GitHub: not mergeable or conflict/head changed
@@ -123,6 +125,9 @@ _UPDATE_CHECKS_POLL_INTERVAL_S = 15  # checks take minutes; polling every few se
 _UPDATE_MAX_ROUNDS = 3  # update-branch calls per step: the base may move on while the checks of an update run
 UPDATE_CHECKS_TIMEOUT_KEY = "update_branch_checks_timeout"  # step key (validated at spec load, see specs.py)
 DELETE_BRANCH_KEY = "delete_branch"  # step key: false keeps the work branch after the merge (default true)
+BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default pr)
+BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL = "pr", "commits", "fail"
+_BREAKING_MISMATCH_MODES = (BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL)
 
 QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER = "auto", "always", "never"
 _QUEUE_MODES = (QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER)
@@ -814,6 +819,16 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
             t("steps.pr_merge.queue_invalid", mode=queue_mode, allowed=", ".join(_QUEUE_MODES)),
             FailureKind.ENVIRONMENT,
         )
+    breaking_mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_PR).strip().lower()
+    if breaking_mode not in _BREAKING_MISMATCH_MODES:
+        return failed(
+            t(
+                "steps.pr_merge.breaking_mismatch_invalid",
+                mode=breaking_mode,
+                allowed=", ".join(_BREAKING_MISMATCH_MODES),
+            ),
+            FailureKind.ENVIRONMENT,
+        )
     provider = get_provider(repo)
     raw = _substitute(str(step.get("pr") or ""), ctx).strip() or str(ctx.get("pr_number") or "").strip()
     if not raw.isdigit():
@@ -947,6 +962,183 @@ def _apply_update_branch(
         return "", "", failed(f"pr_merge: update-branch failed (HTTP {e.code})", classify_http(e.code, e.headers))
 
 
+def _accepts_keyword(method: object, name: str) -> bool:
+    """Whether ``method`` accepts keyword ``name`` (explicitly or via ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(method).parameters.values()  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in parameters
+    )
+
+
+def _supports_commit_message(provider: Provider) -> bool:
+    """Whether the provider's ``merge_pr`` accepts ``commit_title`` and ``commit_message``."""
+    return _accepts_keyword(provider.merge_pr, "commit_title") and _accepts_keyword(provider.merge_pr, "commit_message")
+
+
+def _breaking_check(
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    pr: PullRequest,
+    step: dict,
+    emit: Emit,
+) -> tuple[dict | None, str, str, list[str]]:
+    """Run the direct-squash breaking check; returns ``(failure, title, message, report_lines)``."""
+    report: list[str] = []
+
+    def note(line: str) -> None:
+        emit(line)
+        report.append(line)
+
+    try:
+        commits = provider.pr_commits(repo, pr_number)
+    except (*_HOST_ERRORS, HostingNotSupported, AttributeError) as e:
+        note(t("steps.pr_merge.breaking_check_skipped", detail=str(e)[:200]))
+        return None, pr.title, pr.body, report
+    found = breaking.breaking_commits(commits)
+    pr_info = breaking.pr_text_breaking_info(pr.title, pr.body)
+    if found:
+        listing = "; ".join(f"{c.sha[:12]} {info.subject}" for c, info in found)
+        note(t("steps.pr_merge.breaking_commits", commits=listing))
+    else:
+        note(t("steps.pr_merge.breaking_commits_none"))
+    note(t("steps.pr_merge.breaking_pr_marked") if pr_info.breaks else t("steps.pr_merge.breaking_pr_unmarked"))
+    if not found or pr_info.breaks:
+        return None, pr.title, pr.body, report
+    mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_PR).strip().lower()
+    listing = "; ".join(f"{c.sha[:12]} {info.subject}" for c, info in found)
+    if mode == BREAKING_MISMATCH_FAIL:
+        message = t("steps.pr_merge.breaking_mismatch_fail", commits=listing)
+        note(message)
+        return failed(message, FailureKind.OUTCOME), pr.title, pr.body, report
+    if mode == BREAKING_MISMATCH_COMMITS:
+        title, marked = breaking.mark_subject_breaking(pr.title)
+        if not marked:
+            note(t("steps.pr_merge.breaking_title_unmarked", title=pr.title))
+        body = breaking.append_breaking_footers(pr.body, breaking.breaking_footers(found))
+        return None, title, body, report
+    note(t("steps.pr_merge.breaking_ignored", commits=listing))
+    return None, pr.title, pr.body, report
+
+
+def _with_output(result: dict, text: str) -> dict:
+    """Attach the breaking report to a step result when there is one."""
+    if text:
+        result["output"] = text
+    return result
+
+
+def _direct_squash_text(
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    current: PullRequest,
+    step: dict,
+    merge: _QueueMerge,
+    *,
+    commit_message_supported: bool,
+    unsupported_warned: bool,
+) -> tuple[dict | None, dict[str, str | None], str, bool]:
+    """Run the breaking check and prepare the squash title/message for one direct merge."""
+    failure, title, message, report = _breaking_check(provider, repo, pr_number, current, step, merge.emit)
+    report_text = "\n".join(report)
+    if failure is not None:
+        failure["output"] = report_text
+        return failure, {}, report_text, unsupported_warned
+    if commit_message_supported:
+        return None, {"commit_title": title, "commit_message": message}, report_text, unsupported_warned
+    if not unsupported_warned:
+        warning = t("steps.pr_merge.breaking_not_passed")
+        merge.emit(warning)
+        report_text = f"{report_text}\n{warning}" if report_text else warning
+        unsupported_warned = True
+    return None, {}, report_text, unsupported_warned
+
+
+def _merge_pr_once(
+    provider: Provider,
+    repo: str,
+    pr_number: int,
+    *,
+    method: str,
+    sha: str | None,
+    approval_head: str,
+    extra: dict[str, str | None],
+    report_text: str,
+    queue_mode: str,
+    checks_timeout_s: int,
+    deadline: float | None,
+    merge: _QueueMerge,
+    reader: _RequiredChecksReader,
+    ctx: dict | None,
+) -> tuple[PullRequest | None, dict | None, bool]:
+    """Call ``merge_pr`` once; returns ``(result, failure, retry)``."""
+    try:
+        res = provider.merge_pr(repo, pr_number, method=method, sha=sha, **extra)
+        return res, None, False
+    except HostingRefused as e:
+        # the adapter translated a rejected credential into the port error (ADR 0076)
+        failure = failed(
+            t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.status, detail=str(e)),
+            FailureKind.ENVIRONMENT,
+        )
+        return None, _with_output(failure, report_text), False
+    except urllib.error.HTTPError as e:
+        detail = ""
+        with contextlib.suppress(Exception):  # body read is best-effort
+            detail = e.read().decode()[:300]
+        expected = sha or approval_head
+        if expected and e.code in (409, 422):
+            with contextlib.suppress(*_HOST_ERRORS):
+                current = provider.get_pr(repo, pr_number)
+                if current.head_sha and current.head_sha != expected and not current.merged:
+                    return None, _approval_stale_failure(pr_number, expected, current.head_sha), False
+        if _is_queue_refusal(e.code, detail):
+            if queue_mode == QUEUE_NEVER:
+                return (
+                    None,
+                    failed(t("steps.pr_merge.queue_never_refused", pr_number=pr_number), FailureKind.ENVIRONMENT),
+                    False,
+                )
+            return None, merge.after_refusal(), False
+        if _is_checks_in_progress(e.code, detail) and deadline is not None:
+            if time.monotonic() >= deadline:
+                return (
+                    None,
+                    _wait_timeout_failure(pr_number, checks_timeout_s, t("steps.pr_merge.blocker_checks_in_progress")),
+                    False,
+                )
+            # Inside the timeout: re-read the PR and its required checks before retrying — a check
+            # that turned red fails here at once, green (or unreadable) retries the merge, still
+            # pending/missing waits out the rest of the deadline in `_wait_before_merge`.
+            _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline, ctx)
+            wait_failure, last_pr = _wait_before_merge(
+                provider,
+                repo,
+                pr_number,
+                deadline,
+                None,
+                reader,
+                checks_timeout_s,
+                expected_head=approval_head if sha == approval_head else "",
+                ctx=ctx,
+            )
+            merge._read = last_pr
+            if wait_failure is not None:
+                return None, wait_failure, False
+            return None, None, True
+        failure = failed(
+            t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.code, detail=detail),
+            _merge_refusal(e),
+        )
+        return None, _with_output(failure, report_text), False
+
+
 def _merge_directly(
     provider: Provider,
     repo: str,
@@ -993,76 +1185,69 @@ def _merge_directly(
         merge._read = last_pr  # the freshest read (None after a failed poll read): never enqueue a stale head
         if wait_failure is not None:
             return wait_failure
+    squash = method == "squash"
+    commit_message_supported = squash and _supports_commit_message(provider)
+    unsupported_warned = False
+    report_text = ""
+    res: PullRequest | None = None
     while True:
         _ensure_not_canceled(ctx)
-        if approval_head and sha:
+        current: PullRequest | None = None
+        if squash or (approval_head and sha):
             try:
                 current = provider.get_pr(repo, pr_number)
             except _HOST_ERRORS as e:
                 return _host_failure(e, pr_number)
-            if current.head_sha and current.head_sha != sha and not current.merged:
+            if approval_head and sha and current.head_sha and current.head_sha != sha and not current.merged:
                 return _approval_stale_failure(pr_number, sha, current.head_sha)
-        try:
-            res = provider.merge_pr(repo, pr_number, method=method, sha=sha)
-        except HostingRefused as e:
-            # the adapter translated a rejected credential into the port error (ADR 0076)
-            return failed(
-                t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.status, detail=str(e)),
-                FailureKind.ENVIRONMENT,
+        extra: dict[str, str | None] = {}
+        if squash:
+            assert current is not None  # read just above for every direct squash merge
+            failure, extra, report_text, unsupported_warned = _direct_squash_text(
+                provider,
+                repo,
+                pr_number,
+                current,
+                step,
+                merge,
+                commit_message_supported=commit_message_supported,
+                unsupported_warned=unsupported_warned,
             )
-        except urllib.error.HTTPError as e:
-            detail = ""
-            with contextlib.suppress(Exception):  # body read is best-effort
-                detail = e.read().decode()[:300]
-            expected = sha or approval_head
-            if expected and e.code in (409, 422):
-                with contextlib.suppress(*_HOST_ERRORS):
-                    current = provider.get_pr(repo, pr_number)
-                    if current.head_sha and current.head_sha != expected and not current.merged:
-                        return _approval_stale_failure(pr_number, expected, current.head_sha)
-            if _is_queue_refusal(e.code, detail):
-                if queue_mode == QUEUE_NEVER:
-                    return failed(t("steps.pr_merge.queue_never_refused", pr_number=pr_number), FailureKind.ENVIRONMENT)
-                return merge.after_refusal()
-            if _is_checks_in_progress(e.code, detail) and deadline is not None:
-                if time.monotonic() >= deadline:
-                    return _wait_timeout_failure(
-                        pr_number, checks_timeout_s, t("steps.pr_merge.blocker_checks_in_progress")
-                    )
-                # Inside the timeout: re-read the PR and its required checks before retrying — a check
-                # that turned red fails here at once, green (or unreadable) retries the merge, still
-                # pending/missing waits out the rest of the deadline in `_wait_before_merge`.
-                _sleep_until(_UPDATE_CHECKS_POLL_INTERVAL_S, deadline, ctx)
-                wait_failure, last_pr = _wait_before_merge(
-                    provider,
-                    repo,
-                    pr_number,
-                    deadline,
-                    None,
-                    reader,
-                    checks_timeout_s,
-                    expected_head=approval_head if sha == approval_head else "",
-                    ctx=ctx,
-                )
-                merge._read = last_pr
-                if wait_failure is not None:
-                    return wait_failure
-                continue
-            return failed(
-                t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.code, detail=detail),
-                _merge_refusal(e),
-            )
+            if failure is not None:
+                return failure
+        res, failure, retry = _merge_pr_once(
+            provider,
+            repo,
+            pr_number,
+            method=method,
+            sha=sha,
+            approval_head=approval_head,
+            extra=extra,
+            report_text=report_text,
+            queue_mode=queue_mode,
+            checks_timeout_s=checks_timeout_s,
+            deadline=deadline,
+            merge=merge,
+            reader=reader,
+            ctx=ctx,
+        )
+        if failure is not None:
+            return failure
+        if retry:
+            continue
         break
+    assert res is not None
     if res.raw.get("merged") is False:
-        return failed(
+        failure = failed(
             t("steps.pr_merge.pr_merge_pr_not_merged", pr_number=pr_number, v2=res.raw.get("message", "?")),
             FailureKind.OUTCOME,
         )
-
-    return {
+        return _with_output(failure, report_text)
+    out = {
         "ok": True,
         "summary": t("steps.pr_merge.pr_merge_merged", pr_number=pr_number, method=method, url=res.url, note=note),
     }
+    return _with_output(out, report_text)
 
 
 # ---------------------------------------------------------------- merge queue (issue #399)
