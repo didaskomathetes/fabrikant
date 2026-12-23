@@ -156,7 +156,7 @@ def test_git_step_retries_only_network_subcommands(monkeypatch, tmp_path):
     seen = _record_run_git(monkeypatch, git_step)
     git_step._git({}, tmp_path, "fetch", "origin")
     assert seen == [["git", "-C", str(tmp_path), "fetch", "origin"]]
-    monkeypatch.setattr(git_step.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "x", ""))
+    monkeypatch.setattr(git_step.procs, "run_group", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "x", ""))
     assert git_step._git({}, tmp_path, "status") == "x" and len(seen) == 1
 
 

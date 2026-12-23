@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from helpers import http_error, put_run
 
-from fabrikant import gitops
+from fabrikant import gitops, procs
 
 
 # ---------------------------------------------------------------- _gh_token_safe
@@ -431,14 +431,14 @@ def test_remove_worktree_reports_prune_failure(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
     stray = tmp_path / "stray"
     stray.mkdir()
-    real_run = gitops.subprocess.run
+    real_run = procs.run_group
 
     def fail_prune(args, **kwargs):
-        if args[-2:] == ["worktree", "prune"]:
+        if list(args)[-2:] == ["worktree", "prune"]:
             return subprocess.CompletedProcess(args, 1, "", "prune failed")
         return real_run(args, **kwargs)
 
-    monkeypatch.setattr(gitops.subprocess, "run", fail_prune)
+    monkeypatch.setattr(procs, "run_group", fail_prune)
     with pytest.raises(subprocess.CalledProcessError, match="prune"):
         gitops.remove_worktree(repo, stray)
 
@@ -750,7 +750,7 @@ def test_parallel_worktree_ops_are_serialized(tmp_path, monkeypatch):
     doomed = gitops.ensure_worktree(_spec(repo), "doomed")
     state = {"active": 0, "max": 0}
     guard = threading.Lock()
-    real_run = subprocess.run
+    real_run = procs.run_group
 
     def tracking_run(argv, *args, **kwargs):
         mutating = any(cmd in argv for cmd in _REPO_MUTATING)
@@ -766,7 +766,7 @@ def test_parallel_worktree_ops_are_serialized(tmp_path, monkeypatch):
                 with guard:
                     state["active"] -= 1
 
-    monkeypatch.setattr(gitops.subprocess, "run", tracking_run)
+    monkeypatch.setattr(procs, "run_group", tracking_run)
     errors: list[Exception] = []
 
     def attempt(fn):

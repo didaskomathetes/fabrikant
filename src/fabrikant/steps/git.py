@@ -32,7 +32,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from .. import checkpoint, netretry, sandbox
+from .. import checkpoint, netretry, procs, sandbox
 from ..apicommit import push_branch
 from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
@@ -70,10 +70,8 @@ _CORRUPT_REF_WARNINGS = ("warning: ignoring broken ref ", "warning: ignoring dan
 
 def _configured(base: Path, key: str, env: Mapping[str, str]) -> bool:
     """Whether git config (repository, global or system) sets ``key`` for ``base``."""
-    p = subprocess.run(
+    p = procs.run_group(
         ["git", "-C", str(base), "config", "--get", key],
-        capture_output=True,
-        text=True,
         timeout=60,
         env=hardened_git_env(env),
     )
@@ -104,7 +102,7 @@ def _run_git(base: Path, args: tuple[str, ...], env: dict[str, str] | None = Non
     run_env: Mapping[str, str] = os.environ if env is None else env
     if args and args[0] in _COMMITTING_SUBCOMMANDS:
         run_env = _identity_env(base, run_env)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=hardened_git_env(run_env))
+    return procs.run_group(cmd, timeout=300, env=hardened_git_env(run_env))
 
 
 def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> GitError:

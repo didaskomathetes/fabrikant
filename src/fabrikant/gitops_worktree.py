@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
-from . import config, netretry
+from . import config, netretry, procs
 from .failures import GitError, GitPermissionRefused, SetupError, git_permission_refusal
 from .filelock import locked
 from .gitenv import hardened_git_env
@@ -48,10 +48,8 @@ REPO_LOCK_NAME = "fabrikant-repo"
 
 def _git_common_dir(path: Path) -> Path | None:
     """Shared `.git` directory of `path` (repo or one of its worktrees); None outside git."""
-    p = subprocess.run(
+    p = procs.run_group(
         ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True,
-        text=True,
         timeout=30,
         env=hardened_git_env(),
     )
@@ -154,10 +152,8 @@ def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
     if _g().remote_branch_exists(repo_root, branch):
         _g()._git_fetch(repo_root, branch)
         return True
-    p = subprocess.run(
+    p = procs.run_group(
         ["git", "-C", str(repo_root), "update-ref", "-d", f"refs/remotes/{ORIGIN}/{branch}"],
-        capture_output=True,
-        text=True,
         timeout=30,
         env=hardened_git_env(),
     )
@@ -168,9 +164,7 @@ def sync_tracking_ref(repo_root: Path, branch: str) -> bool:
 
 def _git_local(repo_root: Path, *args: str) -> None:
     """A local ``git <args>`` in ``repo_root``; raises :class:`~fabrikant.failures.GitError` (redacted) on failure."""
-    p = subprocess.run(
-        ["git", "-C", str(repo_root), *args], capture_output=True, text=True, timeout=30, env=hardened_git_env()
-    )
+    p = procs.run_group(["git", "-C", str(repo_root), *args], timeout=30, env=hardened_git_env())
     if p.returncode != 0:
         raise GitError(f"git {args[0]} failed: {_g()._redact(p.stderr.strip())}", p.stderr)
 
@@ -277,10 +271,8 @@ def ensure_worktree(spec: dict, run_id: str) -> Path:
         # tests need no branch, only the state of origin/<branch>
         with _g().repo_lock(repo_root):  # fetch + add atomic against parallel runs of the same repo
             _g()._git_fetch(repo_root, branch)
-            p = subprocess.run(
+            p = procs.run_group(
                 ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt), f"origin/{branch}"],
-                capture_output=True,
-                text=True,
                 timeout=300,
                 env=hardened_git_env(),
             )
@@ -309,19 +301,15 @@ def remove_worktree(repo_root: Path, wt: Path) -> bool:
         if not wt.exists():
             return True
         with _g().repo_lock(repo_root):
-            p = subprocess.run(
+            p = procs.run_group(
                 ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt)],
-                capture_output=True,
-                text=True,
                 timeout=120,
                 env=hardened_git_env(),
             )
             if p.returncode != 0:
                 shutil.rmtree(wt, ignore_errors=True)
-                prune = subprocess.run(
+                prune = procs.run_group(
                     ["git", "-C", str(repo_root), "worktree", "prune"],
-                    capture_output=True,
-                    text=True,
                     timeout=120,
                     env=hardened_git_env(),
                 )
@@ -366,9 +354,7 @@ def _worktree_sync_check(base: Path, configured_branch: str) -> dict:
 
 
 def _git_out(workdir: Path, *args: str) -> str | None:
-    p = subprocess.run(
-        ["git", "-C", str(workdir), *args], capture_output=True, text=True, timeout=30, env=hardened_git_env()
-    )
+    p = procs.run_group(["git", "-C", str(workdir), *args], timeout=30, env=hardened_git_env())
     return p.stdout.strip() if p.returncode == 0 else None
 
 
