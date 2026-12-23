@@ -324,6 +324,7 @@ def test_fetch_issues_paginates_and_measures(mod, monkeypatch):
         return {"issues": [{"n": 1}, {"n": 2}] if params["p"] == 1 else [{"n": 3}]}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     assert len(mod.fetch_issues("h", "t", KEY, pull_request=7)) == 3
     assert mod.fetch_measures("h", "t", KEY, pull_request=7) == {
         "bugs": "3",
@@ -344,6 +345,7 @@ def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
         return {"issues": [], "component": {"measures": []}}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     mod.fetch_issues("h", "t", KEY, 7)
     mod.fetch_measures("h", "t", KEY, 7)
     assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
@@ -358,6 +360,7 @@ def test_fetch_measures_requests_cognitive_complexity(mod, monkeypatch):
         return {"issues": [], "component": {"measures": []}}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     mod.fetch_measures("h", "t", KEY, 7)
     assert seen == [
         {
@@ -366,6 +369,42 @@ def test_fetch_measures_requests_cognitive_complexity(mod, monkeypatch):
             "pullRequest": 7,
         }
     ]
+
+
+def test_fetch_measures_skips_metrics_the_instance_does_not_define(mod, monkeypatch):
+    """The measures API answers 404 for the whole request when one key is unknown: an instance without
+    `new_cognitive_complexity` is asked only for the metrics it defines, and the rest still render."""
+    seen = []
+
+    def _get(host, token, path, params):
+        seen.append((path, params))
+        if path == "/api/metrics/search":
+            return {"metrics": [{"key": k} for k in ("new_violations", "new_coverage", "coverage", "complexity")]}
+        return {"component": {"measures": [{"metric": "new_violations", "period": {"value": "2"}}]}}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    assert mod.fetch_measures("h", "t", KEY, 7) == {"new_violations": "2"}
+    assert seen[-1] == (
+        "/api/measures/component",
+        {"component": KEY, "metricKeys": "new_violations,new_coverage,coverage", "pullRequest": 7},
+    )
+
+
+def test_known_metrics_unreadable_requests_every_metric(mod, monkeypatch):
+    """When the metric list cannot be read, every metric is requested as before."""
+
+    def _get(host, token, path, params):
+        if path == "/api/metrics/search":
+            raise OSError("unreachable")
+        return {"component": {"measures": []}, "params": params}
+
+    calls = []
+    monkeypatch.setattr(mod, "sonar_get", lambda h, t, path, params: calls.append(params) or _get(h, t, path, params))
+    assert mod.known_metrics("h", "t") is None
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert calls[-1]["metricKeys"] == ",".join(mod.METRICS)
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: {"metrics": "not a list"})
+    assert mod.known_metrics("h", "t") is None
 
 
 def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
@@ -1115,6 +1154,7 @@ diff --git a/fabrikant/scripts/x.sh b/fabrikant/scripts/x.sh
         }
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     report = mod.build_report(_pr_report_namespace(coverage=tmp_path / "missing.xml"), "http://sonar", "t")
@@ -1156,6 +1196,7 @@ def test_build_report_includes_sonar_test_sources(mod, monkeypatch):
         return {"issues": [_issue("tests/test_a.py", 2, "CRITICAL")]}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: mod.IssueList([], ran=False))
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     report = mod.build_report(_pr_report_namespace(no_coverage=True), "http://sonar", "t")

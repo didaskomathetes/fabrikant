@@ -690,8 +690,20 @@ if [ -n "$REPORT_FILE" ]; then
   RAW_DIR="$(mktemp -d)"
   TMP_PATHS+=("$RAW_DIR")
   sonar_get() { sonar_api "$HOST_URL/api/$2" --max-time 10 --output "$RAW_DIR/$1.json"; }
+  # The measures API rejects the whole request when one key is unknown to the instance (not every
+  # edition/version defines every new_* metric): request only the defined ones (all when unreadable).
+  metrics="$REPORT_METRICS"
+  if sonar_get metrics "metrics/search?ps=500"; then
+    metrics="$(python3 - "$RAW_DIR/metrics.json" "$REPORT_METRICS" <<'PY' 2>/dev/null || printf '%s' "$REPORT_METRICS"
+import json, sys
+known = {m.get("key") for m in json.load(open(sys.argv[1])).get("metrics") or []}
+wanted = sys.argv[2].split(",")
+print(",".join(m for m in wanted if m in known) if known else sys.argv[2])
+PY
+)"
+  fi
   if ! { sonar_get gate "qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
-      && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$REPORT_METRICS" \
+      && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$metrics" \
       && sonar_get issues "issues/search?components=$PROJECT_KEY$GATE_QUERY&resolved=false&ps=$REPORT_MAX_ISSUES"; }; then
     log "ERROR: report data not fetchable"
     exit "$EX_TEMPFAIL"
