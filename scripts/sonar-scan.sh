@@ -252,6 +252,7 @@ AUTO=auto
 REPORT_FILE="${SONAR_REPORT_FILE:-}"
 COMMENT_FILE="${SONAR_COMMENT_FILE:-}"
 REPORT_METRICS="new_coverage,new_duplicated_lines_density,new_violations,new_cognitive_complexity,new_security_hotspots,coverage"
+REPORT_METRIC_SEARCH_PS=500  # the API's maximum page size; a truncated list means: request all metrics
 REPORT_MAX_ISSUES=100
 # Unresolved spec placeholders (`{pr_number}` in a cron run) mean "unset".
 case "$BRANCH" in "{"*) BRANCH="" ;; esac
@@ -690,8 +691,32 @@ if [ -n "$REPORT_FILE" ]; then
   RAW_DIR="$(mktemp -d)"
   TMP_PATHS+=("$RAW_DIR")
   sonar_get() { sonar_api "$HOST_URL/api/$2" --max-time 10 --output "$RAW_DIR/$1.json"; }
+  # The measures API rejects the whole request when one key is unknown to the instance (not every
+  # edition/version defines every new_* metric): request only the defined ones. Same rules as
+  # known_metrics() in scripts/sonar-pr-report.py: an unreadable, empty or truncated list -> all.
+  metrics="$REPORT_METRICS"
+  if sonar_get metrics "metrics/search?ps=$REPORT_METRIC_SEARCH_PS"; then
+    metrics="$(python3 - "$RAW_DIR/metrics.json" "$REPORT_METRICS" <<'PY' 2>/dev/null || printf '%s' "$REPORT_METRICS"
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+entries = data.get("metrics") if isinstance(data, dict) else None
+wanted = sys.argv[2]
+if not isinstance(entries, list):
+    print(wanted)
+    sys.exit()
+paging = data.get("paging") if isinstance(data.get("paging"), dict) else {}
+total = paging.get("total")
+known = {m.get("key") for m in entries if isinstance(m, dict) and m.get("key")}
+if not known or (isinstance(total, int) and total > len(entries)):
+    print(wanted)
+else:
+    print(",".join(m for m in wanted.split(",") if m in known) or wanted)  # none defined: request all
+PY
+)"
+  fi
   if ! { sonar_get gate "qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
-      && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$REPORT_METRICS" \
+      && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$metrics" \
       && sonar_get issues "issues/search?components=$PROJECT_KEY$GATE_QUERY&resolved=false&ps=$REPORT_MAX_ISSUES"; }; then
     log "ERROR: report data not fetchable"
     exit "$EX_TEMPFAIL"
