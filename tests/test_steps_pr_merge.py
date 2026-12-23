@@ -713,9 +713,11 @@ def test_update_branch_unsupported_merges_without_it(monkeypatch):
 
 
 # ---------------------------------------------------------------- blocker classification (issue #705)
-def test_probable_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch):
-    """Blocked + all required checks green + review approved + unresolved threads, with no readable
-    conversation-resolution setting: the step fails `outcome` at once naming the probable blocker."""
+@pytest.mark.parametrize("review_decision", ["APPROVED", ""])
+def test_probable_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch, review_decision):
+    """Blocked + all required checks green + no review blocker (approved or no review required) + unresolved
+    threads, with no readable conversation-resolution setting: the step fails `outcome` at once naming the
+    probable blocker."""
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     pr = PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": "blocked"})
     host = _ChecksHost(
@@ -723,7 +725,7 @@ def test_probable_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch
             RequiredChecks(
                 head_sha=OLD,
                 passed=("test",),
-                review_decision="APPROVED",
+                review_decision=review_decision,
                 unresolved_threads=2,
                 requires_conversation_resolution=None,
             )
@@ -744,6 +746,7 @@ def test_probable_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch
         ("blocked", {"unresolved_threads": 0}),
         ("blocked", {"unresolved_threads": None}),
         ("blocked", {"review_decision": "COMMENTED"}),
+        ("blocked", {"passed": ()}),  # empty rollup (checks not registered yet) is not evidence of green checks
         ("blocked", {"passed": (), "pending": ("test",)}),
         ("blocked", {"passed": (), "missing": ("test",)}),
         ("blocked", {"passed": (), "neutral": ("test",)}),

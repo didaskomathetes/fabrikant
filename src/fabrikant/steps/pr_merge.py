@@ -437,20 +437,24 @@ def _checks_for_head(checks: RequiredChecks | None, head_sha: str) -> RequiredCh
 
 
 def _all_required_checks_green(checks: RequiredChecks) -> bool:
-    """Whether every required check reported on the head is green (none failed, pending, missing or neutral)."""
-    return not (checks.failed or checks.pending or checks.missing or checks.neutral)
+    """Whether every required check reported on the head is green (none failed, pending, missing or neutral).
+
+    Requires at least one green required check as evidence that the rollup was reported: an empty rollup
+    (e.g. right after update-branch, before the new head's checks have registered) is not "all green"."""
+    return bool(checks.passed) and not (checks.failed or checks.pending or checks.missing or checks.neutral)
 
 
 def _probable_unresolved_threads(pr: PullRequest | None, checks: RequiredChecks) -> bool:
     """Whether unresolved review threads are the probable blocker: the host gives no readable
-    conversation-resolution setting (``None``), every required check is green, the review is approved,
-    and the host still reports the merge ``blocked`` while threads remain unresolved."""
+    conversation-resolution setting (``None``), every required check is green, no review blocks the merge
+    (approved or none required, i.e. an empty decision), and the host still reports the merge ``blocked``
+    while threads remain unresolved."""
     return (
         pr is not None
         and bool(checks.unresolved_threads)
         and checks.requires_conversation_resolution is None
         and pr.raw.get("mergeable_state") == _MERGEABLE_STATE_BLOCKED
-        and checks.review_decision.upper() == _REVIEW_APPROVED
+        and checks.review_decision.upper() in ("", _REVIEW_APPROVED)
         and _all_required_checks_green(checks)
     )
 

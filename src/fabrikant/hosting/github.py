@@ -19,6 +19,7 @@ import contextlib
 import re
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import gitops
@@ -704,25 +705,33 @@ class GitHubProvider(Provider, SignedPush):
             lambda: _requirements_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
         )
         for load in loads:
-            try:
-                source_names, source_resolution = load()
-            except HostingError as e:
-                all_readable = False
-                cacheable = cacheable and isinstance(e, HostingRefused)
-            except urllib.error.HTTPError as e:
-                if e.code != 404:  # no classic protection: nothing to require from this source
-                    all_readable = False
-                cacheable = cacheable and not (
-                    e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT
-                )
-            else:
-                names |= source_names
-                requires_resolution = requires_resolution or source_resolution
+            source_names, source_resolution, readable, source_cacheable = self._read_branch_requirement_source(load)
+            names |= source_names
+            requires_resolution = requires_resolution or source_resolution
+            all_readable = all_readable and readable
+            cacheable = cacheable and source_cacheable
         resolution: bool | None = True if requires_resolution else (None if not all_readable else False)
         result = (frozenset(names), resolution)
         if cacheable:
             cache[key] = result
         return result
+
+    def _read_branch_requirement_source(
+        self, load: Callable[[], tuple[set[str], bool]]
+    ) -> tuple[set[str], bool, bool, bool]:
+        """Read one configured-requirement source of a base branch → ``(names, requires_resolution,
+        readable, cacheable)``. A 404 on classic protection means no protection (readable, nothing required);
+        a transient failure (5xx, rate limit, non-credential hosting error) is not cached so the next poll
+        retries. A credential rejection is permanent and cached."""
+        try:
+            names, resolution = load()
+        except HostingError as e:
+            return set(), False, False, isinstance(e, HostingRefused)
+        except urllib.error.HTTPError as e:
+            readable = e.code == 404  # no classic protection: nothing to require from this source
+            cacheable = not (e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT)
+            return set(), False, readable, cacheable
+        return names, resolution, True, True
 
     def _branch_rules(self, ref: str, branch: str) -> list[Any]:
         """The raw entries of ``GET /repos/{ref}/rules/branches/{branch}`` (``[]`` for a non-list answer);
