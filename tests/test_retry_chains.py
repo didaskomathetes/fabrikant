@@ -1101,8 +1101,8 @@ def test_attempt_vars_issue_api_error(monkeypatch):
     assert _attempt_vars(ISSUE_KEY) == (None, True)
 
 
-def _pr(*, from_fork: bool = False) -> PullRequest:
-    return PullRequest(7, "t", "", "open", [], "u", "b", "s", "main", from_fork=from_fork)
+def _pr(*, from_fork: bool = False, author: str = "") -> PullRequest:
+    return PullRequest(7, "t", "", "open", [], "u", "b", "s", "main", from_fork=from_fork, author=author)
 
 
 def test_attempt_vars_pr_found(monkeypatch):
@@ -1111,6 +1111,14 @@ def test_attempt_vars_pr_found(monkeypatch):
     assert api_error is False
     assert vars["pr_number"] == 7
     assert vars["pr_head_sha"] == "s"
+    assert vars["pr_author"] == ""
+
+
+def test_attempt_vars_pr_carries_author(monkeypatch):
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_pr(author="alice"), False))
+    vars, api_error = _attempt_vars(PR_KEY)
+    assert api_error is False
+    assert vars["pr_author"] == "alice"
 
 
 def test_attempt_vars_fork_pr_is_gone(monkeypatch):

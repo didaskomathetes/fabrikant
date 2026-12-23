@@ -11,6 +11,7 @@ keep working.
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import queue
 import threading
@@ -465,95 +466,255 @@ def start_run(
         )
 
     if config.execution_is_dispatcher():
-        # Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record.
-        run_id = run_id or config.new_run_id(lname)
-        if persist:
-            _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
-        _run_callback(on_claimed, name, lname)
-        if done is not None:
-            done.set()
-        return True
+        return _start_dispatcher_trigger(
+            name,
+            lname,
+            trigger,
+            run_id=run_id,
+            note=note,
+            initial_vars=initial_vars,
+            actor=actor,
+            persist=persist,
+            done=done,
+            on_claimed=on_claimed,
+        )
 
     # Resolve the launcher before mutating `_queued_triggers`: an unknown
     # substrate (FABRIKANT_LAUNCHER) raises without permanently suppressing the trigger.
     launcher = _eng()._get_launcher()
 
     qkey = (name, lname, trigger)
+    finished = _register_queued_trigger(qkey, done)
+    if finished is None:
+        return False
+
+    run_id = run_id or config.new_run_id(lname)
+    _persist_trigger_record(
+        name,
+        lname,
+        trigger,
+        run_id,
+        note,
+        initial_vars,
+        actor,
+        persist=persist,
+        qkey=qkey,
+        finished=finished,
+        done=done,
+    )
+    work = functools.partial(
+        _run_trigger_work,
+        name,
+        lname,
+        trigger,
+        run_id=run_id,
+        note=note,
+        initial_vars=initial_vars,
+        actor=actor,
+        qkey=qkey,
+        finished=finished,
+        done=done,
+        on_claimed=on_claimed,
+        on_rejected=on_rejected,
+    )
+    _submit_trigger_work(launcher, name, lname, work, qkey, finished, run_id, done)
+    return True
+
+
+def _start_dispatcher_trigger(
+    name: str,
+    lname: str,
+    trigger: str,
+    *,
+    run_id: str | None,
+    note: str,
+    initial_vars: dict | None,
+    actor: str | None,
+    persist: bool,
+    done: threading.Event | None,
+    on_claimed: Callable[[], None] | None,
+) -> bool:
+    """Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record."""
+    run_id = run_id or config.new_run_id(lname)
+    if persist:
+        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+    _run_callback(on_claimed, name, lname)
+    if done is not None:
+        done.set()
+    return True
+
+
+def _link_duplicate_done(qkey: tuple[str, str, str], done: threading.Event | None) -> None:
+    """Release a duplicate caller's `done` only when the in-flight run finishes (caller holds `_queued_guard`)."""
+    if done is None:
+        return
+    inflight = _eng()._inflight_triggers.get(qkey)
+    if inflight is not None and not inflight.is_set():
+        # Same in-flight run: release the caller's `done` only when it
+        # finishes — setting it now would open the scheduler's start
+        # gate while the (e.g. requeued) on_start run is still queued.
+        _eng()._inflight_waiters.setdefault(qkey, []).append(done)
+    else:
+        done.set()
+
+
+def _register_queued_trigger(qkey: tuple[str, str, str], done: threading.Event | None) -> threading.Event | None:
+    """Register a trigger in the in-memory queue; return its completion event, or None if already queued."""
     finished = threading.Event()
     with _queued_guard:
         if qkey in _eng()._queued_triggers:
-            inflight = _eng()._inflight_triggers.get(qkey)
-            if done is not None:
-                if inflight is not None and not inflight.is_set():
-                    # Same in-flight run: release the caller's `done` only when it
-                    # finishes — setting it now would open the scheduler's start
-                    # gate while the (e.g. requeued) on_start run is still queued.
-                    _eng()._inflight_waiters.setdefault(qkey, []).append(done)
-                else:
-                    done.set()
-            return False
+            _link_duplicate_done(qkey, done)
+            return None
         _eng()._queued_triggers[qkey] = time.time()
         _eng()._inflight_triggers[qkey] = finished
+    return finished
 
-    run_id = run_id or config.new_run_id(lname)
-    if persist:
-        try:
-            _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
-        except Exception:
-            with _queued_guard:
-                _eng()._queued_triggers.pop(qkey, None)
-            _finish_inflight_trigger(qkey, finished)
-            if done is not None:
-                done.set()
-            raise
 
-    def work():
-        try:
-            _work()
-        finally:
-            _finish_inflight_trigger(qkey, finished)
-            if done is not None:
-                done.set()
+def _clear_queued_trigger(qkey: tuple[str, str, str], finished: threading.Event, done: threading.Event | None) -> None:
+    """Roll back an in-memory trigger registration and release its completion waiters."""
+    with _queued_guard:
+        _eng()._queued_triggers.pop(qkey, None)
+    _finish_inflight_trigger(qkey, finished)
+    if done is not None:
+        done.set()
 
-    def _work():
-        # From here on the claim (active run) or the record protects against duplicates.
-        with _queued_guard:
-            _eng()._queued_triggers.pop(qkey, None)
-        claim: RunClaim | None = None
-        reason: str | None = None
-        try:
-            claim, reason = _eng()._claim_trigger_run_checked(name, lname, trigger, initial_vars)
-        except BaseException:
-            # The claim check itself failed (e.g. store unreadable): fail the placeholder
-            # (trigger cleared — it never started) instead of stranding it as `queued`.
-            with contextlib.suppress(Exception):
-                _fail_queued_record(name, run_id, _t("engine.trigger_check_failed"), clear_trigger=True)
-            _run_callback(on_rejected, name, lname)
-            raise
-        if claim is None:
-            # Fail the placeholder before the callback: when observers are told
-            # "rejected", the record already no longer counts as queued/done.
-            _fail_queued_record(name, run_id, reason or _t("engine.trigger_discarded"), clear_trigger=True)
-            _run_callback(on_rejected, name, lname)
-            return
-        _run_callback(on_claimed, name, lname)
-        try:
-            run_request(
-                name,
-                lname,
-                trigger=trigger,
-                note=note,
-                initial_vars=initial_vars,
-                run_id=run_id,
-                held_scope=claim.scope,
-                actor=actor,
-            )
-        except Exception as e:
-            log.error("Trigger run %s/%s failed: %s", name, lname, e)
-            _fail_queued_record(name, run_id, str(e), classify_exception(e))
-        finally:
-            claim.release()
 
+def _persist_trigger_record(
+    name: str,
+    lname: str,
+    trigger: str,
+    run_id: str,
+    note: str,
+    initial_vars: dict | None,
+    actor: str | None,
+    *,
+    persist: bool,
+    qkey: tuple[str, str, str],
+    finished: threading.Event,
+    done: threading.Event | None,
+) -> None:
+    """Write the queued placeholder before submitting; roll back the in-memory entry on failure."""
+    if not persist:
+        return
+    try:
+        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+    except Exception:
+        _clear_queued_trigger(qkey, finished, done)
+        raise
+
+
+def _claim_trigger_or_reject(
+    name: str,
+    lname: str,
+    trigger: str,
+    initial_vars: dict | None,
+    run_id: str,
+    on_rejected: Callable[[], None] | None,
+) -> RunClaim | None:
+    """Claim at execution time, failing the placeholder and notifying callers when rejected."""
+    try:
+        claim, reason = _eng()._claim_trigger_run_checked(name, lname, trigger, initial_vars)
+    except BaseException:
+        # The claim check itself failed (e.g. store unreadable): fail the placeholder
+        # (trigger cleared — it never started) instead of stranding it as `queued`.
+        with contextlib.suppress(Exception):
+            _fail_queued_record(name, run_id, _t("engine.trigger_check_failed"), clear_trigger=True)
+        _run_callback(on_rejected, name, lname)
+        raise
+    if claim is None:
+        # Fail the placeholder before the callback: when observers are told
+        # "rejected", the record already no longer counts as queued/done.
+        _fail_queued_record(name, run_id, reason or _t("engine.trigger_discarded"), clear_trigger=True)
+        _run_callback(on_rejected, name, lname)
+        return None
+    return claim
+
+
+def _execute_claimed_trigger(
+    name: str,
+    lname: str,
+    trigger: str,
+    *,
+    run_id: str,
+    note: str,
+    initial_vars: dict | None,
+    actor: str | None,
+    qkey: tuple[str, str, str],
+    on_claimed: Callable[[], None] | None,
+    on_rejected: Callable[[], None] | None,
+) -> None:
+    """Claim and execute one queued trigger work item, failing its placeholder on error."""
+    # From here on the claim (active run) or the record protects against duplicates.
+    with _queued_guard:
+        _eng()._queued_triggers.pop(qkey, None)
+    claim = _claim_trigger_or_reject(name, lname, trigger, initial_vars, run_id, on_rejected)
+    if claim is None:
+        return
+    _run_callback(on_claimed, name, lname)
+    try:
+        run_request(
+            name,
+            lname,
+            trigger=trigger,
+            note=note,
+            initial_vars=initial_vars,
+            run_id=run_id,
+            held_scope=claim.scope,
+            actor=actor,
+        )
+    except Exception as e:
+        log.exception("Trigger run %s/%s failed: %s", name, lname, e)
+        _fail_queued_record(name, run_id, str(e), classify_exception(e))
+    finally:
+        claim.release()
+
+
+def _run_trigger_work(
+    name: str,
+    lname: str,
+    trigger: str,
+    *,
+    run_id: str,
+    note: str,
+    initial_vars: dict | None,
+    actor: str | None,
+    qkey: tuple[str, str, str],
+    finished: threading.Event,
+    done: threading.Event | None,
+    on_claimed: Callable[[], None] | None,
+    on_rejected: Callable[[], None] | None,
+) -> None:
+    """Pool/system-lane work item: execute the trigger and release its completion event."""
+    try:
+        _execute_claimed_trigger(
+            name,
+            lname,
+            trigger,
+            run_id=run_id,
+            note=note,
+            initial_vars=initial_vars,
+            actor=actor,
+            qkey=qkey,
+            on_claimed=on_claimed,
+            on_rejected=on_rejected,
+        )
+    finally:
+        _finish_inflight_trigger(qkey, finished)
+        if done is not None:
+            done.set()
+
+
+def _submit_trigger_work(
+    launcher: RunLauncher,
+    name: str,
+    lname: str,
+    work: Callable[[], None],
+    qkey: tuple[str, str, str],
+    finished: threading.Event,
+    run_id: str,
+    done: threading.Event | None,
+) -> None:
+    """Submit trigger work to the pool/system lane; roll back and fail the placeholder on failure."""
     try:
         if _eng()._system_lane(name, lname):
             launcher.submit_system(work)  # bounded system lane: never queued behind long runs in the pool
@@ -562,15 +723,10 @@ def start_run(
     except Exception:
         # Submit failed (e.g. invalid FABRIKANT_WORKERS when building the pool):
         # do not suppress the trigger permanently — remove the entry and fail the placeholder.
-        with _queued_guard:
-            _eng()._queued_triggers.pop(qkey, None)
-        _finish_inflight_trigger(qkey, finished)
-        if done is not None:
-            done.set()
+        _clear_queued_trigger(qkey, finished, done)
         with contextlib.suppress(Exception):
             _fail_queued_record(name, run_id, _t("engine.worker_start_failed"), clear_trigger=True)
         raise
-    return True
 
 
 def _claim_trigger_run(name: str, lname: str, trigger: str, initial_vars: dict | None) -> RunClaim | None:
@@ -741,7 +897,7 @@ def _start_priority_run(
                 actor=actor,
             )
         except Exception as e:
-            log.error("Run %s/%s failed: %s", name, lname, e)
+            log.exception("Run %s/%s failed: %s", name, lname, e)
             _fail_queued_record(name, run_id, str(e), classify_exception(e))
 
     def on_start_error() -> None:
@@ -786,43 +942,82 @@ def spawn_priority_worker(
     held = claim if claim is not None else _eng().claim_run(project, loop, variables, exclude_run_id=exclude_run_id)
     queued = held is None
     if queued:
-        _eng().mark_priority_waiter(scope, +1)
-        if on_queued:
-            try:
-                on_queued()
-            except Exception:
-                _eng().mark_priority_waiter(scope, -1)
-                if on_start_error:
-                    on_start_error()
-                raise
-
-    def target() -> None:
-        try:
-            acquired = held or _eng().claim_run(
-                project, loop, variables, blocking=True, registered=True, exclude_run_id=exclude_run_id
-            )
-        except Exception:
-            # The claim gave up (e.g. run store unreadable): fail the queued record instead of stranding it.
-            if on_start_error:
-                on_start_error()
-            raise
-        assert acquired is not None  # blocking=True always returns a claim  # nosec B101 # internal invariant, not input validation
-        try:
-            work(acquired)
-        finally:
-            acquired.release()
-
+        _queue_priority_waiter(scope, on_queued, on_start_error)
+    target = functools.partial(
+        _run_priority_target,
+        project,
+        loop,
+        variables,
+        work=work,
+        held=held,
+        on_start_error=on_start_error,
+        exclude_run_id=exclude_run_id,
+    )
     try:
         _eng()._get_launcher().submit_priority(target)
     except RuntimeError as e:
-        if held is not None:
-            held.release()
-        else:
-            _eng().mark_priority_waiter(scope, -1)
-        if on_start_error:
-            on_start_error()
+        _rollback_priority_submission(held, scope, on_start_error)
         raise WorkerStartError(str(e)) from e
     return queued
+
+
+def _queue_priority_waiter(
+    scope: str,
+    on_queued: Callable[[], None] | None,
+    on_start_error: Callable[[], None] | None,
+) -> None:
+    """Register a priority waiter and roll it back if persisting the queued record fails."""
+    _eng().mark_priority_waiter(scope, +1)
+    if on_queued is None:
+        return
+    try:
+        on_queued()
+    except Exception:
+        _eng().mark_priority_waiter(scope, -1)
+        if on_start_error is not None:
+            on_start_error()
+        raise
+
+
+def _run_priority_target(
+    project: str,
+    loop: str,
+    variables: dict | None,
+    work: Callable[[RunClaim], None],
+    *,
+    held: RunClaim | None,
+    on_start_error: Callable[[], None] | None,
+    exclude_run_id: str | None,
+) -> None:
+    """Wait for the priority slot when queued and run the work under the acquired claim."""
+    try:
+        acquired = held or _eng().claim_run(
+            project, loop, variables, blocking=True, registered=True, exclude_run_id=exclude_run_id
+        )
+    except Exception:
+        # The claim gave up (e.g. run store unreadable): fail the queued record instead of stranding it.
+        if on_start_error is not None:
+            on_start_error()
+        raise
+    assert acquired is not None  # blocking=True always returns a claim  # nosec B101 # internal invariant, not input validation
+    try:
+        work(acquired)
+    finally:
+        acquired.release()
+
+
+def _rollback_priority_submission(
+    held: RunClaim | None,
+    scope: str,
+    on_start_error: Callable[[], None] | None,
+) -> None:
+    """Release a claim or wait counter after the launcher failed to start the priority worker."""
+    if held is not None:
+        held.release()
+    else:
+        _eng().mark_priority_waiter(scope, -1)
+    if on_start_error is not None:
+        on_start_error()
 
 
 def _fail_queued_record(
@@ -880,6 +1075,48 @@ def _restart_cron_claimed(project: str, loop: str, gate: threading.Event) -> Cal
     return claimed
 
 
+def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None) -> bool:
+    """Requeue a persisted scheduler-trigger record through the trigger path; False if still in flight."""
+    # A requeued cron run covers the new Scheduler's on_start fire of its
+    # loop: hand it a gate event (set when the run finishes) and register
+    # it on claim, so the scheduler gates on the requeued run instead of
+    # firing a duplicate — or releasing early via the in-memory dedup.
+    gate = threading.Event() if str(trigger) == "cron" else None
+    on_claimed = (
+        _restart_cron_claimed(run["project"], run["loop"], gate)
+        if gate is not None
+        else _slack_claimed_callback(run["project"], run["loop"], str(trigger), variables)
+    )
+    return start_run(
+        run["project"],
+        run["loop"],
+        trigger,
+        run_id=run["id"],
+        note=run.get("note", ""),
+        initial_vars=variables,
+        actor=run.get("started_by"),
+        persist=False,
+        done=gate,
+        on_claimed=on_claimed,
+    )
+
+
+def _requeue_run(run: dict, trigger: Any, variables: dict | None) -> bool:
+    """Requeue one persisted record through its origin path; False if a trigger copy is still in flight."""
+    if _is_trigger_origin(str(trigger)):
+        return _requeue_trigger_run(run, trigger, variables)
+    start_priority_run(
+        run["project"],
+        run["loop"],
+        trigger,
+        run_id=run["id"],
+        note=run.get("note", ""),
+        initial_vars=variables,
+        actor=run.get("started_by"),
+    )
+    return True
+
+
 def requeue_queued_runs() -> list[str]:
     """Server start: requeue persisted `queued` runs (manual and trigger, ADR 0075 stage 2).
 
@@ -896,40 +1133,8 @@ def requeue_queued_runs() -> list[str]:
         trigger = run.get("trigger", "manual")
         variables = run.get("queued_vars") or None
         try:
-            if _is_trigger_origin(str(trigger)):
-                # A requeued cron run covers the new Scheduler's on_start fire of its
-                # loop: hand it a gate event (set when the run finishes) and register
-                # it on claim, so the scheduler gates on the requeued run instead of
-                # firing a duplicate — or releasing early via the in-memory dedup.
-                gate = threading.Event() if str(trigger) == "cron" else None
-                submitted = start_run(
-                    run["project"],
-                    run["loop"],
-                    trigger,
-                    run_id=run["id"],
-                    note=run.get("note", ""),
-                    initial_vars=variables,
-                    actor=run.get("started_by"),
-                    persist=False,
-                    done=gate,
-                    on_claimed=(
-                        _restart_cron_claimed(run["project"], run["loop"], gate)
-                        if gate is not None
-                        else _slack_claimed_callback(run["project"], run["loop"], str(trigger), variables)
-                    ),
-                )
-                if not submitted:
-                    continue
-            else:
-                start_priority_run(
-                    run["project"],
-                    run["loop"],
-                    trigger,
-                    run_id=run["id"],
-                    note=run.get("note", ""),
-                    initial_vars=variables,
-                    actor=run.get("started_by"),
-                )
+            if not _requeue_run(run, trigger, variables):
+                continue
         except RuntimeError as e:
             log.warning("Requeue %s failed: %s", run["id"], e)
             continue
