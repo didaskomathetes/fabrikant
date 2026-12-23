@@ -646,6 +646,11 @@ def test_build_input_places_files_at_their_pod_paths_and_holds_no_env(tmp_path):
 
 
 # ── exec streams: the real client library against a fake kubelet ──
+# macOS gives a socket pair much smaller kernel buffers than Linux; enough for tests that preload every frame
+# before the client starts reading (a few hundred KiB of websocket frames).
+_SOCKET_BUFFER_BYTES = 1 << 20
+
+
 class _Kubelet:
     """The far end of an exec websocket, on a socket pair: the real ``kubernetes`` and ``websocket`` client
     code reads from it. Frames sent before the client reads are all pending at once, as under fast output
@@ -653,6 +658,9 @@ class _Kubelet:
 
     def __init__(self, monkeypatch) -> None:
         self.far, near = socket.socketpair()
+        for sock in (self.far, near):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SOCKET_BUFFER_BYTES)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _SOCKET_BUFFER_BYTES)
         ws = websocket.WebSocket(skip_utf8_validation=True)
         ws.sock, ws.connected = near, True
         self._near_copy = near.dup()  # still readable after the client closed its socket
