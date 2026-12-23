@@ -19,6 +19,7 @@ import contextlib
 import re
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import gitops
@@ -320,7 +321,7 @@ def _unresolved_threads_from(review_threads: Any) -> int | None:
 
 
 def _required_checks_from(
-    pr: dict, required_names: Any = (), requires_conversation_resolution: bool = False
+    pr: dict, required_names: Any = (), requires_conversation_resolution: bool | None = None
 ) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
@@ -520,7 +521,7 @@ class GitHubProvider(Provider, SignedPush):
         self._role = role
         # Configured required contexts per (repo, base branch): a step holds one provider and polls
         # `required_checks` for up to its checks timeout, but the names rarely change during one step.
-        self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool]] = {}
+        self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool | None]] = {}
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -673,11 +674,13 @@ class GitHubProvider(Provider, SignedPush):
         """The required check contexts the base ``branch`` names (see :meth:`_configured_branch_requirements`)."""
         return self._configured_branch_requirements(ref, branch)[0]
 
-    def _configured_branch_requirements(self, ref: str, branch: str) -> tuple[frozenset[str], bool]:
+    def _configured_branch_requirements(self, ref: str, branch: str) -> tuple[frozenset[str], bool | None]:
         """The required check contexts and conversation-resolution flag the base ``branch`` names — from its
         rulesets (branch rules API) and its classic branch protection, unioned. Best effort per source: a source
         the token cannot read (classic protection needs administration rights; no protection at all answers 404)
-        contributes nothing, so the caller falls back to the rollup plus ``mergeable_state``.
+        contributes nothing, so the caller falls back to the rollup plus ``mergeable_state``. The resolution flag
+        is ``None`` (unknown) when no source requires resolution and a source could not be read; a 404 protection
+        means the branch has no classic protection, so with readable rules it leaves nothing unknown.
 
         Cached per (repo, branch) on this provider instance: a step builds one provider and polls
         :meth:`required_checks` every few seconds, but the configured requirements do not change during a step —
@@ -687,7 +690,7 @@ class GitHubProvider(Provider, SignedPush):
         of pinning a possibly empty ``missing`` set for the whole wait. Permanent answers — a credential
         rejection (401/403, :class:`HostingRefused`) or e.g. 404 "no protection" — are cached as before."""
         if not branch:
-            return frozenset(), False
+            return frozenset(), None
         cache = self._configured_required_cache
         key = (ref, branch)
         if key in cache:
@@ -695,27 +698,40 @@ class GitHubProvider(Provider, SignedPush):
         quoted = urllib.parse.quote(branch, safe="")
         names: set[str] = set()
         requires_resolution = False
+        all_readable = True
         cacheable = True
         loads = (
             lambda: _requirements_from_rules(self._branch_rules(ref, branch)),
             lambda: _requirements_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
         )
         for load in loads:
-            try:
-                source_names, source_resolution = load()
-            except HostingError as e:
-                cacheable = cacheable and isinstance(e, HostingRefused)
-            except urllib.error.HTTPError as e:
-                cacheable = cacheable and not (
-                    e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT
-                )
-            else:
-                names |= source_names
-                requires_resolution = requires_resolution or source_resolution
-        result = (frozenset(names), requires_resolution)
+            source_names, source_resolution, readable, source_cacheable = self._read_branch_requirement_source(load)
+            names |= source_names
+            requires_resolution = requires_resolution or source_resolution
+            all_readable = all_readable and readable
+            cacheable = cacheable and source_cacheable
+        resolution: bool | None = True if requires_resolution else (None if not all_readable else False)
+        result = (frozenset(names), resolution)
         if cacheable:
             cache[key] = result
         return result
+
+    def _read_branch_requirement_source(
+        self, load: Callable[[], tuple[set[str], bool]]
+    ) -> tuple[set[str], bool, bool, bool]:
+        """Read one configured-requirement source of a base branch → ``(names, requires_resolution,
+        readable, cacheable)``. A 404 on classic protection means no protection (readable, nothing required);
+        a transient failure (5xx, rate limit, non-credential hosting error) is not cached so the next poll
+        retries. A credential rejection is permanent and cached."""
+        try:
+            names, resolution = load()
+        except HostingError as e:
+            return set(), False, False, isinstance(e, HostingRefused)
+        except urllib.error.HTTPError as e:
+            readable = e.code == 404  # no classic protection: nothing to require from this source
+            cacheable = not (e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT)
+            return set(), False, readable, cacheable
+        return names, resolution, True, True
 
     def _branch_rules(self, ref: str, branch: str) -> list[Any]:
         """The raw entries of ``GET /repos/{ref}/rules/branches/{branch}`` (``[]`` for a non-list answer);

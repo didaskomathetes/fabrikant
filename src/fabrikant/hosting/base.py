@@ -278,7 +278,8 @@ class RequiredChecks:
     Optional structured merge signals of the same head (empty/``None`` when the host does not report them):
     ``review_decision`` is the host's review verdict (GitHub: ``APPROVED``, ``CHANGES_REQUESTED``,
     ``REVIEW_REQUIRED``); ``unresolved_threads`` is the count of unresolved review threads (``None``: not reported);
-    ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved."""
+    ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved
+    (``None``: unknown — no readable source reported it; ``False``: a readable source reported it is not required)."""
 
     head_sha: str
     passed: tuple[str, ...] = ()
@@ -288,7 +289,7 @@ class RequiredChecks:
     missing: tuple[str, ...] = ()
     review_decision: str = ""
     unresolved_threads: int | None = None
-    requires_conversation_resolution: bool = False
+    requires_conversation_resolution: bool | None = None
 
     def check_states(self) -> dict[str, str]:
         """Required checks and their latest state: ``green``, ``red``, ``pending``, ``not_started`` or ``neutral``."""

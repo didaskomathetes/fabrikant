@@ -713,6 +713,58 @@ def test_update_branch_unsupported_merges_without_it(monkeypatch):
 
 
 # ---------------------------------------------------------------- blocker classification (issue #705)
+@pytest.mark.parametrize("review_decision", ["APPROVED", ""])
+def test_probable_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch, review_decision):
+    """Blocked + all required checks green + no review blocker (approved or no review required) + unresolved
+    threads, with no readable conversation-resolution setting: the step fails `outcome` at once naming the
+    probable blocker."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    pr = PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": "blocked"})
+    host = _ChecksHost(
+        checks=[
+            RequiredChecks(
+                head_sha=OLD,
+                passed=("test",),
+                review_decision=review_decision,
+                unresolved_threads=2,
+                requires_conversation_resolution=None,
+            )
+        ],
+        pr=pr,
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "2 unresolved review threads" in res["summary"] and "probably blocking" in res["summary"]
+    assert host.check_calls == 1 and host.merge_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("pr_state", "override"),
+    [
+        ("clean", {}),
+        ("blocked", {"requires_conversation_resolution": False}),
+        ("blocked", {"unresolved_threads": 0}),
+        ("blocked", {"unresolved_threads": None}),
+        ("blocked", {"review_decision": "COMMENTED"}),
+        ("blocked", {"passed": ()}),  # empty rollup (checks not registered yet) is not evidence of green checks
+        ("blocked", {"passed": (), "pending": ("test",)}),
+        ("blocked", {"passed": (), "missing": ("test",)}),
+        ("blocked", {"passed": (), "neutral": ("test",)}),
+        ("blocked", {"passed": (), "failed": ("test",)}),
+    ],
+)
+def test_probable_unresolved_threads_needs_all_signals(pr_state, override):
+    pr = PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": pr_state})
+    kwargs = {
+        "head_sha": OLD,
+        "passed": ("test",),
+        "review_decision": "APPROVED",
+        "unresolved_threads": 2,
+        **override,
+    }
+    assert pr_merge._review_failure(7, RequiredChecks(**kwargs), pr) is None
+
+
 def test_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch):
     """Green required checks + unresolved threads on a base requiring conversation resolution: the step fails
     `outcome` at once with the blocker and count named in the summary."""
