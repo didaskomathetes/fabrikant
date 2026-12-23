@@ -214,6 +214,7 @@ class _Attempt:
                 attempt=self.attempt,
                 retry_of=c.last_run_id,
                 held_scope=scope,
+                claim_held=True,
                 actor=self.actor,
                 chain_key=c.trigger_key,
             )

@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
+  `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
+  hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
+
 ### Added
 
 - `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`

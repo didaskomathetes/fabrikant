@@ -224,7 +224,7 @@ def test_cmd_replay_pass(projects_dir, runs_dir, monkeypatch, capsys):
     monkeypatch.setattr(
         cli,
         "replay_run",
-        lambda run_id, project=None, actor=None, held_scope=None, original=None, allow_unknown_environment=False: (
+        lambda run_id, project=None, actor=None, held_scope=None, claim_held=False, original=None, allow_unknown_environment=False: (
             orig,
             _fake_replay_record(orig),
         ),
@@ -256,7 +256,15 @@ def test_cmd_replay_replay_error(projects_dir, runs_dir, monkeypatch, capsys):
 
 
 def _stub_replay(monkeypatch, orig, calls):
-    def fake(run_id, project=None, actor=None, held_scope=None, original=None, allow_unknown_environment=False):
+    def fake(
+        run_id,
+        project=None,
+        actor=None,
+        held_scope=None,
+        claim_held=False,
+        original=None,
+        allow_unknown_environment=False,
+    ):
         calls.append(original)
         return orig, _fake_replay_record(orig)
 

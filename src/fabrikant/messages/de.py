@@ -368,6 +368,7 @@ MESSAGES: dict[str, str] = {
     "engine.trigger_check_failed": "Trigger-Prüfung fehlgeschlagen",
     "engine.trigger_discarded": "Trigger verworfen",
     "engine.no_free_slot": "kein freier Slot (Limit/Lock)",
+    "engine.nested_under_not_running": "Verschachtelter Run abgelehnt: Eltern-Run {parent_id} läuft nicht in diesem Prozess",
     "engine.trigger_already_ran": "Trigger bereits gelaufen",
     "engine.worker_start_failed": "Worker-Start fehlgeschlagen",
     "engine.run_outcome_missing": "Run {run_id} endete ohne Ergebnis oder Datensatz",

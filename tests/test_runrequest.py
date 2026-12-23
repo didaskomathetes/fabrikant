@@ -79,6 +79,8 @@ def test_defaults_and_optional_fields_omitted_in_input():
         (lambda d: d.update(actor=1), "invalid field 'actor'"),
         (lambda d: d.update(dispatch_id=1), "invalid field 'dispatch_id'"),
         (lambda d: d.update(record_claimed=1), "invalid field 'record_claimed'"),
+        (lambda d: d.update(claim_held=1), "invalid field 'claim_held'"),
+        (lambda d: d.update(nested_under=1), "invalid field 'nested_under'"),
     ],
 )
 def test_rejects_invalid_serialized_requests(mutate, match):
@@ -120,6 +122,8 @@ def test_rejects_non_dict_initial_vars_at_construction():
         ({"resume_id": 1}, "invalid field 'resume_id'"),
         ({"dispatch_id": 1}, "invalid field 'dispatch_id'"),
         ({"record_claimed": 1}, "invalid field 'record_claimed'"),
+        ({"claim_held": 1}, "invalid field 'claim_held'"),
+        ({"nested_under": 1}, "invalid field 'nested_under'"),
     ],
 )
 def test_rejects_invalid_request_at_construction(overrides, match):
@@ -150,3 +154,17 @@ def test_record_claimed_round_trips_and_is_omitted_when_false():
     assert RunRequest.from_json(request.to_json()).record_claimed is True
     assert "record_claimed" not in _request().to_dict()
     assert RunRequest.from_json(_request().to_json()).record_claimed is False
+
+
+def test_claim_held_and_nested_under_round_trip_and_are_omitted_when_default():
+    held = _request(claim_held=True)
+    assert RunRequest.from_json(held.to_json()).claim_held is True
+    assert held.to_dict()["claim_held"] is True
+    nested = _request(nested_under="parent-1")
+    assert RunRequest.from_json(nested.to_json()).nested_under == "parent-1"
+    assert nested.to_dict()["nested_under"] == "parent-1"
+    default = _request()
+    assert "claim_held" not in default.to_dict()
+    assert "nested_under" not in default.to_dict()
+    parsed = RunRequest.from_json(default.to_json())
+    assert parsed.claim_held is False and parsed.nested_under == ""

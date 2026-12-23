@@ -46,7 +46,15 @@ from .decisions import human_input, step_run
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import external_request_link, waiting_on
-from .engine import EnqueueError, end_rejected_gate, reject_run, run_loop, set_decision_waker, start_priority_run
+from .engine import (
+    EnqueueError,
+    RunRefusedError,
+    end_rejected_gate,
+    reject_run,
+    run_loop,
+    set_decision_waker,
+    start_priority_run,
+)
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -407,6 +415,7 @@ def _run_claimed_loop(args, vars: dict, claim) -> dict:
             note=args.note or "",
             initial_vars=vars or None,
             held_scope=claim.scope,
+            claim_held=True,
             actor=_cli_actor(),
         )
     except Exception as e:
@@ -527,6 +536,7 @@ def cmd_replay(args):
             project=project,
             actor=_cli_actor(),
             held_scope=claim.scope,
+            claim_held=True,
             original=orig,
             allow_unknown_environment=allow_unknown,
         )
@@ -684,6 +694,7 @@ def _run_eval_command(args, project: str, loop: str, name: str, baseline: dict |
             name,
             actor=_cli_actor(),
             held_scope=claim.scope,
+            claim_held=True,
             allow_unknown_environment=getattr(args, "allow_unknown_environment", False),
         )
     except (GoldenError, ReplayError) as e:
@@ -899,16 +910,12 @@ def _wake_sync(req: DecisionRequest) -> None:
         with contextlib.suppress(PreconditionError):  # ended meanwhile by another waker
             end_rejected_gate(project, run, req, lambda msg: _append_run_log(project, run["id"], msg))
         return
-    claim = claim_run(project, run["loop"], run.get("vars"), exclude_run_id=run["id"])
-    if claim is None:
-        print(t("cli.run_limit_resume", project=project, loop=run["loop"]))
-        return
     try:
-        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run["id"], held_scope=claim.scope)
+        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run["id"])
         _print_steps(rec)
         print(f"■ {rec['status'].upper()} — {run['loop']}")
-    finally:
-        claim.release()
+    except RunRefusedError:
+        print(t("cli.run_limit_resume", project=project, loop=run["loop"]))
 
 
 def _check_state_label(state: object) -> str:

@@ -22,7 +22,7 @@ import pytest
 from test_server_api import _req
 from test_step_run_integration import OPERATOR, PROJECT, REASON, S, _respond, _waiting, project  # noqa: F401
 
-from fabrikant import chat, cli, engine, pause
+from fabrikant import chat, cli, engine, pause, runs
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import human_input, service, store
 from fabrikant.decisions.model import Actor, RequestForbidden, RequestInvalid, RequestNotFound
@@ -83,6 +83,7 @@ def test_an_approval_in_the_window_is_kept_and_resumes_the_run(project, waker, m
     assert final["status"] == "pass", final
     assert final["approved_by"] == "ann" and not final.get("rejected_by")
     assert chat.requeue_approved_runs() == []  # a restart finds nothing left to do
+    assert runs.slot_snapshot()["active"] == []  # the outer call kept one claim and released it at the end
 
 
 def test_a_rejection_in_the_window_ends_the_run_rejected_by_its_decider(project, waker, monkeypatch):
