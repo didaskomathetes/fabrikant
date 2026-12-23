@@ -698,7 +698,8 @@ if [ -n "$REPORT_FILE" ]; then
   if sonar_get metrics "metrics/search?ps=$REPORT_METRIC_SEARCH_PS"; then
     metrics="$(python3 - "$RAW_DIR/metrics.json" "$REPORT_METRICS" <<'PY' 2>/dev/null || printf '%s' "$REPORT_METRICS"
 import json, sys
-data = json.load(open(sys.argv[1]))
+with open(sys.argv[1]) as f:
+    data = json.load(f)
 entries = data.get("metrics") if isinstance(data, dict) else None
 wanted = sys.argv[2]
 if not isinstance(entries, list):
@@ -710,7 +711,7 @@ known = {m.get("key") for m in entries if isinstance(m, dict) and m.get("key")}
 if not known or (isinstance(total, int) and total > len(entries)):
     print(wanted)
 else:
-    print(",".join(m for m in wanted.split(",") if m in known))
+    print(",".join(m for m in wanted.split(",") if m in known) or wanted)  # none defined: request all
 PY
 )"
   fi

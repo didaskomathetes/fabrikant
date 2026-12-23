@@ -424,6 +424,21 @@ def test_known_metrics_empty_malformed_or_truncated_means_request_all(mod, monke
     assert mod.known_metrics("h", "t") == frozenset({"new_violations"})
 
 
+def test_fetch_measures_requests_all_when_none_is_defined(mod, monkeypatch):
+    """A metric list disjoint from the report's metrics must not produce an empty `metricKeys`."""
+    seen = []
+
+    def _get(host, token, path, params):
+        seen.append(params)
+        if path == "/api/metrics/search":
+            return {"metrics": [{"key": "complexity"}], "paging": {"total": 1}}
+        return {"component": {"measures": []}}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert seen[-1]["metricKeys"] == ",".join(mod.METRICS)
+
+
 def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
     """A failed measures call leaves no measures instead of aborting the report."""
 

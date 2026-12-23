@@ -468,7 +468,7 @@ def known_metrics(host: str, token: str) -> frozenset[str] | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("metrics"), list):
         return None
-    metrics: list = data["metrics"]
+    metrics: list[object] = data["metrics"]
     paging = data.get("paging")
     total = paging.get("total") if isinstance(paging, dict) else None
     if isinstance(total, int) and total > len(metrics):
@@ -486,7 +486,7 @@ def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[s
     unreadable), so an unknown one is reported as not measured instead of failing the call.
     Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
     known = known_metrics(host, token)
-    requested = [m for m in METRICS if known is None or m in known]
+    requested = [m for m in METRICS if known is None or m in known] or list(METRICS)  # none defined: request all
     params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(requested), "pullRequest": pull_request}
     try:
         data = sonar_get(host, token, "/api/measures/component", params)
