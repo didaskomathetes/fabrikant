@@ -25,6 +25,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
+  instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
+  existing installs are migrated once via `docs/sonarqube.md` (#530).
 - An agent session that ends with exit 75 and no other stated cause (e.g. a lost Kubernetes sandbox) is `transient`
   and restarts within the step's `retries` instead of failing as `unknown`; steps with a `github_identity` are not
   restarted for it. A temporary DNS failure of the egress proxy host now exits with 75 instead of 125 (#1012).
