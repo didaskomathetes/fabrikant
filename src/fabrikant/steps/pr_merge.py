@@ -104,6 +104,7 @@ from ..failures import ConfigError, Failure, GitError, classify_http, failed
 from ..gitauth import origin_url
 from ..hosting import HostingNotSupported, Provider, current_spec, get_provider
 from ..hosting.base import (
+    Commit,
     EnqueueRejected,
     HostingError,
     HostingRefused,
@@ -114,6 +115,7 @@ from ..hosting.base import (
 from ..i18n import t
 from ..runmodel import FailureKind
 from . import pr_merge_breaking as breaking
+from .pr_merge_breaking import BreakingInfo
 
 _MERGE_METHODS = ("squash", "merge", "rebase")
 _MERGE_REFUSED_STATUSES = frozenset({405, 409})  # GitHub: not mergeable or conflict/head changed
@@ -125,9 +127,25 @@ _UPDATE_CHECKS_POLL_INTERVAL_S = 15  # checks take minutes; polling every few se
 _UPDATE_MAX_ROUNDS = 3  # update-branch calls per step: the base may move on while the checks of an update run
 UPDATE_CHECKS_TIMEOUT_KEY = "update_branch_checks_timeout"  # step key (validated at spec load, see specs.py)
 DELETE_BRANCH_KEY = "delete_branch"  # step key: false keeps the work branch after the merge (default true)
-BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default pr)
-BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL = "pr", "commits", "fail"
-_BREAKING_MISMATCH_MODES = (BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL)
+BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default ask)
+BREAKING_MISMATCH_ASK, BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL = (
+    "ask",
+    "pr",
+    "commits",
+    "fail",
+)
+BREAKING_MISMATCH_DEFAULT = BREAKING_MISMATCH_ASK
+_BREAKING_MISMATCH_MODES = (
+    BREAKING_MISMATCH_ASK,
+    BREAKING_MISMATCH_PR,
+    BREAKING_MISMATCH_COMMITS,
+    BREAKING_MISMATCH_FAIL,
+)
+#: Context variable recording the checked mismatch (PR, head and breaking-commit set) the human decided on:
+#: a resumed step merges the unchanged PR text for that same mismatch instead of asking again (#994).
+BREAKING_MISMATCH_CHECKED_CTX = "pr_breaking_mismatch_checked"
+#: Maximum length of the breaking gate's ``what`` text (the ``step_run`` subject field limit).
+_BREAKING_REQUEST_MAX_CHARS = 2000
 
 QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER = "auto", "always", "never"
 _QUEUE_MODES = (QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER)
@@ -819,7 +837,7 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
             t("steps.pr_merge.queue_invalid", mode=queue_mode, allowed=", ".join(_QUEUE_MODES)),
             FailureKind.ENVIRONMENT,
         )
-    breaking_mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_PR).strip().lower()
+    breaking_mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
     if breaking_mode not in _BREAKING_MISMATCH_MODES:
         return failed(
             t(
@@ -980,6 +998,23 @@ def _supports_commit_message(provider: Provider) -> bool:
     return _accepts_keyword(provider.merge_pr, "commit_title") and _accepts_keyword(provider.merge_pr, "commit_message")
 
 
+def _mismatch_signature(pr_number: int, pr: PullRequest, found: list[tuple[Commit, BreakingInfo]]) -> str:
+    """Identity of one checked breaking mismatch: PR, head and the breaking commits (in commit order)."""
+    shas = ",".join(commit.sha for commit, _info in found)
+    return f"{pr_number}:{pr.head_sha}:{shas}"
+
+
+def _breaking_gate_what(pr_number: int, pr: PullRequest, found: list[tuple[Commit, BreakingInfo]]) -> str:
+    """The decision request text for an unmarked PR with breaking commits (bounded to the subject limit)."""
+    lines = [t("steps.pr_merge.breaking_ask_what_title", pr_number=pr_number, title=pr.title)]
+    for commit, info in found:
+        footer = breaking.breaking_footer_text(commit, info)
+        lines.append(
+            t("steps.pr_merge.breaking_ask_what_commit", sha=commit.sha[:12], subject=info.subject, footer=footer)
+        )
+    return "\n".join(lines)[:_BREAKING_REQUEST_MAX_CHARS]
+
+
 def _breaking_check(
     provider: Provider,
     repo: str,
@@ -987,8 +1022,12 @@ def _breaking_check(
     pr: PullRequest,
     step: dict,
     emit: Emit,
-) -> tuple[dict | None, str, str, list[str]]:
-    """Run the direct-squash breaking check; returns ``(failure, title, message, report_lines)``."""
+    ctx: dict | None = None,
+) -> tuple[dict | None, str, str, list[str], str]:
+    """Run the direct-squash breaking check; returns ``(result, title, message, report_lines, summary_note)``.
+
+    ``result`` is a failed step result, a ``needs_approval`` gate result (``breaking_mismatch: ask``), or ``None``.
+    ``summary_note`` is the approval-note suffix when a human approved the mismatch as-is."""
     report: list[str] = []
 
     def note(line: str) -> None:
@@ -999,7 +1038,7 @@ def _breaking_check(
         commits = provider.pr_commits(repo, pr_number)
     except (*_HOST_ERRORS, HostingNotSupported, AttributeError) as e:
         note(t("steps.pr_merge.breaking_check_skipped", detail=str(e)[:200]))
-        return None, pr.title, pr.body, report
+        return None, pr.title, pr.body, report, ""
     found = breaking.breaking_commits(commits)
     pr_info = breaking.pr_text_breaking_info(pr.title, pr.body)
     if found:
@@ -1009,21 +1048,54 @@ def _breaking_check(
         note(t("steps.pr_merge.breaking_commits_none"))
     note(t("steps.pr_merge.breaking_pr_marked") if pr_info.breaks else t("steps.pr_merge.breaking_pr_unmarked"))
     if not found or pr_info.breaks:
-        return None, pr.title, pr.body, report
-    mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_PR).strip().lower()
+        return None, pr.title, pr.body, report, ""
+    mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
     listing = "; ".join(f"{c.sha[:12]} {info.subject}" for c, info in found)
     if mode == BREAKING_MISMATCH_FAIL:
         message = t("steps.pr_merge.breaking_mismatch_fail", commits=listing)
         note(message)
-        return failed(message, FailureKind.OUTCOME), pr.title, pr.body, report
+        return failed(message, FailureKind.OUTCOME), pr.title, pr.body, report, ""
     if mode == BREAKING_MISMATCH_COMMITS:
         title, marked = breaking.mark_subject_breaking(pr.title)
         if not marked:
             note(t("steps.pr_merge.breaking_title_unmarked", title=pr.title))
         body = breaking.append_breaking_footers(pr.body, breaking.breaking_footers(found))
-        return None, title, body, report
+        return None, title, body, report, ""
+    if mode == BREAKING_MISMATCH_ASK:
+        signature = _mismatch_signature(pr_number, pr, found)
+        if ctx is not None and str(ctx.get(BREAKING_MISMATCH_CHECKED_CTX) or "") == signature:
+            # Resumed after the human approved as-is: merge the unchanged PR text, record the note.
+            approval_note = str(ctx.get("decision_note") or "").strip()
+            note(t("steps.pr_merge.breaking_ask_approved", note=approval_note or "-"))
+            return (
+                None,
+                pr.title,
+                pr.body,
+                report,
+                t("steps.pr_merge.breaking_ask_approved_note", note=approval_note or "-"),
+            )
+        if ctx is not None:
+            ctx[BREAKING_MISMATCH_CHECKED_CTX] = signature
+        message = t("steps.pr_merge.breaking_ask_paused", pr_number=pr_number)
+        note(message)
+        approval = {
+            "what": _breaking_gate_what(pr_number, pr, found),
+            "pr_title": pr.title,
+        }
+        return (
+            {
+                "ok": True,
+                "needs_approval": True,
+                "approval": approval,
+                "summary": message,
+            },
+            pr.title,
+            pr.body,
+            report,
+            "",
+        )
     note(t("steps.pr_merge.breaking_ignored", commits=listing))
-    return None, pr.title, pr.body, report
+    return None, pr.title, pr.body, report, ""
 
 
 def _with_output(result: dict, text: str) -> dict:
@@ -1043,21 +1115,24 @@ def _direct_squash_text(
     *,
     commit_message_supported: bool,
     unsupported_warned: bool,
-) -> tuple[dict | None, dict[str, str | None], str, bool]:
+    ctx: dict | None = None,
+) -> tuple[dict | None, dict[str, str | None], str, bool, str]:
     """Run the breaking check and prepare the squash title/message for one direct merge."""
-    failure, title, message, report = _breaking_check(provider, repo, pr_number, current, step, merge.emit)
+    result, title, message, report, summary_note = _breaking_check(
+        provider, repo, pr_number, current, step, merge.emit, ctx
+    )
     report_text = "\n".join(report)
-    if failure is not None:
-        failure["output"] = report_text
-        return failure, {}, report_text, unsupported_warned
+    if result is not None:
+        result["output"] = report_text
+        return result, {}, report_text, unsupported_warned, summary_note
     if commit_message_supported:
-        return None, {"commit_title": title, "commit_message": message}, report_text, unsupported_warned
+        return None, {"commit_title": title, "commit_message": message}, report_text, unsupported_warned, summary_note
     if not unsupported_warned:
         warning = t("steps.pr_merge.breaking_not_passed")
         merge.emit(warning)
         report_text = f"{report_text}\n{warning}" if report_text else warning
         unsupported_warned = True
-    return None, {}, report_text, unsupported_warned
+    return None, {}, report_text, unsupported_warned, summary_note
 
 
 def _merge_pr_once(
@@ -1189,6 +1264,7 @@ def _merge_directly(
     commit_message_supported = squash and _supports_commit_message(provider)
     unsupported_warned = False
     report_text = ""
+    summary_note = ""
     res: PullRequest | None = None
     while True:
         _ensure_not_canceled(ctx)
@@ -1203,7 +1279,7 @@ def _merge_directly(
         extra: dict[str, str | None] = {}
         if squash:
             assert current is not None  # read just above for every direct squash merge
-            failure, extra, report_text, unsupported_warned = _direct_squash_text(
+            failure, extra, report_text, unsupported_warned, summary_note = _direct_squash_text(
                 provider,
                 repo,
                 pr_number,
@@ -1212,6 +1288,7 @@ def _merge_directly(
                 merge,
                 commit_message_supported=commit_message_supported,
                 unsupported_warned=unsupported_warned,
+                ctx=ctx,
             )
             if failure is not None:
                 return failure
@@ -1245,7 +1322,8 @@ def _merge_directly(
         return _with_output(failure, report_text)
     out = {
         "ok": True,
-        "summary": t("steps.pr_merge.pr_merge_merged", pr_number=pr_number, method=method, url=res.url, note=note),
+        "summary": t("steps.pr_merge.pr_merge_merged", pr_number=pr_number, method=method, url=res.url, note=note)
+        + summary_note,
     }
     return _with_output(out, report_text)
 
