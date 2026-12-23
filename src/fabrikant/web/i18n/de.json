@@ -62,6 +62,7 @@
   "run.cancel": "Run abbrechen",
   "run.cancelConfirm": "Run {runId} abbrechen?",
   "chat.title": "fabrikant-copilot",
+  "chat.resizeTitle": "Chat-Panel-Größe ändern",
   "chat.helpHint": "· `help` für Befehle",
   "chat.llm": "LLM",
   "chat.llmTitle": "Chat-Modell (aktiver LLM-Provider)",

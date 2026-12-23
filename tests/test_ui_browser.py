@@ -363,6 +363,84 @@ def test_chat_does_not_block_detail_content(page):
     assert r["y"] + r["height"] <= chat_top + 1, "last loop must lie above the chat panel"
 
 
+def _chat_metrics(page):
+    """Rendered chat height and the detail column's bottom padding."""
+    return page.eval_on_selector(
+        "#chatpanel",
+        "el => ({height: el.getBoundingClientRect().height, "
+        "top: el.getBoundingClientRect().top, "
+        "pad: Number.parseInt(getComputedStyle(document.querySelector('#detail')).paddingBottom, 10)})",
+    )
+
+
+def _drag_chat_edge(page, delta_y):
+    """Drag the chat panel's top edge by delta_y pixels (negative drags up = taller)."""
+    box = page.locator("#chatresize").bounding_box()
+    x = box["x"] + box["width"] / 2
+    y = box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x, y + delta_y, steps=5)
+    page.mouse.up()
+
+
+def test_chat_panel_is_resizable_clamped_and_persisted(page):
+    """Dragging the top edge resizes the panel, clamps it, shares padding, and survives reload."""
+    _select_project(page)
+    _open_chat(page)
+    m = _chat_metrics(page)
+    assert m["height"] == 340
+    assert m["pad"] == 340 + 16
+
+    # Drag up by 60 px → taller; scroll compensation follows the same height.
+    _drag_chat_edge(page, -60)
+    m = _chat_metrics(page)
+    assert 399 <= m["height"] <= 401, m
+    assert m["pad"] == round(m["height"]) + 16
+    # Content scrolled to the end stays above the panel's top edge.
+    page.eval_on_selector("#detail", "el => { el.scrollTop = el.scrollHeight; }")
+    big = page.locator("#loop-big")
+    r = big.bounding_box()
+    assert r["y"] + r["height"] <= m["top"] + 1
+
+    # Dragging past the bounds clamps at 80% of the viewport (560 * 0.8 = 448) and at 180 px.
+    _drag_chat_edge(page, -160)  # to the top of the viewport: would be 560 → clamp 448
+    assert _chat_metrics(page)["height"] == 448
+    _drag_chat_edge(page, 440)  # to the bottom: would be 8 → clamp 180
+    m = _chat_metrics(page)
+    assert m["height"] == 180
+    assert m["pad"] == 180 + 16
+
+    # Chosen height survives a reload and is restored on open with its compensation.
+    _drag_chat_edge(page, -220)  # 180 → 400
+    assert page.evaluate("localStorage.getItem('fabrikant.chatHeight')") == "400"
+    page.reload()
+    page.wait_for_selector("#projects .project")
+    _select_project(page)
+    _open_chat(page)
+    m = _chat_metrics(page)
+    assert m["height"] == 400
+    assert m["pad"] == 400 + 16
+    page.eval_on_selector("#detail", "el => { el.scrollTop = el.scrollHeight; }")
+    r = page.locator("#loop-big").bounding_box()
+    assert r["y"] + r["height"] <= m["top"] + 1
+
+    # No stored preference → previous default height.
+    page.evaluate("localStorage.clear()")
+    page.reload()
+    page.wait_for_selector("#projects .project")
+    _open_chat(page)
+    assert _chat_metrics(page)["height"] == 340
+
+    # Stored out-of-bounds values clamp; unreadable values fall back to the default.
+    for stored, expected in (("9999", 448), ("10", 180), ("nonsense", 340)):
+        page.evaluate("v => localStorage.setItem('fabrikant.chatHeight', v)", stored)
+        page.reload()
+        page.wait_for_selector("#projects .project")
+        _open_chat(page)
+        assert _chat_metrics(page)["height"] == expected, stored
+
+
 def test_run_panel_is_modal_above_chat(page):
     """Run panel is a modal with a higher z-index than the chat panel."""
     _select_project(page)
