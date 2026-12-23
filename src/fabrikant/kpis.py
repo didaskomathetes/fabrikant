@@ -28,7 +28,7 @@ from typing import TypedDict
 
 from . import metrics
 from .costs import CostSummary, CostTotals, run_cost, runs_in_range
-from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, StepStatus
+from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, Step, StepStatus
 from .runquery import to_utc, utc_sort_text
 from .steprecords import step_rounds
 
@@ -146,6 +146,16 @@ class KpiTotals:
         for step, durations in other.round_durations_by_step.items():
             self.round_durations_by_step.setdefault(step, []).extend(durations)
 
+    def add_step_rounds(self, step: Step) -> None:
+        """Accumulate the fix rounds and round durations of one stored step."""
+        rounds, durations = step_rounds(step)
+        if not rounds:
+            return
+        self.rounds += rounds
+        self.rounds_by_step[step.name] = self.rounds_by_step.get(step.name, 0) + rounds
+        self.round_durations += durations
+        self.round_durations_by_step.setdefault(step.name, []).extend(durations)
+
     @property
     def judge_veto_rate(self) -> float | None:
         """Vetoed / reviewed runs; None without review."""
@@ -230,13 +240,7 @@ def loop_kpis(runs: Iterable[Run]) -> KpiTotals:
             out.runtimes.append(runtime)
         out.cost.merge(run_cost(run).totals)
         for step in run.steps:
-            rounds, durations = step_rounds(step)
-            if not rounds:
-                continue
-            out.rounds += rounds
-            out.rounds_by_step[step.name] = out.rounds_by_step.get(step.name, 0) + rounds
-            out.round_durations += durations
-            out.round_durations_by_step.setdefault(step.name, []).extend(durations)
+            out.add_step_rounds(step)
         if any(s.review is not None for s in run.steps):
             out.reviewed_runs += 1
             out.vetoed_runs += is_vetoed(run)
@@ -299,12 +303,39 @@ def _step_result(step_status: StepStatus) -> str:
     return "failed" if step_status in FAILED_STEP_STATUSES else step_status.value
 
 
+def _round_families(loop_totals: dict[tuple[str, str], KpiTotals]) -> list[str]:
+    """Per-step fix-round gauge and round-duration histogram from the accumulated loop totals."""
+    round_hist = metrics.Histogram(
+        "fabrikant_step_round_duration_seconds",
+        "Duration of fix rounds in seconds",
+        ["project", "loop", "step"],
+    )
+    samples: list[tuple[tuple[str, str, str], int]] = []
+    for (project, loop), totals in sorted(loop_totals.items()):
+        for step, count in sorted(totals.rounds_by_step.items()):
+            samples.append(((project, loop, step), count))
+            for duration in totals.round_durations_by_step.get(step, []):
+                round_hist.observe(duration, project=project, loop=loop, step=step)
+    return [
+        round_hist.render(),
+        metrics.render_samples(
+            "fabrikant_step_rounds_total",
+            "Fix rounds of stored gate and pr_review steps",
+            "gauge",
+            ["project", "loop", "step"],
+            samples,
+        ),
+    ]
+
+
 def _profiling_families(runs: Iterable[Run]) -> list[str]:
     """Per-step duration histogram + agent-backend gauges, derived from the stored runs.
 
     * ``fabrikant_step_duration_seconds`` (histogram, project/loop/step/step_type): answers
       which step dominates the cycle time. Steps without a recorded duration (skipped,
       waiting) and invalid durations are excluded.
+    * ``fabrikant_step_rounds_total`` / ``fabrikant_step_round_duration_seconds``: fix rounds
+      and their per-round durations from stored extra step records (ADR 0097, ADR 0039).
     * ``fabrikant_agent_sessions_total`` (gauge, project/loop/backend/model/result): one
       stored agent step = one session's final attempt; ``backend`` is the usage provider
       (the backend that ran the step), ``model`` the usage model.
@@ -321,23 +352,14 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
         "Duration of finished steps in seconds",
         ["project", "loop", "step", "step_type"],
     )
-    round_hist = metrics.Histogram(
-        "fabrikant_step_round_duration_seconds",
-        "Duration of fix rounds in seconds",
-        ["project", "loop", "step"],
-    )
-    rounds: dict[tuple[str, str, str], int] = {}
+    loop_totals: dict[tuple[str, str], KpiTotals] = {}
     sessions: dict[tuple[str, str, str, str, str], int] = {}
     attempts: dict[tuple[str, str, str, str], int] = {}
     tokens: dict[tuple[str, str, str, str, str], int] = {}
     for run in runs:
+        loop_rounds = loop_totals.setdefault((run.project, run.loop), KpiTotals())
         for step in run.steps:
-            count, durations = step_rounds(step)
-            if count:
-                rkey = (run.project, run.loop, step.name)
-                rounds[rkey] = rounds.get(rkey, 0) + count
-                for duration in durations:
-                    round_hist.observe(duration, project=run.project, loop=run.loop, step=step.name)
+            loop_rounds.add_step_rounds(step)
             if step.duration_s is not None and math.isfinite(step.duration_s) and step.duration_s >= 0:
                 hist.observe(step.duration_s, project=run.project, loop=run.loop, step=step.name, step_type=step.type)
             if step.usage is None:
@@ -352,14 +374,7 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
             tokens[(*akey, "out")] = tokens.get((*akey, "out"), 0) + step.usage.completion_tokens
     return [
         hist.render(),
-        round_hist.render(),
-        metrics.render_samples(
-            "fabrikant_step_rounds_total",
-            "Fix rounds of stored gate and pr_review steps",
-            "gauge",
-            ["project", "loop", "step"],
-            sorted(rounds.items()),
-        ),
+        *_round_families(loop_totals),
         metrics.render_samples(
             "fabrikant_agent_sessions_total",
             "Stored agent steps (sessions) by result",

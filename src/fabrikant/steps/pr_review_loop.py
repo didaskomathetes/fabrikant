@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 
 from ..hosting import Provider, PullRequest
-from ..steprecords import ExtraRecord
+from ..steprecords import REVIEW_RECORD_KIND, ExtraRecord
 
 
 def _pr() -> ModuleType:
@@ -334,6 +334,7 @@ def _record_review(
             "agent",
             {**res, "summary": summary},
             duration,
+            kind=REVIEW_RECORD_KIND,
         )
     )
 

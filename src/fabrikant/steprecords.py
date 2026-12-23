@@ -19,13 +19,16 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from . import i18n
 from .failures import from_result
-from .messages import de, en
 from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus
 
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
-_FIX_RECORD_NAME_KEYS = ("gate_fix.fix_name", "steps.pr_review.fix_record_name")  # localized fix-session names
-_MESSAGE_CATALOGS = (en.MESSAGES, de.MESSAGES)
+FIX_RECORD_KIND = "fix"  # extra-record kind of a gate-fix or pr_review fix session
+RETRY_RECORD_KIND = "retry"  # extra-record kind of a gate re-run
+REVIEW_RECORD_KIND = "review_round"  # extra-record kind of a later pr_review review round
+CHECK_RECORD_KIND = "check"  # extra-record kind of a pr_review fix check
+_FIX_RECORD_NAME_KEYS = ("gate_fix.fix_name", "steps.pr_review.fix_record_name")  # legacy localized names
 RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
 
@@ -42,13 +45,14 @@ class ExtraRecord:
     output: str = ""
     failure_kind: str | None = None
     usage: dict | None = None
+    kind: str = ""  # stable machine-readable kind (e.g. ``fix``); empty on legacy records
 
     @classmethod
-    def from_result(cls, name: str, step_type: str, res: dict, duration_s: float) -> ExtraRecord:
+    def from_result(cls, name: str, step_type: str, res: dict, duration_s: float, *, kind: str = "") -> ExtraRecord:
         """Record of a step-handler result (``ok``/``summary``/``output``/``usage``; failures classified).
 
         A failed result may name its terminal status (``fail``/``timeout``/``error``); otherwise it is
-        recorded as ``fail``."""
+        recorded as ``fail``. ``kind`` is the stable machine-readable record kind."""
         ok = bool(res.get("ok", True))
         if ok:
             status = StepStatus.PASS.value
@@ -66,6 +70,7 @@ class ExtraRecord:
             output=str(res.get("output") or ""),
             failure_kind=None if ok else from_result(res).kind.value,
             usage=usage if isinstance(usage, dict) and usage else None,
+            kind=kind,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -82,6 +87,8 @@ class ExtraRecord:
             out["failure_kind"] = self.failure_kind
         if self.usage is not None:
             out["usage"] = self.usage
+        if self.kind:
+            out["kind"] = self.kind
         return out
 
 
@@ -156,21 +163,31 @@ def _name_pattern(template: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=16)
+def _patterns_for(templates: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    """Compiled regexes for one sorted tuple of localized record-name templates."""
+    return tuple(_name_pattern(template) for template in templates)
+
+
 def _fix_name_patterns() -> tuple[re.Pattern[str], ...]:
-    """All fix-session record-name patterns across the supported message catalogs."""
-    templates = {catalog[key] for catalog in _MESSAGE_CATALOGS for key in _FIX_RECORD_NAME_KEYS if key in catalog}
-    return tuple(_name_pattern(template) for template in sorted(templates))
+    """Legacy fix-session record-name patterns across every catalog exposed by :mod:`fabrikant.i18n`."""
+    templates = tuple(
+        sorted({catalog[key] for catalog in i18n.CATALOGS.values() for key in _FIX_RECORD_NAME_KEYS if key in catalog})
+    )
+    return _patterns_for(templates)
 
 
 def is_fix_round(step_type: str, record: Step) -> bool:
     """True if ``record`` is a fix session of a gate-fix or ``pr_review`` round.
 
-    Fix sessions are ``agent`` extra records (ADR 0097, ADR 0039). On a shell gate every agent extra
-    record is a fix session; on a ``pr_review`` step the localized fix-session name separates it from
-    review-round records (never summary or output text)."""
+    New records carry the stable :data:`FIX_RECORD_KIND`; records stored before that fall back to
+    the localized fix-session names across the catalogs (never summary or output text). Fix sessions
+    are ``agent`` extra records (ADR 0097, ADR 0039); on a shell gate every legacy agent extra
+    record is a fix session."""
     if record.type != "agent":
         return False
+    if record.kind:
+        return record.kind == FIX_RECORD_KIND
     if any(pattern.fullmatch(record.name) for pattern in _fix_name_patterns()):
         return True
     return step_type == "shell"

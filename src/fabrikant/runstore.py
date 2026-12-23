@@ -284,6 +284,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         retry_after=_text(d.get("retry_after")),
         verdict=_text(d.get("verdict")),
         extra_records=extras,
+        kind=_text(d.get("kind")),
     )
 
 

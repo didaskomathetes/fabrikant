@@ -485,6 +485,7 @@ def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
             output=str(item.get("output") or ""),
             failure_kind=item.get("failure_kind"),
             usage=usage or None,
+            kind=str(item.get("kind") or ""),
         )
         append_extra(step_record, extra)
         records.append(extra)

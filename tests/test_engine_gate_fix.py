@@ -98,6 +98,7 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     assert test["status"] == "fail" and test["failure_kind"] == "outcome"  # the original record is kept
     extras = test[EXTRA_RECORDS_KEY]
     assert [e["name"] for e in extras] == _names(1)
+    assert [e["kind"] for e in extras] == ["fix", "retry"]
     assert [e["status"] for e in extras] == ["pass", "pass"]
     assert extras[0]["usage"]["total_tokens"] == 7 and "fixed" in extras[0]["output"]
     assert effective_status(test) == "pass"

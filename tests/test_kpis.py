@@ -355,3 +355,26 @@ def test_prometheus_rounds_and_duration_series():
     # Steps without fix rounds emit no per-step rounds series.
     other = kpis.render_prometheus([_run("1", steps=[Step(name="test", type="shell", status=StepStatus.PASS)])])
     assert "fabrikant_step_rounds_total{" not in other
+
+
+def test_fix_rounds_use_stable_kind_independent_of_later_wording(monkeypatch):
+    """A stored fix record keeps counting after its displayed name template changes (or catalogs change)."""
+    from fabrikant import i18n
+
+    fix = Step(name="renamed later · fix 1", type="agent", status=StepStatus.PASS, duration_s=2.0, kind="fix")
+    review_round = Step(
+        name="renamed later · round 2", type="agent", status=StepStatus.PASS, duration_s=1.0, kind="review_round"
+    )
+    review = Step(name="review", type="pr_review", status=StepStatus.PASS, extra_records=(fix, review_round))
+    monkeypatch.setattr(i18n, "CATALOGS", {"xx": {"steps.pr_review.fix_record_name": "something else {n}"}})
+    assert kpis.step_rounds(review) == (1, [2.0])
+
+
+def test_legacy_fix_records_fall_back_to_names_from_exposed_catalogs(monkeypatch):
+    """Pre-kind records still match localized names, including a catalog language exposed by i18n."""
+    from fabrikant import i18n
+
+    monkeypatch.setitem(i18n.CATALOGS, "fr", {"steps.pr_review.fix_record_name": "{step_name} · correction {n}"})
+    legacy = Step(name="review · correction 1", type="agent", status=StepStatus.PASS, duration_s=1.5)
+    review = Step(name="review", type="pr_review", status=StepStatus.PASS, extra_records=(legacy,))
+    assert kpis.step_rounds(review) == (1, [1.5])

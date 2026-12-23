@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..steprecords import ExtraRecord
+from ..steprecords import CHECK_RECORD_KIND, FIX_RECORD_KIND, ExtraRecord
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -122,7 +122,11 @@ def _fix_record_output(output: str, changed: list[str], outcome: str) -> str:
 def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float, output: str, summary: str) -> None:
     """Replace a fix-session record once its commit/push outcome is known."""
     extras[idx] = ExtraRecord.from_result(
-        extras[idx].name, extras[idx].type, {**res, "output": output, "summary": summary}, duration
+        extras[idx].name,
+        extras[idx].type,
+        {**res, "output": output, "summary": summary},
+        duration,
+        kind=extras[idx].kind,
     )
 
 
@@ -178,6 +182,7 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
+                kind=CHECK_RECORD_KIND,
             )
         )
         if not ok:
@@ -374,6 +379,7 @@ def _fix_round(
                 "summary": str(res.get("summary") or ""),
             },
             agent_duration,
+            kind=FIX_RECORD_KIND,
         )
         extras.append(record)
         idx = len(extras) - 1

@@ -20,6 +20,12 @@ def test_extra_record_from_result_maps_terminal_status(res, status, kind):
     assert rec.status == status and rec.failure_kind == kind and rec.duration_s == 1.23
 
 
+def test_extra_record_round_trips_its_stable_kind():
+    rec = ExtraRecord.from_result("test · fix 1", "agent", {"ok": True}, 1.0, kind="fix")
+    assert rec.to_dict()["kind"] == "fix"
+    assert "kind" not in ExtraRecord.from_result("x", "agent", {"ok": True}, 1.0).to_dict()
+
+
 def test_effective_status_ignores_a_trailing_fix_record():
     """Only the gate re-run decides the outcome; a passing fix session never makes a failed gate green."""
     step = {

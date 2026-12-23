@@ -87,7 +87,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0027"
+    assert version == "0028"
 
 
 @sqlite_only
@@ -586,6 +586,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
             "duration_s": 1.5,
             "summary": "s",
             "output": "o",
+            "kind": "fix",
             "usage": {"model": "m", "total_tokens": 7},
         },
         {
@@ -596,6 +597,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
             "summary": "",
             "output": "x",
             "failure_kind": "outcome",
+            "kind": "retry",
         },
     ]
     step = {"name": "test", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": extras}
