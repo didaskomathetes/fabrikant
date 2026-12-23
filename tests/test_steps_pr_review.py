@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -120,7 +121,7 @@ def test_approves_first_round(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert pr_review.VERIFIED_HEAD_CTX not in ctx  # nothing pushed: the trigger's head stays the bound one
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert len(calls["reviews"]) == 1
     token, payload = calls["reviews"][0]
     assert token == "tok-reviewer"  # reviewer identity (app), not the builder app
@@ -333,7 +334,7 @@ def test_builder_commit_not_pushed_when_fix_check_fails(monkeypatch, tmp_path):
     step = {"repo": "o/r", "model": "m2", "fix_checks": ["test"]}
     res = pr_review._step_pr_review(ctx, step, lambda m: None)
     assert res["ok"] is False
-    assert "fix check 'test' red" in res["summary"]
+    assert t("steps.pr_review.fix_check_failed", cmd="test", summary="exit 1", tail="FAILED test_x") in res["summary"]
     assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
     assert pr_review.VERIFIED_HEAD_CTX not in ctx
 
@@ -398,7 +399,7 @@ def test_unparseable_verdict_retried_then_succeeds(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, ["no json here", APPROVED])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert calls["llm_reviews"] == 2  # 1st attempt + 1 retry
 
 
@@ -520,7 +521,7 @@ def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
     monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert len(seen) == 2  # 1st attempt (prose, exit 1) + 1 retry
 
 
@@ -824,7 +825,8 @@ def test_fix_check_failure_blocks_commit_and_push(monkeypatch, tmp_path):
     step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint", "test", "never"]}
     res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
     assert res["ok"] is False
-    assert "fix check 'test' red" in res["summary"] and "FAILED test_x" in res["summary"]
+    expected = t("steps.pr_review.fix_check_failed", cmd="test", summary="exit 1: boom", tail="a\nFAILED test_x")
+    assert expected in res["summary"] and "FAILED test_x" in res["summary"]
     assert res["failure_kind"] == "outcome"
     assert [c for c, _ in ran] == ["lint", "test"]  # stops at the first red check
     assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
@@ -929,7 +931,7 @@ def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert res["review"]["verdict"] == "approved"  # not this run's changes_requested
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert calls["reviews"] == [] and calls["fixes"] == 0
 
 
@@ -1721,6 +1723,56 @@ def test_no_verdict_fallback_summary_is_localized(monkeypatch, tmp_path):
     assert pr_review.t("steps.pr_review.unreadable_output") in res["summary"]
 
 
+def test_two_round_run_progress_and_messages_use_the_catalog(monkeypatch, tmp_path):
+    """A two-round run emits localized progress, fix-check and fix-round messages in the active language."""
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    _fake_shell(monkeypatch, {"lint": {"ok": True, "summary": "exit 0", "output": "lint ok"}})
+    emitted = []
+    step = {"name": "review", "repo": "o/r", "model": "critic", "fix_checks": ["lint"]}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, emitted.append)
+    assert res["ok"] is True
+    assert t("steps.pr_review.review_round_progress", round=1, total=3, pr_number=7, chars=18) in emitted
+    assert t("steps.pr_review.review_round_progress", round=2, total=3, pr_number=7, chars=18) in emitted
+    assert t("steps.pr_review.approved_summary", n=2) in res["summary"]
+    check_rec = res["extra_records"][1]
+    assert t("steps.pr_review.fix_check_passed") in check_rec["summary"]
+    assert t("steps.pr_review.fix_round_committed", pushed="") in res["extra_records"][0]["summary"]
+
+
+def test_fix_agent_failure_message_uses_the_catalog(monkeypatch, tmp_path):
+    """A failed fix session records its localized outcome and the step failure wraps it localized."""
+    _patch(monkeypatch, [CHANGES])
+    normal_agent = pr_review._step_agent_backend
+
+    def _agent(ctx, step, emit, backend, prompt):
+        if "You are the developer" in prompt:
+            return {"ok": False, "summary": "backend down", "failure_kind": "environment"}
+        return normal_agent(ctx, step, emit, backend, prompt)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "critic"}, lambda m: None)
+    assert res["ok"] is False
+    assert t("steps.pr_review.fix_outcome_agent_failed") in res["extra_records"][0]["output"]
+    assert t("steps.pr_review.fix_round_failed", round=1, summary="backend down") in res["summary"]
+
+
+def test_unexpected_flow_summary_is_localized():
+    res = pr_review._review_loop(
+        {},
+        {},
+        lambda m: None,
+        cast(Any, None),
+        cast(Any, None),
+        "o/r",
+        7,
+        -1,
+        False,
+        pr_review._LoopState(),
+    )
+    assert res == {"ok": False, "summary": t("steps.pr_review.unexpected_flow")}
+
+
 # ---------------------------------------------------------------- comment_only
 @pytest.mark.parametrize(("verdict", "key"), [(APPROVED, "approved"), (CHANGES, "changes_requested")])
 def test_comment_only_never_approves_or_requests_changes(monkeypatch, tmp_path, verdict, key):
@@ -1821,7 +1873,7 @@ def test_resume_pending_fix_skips_review_and_uses_persisted_findings(monkeypatch
     calls = _patch(monkeypatch, [APPROVED])
     ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json()}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is True and "approved (round 2)" in res["summary"]
+    assert res["ok"] is True and t("steps.pr_review.approved_summary", n=2) in res["summary"]
     assert calls["fixes"] == 1 and calls["llm_reviews"] == 1 and len(calls["reviews"]) == 1
     assert calls["diffs"] == 2  # fix round diff + post-fix review diff
     assert pr_review.PENDING_FIX_CTX not in ctx
@@ -1849,7 +1901,7 @@ def test_pending_fix_head_mismatch_falls_back_to_review(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [APPROVED])
     ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json(head="old-head")}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is True and "approved (round 1)" in res["summary"]
+    assert res["ok"] is True and t("steps.pr_review.approved_summary", n=1) in res["summary"]
     assert calls["llm_reviews"] == 1 and calls["fixes"] == 0 and calls["diffs"] == 1
     assert pr_review.PENDING_FIX_CTX not in ctx
 
@@ -1871,7 +1923,7 @@ def test_malformed_or_out_of_range_pending_fix_is_ignored_and_popped(monkeypatch
     calls = _patch(monkeypatch, [APPROVED])
     ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: raw}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is True and "approved (round 1)" in res["summary"]
+    assert res["ok"] is True and t("steps.pr_review.approved_summary", n=1) in res["summary"]
     assert calls["llm_reviews"] == 1 and calls["fixes"] == 0
     assert pr_review.PENDING_FIX_CTX not in ctx
 
@@ -1895,18 +1947,28 @@ def test_multi_round_records_review_fix_and_checks_with_usage(monkeypatch, tmp_p
     assert res["ok"] is True
     assert ran == [("lint", pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S)]
     extras = res["extra_records"]
-    assert [e["name"] for e in extras] == ["review · fix 1", "review · check 1", "review · round 2"]
+    assert [e["name"] for e in extras] == [
+        t("steps.pr_review.fix_record_name", step_name="review", n=1),
+        t("steps.pr_review.check_record_name", step_name="review", n=1),
+        t("steps.pr_review.round_record_name", step_name="review", n=2),
+    ]
     assert [e["type"] for e in extras] == ["agent", "shell", "agent"]
     assert [e["status"] for e in extras] == ["pass", "pass", "pass"]
     fix_rec, check_rec, round_rec = extras
-    assert "Changed files:" in fix_rec["output"] and "committed and pushed" in fix_rec["output"]
-    assert "Fix round: commit +" in fix_rec["summary"] and fix_rec["usage"] == {"total_tokens": 1}
-    assert "lint: passed" in check_rec["summary"] and check_rec["output"] == "lint ok"
-    assert "approved" in round_rec["summary"] and "Review round 2" in round_rec["summary"]
+    assert t("steps.pr_review.fix_record_changed_files") in fix_rec["output"]
+    assert t("steps.pr_review.fix_outcome_committed_pushed", pushed="") in fix_rec["output"]
+    assert t("steps.pr_review.fix_round_committed", pushed="") in fix_rec["summary"]
+    assert fix_rec["usage"] == {"total_tokens": 1}
+    assert (
+        t("steps.pr_review.fix_check_summary", cmd="lint", status=t("steps.pr_review.fix_check_passed"))
+        in check_rec["summary"]
+    )
+    assert check_rec["output"] == "lint ok"
+    assert t("steps.pr_review.review_round_summary", n=2, verdict="approved") in round_rec["summary"]
     assert round_rec["usage"] == {"total_tokens": 1}
     base = res["_base_record"]
     assert "changes_requested" in base["summary"] and "bug in a.py" in base["summary"]
-    assert "approved" in base["summary"]  # final outcome is kept on the own record too
+    assert t("steps.pr_review.approved_summary", n=2) in base["summary"]  # final outcome is kept on the own record too
     assert CHANGES in base["output"] and base["usage"] == {"total_tokens": 1}
     assert base["duration_s"] >= 0
 
@@ -1918,7 +1980,10 @@ def test_retried_verdict_attempts_sum_usage_once(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert res["usage"]["total_tokens"] == 2
     assert res["_base_record"]["usage"]["total_tokens"] == 2
-    assert "no valid verdict" not in res["_base_record"]["summary"]  # final valid verdict is recorded
+    assert (
+        t("steps.pr_review.review_round_summary_no_verdict", n=1, detail="").split(" — ")[0]
+        not in res["_base_record"]["summary"]
+    )
 
 
 def test_fix_session_record_captures_changed_files_and_check_failure(monkeypatch, tmp_path):
@@ -1932,12 +1997,19 @@ def test_fix_session_record_captures_changed_files_and_check_failure(monkeypatch
     res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
     assert res["ok"] is False
     extras = res["extra_records"]
-    assert [e["name"] for e in extras] == ["review · fix 1", "review · check 1"]
+    assert [e["name"] for e in extras] == [
+        t("steps.pr_review.fix_record_name", step_name="review", n=1),
+        t("steps.pr_review.check_record_name", step_name="review", n=1),
+    ]
     fix_rec, check_rec = extras
-    assert "not committed or pushed — fix check failed" in fix_rec["output"]
-    assert "Changed files:" in fix_rec["output"]
+    assert t("steps.pr_review.fix_outcome_check_failed") in fix_rec["output"]
+    assert t("steps.pr_review.fix_record_changed_files") in fix_rec["output"]
     assert check_rec["status"] == "fail" and check_rec["failure_kind"] == "outcome"
-    assert "test: failed" in check_rec["summary"] and "FAILED test_x" in check_rec["output"]
+    assert (
+        t("steps.pr_review.fix_check_summary", cmd="test", status=t("steps.pr_review.fix_check_failed_status"))
+        in check_rec["summary"]
+    )
+    assert "FAILED test_x" in check_rec["output"]
     assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
 
 
@@ -1977,6 +2049,7 @@ def test_fix_session_record_lists_really_changed_files(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert calls["fixes"] == 1 and calls["llm_reviews"] == 2
     fix_rec = res["extra_records"][0]
-    assert fix_rec["name"] == "review · fix 1"
-    changed = fix_rec["output"].split("Changed files:\n", 1)[1].split("\n\nOutcome:", 1)[0]
+    assert fix_rec["name"] == t("steps.pr_review.fix_record_name", step_name="review", n=1)
+    changed = fix_rec["output"].split(t("steps.pr_review.fix_record_changed_files") + "\n", 1)[1]
+    changed = changed.split("\n\n" + t("steps.pr_review.fix_record_outcome", outcome=""), 1)[0]
     assert changed.splitlines() == ["a.txt", "new.txt"]

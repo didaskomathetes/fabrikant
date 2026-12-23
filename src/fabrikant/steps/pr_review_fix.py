@@ -56,9 +56,16 @@ def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
     existing = ctx.get("_step_existing_extras") or []
     names = [str(e.get("name") or "") if isinstance(e, dict) else str(getattr(e, "name", "")) for e in existing]
     names += [str(e.name) for e in _extras(ctx)]
-    prefix = f"{step_name} · {kind} "
-    used = sum(1 for n in names if n.startswith(prefix) and n[len(prefix) :].isdigit())
-    return f"{prefix}{used + 1}"
+
+    def record_name(n: int) -> str:
+        if kind == "fix":
+            return _pr().t("steps.pr_review.fix_record_name", step_name=step_name, n=n)
+        return _pr().t("steps.pr_review.check_record_name", step_name=step_name, n=n)
+
+    n = 1
+    while record_name(n) in names:
+        n += 1
+    return record_name(n)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -103,8 +110,10 @@ def _changed_files(before: dict[str, tuple[str, str | None]], after: dict[str, t
 
 
 def _fix_record_output(output: str, changed: list[str], outcome: str) -> str:
-    files = "\n".join(changed) if changed else "(no changes)"
-    return f"{output}\n\nChanged files:\n{files}\n\nOutcome: {outcome}".strip()
+    files = "\n".join(changed) if changed else _pr().t("steps.pr_review.fix_record_no_changes")
+    changed_label = _pr().t("steps.pr_review.fix_record_changed_files")
+    outcome_line = _pr().t("steps.pr_review.fix_record_outcome", outcome=outcome)
+    return f"{output}\n\n{changed_label}\n{files}\n\n{outcome_line}".strip()
 
 
 def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float, output: str, summary: str) -> None:
@@ -152,9 +161,14 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
         res = _pr()._step_shell(ctx, check, emit)
         dur = time.monotonic() - t0
         ok = bool(res.get("ok", True))
-        check_summary = f"{cmd}: {'passed' if ok else 'failed'}"
+        status = (
+            _pr().t("steps.pr_review.fix_check_passed") if ok else _pr().t("steps.pr_review.fix_check_failed_status")
+        )
+        check_summary = _pr().t("steps.pr_review.fix_check_summary", cmd=cmd, status=status)
         if res.get("summary"):
-            check_summary += f" — {res['summary']}"
+            check_summary = _pr().t(
+                "steps.pr_review.fix_check_summary_detail", summary=check_summary, detail=res["summary"]
+            )
         _extras(ctx).append(
             ExtraRecord.from_result(
                 _next_extra_name(ctx, step_name, "check"),
@@ -165,8 +179,14 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
         )
         if not ok:
             tail = "\n".join(str(res.get("output") or "").strip().splitlines()[-_pr()._CHECK_TAIL_LINES :])
+            message = _pr().t(
+                "steps.pr_review.fix_check_failed",
+                cmd=cmd,
+                summary=res.get("summary", ""),
+                tail=tail,
+            )
             return _pr().failed(
-                f"pr_review: fix check '{cmd}' red — nothing pushed ({res.get('summary', '')})\n{tail}".rstrip(),
+                message.rstrip(),
                 _pr().from_result(res),
                 exit_code=res.get("exit_code"),
                 output=res.get("output", ""),
@@ -224,7 +244,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
             )
 
     if not res.get("ok"):
-        outcome("agent session failed", str(res.get("summary") or ""))
+        outcome(_pr().t("steps.pr_review.fix_outcome_agent_failed"), str(res.get("summary") or ""))
         return res
     status = _pr()._git(ctx, base, "status", "--porcelain")
     head_after = _pr()._git(ctx, base, "rev-parse", "HEAD")
@@ -244,7 +264,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
             step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
         )
         summary = _pr().t("steps.pr_review.pr_review_fix_round_without")
-        outcome("no changes — waiting for a human decision", summary)
+        outcome(_pr().t("steps.pr_review.fix_outcome_no_changes"), summary)
         return {
             "ok": True,
             "needs_approval": True,
@@ -252,7 +272,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
             "summary": summary,
         }
     if bad := _pr()._run_fix_checks(ctx, step, emit):
-        outcome("not committed or pushed — fix check failed", str(bad.get("summary") or ""))
+        outcome(_pr().t("steps.pr_review.fix_outcome_check_failed"), str(bad.get("summary") or ""))
         return bad
     if dirty:
         # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
@@ -269,18 +289,21 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
     try:
         pushed = _pr().push_branch(base, branch)  # the push policy: the run's branch, never a protected one
     except _pr().PushRefused as e:
-        out = f"push refused: {e}"
-        outcome(out, f"Fix round: not pushed — {e}")
+        out = _pr().t("steps.pr_review.fix_outcome_push_refused", reason=e)
+        outcome(out, _pr().t("steps.pr_review.fix_round_not_pushed", reason=e))
         return _pr().failed(
             _pr().t("steps.pr_review.pr_review_blocked_fix_push", branch=branch, reason=e),
             _pr().FailureKind.ENVIRONMENT,
         )
     except _pr().PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
-        outcome("push needs a human decision", "Fix round: push needs a decision")
+        outcome(
+            _pr().t("steps.pr_review.fix_outcome_push_decision"),
+            _pr().t("steps.pr_review.fix_round_push_decision"),
+        )
         return _pr().request_push_decision(ctx, needs, wait=False)
     sha = _pr()._git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit
-    summary = f"Fix round: commit + {pushed}"
-    outcome(f"committed and pushed ({pushed})", summary)
+    summary = _pr().t("steps.pr_review.fix_round_committed", pushed=pushed)
+    outcome(_pr().t("steps.pr_review.fix_outcome_committed_pushed", pushed=pushed), summary)
     return {"ok": True, "sha": sha, "summary": summary}
 
 
@@ -353,7 +376,11 @@ def _after_fix_round(fix: dict, ctx: dict, state: _LoopState, pending: _PendingF
     ctx.pop(_pr().PENDING_FIX_CTX, None)
     if not fix.get("ok"):
         return _pr().failed(
-            f"pr_review: fix round {pending.round_i + 1} failed: {fix.get('summary', '')}",
+            _pr().t(
+                "steps.pr_review.fix_round_failed",
+                round=pending.round_i + 1,
+                summary=fix.get("summary", ""),
+            ),
             _pr().from_result(fix),
             review=pending.review,
             usage=pending.usage,
