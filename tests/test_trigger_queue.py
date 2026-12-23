@@ -9,6 +9,8 @@ for reconcile dedup (trigger cleared).
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from helpers import put_run
 
@@ -194,6 +196,21 @@ def test_safe_run_run_loop_failure_after_claim_keeps_trigger(runs_dir, rec_launc
     assert rec["status"] == "error"
     assert rec["trigger"] == "on_issue:#5"  # claimed attempt counts as done (reconcile)
     assert "Loop unbekannt" in rec["error"]
+
+
+def test_safe_run_failure_logs_with_traceback(runs_dir, rec_launcher, monkeypatch, caplog):
+    def boom(*a, **k):
+        raise RuntimeError("Loop unbekannt: l")
+
+    monkeypatch.setattr(engine, "run_loop", boom)
+    with caplog.at_level(logging.ERROR, logger="fabrikant.engine_worker"):
+        engine._safe_run("p", "l", "on_issue:#5", {"issue_number": "5"})
+        rec_launcher.pool[0]()
+    records = [r for r in caplog.records if r.name == "fabrikant.engine_worker"]
+    assert records
+    assert records[-1].exc_info is not None
+    assert records[-1].getMessage() == "Trigger run p/l failed: Loop unbekannt: l"
+    assert _only_record("p")["status"] == "error"
 
 
 # --- block rules of the one start use case -----------------------------------------
