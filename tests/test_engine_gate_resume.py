@@ -40,6 +40,44 @@ def _approve_and_resume(name: str, paused: dict) -> dict:
     return run_loop(name, "s", resume_id=paused["id"])
 
 
+def test_create_from_file_long_preview_still_pauses(runs_dir, projects_dir, tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    from helpers import gate_context
+
+    from fabrikant.decisions.runlink import waiting_on
+    from fabrikant.decisions.step_run import TEXT_MAX_CHARS
+
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    step = json.dumps(
+        {
+            "name": "create",
+            "type": "issue",
+            "action": "create_from_file",
+            "repo": "o/r",
+            "number": "10",
+            "file": "issues.json",
+            "approval": True,
+        }
+    )
+    name = _setup(projects_dir, tmp_path, monkeypatch, f"- {step}", name="issue_gate_long")
+    entries = [{"title": f"entry-{i} " + "x" * 240, "depends_on": [i - 1] if i else []} for i in range(8)]
+    repo = tmp_path / "repo"
+    (repo / "issues.json").write_text(json.dumps(entries))
+    for args in (("add", "issues.json"), ("commit", "-qm", "issues"), ("push", "-q", "origin", "HEAD:refs/heads/main")):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+    paused = run_loop(name, "s")
+
+    assert paused["status"] == "needs_approval", paused
+    assert paused["waiting_step"] == "create"
+    what = gate_context(paused)["what"]
+    assert len(what) <= TEXT_MAX_CHARS
+    assert "issues.json" in what and "entry-0" in what and "entry 0" in what
+    assert waiting_on(paused)
+
+
 def test_an_approved_git_gate_commits_and_pushes(runs_dir, projects_dir, tmp_path, monkeypatch):
     name = _setup(projects_dir, tmp_path, monkeypatch, f"{_WORK}\n{_SHIP}", name="gate_push")
 

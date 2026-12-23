@@ -80,17 +80,18 @@ def _as_list(v: str | list[str] | tuple[str, ...] | None) -> list[str]:
     return list(v) if isinstance(v, (list, tuple)) else [v]
 
 
-def _issue_intent(step: dict) -> str:
-    """Issue step concretely: number + label diff (builder lives in the step registry)."""
-    return _step_registry._issue_intent(step)
+def _issue_intent(step: dict, run_ctx: dict | None = None) -> str:
+    """Issue step concretely: number + label diff, plus a create_from_file preview."""
+    return _step_registry._issue_intent(step, run_ctx)
 
 
 def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
     """Short description of what the step will do (approval context: 'what').
 
     Delegates to the step-type builder in :mod:`fabrikant.steps.registry`
-    (catalog texts, default for unknown types). Derived deterministically
-    from the spec — no LLM, no untrusted content."""
+    (catalog texts, default for unknown types). Derived deterministically from
+    the spec — no LLM; a `create_from_file` issue step previews validated local
+    file entries (untrusted text, never substituted)."""
     return _step_registry.intent_for(step, run_ctx)
 
 
