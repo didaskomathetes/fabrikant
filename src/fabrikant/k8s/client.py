@@ -39,7 +39,7 @@ from kubernetes.stream.ws_client import STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import HTTPError as Urllib3Error
 
 from .. import sandbox, token_refresh
-from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, NOT_STARTED_MARKER
+from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, NOT_STARTED_FILE
 from ..i18n import t
 from . import cluster, manifests
 from .request import PodRequest, pod_name
@@ -271,13 +271,28 @@ def _take_environment() -> ClientProcessEnv:
     return env
 
 
-def _not_started_prefix(e: BaseException, *, entered: bool) -> str:
-    """The explicit never-started marker when ``e`` proves the command did not start, else ``""``.
+def _proved_not_started(e: BaseException, *, entered: bool) -> bool:
+    """Whether ``e`` proves the command never started (#1016).
 
-    A missing ``command_started`` attribute on an exception out of ``execute`` counts as started:
-    uncertain status must not trigger a restart with a GitHub identity."""
-    started = bool(getattr(e, "command_started", True)) if entered else False
-    return "" if started else f"{NOT_STARTED_MARKER} "
+    A failure before ``execute`` was entered never started the command; inside ``execute`` the
+    ``command_started`` attribute carried by every exception decides. A missing attribute on an
+    exception out of ``execute`` counts as started: uncertain status must not trigger a restart with a
+    GitHub identity."""
+    if not entered:
+        return True
+    return not bool(getattr(e, "command_started", True))
+
+
+def _record_not_started(e: BaseException, req: PodRequest | None, *, entered: bool) -> None:
+    """Record out of band that the command never started when ``e`` proves it (#1016).
+
+    The marker goes into the exchange's private directory (the parent of ``req.out_dir``), never into
+    ``req.out_dir`` or stderr: Docker mounts ``out_dir`` writable into the sandbox and stderr is
+    untrusted command output. Best effort — a write failure must not mask the client's error."""
+    if not _proved_not_started(e, entered=entered) or req is None:
+        return
+    with contextlib.suppress(OSError):
+        (Path(req.out_dir).parent / NOT_STARTED_FILE).touch()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -286,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     env = _take_environment()
     # This process serves one execution: bound every blocking websocket operation (connect included).
     websocket.setdefaulttimeout(cluster.SOCKET_TIMEOUT_S)
+    req: PodRequest | None = None
     entered = False
     try:
         req = PodRequest.from_json(argv[0])
@@ -294,15 +310,16 @@ def main(argv: list[str] | None = None) -> int:
         entered = True
         return execute(req, settings, stdin, env.execution, sinks)
     except cluster.ClusterExecLost as e:
+        _record_not_started(e, req, entered=entered)
         sys.stderr.write(f"fabrikant k8s: {t('k8s.client.exec_lost', error=_describe(e))}\n")
         return EX_UNAVAILABLE
     except _UNAVAILABLE_ERRORS as e:
-        prefix = _not_started_prefix(e, entered=entered)
-        sys.stderr.write(f"{prefix}fabrikant k8s: {t('k8s.client.unavailable', error=_describe(e))}\n")
+        _record_not_started(e, req, entered=entered)
+        sys.stderr.write(f"fabrikant k8s: {t('k8s.client.unavailable', error=_describe(e))}\n")
         return EX_UNAVAILABLE
     except ProxyTemporarilyUnresolved as e:
-        prefix = _not_started_prefix(e, entered=entered)
-        sys.stderr.write(f"{prefix}fabrikant k8s: {e}\n")
+        _record_not_started(e, req, entered=entered)
+        sys.stderr.write(f"fabrikant k8s: {e}\n")
         return EX_UNAVAILABLE
     except (cluster.ClusterError, SettingsError, OSError, ValueError, IndexError) as e:
         sys.stderr.write(f"fabrikant k8s: {e}\n")

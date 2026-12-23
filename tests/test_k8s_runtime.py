@@ -38,7 +38,7 @@ from websocket import ABNF  # noqa: E402
 from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
-from fabrikant.execution.port import EX_UNAVAILABLE, NOT_STARTED_MARKER  # noqa: E402
+from fabrikant.execution.port import EX_UNAVAILABLE, NOT_STARTED_FILE  # noqa: E402
 from fabrikant.i18n import t  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
@@ -562,20 +562,23 @@ def test_a_create_time_not_found_exits_runtime(monkeypatch, capsys):
         MaxRetryError(None, "/api", "Connection refused"),  # type: ignore[arg-type]
     ],
 )
-def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, error):
+def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, tmp_path, error):
     """ADR 0075: an unreachable Kubernetes API fails the step as `transient`, not `environment`."""
     for key, value in _BASE_ENV.items():
         monkeypatch.setenv(key, value)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
 
     def boom(*a):
         raise error
 
     monkeypatch.setattr(client, "execute", boom)
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
-    assert client.main([_req().to_json()]) == EX_UNAVAILABLE
+    assert client.main([_req(out_dir=str(out_dir)).to_json()]) == EX_UNAVAILABLE
     err = capsys.readouterr().err
     assert str(error) in err
-    assert NOT_STARTED_MARKER not in err  # no command_started attribute → uncertain counts as started
+    # no command_started attribute → uncertain counts as started, and no sidecar marker
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()
 
 
 @pytest.mark.parametrize(
@@ -586,21 +589,24 @@ def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, error):
         (OSError("no such host"), client.EX_RUNTIME),
     ],
 )
-def test_only_a_temporary_dns_failure_of_the_proxy_exits_unavailable(monkeypatch, capsys, error, code):
+def test_only_a_temporary_dns_failure_of_the_proxy_exits_unavailable(monkeypatch, capsys, tmp_path, error, code):
     """#1012: EAI_AGAIN may heal; an unknown proxy host stays a configuration error. Same message for both."""
     env = {**_BASE_ENV, "FABRIKANT_K8S_PROXY_URL": "http://egress.steps.svc:8888"}
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
 
     def unresolvable(*a, **kw):
         raise error
 
     monkeypatch.setattr("socket.getaddrinfo", unresolvable)
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
-    assert client.main([_req().to_json()]) == code
+    assert client.main([_req(out_dir=str(out_dir)).to_json()]) == code
     message = t("k8s.settings.proxy_unresolved", host="egress.steps.svc", error=error)
-    prefix = f"{NOT_STARTED_MARKER} " if code == EX_UNAVAILABLE else ""
-    assert capsys.readouterr().err == f"{prefix}fabrikant k8s: {message}\n"
+    assert capsys.readouterr().err == f"fabrikant k8s: {message}\n"
+    marker = out_dir.parent / NOT_STARTED_FILE
+    assert marker.is_file() is (code == EX_UNAVAILABLE)
 
 
 def test_main_reports_unexpected_client_errors_as_runtime_failure(monkeypatch, capsys):
@@ -1284,7 +1290,7 @@ def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatc
     assert "ClusterExecLost" in err and "Evicted" in err and "EmptyDir" in err
     low = err.lower()
     assert ("exec session" in low or "exec-sitzung" in low) and "runtime" in low
-    assert NOT_STARTED_MARKER not in err  # a lost exec session certainly started
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()  # a lost exec session certainly started
 
 
 def test_a_gate_refusal_before_start_exits_runtime_not_unavailable(tmp_path, monkeypatch, capsys):
@@ -1441,19 +1447,23 @@ def test_execute_annotates_proxy_resolution_failure_as_not_started(monkeypatch):
     assert e.value.command_started is False  # type: ignore[attr-defined]
 
 
-def test_main_marks_unavailable_before_execute_as_not_started(monkeypatch, capsys):
+def test_main_marks_unavailable_before_execute_as_not_started(monkeypatch, capsys, tmp_path):
     """#1016: an EX_UNAVAILABLE failure before execute is known not-started; execute never ran."""
     for key, value in _BASE_ENV.items():
         monkeypatch.setenv(key, value)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
     monkeypatch.setattr(client, "execute", lambda *a: pytest.fail("execute must not run"))
 
     def boom():
         raise ConnectionError("stdin read failed")
 
     monkeypatch.setattr(client, "_read_stdin", boom)
-    assert client.main([_req().to_json()]) == EX_UNAVAILABLE
+    assert client.main([_req(out_dir=str(out_dir)).to_json()]) == EX_UNAVAILABLE
     err = capsys.readouterr().err
-    assert err.startswith(f"{NOT_STARTED_MARKER} fabrikant k8s:") and "ConnectionError" in err
+    assert err.startswith("fabrikant k8s:") and "ConnectionError" in err
+    assert (out_dir.parent / NOT_STARTED_FILE).is_file()
+    assert not list(out_dir.iterdir())  # the sidecar stays outside the sandbox-writable output directory
 
 
 def test_main_marks_unavailable_failure_before_pod_run_as_not_started(tmp_path, monkeypatch, capsys):
@@ -1474,7 +1484,44 @@ def test_main_marks_unavailable_failure_before_pod_run_as_not_started(tmp_path, 
     req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
     assert client.main([req.to_json()]) == EX_UNAVAILABLE
     err = capsys.readouterr().err
-    assert f"{NOT_STARTED_MARKER} fabrikant k8s:" in err and "ConnectionError" in err
+    assert "fabrikant k8s:" in err and "ConnectionError" in err
+    assert (out_dir.parent / NOT_STARTED_FILE).is_file()
+    assert not any(c[0] == "run" for c in fake.calls)
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_main_marks_upload_loss_with_terminated_pod_as_not_started(tmp_path, monkeypatch, capsys, fail_on):
+    """#1016: a pod lost during bundle/env upload never ran the command, even once the pod had started."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    original_upload = fake.upload
+    uploads = 0
+
+    def upload_fails(*args):
+        nonlocal uploads
+        uploads += 1
+        if uploads == fail_on:
+            raise cluster.ClusterError("exec stream closed during upload")
+        return original_upload(*args)
+
+    def gone(name):
+        raise cluster.ClusterNotFound(f"pod {name} was deleted")
+
+    monkeypatch.setattr(fake, "upload", upload_fails)
+    monkeypatch.setattr(fake, "pod_status", gone)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ClusterExecLost" in err and "exec stream closed during upload" in err
+    assert (out_dir.parent / NOT_STARTED_FILE).is_file()
+    assert uploads == fail_on
     assert not any(c[0] == "run" for c in fake.calls)
 
 
@@ -1498,7 +1545,7 @@ def test_main_does_not_mark_a_failure_after_pod_run_as_not_started(tmp_path, mon
     req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
     assert client.main([req.to_json()]) == EX_UNAVAILABLE
     err = capsys.readouterr().err
-    assert "ConnectionError" in err and NOT_STARTED_MARKER not in err
+    assert "ConnectionError" in err and not (out_dir.parent / NOT_STARTED_FILE).exists()
     assert any(c[0] == "run" for c in fake.calls)
 
 
