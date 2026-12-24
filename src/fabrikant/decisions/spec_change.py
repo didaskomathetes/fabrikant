@@ -760,6 +760,11 @@ def _mirror_one(ds: _store.DecisionStore, req: DecisionRequest) -> DecisionReque
 RECENT_DECISIONS = 3
 _DECIDED = (DecisionStatus.APPLIED, DecisionStatus.REJECTED)
 
+# Fixed English prompt texts for the decision block (model prompts never depend on FABRIKANT_LANG).
+_PROMPT_OUTCOME = "Outcome: {outcome} ({changes})"
+_PROMPT_NOTE = "Note: {note}"
+_PROMPT_BY = "Decided by {by} at {at}"
+
 
 def recent_decisions(project: str, limit: int = RECENT_DECISIONS) -> list[DecisionRequest]:
     """The latest decided (applied or rejected) ``spec_change`` requests of ``project``, newest first."""
@@ -771,12 +776,10 @@ def decision_block(req: DecisionRequest, nonce: str) -> str:
     """A human's decision on an earlier spec change as a trusted prompt block (the ``<human_decision>`` channel of
     stage 2, :func:`~fabrikant.decisions.runlink.human_decision_block`): the request id, the outcome, the note — only
     what the human decided and wrote. The change's reason was written by an agent and follows as untrusted context."""
-    lines = [
-        t("spec_change.prompt_outcome", outcome=str(req.status), changes=", ".join(req.subject.get("changes") or []))
-    ]
+    lines = [_PROMPT_OUTCOME.format(outcome=str(req.status), changes=", ".join(req.subject.get("changes") or []))]
     if req.note:
-        lines.append(t("spec_change.prompt_note", note=req.note))
-    lines.append(t("spec_change.prompt_by", by=req.decided_by or "-", at=req.decided_at or "-"))
+        lines.append(_PROMPT_NOTE.format(note=req.note))
+    lines.append(_PROMPT_BY.format(by=req.decided_by or "-", at=req.decided_at or "-"))
     block = human_decision_block(req.id, nonce, "\n".join(lines))
     reason = req.subject.get("reason") or ""
     return block + (untrusted_blocks([(f"{req.id} reason", reason)]) if reason else "")

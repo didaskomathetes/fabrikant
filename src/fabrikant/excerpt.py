@@ -22,6 +22,8 @@ MAX_LINES = 120  # upper bound of the excerpt in the log (windows + tail)
 TAIL_LINES = 15
 BEFORE = 2  # context lines before a marker
 AFTER = 20  # context lines after a marker (crash dump or assertion follow it)
+# Fixed English marker inserted into capped output (which can reach model prompts; never FABRIKANT_LANG).
+OMITTED_MIDDLE = "…[{n} characters omitted]…"
 
 # Lines that carry the cause. Deliberately narrow: every hit costs log lines.
 FAILURE_MARKERS = re.compile(
@@ -127,7 +129,7 @@ def cap_output(output: str | None, limit: int = config.MAX_STEP_OUTPUT) -> str:
     pos = 0
     for start, end in spans:
         if start > pos:
-            parts.append(f"\n{t('context.omitted_middle', n=start - pos)}\n")
+            parts.append(f"\n{OMITTED_MIDDLE.format(n=start - pos)}\n")
         parts.append(output[start:end])
         pos = end
     return "".join(parts)

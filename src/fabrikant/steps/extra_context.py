@@ -44,6 +44,11 @@ from ..runmodel import FailureKind
 from ..secrets import _redact
 from .shell import run_shell
 
+# Fixed English heading and fallback texts placed into prompts (model inputs never depend on FABRIKANT_LANG).
+TRUSTED_HEADER = "\n\n## Additional context\n"
+NOT_AVAILABLE = "[not available: {e}]"
+OMITTED_TOTAL_BUDGET = "[omitted: total budget for extra_context exhausted]"
+
 LLM_STEP_TYPES = frozenset({"llm", "agent", "review", "pr_review", "human_gate"})
 SOURCE_KINDS = ("file", "cmd", "value")
 DEFAULT_CMD_TIMEOUT_S = 300
@@ -168,7 +173,7 @@ def _fit(src: ContextSource, text: str, budget: int, emit) -> str:
         emit(
             _t("steps.extra_context.extra_context_omitted_total_budget", v1=src.name, v2=EXTRA_CONTEXT_TOTAL_MAX_CHARS)
         )
-        return _t("steps.extra_context.omitted_total_budget_for_extra")
+        return OMITTED_TOTAL_BUDGET
     limit = min(src.max_chars, budget)
     if len(text) > limit:
         emit(_t("steps.extra_context.extra_context_truncated_characters", v1=src.name, v2=len(text), limit=limit))
@@ -188,7 +193,7 @@ def render_extra_context(ctx: dict, step: dict, emit) -> str:
             text = src.load(ctx, workdir)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             emit(_t("steps.extra_context.extra_context_not_available", v1=src.name, e=e))
-            text = _t("steps.extra_context.not_available", e=e)
+            text = NOT_AVAILABLE.format(e=e)
         text = _fit(src, text.strip(), budget, emit)
         budget -= len(text)
         (as_context if src.trusted else untrusted).append((src.name, text))
@@ -196,7 +201,7 @@ def render_extra_context(ctx: dict, step: dict, emit) -> str:
         emit(f"  extra_context: {len(as_context)} trusted, {len(untrusted)} untrusted")
     out = ""
     if as_context:
-        out += _t("extra_context.trusted_header") + "\n".join(prompt_block("context", n, t) for n, t in as_context)
+        out += TRUSTED_HEADER + "\n".join(prompt_block("context", n, t) for n, t in as_context)
     return out + untrusted_blocks(untrusted)
 
 

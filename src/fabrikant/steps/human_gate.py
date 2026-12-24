@@ -40,6 +40,16 @@ from .pr_review import _resolve_pr_number
 # Step keys passed on to the llm step (provider pinning, budget).
 _LLM_PASSTHROUGH_KEYS = ("provider", "model", "max_tokens", "timeout", "extra_context")
 
+# Fixed English prompt for the criticality check (model prompts never depend on FABRIKANT_LANG).
+LLM_PROMPT = (
+    "Decide whether the following PR change is CRITICAL and requires human approval. Critical = yes if: an "
+    "ADR/architecture decision is changed or becomes obsolete, a large refactoring/architecture change is present, "
+    "data loss is possible, GDPR/privacy is affected, security is relevant (secrets, crypto, auth), or the change "
+    "breaks other subsystems unpredictably. Otherwise no.\n"
+    'Answer ONLY with JSON: {"gate_critical": true|false, "gate_reason": "<one sentence>"}\n\n'
+    "Changed files:\n{files}\n\nDiff (truncated):\n---\n{diff}\n---\n"
+)
+
 
 def _heuristic_reasons(files: list[FileChange], step: dict) -> list[str]:
     """Diff heuristics: ADR paths, size, keywords. Returns reasons (empty = ok)."""
@@ -71,7 +81,7 @@ def _heuristic_reasons(files: list[FileChange], step: dict) -> list[str]:
 def _llm_reason(files: list[FileChange], diff: str, ctx: dict, step: dict, emit) -> tuple[str | None, dict]:
     """LLM opinion. Returns (reason|None, llm result). None = not critical."""
     file_list = "\n".join(f"- {f.path} (+{f.additions}/-{f.deletions})" for f in files[:100])
-    prompt = t("human_gate.llm_prompt").replace("{files}", file_list).replace("{diff}", _cap(diff))
+    prompt = LLM_PROMPT.replace("{files}", file_list).replace("{diff}", _cap(diff))
     res = _step_llm(
         ctx,
         {

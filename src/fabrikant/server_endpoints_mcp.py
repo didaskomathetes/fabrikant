@@ -13,7 +13,15 @@ from typing import Any
 
 from . import api_tokens, auth, mcp_hosted
 from .i18n import t
-from .mcp_asgi import FORBIDDEN, INVALID_REQUEST, MAX_BODY_BYTES, HttpResponse, jsonrpc_error
+from .mcp_asgi import (
+    BODY_TOO_LARGE,
+    FORBIDDEN,
+    HOSTED_ORIGIN_REFUSED,
+    INVALID_REQUEST,
+    MAX_BODY_BYTES,
+    HttpResponse,
+    jsonrpc_error,
+)
 from .memory import gateway as memory_gateway
 from .server_handler_base import HandlerBase
 
@@ -42,9 +50,9 @@ class McpEndpointsMixin(HandlerBase):
         No origin is valid: MCP clients are no web pages and send none, and the endpoint offers no CORS. Comparing
         with ``Host`` (:meth:`_origin_ok`) would not do, as a DNS-rebinding page sends matching ones."""
         if not mcp_hosted.active():
-            self._json({"error": t("api.unknown_route")}, 404)
+            self._json({"error": "unknown route"}, 404)
         elif self.headers.get("Origin") is not None:
-            self._send_raw(jsonrpc_error(403, FORBIDDEN, t("mcp.hosted_origin")))
+            self._send_raw(jsonrpc_error(403, FORBIDDEN, HOSTED_ORIGIN_REFUSED))
         else:
             return False
         return True
@@ -58,7 +66,7 @@ class McpEndpointsMixin(HandlerBase):
         except ValueError:
             length = -1
         if length < 0 or length > MAX_BODY_BYTES:
-            self._send_raw(jsonrpc_error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES)))
+            self._send_raw(jsonrpc_error(413, INVALID_REQUEST, BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES)))
             return
         body = self.rfile.read(length) if length else b""
         self._send_raw(mcp_hosted.handle(dict(self.headers.items()), body))
@@ -67,24 +75,27 @@ class McpEndpointsMixin(HandlerBase):
         """GET/DELETE /api/mcp — no server-initiated stream and no session in stateless mode: ``405``."""
         if self._mcp_refused():
             return
-        self._json({"error": t("mcp.hosted_method")}, 405, headers={"Allow": mcp_hosted.ALLOWED_METHODS})
+        self._json({"error": mcp_hosted.METHOD_NOT_ALLOWED}, 405, headers={"Allow": mcp_hosted.ALLOWED_METHODS})
 
     # ------------------------------------------------------------------ /api/memory-gateway
     def _post_memory_gateway(self) -> None:
         """POST /api/memory-gateway — one read of an agent session, made by the memory gateway (ADR 0095) with its
         credential and the session's run token. No browser calls it: a request with ``Origin`` is refused."""
         if not memory_gateway.active():
-            self._json({"error": t("api.unknown_route")}, 404)
+            self._json({"error": "unknown route"}, 404)
             return
         if self.headers.get("Origin") is not None:
-            self._json({"error": t("mcp.hosted_origin")}, 403)
+            self._json({"error": HOSTED_ORIGIN_REFUSED}, 403)
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         if length < 0 or length > memory_gateway.MAX_BODY_BYTES:
-            self._json({"error": t("memory_gateway.body_too_large", limit=memory_gateway.MAX_BODY_BYTES)}, 413)
+            self._json(
+                {"error": memory_gateway.BODY_TOO_LARGE.format(limit=memory_gateway.MAX_BODY_BYTES)},
+                413,
+            )
             return
         status, payload = memory_gateway.handle(dict(self.headers.items()), self.rfile.read(length) if length else b"")
         self._json(payload, status)

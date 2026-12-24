@@ -12,6 +12,7 @@ import pytest
 from fabrikant import secrets
 from fabrikant.runmodel import FailureKind
 from fabrikant.steps import agent as agent_step
+from fabrikant.steps import agent_session
 
 
 @pytest.fixture(autouse=True)
@@ -1049,28 +1050,23 @@ def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
 def test_agent_never_started_sandbox_restarts_with_github_identity_and_unchanged_prompt(monkeypatch):
     """#1016: a runtime-proven never-started sandbox restarts within retries even with a github_identity;
     no GitHub action was possible, so the prompt needs no interrupted-session warning."""
-    from fabrikant.i18n import t
-
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_done_session()]])
     res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
     assert res["ok"] is True and fake.attempt == 2
     assert fake.prompts == ["hello", "hello"]
-    assert t("steps.agent.earlier_session_interrupted") not in fake.prompts[1]
+    assert agent_session.EARLIER_SESSION_INTERRUPTED not in fake.prompts[1]
 
 
 def test_agent_lost_sandbox_with_identity_restarts_with_setting_and_warns(monkeypatch):
     """#1016: `restart_on_lost_sandbox: true` opts in to restarting a lost-midway sandbox with an identity;
     the fresh prompt warns about the earlier session and the first prompt stays unchanged."""
-    monkeypatch.setenv("FABRIKANT_LANG", "en")
-    from fabrikant.i18n import t
-
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_LOST_SANDBOX], [_done_session()]])
     step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
     res, _, _ = _run_retry(monkeypatch, fake, step)
     assert res["ok"] is True and fake.attempt == 2
-    note = t("steps.agent.earlier_session_interrupted")
+    note = agent_session.EARLIER_SESSION_INTERRUPTED
     assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
     assert fake.prompts[1] == "hello" + note
     assert "interrupted" in note.lower()
@@ -1088,14 +1084,12 @@ def test_restarted_prompt_omits_warning_without_identity(monkeypatch):
 def test_restarted_prompt_warns_only_after_an_attempt_that_may_have_acted(monkeypatch):
     """A never-started first attempt leaves no warning on the retry; once a later attempt ran, the next
     retry gets the warning."""
-    from fabrikant.i18n import t
-
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_LOST_SANDBOX], [_done_session()]])
     step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
     res, _, _ = _run_retry(monkeypatch, fake, step)
     assert res["ok"] is True and fake.attempt == 3
-    note = t("steps.agent.earlier_session_interrupted")
+    note = agent_session.EARLIER_SESSION_INTERRUPTED
     assert fake.prompts[0] == "hello"
     assert fake.prompts[1] == "hello"
     assert fake.prompts[2] == "hello" + note
@@ -1251,9 +1245,7 @@ def test_agent_done_identity_tool_auth_failure_retries_with_fresh_token(monkeypa
     assert fake.env_at_prompt[1]["GH_TOKEN"] == "tok-new"
     assert res["usage"]["total_tokens"] == 7
     assert any("retry" in line.lower() for line in emits)
-    from fabrikant.i18n import t
-
-    note = t("steps.agent.earlier_session_interrupted")
+    note = agent_session.EARLIER_SESSION_INTERRUPTED
     assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
     assert fake.prompts[1] == "hello" + note
 
