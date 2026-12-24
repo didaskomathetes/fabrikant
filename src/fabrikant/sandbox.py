@@ -234,10 +234,18 @@ stage_all() {{
   rm -f "$spec"
   return $status
 }}
+stage_carry() {{
+  raw=$(mktemp) || return 1
+  git {listing} {dirs} >"$raw" || {{ rm -f "$raw"; return 1; }}
+  tr '\\0' '\\n' <"$raw" | {{ grep -v '/$' || true; }} | tr '\\n' '\\0' >"$carried"
+  status=$?
+  rm -f "$raw"
+  return $status
+}}
 rc=0
 "$@" || rc=$?
 {{ stage_all && git {unstage} {dirs} \\
-  && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
+  && carried=$(mktemp) && stage_carry \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && {_ENTRYPOINT_GIT} \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\

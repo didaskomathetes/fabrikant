@@ -9,7 +9,7 @@ MESSAGES: dict[str, str] = {
     "approval.tier_what": "Tier {tier} — Loop endet erst nach Freigabe (irreversibel/Accountability)",
     "approval.created_issues": "Von diesem Run erstellte Issues: {issues}",
     "approval.created_issues_more": "… (+{n} weitere)",
-    "gitstage.nested_repo_skipped": "skipping nested git repository without commits: {path} (its files are not carried over)",
+    "gitstage.nested_repo_skipped": "überspringe verschachteltes Git-Repository ohne Commits: {path} (seine Dateien werden nicht übernommen)",
     "intent.shell": "Shell-Befehl: {cmd}",
     "intent.agent": "Agent-Backend: {backend}",
     "intent.agent_model": "Modell: {model}",

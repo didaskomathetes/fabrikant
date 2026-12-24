@@ -619,6 +619,41 @@ def test_embedded_repo_without_commits_is_skipped_in_the_container(repo, tmp_pat
     assert not (repo / "scratch").exists()
 
 
+def test_embedded_repo_without_commits_in_harness_dir_is_not_carried(repo, tmp_path):
+    """A commit-less nested repo in the carry directory is filtered out before the force-add (#66)."""
+    h = _harness(repo)
+    ex = sandbox.prepare_exchange("sid-unborn-harness", str(repo))
+    try:
+        agent = (
+            f"mkdir -p {HARNESS_DIR}/nest && git -C {HARNESS_DIR}/nest init -q"
+            f" && echo z > {HARNESS_DIR}/nest/z.txt && echo report > {HARNESS_DIR}/report.md"
+        )
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert b"fabrikant-session/nest" in p.stderr
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (h / "report.md").read_text() == "report\n"
+        assert (h / "BRIEF.md").read_text() == "brief\n"
+        assert not (h / "nest").exists()
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_only_embedded_repo_without_commits_in_harness_dir_yields_empty_carry(repo, tmp_path):
+    """Filtering out the only carry entry leaves an empty list, which must not fail the force-add (#66)."""
+    ex = sandbox.prepare_exchange("sid-unborn-only", str(repo))
+    try:
+        agent = f"mkdir -p {HARNESS_DIR}/nest && git -C {HARNESS_DIR}/nest init -q && echo x > fresh.txt"
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert b"fabrikant-session/nest" in p.stderr
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "fresh.txt").read_text() == "x\n"
+        assert not (repo / HARNESS_DIR).exists()
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
 def test_entrypoint_without_harness_dir_still_returns_changes(repo, tmp_path):
     # No exchange directory (non-relay step): staging the carry paths is a no-op.
     ex = sandbox.prepare_exchange("sid-e", str(repo))
