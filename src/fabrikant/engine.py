@@ -472,22 +472,10 @@ def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
     if not isinstance(raw, list):
         return records
     for item in raw:
-        if not isinstance(item, dict):
-            continue
-        duration = item.get("duration_s")
-        usage = item.get("usage") if isinstance(item.get("usage"), dict) and item.get("usage") else {}
-        extra = ExtraRecord(
-            name=str(item.get("name") or ""),
-            type=str(item.get("type") or ""),
-            status=str(item.get("status") or "pass"),
-            duration_s=round(float(duration), 2) if isinstance(duration, (int, float)) else 0.0,
-            summary=str(item.get("summary") or ""),
-            output=str(item.get("output") or ""),
-            failure_kind=item.get("failure_kind"),
-            usage=usage or None,
-        )
-        append_extra(step_record, extra)
-        records.append(extra)
+        if isinstance(item, Mapping):
+            extra = ExtraRecord.from_dict(item)
+            append_extra(step_record, extra)
+            records.append(extra)
     return records
 
 
@@ -523,7 +511,7 @@ def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None
 
 
 def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
-    """Dispatch a step with its stored extra record names visible (for numbering after a resume) and with
+    """Dispatch a step with its stored extra record kinds visible (for numbering after a resume) and with
     :class:`RunningStep`, for a step whose output must be stored while it runs."""
 
     def save_output(output: str) -> None:
