@@ -1028,13 +1028,13 @@ def _diag_cluster(exec_stream=None, *, exec_error=None):
 
     kube = _bound(_Api())
 
-    def fake_exec(name, container, command, *, stdin):
+    def fake_exec(name, container, command):
         assert (name, container, command) == ("p", manifests.CONTAINER, ["cat", "/sys/fs/cgroup/memory.events"])
         if exec_error is not None:
             raise exec_error
         return exec_stream
 
-    kube._exec = fake_exec  # type: ignore[method-assign]
+    kube._exec_diagnostics = fake_exec  # type: ignore[method-assign]
     return kube
 
 
@@ -1076,6 +1076,124 @@ def test_pod_diagnostics_survives_failed_or_hanging_oom_read(monkeypatch):
     hanging = _diag_cluster(_Hang()).pod_diagnostics("p")
     assert time.monotonic() - started < 1.0
     assert hanging == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+
+def test_hanging_diagnostics_exec_does_not_break_the_shared_client(monkeypatch, tmp_path):
+    """A diagnostics exec hanging inside stream() must not patch the shared ApiClient or hide the exit code.
+
+    stream() swaps ``ApiClient.call_api`` for the websocket call; a separate client for the diagnostics
+    exec keeps concurrent API calls and the following pod delete working while the handshake is stuck."""
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    shared_call_api, shared_request = object(), object()
+    poison = object()
+
+    class _RawApi:
+        def __init__(self):
+            self.api_client = k8s_client.ApiClient(k8s_client.Configuration(host="https://fake"))
+            self.api_client.call_api = shared_call_api  # type: ignore[method-assign]
+            setattr(self.api_client, "request", shared_request)  # noqa: B010
+            self.deleted: list[str] = []
+
+        def connect_get_namespaced_pod_exec(self):  # used only when a bug shares this client
+            pass
+
+        def create_namespaced_pod(self, namespace, body, **kw):
+            pass
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            return _pod("Failed", containers=[_st(manifests.CONTAINER, running=True)])
+
+        def delete_namespaced_pod(self, name, namespace, **kw):
+            assert self.api_client.call_api is shared_call_api
+            assert getattr(self.api_client, "request", None) is shared_request
+            self.deleted.append(name)
+
+    class _HangingCluster(cluster.Cluster):
+        def pod(self, name, container):
+            return self
+
+        def wait_pod(self, name, decide, timeout, clock=time.monotonic):
+            return True
+
+        def upload(self, source, size, then):
+            source.read()
+
+        def run(self, command, sinks, limit):
+            return 3
+
+        def read_file(self, path, dest, limit):
+            return False
+
+    raw = _RawApi()
+    kube = _HangingCluster(cast(Any, raw), "ns")
+
+    def hanging_stream(api_method, *args, **kwargs):
+        api_client = api_method.__self__.api_client
+        assert api_client is not raw.api_client  # never the shared client
+        original_call = api_client.call_api
+        original_request = getattr(api_client, "request", None)
+        api_client.call_api = poison  # type: ignore[method-assign]
+        if original_request is not None:
+            api_client.request = poison  # type: ignore[method-assign]
+        entered.set()
+        try:
+            release.wait(5)
+        finally:
+            api_client.call_api = original_call  # type: ignore[method-assign]
+            if original_request is not None:
+                setattr(api_client, "request", original_request)  # noqa: B010
+            finished.set()
+        raise RuntimeError("abandoned handshake")
+
+    monkeypatch.setattr(cluster, "stream", hanging_stream)
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.05)
+
+    # The cancel path: a hanging diagnostics read returns bounded and the shared client still deletes.
+    text = kube.pod_diagnostics("p")
+    assert "phase=Failed" in text and "oom_kill" not in text
+    assert entered.wait(1)
+    kube.delete_pod("p")
+    assert raw.deleted == ["p"]
+    release.set()
+    assert finished.wait(1)
+
+    # The failed-command path: the delete succeeds and the command's exit code is preserved.
+    entered.clear()
+    release.clear()
+    finished.clear()
+    raw.deleted.clear()
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    monkeypatch.setattr(cluster, "cluster_client", lambda settings, tmp: kube)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    code = client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO(), STDERR_CHANNEL: err})
+    assert code == 3
+    assert raw.deleted == [pod_name("claude_code-ABC123")]
+    assert "fabrikant pod diagnostics:" in err.getvalue().decode()
+    assert entered.wait(1)  # the diagnostics exec really was stuck in the handshake
+    release.set()
+    assert finished.wait(1)
+
+
+def test_diagnostics_exec_uses_a_per_thread_connect_timeout(monkeypatch):
+    """The diagnostics websocket gets the fixed timeout only on the diagnostics thread."""
+    seen: list[float | None] = []
+    monkeypatch.setattr(
+        websocket.WebSocket, "connect", lambda self, url, **options: seen.append(options.get("timeout"))
+    )
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.25)
+    cluster._install_timed_websocket()
+    ws = cluster._TimedWebSocket()
+    ws.connect("ws://example")
+    cluster._EXEC_CONNECT_TIMEOUT_S.seconds = 0.25
+    try:
+        ws.connect("ws://example")
+    finally:
+        cluster._EXEC_CONNECT_TIMEOUT_S.seconds = None
+    assert seen == [None, 0.25]
 
 
 @pytest.mark.parametrize(

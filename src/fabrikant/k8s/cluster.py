@@ -26,11 +26,11 @@ from typing import IO, Any, cast
 import yaml
 from kubernetes import client, config, watch
 from kubernetes.client.exceptions import ApiException
-from kubernetes.stream import stream
+from kubernetes.stream import stream, ws_client
 from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
-from websocket import ABNF, WebSocketConnectionClosedException
+from websocket import ABNF, WebSocket, WebSocketConnectionClosedException
 
 from ..i18n import t
 from .manifests import CONTAINER
@@ -47,6 +47,8 @@ DIAGNOSTICS_TIMEOUT_S = 5  # best-effort status read during a failure's teardown
 _CGROUP_MEMORY_EVENTS = "/sys/fs/cgroup/memory.events"  # cgroup v2 counters; oom_kill names a CLI-only OOM kill
 _MEMORY_EVENTS_LIMIT = 4096  # bound of the cgroup memory.events file read
 SOCKET_TIMEOUT_S = 60  # one blocking websocket operation (connect, send, the rest of a started frame)
+_EXEC_CONNECT_TIMEOUT_S = threading.local()  # per-thread connect timeout for diagnostics execs
+_WS_CLASS_LOCK = threading.Lock()
 TRANSFER_TIMEOUT_S = 15 * 60  # an upload or a copy-out as a whole (up to sandbox.MAX_BUNDLE_BYTES)
 STDERR_LIMIT = 64 * 1024  # what a helper exec (upload, read) may write to stderr
 STATUS_LIMIT = 64 * 1024  # the exec status document
@@ -429,6 +431,23 @@ def pod_status_summary(pod: Any) -> str:
     return "\n".join(lines)
 
 
+class _TimedWebSocket(WebSocket):
+    """WebSocket whose connect uses the per-thread timeout of a diagnostics exec, when set."""
+
+    def connect(self, url: str, **options: Any) -> Any:
+        timeout = getattr(_EXEC_CONNECT_TIMEOUT_S, "seconds", None)
+        if timeout is not None:
+            options.setdefault("timeout", timeout)
+        return super().connect(url, **options)
+
+
+def _install_timed_websocket() -> None:
+    """Make the client library use :class:`_TimedWebSocket` (installed once; ordinary streams unchanged)."""
+    with _WS_CLASS_LOCK:
+        if getattr(ws_client, "WebSocket", None) is not _TimedWebSocket:
+            setattr(ws_client, "WebSocket", _TimedWebSocket)  # noqa: B010 - private module attribute
+
+
 class Cluster:
     """The cluster port of this adapter (ADR 0075): the Kubernetes API bound to one namespace.
 
@@ -645,7 +664,7 @@ class Cluster:
     def _read_memory_events(self, name: str) -> str:
         """Read the container's cgroup v2 ``memory.events`` over a bounded exec; raises on any failure."""
         deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT_S
-        resp = self._exec(name, CONTAINER, ["cat", _CGROUP_MEMORY_EVENTS], stdin=False)
+        resp = self._exec_diagnostics(name, CONTAINER, ["cat", _CGROUP_MEMORY_EVENTS])
         try:
             out = _Bounded(STDOUT_CHANNEL, _MEMORY_EVENTS_LIMIT, "memory.events")
             _pump(resp, out, deadline)
@@ -654,6 +673,22 @@ class Cluster:
             return out.data.decode(errors="replace")
         finally:
             resp.close()
+
+    def _exec_diagnostics(self, name: str, container: str, command: list[str]) -> ExecStream:
+        """Open a bounded diagnostics exec on a private ApiClient, never the shared cached one.
+
+        ``kubernetes.stream.stream()`` temporarily replaces ``ApiClient.call_api`` on the client it
+        is given: sharing the cached Cluster's client could hijack concurrent API calls during the
+        handshake and leave the client patched if the handshake hangs. The websocket connect also
+        gets a timeout so a peer that accepts the connection but never finishes the handshake does
+        not pin the worker thread and its socket."""
+        _install_timed_websocket()
+        _EXEC_CONNECT_TIMEOUT_S.seconds = DIAGNOSTICS_TIMEOUT_S
+        try:
+            api = client.CoreV1Api(client.ApiClient(self._api.api_client.configuration))
+            return Cluster(api, self.namespace)._exec(name, container, command, stdin=False)
+        finally:
+            _EXEC_CONNECT_TIMEOUT_S.seconds = None
 
     def _read(self, name: str, timeout: float = API_TIMEOUT_S) -> Any:
         with self._mapped("read pod"):
