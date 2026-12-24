@@ -149,6 +149,30 @@ def test_step_extra_records_parsed():
     assert run.steps[1].extra_records == ()
 
 
+def test_step_extra_record_with_unknown_kind_loads_and_is_not_counted():
+    from fabrikant.steprecords import is_fix_round
+
+    run = parse_run(
+        _rec(
+            steps=[
+                {
+                    "name": "test",
+                    "type": "shell",
+                    "status": "pass",
+                    "extra_records": [
+                        {"name": "test · fix 1", "type": "agent", "status": "pass", "kind": "bogus"},
+                        {"name": "test · retry 1", "type": "shell", "status": "pass"},
+                    ],
+                }
+            ]
+        )
+    )
+    extras = run.steps[0].extra_records
+    assert [e.name for e in extras] == ["test · fix 1", "test · retry 1"]
+    assert [e.kind for e in extras] == [None, None]
+    assert not any(is_fix_round(e) for e in extras)
+
+
 def test_step_extra_records_usage_sums_base_and_extras_once():
     """The typed step usage is the sum of its own (first) execution and every extra execution."""
     run = parse_run(

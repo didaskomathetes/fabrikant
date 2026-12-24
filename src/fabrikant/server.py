@@ -599,8 +599,10 @@ ROUTES: tuple[Route, ...] = (
         "with a review and `changes_requested`), defect escape (proxy: an outcome failure after an earlier "
         "successful run of the same loop = escaped; runs with a red `verify`/veto/outcome failure otherwise = "
         "caught). Also per group: `failed` (status `fail`/`error`), `runtime_s` (count/sum/mean/max over all "
-        "finished runs) and `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`). Rates are "
-        "`null` without data",
+        "finished runs), `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`) and `rounds` "
+        "(fix rounds from stored gate-fix and `pr_review` extra records, with `rounds_by_step`, "
+        "`round_duration_s` and `round_duration_s_by_step`; round durations cover fix sessions in seconds, "
+        "gate re-run excluded). Rates are `null` without data",
         query="project=&from=&to=",
     ),
     Route(
