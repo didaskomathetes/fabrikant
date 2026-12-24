@@ -61,6 +61,7 @@ def test_start_priority_run_free_lock_runs_immediately(runs_dir, monkeypatch):
         "initial_vars": {"a": "1"},
         "run_id": "r1",
         "held_scope": "prio",
+        "claim_held": True,
         "actor": None,
     }
     assert runs.get_run("r1", "prio") is None, "no queued placeholder on immediate start"
@@ -149,6 +150,7 @@ def test_requeue_queued_runs(held, runs_dir, monkeypatch):
             "initial_vars": {"k": "v"},
             "run_id": "r1",
             "held_scope": "prio",
+            "claim_held": True,
             "actor": None,
         }
     ]

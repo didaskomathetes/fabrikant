@@ -15,6 +15,57 @@ docker compose up -d        # http://localhost:9000, first login admin/admin
 downgrade its database. On upgrade (`SONARQUBE_TAG`) also delete the volume `fabrikant_sonarqube_extensions`,
 because it holds a copy of the plugin JAR.
 
+**Existing installs — database volume migration (one-time):** older versions of `compose.yaml` mounted the named
+volume `postgresql` at `/var/lib/postgresql` instead of the image's `PGDATA` (`/var/lib/postgresql/data`). Docker and
+podman therefore kept the database in an anonymous volume while `fabrikant_postgresql` stayed empty, and
+`docker compose down -v` / `docker volume prune` could delete it. **Run the migration before starting the stack with
+the new `compose.yaml`**: a plain `docker compose up -d` (or the automatic compose start in `scripts/sonar-scan.sh`)
+already recreates `db` on the new, empty named volume, and `pg_dumpall` would then dump that fresh database instead of
+the old data. Migrate once, without `down -v`:
+
+```bash
+# precondition: the running db must still mount an anonymous volume at /var/lib/postgresql/data
+# (the old container has both: postgresql at /var/lib/postgresql and an anonymous volume at PGDATA)
+docker inspect -f '{{json .Mounts}}' postgresql
+
+# stop writes while dumping; the old one-off db container keeps its anonymous volume
+docker compose stop sonarqube
+docker compose exec -T db pg_dumpall -U sonar > sonar-backup.sql
+
+# recreate db with the fixed mount (named volume at /var/lib/postgresql/data), wait until healthy, then restore
+# (errors that role/database "sonar" already exists are expected: POSTGRES_* creates both)
+docker compose up -d --wait db
+docker compose exec -T db psql -U sonar -d postgres < sonar-backup.sql
+docker compose up -d sonarqube
+
+# only after verifying projects/issues/tokens: identify and remove the orphaned anonymous volume
+docker volume ls --filter dangling=true
+docker volume inspect <name>    # check it holds PGDATA (PG_VERSION) before removing it
+docker volume rm <name>         # never use `docker volume prune`: it can delete unrelated volumes
+```
+
+Use `podman compose` where applicable, and the podman variants for the volume commands:
+`podman volume ls --filter dangling=true`, `podman volume inspect <name>`, `podman volume rm <name>`. The anonymous
+volume is not removed by the commands above; once SonarQube shows the migrated data, delete that dangling volume (and
+keep `sonar-backup.sql` until you no longer need it).
+
+**Already restarted with the new `compose.yaml`?** The new named volume now holds a freshly initialised, empty
+database; the old data is still in the now-dangling anonymous volume (unless `down -v` or `volume prune` removed it).
+Recover it into the new setup:
+
+```bash
+# stop the new stack and drop its fresh named volume (keep the anonymous one!)
+docker compose down
+docker volume rm fabrikant_postgresql
+# do not remove the dangling volume: start a temporary server on it and dump the old database
+docker volume ls --filter dangling=true
+docker run -d --name pg-old -v <anonymous-volume>:/var/lib/postgresql/data postgres:17
+docker exec pg-old pg_isready -U sonar   # repeat until ready
+docker exec pg-old pg_dumpall -U sonar > sonar-backup.sql
+docker rm -f pg-old
+# then run the migration above, starting from `docker compose up -d --wait db`
+```
+
 ## Scanning
 
 `scripts/sonar-scan.sh` (tests + coverage → analyzer reports → pysonar → quality gate). The default test

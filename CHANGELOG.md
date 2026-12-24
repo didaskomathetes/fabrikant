@@ -6,8 +6,21 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
+  `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
+  hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
+
 ### Added
 
+- `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
+  per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
+  Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)
+  in every language; rounds stored earlier under German names keep their names and are not counted (#682).
+- `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`
+  escalation marker comment and adds the project's escalation label, so the escalation step opens a `human_input`
+  request; nothing is committed or pushed (#940).
 - `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per
   trigger of a monitor group, also when the alert recovered before the poll. It needs no public address, only an
   access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
@@ -16,6 +29,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
+- `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
+  instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
+  existing installs are migrated once via `docs/sonarqube.md` (#530).
+- An agent session that ends with exit 75 and no other stated cause (e.g. a lost Kubernetes sandbox) is `transient`
+  and restarts within the step's `retries` instead of failing as `unknown`; steps with a `github_identity` are not
+  restarted for it. A temporary DNS failure of the egress proxy host now exits with 75 instead of 125 (#1012).
 - The quality reports request only metrics the SonarQube instance defines. Since the new-code cognitive
   complexity was added, a main/branch scan on an instance without that metric failed with "report data not
   fetchable" and the PR report lost every measure; an undefined metric now shows as not measured.

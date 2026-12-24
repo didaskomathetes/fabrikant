@@ -478,6 +478,7 @@ def run_eval(
     *,
     actor: str | None = None,
     held_scope: str | None = None,
+    claim_held: bool = False,
     allow_unknown_environment: bool = False,
 ) -> tuple[dict, dict, dict, list[str]]:
     """Load a golden, re-run the loop with baseline inputs (trigger ``eval``), compare.
@@ -510,6 +511,7 @@ def run_eval(
         project=project,
         actor=actor,
         held_scope=held_scope,
+        claim_held=claim_held,
         original=baseline,
         trigger=replay.TRIGGER_EVAL,
         allow_unknown_environment=allow_unknown_environment,

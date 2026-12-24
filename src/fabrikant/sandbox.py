@@ -69,7 +69,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import config, egress
+from . import config, egress, gitstage
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -210,10 +210,42 @@ refs=$(git bundle list-heads {in_bundle}) || exit {EX_EXCHANGE}
 if printf '%s\n' "$refs" | grep -q ' {_REMOTE_REFS}'; then
   {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
 fi
+stage_all() {{
+  spec=$(mktemp) || return 1
+  git status --porcelain -z --untracked-files=all | tr '\\0' '\\n' | while IFS= read -r entry; do
+    case "$entry" in
+      '?? '*/)
+        dir=${{entry#?? }}
+        dir=${{dir%/}}
+        if ! git -C "$dir" rev-parse -q --verify 'HEAD^{{commit}}' >/dev/null 2>&1; then
+          printf 'fabrikant-sandbox: skipping nested git repository without commits: %s (its files are not carried over)\\n' "$dir" >&2
+          [ -s "$spec" ] || printf ':(top)\\0' > "$spec"
+          printf ':(top,exclude,literal)%s\\0' "$dir" >> "$spec"
+        fi
+        ;;
+    esac
+  done
+  if [ -s "$spec" ]; then
+    GIT_LITERAL_PATHSPECS=0 git add -A --pathspec-from-file="$spec" --pathspec-file-nul
+  else
+    git add -A
+  fi
+  status=$?
+  rm -f "$spec"
+  return $status
+}}
+stage_carry() {{
+  raw=$(mktemp) || return 1
+  git {listing} {dirs} >"$raw" || {{ rm -f "$raw"; return 1; }}
+  tr '\\0' '\\n' <"$raw" | {{ grep -v '/$' || true; }} | tr '\\n' '\\0' >"$carried"
+  status=$?
+  rm -f "$raw"
+  return $status
+}}
 rc=0
 "$@" || rc=$?
-{{ git add -A && git {unstage} {dirs} \\
-  && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
+{{ stage_all && git {unstage} {dirs} \\
+  && carried=$(mktemp) && stage_carry \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && {_ENTRYPOINT_GIT} \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\
@@ -510,6 +542,8 @@ _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
 
 # Agent-step key naming branches an isolated result may descend from besides the base (#581, `Exchange.anchors`).
 RESULT_BRANCHES_KEY = "result_branches"
+# Agent-step opt-in (#1016): also restart after a sandbox that stopped midway with a GitHub identity.
+RESTART_ON_LOST_SANDBOX_KEY = "restart_on_lost_sandbox"
 
 
 def step_image_name(step: Mapping[str, object]) -> str:
@@ -739,7 +773,10 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
         return head
     index_env = {"GIT_INDEX_FILE": str(tmpdir / "index"), **_GIT_IDENTITY}
     _git(workdir, "read-tree", "HEAD", env=index_env)
-    _git(workdir, "add", "-A", env=index_env)
+    plan = gitstage.add_all_plan(workdir)
+    for path in plan.skipped:
+        log.warning(t("gitstage.nested_repo_skipped", path=path))
+    _git(workdir, *plan.args, env={**index_env, **plan.env})
     _git(workdir, *_UNSTAGE_CARRY, *carry, env=index_env)
     if carried := _carry_files(workdir, carry, env=index_env):
         listing = "\0".join(carried).encode(errors="surrogateescape")
@@ -903,9 +940,9 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
     No path under the private harness directory: the agent must not forge state there."""
     for path in paths:
         if any(part.lower() == ".git" for part in path.split("/")):
-            raise SandboxError(t("sandbox.result_rejected_path_touches_git", path=path))
+            raise SandboxResultRejected(t("sandbox.result_rejected_path_touches_git", path=path))
         if path.split("/", 1)[0] == HARNESS_PRIVATE_DIR:
-            raise SandboxError(f"result rejected: path {path!r} is in the private harness directory")
+            raise SandboxResultRejected(f"result rejected: path {path!r} is in the private harness directory")
 
 
 def _parse_raw_diff(raw: str) -> list[tuple[str, str]]:
@@ -926,7 +963,7 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
     for mode, path in entries:
         if mode in _FORBIDDEN_MODES:
             kind = "Symlink" if mode == "120000" else "Submodule"
-            raise SandboxError(f"result rejected: {kind} {path!r} (mode {mode})")
+            raise SandboxResultRejected(f"result rejected: {kind} {path!r} (mode {mode})")
 
 
 def _resolve_anchors(workdir: str, refs: tuple[str, ...]) -> tuple[str, ...]:
@@ -1023,17 +1060,18 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     the merge parents instead of squashing the merged-in commits into the run's own changes.
 
     Raises:
-        SandboxError: bundle invalid/not a regular file, result descends neither from the base
-            commit nor from an anchor, unsafe path or the diff cannot be applied."""
+        SandboxError: bundle invalid/not a regular file, unsafe path or the diff cannot be applied.
+        SandboxResultRejected: the result failed validation (a permanent rejection when ``retryable``
+            is false; a history rewrite is ``retryable``)."""
     _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
     st = os.lstat(bundle)
     if not stat.S_ISREG(st.st_mode):  # no symlink to host files
-        raise SandboxError(t("sandbox.result_rejected_result_bundle_is"))
+        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_is"))
     if st.st_size > MAX_BUNDLE_BYTES:
-        raise SandboxError(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
+        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
     _git(
         workdir,
         "-c",
@@ -1054,7 +1092,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     _reject_unsafe_entries(_parse_raw_diff(raw))
     patch = _git(workdir, "diff", "--binary", *diff_args).stdout
     if len(patch) > MAX_PATCH_BYTES:
-        raise SandboxError(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
+        raise SandboxResultRejected(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
     if patch:
         _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
     _record_merges(workdir, _result_merge_parents(ex, workdir))

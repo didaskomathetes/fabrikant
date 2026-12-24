@@ -82,6 +82,7 @@ Step def:
     fix_checks: [cmd, …]   # optional; shell checks (e.g. lint/test) after the fix, BEFORE commit/push
     fix_check_timeout: 900 # optional; timeout per fix check in s (default 900)
     fix_checks_sandboxed: false # optional; run fix_checks like a `sandboxed: true` shell step (ADR 0054)
+    escalate_on_fix_failure: false # optional; on a red fix check, post an `exhausted` escalation marker + label
 
 `fix_checks` run in the step workdir after the fix agent has made changes. If
 one fails, nothing is committed or pushed and the step fails (`outcome`) with the
@@ -103,6 +104,7 @@ from ..apicommit import push_branch
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, PullRequest, get_provider
+from ..hosting.select import current_spec
 from ..i18n import t
 from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..pushpolicy import PushNeedsDecision, PushRefused
@@ -111,7 +113,7 @@ from ..runmodel import FailureKind
 from ..spec_sources import resolve_relative
 from ..steprecords import EXTRA_RECORDS_KEY
 from .agent import _step_agent_backend
-from .escalation import GRANT_ROUNDS_CTX
+from .escalation import GRANT_ROUNDS_CTX, escalation_label
 from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
 from .pr_merge import APPROVED_HEAD_CTX, APPROVED_HEAD_NUMBER_CTX, VERIFIED_HEAD_CTX
@@ -122,21 +124,26 @@ from .pr_review_fix import (
     _FIX_TEMPLATE,
     DEFAULT_FIX_CHECK_TIMEOUT_S,
     DEFAULT_FIX_TIMEOUT_S,
+    ESCALATE_ON_FIX_FAILURE_KEY,
     FIX_CHECKS_SANDBOXED_KEY,
     PENDING_FIX_CTX,
     _after_fix_round,
     _changed_files,
+    _commit_and_push_fix,
     _decode_pending_fix,
     _encode_pending_fix,
+    _escalate_fix_failure,
     _extras,
     _fix_record_output,
     _fix_round,
+    _fix_round_no_changes,
     _fix_step,
     _next_extra_name,
     _PendingFix,
     _record_fix,
     _resume_pending_fix,
     _run_fix_checks,
+    _run_fix_checks_and_escalate,
     _snapshot_files,
     _take_pending_fix,
 )
@@ -236,6 +243,7 @@ __all__ = [
     "DEFAULT_FIX_TIMEOUT_S",
     "DEFAULT_MAX_FINDINGS",
     "DEFAULT_REVIEW_BACKEND",
+    "ESCALATE_ON_FIX_FAILURE_KEY",
     "FIX_CHECKS_SANDBOXED_KEY",
     "FailureKind",
     "GRANT_ROUNDS_CTX",
@@ -301,14 +309,17 @@ __all__ = [
     "_cap_review_body",
     "_check_cold_critic",
     "_code_fence",
+    "_commit_and_push_fix",
     "_decode_pending_fix",
     "_defuse_images",
     "_diff_hunks",
     "_encode_pending_fix",
+    "_escalate_fix_failure",
     "_exhausted_result",
     "_finding_in_hunk",
     "_finding_label",
     "_fix_round",
+    "_fix_round_no_changes",
     "_fix_step",
     "_format_acceptance",
     "_format_findings",
@@ -336,6 +347,7 @@ __all__ = [
     "_reviewer_login",
     "_reviewer_step",
     "_run_fix_checks",
+    "_run_fix_checks_and_escalate",
     "_sanitize_agent_text",
     "_settle_round",
     "_split_findings_inline",
@@ -349,9 +361,11 @@ __all__ = [
     "_verdict_label",
     "_wait_for_head",
     "cancellation",
+    "current_spec",
     "dataclass",
     "defuse_at_entities",
     "discarding_changes",
+    "escalation_label",
     "failed",
     "field",
     "from_result",

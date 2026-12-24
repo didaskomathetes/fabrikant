@@ -763,6 +763,7 @@ class _OneShotRetryFake(agent_step.OneShotCliBackend):
         self.cancelled = 0
         self.on_poll = on_poll
         self.env_at_prompt: list[dict[str, str]] = []
+        self.prompts: list[str] = []
 
     def health(self):
         return True
@@ -776,6 +777,7 @@ class _OneShotRetryFake(agent_step.OneShotCliBackend):
 
     def send_prompt(self, sid, prompt, workdir):
         self.env_at_prompt.append(dict(self.extra_env))
+        self.prompts.append(prompt)
 
     def poll(self, sid, workdir):
         if self.on_poll:
@@ -981,6 +983,166 @@ def test_agent_transient_stream_error_retries_exhausted_stays_transient(monkeypa
     assert fake.attempt == 3
 
 
+_LOST_SANDBOX = {"status": "failed", "text": "fabrikant k8s: exec session ended", "exit_code": 75}
+
+
+def test_agent_lost_sandbox_exit_code_restarts_the_session(monkeypatch):
+    """#1012: exit 75 without another statement is transient and uses the step's session restarts."""
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[_LOST_SANDBOX], [done]]))
+    assert res["ok"] is True and fake.attempt == 2
+
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[_LOST_SANDBOX]] * 2), {"retries": 1})
+    assert res["ok"] is False and res["failure_kind"] == "transient" and res["exit_code"] == 75
+    assert fake.attempt == 2
+
+
+_NOT_STARTED_SANDBOX = {
+    "status": "failed",
+    "text": "fabrikant k8s: runtime unavailable",
+    "exit_code": 75,
+    "sandbox_not_started": True,
+}
+
+
+def _done_session() -> dict:
+    return {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
+
+
+def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
+    """#595/#1012: the agent may have pushed or replied; neither a session restart nor a run retry
+    (`retry.on: [transient]`) may repeat that because of the exit code alone."""
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_LOST_SANDBOX]] * 3)
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert fake.attempt == 1
+
+
+def test_agent_never_started_sandbox_restarts_with_github_identity_and_unchanged_prompt(monkeypatch):
+    """#1016: a runtime-proven never-started sandbox restarts within retries even with a github_identity;
+    no GitHub action was possible, so the prompt needs no interrupted-session warning."""
+    from fabrikant.i18n import t
+
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_done_session()]])
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is True and fake.attempt == 2
+    assert fake.prompts == ["hello", "hello"]
+    assert t("steps.agent.earlier_session_interrupted") not in fake.prompts[1]
+
+
+def test_agent_lost_sandbox_with_identity_restarts_with_setting_and_warns(monkeypatch):
+    """#1016: `restart_on_lost_sandbox: true` opts in to restarting a lost-midway sandbox with an identity;
+    the fresh prompt warns about the earlier session and the first prompt stays unchanged."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.i18n import t
+
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_LOST_SANDBOX], [_done_session()]])
+    step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
+    res, _, _ = _run_retry(monkeypatch, fake, step)
+    assert res["ok"] is True and fake.attempt == 2
+    note = t("steps.agent.earlier_session_interrupted")
+    assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
+    assert fake.prompts[1] == "hello" + note
+    assert "interrupted" in note.lower()
+    assert "pushed" in note.lower()
+    assert "comments" in note.lower() and "replies" in note.lower()
+
+
+def test_restarted_prompt_omits_warning_without_identity(monkeypatch):
+    fake = _OneShotRetryFake([[_LOST_SANDBOX], [_done_session()]])
+    res, _, _ = _run_retry(monkeypatch, fake)
+    assert res["ok"] is True and fake.attempt == 2
+    assert fake.prompts == ["hello", "hello"]
+
+
+def test_restarted_prompt_warns_only_after_an_attempt_that_may_have_acted(monkeypatch):
+    """A never-started first attempt leaves no warning on the retry; once a later attempt ran, the next
+    retry gets the warning."""
+    from fabrikant.i18n import t
+
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_LOST_SANDBOX], [_done_session()]])
+    step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
+    res, _, _ = _run_retry(monkeypatch, fake, step)
+    assert res["ok"] is True and fake.attempt == 3
+    note = t("steps.agent.earlier_session_interrupted")
+    assert fake.prompts[0] == "hello"
+    assert fake.prompts[1] == "hello"
+    assert fake.prompts[2] == "hello" + note
+
+
+def test_session_failure_never_started_overrides_github_identity():
+    for last in (
+        {"text": "x", "exit_code": 75, "sandbox_not_started": True},
+        {"text": "x", "sandbox_not_started": True, "result_rejected": True, "failure_kind": "outcome"},
+    ):
+        assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
+
+
+def test_session_failure_lost_sandbox_setting_allows_transient_with_github_identity():
+    last = {"text": "x", "exit_code": 75}
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "unknown"
+    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "transient"
+    assert (
+        agent_step._session_failure(
+            {"text": "x", "exit_code": 126}, acts_on_github=True, restart_on_lost_sandbox=True
+        ).kind
+        == "environment"
+    )
+
+
+def test_session_failed_passes_never_started_and_lost_sandbox_settings():
+    last = {"status": "failed", "text": "x", "exit_code": 75}
+    never_started = {**last, "sandbox_not_started": True}
+    assert (
+        agent_step._session_failed(never_started, "s1", {}, lambda _line: None, acts_on_github=True)["failure_kind"]
+        == "transient"
+    )
+    assert (
+        agent_step._session_failed(
+            last, "s1", {}, lambda _line: None, acts_on_github=True, restart_on_lost_sandbox=True
+        )["failure_kind"]
+        == "transient"
+    )
+    assert (
+        agent_step._session_failed(last, "s1", {}, lambda _line: None, acts_on_github=True)["failure_kind"] == "unknown"
+    )
+
+
+@pytest.mark.parametrize(
+    ("last", "kind", "restart"),
+    [
+        ({"text": "", "exit_code": 75}, "transient", "transient"),
+        ({"text": "boom", "exit_code": 127}, "environment", None),
+        ({"text": "boom", "exit_code": 1}, "unknown", None),
+        ({"text": "boom", "exit_code": 125}, "unknown", None),
+        ({"text": "boom", "exit_code": 137}, "unknown", None),  # signals are not restarted
+        ({"text": "boom", "exit_code": -9}, "unknown", None),
+        ({"text": "boom"}, "unknown", None),  # backend without exit code
+        # A more specific statement wins over the exit code.
+        ({"text": "invalid api key", "exit_code": 75}, "auth", None),
+        ({"text": "boom", "failure_kind": "outcome", "exit_code": 75}, "outcome", None),
+        ({"text": "all done", "prose_failure": True, "exit_code": 75}, "outcome", "prose"),
+        ({"text": "Sandbox: path touches .git", "result_rejected": True, "exit_code": 75}, "unknown", None),
+    ],
+)
+def test_session_failure_uses_the_exit_code_last(last, kind, restart):
+    failure = agent_step._session_failure(last)
+    assert failure.kind == kind
+    assert agent_step._restart_reason(last, failure) == restart
+
+
+def test_session_failure_exit_code_for_an_agent_acting_on_github():
+    """Only the temporary class is withheld; a text-classified transient error restarts as before."""
+    assert agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True).kind == "unknown"
+    assert agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True).kind == "environment"
+    last = {"text": "connection reset", "exit_code": 75}
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
+
+
 def _identity_retry_step(role="reviewer"):
     return {
         "name": "agent",
@@ -1062,6 +1224,11 @@ def test_agent_done_identity_tool_auth_failure_retries_with_fresh_token(monkeypa
     assert fake.env_at_prompt[1]["GH_TOKEN"] == "tok-new"
     assert res["usage"]["total_tokens"] == 7
     assert any("retry" in line.lower() for line in emits)
+    from fabrikant.i18n import t
+
+    note = t("steps.agent.earlier_session_interrupted")
+    assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
+    assert fake.prompts[1] == "hello" + note
 
 
 def test_agent_done_identity_auth_failure_exhausted_is_transient(monkeypatch):

@@ -19,13 +19,18 @@ import contextlib
 import re
 import urllib.error
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import gitops
 from ..failures import classify_http, is_auth_rejection
+from ..i18n import t
 from ..runmodel import FailureKind
 from .base import (
+    CiConclusion,
+    CiRun,
+    CiRunner,
     Comment,
     Commit,
     CompareResult,
@@ -514,12 +519,46 @@ def push_permissions(workflows: bool) -> dict[str, str]:
     return dict(PUSH_PERMISSIONS if workflows else PUSH_PERMISSIONS_NO_WORKFLOWS)
 
 
+# What a CI identity's token may do: start workflows, or only read their runs while waiting.
+DISPATCH_PERMISSIONS = {"actions": "write", "metadata": "read"}
+RUN_READ_PERMISSIONS = {"actions": "read", "metadata": "read"}
+# Answers to a dispatch (or to minting its token) after which certainly no run exists.
+DISPATCH_REFUSED_STATUSES = frozenset({401, 403, 404, 422})
+# The version whose dispatch response names the started run; GitHub's default version may answer without a body.
+DISPATCH_API_VERSION = "2026-03-10"
+RUN_COMPLETED = "completed"
+# Every other conclusion (timed_out, startup_failure, action_required, skipped, neutral, stale) is OTHER.
+RUN_CONCLUSIONS = {
+    "success": CiConclusion.SUCCESS,
+    "failure": CiConclusion.FAILURE,
+    "cancelled": CiConclusion.CANCELED,
+}
+# A workflow file name, not a path; GitHub resolves it below .github/workflows/.
+WORKFLOW_FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml")
+
+
 def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
     """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
     return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
 
 
-class GitHubProvider(Provider, SignedPush):
+def _is_definite_refusal(method: str, error: urllib.error.HTTPError) -> bool:
+    """Whether a failed Actions call certainly had no effect (a dispatch) or will never succeed (a read).
+
+    They differ for a rate-limited 403: it started nothing, but a later read may work."""
+    if method == "GET":
+        return error.code == HTTPStatus.NOT_FOUND or is_auth_rejection(error.code, error.headers)
+    return error.code in DISPATCH_REFUSED_STATUSES
+
+
+def _actions_error(method: str, cause: BaseException | None, message: str) -> HostingError:
+    """The port error for a failed Actions call: :class:`HostingRefused` if ``cause`` is a definite refusal."""
+    if isinstance(cause, urllib.error.HTTPError) and _is_definite_refusal(method, cause):
+        return HostingRefused(cause.code, message)
+    return HostingError(message)
+
+
+class GitHubProvider(Provider, SignedPush, CiRunner):
     """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
 
     :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
@@ -929,41 +968,88 @@ class GitHubProvider(Provider, SignedPush):
         else:
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
-    # -- signed push as a separate identity (ADR proposal 0078) -------------
+    # -- separate identities: GitHub Apps with their own tokens (ADR 0078, decision 9) ----
     def _app_identity(self, identity: str) -> ghapp.AppIdentity:
-        """The configured GitHub App of push ``identity``; :class:`HostingConfigError` names missing settings."""
+        """The configured GitHub App of ``identity``; :class:`HostingConfigError` names missing settings."""
         from .. import ghapp  # stdlib-only module, imported where used
 
         try:
             return ghapp.AppIdentity.from_env(identity)
         except LookupError as e:
-            raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+            raise HostingConfigError(f"identity {identity!r} is not configured: missing {e}") from e
 
-    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
+    def _mint_identity_token(self, identity: str, repo: str, permissions: Mapping[str, str]) -> str:
+        """A fresh token of ``identity``, narrowed to ``repo`` and ``permissions`` and masked in every log line.
+
+        :class:`HostingConfigError`: the identity is not configured; :class:`RuntimeError`: GitHub refused."""
         from .. import ghapp
         from ..secrets import register_secret
 
         app = self._app_identity(identity)
-        ref = self.parse_repo(repo)
-        permissions = push_permissions(workflows)
+        repositories = [self.parse_repo(repo).name]
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=repositories, permissions=permissions)
+        register_secret(token)
+        return token
+
+    # -- signed push as a separate identity ----------------------------------
+    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
         try:
-            token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
+            self._mint_identity_token(identity, repo, push_permissions(workflows))
         except RuntimeError as e:
             raise HostingError(str(e)) from e
-        register_secret(token)  # masked in every log line from here on, like the scoped push credential
 
     def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
-        from .. import ghapp
-        from ..secrets import register_secret
         from .base import current_push_workflows
 
-        app = self._app_identity(identity)
-        ref = self.parse_repo(repo)
         workflows = current_push_workflows()
         permissions = PUSH_PERMISSIONS if workflows is None else push_permissions(workflows)
-        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
-        register_secret(token)  # masked in every log line from here on
-        return PushCredential(identity=identity, repo=ref.slug, token=token)
+        token = self._mint_identity_token(identity, repo, permissions)
+        return PushCredential(identity=identity, repo=self.parse_repo(repo).slug, token=token)
+
+    # -- CI runs (workflow_dispatch) as a separate identity ------------------
+    def _actions_api(self, method: str, repo: str, identity: str, path: str, payload: dict | None = None) -> dict:
+        """An Actions REST call with a token of ``identity`` minted for it (a wait can outlast one token).
+
+        Every HTTP failure is a :class:`HostingError` with GitHub's message, never the request; a definite refusal, of
+        the token or of the call, is a :class:`HostingRefused`."""
+        from .. import ghapp
+
+        permissions = RUN_READ_PERMISSIONS if method == "GET" else DISPATCH_PERMISSIONS
+        try:
+            token = self._mint_identity_token(identity, repo, permissions)
+            url = f"{self.API}/repos/{self.parse_repo(repo).slug}/actions/{path}"
+            return gitops._gh_api(method, url, token, payload, api_version=DISPATCH_API_VERSION)
+        except urllib.error.HTTPError as e:
+            raise _actions_error(method, e, f"HTTP {e.code}: {ghapp.http_error_message(e)}") from e
+        except RuntimeError as e:  # no token; the cause is GitHub's answer, if it gave one
+            raise _actions_error(method, e.__cause__, str(e)) from e
+
+    def workflow_error(self, workflow):
+        """GitHub starts one workflow file, so the name is required."""
+        return None if workflow and WORKFLOW_FILE_RE.fullmatch(workflow) else t("hosting.github.workflow_file")
+
+    def start_ci_run(self, repo, identity, workflow, ref, inputs):
+        if error := self.workflow_error(workflow):
+            raise HostingConfigError(error)
+        path = f"workflows/{urllib.parse.quote(str(workflow), safe='')}/dispatches"
+        raw = self._actions_api("POST", repo, identity, path, {"ref": ref, "inputs": dict(inputs)})
+        if not raw.get("workflow_run_id"):
+            raise HostingError("GitHub accepted the dispatch but named no run; look for it in the Actions tab")
+        return CiRun(id=str(raw["workflow_run_id"]), url=str(raw.get("html_url") or ""))
+
+    def ci_run(self, repo, identity, run_id):
+        raw = self._actions_api("GET", repo, identity, f"runs/{urllib.parse.quote(run_id, safe='')}")
+        url = str(raw.get("html_url") or "")
+        if raw.get("status") != RUN_COMPLETED:
+            return CiRun(id=run_id, url=url)
+        conclusion = str(raw.get("conclusion") or "")
+        return CiRun(
+            id=run_id,
+            url=url,
+            completed=True,
+            conclusion=RUN_CONCLUSIONS.get(conclusion, CiConclusion.OTHER),
+            raw_conclusion=conclusion,
+        )
 
     def push_commit(self, root, repo, branch, commit, *, base, create, credential):
         from ..apicommit import ApiPusher  # apicommit imports the hosting package

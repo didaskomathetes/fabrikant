@@ -32,7 +32,7 @@ import logging
 import urllib.error
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, cast
 
@@ -86,6 +86,10 @@ from .triggers import (
 )
 
 log = logging.getLogger(__name__)
+
+# Minimum spacing between backfilled pending chains of the same loop: the n-th
+# chain is due at least n * BACKFILL_STAGGER after the backfill run.
+BACKFILL_STAGGER = timedelta(seconds=60)
 
 __all__ = [
     "ATTEMPT_START_DEFER",
@@ -414,8 +418,8 @@ def backfill_chains(
 
     - class of the last run (by ``started``) is in ``on`` of the loop's
       policy → ``pending``, due after the backoff before attempt 1, measured from the
-      end of the last run (not before ``now`` — the attempt starts at the
-      next scheduler tick, overdue ones immediately); a reported
+      end of the last run, and staggered per loop: the n-th pending chain of a
+      loop is due at least ``n * BACKFILL_STAGGER`` after ``now``. A reported
       ``retry_after`` of the last run shifts the due time, capped at
       ``max_wait`` (same semantics as :meth:`RetryPolicy.next_attempt_at`);
     - every other class (``environment``/``outcome``/``unknown``/none) →
@@ -458,6 +462,7 @@ def backfill_chains(
                 groups_by_key.setdefault(key, []).append(r)
         for lname, groups_by_key in groups.items():
             policy = policies[lname]
+            pending: list[tuple[datetime, str, str, FailureKind]] = []
             for key, group in groups_by_key.items():
                 if store.get(name, lname, key) is not None:
                     summary.skipped += 1
@@ -472,17 +477,7 @@ def backfill_chains(
                 if policy.allows(kind):
                     finished = _parse_iso(str(last.get("finished") or "")) or now
                     due = policy.next_attempt_at(1, finished, parse_retry_after(last.get("retry_after")))
-                    store.create(
-                        name, lname, key, next_attempt_at=max(due, now), last_run_id=str(last.get("id") or ""), now=now
-                    )
-                    summary.pending += 1
-                    log.info(
-                        "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
-                        name,
-                        lname,
-                        key,
-                        kind.value,
-                    )
+                    pending.append((due, key, str(last.get("id") or ""), kind))
                 else:
                     store.create(
                         name,
@@ -501,6 +496,21 @@ def backfill_chains(
                         key,
                         kind.value if kind else "none",
                     )
+            # Space each chain from the previously assigned due time, in order of
+            # the lower bound, so one far-future retry_after does not delay the rest.
+            slot = now + BACKFILL_STAGGER
+            for due, key, last_run_id, kind in sorted(pending, key=lambda p: p[0]):
+                at = max(due, slot)
+                store.create(name, lname, key, next_attempt_at=at, last_run_id=last_run_id, now=now)
+                slot = at + BACKFILL_STAGGER
+                summary.pending += 1
+                log.info(
+                    "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
+                    name,
+                    lname,
+                    key,
+                    kind.value,
+                )
     return summary
 
 

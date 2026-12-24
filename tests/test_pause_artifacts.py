@@ -913,6 +913,116 @@ def test_saved_head_keeps_a_commit_when_trees_cannot_be_read(tmp_path, monkeypat
     assert pauseartifacts._saved_head(repo, "work", recommit) == recommit
 
 
+# ── resumed workspace after an approved push (#339) ──────────────────────────
+
+
+def test_restore_reconciles_a_detached_workspace_to_the_pushed_commit(tmp_path):
+    """A paused detached worktree (branch unset in the bundle) stays detached, at the pushed commit.
+    The restored HEAD has the pushed SHA (not the bundle's old intermediate commit); files are the pushed tree."""
+    store = DirectoryStore(tmp_path / "artifacts")
+    repo, published, recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "--detach", recommit)
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
+
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    assert pauseartifacts.restore_workspace(
+        "proj", "run-1", dest, store, pushed_sha=published, pushed_branch="work", run_head=recommit
+    )
+    assert _git_out(dest, "rev-parse", "HEAD") == published
+    assert _git_out(dest, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert _git_out(dest, "branch", "--list", "work") == ""
+    assert (dest / "a.txt").read_text() == "change\n"
+
+
+def test_restore_reconciles_an_attached_workspace_to_the_pushed_commit(tmp_path):
+    store = DirectoryStore(tmp_path / "artifacts")
+    repo, published, recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "-B", "work", recommit)
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
+
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    assert pauseartifacts.restore_workspace(
+        "proj", "run-1", dest, store, pushed_sha=published, pushed_branch="work", run_head=recommit
+    )
+    assert _git_out(dest, "rev-parse", "refs/heads/work") == published
+    assert _git_out(dest, "rev-parse", "--abbrev-ref", "HEAD") == "work"
+    assert _git_out(dest, "rev-parse", "HEAD") == published
+
+
+def test_restore_refuses_a_pushed_tree_mismatch_without_overwriting(tmp_path):
+    """An approved pushed commit with another tree stops the resume, naming both commits, and leaves the
+    worktree files and git state untouched."""
+    store = DirectoryStore(tmp_path / "artifacts")
+    repo, published, _recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "-B", "work", "origin/main")
+    (repo / "other.txt").write_text("other\n")
+    _git_out(repo, "add", "-A")
+    _git_out(repo, "commit", "-qm", "other change")
+    run_commit = _git_out(repo, "rev-parse", "HEAD")
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    before_head = _git_out(dest, "rev-parse", "HEAD")
+    before_files = sorted(p.name for p in dest.iterdir() if p.name != ".git")
+
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts.restore_workspace(
+            "proj", "run-1", dest, store, pushed_sha=published, pushed_branch="work", run_head=run_commit
+        )
+
+    message = str(caught.value)
+    assert published in message and run_commit in message
+    assert _git_out(dest, "rev-parse", "HEAD") == before_head
+    assert _git_out(dest, "branch", "--list", "work") == ""
+    assert sorted(p.name for p in dest.iterdir() if p.name != ".git") == before_files
+    assert not (dest / "a.txt").exists() and not (dest / "other.txt").exists()
+
+
+def test_restore_fetches_a_pushed_commit_missing_from_the_restored_clone(tmp_path):
+    """The pushed commit may exist only on origin (a fresh clone of the base branch): restore fetches it before
+    checking the tree and resetting the workspace."""
+    store = DirectoryStore(tmp_path / "artifacts")
+    repo, published, recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "--detach", recommit)
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+    _git_out(dest, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git_out(dest, "fetch", "-q", "origin", "main")
+    _git_out(dest, "checkout", "-q", "main")
+    missing = subprocess.run(["git", "-C", str(dest), "cat-file", "-e", f"{published}^{{commit}}"], capture_output=True)
+    assert missing.returncode != 0
+
+    assert pauseartifacts.restore_workspace(
+        "proj", "run-1", dest, store, pushed_sha=published, pushed_branch="work", run_head=recommit
+    )
+
+    assert _git_out(dest, "rev-parse", "HEAD") == published
+
+
+def test_reconcile_pushed_workspace_moves_detached_head_and_refuses_mismatch(tmp_path):
+    """Fallback for an existing worktree (no restored bundle): moves a detached HEAD to the pushed commit and
+    verifies the tree first."""
+    store = DirectoryStore(tmp_path / "artifacts")
+    repo, published, recommit = _published_change_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "--detach", recommit)
+    store.put("proj", "run-1", WORKSPACE, pauseartifacts.workspace_bundle("proj", "run-1", repo))
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    assert pauseartifacts.restore_workspace("proj", "run-1", dest, store)
+    before_head = _git_out(dest, "rev-parse", "HEAD")
+
+    main_sha = _git_out(dest, "rev-parse", "origin/main")
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts.reconcile_pushed_workspace("proj", "run-1", dest, "work", main_sha, run_head=recommit)
+    assert main_sha in str(caught.value) and before_head in str(caught.value)
+    assert _git_out(dest, "rev-parse", "HEAD") == before_head
+
+    pauseartifacts.reconcile_pushed_workspace("proj", "run-1", dest, "work", published, run_head=recommit)
+
+    assert _git_out(dest, "rev-parse", "HEAD") == published
+    assert _git_out(dest, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert _git_out(dest, "branch", "--list", "work") == ""
+
+
 def test_saved_head_syncs_a_missing_tracking_ref_before_yielding_to_the_remote(tmp_path):
     """A pause can outlive the last fetch: the tracking ref may be missing while origin carries the branch.
     The best-effort sync brings it back, so the published head is not hidden and the re-commit still yields."""
@@ -927,3 +1037,138 @@ def test_saved_head_syncs_a_stale_tracking_ref_before_yielding_to_the_remote(tmp
     repo, published, recommit = _published_change_repo(tmp_path)
     _git_out(repo, "update-ref", "refs/remotes/origin/work", _git_out(repo, "rev-parse", "main"))
     assert pauseartifacts._saved_head(repo, "work", recommit) == published
+
+
+def test_restore_helper_reconciles_pushed_workspace_when_no_bundle_is_restored(tmp_path, monkeypatch):
+    """With an approved push and no restored bundle, the existing worktree is reconciled to the pushed commit;
+    any reconciliation failure stops the resume (#339)."""
+    from fabrikant import engine_checkpoint
+
+    monkeypatch.setattr(runartifacts, "configured_store", lambda: DirectoryStore(tmp_path / "artifacts"))
+    monkeypatch.setattr(engine_checkpoint, "_pushed_workspace_target", lambda run: ("work", "pushed", "head"))
+    calls: list[tuple[tuple, dict]] = []
+
+    def reconcile(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("git unavailable")
+
+    monkeypatch.setattr(pauseartifacts, "reconcile_pushed_workspace", reconcile)
+    messages: list[str] = []
+    rn = SimpleNamespace(
+        project="proj",
+        run_id="run-1",
+        base=tmp_path,
+        record={},
+        worktree=False,
+        spec={},
+        emit=messages.append,
+        agent_sessions=[],
+    )
+
+    with pytest.raises(RuntimeError, match="git unavailable"):
+        engine._restore_pause_artifacts(rn)  # type: ignore[arg-type]
+    assert calls == [(("proj", "run-1", tmp_path, "work", "pushed"), {"run_head": "head"})]
+    assert messages == []
+
+    calls.clear()
+    monkeypatch.setattr(
+        pauseartifacts,
+        "reconcile_pushed_workspace",
+        lambda *a, **k: (_ for _ in ()).throw(pauseartifacts.WorkspaceReconcileError("stale tree")),
+    )
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError, match="stale tree"):
+        engine._restore_pause_artifacts(rn)  # type: ignore[arg-type]
+
+
+def test_verify_pushed_tree_requires_and_reads_both_commits(tmp_path):
+    """A missing run commit or an unreadable commit stops reconciliation with a named error."""
+    pushed = "a" * 40
+    with pytest.raises(
+        pauseartifacts.WorkspaceReconcileError,
+        match=re.escape(t("pauseartifacts.workspace_commit_unknown", pushed=pushed)),
+    ):
+        pauseartifacts._verify_pushed_tree(tmp_path, pushed, "")
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts._verify_pushed_tree(tmp_path, pushed, "b" * 40)
+    assert str(caught.value).startswith(t("pauseartifacts.workspace_commit_unreadable", error=""))
+    assert isinstance(caught.value.__cause__, pauseartifacts.GitError)
+
+
+def test_ensure_pushed_commit_without_a_branch_fetches_origin(tmp_path):
+    """Without a branch refspec, the missing pushed commit is fetched from all origin branches."""
+    _repo, published, _recommit = _published_change_repo(tmp_path)
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+    _git_out(dest, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git_out(dest, "fetch", "-q", "origin", "main")
+    missing = subprocess.run(["git", "-C", str(dest), "cat-file", "-e", f"{published}^{{commit}}"], capture_output=True)
+    assert missing.returncode != 0
+
+    pauseartifacts._ensure_pushed_commit(dest, published, "")
+
+    assert _git_out(dest, "cat-file", "-e", f"{published}^{{commit}}") == ""
+
+
+def test_ensure_pushed_commit_converts_a_fetch_failure_to_a_reconcile_error(tmp_path, monkeypatch):
+    """A failed fetch (network, credential, deleted branch) stops the resume as a reconcile error."""
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+
+    def fail_fetch(*_args, **_kwargs):
+        raise pauseartifacts.GitError("origin unreachable", "fatal: unable to access remote")
+
+    monkeypatch.setattr(pauseartifacts, "_git_fetch", fail_fetch)
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts._ensure_pushed_commit(dest, "a" * 40, "work")
+
+    assert "origin unreachable" in str(caught.value)
+    assert isinstance(caught.value.__cause__, pauseartifacts.GitError)
+
+
+def test_ensure_pushed_commit_missing_after_fetch_is_a_reconcile_error(tmp_path):
+    """A push whose commit cannot be found on origin after fetching stops the resume."""
+    _repo, _published, _recommit = _published_change_repo(tmp_path)
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+    _git_out(dest, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git_out(dest, "fetch", "-q", "origin", "main")
+    missing_sha = "f" * 40
+
+    with pytest.raises(
+        pauseartifacts.WorkspaceReconcileError,
+        match=re.escape(t("pauseartifacts.workspace_commit_unreadable", error="")),
+    ):
+        pauseartifacts._ensure_pushed_commit(dest, missing_sha, "work")
+
+
+def test_reconcile_pushed_workspace_refuses_a_head_that_is_neither_run_nor_pushed(tmp_path):
+    """When the existing worktree is neither the run's commit nor the pushed commit, restore failed: stop naming
+    HEAD, the run's commit and the pushed commit."""
+    _repo, published, recommit = _published_change_repo(tmp_path)
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    head = _git_out(dest, "rev-parse", "HEAD")
+    assert head not in (published, recommit)
+
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts.reconcile_pushed_workspace("proj", "run-1", dest, "work", published, run_head=recommit)
+
+    assert str(caught.value) == t("pauseartifacts.workspace_not_restored", head=head, run=recommit, pushed=published)
+    assert _git_out(dest, "rev-parse", "HEAD") == head
+
+
+def test_reconcile_pushed_workspace_uses_run_head_when_head_is_unreadable(tmp_path, monkeypatch):
+    """When HEAD cannot be resolved, reconciliation verifies the pushed tree against the recorded run head."""
+    _repo, published, _recommit = _published_change_repo(tmp_path)
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    real_git = pauseartifacts.git
+
+    def fake_git(root, *args, **kwargs):
+        if args[:3] == ("rev-parse", "--verify", "HEAD^{commit}"):
+            raise pauseartifacts.GitError("unborn", "")
+        return real_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(pauseartifacts, "git", fake_git)
+
+    pauseartifacts.reconcile_pushed_workspace("proj", "run-1", dest, "work", published, run_head=published)
+
+    assert _git_out(dest, "rev-parse", "HEAD") == published

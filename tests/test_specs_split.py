@@ -13,7 +13,7 @@ import pytest
 
 import fabrikant
 from fabrikant import config, spec_expand, spec_proposals, spec_snapshot, spec_sources, spec_yaml, specs, specschema
-from fabrikant.specs import core, expand, proposals, schema, snapshot, sources, yaml
+from fabrikant.specs import core, expand, proposals, schema, snapshot, sources, validation, yaml
 
 ALIASES = (
     ("spec_expand", expand),
@@ -41,6 +41,20 @@ def _defined(module) -> set[str]:
 def test_public_surface_reexports_core_names():
     for name in _defined(core):
         assert getattr(specs, name) is getattr(core, name), name
+
+
+def test_validation_names_are_reexported():
+    for name in _defined(validation):
+        assert getattr(core, name) is getattr(validation, name), name
+        assert getattr(specs, name) is getattr(validation, name), name
+
+
+@pytest.mark.parametrize("module", [specs, core])
+@pytest.mark.parametrize("name", ["origin_url", "step_registry", "access_profiles", "_logged_identity_warnings"])
+def test_rebinding_reaches_validation(module, name, monkeypatch):
+    marker = object()
+    monkeypatch.setattr(module, name, marker)
+    assert getattr(validation, name) is marker
 
 
 @pytest.mark.parametrize(("alias_name", "target"), ALIASES)

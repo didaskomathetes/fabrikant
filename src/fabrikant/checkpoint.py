@@ -37,6 +37,7 @@ and the run starts from scratch.
 from __future__ import annotations
 
 import contextlib
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -45,8 +46,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from . import gitops, run_lease
+from . import gitops, gitstage, run_lease
 from .failures import GitError
+from .i18n import t
 from .pushpolicy import DETERMINISTIC_IDENTITY, DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushPolicy, git
 from .runartifacts import (
     ArtifactKind,
@@ -58,6 +60,8 @@ from .runartifacts import (
 )
 from .secrets import secret_shapes
 from .validation import validate_branch_name
+
+log = logging.getLogger(__name__)
 
 #: Ref family of the run checkpoints (the result-bundle namespace).
 RUN_REF_PREFIX = "refs/fabrikant/runs/"
@@ -122,7 +126,10 @@ def _snapshot(worktree: Path) -> str:
             shutil.copyfile(real_index, index)
         else:
             git(worktree, "read-tree", head, env=env)
-        git(worktree, "add", "-A", env=env)
+        plan = gitstage.add_all_plan(worktree)
+        for path in plan.skipped:
+            log.warning(t("gitstage.nested_repo_skipped", path=path))
+        git(worktree, *plan.args, env={**env, **plan.env})
         tree = git(worktree, "write-tree", env=env).strip()
     if tree == head_tree:
         return head
