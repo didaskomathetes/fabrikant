@@ -2,7 +2,7 @@
 
 **Status:** Accepted (2026-12-15; planned for 0.4.x; the open questions below are still undecided, and the
 proxy choice stands only if the reconfigure test of question 3 passes);
-amendment 2026-12-24 proposed: the server side as a client of the shared proxy (#938)
+amendment 2026-12-24 (accepted 2026-12-24): the server side as a client of the shared proxy (#938)
 **Relates to:** issue #484; ADR 0051 (egress default-deny), ADR 0054 (sandbox), ADR 0075 (Kubernetes), ADR 0078
 (decision requests); issues #142, #173, #431, #443, #477, #478, #483, #485, #494, #516
 **Would amend (on acceptance):** ADR 0051
@@ -107,9 +107,9 @@ Not decided. Each has a recommendation.
 8. **Roles of `remove`, `deactivate` and `reactivate`**: see the ADR for #483. Deactivation by an archive is part of the
    approved archive and needs no request of its own.
 
-## Amendment 2026-12-24 (proposed): the server side as a client of the shared proxy
+## Amendment 2026-12-24: the server side as a client of the shared proxy
 
-**Status:** Proposed. It takes effect when the maintainer accepts it; #938 implements it after #484.
+**Status:** Accepted (2026-12-24); implementation: #938, after #484.
 
 **Context.** The server, the dispatcher and the run Job pods (ADR 0102) hold the most valuable credentials and run every
 unsandboxed shell step, but they connect to the internet directly. The optional server NetworkPolicy (#566) filters by
