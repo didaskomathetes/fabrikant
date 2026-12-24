@@ -24,8 +24,8 @@ All notable changes to fabrikant are documented here. The format follows
 - The `develop` and `hotfix` templates accept the opt-in `escalate_on_fix_failure` parameter (default `false`):
   when set to `true`, a check that is red after a fix round posts an escalation comment on the pull request and adds
   the escalation label; the run still ends `outcome` and nothing is pushed. It needs an `escalation` loop whose
-  `item_label` is the `pr_label` of these pull requests; validation warns (naming the missing label) when no
-  escalation loop waits for it.
+  `item_label` is the `pr_label` of these pull requests; validation warns when no escalation
+  loop would start for them.
 - `fabrikant validate` warns when a `review` or `pr_review` step declares the same model as the last top-level
   `agent` step before it, which the run would refuse; the spec still loads (#71).
 - `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per

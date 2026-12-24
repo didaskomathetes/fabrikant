@@ -279,8 +279,9 @@ loops:
 
 The answer removes the label, but no bundled loop continues a `develop` or `hotfix` pull request after it: do that by hand.
 
-Validation warns (naming the missing label) when `escalate_on_fix_failure` is on and no `escalation` loop for the
-same repository waits for the PR's `pr_label` and the escalation label. The escalation label is taken from the first
+Validation warns when `escalate_on_fix_failure` is on and no `escalation` loop for the same repository would start for
+these pull requests, and says what its trigger must look like. The trigger must ask for the escalation label itself: with
+`reconcile: head` a loop runs once per head and does not start again when the label arrives. The escalation label is taken from the first
 escalation step for the repository in spec order, so several escalation loops must share the same `human_label`; the
 `human_label` of `develop` does not change it.
 

@@ -14,7 +14,6 @@ import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from jsonschema import Draft202012Validator
 
@@ -404,12 +403,15 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
     (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
     project repository with the permissions it needs (:func:`push_identity_warnings`); a ``pr_review``
-    ``escalate_on_fix_failure`` without an escalation loop for the PR's repository and label
-    (:func:`_fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same known model as the last
-    ``agent`` step before it (:func:`_review_model_warnings`). Warnings only, never validation errors.
+    ``escalate_on_fix_failure`` without an escalation loop that starts for the pull request
+    (:func:`fabrikant.specs.fix_escalation.fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same
+    known model as the last ``agent`` step before it (:func:`_review_model_warnings`). Warnings only, never
+    validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
+    from .fix_escalation import fix_escalation_warnings  # local: that module needs this one
+
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         if isinstance(ldef, dict):
@@ -426,7 +428,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec) + _review_model_warnings(spec)
+    return found + _host_image_warnings(spec) + fix_escalation_warnings(spec) + _review_model_warnings(spec)
 
 
 def _review_model_warnings(spec: dict) -> list[str]:
@@ -458,150 +460,6 @@ def _review_model_warnings(spec: dict) -> list[str]:
                         _t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip())
                     )
     return found
-
-
-def _pr_step_labels(ldef: dict) -> list[str]:
-    """Labels the loop's ``pr`` steps put on the pull request."""
-    labels: list[str] = []
-    steps = ldef.get("steps")
-    if not isinstance(steps, list):
-        return labels
-    for st in steps:
-        if not isinstance(st, dict) or st.get("type") != "pr":
-            continue
-        raw = st.get("labels")
-        if isinstance(raw, str):
-            labels.append(raw)
-        elif isinstance(raw, list):
-            labels.extend(label for label in raw if isinstance(label, str))
-    return labels
-
-
-def _loop_pr_labels(spec: dict, ldef: dict, repo: str) -> set[str]:
-    """Labels on the PR: those its ``pr`` steps set and those its ``on_pr`` triggers for ``repo`` wait for."""
-    from ..flowmap import ItemKind, consumers_of
-
-    repo_key = repo.strip().lower()
-    labels = set(_pr_step_labels(ldef))
-    for consumer in consumers_of("", ldef, str(spec.get("github") or "")):
-        if consumer.item is ItemKind.PR and consumer.repo == repo_key:
-            labels.update(consumer.labels)
-    return labels
-
-
-def _loop_escalation_label(spec: dict, ldef: dict, repo: str) -> str | None:
-    """Label of the loop's first escalation step for ``repo``, or ``None`` when the loop has no such step."""
-    repo_key = repo.strip().lower()
-    steps = ldef.get("steps")
-    if not isinstance(steps, list):
-        return None
-    for st in steps:
-        if not isinstance(st, dict) or st.get("type") != "escalation":
-            continue
-        if str(with_default_repo(spec, st).get("repo") or "").strip().lower() != repo_key:
-            continue
-        return str(st.get("label") or config.HUMAN_LABEL)
-    return None
-
-
-def _escalation_triggers(spec: dict, repo: str) -> list[tuple[Any, str]]:
-    """``(consumer, step label)`` for the ``on_pr`` triggers in ``repo`` of loops with an escalation step there."""
-    from ..flowmap import ItemKind, consumers_of
-
-    repo_key = repo.strip().lower()
-    default_repo = str(spec.get("github") or "")
-    found: list[tuple[Any, str]] = []
-    for lname, ldef in (spec.get("loops") or {}).items():
-        if not isinstance(ldef, dict):
-            continue
-        step_label = _loop_escalation_label(spec, ldef, repo)
-        if step_label is None:
-            continue
-        for consumer in consumers_of(str(lname), ldef, default_repo):
-            if consumer.item is ItemKind.PR and consumer.repo == repo_key:
-                found.append((consumer, step_label))
-    return found
-
-
-def _escalation_trigger_matches(consumer: Any, expected: set[str], escalation: str, step_label: str) -> bool:
-    """Whether ``consumer`` starts an escalation loop for the PR once ``escalation`` is added."""
-    return (
-        "open" in consumer.states
-        and not (consumer.exclude & expected)
-        and escalation in consumer.labels
-        and consumer.labels <= expected
-        and step_label == escalation
-    )
-
-
-def _missing_escalation_labels(consumer: Any, pr_labels: set[str], escalation: str) -> set[str]:
-    """Labels missing from one escalation trigger for this PR (a trigger without labels needs only the escalation
-    label)."""
-    expected = pr_labels | {escalation}
-    if not consumer.labels:
-        return {escalation}
-    return (expected - consumer.labels) | (consumer.exclude & expected)
-
-
-def _closest_escalation_missing(
-    triggers: list[tuple[Any, str]], pr_labels: set[str], escalation: str
-) -> tuple[list[str], bool]:
-    """The missing labels of the closest escalation trigger and whether it uses another ``human_label``."""
-    expected = pr_labels | {escalation}
-    if not triggers:
-        return sorted(expected), False
-    best: tuple[tuple[int, int, bool, bool, bool, bool], set[str], bool] | None = None
-    for consumer, step_label in triggers:
-        missing = _missing_escalation_labels(consumer, pr_labels, escalation)
-        if not missing:
-            missing = {escalation} if step_label != escalation else set(expected)
-        different_label = missing == {escalation} and step_label != escalation
-        score = (
-            len(missing),
-            len(pr_labels - consumer.labels),
-            escalation not in consumer.labels,
-            step_label != escalation,
-            "open" not in consumer.states,
-            bool(consumer.exclude & expected),
-        )
-        if best is None or score < best[0]:
-            best = (score, missing, different_label)
-    assert best is not None
-    return sorted(best[1]), best[2]
-
-
-def _fix_escalation_warning(spec: dict, ldef: dict, repo: str, where: str) -> str | None:
-    """Warning for one ``pr_review`` step, or ``None`` when an escalation loop covers its PR."""
-    from ..steps.escalation import escalation_label
-
-    pr_labels = _loop_pr_labels(spec, ldef, repo)
-    escalation = escalation_label(spec, repo)
-    expected = pr_labels | {escalation}
-    triggers = _escalation_triggers(spec, repo)
-    if any(_escalation_trigger_matches(c, expected, escalation, label) for c, label in triggers):
-        return None
-    missing, different_label = _closest_escalation_missing(triggers, pr_labels, escalation)
-    labels = ", ".join(f"'{label}'" for label in missing)
-    if different_label:
-        return _t("specs.escalate_on_fix_failure_different_human_label", where=where, label=labels)
-    return _t("specs.escalate_on_fix_failure_needs_escalation", where=where, label=labels)
-
-
-def _fix_escalation_warnings(spec: dict) -> list[str]:
-    """pr_review steps with ``escalate_on_fix_failure`` without an escalation loop for the same repository whose
-    ``on_pr`` trigger waits for the PR's label plus the project's escalation label: otherwise the marker would have
-    no escalation run to turn it into a ``human_input`` request (warning only, never an error)."""
-    warnings: list[str] = []
-    for lname, ldef in (spec.get("loops") or {}).items():
-        if not isinstance(ldef, dict):
-            continue
-        for where, st in _walk_steps(ldef.get("steps"), f"loop {lname} step"):
-            if st.get("type") == "pr_review" and st.get("escalate_on_fix_failure") is True:
-                repo = str(with_default_repo(spec, st).get("repo") or "")
-                warning = _fix_escalation_warning(spec, ldef, repo, where)
-                if warning:
-                    warnings.append(warning)
-    return warnings
 
 
 def _host_image_warnings(spec: dict) -> list[str]:

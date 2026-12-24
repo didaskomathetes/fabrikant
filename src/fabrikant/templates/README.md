@@ -24,8 +24,8 @@ Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs 
 With the opt-in `escalate_on_fix_failure: true` (default `false`), `develop` and `hotfix` also ask a human when a
 check is red after a review fix round: an escalation comment and the project's escalation label on the pull request.
 This needs an `escalation` loop for the same repository whose `item_label` is the `pr_label` of these pull requests
-(`fabrikant-develop`, `fabrikant-hotfix`; the default is `fabrikant`); validation warns naming the missing label when
-none does. The escalation label is taken from the first escalation step in spec order, so several escalation loops
+(`fabrikant-develop`, `fabrikant-hotfix`; the default is `fabrikant`); validation warns when
+none would start for them. The escalation label is taken from the first escalation step in spec order, so several escalation loops
 must share the same `human_label`.
 
 The builder identity has no GitHub `workflows` permission, so a change under `.github/workflows/` fails the agent step
