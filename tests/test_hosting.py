@@ -282,10 +282,9 @@ class TestGitLabToken:
         monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["reviewer"], "rev-tok")
         from fabrikant.hosting.select import get_provider
 
-        assert (
-            get_provider("https://gitlab.example.com/o/n", spec={"hosting": "gitlab"}, role="reviewer")._role
-            == "reviewer"
-        )
+        provider = get_provider("https://gitlab.example.com/o/n", spec={"hosting": "gitlab"}, role="reviewer")
+        assert isinstance(provider, GitLabProvider)
+        assert provider._role == "reviewer"
 
 
 # --------------------------------------------------------------------------- GitLab behaviour (mocked I/O)
