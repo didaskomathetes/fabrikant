@@ -26,6 +26,8 @@ All notable changes to fabrikant are documented here. The format follows
   the escalation label; the run still ends `outcome` and nothing is pushed. It needs an `escalation` loop whose
   `item_label` is the `pr_label` of these pull requests; validation warns (naming the missing label) when no
   escalation loop waits for it.
+- `fabrikant validate` warns when a `review` or `pr_review` step declares the same model as the last top-level
+  `agent` step before it, which the run would refuse; the spec still loads (#71).
 - `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per
   trigger of a monitor group, also when the alert recovered before the poll. It needs no public address, only an
   access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
