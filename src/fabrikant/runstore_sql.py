@@ -197,7 +197,8 @@ _STEP_FIELDS: Mapping[str, str] = {
 _STEP_NESTED = ("usage", "review", "verify", EXTRA_RECORDS_KEY)
 # Columns of an extra step record (ADR 0097): its own scalar fields; usage is stored inline in the same row.
 _EXTRA_RECORD_FIELDS: Mapping[str, str] = {
-    k: _STEP_FIELDS[k] for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind")
+    **{k: _STEP_FIELDS[k] for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind")},
+    "kind": _TEXT,
 }
 
 _USAGE_FIELDS: Mapping[str, str] = {
@@ -438,7 +439,7 @@ def _run_status(record: Mapping[str, Any]) -> RunStatus:
 def _decode_extra_record(row: Mapping[str, Any]) -> dict[str, Any]:
     """A ``step_records`` row → extra step record dict (ADR 0097); ``usage`` only when a session reported one."""
     out = {"name": row["name"], "type": row["type"], "status": row["status"]}
-    out |= _present(row, ("duration_s", "summary", "output", "failure_kind"))
+    out |= _present(row, ("duration_s", "summary", "output", "failure_kind", "kind"))
     if usage := _present(row, tuple(_USAGE_FIELDS)):
         out["usage"] = usage
     return out

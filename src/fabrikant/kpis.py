@@ -28,8 +28,9 @@ from typing import TypedDict
 
 from . import metrics
 from .costs import CostSummary, CostTotals, run_cost, runs_in_range
-from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, StepStatus
+from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, Step, StepStatus
 from .runquery import to_utc, utc_sort_text
+from .steprecords import step_rounds
 
 VERDICT_CHANGES_REQUESTED = "changes_requested"
 RATE_DIGITS = 4
@@ -51,10 +52,24 @@ class KpiSummary(TypedDict):
     defects_caught: int
     defects_escaped: int
     defect_escape_rate: float | None
+    rounds: int
+    rounds_by_step: dict[str, int]
+    round_duration_s: dict[str, float | int | None]
+    round_duration_s_by_step: dict[str, dict[str, float | int | None]]
 
 
 def _rate(part: int, whole: int) -> float | None:
     return round(part / whole, RATE_DIGITS) if whole else None
+
+
+def _duration_stats(values: list[float]) -> dict[str, float | int | None]:
+    """Count/total/avg/max summary of duration observations in seconds."""
+    return {
+        "count": len(values),
+        "total": round(sum(values), SECONDS_DIGITS),
+        "avg": round(sum(values) / len(values), SECONDS_DIGITS) if values else None,
+        "max": round(max(values), SECONDS_DIGITS) if values else None,
+    }
 
 
 def cycle_time_s(run: Run) -> float | None:
@@ -107,6 +122,10 @@ class KpiTotals:
     vetoed_runs: int = 0
     defects_caught: int = 0
     defects_escaped: int = 0
+    rounds: int = 0
+    rounds_by_step: dict[str, int] = field(default_factory=dict)
+    round_durations: list[float] = field(default_factory=list)
+    round_durations_by_step: dict[str, list[float]] = field(default_factory=dict)
 
     def merge(self, other: KpiTotals) -> None:
         """Add another total."""
@@ -120,6 +139,27 @@ class KpiTotals:
         self.vetoed_runs += other.vetoed_runs
         self.defects_caught += other.defects_caught
         self.defects_escaped += other.defects_escaped
+        self.rounds += other.rounds
+        self.round_durations += other.round_durations
+        for step, count in other.rounds_by_step.items():
+            self.rounds_by_step[step] = self.rounds_by_step.get(step, 0) + count
+        for step, durations in other.round_durations_by_step.items():
+            self.round_durations_by_step.setdefault(step, []).extend(durations)
+
+    def add_step_rounds(self, step: Step) -> None:
+        """Accumulate the fix rounds and round durations of one stored step."""
+        rounds, durations = step_rounds(step)
+        if not rounds:
+            return
+        self.rounds += rounds
+        self.rounds_by_step[step.name] = self.rounds_by_step.get(step.name, 0) + rounds
+        self.round_durations += durations
+        self.round_durations_by_step.setdefault(step.name, []).extend(durations)
+
+    def add_run_rounds(self, run: Run) -> None:
+        """Accumulate the fix rounds and round durations of every stored step of one run."""
+        for step in run.steps:
+            self.add_step_rounds(step)
 
     @property
     def judge_veto_rate(self) -> float | None:
@@ -157,12 +197,7 @@ class KpiTotals:
             "runs": self.runs,
             "passed": self.passed,
             "failed": self.failed,
-            "runtime_s": {
-                "count": len(self.runtimes),
-                "total": self.runtime_total_s,
-                "avg": round(sum(self.runtimes) / len(self.runtimes), SECONDS_DIGITS) if self.runtimes else None,
-                "max": round(max(self.runtimes), SECONDS_DIGITS) if self.runtimes else None,
-            },
+            "runtime_s": _duration_stats(self.runtimes),
             "cost": self.cost.as_dict(),
             "cycle_time_s": {
                 "count": len(self.cycle_times),
@@ -176,6 +211,12 @@ class KpiTotals:
             "defects_caught": self.defects_caught,
             "defects_escaped": self.defects_escaped,
             "defect_escape_rate": self.defect_escape_rate,
+            "rounds": self.rounds,
+            "rounds_by_step": dict(sorted(self.rounds_by_step.items())),
+            "round_duration_s": _duration_stats(self.round_durations),
+            "round_duration_s_by_step": {
+                step: _duration_stats(values) for step, values in sorted(self.round_durations_by_step.items())
+            },
         }
 
 
@@ -198,6 +239,7 @@ def loop_kpis(runs: Iterable[Run]) -> KpiTotals:
         if (runtime := runtime_s(run)) is not None:
             out.runtimes.append(runtime)
         out.cost.merge(run_cost(run).totals)
+        out.add_run_rounds(run)
         if any(s.review is not None for s in run.steps):
             out.reviewed_runs += 1
             out.vetoed_runs += is_vetoed(run)
@@ -249,6 +291,7 @@ _PROM_GAUGES: tuple[tuple[str, str, Callable[[KpiTotals], float | None]], ...] =
     ("fabrikant_kpi_runtime_seconds_total", "Summed runtime of finished runs", lambda t: t.runtime_total_s),
     ("fabrikant_kpi_tokens_total", "Tokens used by agent/LLM steps", lambda t: t.cost.total_tokens),
     ("fabrikant_kpi_cost_usd_total", "Known cost of agent/LLM steps in USD", lambda t: round(t.cost.cost_usd, 6)),
+    ("fabrikant_kpi_rounds_total", "Fix rounds used by gates and pr_review steps", lambda t: t.rounds),
 )
 
 
@@ -257,6 +300,31 @@ def _step_result(step_status: StepStatus) -> str:
     if step_status is StepStatus.PASS:
         return "passed"
     return "failed" if step_status in FAILED_STEP_STATUSES else step_status.value
+
+
+def _round_families(loop_totals: dict[tuple[str, str], KpiTotals]) -> list[str]:
+    """Per-step fix-round gauge and round-duration histogram from the accumulated loop totals."""
+    round_hist = metrics.Histogram(
+        "fabrikant_step_round_duration_seconds",
+        "Duration of fix sessions in seconds (gate re-run excluded)",
+        ["project", "loop", "step"],
+    )
+    samples: list[tuple[tuple[str, str, str], int]] = []
+    for (project, loop), totals in sorted(loop_totals.items()):
+        for step, count in sorted(totals.rounds_by_step.items()):
+            samples.append(((project, loop, step), count))
+            for duration in totals.round_durations_by_step.get(step, []):
+                round_hist.observe(duration, project=project, loop=loop, step=step)
+    return [
+        round_hist.render(),
+        metrics.render_samples(
+            "fabrikant_step_rounds_total",
+            "Fix rounds of stored gate and pr_review steps",
+            "gauge",
+            ["project", "loop", "step"],
+            samples,
+        ),
+    ]
 
 
 def _profiling_families(runs: Iterable[Run]) -> list[str]:
@@ -273,8 +341,10 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
       usage carry, not stored separately).
     * ``fabrikant_agent_tokens_total`` (direction=in/out): prompt/completion token sums.
 
-    Tool calls and time-to-first-token are not persisted on the run record; they are
-    exported live from the process (:mod:`fabrikant.metrics`).
+    Fix-round families (``fabrikant_step_rounds_total`` / ``fabrikant_step_round_duration_seconds``)
+    are rendered from the loop KPI totals by :func:`render_prometheus`. Tool calls and
+    time-to-first-token are not persisted on the run record; they are exported live from
+    the process (:mod:`fabrikant.metrics`).
     """
     hist = metrics.Histogram(
         "fabrikant_step_duration_seconds",
@@ -338,6 +408,7 @@ def render_prometheus(runs: Iterable[Run]) -> str:
         samples = [(key, v) for key, t in totals.items() if (v := value(t)) is not None]
         blocks.append(metrics.render_samples(name, help_text, "gauge", ["project", "loop"], samples))
     blocks += _profiling_families(runs)
+    blocks += _round_families(totals)
     return "\n".join(blocks)
 
 
