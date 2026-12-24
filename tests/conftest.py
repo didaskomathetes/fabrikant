@@ -86,14 +86,15 @@ def agent_cli_guard_failure(marker: Path) -> str | None:
 
 
 @pytest.fixture(autouse=True)
-def _guard_real_agent_clis(tmp_path, monkeypatch):
+def _guard_real_agent_clis(tmp_path_factory, monkeypatch):
     """Refuse to start real agent CLIs by default (#88).
 
     The guard directory comes first on PATH, so a test that forgets to mock a backend fails with the program
     name instead of running an installed CLI. The ``agent_runtime`` stand-ins and tests that prepend
     ``STUB_DIR`` still win because they are put in front of it. Docker/Kubernetes runtimes drop the guard
     directory together with the host CLIs via ``path_without(STUB_CLIS)``."""
-    guard_dir = tmp_path / "_agent-cli-guard"
+    # Keep the guard out of the test's own tmp_path: tests assert on its exact contents.
+    guard_dir = tmp_path_factory.mktemp("agent-cli-guard") / "_agent-cli-guard"
     marker = install_agent_cli_guard(guard_dir)
     monkeypatch.setenv("PATH", f"{guard_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     yield
