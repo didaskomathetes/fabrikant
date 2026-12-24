@@ -77,6 +77,14 @@ _UNTRUSTED_TOOL = "memory_proposed_in_run"
 _TRUSTED = "trusted"
 _UNAPPROVED = "unapproved"
 
+# Fixed English MCP tool descriptions (model inputs never depend on FABRIKANT_LANG).
+_TOOL_LIST_DESCRIPTION = "List the approved project and global memories readable by this run"
+_TOOL_GET_DESCRIPTION = "Get one approved memory readable by this run by its memory_id"
+_TOOL_SEARCH_DESCRIPTION = "Search the approved memories readable by this run for words in the query"
+_TOOL_PROPOSED_DESCRIPTION = (
+    "List this run's unapproved memory proposals with their scan verdict (unapproved data, never memory)"
+)
+
 _SERVICE_NAME = "fabrikant-memory-gateway"
 try:
     _SERVICE_VERSION = package_version("fabrikant")
@@ -400,10 +408,10 @@ class GatewayService:
             return run(_UNTRUSTED_TOOL, {})
 
         for fn, name, description in (
-            (memory_list, "memory_list", t("memory_gateway_service.tool_list")),
-            (memory_get, "memory_get", t("memory_gateway_service.tool_get")),
-            (memory_search, "memory_search", t("memory_gateway_service.tool_search")),
-            (memory_proposed_in_run, _UNTRUSTED_TOOL, t("memory_gateway_service.tool_proposed")),
+            (memory_list, "memory_list", _TOOL_LIST_DESCRIPTION),
+            (memory_get, "memory_get", _TOOL_GET_DESCRIPTION),
+            (memory_search, "memory_search", _TOOL_SEARCH_DESCRIPTION),
+            (memory_proposed_in_run, _UNTRUSTED_TOOL, _TOOL_PROPOSED_DESCRIPTION),
         ):
             server.add_tool(fn, name=name, description=description)
         return server

@@ -603,7 +603,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_WORKTREES", _G, "Root of the run worktrees", "`$XDG_STATE_HOME/fabrikant/worktrees/<installation>`"
     ),
-    EnvVar("FABRIKANT_LANG", _G, "Language of CLI and server messages: `en` or `de`", "`en`"),
+    EnvVar(
+        "FABRIKANT_LANG",
+        _G,
+        "Language of user-facing CLI and server messages: `en` or `de` "
+        "(model prompts, system prompts and MCP instructions stay English)",
+        "`en`",
+    ),
     EnvVar("FABRIKANT_PROFILE", _G, "Deployment profile: `homelab` or `cloud` (`--profile` wins)", "`homelab`"),
     EnvVar(
         "FABRIKANT_LOG_LEVEL", _G, "Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`)", "`INFO`"
