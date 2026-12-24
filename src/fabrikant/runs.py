@@ -207,14 +207,19 @@ def claim_item(variables: Mapping | None) -> str:
     return (variables or {}).get(CLAIM_KEY_VAR) or dedupe_key(dict(variables or {}))
 
 
+def _change_priority(scope: str, delta: int) -> None:
+    """Adjust the priority waiters of `scope` (call under `_slots_cond`); removes empty entries."""
+    n = _priority_waiters.get(scope, 0) + delta
+    if n > 0:
+        _priority_waiters[scope] = n
+    else:
+        _priority_waiters.pop(scope, None)
+
+
 def mark_priority_waiter(scope: str, delta: int) -> None:
     """Count priority waiters of a scope (:func:`lock_key`) (+1 when queueing, -1 on abort)."""
     with _slots_cond:
-        n = _priority_waiters.get(scope, 0) + delta
-        if n > 0:
-            _priority_waiters[scope] = n
-        else:
-            _priority_waiters.pop(scope, None)
+        _change_priority(scope, delta)
         _slots_cond.notify_all()
 
 
@@ -335,14 +340,17 @@ def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
             time.sleep(retry.delay(e))
 
 
-def _wait_without_priority(scope: str, seconds: float | None) -> None:
+def _wait_without_priority(scope: str, seconds: float | None, *, counted: bool = True) -> None:
     """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
-    can take long. No notify: no waiter depends on the count, and mutual wake-ups would spin."""
-    _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
+    can take long. If `counted`, the caller is in the priority count and leaves it for the wait.
+    No notify: no waiter depends on the count, and mutual wake-ups would spin."""
+    if counted:
+        _change_priority(scope, -1)
     try:
         _slots_cond.wait(seconds)
     finally:
-        _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
+        if counted:
+            _change_priority(scope, +1)
 
 
 def _take(request: _ClaimRequest) -> bool:
@@ -350,40 +358,56 @@ def _take(request: _ClaimRequest) -> bool:
 
     The store is read outside the lock, so a slow store does not stall other claims and releases.
     A pause is persisted before its claim is released, so a lookup is still valid if no release
-    happened since it started; otherwise it is repeated."""
+    happened since it started; otherwise it is repeated. A blocking claim that waits on or re-checks
+    a known pause stays out of the priority count until the pause is gone (#63)."""
     retry = _StoreRetry(request.key[0], request.blocking)
-    while True:
-        with _slots_cond:
-            if not (request.is_free() and (request.blocking or not request.must_yield())):
-                if not request.blocking:
+    priority_dropped = False
+    try:
+        while True:
+            with _slots_cond:
+                if not (request.is_free() and (request.blocking or not request.must_yield())):
+                    if not request.blocking:
+                        return False
+                    if request.waits_for_loop_slot_only():
+                        # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
+                        _wait_without_priority(request.scope, None, counted=not priority_dropped)
+                    else:
+                        _slots_cond.wait()
+                    continue
+                seen = _release_seq
+            pause_for = 0.0
+            try:
+                held_by_pause = request.paused_conflict()
+            except _STORE_ERRORS as e:
+                held_by_pause, pause_for = True, retry.delay(e)
+            with _slots_cond:
+                if held_by_pause:
+                    if not request.blocking:
+                        return False
+                    if not priority_dropped:
+                        # Stay out of the priority count while waiting on and re-checking a known pause:
+                        # trigger claims in the scope must not be dropped during the store read (#63).
+                        _change_priority(request.scope, -1)
+                        priority_dropped = True
+                    # A decision (approve/reject) does not notify the condition: re-check periodically.
+                    _slots_cond.wait(pause_for or config.PAUSED_GROUP_RECHECK_SECONDS)
+                    continue
+                if priority_dropped:
+                    _change_priority(request.scope, +1)
+                    priority_dropped = False
+                if seen != _release_seq or not request.is_free():
+                    continue
+                if not request.blocking and request.must_yield():
                     return False
-                if request.waits_for_loop_slot_only():
-                    # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
-                    _wait_without_priority(request.scope, None)
-                else:
-                    _slots_cond.wait()
-                continue
-            seen = _release_seq
-        pause_for = 0.0
-        try:
-            held_by_pause = request.paused_conflict()
-        except _STORE_ERRORS as e:
-            held_by_pause, pause_for = True, retry.delay(e)
-        with _slots_cond:
-            if held_by_pause:
-                if not request.blocking:
-                    return False
-                # A decision (approve/reject) does not notify the condition: re-check periodically.
-                _wait_without_priority(request.scope, pause_for or config.PAUSED_GROUP_RECHECK_SECONDS)
-                continue
-            if seen != _release_seq or not request.is_free():
-                continue
-            if not request.blocking and request.must_yield():
-                return False
-            _active_keys.add(request.key)
-            if request.limit is not None:
-                _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
-            return True
+                _active_keys.add(request.key)
+                if request.limit is not None:
+                    _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
+                return True
+    finally:
+        if priority_dropped:
+            # Leave the count balanced for `claim_run`'s final -1 on an error path.
+            with _slots_cond:
+                _change_priority(request.scope, +1)
 
 
 def claim_run(
