@@ -167,7 +167,7 @@ Claude subscription or an API key for selected loops.
 7. **Billing** follows the login used: `api` for an API key, `subscription` for a subscription token.
 
 **Not part of this amendment.** Cloud logins (Bedrock, Vertex) as a connection secret, an authentication mode for other
-backends (#184), short-lived secrets (ADR 0110, proposed), a default connection per loop.
+backends (#184), short-lived secrets (proposed in #932), a default connection per loop.
 
 **Consequences.**
 
