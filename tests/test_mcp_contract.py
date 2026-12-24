@@ -6,6 +6,9 @@ by ``TIMEOUT_S`` so a hang fails fast instead of eating the job timeout.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
 import textwrap
 
@@ -129,3 +132,70 @@ def test_engine_prints_do_not_corrupt_the_stream(env):
 
     res = _run(_params(env, code=NOISY_SERVER), go)
     assert not res.is_error and res.structured_content["count"] == 1
+
+
+SEED_ORPHAN = """
+import time
+from fabrikant import runstore
+STORE = runstore.STORE
+STORE.create("demo", "orphan-1", {"id": "orphan-1", "project": "demo", "loop": "l", "status": "running"})
+STORE.run_lease_claim("demo", "orphan-1", "other-host:1:x", time.time())
+"""
+
+
+def test_stdout_carries_only_jsonrpc_when_startup_recovery_logs(env):
+    """The reaper's "not reaped" log (and every other startup log) must never reach stdout."""
+    subprocess.run(
+        [sys.executable, "-c", SEED_ORPHAN],
+        env={**os.environ, **env},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_S,
+    )
+    messages = (
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "contract-test", "version": "1"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "fabrikant", "mcp"],
+        env={**os.environ, **env},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write("".join(json.dumps(m) + "\n" for m in messages))
+        proc.stdin.flush()
+        lines: list[str] = []
+        seen_ids: set[int] = set()
+        while seen_ids < {1, 2}:
+            line = proc.stdout.readline()
+            assert line, f"server closed stdout after ids {seen_ids}: {lines}"
+            lines.append(line)
+            message = json.loads(line)  # every stdout line must be JSON
+            assert message.get("jsonrpc") == "2.0", line
+            if "id" in message:
+                seen_ids.add(message["id"])
+        rest, stderr = proc.communicate(timeout=TIMEOUT_S)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    lines.extend(rest.splitlines(keepends=True))
+    for line in lines:
+        assert json.loads(line).get("jsonrpc") == "2.0", line
+    assert "not reaped" in stderr
+    assert proc.returncode == 0
