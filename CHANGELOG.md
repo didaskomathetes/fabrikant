@@ -25,6 +25,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
+  applies or recovers them. Without a global token the stale check failed with "could not read Username" and an
+  approval was refused (#1047).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
   existing installs are migrated once via `docs/sonarqube.md` (#530).
