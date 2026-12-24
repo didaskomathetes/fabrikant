@@ -40,7 +40,15 @@ _SECRET = "sk-ant-api03-builder-tracking"
 
 def _agent_connection(name, **fields):
     connections.save_connection(
-        Connection(name, ConnectionKind.AGENT, "claude_code", model="sonnet", secret=_SECRET, **fields)
+        Connection(
+            name,
+            ConnectionKind.AGENT,
+            "claude_code",
+            model="sonnet",
+            secret=_SECRET,
+            auth_mode=fields.pop("auth_mode", "api_key"),
+            **fields,
+        )
     )
 
 

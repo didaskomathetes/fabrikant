@@ -41,15 +41,15 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `shell` | `cmd` | `failure_kind`, `fix_round`, `done_marker`, `artifacts`, `inputs`, `helpers`, `timeout`, `env`, `github_identity`, `allow_agent_token`, `image`, `sandboxed`, `workdir` |
 | `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `detach`, `protected`, `base` |
 | `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
-| `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `github_identity`, `result_branches`, `restart_on_lost_sandbox`, `allow_agent_token`, `image`, `workdir`, `permissions`, `retries`, `memory`, `stale_after` |
+| `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `auth_mode`, `tools`, `available_tools`, `allowed_tools`, `billing`, `github_identity`, `result_branches`, `restart_on_lost_sandbox`, `allow_agent_token`, `image`, `workdir`, `permissions`, `retries`, `memory`, `stale_after` |
 | `report` | — | `text`, `write` |
 | `http` | `url` | `timeout`, `body`, `method`, `headers`, `expect`, `emit` |
 | `llm` | `prompt` | `extra_context`, `timeout`, `model`, `billing`, `system`, `temperature`, `max_tokens`, `provider`, `schema`, `untrusted` |
 | `notify` | — | `message`, `slack`, `webhooks` |
 | `state` | `key` | `action`, `value`, `file` |
 | `verify` | `checks` | — |
-| `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
-| `pr_review` | `model` | `extra_context`, `timeout`, `protected`, `repo`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `allowed_mentions`, `fix_checks_sandboxed`, `escalate_on_fix_failure`, `comment_only`, `fix_commit`, `pr` |
+| `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `auth_mode`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
+| `pr_review` | `model` | `extra_context`, `timeout`, `protected`, `repo`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `auth_mode`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `allowed_mentions`, `fix_checks_sandboxed`, `escalate_on_fix_failure`, `comment_only`, `fix_commit`, `pr` |
 | `pr_merge` | — | `repo`, `method`, `pr`, `update_branch`, `queue`, `breaking_mismatch`, `delete_branch`, `update_branch_checks_timeout` |
 | `issue` | — | `repo`, `title`, `body`, `labels`, `emit`, `action`, `file`, `number`, `remove_labels`, `inherit_labels`, `limit`, `append`, `unless_contains`, `state`, `comment`, `state_reason`, `duplicate_of`, `blocked_by`, `prerequisite`, `only_if`, `skip_if_empty` |
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |

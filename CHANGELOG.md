@@ -8,18 +8,23 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Breaking changes
 
+- `claude_code` connections with a stored secret now need an explicit `auth_mode` (`api_key` or
+  `subscription`): existing connections that already have a secret fail as `environment` until an admin sets
+  the mode or removes the secret. The mode is never derived from the secret's shape.
 - **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
   `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
   hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
 
 ### Added
 
-- `claude_code` agent connections authenticate with their own secret: an Anthropic API key (`sk-ant-api…`)
-  becomes `ANTHROPIC_API_KEY`, a `claude setup-token` OAuth token `CLAUDE_CODE_OAUTH_TOKEN`. For those steps the
-  server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
-  `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the
-  secret. Steps without a connection secret keep the server's auth ([docs/backends.md](docs/backends.md#claude_code)).
-  A `claude_code` connection that already has a secret starts using it with this version.
+- `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
+  `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
+  `CLAUDE_CODE_OAUTH_TOKEN` (the secret must not). The mode is stated on the connection (Settings → Connections)
+  and never guessed from the secret; saving refuses a missing mode or a secret that does not fit. For those steps
+  the server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
+  `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the mode
+  (`api` or `subscription`). Steps without a connection secret keep the server's auth
+  ([docs/backends.md](docs/backends.md#claude_code)).
 - `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
   per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
   Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)

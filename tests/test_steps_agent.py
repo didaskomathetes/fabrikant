@@ -244,6 +244,33 @@ def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
     assert "idle_s" not in res and "output_bytes" not in res
 
 
+def test_agent_claude_code_secret_without_auth_mode_fails_before_any_session(monkeypatch):
+    """A direct claude_code password without auth_mode fails as environment before health or a session."""
+    from fabrikant.backends.claude_code import ClaudeCodeBackend
+
+    called = []
+    monkeypatch.setattr(ClaudeCodeBackend, "health", lambda self: called.append("health") or True)
+    monkeypatch.setattr(ClaudeCodeBackend, "create_task", lambda self, *a, **k: called.append("session") or "sid")
+    secret = "sk-ant-oat01-direct-secret"
+    emits = []
+    res = agent_step._step_agent(
+        {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"},
+        {
+            "name": "claude-direct",
+            "backend": "claude_code",
+            "prompt": "hello",
+            "model": "sonnet",
+            "password": secret,
+            "timeout": 900,
+        },
+        emits.append,
+    )
+    assert called == []
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.ENVIRONMENT.value
+    assert "claude-direct" in res["summary"] and "auth_mode" in res["summary"]
+    assert secret not in res["summary"] and secret not in "\n".join(emits)
+
+
 def test_agent_silent_timeout_respects_staleness_opt_out(monkeypatch):
     """A backend that opts out of staleness in `poll` (`_stale_after() is None`, step
     `stale_after: 0`) is not restarted early, but at the step timeout its byte evidence

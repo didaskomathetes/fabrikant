@@ -45,8 +45,13 @@ CLAUDE_API_KEY_VAR = "ANTHROPIC_API_KEY"
 CLAUDE_OAUTH_TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"  # nosec B105 # a variable name, not a token
 CLAUDE_AUTH_VARS: tuple[str, ...] = (CLAUDE_API_KEY_VAR, CLAUDE_OAUTH_TOKEN_VAR)
 # Anthropic API keys start with this prefix (`sk-ant-api03-…`); `claude setup-token` OAuth tokens do not
-# (`sk-ant-oat01-…`). A claude_code connection secret is routed by it (`claude_auth_env`).
+# (`sk-ant-oat01-…`). The connection states its explicit auth mode; this prefix only checks the secret fits it.
 CLAUDE_API_KEY_PREFIX = "sk-ant-api"
+# Explicit authentication modes (ADR 0052 amendment 2026-12-24) → the one CLI auth variable the secret fills.
+CLAUDE_AUTH_VARS_BY_MODE: dict[str, str] = {
+    "api_key": CLAUDE_API_KEY_VAR,
+    "subscription": CLAUDE_OAUTH_TOKEN_VAR,
+}
 # What else steers Claude Code's model access: every `ANTHROPIC_*` variable (base URL, auth token, model
 # overrides, Bedrock/Vertex endpoints) and the cloud-provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex,
 # Foundry), plus the Bedrock API key. A step authenticating with its connection's own secret drops all of
@@ -70,11 +75,14 @@ def extra_allowlist_names(environ: Mapping[str, str] | None = None) -> frozenset
     return frozenset(n.strip() for n in raw.split(",") if n.strip())
 
 
-def claude_auth_env(secret: str) -> dict[str, str]:
-    """A claude_code connection secret as the CLI's auth variable: an Anthropic API key (``sk-ant-api…``) →
-    ``ANTHROPIC_API_KEY``, anything else (a ``claude setup-token`` subscription OAuth token) →
-    ``CLAUDE_CODE_OAUTH_TOKEN``."""
-    var = CLAUDE_API_KEY_VAR if secret.startswith(CLAUDE_API_KEY_PREFIX) else CLAUDE_OAUTH_TOKEN_VAR
+def claude_auth_env(mode: str, secret: str) -> dict[str, str]:
+    """A claude_code connection secret as the one CLI auth variable its explicit ``mode`` names:
+    ``api_key`` → ``ANTHROPIC_API_KEY``, ``subscription`` → ``CLAUDE_CODE_OAUTH_TOKEN``.
+
+    The secret is never sniffed for its shape here; callers validate the fit to the mode when saving/using it."""
+    var = CLAUDE_AUTH_VARS_BY_MODE.get(mode)
+    if var is None:
+        raise ValueError(f"unknown Claude auth mode: {mode!r}")
     return {var: secret}
 
 

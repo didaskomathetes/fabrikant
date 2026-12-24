@@ -802,6 +802,7 @@ def _save_agent_connection(
     driver: str,
     secret: str = "",
     *,
+    auth_mode: str = "",
     model: str = "sonnet",
     endpoint: str = "",
     username: str = "",
@@ -810,6 +811,8 @@ def _save_agent_connection(
     if driver == "opencode" and not endpoint:
         endpoint = "http://127.0.0.1:4096"
         model = "p/m" if model == "sonnet" else model
+    if driver == "claude_code" and secret and not auth_mode:
+        auth_mode = "api_key" if secret.startswith("sk-ant-api") else "subscription"
     connections.save_connection(
         Connection(
             name=name,
@@ -819,6 +822,7 @@ def _save_agent_connection(
             model=model,
             username=username,
             secret=secret,
+            auth_mode=connections.AuthMode(auth_mode) if auth_mode else None,
             is_default=is_default,
         )
     )
@@ -852,6 +856,7 @@ def test_fix_step_uses_builder_connection_with_connectionless_reviewer():
     fix = pr_review._fix_step(ctx, reviewer)
     assert fix["backend"] == "claude_code"
     assert fix["connection"] == "builder-cc" and fix["password"] == _CC_BUILDER_SECRET
+    assert fix["auth_mode"] == "subscription"
 
 
 def test_fix_step_uses_builder_connection_not_reviewer_connection():

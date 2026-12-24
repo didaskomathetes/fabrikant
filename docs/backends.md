@@ -48,7 +48,7 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
 
   | Backend | `api` when | `subscription` when |
   |---|---|---|
-  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode), or the connection secret is an API key | only `CLAUDE_CODE_OAUTH_TOKEN`, or the connection secret is an OAuth token |
+  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode), or the connection's secret has `auth_mode: api_key` | only `CLAUDE_CODE_OAUTH_TOKEN`, or the connection's secret has `auth_mode: subscription` |
   | `codex` | only `OPENAI_API_KEY` | only `CODEX_AUTH_JSON_B64` (ChatGPT login) |
   | `copilot` | – | always (premium requests) |
   | `opencode` (sandbox CLI) | connection has a secret (pay-as-you-go key) | endpoint is opencode Go (`/inference/go`) or the env declares the opencode account subscription (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) |
@@ -141,8 +141,12 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   steps their own credential instead, so one deployment can run e.g. Bedrock by default and a Claude
   subscription for selected loops (for the fix rounds of `pr_review` see
   [Connection of a fix round](#connection-of-a-fix-round)):
-  - a secret starting with `sk-ant-api` is passed as `ANTHROPIC_API_KEY`, anything else (an OAuth token
-    from `claude setup-token`, `sk-ant-oat…`) as `CLAUDE_CODE_OAUTH_TOKEN`;
+  - the connection states an explicit `auth_mode`; the kind is never derived from the secret's shape:
+    `api_key` sends the secret as `ANTHROPIC_API_KEY` and requires the Anthropic API key prefix
+    `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
+    and refuses a secret with that API key prefix. A `claude_code` connection with a secret but without
+    `auth_mode` is refused when saved, and steps using such an existing connection fail as `environment`
+    before any session starts;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
     lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
     `CLAUDE_CODE_SUBAGENT_MODEL`, the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and
@@ -150,7 +154,7 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     `FABRIKANT_AGENT_ENV_EXTRA`, such as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) are kept and remain
     readable by the agent process, but no longer select the route;
   - set the connection's `model` to an Anthropic API model name or alias (`sonnet`, `opus`), not a
-    Bedrock/Vertex model id; billing is recorded as `api` or `subscription` accordingly;
+    Bedrock/Vertex model id; billing is recorded as `api` for `api_key` or `subscription` for `subscription`;
   - the CLI talks to `api.anthropic.com`, which is on the built-in egress allowlist (Docker and Kubernetes).
 
   The secret travels like every agent credential (ADR 0050): in the process env of the sandbox client,

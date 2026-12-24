@@ -555,14 +555,16 @@ def _spawned_env(monkeypatch, be) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("secret", "var", "other"),
+    ("secret", "mode", "var", "other"),
     [
-        (_API_KEY, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
-        (_OAUTH_TOKEN, "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"),
+        (_API_KEY, "api_key", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
+        (_OAUTH_TOKEN, "subscription", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"),
     ],
 )
-def test_connection_secret_authenticates_and_drops_server_routing(monkeypatch, bedrock_server_env, secret, var, other):
-    be = ClaudeCodeBackend.create({"password": secret}, "", "sonnet", 900)
+def test_connection_secret_authenticates_and_drops_server_routing(
+    monkeypatch, bedrock_server_env, secret, mode, var, other
+):
+    be = ClaudeCodeBackend.create({"password": secret, "auth_mode": mode}, "", "sonnet", 900)
     env = _spawned_env(monkeypatch, be)
     assert env[var] == secret
     assert other not in env
@@ -590,7 +592,7 @@ def test_without_connection_secret_the_server_route_is_unchanged(monkeypatch, be
 
 def test_step_extra_env_still_overlays_a_secret_step(monkeypatch, bedrock_server_env):
     """`drop` only filters the server-wide part: the step's own additions (gh identity) stay."""
-    be = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)
+    be = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "subscription"}, "", "sonnet", 900)
     be.extra_env = {"GH_TOKEN": "step-identity"}
     assert _spawned_env(monkeypatch, be)["GH_TOKEN"] == "step-identity"
 
@@ -602,29 +604,52 @@ def test_blank_secret_means_server_auth(monkeypatch, bedrock_server_env, blank):
     assert be._env() == {"ANTHROPIC_API_KEY": "server-api-key", "CLAUDE_CODE_OAUTH_TOKEN": "server-oauth-token"}
 
 
-@pytest.mark.parametrize(("secret", "expected"), [(_API_KEY, "api"), (_OAUTH_TOKEN, "subscription")])
-def test_billing_follows_the_connection_secret(bedrock_server_env, secret, expected):
-    """The server's API key would make every step `api`; the connection's own credential decides."""
-    assert ClaudeCodeBackend.create({"password": secret}, "", "sonnet", 900).billing().value == expected
+@pytest.mark.parametrize(
+    ("secret", "mode", "expected"),
+    [(_API_KEY, "api_key", "api"), (_OAUTH_TOKEN, "subscription", "subscription")],
+)
+def test_billing_follows_the_connection_mode(bedrock_server_env, secret, mode, expected):
+    """The server's API key would make every step `api`; the connection's explicit mode decides."""
+    assert (
+        ClaudeCodeBackend.create({"password": secret, "auth_mode": mode}, "", "sonnet", 900).billing().value == expected
+    )
+
+
+def test_connection_secret_without_mode_is_refused_before_starting(bedrock_server_env):
+    """A claude_code secret without an explicit auth_mode never falls back to the server-wide login."""
+    from fabrikant.connections import InvalidConnection
+
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)
+    assert "auth_mode" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "api_key"}, "", "sonnet", 900)
+    assert "sk-ant-api" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
 
 
 def test_stored_claude_code_connection_reaches_the_cli_but_not_the_intent(monkeypatch, bedrock_server_env):
     """End to end over the store: `connection: <name>` → step `password` → CLI auth; the display
     resolution (step intent) carries no secret, and the secret is registered for log masking."""
     from fabrikant import connections, secrets
-    from fabrikant.connections import Connection, ConnectionKind
+    from fabrikant.connections import AuthMode, Connection, ConnectionKind
 
     monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
     connections.save_connection(
         Connection(
-            name="claude-sub", kind=ConnectionKind.AGENT, driver="claude_code", model="sonnet", secret=_OAUTH_TOKEN
+            name="claude-sub",
+            kind=ConnectionKind.AGENT,
+            driver="claude_code",
+            model="sonnet",
+            secret=_OAUTH_TOKEN,
+            auth_mode=AuthMode.SUBSCRIPTION,
         )
     )
     step = {"type": "agent", "connection": "claude-sub", "prompt": "p"}
     display = connections.apply_to_step(step, with_secret=False)
     assert "password" not in display and _OAUTH_TOKEN not in repr(display)
+    assert display.get("auth_mode") == "subscription"  # the mode is not a secret
     resolved = connections.apply_to_step(step)
-    assert resolved["backend"] == "claude_code"
+    assert resolved["backend"] == "claude_code" and resolved["auth_mode"] == "subscription"
     be = ClaudeCodeBackend.create(resolved, "", resolved["model"], 900)
     env = _spawned_env(monkeypatch, be)
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == _OAUTH_TOKEN
@@ -661,7 +686,9 @@ def test_parse_401_with_connection_secret_points_to_the_connection(monkeypatch):
         "api_error_status": 401,
         "result": "Failed to authenticate: invalid token",
     }
-    r = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)._parse(_stream(result), "", 0)
+    r = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "subscription"}, "", "sonnet", 900)._parse(
+        _stream(result), "", 0
+    )
     assert r["status"] == "failed" and r["failure_kind"] == "auth" and r["connection_auth"] is True
     assert "connection's secret" in r["text"] and "invalid token" in r["text"]
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in r["text"] and "ANTHROPIC_API_KEY" not in r["text"]

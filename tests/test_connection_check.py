@@ -8,7 +8,7 @@ import pytest
 from helpers import http_error
 
 from fabrikant import connection_check
-from fabrikant.connections import Connection, ConnectionKind
+from fabrikant.connections import AuthMode, Connection, ConnectionKind
 from fabrikant.execution import runtime_for
 from fabrikant.sandbox import SandboxError, sandbox_enabled
 
@@ -220,8 +220,27 @@ def test_agent_cli_inside_the_sandbox_image_passes_unverified(monkeypatch):
     assert res.ok is True and res.verified is False and "opencode" in res.detail
 
 
-def _claude_agent() -> Connection:
-    return Connection("cc", ConnectionKind.AGENT, "claude_code", model="sonnet", secret="sk-ant-connection-secret")
+_CLAUDE_SECRET = "sk-ant-oat01-connection-secret"
+
+
+def _claude_agent(auth_mode: AuthMode | None = AuthMode.SUBSCRIPTION) -> Connection:
+    return Connection(
+        "cc",
+        ConnectionKind.AGENT,
+        "claude_code",
+        model="sonnet",
+        secret=_CLAUDE_SECRET,
+        auth_mode=auth_mode,
+    )
+
+
+def test_oneshot_agent_connection_with_secret_without_mode_reports_missing_auth_mode(monkeypatch):
+    """A legacy claude_code connection with a secret but no auth_mode fails the connection check."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    res = connection_check.check_connection(_claude_agent(auth_mode=None))
+    assert res.ok is False
+    assert "cc" in res.detail and "auth_mode" in res.detail
+    assert _CLAUDE_SECRET not in res.detail
 
 
 def test_oneshot_agent_connection_with_secret_passes_unverified(monkeypatch):
@@ -253,6 +272,20 @@ def test_sandboxed_oneshot_agent_connection_with_secret_reports_both_unverified(
     res = connection_check.check_connection(_claude_agent())
     assert res.ok is True and res.verified is False
     assert "sandbox image" in res.detail and "connection secret was not tested" in res.detail
+
+
+def test_claude_agent_check_passes_the_auth_mode_to_the_backend(monkeypatch):
+    seen = {}
+
+    def create(name, step, endpoint, model, stale):
+        seen.update(step)
+        return _Backend(True, verified=False)
+
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.setattr(connection_check, "create_backend", create)
+    res = connection_check.check_connection(_claude_agent(auth_mode=AuthMode.SUBSCRIPTION))
+    assert res.ok is True and res.verified is False
+    assert seen["auth_mode"] == "subscription" and seen["password"] == _CLAUDE_SECRET
 
 
 @pytest.mark.parametrize(("has_program", "expected"), [(None, False), (True, True), (False, True)])

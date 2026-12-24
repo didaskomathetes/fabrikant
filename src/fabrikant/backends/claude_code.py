@@ -37,6 +37,7 @@ from collections.abc import Callable, Iterator
 
 from ..agentenv import CLAUDE_AUTH_VARS, claude_auth_env, is_claude_routing_var, passthrough
 from ..billing import Billing, from_auth
+from ..connections import AuthMode, validate_claude_auth
 from ..failures import classify_agent_output
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -173,6 +174,8 @@ class ClaudeCodeBackend(OneShotCliBackend):
         tools: str | None = None,
         allowed_tools: str | None = None,
         secret: str | None = None,
+        auth_mode: str | AuthMode | None = None,
+        auth_name: str = "claude_code",
     ):
         # opencode uses `provider/model`; `claude --model` wants only the model.
         super().__init__(endpoint, model.removeprefix("anthropic/"), stale_after)
@@ -181,6 +184,10 @@ class ClaudeCodeBackend(OneShotCliBackend):
         self.allowed_tools = None if allowed_tools is None else allowed_tools.strip()
         # The agent connection's own Claude credential (API key or OAuth token); None = the server's auth.
         self._secret = (secret or "").strip() or None
+        # Explicit authentication mode (ADR 0052 amendment): never derived from the secret's shape.
+        self._auth_mode: AuthMode | None = (
+            validate_claude_auth(self._secret, auth_mode, name=auth_name) if self._secret else None
+        )
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> ClaudeCodeBackend:
@@ -191,6 +198,8 @@ class ClaudeCodeBackend(OneShotCliBackend):
             tools=_opt_csv(step.get("tools")),
             allowed_tools=_opt_csv(step.get("allowed_tools")),
             secret=str(step.get("password") or ""),
+            auth_mode=step.get("auth_mode"),
+            auth_name=str(step.get("connection") or step.get("name") or "claude_code"),
         )
 
     # ------------------------------------------------------------------ Hooks
@@ -198,7 +207,8 @@ class ClaudeCodeBackend(OneShotCliBackend):
         """The Claude Code CLI's auth (ADR 0050): the connection's secret if it has one, otherwise the
         server's own auth variables passed through explicitly."""
         if self._secret:
-            return claude_auth_env(self._secret)
+            assert self._auth_mode is not None  # create/__init__ validate a secret together with its mode
+            return claude_auth_env(self._auth_mode.value, self._secret)
         return passthrough(CLAUDE_AUTH_VARS)
 
     def _env_drop(self) -> Callable[[str], bool] | None:
@@ -207,7 +217,11 @@ class ClaudeCodeBackend(OneShotCliBackend):
         return is_claude_routing_var if self._secret else None
 
     def billing(self) -> Billing:
-        """API key → ``api`` (always wins in ``-p`` mode), subscription OAuth token → ``subscription``."""
+        """The connection's explicit mode decides: ``api_key`` → ``api``, ``subscription`` → ``subscription``.
+        Without a connection secret, the server's own auth variables are detected as before (API key wins in
+        ``-p`` mode)."""
+        if self._secret:
+            return Billing.API if self._auth_mode is AuthMode.API_KEY else Billing.SUBSCRIPTION
         return from_auth(
             self._env(), api=("ANTHROPIC_API_KEY",), subscription=("CLAUDE_CODE_OAUTH_TOKEN",), api_wins=True
         )

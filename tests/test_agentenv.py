@@ -104,15 +104,23 @@ def test_drop_filters_only_the_server_wide_part(secret_env, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("secret", "var"),
+    ("mode", "secret", "var"),
     [
-        ("sk-ant-api03-abc", "ANTHROPIC_API_KEY"),
-        ("sk-ant-oat01-abc", "CLAUDE_CODE_OAUTH_TOKEN"),
-        ("some-other-token", "CLAUDE_CODE_OAUTH_TOKEN"),  # not an API key → subscription token
+        ("api_key", "sk-ant-api03-abc", "ANTHROPIC_API_KEY"),
+        ("subscription", "sk-ant-oat01-abc", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ("subscription", "some-other-token", "CLAUDE_CODE_OAUTH_TOKEN"),
+        # The explicit mode decides, never the secret's prefix (the connection validator checks the fit).
+        ("subscription", "sk-ant-api03-abc", "CLAUDE_CODE_OAUTH_TOKEN"),
     ],
 )
-def test_claude_auth_env_routes_by_key_prefix(secret, var):
-    assert claude_auth_env(secret) == {var: secret}
+def test_claude_auth_env_uses_the_explicit_mode(mode, secret, var):
+    assert claude_auth_env(mode, secret) == {var: secret}
+
+
+@pytest.mark.parametrize("mode", ["", "nope", None])
+def test_claude_auth_env_rejects_an_unknown_mode(mode):
+    with pytest.raises(ValueError):
+        claude_auth_env(mode, "secret")
 
 
 @pytest.mark.parametrize(

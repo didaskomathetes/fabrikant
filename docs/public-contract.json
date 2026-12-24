@@ -539,6 +539,7 @@
   "spec/$defs/step/approval_when/*": {"types": ["array", "boolean", "integer", "string"]},
   "spec/$defs/step/artifacts": {"types": ["array"]},
   "spec/$defs/step/artifacts/[]": {},
+  "spec/$defs/step/auth_mode": {"types": ["string"], "values": ["\"api_key\"", "\"subscription\""]},
   "spec/$defs/step/available_tools": {"types": ["array", "string"]},
   "spec/$defs/step/backend": {"types": ["string"]},
   "spec/$defs/step/base": {"types": ["string"]},
