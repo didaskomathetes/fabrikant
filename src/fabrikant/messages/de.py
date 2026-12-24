@@ -1242,6 +1242,7 @@ MESSAGES: dict[str, str] = {
     "pauseartifacts.workspace_digest_mismatch": "ungültiges Workspace-Bundle: Digest stimmt nicht überein",
     "pauseartifacts.workspace_commit_unknown": "gepushter Commit {pushed} kann nicht abgeglichen werden: der Commit des Laufs ist unbekannt",
     "pauseartifacts.workspace_commit_unreadable": "gepushter Commit kann nicht abgeglichen werden: {error}",
+    "pauseartifacts.workspace_not_restored": "der Workspace des Laufs konnte nicht wiederhergestellt werden: HEAD ist {head}, nicht der Commit des Laufs {run} oder der gepushte Commit {pushed}",
     "pauseartifacts.workspace_tree_mismatch": "gepushter Commit {pushed} (Tree {pushed_tree}) passt nicht zum Commit des Laufs {run} (Tree {run_tree}): Workspace nicht verändert",
     "pauseartifacts.agent_state_digest_mismatch": "Digest des Agent-Zustands stimmt nicht überein",
     "pauseartifacts.branch_reattach_failed": "⚠ lokaler Branch {branch} konnte beim Wiederherstellen nicht erneut ausgecheckt werden; bleibe detached: {error}",

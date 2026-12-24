@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import agent_state, checkpoint, config, gitops, pauseartifacts, pushtarget, retry_chains, runartifacts
 from .approval import ApprovalRequest
-from .decisions.model import DecisionRequest
+from .decisions.model import DecisionRequest, RequestNotFound
 from .decisions.runlink import run_vars
 from .failures import GitError
 from .gitops import run_worktree_path
@@ -230,7 +230,7 @@ def _pushed_workspace_target(rn: _Run) -> tuple[str, str, str] | None:
 
     try:
         req = service.get(approval.decision_request)
-    except Exception:  # noqa: BLE001 - a failed lookup does not fail the restore
+    except RequestNotFound:
         return None
     if req.kind != git_push.KIND or req.status is not DecisionStatus.APPLIED:
         return None
@@ -276,14 +276,9 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
             rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
         if target and not restored:
-            try:
-                pauseartifacts.reconcile_pushed_workspace(
-                    rn.project, rn.run_id, rn.base, pushed_branch, pushed_sha, run_head=run_head
-                )
-            except pauseartifacts.WorkspaceReconcileError:
-                raise
-            except Exception as e:  # noqa: BLE001 - best effort: reconcile problems are logged
-                rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+            pauseartifacts.reconcile_pushed_workspace(
+                rn.project, rn.run_id, rn.base, pushed_branch, pushed_sha, run_head=run_head
+            )
     state = None
     try:
         state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store, expected_digest=agent_digest)

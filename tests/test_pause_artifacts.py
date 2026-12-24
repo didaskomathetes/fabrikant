@@ -1041,7 +1041,7 @@ def test_saved_head_syncs_a_stale_tracking_ref_before_yielding_to_the_remote(tmp
 
 def test_restore_helper_reconciles_pushed_workspace_when_no_bundle_is_restored(tmp_path, monkeypatch):
     """With an approved push and no restored bundle, the existing worktree is reconciled to the pushed commit;
-    a tree mismatch stops the resume while another failure is only logged (#339)."""
+    any reconciliation failure stops the resume (#339)."""
     from fabrikant import engine_checkpoint
 
     monkeypatch.setattr(runartifacts, "configured_store", lambda: DirectoryStore(tmp_path / "artifacts"))
@@ -1065,13 +1065,12 @@ def test_restore_helper_reconciles_pushed_workspace_when_no_bundle_is_restored(t
         agent_sessions=[],
     )
 
-    assert engine._restore_pause_artifacts(rn) is False  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="git unavailable"):
+        engine._restore_pause_artifacts(rn)  # type: ignore[arg-type]
     assert calls == [(("proj", "run-1", tmp_path, "work", "pushed"), {"run_head": "head"})]
-    assert t("engine.pause_artifacts_restore_failed", error="git unavailable") in messages
-    assert t("engine.pause_artifacts_restored", run_id="run-1") in messages
+    assert messages == []
 
     calls.clear()
-    messages.clear()
     monkeypatch.setattr(
         pauseartifacts,
         "reconcile_pushed_workspace",
@@ -1108,6 +1107,53 @@ def test_ensure_pushed_commit_without_a_branch_fetches_origin(tmp_path):
     pauseartifacts._ensure_pushed_commit(dest, published, "")
 
     assert _git_out(dest, "cat-file", "-e", f"{published}^{{commit}}") == ""
+
+
+def test_ensure_pushed_commit_converts_a_fetch_failure_to_a_reconcile_error(tmp_path, monkeypatch):
+    """A failed fetch (network, credential, deleted branch) stops the resume as a reconcile error."""
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+
+    def fail_fetch(*_args, **_kwargs):
+        raise pauseartifacts.GitError("origin unreachable", "fatal: unable to access remote")
+
+    monkeypatch.setattr(pauseartifacts, "_git_fetch", fail_fetch)
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts._ensure_pushed_commit(dest, "a" * 40, "work")
+
+    assert "origin unreachable" in str(caught.value)
+    assert isinstance(caught.value.__cause__, pauseartifacts.GitError)
+
+
+def test_ensure_pushed_commit_missing_after_fetch_is_a_reconcile_error(tmp_path):
+    """A push whose commit cannot be found on origin after fetching stops the resume."""
+    _repo, _published, _recommit = _published_change_repo(tmp_path)
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+    _git_out(dest, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git_out(dest, "fetch", "-q", "origin", "main")
+    missing_sha = "f" * 40
+
+    with pytest.raises(
+        pauseartifacts.WorkspaceReconcileError,
+        match=re.escape(t("pauseartifacts.workspace_commit_unreadable", error="")),
+    ):
+        pauseartifacts._ensure_pushed_commit(dest, missing_sha, "work")
+
+
+def test_reconcile_pushed_workspace_refuses_a_head_that_is_neither_run_nor_pushed(tmp_path):
+    """When the existing worktree is neither the run's commit nor the pushed commit, restore failed: stop naming
+    HEAD, the run's commit and the pushed commit."""
+    _repo, published, recommit = _published_change_repo(tmp_path)
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    head = _git_out(dest, "rev-parse", "HEAD")
+    assert head not in (published, recommit)
+
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts.reconcile_pushed_workspace("proj", "run-1", dest, "work", published, run_head=recommit)
+
+    assert str(caught.value) == t("pauseartifacts.workspace_not_restored", head=head, run=recommit, pushed=published)
+    assert _git_out(dest, "rev-parse", "HEAD") == head
 
 
 def test_reconcile_pushed_workspace_uses_run_head_when_head_is_unreadable(tmp_path, monkeypatch):

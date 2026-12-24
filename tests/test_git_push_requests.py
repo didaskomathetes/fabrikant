@@ -317,8 +317,9 @@ def test_resume_after_an_approved_push_reconciles_a_restored_workspace_and_pushe
         f"name: dp\nroot: {repo}\nrepo: {{branch: main}}\n{RULES}loops:\n  s:\n    steps:\n"
         f"      - {{name: work, type: shell, cmd: 'mkdir -p .github/workflows && echo on-push > {WORKFLOW} && echo hi > app.py'}}\n"
         "      - {name: push, type: git, branch: feat, commit: {message: change}, push: true}\n"
+        '      - {name: check, type: shell, cmd: \'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feat)"\'}\n'
         "      - {name: fix, type: shell, cmd: 'echo fix > fix.txt'}\n"
-        "      - {name: ship, type: git, branch: feat, commit: {message: 'fix: follow-up'}, push: true}\n"
+        "      - {name: ship, type: git, commit: {message: 'fix: follow-up'}, push: true}\n"
     )
     rec = run_loop("dp", "s")
     assert rec["status"] == "needs_approval" and rec["waiting_step"] == "push"
@@ -338,7 +339,7 @@ def test_resume_after_an_approved_push_reconciles_a_restored_workspace_and_pushe
     final = run_loop("dp", "s", resume_id=rec["id"])
 
     assert final["status"] == "pass", final
-    assert [s["status"] for s in final["steps"]] == ["pass", "pass", "pass", "pass"]
+    assert [s["status"] for s in final["steps"]] == ["pass", "pass", "pass", "pass", "pass"]
     new_head = _git(origin, "rev-parse", "feat")
     assert new_head != pushed
     assert _git(repo, "merge-base", "--is-ancestor", pushed, new_head) == ""
@@ -355,7 +356,8 @@ def test_resume_after_an_approved_push_moves_a_detached_paused_worktree(host, pr
         f"      - {{name: work, type: shell, cmd: 'mkdir -p .github/workflows && echo on-push > {WORKFLOW} && echo hi > app.py'}}\n"
         "      - {name: push, type: git, branch: feat, commit: {message: change}, push: true}\n"
         '      - {name: check, type: shell, cmd: \'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feat)"\'}\n'
-        "      - {name: ship, type: git, branch: feat, commit: {message: 'fix: follow-up'}, push: true}\n"
+        "      - {name: fix, type: shell, cmd: 'echo fix > fix.txt'}\n"
+        "      - {name: ship, type: git, commit: {message: 'fix: follow-up'}, push: true}\n"
     )
     rec = run_loop("dp", "s")
     request_id = rec["approval"]["decision_request"]
@@ -369,7 +371,11 @@ def test_resume_after_an_approved_push_moves_a_detached_paused_worktree(host, pr
     final = run_loop("dp", "s", resume_id=rec["id"])
 
     assert final["status"] == "pass", final
-    assert _git(origin, "merge-base", "--is-ancestor", pushed, _git(origin, "rev-parse", "feat")) == ""
+    assert [s["status"] for s in final["steps"]] == ["pass", "pass", "pass", "pass", "pass"]
+    new_head = _git(origin, "rev-parse", "feat")
+    assert new_head != pushed
+    assert _git(origin, "merge-base", "--is-ancestor", pushed, new_head) == ""
+    assert _git(origin, "show", "feat:fix.txt") == "fix"
 
 
 @pytest.mark.usefixtures("runs_dir")

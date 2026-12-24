@@ -342,18 +342,20 @@ def _saved_head(root: Path, branch: str, head: str) -> str:
 
 
 def _ensure_pushed_commit(root: Path, sha: str, branch: str) -> None:
-    """Make sure ``sha`` exists in ``root``'s repository, fetching ``branch`` from origin when it is missing."""
+    """Make sure ``sha`` exists in ``root``'s repository, fetching ``branch`` from origin when it is missing.
+
+    A failed fetch or lookup raises :class:`WorkspaceReconcileError`: the resume cannot continue on a stale base."""
     try:
         git(root, "cat-file", "-e", f"{sha}^{{commit}}")
         return
     except GIT_ERRORS:
         pass
-    with repo_lock(root):
-        if branch:
-            _git_fetch(root, branch)
-        else:
-            _git_fetch(root)
-    git(root, "cat-file", "-e", f"{sha}^{{commit}}")
+    try:
+        with repo_lock(root):
+            _git_fetch(root, branch or None)
+        git(root, "cat-file", "-e", f"{sha}^{{commit}}")
+    except GIT_ERRORS as e:
+        raise WorkspaceReconcileError(t("pauseartifacts.workspace_commit_unreadable", error=e)) from e
 
 
 def _verify_pushed_tree(root: Path, pushed_sha: str, run_commit: str) -> None:
@@ -396,6 +398,10 @@ def reconcile_pushed_workspace(
         head = git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
     except GIT_ERRORS:
         head = ""
+    if run_head and head and head not in (run_head, pushed_sha):
+        raise WorkspaceReconcileError(
+            t("pauseartifacts.workspace_not_restored", head=head, run=run_head, pushed=pushed_sha)
+        )
     _ensure_pushed_commit(root, pushed_sha, branch)
     _verify_pushed_tree(root, pushed_sha, head or run_head)
     with repo_lock(root):

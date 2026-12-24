@@ -341,3 +341,10 @@ def test_pushed_workspace_target_ignores_an_applied_push_without_a_pushed_sha(mo
 
     req.context[git_push.PUSHED_SHA_CONTEXT] = "abc123"
     assert engine_checkpoint._pushed_workspace_target(rn) == ("work", "abc123", "")  # type: ignore[arg-type]
+
+    def unavailable(_request_id):
+        raise RuntimeError("decision store unavailable")
+
+    monkeypatch.setattr(service, "get", unavailable)
+    with pytest.raises(RuntimeError, match="decision store unavailable"):
+        engine_checkpoint._pushed_workspace_target(rn)  # type: ignore[arg-type]
