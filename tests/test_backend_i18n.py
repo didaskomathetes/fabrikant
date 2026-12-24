@@ -36,14 +36,18 @@ def test_all_used_keys_exist_and_no_unused_keys():
 
     src = Path(i18n.__file__).parent
     used = set()
+    constants: list[tuple[str, str]] = []
+    texts = []
     for f in src.rglob("*.py"):
         if "messages" in f.parts:
             continue
         text = f.read_text(encoding="utf-8")
+        texts.append(text)
         used |= set(re.findall(r"\b_?t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
         used |= set(re.findall(r"\bi18n\.t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
-        constants = dict(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
-        for name, key in constants.items():
+        constants.extend(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
+    for text in texts:
+        for name, key in constants:
             if re.search(rf"\b_?t\(\s*{re.escape(name)}\b", text):
                 used.add(key)
     from fabrikant.approval import _TEXT_FIELDS
