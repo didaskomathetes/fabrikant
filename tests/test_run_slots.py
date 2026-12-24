@@ -635,17 +635,6 @@ def _group_spec(monkeypatch, project: str) -> None:
     monkeypatch.setattr(specs, "load_projects", lambda: {project: spec})
 
 
-def _claim_between_rechecks(project: str, loop: str, variables: dict) -> runs.RunClaim:
-    """Non-blocking claim while a queued run waits on an approval. That waiter counts as a priority waiter
-    again for the moment it re-reads the store (every PAUSED_GROUP_RECHECK_SECONDS), so a single attempt can
-    hit that window — more likely with a DB query than a file read. A waiter that held back trigger runs for
-    the whole wait still fails here."""
-    deadline = time.monotonic() + 2
-    while (claim := runs.claim_run(project, loop, variables)) is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    return not_none(claim)
-
-
 def test_queued_run_waits_for_paused_group_mate(limit, monkeypatch):
     """Review point PR #20: a queued (blocking) run waited for the running group-mate, but started as soon
     as the mate released its claim to pause for approval. It must wait until the approval is decided."""
@@ -666,7 +655,7 @@ def test_queued_run_waits_for_paused_group_mate(limit, monkeypatch):
     waiter.join(0.3)
     assert waiter.is_alive() and not got  # the approval gate still holds the PR
     # While it waits on the approval, it must not hold back trigger runs of the project (ADR 0015).
-    trigger = _claim_between_rechecks("pausegrq", "other", {"pr_number": 9})
+    trigger = not_none(runs.claim_run("pausegrq", "other", {"pr_number": 9}))
     trigger.release()
     _paused("pausegrq", "review", {"pr_number": 5}, run_id="r1", status="rejected")  # decided
     waiter.join(5)
@@ -695,6 +684,39 @@ def _waiter(project: str, loop: str, variables: dict, got: list, **kwargs) -> th
     )
     thread.start()
     return thread
+
+
+def test_paused_waiter_does_not_hold_back_trigger_while_rechecking(limit, monkeypatch):
+    """Issue #63: a blocking waiter re-checking a known pause stays out of the priority count, so a trigger
+    claim issued during the re-check (inside `paused_conflict`) is granted instead of dropped."""
+    _group_spec(monkeypatch, "recheck63")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.02)
+    limit["n"] = 5
+    _paused("recheck63", "review", {"pr_number": 5}, run_id="r1")
+    real = runs._ClaimRequest.paused_conflict
+    rechecked = threading.Event()
+    trigger: list[runs.RunClaim | None] = []
+    calls = 0
+
+    def lookup(self):
+        nonlocal calls
+        if self.blocking and self.key[1] == "reply":
+            calls += 1
+            if calls == 2:
+                trigger.append(runs.claim_run("recheck63", "other", {"pr_number": 9}))
+                rechecked.set()
+        return real(self)
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", lookup)
+    got: list = []
+    waiter = _waiter("recheck63", "reply", {"pr_number": 5}, got)
+    assert rechecked.wait(5)
+    assert len(trigger) == 1 and trigger[0] is not None
+    trigger[0].release()
+    _paused("recheck63", "review", {"pr_number": 5}, run_id="r1", status="rejected")
+    waiter.join(5)
+    assert not waiter.is_alive() and got and got[0] is not None
+    got[0].release()
 
 
 def test_two_paused_group_waiters_do_not_wake_each_other(limit, monkeypatch):
