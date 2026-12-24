@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from . import config
 from .i18n import t
 from .observability import Correlation, Event, EventPipeline
-from .runstore import STORE
+from .runstore import sql_store
 
 if TYPE_CHECKING:
     from .runstore_sql import SqlSessionLog
@@ -47,7 +47,7 @@ def db_path() -> Path:
 
 def _sql_log() -> SqlSessionLog:
     """Session log of the SQL run store (resolved at call time; tests swap the DB URL)."""
-    return STORE.backend().session_log
+    return sql_store().session_log
 
 
 def _error_kind(error: BaseException) -> str:

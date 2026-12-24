@@ -14,7 +14,7 @@ from helpers import not_none, put_run
 
 from fabrikant import runsearch
 from fabrikant.runquery import RunQuery
-from fabrikant.runstore import STORE, parse_run
+from fabrikant.runstore import parse_run, sql_store
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -328,7 +328,7 @@ def test_sql_search_under_200ms_with_10k_runs(runs_dir, monkeypatch):
     """Indexed SELECT on the run tables: < 200 ms with 10,000 runs (ADR 0034, #277)."""
     from fabrikant.runstore_sql import encode_record
 
-    store = STORE.backend()
+    store = sql_store()
     with store.write_tx() as conn:  # bulk seed in one transaction
         for rec in _perf_records(PERF_RUNS_SQL):
             store._save(conn, encode_record(rec, "p", rec["id"]), exists=False)

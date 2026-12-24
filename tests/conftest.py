@@ -21,7 +21,7 @@ from sqlite_support import SqliteFromTemplate, build_template
 
 from fabrikant import agentenv, auth, config, connections, engine, procs, runs, sandbox, schedule
 from fabrikant import llm as llm_registry
-from fabrikant.runstore import STORE
+from fabrikant.runstore import sql_store
 from fabrikant.server import FabrikantHandler
 
 # Env prefixes of real external backends (LLM providers, agent servers) that config
@@ -324,7 +324,7 @@ def store_backend(runs_dir):
 @pytest.fixture
 def store(store_backend):
     """Concrete backend behind ``STORE`` for the parametrized store suite."""
-    return STORE.backend()
+    return sql_store()
 
 
 @pytest.fixture

@@ -35,16 +35,14 @@ from fabrikant.runschema import (
     run_leases as run_leases_table,
 )
 from fabrikant.runschema import runs as runs_table
-from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError
+from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError, sql_store
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
 from fabrikant.steprecords import step_rounds
 
 
 @pytest.fixture
 def sql(runs_dir) -> SqlRunStore:
-    store = STORE.backend()
-    assert isinstance(store, SqlRunStore)
-    return store
+    return sql_store()
 
 
 def _rec(**kw):
@@ -65,6 +63,8 @@ def test_sql_backend_uses_default_sqlite_file_in_state_dir(sql):
     assert sql.engine.url.database == str(config.STATE_DIR / config.DB_FILENAME)
     assert (config.STATE_DIR / config.DB_FILENAME).is_file()
     assert STORE.backend() is sql  # created once per URL
+    assert sql_store() is sql
+    assert sql.backend() is sql
 
 
 @sqlite_only
