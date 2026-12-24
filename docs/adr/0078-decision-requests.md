@@ -9,7 +9,8 @@ the new kind `project_change`, for ADR 0090; amended 2026-12-17 by ADR 0099 (#60
 resume wake is deferred to the server's periodic requeue, never run synchronously in the CLI process — a rejected
 `step_run` gate still ends the run at once, in the CLI too, because ending runs no step; amended 2026-12-22:
 notification links use `FABRIKANT_PUBLIC_URL`, not the API's `FABRIKANT_URL`; amended 2026-12-23 (PR #1000):
-starting a CI run is a second effect capability, `CiRunner`; it runs in the approved step)
+starting a CI run is a second effect capability, `CiRunner`; it runs in the approved step; amended 2026-12-25: a person
+can delegate decisions and direct spec changes to an API token with explicit scopes)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -165,7 +166,8 @@ flowchart LR
      the effect (or a squash) creates a merge commit whose parents are the push base and the merged commits, so
      the remote branch never presents the base branch's changes as the run's own.
 
-5. **Only humans decide, and only by a deterministic action.** Responding needs a human principal with the
+5. **Only humans decide, and only by a deterministic action** (exception since 2026-12-25: a decision delegated to a
+   scoped API token, see "Amendment 2026-12-25"). Responding needs a human principal with the
    `operator` role (ADR 0030), through a UI control with a CSRF token or a CLI command. Agent actors — runs, MCP
    sessions, the chat copilot — can create and withdraw requests, never respond. A decision is never derived from
    an LLM-interpreted message: the chat shows a link to the request instead of accepting "approve" as text.
@@ -877,6 +879,47 @@ an admin.
 - **A rule against secret literals in specs** would contradict ADR 0066's masking; it needs its own decision
   (warning first). Decision 3 does not decide it: a `spec_change` refuses only secret values it introduces, and
   a spec that already contains one can still be changed, including to remove it.
+
+## Amendment 2026-12-25: delegated decisions through token scopes
+
+An operator may want an agent to decide some requests, or to change specs, without a person in between. A command-line
+flag is the wrong switch for that: whoever starts the process sets it, and that can be the agent itself. The delegation
+becomes a property of a credential that a person creates.
+
+1. **API tokens (ADR 0064, hosted profile) get scopes.** What a call may do is the intersection of the token's scopes and
+   its user's current role (ADR 0030), checked on every call.
+
+   | Scope | Allows |
+   |---|---|
+   | `read` | the read tools |
+   | `run` | start runs |
+   | `request` | create decision requests and withdraw its own |
+   | `spec:write` | change a spec directly, without a request |
+   | `decide:<kind>` | approve and reject requests of this one kind |
+
+   Scopes are an explicit list; there is no wildcard. Existing tokens keep what they can do today: `read`, `run`, `request`.
+2. **Only a person grants `spec:write` and `decide:<kind>`**: in a login session, or as local admin with `fabrikant token
+   create`. A token cannot create tokens or change scopes. A token with one of these scopes must have an expiry date.
+3. **No self-approval through a token.** It cannot decide a request that was created by any token of the same user.
+   Otherwise two tokens, or one agent with both rights, would be a review without a second look.
+4. **The decision shows who made it.** The record holds the token's id and name next to its user, and the inbox and the
+   request page say "decided by token". A rejection needs a note, as for a person.
+5. **`spec:write` uses the checks of the UI editor**: validation, `base_hash`, secret refusal, audit.
+6. **`git_push` cannot be delegated.** Its requests exist because a push touches protected paths.
+7. **`FABRIKANT_TOKEN` gets none of this.** It is shared and names no person: it never decides, and it does not change
+   specs directly either. Decision 7 already says so (`direct` only for a person); `PUT /api/projects/<name>/spec` accepts
+   it today, which is a bug.
+8. **The local profile (`fabrikant mcp`) never decides and never writes a spec.** It has no credential that could carry a
+   scope. Its flag `--allow-spec-write` only allows *asking* for a spec change, which the hosted profile offers to every
+   operator; the flag is retired like `--allow-approvals`, and asking needs no switch.
+
+**Consequences.**
+
+- (+) Delegation is deliberate, limited to a kind, expires, can be revoked at once and is visible in the audit trail.
+- (−) An agent that decides reads text other agents wrote. A request can try to talk it into approving; the scope limits the
+  damage, it does not prevent it.
+- (−) Scopes are a boundary only where the agent cannot act as the person. On a host where it has a shell it can run
+  `fabrikant requests approve` itself or read the token (decision 5, "The local operator is a convention", #341).
 
 ## Consequences
 

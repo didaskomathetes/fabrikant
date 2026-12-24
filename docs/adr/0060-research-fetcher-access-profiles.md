@@ -6,6 +6,7 @@
 Amendment 2026-12-17 (ADR 0095, proposed, pending the maintainer's decision): a loop's `access` may be a mapping `profile: granted | forbidden`, and fabrikant ships built-in profiles that are granted by default — the first is `memory-read`; see §4a.
 Amendment 2026-11-22: in-process detector for stage C, scan verdict never grants capability, redirect
 re-approval; references fixed 2026-12-02.
+Amendment 2026-12-25: the fetcher runs in the tool gateway of ADR 0095, and parses pages in a process of its own; not built yet (#724).
 **Amends:** ADR 0037 (relay tasks), ADR 0051 (egress proxy), ADR 0054 (per-run sandbox),
 ADR 0059 (`needs human` escalation).
 **Uses:** ADR 0030 (roles), ADR 0050 (agent env allowlist), ADR 0052 (named connections).
@@ -104,6 +105,11 @@ The agent never connects to the open web itself. It **requests** searches and fe
 - Allowed content types: `text/html`, `text/plain`, `text/markdown`, `application/pdf`.
 - The fetcher runs as its own hardened container in the egress network (like the proxy, ADR 0051):
   HTML and PDF parsers are an attack surface themselves and do not belong in the fabrikant process.
+  *(Amendment 2026-12-25: this container is the tool gateway of ADR 0095, decision 9, with fetch and memory as its first
+  tool providers; there is no second one. The gateway holds the memory credential, so it does not parse
+  pages itself: a separate process does, without credentials, without network access and with limits on time and memory.
+  It gets the bytes and returns text. **Not built yet** (#724): until then `fabrikant fetch` fetches and parses in the
+  process that calls it. It is a command for a person at the terminal; no loop or relay may use it before the gateway runs.)*
 
 **Residual channel:** a search query can carry data to the search provider. The destination is a fixed,
 known provider, not a server of the attacker. We accept that and log all
