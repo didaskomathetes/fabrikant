@@ -16,7 +16,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..steprecords import ExtraRecord
+from ..context import TRUNCATED_MARKER
+from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -37,6 +38,8 @@ _FIX_TEMPLATE = (
     "Findings:\n{findings}\n\n"
     "PR diff (context):\n---\n{diff}\n---\n"
 )
+# Fixed English fallback inside the fix prompt (model prompts never depend on FABRIKANT_LANG).
+NO_FINDINGS_FOR_PROMPT = "- (no findings)"
 PENDING_FIX_CTX = "pr_review_pending_fix"
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
@@ -54,21 +57,15 @@ def _extras(ctx: dict) -> list[ExtraRecord]:
     return ctx.setdefault(_EXTRAS_CTX, [])
 
 
-def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
-    """Next numbered record name for ``kind`` (continues stored records after a resume)."""
+def _next_extra_name(ctx: dict, step_name: str, kind: RecordKind) -> str:
+    """Next numbered English record name for ``kind`` (counts stored and current records of that kind)."""
     existing = ctx.get("_step_existing_extras") or []
-    names = [str(e.get("name") or "") if isinstance(e, dict) else str(getattr(e, "name", "")) for e in existing]
-    names += [str(e.name) for e in _extras(ctx)]
-
-    def record_name(n: int) -> str:
-        if kind == "fix":
-            return _pr().t("steps.pr_review.fix_record_name", step_name=step_name, n=n)
-        return _pr().t("steps.pr_review.check_record_name", step_name=step_name, n=n)
-
-    n = 1
-    while record_name(n) in names:
-        n += 1
-    return record_name(n)
+    stored_kinds = [
+        parse_record_kind(e.get("kind")) if isinstance(e, dict) else getattr(e, "kind", None) for e in existing
+    ]
+    kinds = stored_kinds + [e.kind for e in _extras(ctx)]
+    n = 1 + sum(record_kind == kind for record_kind in kinds)
+    return extra_record_name(step_name, kind, n)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -122,7 +119,11 @@ def _fix_record_output(output: str, changed: list[str], outcome: str) -> str:
 def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float, output: str, summary: str) -> None:
     """Replace a fix-session record once its commit/push outcome is known."""
     extras[idx] = ExtraRecord.from_result(
-        extras[idx].name, extras[idx].type, {**res, "output": output, "summary": summary}, duration
+        extras[idx].name,
+        extras[idx].type,
+        {**res, "output": output, "summary": summary},
+        duration,
+        kind=extras[idx].kind,
     )
 
 
@@ -174,10 +175,11 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
             )
         _extras(ctx).append(
             ExtraRecord.from_result(
-                _next_extra_name(ctx, step_name, "check"),
+                _next_extra_name(ctx, step_name, RecordKind.CHECK),
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
+                kind=RecordKind.CHECK,
             )
         )
         if not ok:
@@ -278,7 +280,7 @@ def _fix_round_no_changes(
     findings_line = _pr()._cap(_pr()._summarize_findings(findings), 800)
     what = _pr()._cap(
         _pr().t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
-        step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
+        step_run.TEXT_MAX_CHARS - len(TRUNCATED_MARKER),
     )
     return {
         "ok": True,
@@ -347,7 +349,7 @@ def _fix_round(
     pushed without an extra engine commit, while uncommitted changes are committed by the engine.
     When ``extra_name`` is given, the session is recorded as a visible extra record (agent output,
     changed files captured before and after the session, usage, duration and commit/push outcome)."""
-    flist = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
+    flist = _pr()._format_findings(findings) or NO_FINDINGS_FOR_PROMPT
     prompt = (
         _pr()._FIX_TEMPLATE.replace("{findings}", flist).replace("{diff}", _pr()._cap(diff))
         + _pr()._requirements(ctx)
@@ -374,6 +376,7 @@ def _fix_round(
                 "summary": str(res.get("summary") or ""),
             },
             agent_duration,
+            kind=RecordKind.FIX,
         )
         extras.append(record)
         idx = len(extras) - 1
@@ -519,7 +522,7 @@ def _resume_pending_fix(
         ctx,
         step,
         emit,
-        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+        extra_name=_pr()._next_extra_name(ctx, step_name, RecordKind.FIX),
         provider=dev_provider,
         repo=repo,
         pr_number=pr_number,

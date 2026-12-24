@@ -128,13 +128,15 @@ function memoryListPageHtml(r) {
 }
 
 // One version's content: kind, title, body, scope bindings, tags and valid_until — all of it data, escaped.
-function memoryContentHtml(v) {
+// A project memory without scope bindings covers the whole project; a global memory (no project) covers every project.
+function memoryContentHtml(v, project) {
   const scopes = (v.scopes || []).map((s) => `<code>${esc(s.value ? `${s.type}: ${s.value}` : s.type)}</code>`).join(" ");
   const tags = (v.tags || []).map((tag) => badge(tag, "memtag")).join(" ");
+  const fallback = project ? t("memory.wholeProject") : t("memory.everyProject");
   return `<div class="memcontent">
       <div class="memhead">${badge(memoryKindLabel(v.kind), `memkind ${esc(v.kind)}`)} <span class="memtitle">${esc(v.title)}</span></div>
       <pre class="membody">${esc(v.body)}</pre>
-      ${apprRow(t("memory.scopes"), scopes || `<span class="inboxdim">${esc(t("memory.wholeProject"))}</span>`)}
+      ${apprRow(t("memory.scopes"), scopes || `<span class="inboxdim">${esc(fallback)}</span>`)}
       ${tags ? apprRow(t("memory.tags"), tags) : ""}
       ${v.valid_until ? apprRow(t("memory.validUntil"), esc(v.valid_until)) : ""}
     </div>`;
@@ -149,7 +151,7 @@ function memoryDetailPageHtml() {
   const reqLink = (id) => (id ? `<a href="${esc(inboxHash({ id }))}">${esc(id)}</a>` : "—");
   const history = d.history.map((v) => `<details class="memversion" data-version="${esc(v.version)}"${v.version === m.version ? " open" : ""}>
       <summary>v${esc(v.version)} ${badge(t(`memory.status.${v.status}`), `mem${v.status}`)} · ${esc(fmtDateTime(v.created_at))} · ${esc(t("memory.approvedByShort", { by: v.approved_by }))}</summary>
-      ${memoryContentHtml(v)}
+      ${memoryContentHtml(v, m.project)}
       ${apprRow(t("memory.createdBy"), esc(v.created_by))}
       ${apprRow(t("memory.request"), reqLink(v.request_id))}
       ${v.source_run_id ? apprRow(t("memory.sourceRun"), `<code>${esc(v.source_run_id)}</code>`) : ""}

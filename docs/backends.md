@@ -172,7 +172,7 @@ Pitfalls:
 
 ## codex (OpenAI Codex CLI)
 
-One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
+One-shot: `send_prompt` starts `codex exec --json -c approval_policy="never" --sandbox … [--model …]` in the workdir (the approval policy is fixed to `never` so unattended runs never wait for or reject an approval request), prompt via stdin (no
 argument limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (the last agent message of the
 JSONL events as text), otherwise `failed` with the error event's message, else the `ERROR:` lines of stderr as the
 failure text (deduplicated; codex prints banners, warnings and the prompt before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
@@ -305,7 +305,10 @@ Can be enabled individually; see the ADRs.
   (or cannot start: image/config) fails the step (class `environment`) independently of the step timeout; an
   unreachable Kubernetes API, a vanished/evicted execution pod or a lost exec session fails it as `transient`
   (runtime unavailable) and the summary names the pod's termination reason and kubelet message (e.g. `Evicted` and
-  the EmptyDir limit) when the pod status is readable. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
+  the EmptyDir limit) when the pod status is readable. The diagnostics captured before the pod is deleted also name a
+  positive cgroup v2 `memory.events` `oom_kill` count (`the kernel killed N processes in this container for memory`),
+  covering an OOM kill of only the agent CLI while the hold-loop container keeps running; this read is best effort and
+  bounded like the status read. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
   pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
   namespace) are removed at server start; a pod that no client claims ends by itself. At server start the
   runtime logs the API endpoint and namespace before its first API call, checks pod-list access with short

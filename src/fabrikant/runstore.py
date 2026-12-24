@@ -50,7 +50,7 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 from . import config
 from .failures import Failure, parse_kind
@@ -77,7 +77,10 @@ from .runmodel import (
     VerifyCheck,
 )
 from .runquery import RunQuery
-from .steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary
+from .steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary, parse_record_kind
+
+if TYPE_CHECKING:
+    from .runstore_sql import SqlRunStore
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -284,6 +287,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         retry_after=_text(d.get("retry_after")),
         verdict=_text(d.get("verdict")),
         extra_records=extras,
+        kind=parse_record_kind(d.get("kind")),
     )
 
 
@@ -466,6 +470,10 @@ class BaseRunStore(ABC):
     typed model (:class:`~fabrikant.runmodel.Run`)."""
 
     # ------------------------------------------------------------ Backend primitives
+    def backend(self) -> BaseRunStore:
+        """The concrete backend behind this store; a single-backend store is its own backend."""
+        return self
+
     @abstractmethod
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
         """Apply ``mutate`` exclusively to the stored state and store the result
@@ -896,4 +904,13 @@ class _LazySqlStore:
 
 
 # Shared store instance: runs are only read and written via the store (ADR 0034).
-STORE: Any = _LazySqlStore()
+STORE: BaseRunStore = cast(BaseRunStore, _LazySqlStore())
+
+
+def sql_store(store: BaseRunStore | None = None) -> SqlRunStore:
+    """Typed SQL backend behind ``store`` (default :data:`STORE`) for SQL-only members.
+
+    The shared store is typed as the backend-neutral :class:`BaseRunStore`; the SQL session log,
+    artifact chunks and run-log chunks reach :class:`~fabrikant.runstore_sql.SqlRunStore` members
+    through this accessor. The lazy store resolves ``config.db_url()`` at call time."""
+    return cast("SqlRunStore", (STORE if store is None else store).backend())

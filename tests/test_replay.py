@@ -201,13 +201,14 @@ def test_diff_runs_spec_hash_mismatch():
     assert "MISMATCH" in out
 
 
-def test_diff_runs_step_summary_differs():
+def test_diff_runs_step_summary_differs_but_same_status_and_verdict_is_same():
     o, r = _orig_replay_pair(
         replay_overrides={"steps": [{"name": "a", "type": "shell", "status": "pass", "summary": "y", "verdict": ""}]}
     )
     out = replay.diff_runs(o, r)
-    assert "step 0 a [shell]: pass != pass" in out
+    assert "step 0 a [shell]: pass == pass" in out
     assert "summary: 'x' != 'y'" in out
+    assert "!=" not in out.split("summary:", 1)[0]
 
 
 def test_diff_runs_step_count_differs():

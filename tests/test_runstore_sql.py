@@ -17,7 +17,7 @@ from pg_support import sqlite_only
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 
-from fabrikant import config, observability, runs, sessionlog
+from fabrikant import config, kpis, observability, runs, sessionlog
 from fabrikant.runschema import (
     approval_permissions,
     approvals,
@@ -35,15 +35,14 @@ from fabrikant.runschema import (
     run_leases as run_leases_table,
 )
 from fabrikant.runschema import runs as runs_table
-from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError
+from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError, sql_store
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
+from fabrikant.steprecords import step_rounds
 
 
 @pytest.fixture
 def sql(runs_dir) -> SqlRunStore:
-    store = STORE.backend()
-    assert isinstance(store, SqlRunStore)
-    return store
+    return sql_store()
 
 
 def _rec(**kw):
@@ -64,6 +63,8 @@ def test_sql_backend_uses_default_sqlite_file_in_state_dir(sql):
     assert sql.engine.url.database == str(config.STATE_DIR / config.DB_FILENAME)
     assert (config.STATE_DIR / config.DB_FILENAME).is_file()
     assert STORE.backend() is sql  # created once per URL
+    assert sql_store() is sql
+    assert sql.backend() is sql
 
 
 @sqlite_only
@@ -87,7 +88,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0027"
+    assert version == "0028"
 
 
 @sqlite_only
@@ -556,6 +557,68 @@ def test_no_module_outside_the_store_reads_run_json():
     assert offenders == []
 
 
+def test_migration_0028_backfills_extra_record_kinds_for_round_counts(tmp_path):
+    """0027 → 0028 backfills only English-named rows; the store counts rounds by kind for gate/pr_review."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'kind.db'}")
+    migrate(engine, "0027")
+    with engine.begin() as conn:
+        _seed_run(conn, "r1")
+        for idx, name, step_type in ((0, "gate", "shell"), (1, "review", "pr_review"), (2, "other", "shell")):
+            conn.execute(
+                text("INSERT INTO steps (run_id, idx, name, type, status) VALUES ('r1', :idx, :name, :type, 'pass')"),
+                {"idx": idx, "name": name, "type": step_type},
+            )
+        extras = [
+            (0, 0, "gate · fix 1", "agent", 1.5),
+            (0, 1, "gate · retry 1", "shell", 0.5),
+            (0, 2, "gate · Fix 1", "agent", 9.0),  # legacy German name: not backfilled
+            (0, 3, "gate · fix 1 · retry 1", "shell", 0.25),  # last suffix decides
+            (1, 0, "review · fix 1", "agent", 2.0),
+            (1, 1, "review · round 2", "agent", 1.0),
+            (1, 2, "review · check 1", "shell", 0.25),
+            (2, 0, "custom repair", "agent", 3.0),  # unmatched name: stays NULL
+        ]
+        for step_idx, seq, name, record_type, duration in extras:
+            conn.execute(
+                text(
+                    "INSERT INTO step_records (run_id, step_idx, seq, name, type, status, duration_s)"
+                    " VALUES ('r1', :step_idx, :seq, :name, :type, 'pass', :duration)"
+                ),
+                {
+                    "step_idx": step_idx,
+                    "seq": seq,
+                    "name": name,
+                    "type": record_type,
+                    "duration": duration,
+                },
+            )
+    migrate(engine)
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT step_idx, seq, name, kind FROM step_records ORDER BY step_idx, seq")).all()
+    assert [tuple(row) for row in rows] == [
+        (0, 0, "gate · fix 1", "fix"),
+        (0, 1, "gate · retry 1", "retry"),
+        (0, 2, "gate · Fix 1", None),
+        (0, 3, "gate · fix 1 · retry 1", "retry"),
+        (1, 0, "review · fix 1", "fix"),
+        (1, 1, "review · round 2", "review_round"),
+        (1, 2, "review · check 1", "check"),
+        (2, 0, "custom repair", None),
+    ]
+    store = SqlRunStore(engine)
+    record = store.get_record("r1")
+    assert record is not None
+    assert [e["name"] for s in record["steps"] for e in s["extra_records"]] == [name for _, _, name, _, _ in extras]
+    run = store.get("r1")
+    assert run is not None
+    gate, review, other = (step_rounds(step) for step in run.steps)
+    assert gate == (1, [1.5])
+    assert review == (1, [2.0])
+    assert other == (0, [])
+    assert kpis.loop_kpis([run]).rounds == 2
+    engine.dispose()
+
+
 def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     step = {"name": "audit-publish", "type": "shell", "status": "pass", "verdict": "fail"}
     sql.create("p", "v", _rec(id="v", status="pass", steps=[step]))
@@ -586,6 +649,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
             "duration_s": 1.5,
             "summary": "s",
             "output": "o",
+            "kind": "fix",
             "usage": {"model": "m", "total_tokens": 7},
         },
         {
@@ -596,6 +660,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
             "summary": "",
             "output": "x",
             "failure_kind": "outcome",
+            "kind": "retry",
         },
     ]
     step = {"name": "test", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": extras}

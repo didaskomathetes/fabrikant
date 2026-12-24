@@ -133,6 +133,13 @@ RESULT_BRANCHES_KEY = sandbox.RESULT_BRANCHES_KEY
 
 # Prompt note for agent backends that cannot set per-step env (the shared `opencode serve`
 # process): the agent gets the run id to pass to fabrikant helpers explicitly (#623).
+# Fixed English warning appended to a restarted session prompt (model prompts never depend on FABRIKANT_LANG).
+EARLIER_SESSION_INTERRUPTED = (
+    "\n\n---\nAn earlier session of this agent step was interrupted. It may already have pushed commits or posted "
+    "comments, reviews or replies on GitHub. Before repeating any GitHub action, check the remote branches and "
+    "existing comments and replies so you do not duplicate them."
+)
+
 _RUN_ID_PROMPT_NOTE = (
     "\n\n---\n"
     "Fabrikant run id: {run_id}. This backend cannot set per-step environment variables, so "
@@ -677,7 +684,7 @@ def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
     )
     prompt = run.prompt
     if number > 0 and run.identity_role and run.prior_session_started:
-        prompt += _t("steps.agent.earlier_session_interrupted")
+        prompt += EARLIER_SESSION_INTERRUPTED
     run.be.send_prompt(sid, prompt, run.workdir)
     if number == 0:
         _emit_agent_prompt(run.emit, run.prompt)

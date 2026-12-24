@@ -7,6 +7,7 @@ remaining validation error paths, so every branch of _validate_spec is covered.
 import logging
 
 import pytest
+from helpers import escalation_warnings
 
 from fabrikant import config, specs
 from fabrikant.backends import known_backends
@@ -311,15 +312,160 @@ def test_validate_escalate_on_fix_failure(tmp_path):
             specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
 
 
-def test_escalate_on_fix_failure_warns_without_escalation_step(tmp_path):
-    spec = _step(
-        _valid_spec(str(tmp_path)),
-        {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": True},
+def _escalation_loop(*, step=None, **trigger):
+    return {
+        "triggers": [{"type": "on_pr", "repo": "o/r", "labels": ["bug", config.HUMAN_LABEL], **trigger}],
+        "steps": [{"type": "escalation", "repo": "o/r", **(step or {})}],
+    }
+
+
+def _fix_escalation_spec(tmp_path, *escalation_loops, steps=None, triggers=None, escalate=True):
+    """A project whose loop ``l1`` opens (or, with ``triggers``, reviews) pull requests with failing fix rounds."""
+    spec = _valid_spec(str(tmp_path))
+    review = {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": escalate}
+    opens = [] if triggers else [{"type": "pr", "repo": "o/r", "labels": ["bug"]}]
+    spec["loops"]["l1"]["steps"] = [*(opens if steps is None else steps), review]
+    if triggers:
+        spec["loops"]["l1"]["triggers"] = triggers
+    for i, loop in enumerate(escalation_loops):
+        spec["loops"][f"esc{i}"] = loop
+    return spec
+
+
+HUMAN = config.HUMAN_LABEL
+
+
+@pytest.mark.parametrize(
+    "loops",
+    [
+        [],
+        [_escalation_loop(labels=["other", HUMAN])],
+        [_escalation_loop(labels=["bug", "other", HUMAN])],  # wants a label the PR does not have
+        [_escalation_loop(labels=["bug"])],  # already ran for this head when the PR was opened
+        [_escalation_loop(labels=[])],
+        [_escalation_loop(exclude_labels=["bug"])],
+        [_escalation_loop(states=["closed"])],
+        [_escalation_loop(repo="o/other", step={"repo": "o/other"})],
+        [_escalation_loop(step={"repo": "o/other"})],
+        [_escalation_loop(labels=["other", HUMAN]), _escalation_loop(step={"label": "ask me"})],
+        [
+            _escalation_loop(labels=["other", HUMAN]),
+            _escalation_loop(labels=["bug", "ask me"], step={"label": "ask me"}),
+        ],
+    ],
+)
+def test_escalate_on_fix_failure_warns_when_no_escalation_loop_starts(tmp_path, loops):
+    (warning,) = escalation_warnings(_fix_escalation_spec(tmp_path, *loops))
+    assert "loop l1 step 1" in warning and "'bug', 'needs human'" in warning and "o/r" in warning
+
+
+@pytest.mark.parametrize(
+    "loop",
+    [
+        _escalation_loop(),
+        _escalation_loop(labels=[HUMAN]),  # accepts the escalated PRs of every loop
+        _escalation_loop(repo="O/R"),
+        _escalation_loop(states=["open", "closed"], exclude_labels=["wip"]),
+    ],
+)
+def test_escalate_on_fix_failure_accepts_a_loop_that_starts(tmp_path, loop):
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, loop)) == []
+
+
+def test_escalate_on_fix_failure_off_does_not_warn(tmp_path):
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, escalate=False)) == []
+
+
+@pytest.mark.parametrize("labels", [["bug", "p1"], "bug,p1"])
+def test_escalate_on_fix_failure_with_two_pr_labels(tmp_path, labels):
+    steps = [{"type": "pr", "repo": "o/r", "labels": labels}]
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, _escalation_loop(), steps=steps)) == []
+    (warning,) = escalation_warnings(_fix_escalation_spec(tmp_path, steps=steps))
+    assert "'bug', 'needs human', 'p1'" in warning
+
+
+def test_escalate_on_fix_failure_checks_every_on_pr_trigger_of_a_review_loop(tmp_path):
+    triggers = [{"type": "on_pr", "repo": "o/r", "labels": [label]} for label in ("bug", "docs")]
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, _escalation_loop(), triggers=triggers[:1])) == []
+    (warning,) = escalation_warnings(_fix_escalation_spec(tmp_path, _escalation_loop(), triggers=triggers))
+    assert "'docs', 'needs human'" in warning
+
+
+def test_escalate_on_fix_failure_counts_labels_an_issue_step_adds(tmp_path):
+    steps = [{"type": "issue", "action": "label", "repo": "o/r", "number": "{pr_number}", "labels": ["bug"]}]
+    spec = _fix_escalation_spec(tmp_path, _escalation_loop(), steps=steps)
+    assert escalation_warnings(spec) == []
+
+
+@pytest.mark.parametrize("review_type", ["review", "pr_review"])
+def test_same_builder_and_review_model_warns(tmp_path, review_type):
+    spec = _step(_valid_spec(str(tmp_path)), {"type": "agent", "prompt": "x", "model": " m1 "})
+    spec["loops"]["l1"]["steps"].append(
+        {"type": review_type, "repo": "o/r", "model": "m1", "prompt": "x"}
+        if review_type == "pr_review"
+        else {"type": review_type, "model": "m1"}
     )
-    warnings = [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
-    assert len(warnings) == 1 and "escalation" in warnings[0]
-    spec["loops"]["l1"]["steps"].append({"type": "escalation", "repo": "o/r"})
-    assert not [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+    specs._validate_spec(spec)  # warning only: the spec still loads
+    (warning,) = specs._review_model_warnings(spec)
+    assert "loop l1 step 1" in warning and "m1" in warning
+
+
+def test_different_or_unknown_review_model_does_not_warn(tmp_path):
+    spec = _valid_spec(str(tmp_path))
+    spec["loops"]["l1"]["steps"] = [
+        {"type": "agent", "prompt": "x", "model": "m1"},
+        {"type": "review", "model": "m2"},
+        {"type": "pr_review", "repo": "o/r", "model": "m2"},
+        {"type": "agent", "prompt": "x"},
+        {"type": "review", "model": "m1"},
+        {"type": "review", "model": "m2"},
+        {"type": "review"},
+    ]
+    assert specs._review_model_warnings(spec) == []
+
+
+def test_review_without_preceding_agent_does_not_warn(tmp_path):
+    spec = _step(_valid_spec(str(tmp_path)), {"type": "review", "model": "m1"})
+    assert specs._review_model_warnings(spec) == []
+
+
+def test_review_model_warning_ignores_malformed_loops():
+    assert specs._review_model_warnings({"loops": {"a": None, "b": {"steps": "x"}, "c": {"steps": [1]}}}) == []
+    checks = [{"type": "verify", "checks": "x"}, {"type": "verify", "checks": [1, None]}]
+    assert specs._review_model_warnings({"loops": {"a": {"steps": checks}}}) == []
+
+
+def test_review_in_a_nested_verify_uses_builder_model():
+    review = {"type": "verify", "checks": [{"type": "review", "model": "m1"}]}
+    steps = [{"type": "agent", "model": "m1"}, {"type": "verify", "checks": [review]}]
+    (warning,) = specs._review_model_warnings({"loops": {"l1": {"steps": steps}}})
+    assert "loop l1 step 1: verify-Check 0: verify-Check 0" in warning
+
+
+@pytest.mark.parametrize(("review_model", "expected"), [("m1", 1), ("m2", 0)])
+def test_nested_verify_agent_does_not_update_builder_model(tmp_path, review_model, expected):
+    spec = _valid_spec(str(tmp_path))
+    spec["loops"]["l1"]["steps"] = [
+        {"type": "agent", "prompt": "x", "model": "m1"},
+        {"type": "verify", "checks": [{"type": "agent", "prompt": "y", "model": "m2"}]},
+        {"type": "review", "model": review_model},
+    ]
+    specs._validate_spec(spec)
+    warnings = specs._review_model_warnings(spec)
+    assert len(warnings) == expected
+    if expected:
+        assert "loop l1 step 2" in warnings[0]
+
+
+def test_nested_review_in_verify_checks_uses_builder_model(tmp_path):
+    spec = _valid_spec(str(tmp_path))
+    spec["loops"]["l1"]["steps"] = [
+        {"type": "agent", "prompt": "x", "model": "m1"},
+        {"type": "verify", "checks": [{"type": "review", "model": "m1"}]},
+    ]
+    specs._validate_spec(spec)
+    (warning,) = specs._review_model_warnings(spec)
+    assert "loop l1 step 1: verify-Check 0" in warning
 
 
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])
@@ -668,6 +814,57 @@ def test_load_projects_marks_broken_spec_with_error(projects_dir, tmp_path):
     assert "broken" in projects
     assert "_error" in projects["broken"]
     assert "type" in projects["broken"]["_error"]
+
+
+def test_load_projects_reuses_parse_and_schema_and_sees_changed_content(projects_dir, tmp_path, monkeypatch):
+    """Unchanged files are neither re-parsed nor re-validated by the JSON schema; changed content is
+    picked up even when size and mtime stay identical, and mutations of returned specs do not leak."""
+    import os
+
+    from fabrikant import spec_yaml, specschema
+
+    spec_yaml._parse_yaml.cache_clear()
+    specschema._SCHEMA_CACHE.clear()
+    path = projects_dir / "cached.fabrikant.yaml"
+    text = f"name: cached\nroot: {tmp_path}\nloops:\n  l:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
+    path.write_text(text, encoding="utf-8")
+
+    parse_calls = []
+    original_parse = spec_yaml._parse_with
+
+    def parse_spy(loader_type, source):
+        parse_calls.append(source)
+        return original_parse(loader_type, source)
+
+    monkeypatch.setattr(spec_yaml, "_parse_with", parse_spy)
+    schema_calls = []
+    validator = specschema._validator()
+
+    class CountingValidator:
+        def iter_errors(self, instance):
+            schema_calls.append(instance)
+            return validator.iter_errors(instance)
+
+    monkeypatch.setattr(specschema, "_validator", CountingValidator)
+
+    first = specs.load_projects()["cached"]
+    assert len(parse_calls) == 1
+    assert len(schema_calls) == 1
+    first["loops"]["l"]["steps"][0]["cmd"] = "mutated"
+    first["loops"]["extra"] = {"steps": []}
+    second = specs.load_projects()["cached"]
+    assert len(parse_calls) == 1
+    assert len(schema_calls) == 1
+    assert second["loops"]["l"]["steps"][0]["cmd"] == "echo hi"
+    assert "extra" not in second["loops"]
+
+    stat = path.stat()
+    path.write_text(text.replace("echo hi", "echo yo"), encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    third = specs.load_projects()["cached"]
+    assert len(parse_calls) == 2
+    assert len(schema_calls) == 2
+    assert third["loops"]["l"]["steps"][0]["cmd"] == "echo yo"
 
 
 # ---------------------------------------------------------------- approval loop (ADR 0011)

@@ -22,11 +22,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import config
 from .i18n import t
 from .runartifacts import on_kubernetes
 from .safepath import path_below
+
+if TYPE_CHECKING:
+    from .runstore_sql import SqlRunStore
 
 STORE_ENV = "FABRIKANT_RUN_LOG_STORE"
 DIR_ENV = "FABRIKANT_RUN_LOG_DIR"
@@ -168,10 +172,10 @@ class DatabaseRunLogStore(RunLogStore):
     name = StoreName.DATABASE
 
     @staticmethod
-    def _sql():
-        from .runstore import STORE
+    def _sql() -> SqlRunStore:
+        from .runstore import sql_store
 
-        return STORE.backend()
+        return sql_store()
 
     def append(self, project: str, run_id: str, data: bytes) -> int:
         _check_writable(project, run_id)
