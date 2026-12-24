@@ -311,10 +311,6 @@ def test_validate_escalate_on_fix_failure(tmp_path):
             specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
 
 
-def _review_model_warnings(spec: dict) -> list[str]:
-    return [w for w in specs.identity_warnings(spec, check_push=False) if "review model" in w or "Review-Modell" in w]
-
-
 @pytest.mark.parametrize("review_type", ["review", "pr_review"])
 def test_same_builder_and_review_model_warns(tmp_path, review_type):
     spec = _step(_valid_spec(str(tmp_path)), {"type": "agent", "prompt": "x", "model": " m1 "})
@@ -324,7 +320,7 @@ def test_same_builder_and_review_model_warns(tmp_path, review_type):
         else {"type": review_type, "model": "m1"}
     )
     specs._validate_spec(spec)  # warning only: the spec still loads
-    (warning,) = _review_model_warnings(spec)
+    (warning,) = specs._review_model_warnings(spec)
     assert "loop l1 step 1" in warning and "m1" in warning
 
 
@@ -339,16 +335,25 @@ def test_different_or_unknown_review_model_does_not_warn(tmp_path):
         {"type": "review", "model": "m2"},
         {"type": "review"},
     ]
-    assert _review_model_warnings(spec) == []
+    assert specs._review_model_warnings(spec) == []
 
 
 def test_review_without_preceding_agent_does_not_warn(tmp_path):
     spec = _step(_valid_spec(str(tmp_path)), {"type": "review", "model": "m1"})
-    assert _review_model_warnings(spec) == []
+    assert specs._review_model_warnings(spec) == []
 
 
 def test_review_model_warning_ignores_malformed_loops():
     assert specs._review_model_warnings({"loops": {"a": None, "b": {"steps": "x"}, "c": {"steps": [1]}}}) == []
+    checks = [{"type": "verify", "checks": "x"}, {"type": "verify", "checks": [1, None]}]
+    assert specs._review_model_warnings({"loops": {"a": {"steps": checks}}}) == []
+
+
+def test_review_in_a_nested_verify_uses_builder_model():
+    review = {"type": "verify", "checks": [{"type": "review", "model": "m1"}]}
+    steps = [{"type": "agent", "model": "m1"}, {"type": "verify", "checks": [review]}]
+    (warning,) = specs._review_model_warnings({"loops": {"l1": {"steps": steps}}})
+    assert "loop l1 step 1: verify-Check 0: verify-Check 0" in warning
 
 
 @pytest.mark.parametrize(("review_model", "expected"), [("m1", 1), ("m2", 0)])
@@ -360,7 +365,7 @@ def test_nested_verify_agent_does_not_update_builder_model(tmp_path, review_mode
         {"type": "review", "model": review_model},
     ]
     specs._validate_spec(spec)
-    warnings = _review_model_warnings(spec)
+    warnings = specs._review_model_warnings(spec)
     assert len(warnings) == expected
     if expected:
         assert "loop l1 step 2" in warnings[0]
@@ -373,7 +378,7 @@ def test_nested_review_in_verify_checks_uses_builder_model(tmp_path):
         {"type": "verify", "checks": [{"type": "review", "model": "m1"}]},
     ]
     specs._validate_spec(spec)
-    (warning,) = _review_model_warnings(spec)
+    (warning,) = specs._review_model_warnings(spec)
     assert "loop l1 step 1: verify-Check 0" in warning
 
 

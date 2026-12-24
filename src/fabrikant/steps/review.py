@@ -154,8 +154,7 @@ def _check_cold_critic(model: str, ctx: dict, label: str) -> dict | None:
     Returns a ``failed`` result or None if the model fits."""
     if not model:
         return failed(_t("steps.review.model_missing_required", label=label), FailureKind.ENVIRONMENT)
-    builder_model = (ctx.get("last_agent_model") or "").strip()
-    if _same_model(model, builder_model):
+    if _same_model(model, ctx.get("last_agent_model") or ""):
         return failed(
             _t("steps.review.model_must_be_builder_model", label=label, model=model),
             FailureKind.ENVIRONMENT,
