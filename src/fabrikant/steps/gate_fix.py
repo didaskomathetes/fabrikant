@@ -32,7 +32,7 @@ from .. import sandbox
 from ..context import _cap, _substitute, step_workdir
 from ..failures import FailureKind, failed, from_result
 from ..i18n import t
-from ..steprecords import FIX_RECORD_KIND, RETRY_RECORD_KIND, ExtraRecord
+from ..steprecords import FIX_RECORD_KIND, RETRY_RECORD_KIND, ExtraRecord, fix_record_name, retry_record_name
 from .git import _git
 
 FIX_ROUND_KEY = "fix_round"  # shell step key (dict): opt-in gate-fix round (ADR 0097)
@@ -325,7 +325,7 @@ def run_rounds(ctx: dict, step: dict, failing: dict, emit, hooks: RoundHooks) ->
     gate_step = {k: v for k, v in step.items() if k != FIX_ROUND_KEY}
     res = failing
     for n in range(1, fr.max + 1):
-        fix_name = t("gate_fix.fix_name", gate=gate, n=n)
+        fix_name = fix_record_name(gate, n)
         hooks.start(fix_name, AGENT_TYPE)
         prompt = fix_prompt(str(res.get("command") or ""), str(res.get("output") or ""))
         before = snapshot_worktree(ctx, step)
@@ -336,7 +336,7 @@ def run_rounds(ctx: dict, step: dict, failing: dict, emit, hooks: RoundHooks) ->
         if not fix_res.get("ok"):
             summary = t("gate_fix.fix_failed", n=n, summary=fix_res.get("summary", ""))
             return failed(summary, from_result(fix_res), output=fix_res.get("output", ""))
-        retry_name = t("gate_fix.retry_name", gate=gate, n=n)
+        retry_name = retry_record_name(gate, n)
         hooks.start(retry_name, gate_type)
         t0 = time.time()
         res = hooks.rerun(gate_step)

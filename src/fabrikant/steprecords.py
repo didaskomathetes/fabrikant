@@ -13,13 +13,10 @@ surface the same way.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
-from . import i18n
 from .failures import from_result
 from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus
 
@@ -28,9 +25,44 @@ FIX_RECORD_KIND = "fix"  # extra-record kind of a gate-fix or pr_review fix sess
 RETRY_RECORD_KIND = "retry"  # extra-record kind of a gate re-run
 REVIEW_RECORD_KIND = "review_round"  # extra-record kind of a later pr_review review round
 CHECK_RECORD_KIND = "check"  # extra-record kind of a pr_review fix check
-_FIX_RECORD_NAME_KEYS = ("gate_fix.fix_name", "steps.pr_review.fix_record_name")  # legacy localized names
+# Fixed English visible names of extra records (never localized; stored names stay stable across languages).
+FIX_RECORD_NAME = "{name} · fix {n}"
+RETRY_RECORD_NAME = "{name} · retry {n}"
+REVIEW_ROUND_RECORD_NAME = "{name} · round {n}"
+CHECK_RECORD_NAME = "{name} · check {n}"
+_RECORD_NAME_TEMPLATES: Mapping[str, str] = {
+    FIX_RECORD_KIND: FIX_RECORD_NAME,
+    RETRY_RECORD_KIND: RETRY_RECORD_NAME,
+    REVIEW_RECORD_KIND: REVIEW_ROUND_RECORD_NAME,
+    CHECK_RECORD_KIND: CHECK_RECORD_NAME,
+}
 RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
+
+
+def extra_record_name(name: str, kind: str, n: int) -> str:
+    """Fixed English visible name of an extra record of ``kind`` for ``name`` and round/check ``n``."""
+    return _RECORD_NAME_TEMPLATES[kind].format(name=name, n=n)
+
+
+def fix_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a fix-session record."""
+    return extra_record_name(name, FIX_RECORD_KIND, n)
+
+
+def retry_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a gate re-run record."""
+    return extra_record_name(name, RETRY_RECORD_KIND, n)
+
+
+def review_round_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a later review-round record."""
+    return extra_record_name(name, REVIEW_RECORD_KIND, n)
+
+
+def check_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a fix-check record."""
+    return extra_record_name(name, CHECK_RECORD_KIND, n)
 
 
 @dataclass(frozen=True)
@@ -71,6 +103,23 @@ class ExtraRecord:
             failure_kind=None if ok else from_result(res).kind.value,
             usage=usage if isinstance(usage, dict) and usage else None,
             kind=kind,
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExtraRecord:
+        """The record from its stored dict shape (inverse of :meth:`to_dict`, tolerant of legacy data)."""
+        duration = data.get("duration_s")
+        usage = data.get("usage")
+        return cls(
+            name=str(data.get("name") or ""),
+            type=str(data.get("type") or ""),
+            status=str(data.get("status") or "pass"),
+            duration_s=round(float(duration), 2) if isinstance(duration, (int, float)) else 0.0,
+            summary=str(data.get("summary") or ""),
+            output=str(data.get("output") or ""),
+            failure_kind=data.get("failure_kind"),
+            usage=usage if isinstance(usage, dict) and usage else None,
+            kind=str(data.get("kind") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -155,42 +204,12 @@ def effective_summary(step_record: Mapping[str, Any]) -> str:
     return str(extra.get("summary") or "") if extra is not None else str(step_record.get("summary") or "")
 
 
-def _name_pattern(template: str) -> re.Pattern[str]:
-    """Regex matching one localized record-name template (``{gate}``/``{step_name}`` and ``{n}``)."""
-    pattern = re.escape(template)
-    for placeholder, group in (("{n}", r"\d+"), ("{gate}", r".+?"), ("{step_name}", r".+?")):
-        pattern = pattern.replace(re.escape(placeholder), group)
-    return re.compile(pattern)
+def is_fix_round(record: Step) -> bool:
+    """True if ``record`` is an ``agent`` extra record carrying the stable :data:`FIX_RECORD_KIND`.
 
-
-@lru_cache(maxsize=16)
-def _patterns_for(templates: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
-    """Compiled regexes for one sorted tuple of localized record-name templates."""
-    return tuple(_name_pattern(template) for template in templates)
-
-
-def _fix_name_patterns() -> tuple[re.Pattern[str], ...]:
-    """Legacy fix-session record-name patterns across every catalog exposed by :mod:`fabrikant.i18n`."""
-    templates = tuple(
-        sorted({catalog[key] for catalog in i18n.CATALOGS.values() for key in _FIX_RECORD_NAME_KEYS if key in catalog})
-    )
-    return _patterns_for(templates)
-
-
-def is_fix_round(step_type: str, record: Step) -> bool:
-    """True if ``record`` is a fix session of a gate-fix or ``pr_review`` round.
-
-    New records carry the stable :data:`FIX_RECORD_KIND`; records stored before that fall back to
-    the localized fix-session names across the catalogs (never summary or output text). Fix sessions
-    are ``agent`` extra records (ADR 0097, ADR 0039); on a shell gate every legacy agent extra
-    record is a fix session."""
-    if record.type != "agent":
-        return False
-    if record.kind:
-        return record.kind == FIX_RECORD_KIND
-    if any(pattern.fullmatch(record.name) for pattern in _fix_name_patterns()):
-        return True
-    return step_type == "shell"
+    Counting depends only on the stored kind: legacy records without a kind (including ones stored
+    earlier under German names) are not counted."""
+    return record.type == "agent" and record.kind == FIX_RECORD_KIND
 
 
 def step_rounds(step: Step) -> tuple[int, list[float]]:
@@ -202,7 +221,7 @@ def step_rounds(step: Step) -> tuple[int, list[float]]:
     count = 0
     durations: list[float] = []
     for record in step.extra_records:
-        if not is_fix_round(step.type, record):
+        if not is_fix_round(record):
             continue
         count += 1
         if record.duration_s is not None and math.isfinite(record.duration_s) and record.duration_s >= 0:

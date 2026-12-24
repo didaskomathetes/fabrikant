@@ -1738,6 +1738,12 @@ def test_two_round_run_progress_and_messages_use_the_catalog(monkeypatch, tmp_pa
     check_rec = res["extra_records"][1]
     assert t("steps.pr_review.fix_check_passed") in check_rec["summary"]
     assert t("steps.pr_review.fix_round_committed", pushed="") in res["extra_records"][0]["summary"]
+    assert [e["name"] for e in res["extra_records"]] == [
+        "review · fix 1",
+        "review · check 1",
+        "review · round 2",
+    ]
+    assert [e["kind"] for e in res["extra_records"]] == ["fix", "check", "review_round"]
 
 
 def test_fix_agent_failure_message_uses_the_catalog(monkeypatch, tmp_path):
@@ -1948,10 +1954,11 @@ def test_multi_round_records_review_fix_and_checks_with_usage(monkeypatch, tmp_p
     assert ran == [("lint", pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S)]
     extras = res["extra_records"]
     assert [e["name"] for e in extras] == [
-        t("steps.pr_review.fix_record_name", step_name="review", n=1),
-        t("steps.pr_review.check_record_name", step_name="review", n=1),
-        t("steps.pr_review.round_record_name", step_name="review", n=2),
+        "review · fix 1",
+        "review · check 1",
+        "review · round 2",
     ]
+    assert [e["kind"] for e in extras] == ["fix", "check", "review_round"]
     assert [e["type"] for e in extras] == ["agent", "shell", "agent"]
     assert [e["status"] for e in extras] == ["pass", "pass", "pass"]
     fix_rec, check_rec, round_rec = extras
@@ -1998,9 +2005,10 @@ def test_fix_session_record_captures_changed_files_and_check_failure(monkeypatch
     assert res["ok"] is False
     extras = res["extra_records"]
     assert [e["name"] for e in extras] == [
-        t("steps.pr_review.fix_record_name", step_name="review", n=1),
-        t("steps.pr_review.check_record_name", step_name="review", n=1),
+        "review · fix 1",
+        "review · check 1",
     ]
+    assert [e["kind"] for e in extras] == ["fix", "check"]
     fix_rec, check_rec = extras
     assert t("steps.pr_review.fix_outcome_check_failed") in fix_rec["output"]
     assert t("steps.pr_review.fix_record_changed_files") in fix_rec["output"]
@@ -2049,10 +2057,21 @@ def test_fix_session_record_lists_really_changed_files(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert calls["fixes"] == 1 and calls["llm_reviews"] == 2
     fix_rec = res["extra_records"][0]
-    assert fix_rec["name"] == t("steps.pr_review.fix_record_name", step_name="review", n=1)
+    assert fix_rec["name"] == "review · fix 1" and fix_rec["kind"] == "fix"
     changed = fix_rec["output"].split(t("steps.pr_review.fix_record_changed_files") + "\n", 1)[1]
     changed = changed.split("\n\n" + t("steps.pr_review.fix_record_outcome", outcome=""), 1)[0]
     assert changed.splitlines() == ["a.txt", "new.txt"]
+
+
+def test_record_fix_keeps_the_stable_kind():
+    from fabrikant.steprecords import ExtraRecord
+
+    extras = [ExtraRecord.from_result("review · fix 1", "agent", {"ok": True}, 1.0, kind="fix")]
+    pr_review._record_fix(extras, 0, {"ok": True, "output": "raw", "summary": "s"}, 2.5, "done", "fixed")
+    assert extras[0].name == "review · fix 1"
+    assert extras[0].kind == "fix"
+    assert extras[0].duration_s == 2.5
+    assert extras[0].output == "done" and extras[0].summary == "fixed"
 
 
 # ---------------------------------------------------------------- escalate_on_fix_failure

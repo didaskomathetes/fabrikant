@@ -599,7 +599,8 @@ ROUTES: tuple[Route, ...] = (
         "caught). Also per group: `failed` (status `fail`/`error`), `runtime_s` (count/sum/mean/max over all "
         "finished runs), `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`) and `rounds` "
         "(fix rounds from stored gate-fix and `pr_review` extra records, with `rounds_by_step`, "
-        "`round_duration_s` and `round_duration_s_by_step`). Rates are `null` without data",
+        "`round_duration_s` and `round_duration_s_by_step`; round durations cover fix sessions in seconds, "
+        "gate re-run excluded). Rates are `null` without data",
         query="project=&from=&to=",
     ),
     Route(

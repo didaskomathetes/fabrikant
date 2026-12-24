@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..steprecords import CHECK_RECORD_KIND, FIX_RECORD_KIND, ExtraRecord
+from ..steprecords import CHECK_RECORD_KIND, FIX_RECORD_KIND, ExtraRecord, check_record_name, fix_record_name
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -55,20 +55,14 @@ def _extras(ctx: dict) -> list[ExtraRecord]:
 
 
 def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
-    """Next numbered record name for ``kind`` (continues stored records after a resume)."""
+    """Next numbered English record name for ``kind`` (counts stored and current records of that kind)."""
     existing = ctx.get("_step_existing_extras") or []
-    names = [str(e.get("name") or "") if isinstance(e, dict) else str(getattr(e, "name", "")) for e in existing]
-    names += [str(e.name) for e in _extras(ctx)]
-
-    def record_name(n: int) -> str:
-        if kind == "fix":
-            return _pr().t("steps.pr_review.fix_record_name", step_name=step_name, n=n)
-        return _pr().t("steps.pr_review.check_record_name", step_name=step_name, n=n)
-
-    n = 1
-    while record_name(n) in names:
-        n += 1
-    return record_name(n)
+    stored_kinds = [str(e.get("kind") or "") if isinstance(e, dict) else str(getattr(e, "kind", "")) for e in existing]
+    kinds = stored_kinds + [e.kind for e in _extras(ctx)]
+    n = 1 + sum(record_kind == kind for record_kind in kinds)
+    if kind == FIX_RECORD_KIND:
+        return fix_record_name(step_name, n)
+    return check_record_name(step_name, n)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -178,7 +172,7 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
             )
         _extras(ctx).append(
             ExtraRecord.from_result(
-                _next_extra_name(ctx, step_name, "check"),
+                _next_extra_name(ctx, step_name, CHECK_RECORD_KIND),
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
@@ -525,7 +519,7 @@ def _resume_pending_fix(
         ctx,
         step,
         emit,
-        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+        extra_name=_pr()._next_extra_name(ctx, step_name, FIX_RECORD_KIND),
         provider=dev_provider,
         repo=repo,
         pr_number=pr_number,
