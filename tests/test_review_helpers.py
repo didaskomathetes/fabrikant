@@ -46,6 +46,21 @@ def test_cold_critic_accepts_different_or_unknown_builder(ctx):
     assert review._check_cold_critic("m1", ctx, "review-Step") is None
 
 
+@pytest.mark.parametrize(
+    ("model", "builder", "expected"),
+    [
+        ("m1", "m1", True),
+        (" m1 ", " m1 ", True),
+        ("m1", "m2", False),
+        ("m1", "", False),
+        ("", "m1", False),
+        ("", "", False),
+    ],
+)
+def test_same_model(model, builder, expected):
+    assert review._same_model(model, builder) is expected
+
+
 def test_finding_label_tolerates_missing_fields():
     assert review._finding_label({}) == "[?] "
     assert review._finding_label({"severity": "high", "text": "x"}) == "[high] x"
