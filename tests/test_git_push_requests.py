@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import threading
@@ -305,6 +306,102 @@ def test_run_waits_then_approval_pushes_one_commit_as_push_identity(host, projec
     assert final["status"] == "pass", final
     assert [s["status"] for s in final["steps"]] == ["pass", "pass", "pass"]
     assert final["vars"]["decision_status"] == "applied" and final["vars"]["decision_note"] == "ok, CI change expected"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_resume_after_an_approved_push_reconciles_a_restored_workspace_and_pushes_again(host, projects_dir):
+    """ADR 0075 stage 3 / #339: a resumed run from its stored workspace continues on the pushed commit, so a
+    later commit can still be pushed (instead of failing the ancestor check on the old intermediate commit)."""
+    repo, origin, _fake, _minted = host
+    (projects_dir / "dp.fabrikant.yaml").write_text(
+        f"name: dp\nroot: {repo}\nrepo: {{branch: main}}\n{RULES}loops:\n  s:\n    steps:\n"
+        f"      - {{name: work, type: shell, cmd: 'mkdir -p .github/workflows && echo on-push > {WORKFLOW} && echo hi > app.py'}}\n"
+        "      - {name: push, type: git, branch: feat, commit: {message: change}, push: true}\n"
+        "      - {name: fix, type: shell, cmd: 'echo fix > fix.txt'}\n"
+        "      - {name: ship, type: git, branch: feat, commit: {message: 'fix: follow-up'}, push: true}\n"
+    )
+    rec = run_loop("dp", "s")
+    assert rec["status"] == "needs_approval" and rec["waiting_step"] == "push"
+    request_id = rec["approval"]["decision_request"]
+    decided = service.respond(request_id, "approve", actor=OPERATOR)
+    assert decided.status is S.APPLIED and decided.context[git_push.PUSHED_SHA_CONTEXT] == _git(
+        origin, "rev-parse", "feat"
+    )
+    pushed = _git(origin, "rev-parse", "feat")
+
+    # A fresh process (ADR 0075 stage 3): the live worktree is gone; only the stored workspace bundle remains.
+    worktree = config.WORKTREES_DIR / "dp" / rec["id"]
+    assert worktree.is_dir()
+    shutil.rmtree(worktree)
+    _git(repo, "worktree", "prune")
+
+    final = run_loop("dp", "s", resume_id=rec["id"])
+
+    assert final["status"] == "pass", final
+    assert [s["status"] for s in final["steps"]] == ["pass", "pass", "pass", "pass"]
+    new_head = _git(origin, "rev-parse", "feat")
+    assert new_head != pushed
+    assert _git(repo, "merge-base", "--is-ancestor", pushed, new_head) == ""
+    assert _git(origin, "show", "feat:fix.txt") == "fix"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_resume_after_an_approved_push_moves_a_detached_paused_worktree(host, projects_dir):
+    """#334/#339: pausing released the worktree's branch (HEAD detached at the old commit); the resume restores
+    it at the pushed commit and the next push still builds on the remote head."""
+    repo, origin, _fake, _minted = host
+    (projects_dir / "dp.fabrikant.yaml").write_text(
+        f"name: dp\nroot: {repo}\nrepo: {{branch: main}}\n{RULES}loops:\n  s:\n    steps:\n"
+        f"      - {{name: work, type: shell, cmd: 'mkdir -p .github/workflows && echo on-push > {WORKFLOW} && echo hi > app.py'}}\n"
+        "      - {name: push, type: git, branch: feat, commit: {message: change}, push: true}\n"
+        '      - {name: check, type: shell, cmd: \'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/feat)"\'}\n'
+        "      - {name: ship, type: git, branch: feat, commit: {message: 'fix: follow-up'}, push: true}\n"
+    )
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    worktree = config.WORKTREES_DIR / "dp" / rec["id"]
+    old_head = _git(worktree, "rev-parse", "HEAD")
+    assert _git(worktree, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # pause released the branch
+    service.respond(request_id, "approve", actor=OPERATOR)
+    pushed = _git(origin, "rev-parse", "feat")
+    assert pushed != old_head
+
+    final = run_loop("dp", "s", resume_id=rec["id"])
+
+    assert final["status"] == "pass", final
+    assert _git(origin, "merge-base", "--is-ancestor", pushed, _git(origin, "rev-parse", "feat")) == ""
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_resumed_push_tree_mismatch_stops_the_run_naming_both_commits(host, projects_dir):
+    repo, origin, _fake, _minted = host
+    (projects_dir / "dp.fabrikant.yaml").write_text(
+        f"name: dp\nroot: {repo}\nrepo: {{branch: main}}\n{RULES}loops:\n  s:\n    steps:\n"
+        f"      - {{name: work, type: shell, cmd: 'mkdir -p .github/workflows && echo on-push > {WORKFLOW} && echo hi > app.py'}}\n"
+        "      - {name: push, type: git, branch: feat, commit: {message: change}, push: true}\n"
+        "      - {name: after, type: shell, cmd: 'true'}\n"
+    )
+    rec = run_loop("dp", "s")
+    worktree = config.WORKTREES_DIR / "dp" / rec["id"]
+    run_head = _git(worktree, "rev-parse", "HEAD")
+    request_id = rec["approval"]["decision_request"]
+    service.respond(request_id, "approve", actor=OPERATOR)
+    pushed = _git(origin, "rev-parse", "feat")
+    # Another commit with a different tree as the recorded pushed SHA: the restored workspace must not change.
+    _git(repo, "checkout", "-q", "-B", "other", "main")
+    _write(repo, "other.txt", "other\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "other")
+    other = _git(repo, "rev-parse", "HEAD")
+    store.decision_store().add_context(request_id, {git_push.PUSHED_SHA_CONTEXT: other})
+    shutil.rmtree(worktree)
+    _git(repo, "worktree", "prune")
+
+    ended = run_loop("dp", "s", resume_id=rec["id"])
+
+    assert ended["status"] == "error"
+    assert other in ended["error"] and run_head in ended["error"]
+    assert _git(origin, "rev-parse", "feat") == pushed  # nothing pushed
 
 
 @pytest.mark.usefixtures("runs_dir")

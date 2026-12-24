@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import checkpoint
 from .failures import GitError
-from .gitops import ORIGIN, repo_lock, run_worktree_path, sync_tracking_ref
+from .gitops import ORIGIN, _git_fetch, repo_lock, run_worktree_path, sync_tracking_ref
 from .i18n import t
 from .observability import Level
 from .pushpolicy import git
@@ -59,6 +59,10 @@ ARTIFACT_FIELDS = (STORE_FIELD, DIGEST_FIELD, AGENT_DIGEST_FIELD)
 
 #: Artifact kinds stored for a paused run.
 PAUSE_ARTIFACT_KINDS = (ArtifactKind.WORKSPACE_BUNDLE, ArtifactKind.AGENT_STATE)
+
+
+class WorkspaceReconcileError(RuntimeError):
+    """A pushed commit cannot be reconciled with the run's workspace (e.g. the trees differ): stop the resume."""
 
 
 def _digest(data: bytes) -> str:
@@ -337,6 +341,67 @@ def _saved_head(root: Path, branch: str, head: str) -> str:
     return remote if tree == remote_tree else head
 
 
+def _ensure_pushed_commit(root: Path, sha: str, branch: str) -> None:
+    """Make sure ``sha`` exists in ``root``'s repository, fetching ``branch`` from origin when it is missing."""
+    try:
+        git(root, "cat-file", "-e", f"{sha}^{{commit}}")
+        return
+    except GIT_ERRORS:
+        pass
+    with repo_lock(root):
+        if branch:
+            _git_fetch(root, branch)
+        else:
+            _git_fetch(root)
+    git(root, "cat-file", "-e", f"{sha}^{{commit}}")
+
+
+def _verify_pushed_tree(root: Path, pushed_sha: str, run_commit: str) -> None:
+    """Refuse a pushed commit whose tree differs from the run's commit; name both commits in the error."""
+    if not run_commit:
+        raise WorkspaceReconcileError(t("pauseartifacts.workspace_commit_unknown", pushed=pushed_sha))
+    try:
+        pushed_tree = git(root, "rev-parse", f"{pushed_sha}^{{tree}}").strip()
+        run_tree = git(root, "rev-parse", f"{run_commit}^{{tree}}").strip()
+    except GIT_ERRORS as e:
+        raise WorkspaceReconcileError(t("pauseartifacts.workspace_commit_unreadable", error=e)) from e
+    if pushed_tree != run_tree:
+        raise WorkspaceReconcileError(
+            t(
+                "pauseartifacts.workspace_tree_mismatch",
+                pushed=pushed_sha,
+                pushed_tree=pushed_tree,
+                run=run_commit,
+                run_tree=run_tree,
+            )
+        )
+
+
+def reconcile_pushed_workspace(
+    project: str,
+    run_id: str,
+    base: Path,
+    branch: str,
+    pushed_sha: str,
+    *,
+    run_head: str = "",
+) -> None:
+    """Move the run's branch and HEAD to the pushed commit after restore (ADR 0078 stage 3, #339).
+
+    Checks the pushed commit's tree against the run's commit (the worktree HEAD, or ``run_head`` when detached)
+    first; a mismatch raises :class:`WorkspaceReconcileError` without changing the worktree. A detached HEAD stays
+    detached at the pushed commit; an attached branch moves to it."""
+    root = _workspace_root(project, run_id, base)
+    try:
+        head = git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    except GIT_ERRORS:
+        head = ""
+    _ensure_pushed_commit(root, pushed_sha, branch)
+    _verify_pushed_tree(root, pushed_sha, head or run_head)
+    with repo_lock(root):
+        git(root, "reset", "--soft", pushed_sha)
+
+
 def restore_workspace(
     project: str,
     run_id: str,
@@ -345,12 +410,18 @@ def restore_workspace(
     *,
     expected_digest: str = "",
     emit: Callable[[str, Level], None] | None = None,
+    pushed_sha: str = "",
+    pushed_branch: str = "",
+    run_head: str = "",
 ) -> bool:
     """Restore the workspace artifact into the run's worktree; ``False`` if there is none. Raises on bad data.
 
     ``emit`` receives a warning at ``Level.WARNING`` when re-attaching the saved branch fails (the restore then
     stays detached). The branch is re-attached at the saved commit (ADR 0106); a pause saves the published head
-    over a same-tree re-commit of it, so the resumed branch does not diverge from origin (#850)."""
+    over a same-tree re-commit of it, so the resumed branch does not diverge from origin (#850). ``pushed_sha``:
+    an approved ``git_push`` commit the resumed workspace is reconciled to instead (the pushed tree must match
+    the run's commit, else :class:`WorkspaceReconcileError` is raised before anything is overwritten; a detached
+    HEAD stays detached at the pushed commit, #334/#339)."""
     try:
         raw = store.get(project, run_id, ArtifactKind.WORKSPACE_BUNDLE)
     except ArtifactNotFound:
@@ -365,27 +436,37 @@ def restore_workspace(
         _extract_workspace(tar_bytes, staged)
         root = _workspace_root(project, run_id, base)
         head, branch = meta.get("head", ""), meta.get("branch", "")
-        if head:
-            # Restore commits not on origin (the bundle has them), then put the worktree on the saved branch.
+        if head or pushed_sha:
+            # Restore commits not on origin (the bundle has them), verify a pushed commit, then put the worktree
+            # on the saved branch (or stay detached).
             ref = f"{_PAUSE_REF_PREFIX}{run_id}"
             if bundle:
                 bundle_path = Path(tmp) / "workspace.bundle"
                 bundle_path.write_bytes(bundle)
                 with repo_lock(root):  # shared repo: not parallel to worktree add/fetch (issue #460)
                     git(root, "fetch", "-q", str(bundle_path), f"+{ref}:{ref}")
-                rev = ref
-            else:
-                rev = head
             try:
-                # `checkout -B` resets the branch even when another worktree holds it on older git; detach
-                # first and let `branch -f` refuse while another worktree checks the branch out (a second run
-                # on the same PR, issue #709). Then stay detached at the saved commit instead of failing the
-                # restore; a later merge step still notices the PR head moved on the code host.
-                _reattach_branch(root, run_id, branch, rev, emit)
-            finally:
+                if pushed_sha:
+                    _ensure_pushed_commit(root, pushed_sha, pushed_branch or branch)
+                    _verify_pushed_tree(root, pushed_sha, head or run_head)
+                    rev = pushed_sha
+                else:
+                    rev = ref if bundle else head
+                try:
+                    # `checkout -B` resets the branch even when another worktree holds it on older git; detach
+                    # first and let `branch -f` refuse while another worktree checks the branch out (a second run
+                    # on the same PR, issue #709). Then stay detached at the saved commit instead of failing the
+                    # restore; a later merge step still notices the PR head moved on the code host.
+                    _reattach_branch(root, run_id, branch, rev, emit)
+                finally:
+                    if bundle:
+                        with contextlib.suppress(*GIT_ERRORS), repo_lock(root):
+                            git(root, "update-ref", "-d", ref)
+            except BaseException:
                 if bundle:
                     with contextlib.suppress(*GIT_ERRORS), repo_lock(root):
                         git(root, "update-ref", "-d", ref)
+                raise
         # Replace every worktree file except git metadata with the staged archive.
         root.mkdir(parents=True, exist_ok=True)
         for entry in list(root.iterdir()):
@@ -397,7 +478,7 @@ def restore_workspace(
                 entry.unlink(missing_ok=True)
         for entry in staged.iterdir():
             shutil.move(str(entry), str(root / entry.name))
-    if head:
+    if head or pushed_sha:
         with contextlib.suppress(*GIT_ERRORS):
             git(root, "reset", "-q", "--mixed", "HEAD")
     return True
