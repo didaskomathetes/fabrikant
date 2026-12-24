@@ -3,6 +3,7 @@
 import functools
 import logging
 import os
+import shlex
 import shutil
 import sys
 import threading
@@ -45,6 +46,61 @@ SERVER_POLL_INTERVAL_S = 0.01
 STUB_DIR = Path(__file__).parent / "sandbox_stub"
 # The stand-in agent CLIs in STUB_DIR (also in the stub image).
 STUB_CLIS = ("claude", "copilot", "opencode")
+# Every agent CLI the backends and LLM CLI providers can start (src/fabrikant/backends, llm_cli).
+AGENT_CLIS = ("claude", "codex", "copilot", "opencode")
+AGENT_CLI_GUARD_EXIT_CODE = 97
+# Wrapper files written into a temporary directory prepended to PATH: they record an attempt and refuse to start.
+AGENT_CLI_GUARD_SCRIPT = """#!/bin/sh
+# Written by tests/conftest.py: fail the test instead of starting a real agent CLI.
+printf '%s\\n' {program} >> {marker}
+echo "fabrikant test guard: real agent CLI '{program}' would be started; mock the backend or use the agent_runtime fixture" >&2
+exit {exit_code}
+"""
+
+
+def install_agent_cli_guard(guard_dir: Path) -> Path:
+    """Write refusing wrappers for :data:`AGENT_CLIS` into ``guard_dir``; return the attempt-marker file."""
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    marker = guard_dir / "attempted"
+    for program in AGENT_CLIS:
+        wrapper = guard_dir / program
+        wrapper.write_text(
+            AGENT_CLI_GUARD_SCRIPT.format(
+                program=shlex.quote(program), marker=shlex.quote(str(marker)), exit_code=AGENT_CLI_GUARD_EXIT_CODE
+            )
+        )
+        wrapper.chmod(0o755)
+    return marker
+
+
+def agent_cli_guard_failure(marker: Path) -> str | None:
+    """The failure message naming every attempted real agent CLI, or None when the guard caught nothing."""
+    if not marker.exists():
+        return None
+    attempted = sorted({line for line in marker.read_text().splitlines() if line.strip()})
+    if not attempted:
+        return None
+    return (
+        f"real agent CLI would be started: {', '.join(attempted)} (mock the backend or use the agent_runtime fixture)"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_agent_clis(tmp_path_factory, monkeypatch):
+    """Refuse to start real agent CLIs by default (#88).
+
+    The guard directory comes first on PATH, so a test that forgets to mock a backend fails with the program
+    name instead of running an installed CLI. The ``agent_runtime`` stand-ins and tests that prepend
+    ``STUB_DIR`` still win because they are put in front of it. Docker/Kubernetes runtimes drop the guard
+    directory together with the host CLIs via ``path_without(STUB_CLIS)``."""
+    # Keep the guard out of the test's own tmp_path: tests assert on its exact contents.
+    guard_dir = tmp_path_factory.mktemp("agent-cli-guard") / "_agent-cli-guard"
+    marker = install_agent_cli_guard(guard_dir)
+    monkeypatch.setenv("PATH", f"{guard_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    yield
+    failure = agent_cli_guard_failure(marker)
+    if failure:
+        pytest.fail(failure, pytrace=False)
 
 
 def path_without(programs: tuple[str, ...]) -> str:
