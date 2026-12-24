@@ -719,6 +719,137 @@ def test_paused_waiter_does_not_hold_back_trigger_while_rechecking(limit, monkey
     got[0].release()
 
 
+def test_paused_waiter_waiting_for_full_project_stays_counted(limit, monkeypatch):
+    """Issue #1043: a waiter that found a pause earlier and then meets a full project is counted while
+    waiting for the slot, so a trigger run arriving after the slot became free yields to it."""
+    _group_spec(monkeypatch, "fullafterpause")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.02)
+    limit["n"] = 1
+    _paused("fullafterpause", "review", {"pr_number": 5}, run_id="r1")
+    scope = runs.lock_key("fullafterpause", "reply")
+    real_lookup = runs.paused_dedupe_keys
+    looked = threading.Event()
+
+    def lookup(*args, **kwargs):
+        if args[:2] == ("fullafterpause", "review"):
+            looked.set()
+        return real_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(runs, "paused_dedupe_keys", lookup)
+    got: list = []
+    waiter = _waiter("fullafterpause", "reply", {"pr_number": 5}, got)
+    assert looked.wait(5)
+    deadline = time.monotonic() + 5
+    while runs.has_priority_waiter(scope) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert not runs.has_priority_waiter(scope)  # waiting on the pause is uncounted
+    holder = not_none(runs.claim_run("fullafterpause", "other", {"pr_number": 9}))
+    deadline = time.monotonic() + 5
+    while not runs.has_priority_waiter(scope) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert runs.has_priority_waiter(scope)  # waiting for the full project is counted
+    with runs._slots_cond:
+        holder.release()  # the slot is free, but the waiter cannot run while the lock is held
+        trigger = runs.claim_run("fullafterpause", "other", {"pr_number": 10})
+    if trigger is not None:
+        trigger.release()
+    assert trigger is None  # the trigger arriving later yields to the queued waiter
+    _paused("fullafterpause", "review", {"pr_number": 5}, run_id="r1", status="rejected")
+    waiter.join(5)
+    assert not waiter.is_alive() and got and got[0] is not None
+    got[0].release()
+
+
+def test_store_error_without_known_pause_keeps_priority_during_retry_read(limit, monkeypatch):
+    """Issue #1043: after a store error without a known pause only the backoff is uncounted; a trigger
+    run arriving during the retry read yields to the queued run."""
+    _group_spec(monkeypatch, "retrypriority")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.01)
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(config, "CLAIM_STORE_MAX_ATTEMPTS", 5)
+    limit["n"] = 5
+    real = runs._ClaimRequest.paused_conflict
+    trigger: list[runs.RunClaim | None] = []
+    calls = 0
+
+    def lookup(self):
+        nonlocal calls
+        if self.blocking:
+            calls += 1
+            if calls == 1:
+                raise OSError("store down")
+            if calls == 2:
+                trigger.append(runs.claim_run("retrypriority", "other", {"pr_number": 9}))
+        return real(self)
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", lookup)
+    got: list = []
+    waiter = _waiter("retrypriority", "reply", {"pr_number": 5}, got)
+    waiter.join(5)
+    if trigger and trigger[0] is not None:
+        trigger[0].release()
+    assert not waiter.is_alive() and got and got[0] is not None
+    assert len(trigger) == 1 and trigger[0] is None  # yielded during the retry read
+    got[0].release()
+
+
+def test_store_error_backoff_is_uncounted(limit, monkeypatch):
+    """Issue #1043: without a known pause the run is uncounted during the backoff sleep after a store
+    error, so a trigger run arriving then is still granted."""
+    _group_spec(monkeypatch, "backofffree")
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(config, "CLAIM_STORE_MAX_ATTEMPTS", 5)
+    limit["n"] = 5
+    real = runs._ClaimRequest.paused_conflict
+    real_sleep = runs.time.sleep
+    trigger: list[runs.RunClaim | None] = []
+    slept = threading.Event()
+
+    def sleep(_seconds):
+        slept.set()
+        trigger.append(runs.claim_run("backofffree", "other", {"pr_number": 9}))
+        real_sleep(0)
+
+    def lookup(self):
+        if self.blocking and not slept.is_set():
+            raise OSError("store down")
+        return real(self)
+
+    monkeypatch.setattr(runs, "time", type("FakeTime", (), {"sleep": staticmethod(sleep)}))
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", lookup)
+    got: list = []
+    waiter = _waiter("backofffree", "reply", {"pr_number": 5}, got)
+    waiter.join(5)
+    assert slept.is_set() and trigger and trigger[0] is not None
+    trigger[0].release()
+    assert not waiter.is_alive() and got and got[0] is not None
+    got[0].release()
+
+
+@pytest.mark.parametrize("baseline", [0, 1])
+def test_exception_while_waiting_on_pause_restores_priority_count(limit, monkeypatch, baseline):
+    """Issue #1043: an exception during the uncounted pause wait leaves the priority count as it was."""
+    project = f"waitfail{baseline}"
+    _group_spec(monkeypatch, project)
+    _paused(project, "review", {"pr_number": 5}, run_id="r1")
+    scope = runs.lock_key(project, "reply")
+    if baseline:
+        runs.mark_priority_waiter(scope, +1)
+    try:
+
+        def broken_wait(_timeout=None):
+            raise RuntimeError("wait interrupted")
+
+        monkeypatch.setattr(runs._slots_cond, "wait", broken_wait)
+        with pytest.raises(RuntimeError, match="wait interrupted"):
+            runs.claim_run(project, "reply", {"pr_number": 5}, blocking=True)
+        assert runs.has_priority_waiter(scope) is bool(baseline)
+    finally:
+        if baseline:
+            runs.mark_priority_waiter(scope, -1)
+    assert not runs.has_priority_waiter(scope)
+
+
 def test_two_paused_group_waiters_do_not_wake_each_other(limit, monkeypatch):
     _group_spec(monkeypatch, "nospin")
     monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.2)

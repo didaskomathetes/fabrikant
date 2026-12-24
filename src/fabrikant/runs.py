@@ -340,17 +340,97 @@ def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
             time.sleep(retry.delay(e))
 
 
-def _wait_without_priority(scope: str, seconds: float | None, *, counted: bool = True) -> None:
-    """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
-    can take long. If `counted`, the caller is in the priority count and leaves it for the wait.
-    No notify: no waiter depends on the count, and mutual wake-ups would spin."""
-    if counted:
-        _change_priority(scope, -1)
+class _Uncounted:
+    """Keeps a blocking claim out of the priority count; restores it on exit (balanced on errors).
+
+    Scope changes happen under `_slots_cond`, while the body may sleep or wait without the lock."""
+
+    def __init__(self, scope: str):
+        self.scope, self.active = scope, False
+
+    def __enter__(self) -> _Uncounted:
+        with _slots_cond:
+            self.drop()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with _slots_cond:
+            self.restore()
+
+    def drop(self) -> None:
+        """Leave the priority count (call under `_slots_cond`); no-op if already out."""
+        if not self.active:
+            _change_priority(self.scope, -1)
+            self.active = True
+
+    def restore(self) -> None:
+        """Re-enter the priority count (call under `_slots_cond`); no-op if already counted."""
+        if self.active:
+            _change_priority(self.scope, +1)
+            self.active = False
+
+
+def _await_slot(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
+    """Wait (call under `_slots_cond`) until the claim can be checked. False: a non-blocking claim yields.
+
+    Waiting for a slot, a busy key or the loop's own slot is counted, also after a pause was found before;
+    only the loop-slot-only wait leaves the count."""
+    while not (request.is_free() and (request.blocking or not request.must_yield())):
+        if not request.blocking:
+            return False
+        uncounted.restore()
+        if request.waits_for_loop_slot_only():
+            with uncounted:
+                _slots_cond.wait()
+        else:
+            _slots_cond.wait()
+    return True
+
+
+def _prepare_lookup(request: _ClaimRequest, uncounted: _Uncounted, known_pause: bool) -> int | None:
+    """Wait for a ready claim and capture the release sequence for the pause lookup. None: claim yields.
+
+    Leaves the priority count under the same lock before re-reading a known pause (#63)."""
+    with _slots_cond:
+        if not _await_slot(request, uncounted):
+            return None
+        if known_pause:
+            uncounted.drop()
+        return _release_seq
+
+
+def _read_pause(request: _ClaimRequest, retry: _StoreRetry, uncounted: _Uncounted) -> bool | None:
+    """Read whether a paused run holds the item; None: backed off after a store error and retries.
+
+    Only the backoff sleep after a store error is uncounted (unless still re-reading a known pause);
+    the retry read itself is counted when no pause is known."""
     try:
-        _slots_cond.wait(seconds)
-    finally:
-        if counted:
-            _change_priority(scope, +1)
+        return request.paused_conflict()
+    except _STORE_ERRORS as e:
+        with uncounted:
+            time.sleep(retry.delay(e))
+        return None
+
+
+def _wait_on_pause(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
+    """Wait uncounted on a known pause re-check (ADR 0043); False: a non-blocking claim cannot be granted."""
+    if not request.blocking:
+        return False
+    with _slots_cond, uncounted:
+        _slots_cond.wait(config.PAUSED_GROUP_RECHECK_SECONDS)
+    return True
+
+
+def _reserve(request: _ClaimRequest, seen: int) -> bool | None:
+    """Reserve the claim if still valid (call under `_slots_cond`). None: state changed, retry."""
+    if seen != _release_seq or not request.is_free():
+        return None
+    if not request.blocking and request.must_yield():
+        return False
+    _active_keys.add(request.key)
+    if request.limit is not None:
+        _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
+    return True
 
 
 def _take(request: _ClaimRequest) -> bool:
@@ -358,56 +438,34 @@ def _take(request: _ClaimRequest) -> bool:
 
     The store is read outside the lock, so a slow store does not stall other claims and releases.
     A pause is persisted before its claim is released, so a lookup is still valid if no release
-    happened since it started; otherwise it is repeated. A blocking claim that waits on or re-checks
-    a known pause stays out of the priority count until the pause is gone (#63)."""
+    happened since it started. A blocking claim is out of the priority count only while it waits on
+    or re-reads a known pause (#63), backs off after a store error, or waits for its own loop slot;
+    while it waits for a project slot or a busy key it is counted, also after finding a pause before."""
     retry = _StoreRetry(request.key[0], request.blocking)
-    priority_dropped = False
+    uncounted = _Uncounted(request.scope)
+    known_pause = False
     try:
         while True:
+            seen = _prepare_lookup(request, uncounted, known_pause)
+            if seen is None:
+                return False
+            held = _read_pause(request, retry, uncounted)
+            if held is None:
+                continue
+            if held:
+                known_pause = True
+                if _wait_on_pause(request, uncounted):
+                    continue
+                return False
+            known_pause = False
             with _slots_cond:
-                if not (request.is_free() and (request.blocking or not request.must_yield())):
-                    if not request.blocking:
-                        return False
-                    if request.waits_for_loop_slot_only():
-                        # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
-                        _wait_without_priority(request.scope, None, counted=not priority_dropped)
-                    else:
-                        _slots_cond.wait()
-                    continue
-                seen = _release_seq
-            pause_for = 0.0
-            try:
-                held_by_pause = request.paused_conflict()
-            except _STORE_ERRORS as e:
-                held_by_pause, pause_for = True, retry.delay(e)
-            with _slots_cond:
-                if held_by_pause:
-                    if not request.blocking:
-                        return False
-                    if not priority_dropped:
-                        # Stay out of the priority count while waiting on and re-checking a known pause:
-                        # trigger claims in the scope must not be dropped during the store read (#63).
-                        _change_priority(request.scope, -1)
-                        priority_dropped = True
-                    # A decision (approve/reject) does not notify the condition: re-check periodically.
-                    _slots_cond.wait(pause_for or config.PAUSED_GROUP_RECHECK_SECONDS)
-                    continue
-                if priority_dropped:
-                    _change_priority(request.scope, +1)
-                    priority_dropped = False
-                if seen != _release_seq or not request.is_free():
-                    continue
-                if not request.blocking and request.must_yield():
-                    return False
-                _active_keys.add(request.key)
-                if request.limit is not None:
-                    _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
-                return True
+                uncounted.restore()
+                outcome = _reserve(request, seen)
+            if outcome is not None:
+                return outcome
     finally:
-        if priority_dropped:
-            # Leave the count balanced for `claim_run`'s final -1 on an error path.
-            with _slots_cond:
-                _change_priority(request.scope, +1)
+        with _slots_cond:
+            uncounted.restore()
 
 
 def claim_run(
