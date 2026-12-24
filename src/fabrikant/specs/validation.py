@@ -50,6 +50,7 @@ from ..secrets import redact_text
 from ..steps import ci_run, extra_context
 from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+from ..steps.review import _same_model
 from . import schema, snapshot, sources
 
 
@@ -399,7 +400,8 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
     project repository with the permissions it needs (:func:`push_identity_warnings`); a ``pr_review``
     ``escalate_on_fix_failure`` without any ``escalation`` step in the project
-    (:func:`_fix_escalation_warnings`). Warnings only, never validation errors.
+    (:func:`_fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same known model as the last
+    ``agent`` step before it (:func:`_review_model_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -419,7 +421,30 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec)
+    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec) + _review_model_warnings(spec)
+
+
+def _review_model_warnings(spec: dict) -> list[str]:
+    """``review``/``pr_review`` steps whose known model equals the last ``agent`` step's known model (ADR 0003).
+
+    Static counterpart of the runtime cold-critic check (reusing :func:`_same_model`); only warns when both
+    models are declared in the spec. An unknown model (e.g. from ``FABRIKANT_AGENT_MODEL`` or a connection)
+    stays silent, because the run-time check still catches it when the model is resolved."""
+    found: list[str] = []
+    for lname, ldef in (spec.get("loops") or {}).items():
+        if not isinstance(ldef, dict):
+            continue
+        builder_model = ""
+        for where, st in _walk_steps(ldef.get("steps"), f"loop {lname} step"):
+            if st.get("type") == "agent":
+                builder_model = str(st.get("model") or "")
+            elif st.get("type") in ("review", "pr_review"):
+                model = str(st.get("model") or "")
+                if _same_model(model, builder_model):
+                    found.append(
+                        _t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip())
+                    )
+    return found
 
 
 def _fix_escalation_warnings(spec: dict) -> list[str]:

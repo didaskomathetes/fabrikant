@@ -106,6 +106,19 @@ def _agent_spec(tmp_path, connection: str):
     return spec
 
 
+def test_cmd_validate_warns_about_same_review_model(tmp_path, capsys):
+    spec = tmp_path / "r.fabrikant.yaml"
+    spec.write_text(
+        f"name: r\nroot: {tmp_path}\nloops:\n  l:\n    steps:\n"
+        "      - {type: agent, prompt: x, model: m1}\n"
+        "      - {type: review, model: m1}\n"
+    )
+    with pytest.raises(SystemExit) as e:
+        cli.main(["validate", "--offline", str(spec)])
+    assert e.value.code == 0
+    assert "⚠ r: loop l step 1" in capsys.readouterr().out
+
+
 def test_cmd_validate_warns_on_unknown_connection(tmp_path, capsys):
     """An unknown `connection:` is host state → warning, no error exit (ADR 0052)."""
     with pytest.raises(SystemExit) as e:
