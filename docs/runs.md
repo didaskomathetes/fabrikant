@@ -365,8 +365,9 @@ restart during an attempt consumes it (`interrupted`). As long as the chain is `
 
 **One-off inventory reconciliation** (`fabrikant retry-backfill`, idempotent): creates a chain for triggers whose
 *entire* runs failed (inventory from before `retry` was introduced) — if the class of the last run is in `on` of
-the loop's policy → `pending` (starts on the next scheduler tick after the backoff; a `retry_after` of the last
-run counts, capped at `max_wait`), every other class → `exhausted` (lands in the "Shelved" list for review). The
+the loop's policy → `pending` (due after the backoff and `max_wait`-capped
+`retry_after` of the last run, and staggered per loop: the n-th pending chain is
+due at least n × 60 s after the backfill starts), every other class → `exhausted` (lands in the "Shelved" list for review). The
 old runs don't count against the budget — the first attempt is attempt 1 with the full budget. Whether the
 trigger still exists (issue closed, PR merged) is not checked by the reconciliation: the attempt queries GitHub on
 the first tick and then files the chain as `dismissed`. Existing chains and groups with non-failed runs stay

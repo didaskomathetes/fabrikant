@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import importlib.util
 import io
+import os
+import shlex
 import sys
+import time
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -97,3 +100,70 @@ def approve_gate(project: str, run_id: str, actor: str = "ann") -> None:
         service.respond(request_id, "approve", actor=Actor.human(actor, "operator"))
     else:
         STORE.approve(project, run_id, record, actor)
+
+
+class ProcessTreeProbe:
+    """FIFO witness that a background child was running and then died with its process group.
+
+    The created FIFO is opened non-blocking on the read end. The command opens its write end before
+    starting the background child, so the child inherits the descriptor and writes one line once it
+    runs. End-of-file arrives only when every holder of the write end is dead (zombies included), so
+    callers never poll PIDs or read ``/proc``."""
+
+    READY = b"started\n"
+    EOF_WAIT_S = 5.0
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.fifo = tmp_path / "process-tree.fifo"
+        os.mkfifo(self.fifo)
+        self._fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        write_end = shlex.quote(str(self.fifo))
+        self.command = [
+            "sh",
+            "-c",
+            f"exec 3>{write_end}; sh -c 'printf \"started\\n\" >&3; exec sleep 60' >/dev/null 2>&1 & wait",
+        ]
+        self._data = b""
+        self._no_writer = False
+
+    def __enter__(self) -> ProcessTreeProbe:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        os.close(self._fd)
+
+    def _poll(self) -> None:
+        while True:
+            try:
+                chunk = os.read(self._fd, 4096)
+            except BlockingIOError:
+                self._no_writer = False
+                return
+            if not chunk:
+                self._no_writer = True
+                return
+            self._data += chunk
+            self._no_writer = False
+
+    @property
+    def started(self) -> bool:
+        """Whether the background child has written its ready line (polls the FIFO)."""
+        self._poll()
+        return self.READY in self._data
+
+    def assert_killed(self, event: str, timeout: float = EOF_WAIT_S) -> None:
+        """Require that the child was running before ``event`` and that all writers are gone.
+
+        Raises:
+            AssertionError: the child never wrote its ready line before the event, or the FIFO still
+                has a writer after ``timeout`` seconds (the background child survived)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self._poll()
+            if self.started and self._no_writer:
+                return
+            if not self.started and self._no_writer:
+                raise AssertionError(f"background child was not running before {event}")
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"background child survived {event}: FIFO still has a writer")
+            time.sleep(0.02)

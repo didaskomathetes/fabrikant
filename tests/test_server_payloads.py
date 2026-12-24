@@ -169,7 +169,7 @@ def test_chain_payload_last_run_gone(monkeypatch):
 
 
 def _retry_setup(monkeypatch, chain, *, spec=None, key: str | None = "k", policy_max: int | None = 3):
-    monkeypatch.setattr(sp, "load_projects", lambda: {"p": spec} if spec is not None else {})
+    monkeypatch.setattr(sp, "load_project", lambda project: spec if project == "p" else None)
     monkeypatch.setattr(sp.retry_chains, "key_for_record", lambda s, loop, r: key)
     if isinstance(chain, Exception):
 
@@ -224,6 +224,14 @@ def test_run_retry_info_current_attempt_with_and_without_spec(monkeypatch):
 def test_run_retry_info_policy_missing(monkeypatch):
     _retry_setup(monkeypatch, _chain(state=ChainState.PENDING), spec={}, policy_max=None)
     assert sp.run_retry_info({"project": "p", "loop": "l", "id": "r1"})["max"] == 0
+
+
+def test_run_retry_info_reuses_spec_loaded_by_caller(monkeypatch):
+    chain = _chain(last_run_id="r1", state=ChainState.PENDING, next_attempt_at="t")
+    _retry_setup(monkeypatch, chain, spec={})
+    monkeypatch.setattr(sp, "load_project", lambda project: pytest.fail("must not reload the spec"))
+    passed = {"loops": {}}
+    assert sp.run_retry_info({"project": "p", "loop": "l", "id": "r1"}, passed, spec_loaded=True)["max"] == 3
 
 
 # -- projects_payload --------------------------------------------------------

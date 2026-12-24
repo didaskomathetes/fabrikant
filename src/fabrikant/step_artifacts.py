@@ -15,6 +15,7 @@ the artifact itself never invalidates the binding. Artifacts are limited by the 
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import shlex
@@ -25,9 +26,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import runartifacts
+from . import gitstage, runartifacts
 from .config import HARNESS_DIR, HARNESS_PRIVATE_DIR
 from .i18n import t
+
+log = logging.getLogger(__name__)
 
 ARTIFACTS_KEY = "artifacts"
 INPUTS_KEY = "inputs"
@@ -156,7 +159,10 @@ def tree_hash(workdir: str, exclude_paths: Iterable[str] = ()) -> str:
     with tempfile.TemporaryDirectory(prefix="fabrikant-tree-") as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         _git(top, "read-tree", "HEAD", env=env)
-        _git(top, "add", "-A", env=env)
+        plan = gitstage.add_all_plan(top)
+        for path in plan.skipped:
+            log.warning(t("gitstage.nested_repo_skipped", path=path))
+        _git(top, *plan.args, env={**env, **plan.env})
         for path in excluded:
             subprocess.run(
                 ["git", "-C", top, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", path],

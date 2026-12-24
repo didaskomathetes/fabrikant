@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 import urllib.error
 from collections.abc import Callable
+from dataclasses import dataclass
 from types import ModuleType
 
 from .. import cancellation
@@ -86,6 +87,21 @@ def _approval_stale_failure(pr_number: int, expected: str, actual: str) -> dict:
     return failed(
         t(
             "steps.pr_merge.approval_stale",
+            pr_number=pr_number,
+            expected=expected[:12],
+            head=(actual or "?")[:12],
+        ),
+        FailureKind.OUTCOME,
+    )
+
+
+def _head_moved_failure(pr_number: int, expected: str, actual: str, *, approved: bool) -> dict:
+    """A bound head (gate-approved or checked by this run) moved: ``outcome`` naming both heads, never a merge."""
+    if approved:
+        return _approval_stale_failure(pr_number, expected, actual)
+    return failed(
+        t(
+            "steps.pr_merge.checked_head_moved",
             pr_number=pr_number,
             expected=expected[:12],
             head=(actual or "?")[:12],
@@ -391,6 +407,159 @@ def _checks_outstanding(pr: PullRequest, checks: RequiredChecks | None) -> bool:
     return bool(_pending_blocker(pr, checks))
 
 
+@dataclass(frozen=True)
+class _MergeWaitConfig:
+    """Per-caller differences of a bounded merge wait (shared by the pre-merge and post-update paths).
+
+    ``head_failure`` pins the head being merged (pre-merge expected/approved head, post-update own head),
+    ``checks_head`` selects the head whose checks are read, ``checks_failed`` formats a red-checks failure,
+    ``merged_succeeds`` stops on an already-merged PR, ``behind_returns`` returns a behind PR for another
+    update instead of waiting on it as a blocker, and ``conflict_message`` is the conflict failure text."""
+
+    repo: str
+    pr_number: int
+    timeout_s: int | None
+    deadline: float | None
+    ctx: dict | None
+    conflict_message: str
+    include_behind: bool
+    behind_returns: bool
+    merged_succeeds: bool
+    head_failure: Callable[[PullRequest], dict | None]
+    checks_head: Callable[[PullRequest], str]
+    checks_failed: Callable[[PullRequest, RequiredChecks], dict]
+
+
+@dataclass
+class _MergeWaitResult:
+    """Result of a bounded merge wait: a finished failure, the freshest PR read, and whether it is behind
+    its base (the caller must update-branch again before merging)."""
+
+    failure: dict | None = None
+    pr: PullRequest | None = None
+    behind: bool = False
+
+
+def _wait_host_error(
+    e: Exception,
+    pr_number: int,
+    timeout_s: int | None,
+    deadline: float | None,
+    backoff: _HostErrorBackoff,
+    ctx: dict | None,
+) -> dict | None:
+    """Back off after a host error inside a bounded wait; ``transient`` once the deadline passed.
+
+    A wait without a deadline never reaches a host error (it returns before waiting on checks); raising here
+    guards that invariant instead of looping forever."""
+    if deadline is None:
+        raise RuntimeError("PR update wait host error without a deadline")
+    return _host_error_failure(e, pr_number, timeout_s, deadline, backoff, ctx)
+
+
+def _wait_fetch_pr(
+    provider: Provider,
+    config: _MergeWaitConfig,
+    current: PullRequest | None,
+    backoff: _HostErrorBackoff,
+) -> tuple[PullRequest | None, dict | None]:
+    """The PR to classify next: ``current`` when known, else a fresh read retried with backoff on host errors.
+
+    ``(None, None)`` means the error was backed off (slept) and the caller polls again."""
+    if current is not None:
+        return current, None
+    try:
+        return provider.get_pr(config.repo, config.pr_number), None
+    except _HOST_ERRORS as e:
+        return None, _wait_host_error(e, config.pr_number, config.timeout_s, config.deadline, backoff, config.ctx)
+
+
+def _wait_pr_result(pr: PullRequest, config: _MergeWaitConfig) -> _MergeWaitResult | None:
+    """Classify the PR itself (merged, head binding, conflict, behind) before the checks wait; ``None`` = continue."""
+    if config.merged_succeeds and pr.merged:
+        return _MergeWaitResult(pr=pr)
+    head_failure = config.head_failure(pr)
+    if head_failure is not None:
+        return _MergeWaitResult(failure=head_failure, pr=pr)
+    if conflicts_with_base(pr):
+        return _MergeWaitResult(
+            failure=_conflict(config.repo, config.pr_number, config.conflict_message),
+            pr=pr,
+        )
+    if config.behind_returns and pr.raw.get("mergeable_state") == _MERGEABLE_STATE_BEHIND:
+        deadline = config.deadline
+        if deadline is not None and time.monotonic() >= deadline:
+            return _MergeWaitResult(
+                failure=_wait_timeout_failure(config.pr_number, config.timeout_s, t("steps.pr_merge.blocker_behind")),
+                pr=pr,
+            )
+        return _MergeWaitResult(pr=pr, behind=True)
+    return None
+
+
+def _wait_checks_failure(pr: PullRequest, checks: RequiredChecks | None, config: _MergeWaitConfig) -> dict | None:
+    """The immediate ``outcome`` failure for red required checks or a review blocker, if any."""
+    if checks is not None and checks.failed:
+        return config.checks_failed(pr, checks)
+    return _review_failure(config.pr_number, checks, pr)
+
+
+def _wait_checks_result(
+    pr: PullRequest,
+    config: _MergeWaitConfig,
+    reader: _RequiredChecksReader,
+    backoff: _HostErrorBackoff,
+    deadline: float,
+) -> _MergeWaitResult | None:
+    """Read and classify the PR's checks; ``None`` = slept (host error or pending blocker), poll again."""
+    try:
+        checks = _checks_for_head(reader.read(), config.checks_head(pr))
+    except _HOST_ERRORS as e:
+        failure = _wait_host_error(e, config.pr_number, config.timeout_s, deadline, backoff, config.ctx)
+        if failure is not None:
+            return _MergeWaitResult(failure=failure, pr=pr)
+        return None
+    backoff.reset()
+    failure = _wait_checks_failure(pr, checks, config)
+    if failure is not None:
+        return _MergeWaitResult(failure=failure, pr=pr)
+    blocker = _pending_blocker(pr, checks, include_behind=config.include_behind)
+    if not blocker:
+        return _MergeWaitResult(pr=pr)
+    if time.monotonic() >= deadline:
+        return _MergeWaitResult(failure=_wait_timeout_failure(config.pr_number, config.timeout_s, blocker), pr=pr)
+    _sleep_until(_pm()._UPDATE_CHECKS_POLL_INTERVAL_S, deadline, config.ctx)
+    return None
+
+
+def _run_merge_wait(
+    provider: Provider,
+    reader: _RequiredChecksReader,
+    initial_pr: PullRequest | None,
+    config: _MergeWaitConfig,
+) -> _MergeWaitResult:
+    """The one bounded wait loop: host-error retry/backoff, head/conflict/checks/review classification,
+    deadline timeout and cancel-aware polling shared by the pre-merge and post-update waits."""
+    current = initial_pr
+    backoff = _HostErrorBackoff()
+    while True:
+        current, failure = _wait_fetch_pr(provider, config, current, backoff)
+        if failure is not None:
+            return _MergeWaitResult(failure=failure)
+        if current is None:
+            continue
+        result = _wait_pr_result(current, config)
+        if result is not None:
+            return result
+        deadline = config.deadline
+        if deadline is None:
+            return _MergeWaitResult(pr=current)
+        result = _wait_checks_result(current, config, reader, backoff, deadline)
+        if result is not None:
+            return result
+        current = None
+
+
 def _wait_before_merge(
     provider: Provider,
     repo: str,
@@ -401,6 +570,8 @@ def _wait_before_merge(
     timeout_s: int | None = None,
     expected_head: str = "",
     ctx: dict | None = None,
+    *,
+    expected_approved: bool | None = None,
 ) -> tuple[dict | None, PullRequest | None]:
     """Wait (until ``deadline`` on the monotonic clock) until the head being merged has no blocker.
 
@@ -413,60 +584,46 @@ def _wait_before_merge(
     retries it). ``deadline=None`` disables the wait entirely (``update_branch_checks_timeout: 0``).
 
     Returns ``(failure, last_pr)``: ``failure`` is the finished step result, else ``None`` (merge now).
+    ``expected_head`` pins the commit being merged: a different current head fails ``outcome`` naming both heads
+    (approval stale when ``expected_approved`` is not ``False``, checked-head moved otherwise).
     ``last_pr`` is the freshest PR read (``known_pr`` when never re-read, ``None`` when a read failed):
     the caller keeps it as the current read so a merge-queue refusal enqueues the head this wait ended on."""
     if deadline is None:
         return None, known_pr
     reader = reader or _RequiredChecksReader(provider, repo, pr_number)
-    pr: PullRequest | None = known_pr
-    backoff = _HostErrorBackoff()
-    while True:
-        if pr is None:
-            try:
-                pr = provider.get_pr(repo, pr_number)
-            except _HOST_ERRORS as e:
-                failure = _host_error_failure(e, pr_number, timeout_s, deadline, backoff, ctx)
-                if failure is not None:
-                    return failure, None
-                continue
-        if pr.merged:
-            return None, pr
+
+    def head_failure(pr: PullRequest) -> dict | None:
         if expected_head and pr.head_sha and pr.head_sha != expected_head:
-            return _approval_stale_failure(pr_number, expected_head, pr.head_sha), pr
-        if conflicts_with_base(pr):
-            return _conflict(repo, pr_number, t("steps.pr_merge.conflict_with_base")), pr
-        try:
-            checks = _checks_for_head(reader.read(), pr.head_sha)
-        except _HOST_ERRORS as e:
-            failure = _host_error_failure(e, pr_number, timeout_s, deadline, backoff, ctx)
-            if failure is not None:
-                return failure, pr
-            pr = None
-            continue
-        backoff.reset()
-        if checks is not None and checks.failed:
-            return (
-                failed(
-                    t(
-                        "steps.pr_merge.checks_failed",
-                        pr_number=pr_number,
-                        head=(pr.head_sha or checks.head_sha)[:12],
-                        checks=", ".join(checks.failed),
-                    ),
-                    FailureKind.OUTCOME,
-                ),
-                pr,
-            )
-        review = _review_failure(pr_number, checks, pr)
-        if review is not None:
-            return review, pr
-        blocker = _pending_blocker(pr, checks, include_behind=True)
-        if not blocker:
-            return None, pr
-        if time.monotonic() >= deadline:
-            return _wait_timeout_failure(pr_number, timeout_s, blocker), pr
-        _sleep_until(_pm()._UPDATE_CHECKS_POLL_INTERVAL_S, deadline, ctx)
-        pr = None
+            return _head_moved_failure(pr_number, expected_head, pr.head_sha, approved=expected_approved is not False)
+        return None
+
+    def checks_failed(pr: PullRequest, checks: RequiredChecks) -> dict:
+        return failed(
+            t(
+                "steps.pr_merge.checks_failed",
+                pr_number=pr_number,
+                head=(pr.head_sha or checks.head_sha)[:12],
+                checks=", ".join(checks.failed),
+            ),
+            FailureKind.OUTCOME,
+        )
+
+    config = _MergeWaitConfig(
+        repo=repo,
+        pr_number=pr_number,
+        timeout_s=timeout_s,
+        deadline=deadline,
+        ctx=ctx,
+        conflict_message=t("steps.pr_merge.conflict_with_base"),
+        include_behind=True,
+        behind_returns=False,
+        merged_succeeds=True,
+        head_failure=head_failure,
+        checks_head=lambda pr: pr.head_sha,
+        checks_failed=checks_failed,
+    )
+    result = _run_merge_wait(provider, reader, known_pr, config)
+    return result.failure, result.pr
 
 
 class _BranchUpdate:
@@ -485,9 +642,11 @@ class _BranchUpdate:
         reader: _RequiredChecksReader | None = None,
         ctx: dict | None = None,
         bound_head: str = "",
+        approved: bool = True,
     ) -> None:
         self.provider, self.repo, self.pr_number = provider, repo, pr_number
         self.bound_head = bound_head
+        self.approved = approved
         self.checks_timeout_s = checks_timeout_s
         self._ctx = ctx
         # The one checks deadline of the step (computed by the caller before any wait): every update
@@ -506,7 +665,9 @@ class _BranchUpdate:
         """Update while the PR is behind (at most ``_UPDATE_MAX_ROUNDS`` times); returns :attr:`head`."""
         pr = self.provider.get_pr(self.repo, self.pr_number)
         if self.bound_head and pr.head_sha and pr.head_sha != self.bound_head:
-            raise _UpdateBranchError(_approval_stale_failure(self.pr_number, self.bound_head, pr.head_sha))
+            raise _UpdateBranchError(
+                _head_moved_failure(self.pr_number, self.bound_head, pr.head_sha, approved=self.approved)
+            )
         for _ in range(_pm()._UPDATE_MAX_ROUNDS):
             self._ensure_own_head(pr)
             if conflicts_with_base(pr):
@@ -543,7 +704,9 @@ class _BranchUpdate:
                 except _HOST_ERRORS:
                     current = None
                 if current is not None and current.head_sha and current.head_sha != old_sha:
-                    raise _UpdateBranchError(_approval_stale_failure(self.pr_number, old_sha, current.head_sha)) from e
+                    raise _UpdateBranchError(
+                        _head_moved_failure(self.pr_number, old_sha, current.head_sha, approved=self.approved)
+                    ) from e
                 why = t("steps.pr_merge.update_rejected", status=e.code)
                 raise _UpdateBranchError(_conflict(self.repo, self.pr_number, why)) from e
             raise
@@ -585,85 +748,62 @@ class _BranchUpdate:
         A red required check, a review blocker or a conflict fails at once (``outcome``); a host error is
         retried with backoff inside the wait. ``None``: merge now (nothing pending). On the deadline with a
         blocker still there the step fails ``transient``. ``None`` as deadline: no checks wait."""
-        deadline = self._deadline
-        backoff = _HostErrorBackoff()
-        current: PullRequest | None = pr
-        while True:
-            if current is None:
-                try:
-                    current = self.provider.get_pr(self.repo, self.pr_number)
-                except _HOST_ERRORS as e:
-                    failure = self._host_error(e, backoff)
-                    if failure is not None:
-                        raise _UpdateBranchError(failure) from e
-                    continue
-            pr = current
-            self._ensure_own_head(pr)
-            if conflicts_with_base(pr):
-                why = t("steps.pr_merge.not_mergeable_after_update_branch")
-                raise _UpdateBranchError(_conflict(self.repo, self.pr_number, why))
-            if pr.raw.get("mergeable_state") == _MERGEABLE_STATE_BEHIND:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise _UpdateBranchError(
-                        _wait_timeout_failure(self.pr_number, self.checks_timeout_s, t("steps.pr_merge.blocker_behind"))
-                    )
-                return pr
-            if deadline is None:
-                return None
-            try:
-                checks = _checks_for_head(self._checks.read(), self.head)
-            except _HOST_ERRORS as e:
-                failure = self._host_error(e, backoff)
-                if failure is not None:
-                    raise _UpdateBranchError(failure) from e
-                current = None
-                continue
-            backoff.reset()
-            if checks is not None and checks.failed:
-                raise _UpdateBranchError(
-                    failed(
-                        t(
-                            "steps.pr_merge.update_checks_failed",
-                            pr_number=self.pr_number,
-                            head=self.head[:12],
-                            checks=", ".join(checks.failed),
-                        ),
-                        FailureKind.OUTCOME,
-                    )
-                )
-            review = _review_failure(self.pr_number, checks, pr)
-            if review is not None:
-                raise _UpdateBranchError(review)
-            blocker = _pending_blocker(pr, checks)
-            if not blocker:
-                return None
-            if time.monotonic() >= deadline:
-                raise _UpdateBranchError(_wait_timeout_failure(self.pr_number, self.checks_timeout_s, blocker))
-            _sleep_until(_pm()._UPDATE_CHECKS_POLL_INTERVAL_S, deadline, self._ctx)
-            current = None
+        config = _MergeWaitConfig(
+            repo=self.repo,
+            pr_number=self.pr_number,
+            timeout_s=self.checks_timeout_s,
+            deadline=self._deadline,
+            ctx=self._ctx,
+            conflict_message=t("steps.pr_merge.not_mergeable_after_update_branch"),
+            include_behind=False,
+            behind_returns=True,
+            merged_succeeds=False,
+            head_failure=self._own_head_failure,
+            checks_head=lambda _pr: self.head,
+            checks_failed=self._update_checks_failed,
+        )
+        result = _run_merge_wait(self.provider, self._checks, pr, config)
+        if result.failure is not None:
+            raise _UpdateBranchError(result.failure)
+        return result.pr if result.behind else None
+
+    def _update_checks_failed(self, _pr: PullRequest, checks: RequiredChecks) -> dict:
+        """A red required check on the head this update-branch created (``outcome``)."""
+        return failed(
+            t(
+                "steps.pr_merge.update_checks_failed",
+                pr_number=self.pr_number,
+                head=self.head[:12],
+                checks=", ".join(checks.failed),
+            ),
+            FailureKind.OUTCOME,
+        )
 
     def _host_error(self, e: Exception, backoff: _HostErrorBackoff) -> dict | None:
         """Retry after a host error inside the update wait; ``transient`` once the deadline passed."""
-        if self._deadline is None:
-            raise RuntimeError("PR update wait host error without a deadline")
-        return _host_error_failure(e, self.pr_number, self.checks_timeout_s, self._deadline, backoff, self._ctx)
+        return _wait_host_error(e, self.pr_number, self.checks_timeout_s, self._deadline, backoff, self._ctx)
+
+    def _own_head_failure(self, pr: PullRequest) -> dict | None:
+        """Failure when a head other than the one update-branch created was pushed by someone else."""
+        if not self.head or pr.head_sha == self.head:
+            return None
+        if self.bound_head:
+            return _head_moved_failure(self.pr_number, self.head, pr.head_sha or "?", approved=self.approved)
+        return failed(
+            t(
+                "steps.pr_merge.update_head_moved",
+                pr_number=self.pr_number,
+                expected=self.head[:12],
+                head=(pr.head_sha or "?")[:12],
+            ),
+            FailureKind.OUTCOME,
+        )
 
     def _ensure_own_head(self, pr: PullRequest) -> None:
         """A head other than the one update-branch created was pushed by someone else: never merge it."""
-        if self.head and pr.head_sha != self.head:
-            if self.bound_head:
-                raise _UpdateBranchError(_approval_stale_failure(self.pr_number, self.head, pr.head_sha or "?"))
-            raise _UpdateBranchError(
-                failed(
-                    t(
-                        "steps.pr_merge.update_head_moved",
-                        pr_number=self.pr_number,
-                        expected=self.head[:12],
-                        head=(pr.head_sha or "?")[:12],
-                    ),
-                    FailureKind.OUTCOME,
-                )
-            )
+        failure = self._own_head_failure(pr)
+        if failure is not None:
+            raise _UpdateBranchError(failure)
 
 
 def _update_branch_if_behind(
@@ -678,8 +818,12 @@ def _update_branch_if_behind(
 ) -> str:
     """Bring the PR branch up to the base if it is behind; returns the head to merge ("" = unchanged).
 
-    ``bound_head``: the approved head; a different current head fails stale. When omitted, an approved head in
-    ``ctx`` binds the update. See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
+    ``bound_head``: an explicit bound head (an approved head); a different current head fails stale. When omitted,
+    the approved head in ``ctx`` binds the update, else the head the run checked for this PR (verified fix push or
+    trigger head). See :class:`_BranchUpdate`; any failure raises :class:`_UpdateBranchError`."""
     timeout_s = _pm()._UPDATE_CHECKS_WAIT_TIMEOUT_S if checks_timeout_s is None else checks_timeout_s
-    bound = bound_head or approved_head(ctx, pr_number)
-    return _BranchUpdate(provider, repo, pr_number, timeout_s, deadline, reader, ctx, bound).run()
+    approved = approved_head(ctx, pr_number)
+    bound = bound_head or approved or _pm()._trigger_head(ctx or {}, pr_number)
+    return _BranchUpdate(
+        provider, repo, pr_number, timeout_s, deadline, reader, ctx, bound, approved=bool(bound_head or approved)
+    ).run()
