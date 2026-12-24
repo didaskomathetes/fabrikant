@@ -47,6 +47,65 @@ def test_valid_minimal_spec():
     assert validate_spec(_valid_spec()) == []
 
 
+def test_validate_spec_reuses_result_by_content_and_returns_copy(monkeypatch):
+    """Same content (also with different key order / other internal keys) validates once; a mutated
+    returned list does not affect later results."""
+    from fabrikant import specschema
+
+    specschema._SCHEMA_CACHE.clear()
+    calls = []
+    validator = specschema._validator()
+
+    class CountingValidator:
+        def iter_errors(self, instance):
+            calls.append(instance)
+            return validator.iter_errors(instance)
+
+    monkeypatch.setattr(specschema, "_validator", CountingValidator)
+    spec = _valid_spec()
+    result = validate_spec(spec)
+    assert result == []
+    result.append("mutated")
+    reordered = {"loops": spec["loops"], "name": spec["name"], "_path": "/elsewhere"}
+    assert validate_spec(reordered) == []
+    assert len(calls) == 1
+    changed = _with_step({"type": "shell", "cmd": 1})
+    assert validate_spec(changed)
+    assert len(calls) == 2
+
+
+def test_validate_spec_cache_freeze_handles_containers_and_objects():
+    from fabrikant import specschema
+
+    assert specschema._freeze({"a": [1, 2], "b": (3,)}) == specschema._freeze({"b": (3,), "a": [1, 2]})
+    assert specschema._freeze({1, 2}) == specschema._freeze({2, 1})
+    assert specschema._freeze(b"x") == ("bytes", b"x")
+    assert specschema._freeze(object())[0] == "object"
+
+
+def test_validate_spec_caches_error_results_and_returns_copy():
+    from fabrikant import specschema
+
+    specschema._SCHEMA_CACHE.clear()
+    spec = _with_step({"type": "shell", "cmd": 1})
+    first = validate_spec(spec)
+    assert first
+    first.clear()
+    assert validate_spec(spec)
+
+
+def test_validate_spec_cache_is_bounded(monkeypatch):
+    from fabrikant import specschema
+
+    specschema._SCHEMA_CACHE.clear()
+    monkeypatch.setattr(specschema, "_SCHEMA_CACHE_MAX", 3)
+    for i in range(5):
+        spec = _valid_spec()
+        spec["description"] = f"p{i}"
+        assert validate_spec(spec) == []
+    assert len(specschema._SCHEMA_CACHE) == 3
+
+
 def test_valid_full_spec():
     spec = _valid_spec()
     spec.update(

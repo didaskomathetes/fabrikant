@@ -43,7 +43,7 @@ from .runmeta import run_meta
 from .runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
 from .runstore import PreconditionError
 from .server_handler_base import HandlerBase
-from .specs import load_projects, run_var_conflict
+from .specs import load_project, run_var_conflict
 
 
 class RunStartResult(NamedTuple):
@@ -131,18 +131,19 @@ class RunEndpointsMixin(HandlerBase):
         """GET /api/run/<id>"""
         r = get_run(rid, self._query_param("project"))
         if r:
-            retry = self._run_retry_info(r)
+            project = str(r.get("project") or "")
+            spec = load_project(project) if project else None
+            retry = self._run_retry_info(r, spec, spec_loaded=True)
             if retry:
                 r = {**r, "retry": retry}
-            r = {**r, "meta": run_meta(load_projects().get(str(r.get("project") or "")), r)}
-            parsed = parse_runs([r], str(r.get("project") or ""))
+            r = {**r, "meta": run_meta(spec, r)}
+            parsed = parse_runs([r], project)
             if parsed:
                 r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
             if decision := _waiting_decision(r):
                 r = {**r, "decision": decision}
             if is_queued_resume(r):
-                project = str(r.get("project") or "")
-                line = queued_resumes(load_records(project), {project: load_projects().get(project) or {}})
+                line = queued_resumes(load_records(project), {project: spec or {}})
                 r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
             r = mask_run_state(r)
         self._json(r, 200 if r else 404)
