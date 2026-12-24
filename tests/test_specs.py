@@ -670,6 +670,57 @@ def test_load_projects_marks_broken_spec_with_error(projects_dir, tmp_path):
     assert "type" in projects["broken"]["_error"]
 
 
+def test_load_projects_reuses_parse_and_schema_and_sees_changed_content(projects_dir, tmp_path, monkeypatch):
+    """Unchanged files are neither re-parsed nor re-validated by the JSON schema; changed content is
+    picked up even when size and mtime stay identical, and mutations of returned specs do not leak."""
+    import os
+
+    from fabrikant import spec_yaml, specschema
+
+    spec_yaml._parse_yaml.cache_clear()
+    specschema._SCHEMA_CACHE.clear()
+    path = projects_dir / "cached.fabrikant.yaml"
+    text = f"name: cached\nroot: {tmp_path}\nloops:\n  l:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
+    path.write_text(text, encoding="utf-8")
+
+    parse_calls = []
+    original_parse = spec_yaml._parse_with
+
+    def parse_spy(loader_type, source):
+        parse_calls.append(source)
+        return original_parse(loader_type, source)
+
+    monkeypatch.setattr(spec_yaml, "_parse_with", parse_spy)
+    schema_calls = []
+    validator = specschema._validator()
+
+    class CountingValidator:
+        def iter_errors(self, instance):
+            schema_calls.append(instance)
+            return validator.iter_errors(instance)
+
+    monkeypatch.setattr(specschema, "_validator", CountingValidator)
+
+    first = specs.load_projects()["cached"]
+    assert len(parse_calls) == 1
+    assert len(schema_calls) == 1
+    first["loops"]["l"]["steps"][0]["cmd"] = "mutated"
+    first["loops"]["extra"] = {"steps": []}
+    second = specs.load_projects()["cached"]
+    assert len(parse_calls) == 1
+    assert len(schema_calls) == 1
+    assert second["loops"]["l"]["steps"][0]["cmd"] == "echo hi"
+    assert "extra" not in second["loops"]
+
+    stat = path.stat()
+    path.write_text(text.replace("echo hi", "echo yo"), encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    third = specs.load_projects()["cached"]
+    assert len(parse_calls) == 2
+    assert len(schema_calls) == 2
+    assert third["loops"]["l"]["steps"][0]["cmd"] == "echo yo"
+
+
 # ---------------------------------------------------------------- approval loop (ADR 0011)
 def _approval_loop_spec(root: str) -> dict:
     """The `approval` loop from projects/fabrikant.fabrikant.yaml (ADR 0011).

@@ -43,7 +43,7 @@ from .runs import (
     select_pending_approvals,
     slot_snapshot,
 )
-from .specs import load_projects
+from .specs import load_project, load_projects
 
 #: Parameters that switch GET /api/runs into the paginated search mode.
 RUN_SEARCH_PARAMS = ("q", "from", "to", "status", "loop", "cursor", "failure_kind")
@@ -150,7 +150,9 @@ def chain_payload(chain: retry_chains.RetryChain) -> dict[str, Any]:
     }
 
 
-def run_retry_info(r: dict[str, Any]) -> dict[str, Any] | None:
+def run_retry_info(
+    r: dict[str, Any], spec: dict[str, Any] | None = None, *, spec_loaded: bool = False
+) -> dict[str, Any] | None:
     """Retry-chain info for a run (ADR 0036, decision 6).
 
     State + next attempt, so the modal can show "Attempt n/max, next
@@ -158,10 +160,12 @@ def run_retry_info(r: dict[str, Any]) -> dict[str, Any] | None:
     canonical trigger), the chain has already ended or the run
     is not the chain's current attempt (``last_run_id``/
     ``claimed_run_id``) — older attempts of the same key show
-    no chain info."""
+    no chain info. Callers that already loaded the project's spec pass it
+    with ``spec_loaded=True`` so it is not loaded again."""
     project = str(r.get("project") or "")
     loop = str(r.get("loop") or "")
-    spec = load_projects().get(project)
+    if not spec_loaded:
+        spec = load_project(project) if project else None
     key = retry_chains.key_for_record(spec, loop, r)
     if not key:
         return None

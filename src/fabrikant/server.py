@@ -230,8 +230,10 @@ class FabrikantHandler(
         """A retry chain for the UI (shaping: :func:`fabrikant.server_payloads.chain_payload`)."""
         return server_payloads.chain_payload(chain)
 
-    def _run_retry_info(self, r: dict) -> dict | None:
+    def _run_retry_info(self, r: dict, spec: dict | None = None, *, spec_loaded: bool = False) -> dict | None:
         """Retry-chain info for a run (shaping: :func:`fabrikant.server_payloads.run_retry_info`)."""
+        if spec_loaded:
+            return server_payloads.run_retry_info(r, spec, spec_loaded=True)
         return server_payloads.run_retry_info(r)
 
     def _projects_payload(self):
