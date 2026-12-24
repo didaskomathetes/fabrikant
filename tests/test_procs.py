@@ -2,37 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import time
 
 import pytest
+from helpers import ProcessTreeProbe
 
 from fabrikant import procs
 
-# Start the grandchild in the background, record its PID, then wait (keeps the group alive).
-SPAWN_GRANDCHILD = 'sleep 30 & echo $! > "$PIDFILE"; wait'
 DEATH_WAIT_S = 3.0
-
-
-def _wait_dead(pid: int) -> bool:
-    deadline = time.time() + DEATH_WAIT_S
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        time.sleep(0.05)
-    return False
-
-
-def _grandchild_pid(pidfile) -> int:
-    deadline = time.time() + DEATH_WAIT_S
-    while not (pidfile.is_file() and pidfile.read_text().strip()):
-        assert time.time() < deadline, "grandchild wrote no PID"
-        time.sleep(0.02)
-    return int(pidfile.read_text())
 
 
 def test_run_group_returns_output_and_code():
@@ -56,17 +38,42 @@ def test_run_group_bytes_mode_cancel_decodes_partial_output():
     assert not procs._live
 
 
-@pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_run_group_timeout_kills_grandchildren(tmp_path):
     """Regression: subprocess.run killed only `sh`; the actual command kept running."""
-    pidfile = tmp_path / "pid"
-    env = {**os.environ, "PIDFILE": str(pidfile)}
-    t0 = time.time()
-    with pytest.raises(subprocess.TimeoutExpired):
-        procs.run_group(["sh", "-c", SPAWN_GRANDCHILD], timeout=1, env=env)
-    assert time.time() - t0 < DEATH_WAIT_S
-    assert _wait_dead(_grandchild_pid(pidfile))
+    with ProcessTreeProbe(tmp_path) as probe:
+        with pytest.raises(subprocess.TimeoutExpired):
+            procs.run_group(probe.command, timeout=3)
+        probe.assert_killed("the timeout")
     assert not procs._live
+
+
+def test_process_tree_probe_reports_surviving_background_child(tmp_path):
+    """Only the direct child dies: the background child keeps the FIFO open, so the probe fails."""
+    with ProcessTreeProbe(tmp_path) as probe:
+        proc = subprocess.Popen(
+            probe.command,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not probe.started:
+                assert time.monotonic() < deadline, "background child did not start"
+                time.sleep(0.02)
+            proc.kill()
+            proc.wait()
+            with pytest.raises(AssertionError, match="background child survived the timeout"):
+                probe.assert_killed("the timeout", timeout=0.5)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+def test_process_tree_probe_reports_child_not_running(tmp_path):
+    with ProcessTreeProbe(tmp_path) as probe, pytest.raises(AssertionError, match="not running before the timeout"):
+        probe.assert_killed("the timeout")
 
 
 def test_kill_all_kills_tracked_groups():
