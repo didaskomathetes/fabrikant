@@ -33,6 +33,9 @@ FORBIDDEN = -32003
 INVALID_REQUEST = -32600
 #: Request headers never handed to the app (credentials stay with the endpoint; the host is fixed).
 _DROPPED_HEADERS = ("authorization", "cookie", "host")
+# Fixed English errors of the hosted MCP-shaped endpoints (model inputs never depend on FABRIKANT_LANG).
+BODY_TOO_LARGE = "request body too large (limit {limit} bytes)"
+HOSTED_ORIGIN_REFUSED = "requests with an Origin header are refused: the hosted MCP endpoint is not for web pages"
 
 # The SDK logs every stateless exchange at INFO; the server's log stays for warnings.
 for _name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):

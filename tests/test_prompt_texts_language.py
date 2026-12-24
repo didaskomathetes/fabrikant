@@ -54,6 +54,38 @@ _REMOVED_KEYS = {
     "steps.extra_context.not_available",
     "steps.extra_context.omitted_total_budget_for_extra",
     "context.truncated",
+    "context.omitted_middle",
+    "copilot.no_run_log",
+    "copilot.result_too_large",
+    "copilot.masked_in_patch",
+    "copilot.unknown_project",
+    "copilot.tool_not_allowed",
+    "copilot.arguments_not_object",
+    "copilot.tool_failed",
+    "copilot.mcp_unauthorized",
+    "copilot.mcp_body_too_large",
+    "copilot.mcp_budget",
+    "copilot.no_principal",
+    "mcp.no_caller",
+    "mcp.role_refused",
+    "mcp.hosted_unauthorized",
+    "mcp.hosted_forbidden",
+    "mcp.hosted_origin",
+    "mcp.hosted_method",
+    "memory_gateway.unauthorized",
+    "memory_gateway.run_token_invalid",
+    "memory_gateway.body_too_large",
+    "memory_gateway.bad_body",
+    "memory_gateway.unknown_tool",
+    "memory_gateway_service.session_unknown",
+    "memory_gateway_service.bad_registration",
+    "memory_gateway_service.method_not_allowed",
+    "memory_gateway_service.upstream_error",
+    "memory_gateway_service.upstream_http",
+    "memory_gateway_service.upstream_unreachable",
+    "memory_gateway_service.upstream_disabled",
+    "memory_gateway_service.bad_response",
+    "memory_gateway_service.response_too_large",
 }
 
 
@@ -332,6 +364,55 @@ def test_copilot_tool_limit_messages_are_fixed_english(monkeypatch):
         "role": "user",
         "content": "The tool-call limit (1 rounds) is reached. Answer now with what you have read.",
     }
+
+
+def test_cap_output_omitted_marker_is_fixed_english(monkeypatch):
+    from fabrikant.excerpt import OMITTED_MIDDLE, cap_output
+
+    en_out = _under(monkeypatch, "en", lambda: cap_output("abcdefghij", 4))
+    de_out = _under(monkeypatch, "de", lambda: cap_output("abcdefghij", 4))
+    assert en_out == de_out == f"ab\n{OMITTED_MIDDLE.format(n=6)}\nij"
+
+
+def test_copilot_tool_errors_are_fixed_english(monkeypatch):
+    scope = ChatScope(user="u", chat_id="c", tools=frozenset())
+
+    def errors():
+        return (
+            tools.call("list_projects", {}, scope),
+            tools.call("get_spec", [], ChatScope(user="u", chat_id="c", tools=frozenset({"get_spec"}))),
+        )
+
+    en_errors = _under(monkeypatch, "en", errors)
+    de_errors = _under(monkeypatch, "de", errors)
+    assert en_errors == de_errors
+    assert en_errors[0].error and "tool not allowed: list_projects" in en_errors[0].text
+    assert en_errors[1].error and "arguments must be a JSON object" in en_errors[1].text
+
+
+def test_memory_gateway_error_responses_are_fixed_english(monkeypatch):
+    def errors():
+        monkeypatch.delenv(gateway.TOKEN_VAR, raising=False)
+        no_route = gateway.handle({}, b"{}")
+        monkeypatch.setenv(gateway.TOKEN_VAR, "credential")
+        unauthorized = gateway.handle({}, b"{}")
+        svc = gateway_service.GatewayService(
+            gateway_service.GatewayConfig(
+                server_url="http://127.0.0.1:1", credential="credential", listen=("127.0.0.1", 0)
+            )
+        )
+        refused = svc.handle_mcp(
+            {"Content-Type": "application/json"},
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_list"}}',
+        )
+        return no_route, unauthorized, refused.body
+
+    en_out = _under(monkeypatch, "en", errors)
+    de_out = _under(monkeypatch, "de", errors)
+    assert en_out == de_out
+    assert en_out[0] == (404, {"error": "unknown route"})
+    assert en_out[1] == (401, {"error": gateway.UNAUTHORIZED})
+    assert b"the memory session is unknown or has ended" in en_out[2]
 
 
 def test_memory_gateway_mcp_tool_descriptions_are_fixed_english(monkeypatch):

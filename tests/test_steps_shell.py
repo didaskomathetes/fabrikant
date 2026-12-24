@@ -54,7 +54,7 @@ def test_shell_long_failure_output_keeps_head_and_tail(tmp_path, monkeypatch):
     monkeypatch.setattr("fabrikant.excerpt.cap_output.__defaults__", (200,))
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "echo START; seq 1 500; echo VERDICT; exit 1"}, NOOP)
     assert res["output"].startswith("START") and res["output"].rstrip().endswith("VERDICT")
-    assert "Zeichen ausgelassen" in res["output"]
+    assert "characters omitted" in res["output"]
 
 
 def test_shell_long_failure_output_keeps_marker_in_the_middle(tmp_path, monkeypatch):
@@ -78,7 +78,7 @@ def test_cap_output_short_and_empty_unchanged():
     from fabrikant.excerpt import cap_output
 
     assert cap_output(None) == "" and cap_output("abc", 3) == "abc"
-    assert cap_output("abcdefghij", 4) == "ab\n…[6 Zeichen ausgelassen]…\nij"
+    assert cap_output("abcdefghij", 4) == "ab\n…[6 characters omitted]…\nij"
 
 
 def test_shell_inline_substitution(tmp_path):
