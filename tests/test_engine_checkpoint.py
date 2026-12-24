@@ -304,3 +304,33 @@ def test_agent_loop_saves_and_recovers_checkpoint_by_pr_head_branch(
     assert "wiederhergestellt" not in _log(runs_dir, name, third)
     third_steps = {s["name"]: s for s in (get_run(third["id"], name) or {})["steps"]}
     assert third_steps["check"]["status"] == "fail"  # another PR branch of the same issue starts fresh
+
+
+def test_pushed_workspace_target_ignores_an_applied_push_without_a_pushed_sha(monkeypatch):
+    """An applied ``git_push`` without the server-set pushed SHA is not a reconciliation target (#339)."""
+    from types import SimpleNamespace
+
+    from fabrikant import engine_checkpoint
+    from fabrikant.decisions import git_push, service
+    from fabrikant.runmodel import DecisionStatus
+
+    rn = SimpleNamespace(record={"approval": {"decision_request": "dr_test"}})
+    req = SimpleNamespace(
+        kind=git_push.KIND,
+        status=DecisionStatus.APPLIED,
+        subject={"branch": "work"},
+        context={},
+    )
+    monkeypatch.setattr(service, "get", lambda request_id: req)
+
+    assert engine_checkpoint._pushed_workspace_target(rn) is None  # type: ignore[arg-type]
+
+    req.context[git_push.PUSHED_SHA_CONTEXT] = "abc123"
+    assert engine_checkpoint._pushed_workspace_target(rn) == ("work", "abc123", "")  # type: ignore[arg-type]
+
+    def unavailable(_request_id):
+        raise RuntimeError("decision store unavailable")
+
+    monkeypatch.setattr(service, "get", unavailable)
+    with pytest.raises(RuntimeError, match="decision store unavailable"):
+        engine_checkpoint._pushed_workspace_target(rn)  # type: ignore[arg-type]

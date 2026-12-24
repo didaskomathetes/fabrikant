@@ -18,7 +18,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from . import agent_state, checkpoint, config, gitops, pauseartifacts, pushtarget, retry_chains, runartifacts
-from .decisions.model import DecisionRequest
+from .approval import ApprovalRequest
+from .decisions.model import DecisionRequest, RequestNotFound
 from .decisions.runlink import run_vars
 from .failures import GitError
 from .gitops import run_worktree_path
@@ -211,9 +212,32 @@ def _save_pause_artifacts(rn: _Run) -> bool:
     return saved and recorded
 
 
+def _pushed_workspace_target(rn: _Run) -> tuple[str, str, str] | None:
+    """The approved push whose commit the resumed workspace reconciles to: ``(branch, pushed_sha, run_head)``.
+
+    Only an ``applied`` ``git_push`` request with the pushed SHA in its server-set context qualifies; a rejected,
+    failed or still-pending request changes nothing in the workspace (#339)."""
+    approval = ApprovalRequest.from_dict((getattr(rn, "record", None) or {}).get("approval"))
+    if not approval.decision_request:
+        return None
+    from .decisions import git_push, service
+
+    try:
+        req = service.get(approval.decision_request)
+    except RequestNotFound:
+        return None
+    if req.kind != git_push.KIND or req.status is not DecisionStatus.APPLIED:
+        return None
+    sha = str(req.context.get(git_push.PUSHED_SHA_CONTEXT) or "")
+    branch = str(req.subject.get("branch") or "")
+    if not sha:
+        return None
+    return branch, sha, str(req.context.get("head_sha") or "")
+
+
 def _restore_pause_artifacts(rn: _Run) -> bool:
     """Restore the paused run's workspace and agent state from the run-artifact store (ADR 0075, #141); best
-    effort."""
+    effort. An approved ``git_push`` reconciles the restored workspace to the pushed commit first (#339)."""
     if rn.base is None:
         return False
     record = getattr(rn, "record", None) or {}
@@ -226,13 +250,29 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     workspace_digest = str(record.get(pauseartifacts.DIGEST_FIELD) or "")
     agent_digest = str(record.get(pauseartifacts.AGENT_DIGEST_FIELD) or "")
     restored = False
+    target = _pushed_workspace_target(rn)
+    pushed_branch, pushed_sha, run_head = target if target else ("", "", "")
     if _owns_workspace(rn):
         try:
             restored = pauseartifacts.restore_workspace(
-                rn.project, rn.run_id, rn.base, store, expected_digest=workspace_digest, emit=rn.emit
+                rn.project,
+                rn.run_id,
+                rn.base,
+                store,
+                expected_digest=workspace_digest,
+                emit=rn.emit,
+                pushed_sha=pushed_sha,
+                pushed_branch=pushed_branch,
+                run_head=run_head,
             )
+        except pauseartifacts.WorkspaceReconcileError:
+            raise  # a pushed tree mismatch stops the resume; never continue on a stale base
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
             rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        if target and not restored:
+            pauseartifacts.reconcile_pushed_workspace(
+                rn.project, rn.run_id, rn.base, pushed_branch, pushed_sha, run_head=run_head
+            )
     state = None
     try:
         state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store, expected_digest=agent_digest)
@@ -241,7 +281,7 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     if state is not None:
         rn.agent_sessions = list(state.session_ids)
         rn.restored_checkpoints = pauseartifacts.checkpoint_vars(state.checkpoints)
-    if restored or state is not None:
+    if restored or state is not None or target:
         rn.emit(_t("engine.pause_artifacts_restored", run_id=rn.run_id))
     return restored
 
