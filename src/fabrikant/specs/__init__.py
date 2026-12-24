@@ -62,9 +62,6 @@ from .core import (
     _checked_push_identities as _checked_push_identities,
 )
 from .core import (
-    _fix_escalation_warnings as _fix_escalation_warnings,
-)
-from .core import (
     _fix_round_int as _fix_round_int,
 )
 from .core import (

@@ -146,3 +146,21 @@ def test_the_inbox_lists_memory_changes_as_their_own_kind(page, fabrikant_url, f
     page.wait_for_selector("#inbox .inboxrow")
     assert "Memory-Änderung" in page.inner_text("#inbox .inboxrow .inboxkind")
     assert "neues Memory: New endpoints use the v2 router" in page.inner_text("#inbox .inboxrow")
+
+
+def test_scopes_label_names_a_global_memory_as_global_not_the_whole_project(page, fabrikant_url, fabrikant_home):
+    mid = _create(project=None, kind="fact", title="Global fact", scopes=[])
+    page.goto(f"{fabrikant_url}/#/memory/{mid}")
+    page.wait_for_selector("#memory .memversion")
+    scopes = page.locator("#memory .memversion").first.inner_text()
+    assert "jedes Projekt (global)" in scopes and "das ganze Projekt" not in scopes
+
+    req = memory_change.propose(AGENT, op="create", project=None, memory={**CONTENT, "scopes": []}, reason="global")
+    page.goto(f"{fabrikant_url}/#/requests/{req.id}")
+    page.wait_for_selector("#inbox .mcnew")
+    review = page.inner_text("#inbox .mcnew")
+    assert "jedes Projekt (global)" in review and "das ganze Projekt" not in review
+
+    # A project memory without scope bindings still covers the whole project.
+    html = page.evaluate("memoryContentHtml({kind: 'fact', title: 'T', body: 'B', scopes: [], tags: []}, 'uitest')")
+    assert "das ganze Projekt" in html and "jedes Projekt (global)" not in html

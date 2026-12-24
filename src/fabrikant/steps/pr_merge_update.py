@@ -432,12 +432,13 @@ class _MergeWaitConfig:
 
 @dataclass
 class _MergeWaitResult:
-    """Result of a bounded merge wait: a finished failure, the freshest PR read, and whether it is behind
-    its base (the caller must update-branch again before merging)."""
+    """Result of a bounded merge wait: a finished failure, the freshest PR read, whether it is behind
+    its base (the caller must update-branch again before merging), and the host error that ended it, if any."""
 
     failure: dict | None = None
     pr: PullRequest | None = None
     behind: bool = False
+    cause: Exception | None = None
 
 
 def _wait_host_error(
@@ -462,16 +463,18 @@ def _wait_fetch_pr(
     config: _MergeWaitConfig,
     current: PullRequest | None,
     backoff: _HostErrorBackoff,
-) -> tuple[PullRequest | None, dict | None]:
+) -> tuple[PullRequest | None, dict | None, Exception | None]:
     """The PR to classify next: ``current`` when known, else a fresh read retried with backoff on host errors.
 
-    ``(None, None)`` means the error was backed off (slept) and the caller polls again."""
+    ``(None, None, None)`` means the error was backed off (slept) and the caller polls again. A finished failure
+    comes with the host error that caused it (``None`` when it timed out without one for the caller to chain)."""
     if current is not None:
-        return current, None
+        return current, None, None
     try:
-        return provider.get_pr(config.repo, config.pr_number), None
+        return provider.get_pr(config.repo, config.pr_number), None, None
     except _HOST_ERRORS as e:
-        return None, _wait_host_error(e, config.pr_number, config.timeout_s, config.deadline, backoff, config.ctx)
+        failure = _wait_host_error(e, config.pr_number, config.timeout_s, config.deadline, backoff, config.ctx)
+        return None, failure, e if failure is not None else None
 
 
 def _wait_pr_result(pr: PullRequest, config: _MergeWaitConfig) -> _MergeWaitResult | None:
@@ -517,7 +520,7 @@ def _wait_checks_result(
     except _HOST_ERRORS as e:
         failure = _wait_host_error(e, config.pr_number, config.timeout_s, deadline, backoff, config.ctx)
         if failure is not None:
-            return _MergeWaitResult(failure=failure, pr=pr)
+            return _MergeWaitResult(failure=failure, pr=pr, cause=e)
         return None
     backoff.reset()
     failure = _wait_checks_failure(pr, checks, config)
@@ -543,9 +546,9 @@ def _run_merge_wait(
     current = initial_pr
     backoff = _HostErrorBackoff()
     while True:
-        current, failure = _wait_fetch_pr(provider, config, current, backoff)
+        current, failure, cause = _wait_fetch_pr(provider, config, current, backoff)
         if failure is not None:
-            return _MergeWaitResult(failure=failure)
+            return _MergeWaitResult(failure=failure, cause=cause)
         if current is None:
             continue
         result = _wait_pr_result(current, config)
@@ -764,6 +767,8 @@ class _BranchUpdate:
         )
         result = _run_merge_wait(self.provider, self._checks, pr, config)
         if result.failure is not None:
+            if result.cause is not None:
+                raise _UpdateBranchError(result.failure) from result.cause
             raise _UpdateBranchError(result.failure)
         return result.pr if result.behind else None
 
@@ -778,10 +783,6 @@ class _BranchUpdate:
             ),
             FailureKind.OUTCOME,
         )
-
-    def _host_error(self, e: Exception, backoff: _HostErrorBackoff) -> dict | None:
-        """Retry after a host error inside the update wait; ``transient`` once the deadline passed."""
-        return _wait_host_error(e, self.pr_number, self.checks_timeout_s, self._deadline, backoff, self._ctx)
 
     def _own_head_failure(self, pr: PullRequest) -> dict | None:
         """Failure when a head other than the one update-branch created was pushed by someone else."""

@@ -60,6 +60,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   status, and marks the project degraded in
   `fabrikant list` and the web UI. The project stays degraded until a poll succeeds again. With `notify`
   configured, one alert is sent per outage (not per poll). Persisted state: `state/trigger-health.json` (ADR 0077).
+  Entries and per-repo alert memory expire after 30 days without a recorded failure, so an ongoing outage stays one outage.
 - **on_webhook** — `POST /api/webhook/<project>/<loop>` (ADR 0027). Auth via HMAC-SHA256 of the raw body in the
   header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Opt-in replay protection
   (`replay_protection: true`) via `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
