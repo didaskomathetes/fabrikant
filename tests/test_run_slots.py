@@ -24,6 +24,16 @@ def limit(monkeypatch):
     pool.shutdown()
 
 
+def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    """Poll `predicate` until it holds or `timeout` elapses, so tests wait for state instead of a fixed time."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
 def test_claim_respects_limit(limit):
     a = runs.claim_run("slotp1", "a")
     b = runs.claim_run("slotp1", "b")
@@ -354,7 +364,7 @@ def test_safe_run_dedupes_queued_trigger(monkeypatch, limit):
         assert ran.count("on_pr:#1") == 1
         assert ("qp", "approval", "on_pr:#1") not in engine._queued_triggers  # free again after start
         engine._safe_run("qp", "approval", "on_pr:#1", {"pr_number": 1})  # can be queued again
-        time.sleep(0.3)
+        assert _wait_until(lambda: ran.count("on_pr:#1") == 2)
         assert ran.count("on_pr:#1") == 2
     finally:
         gate.set()
@@ -647,12 +657,13 @@ def test_queued_run_waits_for_paused_group_mate(limit, monkeypatch):
     waiter = threading.Thread(
         target=lambda: got.append(runs.claim_run("pausegrq", "reply", {"pr_number": 5}, blocking=True))
     )
+    scope = runs.lock_key("pausegrq", "reply")
     waiter.start()
-    waiter.join(0.2)
-    assert waiter.is_alive() and not got  # waits for the running review
+    assert _wait_until(lambda: runs.has_priority_waiter(scope))  # queued for the running review
+    assert waiter.is_alive() and not got
     _paused("pausegrq", "review", {"pr_number": 5}, run_id="r1")  # review pauses for approval …
     review.release()  # … and releases its claim
-    waiter.join(0.3)
+    assert _wait_until(lambda: not runs.has_priority_waiter(scope))  # waiter saw the pause, now uncounted
     assert waiter.is_alive() and not got  # the approval gate still holds the PR
     # While it waits on the approval, it must not hold back trigger runs of the project (ADR 0015).
     trigger = not_none(runs.claim_run("pausegrq", "other", {"pr_number": 9}))
@@ -1229,7 +1240,10 @@ def test_queued_run_waiting_for_loop_slot_does_not_hold_back_other_loops(limit, 
     assert compose is not None
     got: list = []
     waiter = _waiter("looplim5", "compose", {"pr_number": 2}, got)
-    waiter.join(0.2)
+    scope = runs.lock_key("looplim5", "compose")
+    assert _wait_until(
+        lambda: runs.slot_snapshot()["loop_waiters"] == {"looplim5::compose": 1} and not runs.has_priority_waiter(scope)
+    )  # waiter reached its loop-slot-only wait and is uncounted
     assert waiter.is_alive() and not got
     assert runs.slot_snapshot()["loop_waiters"] == {"looplim5::compose": 1}
     other = runs.claim_run("looplim5", "other", {"pr_number": 9})
