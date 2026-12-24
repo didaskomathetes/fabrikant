@@ -331,6 +331,8 @@ MESSAGES: dict[str, str] = {
     "egress.default_deny_only_domains_from": "# Default-Deny: nur Domänen aus der Filter-Datei (inkl. Subdomänen)",
     "egress.not_reachable_on_127_0": "{v1} nicht erreichbar auf 127.0.0.1:{v2}: {v3}",
     "egress.running_on_127_0_0": "✔ {v1} läuft auf 127.0.0.1:{v2} (Netzwerke: {v3}, {v4}; Allowlist: {v5} Domänen)",
+    "egress.running_filter_differs": "⚠ der laufende Proxy filtert eine andere Allowlist als die aktuelle Konfiguration ({v1} konfiguriert, {v2} laufend) — `fabrikant egress start` ausführen, um sie anzuwenden",
+    "egress.running_filter_unreadable": "✔ {v1} läuft auf 127.0.0.1:{v2} (Netzwerke: {v3}, {v4}; Filter-Datei nicht lesbar: {v5}; konfigurierte Allowlist: {v6} Domänen)",
     "egress.invalid_allowlist_entry_expected_hostname": "Ungültiger Allowlist-Eintrag {raw!r}: erwartet Hostname mit mind. 2 Labels",
     "egress.network_exists_with_a_different": "Netzwerk {name} existiert mit anderer Konfiguration (internal={is_internal}, Subnetze={subnets}; erwartet internal={v4}, {subnet}) — `docker network rm {name}` und neu starten",
     "egress.outside_1_65535_currently": "{v1} außerhalb 1-65535 (aktuell: {port})",
