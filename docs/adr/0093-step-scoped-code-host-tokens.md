@@ -1,7 +1,8 @@
 # ADR 0093: Code-host tokens are minted per step, scoped to the run's repository and the step's permissions, and revoked when the step ends; agents get no write token
 
 **Status:** Proposed (2026-12-16, revised 2026-12-17 after review, revised 2026-12-20: host-agnostic credential
-contract and GitLab mapping; part of the credentials design in #477, questions 3 and 5 for code-host tokens)
+contract and GitLab mapping, revised 2026-12-24: static GitLab role tokens until stage 2; part of the credentials
+design in #477, questions 3 and 5 for code-host tokens)
 **Affects:** ADR 0010 (dual identity), ADR 0050 (agent env allowlist), ADR 0054 (sandbox; amendment 2026-12-02
 `allow_agent_token`), ADR 0071 (agent results are data), ADR 0076 (code-host port), ADR 0078 (push identity,
 protected paths), ADR 0091 (observability), ADR 0095 (gateway and run tokens; accepted 2026-12-17, server side
@@ -43,7 +44,8 @@ push policy only lets that identity push a patch that touches a `decide` path (`
 
 **GitLab** has no minting today: one static token (`FABRIKANT_GITLAB_TOKEN`, or the file named by
 `FABRIKANT_GITLAB_TOKEN_FILE`, default `~/.config/gitlab/token`) serves every role; the dual identity collapses to
-one token (`hosting/gitlab.py`, `pr_review`).
+one token (`hosting/gitlab.py`, `pr_review`). The amendment 2026-12-24 of ADR 0062 (#928) splits it into a
+static builder token and a static reviewer token, with the single token as the fallback.
 
 What goes wrong with the shared token:
 
@@ -145,7 +147,7 @@ access token: scope set and minimum member role for the bot user (grounding belo
 | `issue` (create, edit, label, block, close) | `api` @ Reporter+ | "block" (issue dependencies) is `HostingNotSupported` on GitLab. |
 | push of an approved `git_push` decision (ADR 0078) | `write_repository` + `api` @ Developer | `workflows.write` degrades to `repo.write` (no distinct GitLab scope; CI config is a repo file) — the ADR 0078 protection must become a patch-path policy for `.gitlab-ci.yml`, not a token permission. |
 | `shell` with `github_identity` (host) | Mapped by the provider: GitLab accepts the same scope names (`api`, `read_api`, `read_repository`, `write_repository`) | There is no per-resource vocabulary to map onto. |
-| `agent`, `shell` with `sandboxed: true` | None by default — unchanged | Sections 3 and 6's static-token rule already confines GitLab's single token to host steps. |
+| `agent`, `shell` with `sandboxed: true` | None by default — unchanged | Section 6 confines static tokens to host steps; until stage 2 a GitLab role token can reach the sandbox with `allow_agent_token: true`. |
 
 **GitLab capability grounding.** Two verified GitLab scope facts shape every row:
 
@@ -280,10 +282,13 @@ to the wrapped adapter.
 
 An identity configured as a static token (a PAT) cannot be scoped per step. Such a token is used only by host
 steps, never handed to an agent or a sandboxed step (validation error), and `fabrikant validate` notes that it is
-unscoped.
+unscoped. The one exception is GitLab until stage 2, described next.
 
-**GitLab in stage 1:** GitLab has one static token today (Context), so all of GitLab falls under the `static`
-policy: host steps only, unscoped. Minting for GitLab is Open question 4.
+**GitLab until stage 2:** GitLab has only static tokens (Context), so it falls under the `static` policy: not scoped
+per step. With the amendment 2026-12-24 of ADR 0062, a sandboxed step may get the static token of its role if it sets
+`github_identity` and `allow_agent_token: true`. That is the opt-in GitHub steps have in the same period, but the token
+does not expire after an hour, so `fabrikant validate` warns. Stage 2 ends it for both hosts. Minting for GitLab is
+Open question 4.
 
 ### 7. Threat model: what scoping does not cover
 
@@ -334,12 +339,13 @@ the lifetimes nest: the gateway credential's lifetime bounds the session's run t
 1. **Host steps mint and revoke.** `git` push, `pr`, `pr_review`, `pr_merge`, `issue` and the other in-process
    steps, and host `shell` steps, get credentials per their provider's declared policy (per attempt on GitHub)
    with the capability table; revocation at the policy's end; events. The token file stays as the fallback for
-   static tokens. On GitLab nothing changes (section 6).
+   static tokens. On GitLab this stage changes nothing (section 6).
 2. **No write tokens in the sandbox.** `allow_agent_token` with write access becomes a validation error; the
    remaining agent-driven GitHub work (the `reply-pr` loop: replies, thread resolution, follow-up issues) moves to
    agent results plus host steps (`pr-status.py post-replies`, `resolve-thread`, `issue`). No shipped loop template
    (`src/fabrikant/templates/`) sets `github_identity` or `allow_agent_token`, so the breakage is in project specs
-   that added them. Specs that set `github_identity` with `allow_agent_token: true` break and move to results plus
+   that added them. This applies to GitLab too: its role tokens can write (`api`), so they leave the sandbox here.
+   Specs that set `github_identity` with `allow_agent_token: true` break and move to results plus
    host steps; host `shell` steps must declare `host_permissions:`.
 3. **Retire the shared role tokens.** The token-file refresh (`gh-token-refresh.py` and the deployment's cron)
    is removed for app identities; the token file only carries static tokens.
@@ -371,7 +377,8 @@ the lifetimes nest: the gateway credential's lifetime bounds the session's run t
   protection as missing (section 2); GitHub still enforces them at merge.
 - The app's private keys become a runtime dependency of the server (they already are for `push_identity`). Where
   they are stored stays with #477 question 1.
-- GitLab gains nothing in stage 1; its single static token is confined to host steps.
+- GitLab gains nothing in stage 1. Its static tokens are confined to host steps from stage 2 on; until then a role
+  token can reach a sandboxed step by opt-in (section 6).
 
 ## Follow-up amendments
 
