@@ -264,6 +264,22 @@ class TestGitLabBehaviour:
         with pytest.raises(HostingNotSupported):
             GitLabProvider().update_branch("o/n", 1)
 
+    def test_default_branch_reads_the_project(self, monkeypatch):
+        calls: list[str] = []
+
+        def fake_request(self_, method, path, payload=None, *, raw=False):
+            calls.append(f"{method} {path}")
+            return {"default_branch": "trunk"}
+
+        monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+        assert GitLabProvider().default_branch("o/n") == "trunk"
+        assert calls == ["GET /projects/o%2Fn"]
+
+    @pytest.mark.parametrize("raw", [{}, {"default_branch": None}, {"default_branch": ""}])
+    def test_default_branch_missing_is_empty(self, monkeypatch, raw):
+        monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: raw)
+        assert GitLabProvider().default_branch("o/n") == ""
+
     def test_issue_dependencies_not_supported(self):
         with pytest.raises(HostingNotSupported):
             GitLabProvider().issue_dependencies("o/n", 1)

@@ -19,8 +19,9 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`; issue links are used for related issues.
-- ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
-  yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
+- ``branch_rules`` (protected-branch detection, ADR proposal 0078) is not implemented
+  yet → :class:`HostingNotSupported`; the default branch (``GET /projects/:id``), the configured
+  ``protected_branches`` and the built-in ones still apply.
 - merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
   :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
   directly as before.
@@ -554,6 +555,10 @@ class GitLabProvider(Provider):
 
     def authenticated_login(self):
         return str((self._request("GET", "/user") or {}).get("username", ""))
+
+    def default_branch(self, ref: str) -> str:
+        """The repository's default branch, a protected branch of every project."""
+        return str((self._request("GET", f"/projects/{self._pid(ref)}") or {}).get("default_branch") or "")
 
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
