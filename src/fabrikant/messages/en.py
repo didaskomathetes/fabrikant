@@ -746,6 +746,7 @@ MESSAGES: dict[str, str] = {
     "specs.review_without_model_required_builder": "{where}: review without model (required, ≠ builder model)",
     "specs.pr_review_without_repo_owner": "{where}: pr_review without repo (owner/name)",
     "specs.pr_review_without_model_required": "{where}: pr_review without model (required, ≠ builder model)",
+    "specs.review_model_equals_builder_model_warning": "{where}: review model is the same as the builder model of the last agent step ({model}) — the cold critic needs a different model (ADR 0003)",
     "specs.root_missing_or_does_not": "root missing or does not exist: {v1!r}",
     "specs.must_be_a_path_string": "{v1} must be a path (string) (is {gef!r})",
     "specs.max_parallel_must_be_int": "max_parallel must be int >= 1 (is {mp!r})",

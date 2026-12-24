@@ -21,6 +21,8 @@ All notable changes to fabrikant are documented here. The format follows
 - `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`
   escalation marker comment and adds the project's escalation label, so the escalation step opens a `human_input`
   request; nothing is committed or pushed (#940).
+- `fabrikant validate` warns when a `review` or `pr_review` step declares the same model as the last top-level
+  `agent` step before it, which the run would refuse; the spec still loads (#71).
 - `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per
   trigger of a monitor group, also when the alert recovered before the poll. It needs no public address, only an
   access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
