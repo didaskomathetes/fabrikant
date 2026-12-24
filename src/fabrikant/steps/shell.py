@@ -79,6 +79,7 @@ from ..gitops import (
     GH_CLI_TOKEN_VAR,
     GH_IDENTITY_VAR,
     GH_TOKEN_ENV,
+    IDENTITY_ENV_VARS,
     cleared_tokens,
     github_env,
     process_env,
@@ -110,12 +111,15 @@ def container_env(identity_env: dict[str, str] | None, step_env: dict[str, str])
     """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`.
 
     GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
-    a step without `github_identity` gets no token unless its own `env:` sets one."""
+    a step without `github_identity` gets no token unless its own `env:` sets one. The identity marker
+    and token-file location are never chosen by `env:` either: fabrikant's derived identity (or its
+    absence) wins (#594)."""
     tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
     if (identity := (identity_env or {}).get(GH_IDENTITY_VAR)) is not None:
         tokens[GH_IDENTITY_VAR] = identity  # not masked, not a secret: tells an isolated runtime which token to refresh
-    inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens()}
-    return {**inherited, **tokens, **step_env}
+    inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens() and k not in IDENTITY_ENV_VARS}
+    step = {k: v for k, v in step_env.items() if k not in IDENTITY_ENV_VARS}
+    return {**inherited, **tokens, **step}
 
 
 def _mask_tokens(identity_env: dict[str, str] | None) -> None:

@@ -217,6 +217,27 @@ def test_validate_shell_github_identity_unknown(tmp_path):
         )
 
 
+@pytest.mark.parametrize("key", ["FABRIKANT_GH_IDENTITY", "FABRIKANT_ENV_FILE", "FABRIKANT_PROJECT_ENV_FILE"])
+@pytest.mark.parametrize("sandboxed", [False, True])
+def test_validate_shell_env_rejects_identity_control_vars(tmp_path, key, sandboxed):
+    step = {"type": "shell", "cmd": "true", "env": {key: "x"}, "sandboxed": sandboxed}
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+    assert "loop l1 step 0" in str(exc.value) and key in str(exc.value)
+
+
+def test_validate_shell_env_ok_and_non_mapping_ignored_by_helper(tmp_path):
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "shell", "cmd": "true", "env": {"X": "1"}}))
+    assert specs._validate_step_shell({"type": "shell", "cmd": "true", "env": ["bad"]}, "w", {}) == []
+    assert specs._validate_shell_env({"env": "bad"}, "w") == []
+
+
+def test_validate_verify_shell_env_rejects_identity_control_vars(tmp_path):
+    check = {"type": "shell", "cmd": "true", "env": {"FABRIKANT_GH_IDENTITY": "reviewer"}}
+    with pytest.raises(ValueError, match="verify-Check 0.*FABRIKANT_GH_IDENTITY"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+
+
 def test_validate_github_identity_rejected_on_other_step_types(tmp_path):
     with pytest.raises(ValueError, match="github_identity gilt nur für"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "git", "github_identity": "dev"}))

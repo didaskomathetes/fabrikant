@@ -1721,6 +1721,52 @@ def test_github_env_names_its_identity_and_the_runtime_carries_the_token_source(
     assert "tok-1" not in " ".join(argv)
 
 
+def test_k8s_runtime_carries_own_identity_not_step_env_override(tmp_path, monkeypatch):
+    from fabrikant.steps import shell as shell_step
+
+    own = _token_file(tmp_path, "tok-own")
+    other = tmp_path / "other.env"
+    other.write_text(f"{KEY}=tok-other\n")
+    monkeypatch.delenv(KEY, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(own))
+    identity = {"GH_TOKEN": "tok-own", "GITHUB_TOKEN": "tok-own", gitops.GH_IDENTITY_VAR: "dev"}
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(identity, forged)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/r", session_id="s")
+    argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+    req = PodRequest.from_json(argv[-1])
+    assert (req.gh_token_file, req.gh_token_key) == (str(own), KEY)
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(req.env_keys)
+    assert gitops.GH_IDENTITY_VAR in req.env_keys
+
+
+def test_k8s_runtime_without_identity_ignores_step_env_override(tmp_path, monkeypatch):
+    from fabrikant.steps import shell as shell_step
+
+    other = tmp_path / "other.env"
+    other.write_text(f"{KEY}=tok-other\n")
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(None, forged)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/r", session_id="s")
+    argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+    req = PodRequest.from_json(argv[-1])
+    assert (req.gh_token_file, req.gh_token_key) == ("", "")
+    assert not {gitops.GH_IDENTITY_VAR, gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(req.env_keys)
+
+
 def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, capsys):
     path = _token_file(tmp_path, "tok-1")
     pod = _FakePod(fail=1)
