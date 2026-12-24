@@ -16,6 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from ..context import TRUNCATED_MARKER
 from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
@@ -37,6 +38,8 @@ _FIX_TEMPLATE = (
     "Findings:\n{findings}\n\n"
     "PR diff (context):\n---\n{diff}\n---\n"
 )
+# Fixed English fallback inside the fix prompt (model prompts never depend on FABRIKANT_LANG).
+NO_FINDINGS_FOR_PROMPT = "- (no findings)"
 PENDING_FIX_CTX = "pr_review_pending_fix"
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
@@ -277,7 +280,7 @@ def _fix_round_no_changes(
     findings_line = _pr()._cap(_pr()._summarize_findings(findings), 800)
     what = _pr()._cap(
         _pr().t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
-        step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
+        step_run.TEXT_MAX_CHARS - len(TRUNCATED_MARKER),
     )
     return {
         "ok": True,
@@ -346,7 +349,7 @@ def _fix_round(
     pushed without an extra engine commit, while uncommitted changes are committed by the engine.
     When ``extra_name`` is given, the session is recorded as a visible extra record (agent output,
     changed files captured before and after the session, usage, duration and commit/push outcome)."""
-    flist = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
+    flist = _pr()._format_findings(findings) or NO_FINDINGS_FOR_PROMPT
     prompt = (
         _pr()._FIX_TEMPLATE.replace("{findings}", flist).replace("{diff}", _pr()._cap(diff))
         + _pr()._requirements(ctx)
