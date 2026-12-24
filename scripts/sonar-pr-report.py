@@ -73,15 +73,24 @@ DEFAULT_HOST = "http://127.0.0.1:9000"
 DEFAULT_BASE = "main"
 DEFAULT_LINT_DIR = Path(".fabrikant/sonar/lint")
 # PR-scoped metrics (new_* = the PR's new code) + overall coverage.
-METRICS = ("new_violations", "new_coverage", "new_duplicated_lines_density", "coverage")
+COGNITIVE_COMPLEXITY_METRIC = "new_cognitive_complexity"
+METRICS = (
+    "new_violations",
+    "new_coverage",
+    "new_duplicated_lines_density",
+    COGNITIVE_COMPLEXITY_METRIC,
+    "coverage",
+)
 METRIC_LABELS = {
     "new_violations": "New violations",
     "new_coverage": "Coverage of new code",
     "new_duplicated_lines_density": "Duplicated lines density (new)",
+    COGNITIVE_COMPLEXITY_METRIC: "Cognitive complexity (new)",
     "coverage": "Coverage",
 }
 SEVERITY_ORDER = ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")
 ISSUE_PAGE_SIZE = 500
+METRIC_SEARCH_PAGE_SIZE = 500  # the API's maximum; a longer (truncated) list means: request all metrics
 MAX_ISSUE_PAGES = 20  # upper bound: 10k issues are enough for a PR report
 HTTP_TIMEOUT_S = 30
 MAX_LISTED_ISSUES = 50
@@ -93,6 +102,8 @@ COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
 GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
 # Shown instead of the metrics table when the PR analysis returned none of the expected metrics.
 NO_MEASURES = "PR analysis computed no measures — the scan could not scope findings to the diff"
+# Shown in the complexity row when the metrics table renders but the instance does not provide the measure.
+COGNITIVE_COMPLEXITY_NOT_MEASURED = "not measured"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -321,13 +332,17 @@ class QualityReport:
 
     def _render_metrics(self) -> list[str]:
         rows = []
+        measured = 0
         for metric in METRICS:
-            if metric not in self.measures:
-                continue
             if metric in COVERAGE_METRICS and not self.coverage_measured:
                 continue
+            if metric not in self.measures:
+                if metric == COGNITIVE_COMPLEXITY_METRIC:
+                    rows.append((METRIC_LABELS[metric], COGNITIVE_COMPLEXITY_NOT_MEASURED))
+                continue
+            measured += 1
             rows.append((METRIC_LABELS.get(metric, metric), self.measures[metric]))
-        if not rows:
+        if not measured:
             return ["", f"- {NO_MEASURES}"]
         lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
         lines += [f"| {label} | {value} |" for label, value in rows]
@@ -442,12 +457,37 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
     return issues
 
 
+def known_metrics(host: str, token: str) -> frozenset[str] | None:
+    """Metric keys the instance defines, or None when the list is unreadable, empty or truncated.
+
+    The measures API rejects the whole request (404) when one requested key is unknown, and not every
+    SonarQube edition or version defines every `new_*` metric (e.g. `new_cognitive_complexity`)."""
+    try:
+        data = sonar_get(host, token, "/api/metrics/search", {"ps": METRIC_SEARCH_PAGE_SIZE})
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("metrics"), list):
+        return None
+    metrics: list[object] = data["metrics"]
+    paging = data.get("paging")
+    total = paging.get("total") if isinstance(paging, dict) else None
+    if isinstance(total, int) and total > len(metrics):
+        return None  # truncated list: a defined metric could be missing from it
+    keys = frozenset(str(m.get("key")) for m in metrics if isinstance(m, dict) and m.get("key"))
+    # Same rules as the metric filter in scripts/sonar-scan.sh: empty or unreadable -> request all.
+    return keys or None
+
+
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
     """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
     PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values.
+    Only metrics the instance defines are requested (`known_metrics`; all of them when the list is
+    unreadable), so an unknown one is reported as not measured instead of failing the call.
     Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
-    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
+    known = known_metrics(host, token)
+    requested = [m for m in METRICS if known is None or m in known] or list(METRICS)  # none defined: request all
+    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(requested), "pullRequest": pull_request}
     try:
         data = sonar_get(host, token, "/api/measures/component", params)
     except (OSError, ValueError):

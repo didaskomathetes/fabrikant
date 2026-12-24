@@ -37,7 +37,7 @@ from ..failures import classify_exception
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import cap_tool_arg
+from ._oneshot import auth_output_tail, cap_tool_arg
 
 
 def _default_permissions() -> list[dict]:
@@ -97,8 +97,12 @@ def tool_call_from_part(part: dict) -> dict | None:
     call: dict = {"tool": name, "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
     if state.get("status"):
         call["status"] = str(state["status"])
-    if isinstance(state.get("output"), str):
-        call["output_chars"] = len(state["output"])
+    output = state.get("output")
+    if isinstance(output, str):
+        call["output_chars"] = len(output)
+    evidence = auth_output_tail(output) or auth_output_tail(state.get("error"))
+    if evidence:
+        call["output_tail"] = evidence
     if isinstance(started, (int, float)):
         call["ts"] = datetime.fromtimestamp(started / 1000, tz=UTC).isoformat(timespec="seconds")
     return call
@@ -269,6 +273,51 @@ class _ServeApi:
         }
 
 
+def _poll_tools(assistant: list[dict]) -> list[str]:
+    """Tool names of assistant messages; a malformed tool part degrades to ``tool``."""
+    tools: list[str] = []
+    for m in assistant:
+        for p in m.get("parts", []):
+            if p.get("type") == "tool":
+                try:
+                    tools.append(json.loads(p.get("text", "{}")).get("name", "tool"))
+                except Exception:
+                    tools.append("tool")
+    return tools
+
+
+def _poll_completed_text(last_txt: str) -> str:
+    """Completed-message text; a malformed tool-call JSON artifact does not count as substance."""
+    t = last_txt.strip()
+    if not t:
+        return t
+    if t.startswith("{") and '"name"' in t[:80] and '"parameters"' in t[:160]:
+        return ""
+    try:
+        j = json.loads(t)
+    except (json.JSONDecodeError, ValueError):
+        return t
+    if isinstance(j, dict) and "name" in j and "parameters" in j:
+        return ""
+    return t
+
+
+def _poll_tool_states(assistant: list[dict]) -> tuple[bool, bool]:
+    """Whether the assistant conversation has a completed tool and/or a tool error."""
+    completed_tool = False
+    err_tool = False
+    for m in assistant:
+        for p in m.get("parts", []):
+            if p.get("type") != "tool":
+                continue
+            st = (p.get("state") or {}).get("status")
+            if st == "completed":
+                completed_tool = True
+            elif st == "error":
+                err_tool = True
+    return completed_tool, err_tool
+
+
 class OpenCodeBackend:
     """Agent backend: opencode serve (HTTP API, 1.x and 2.x).
 
@@ -370,7 +419,7 @@ class OpenCodeBackend:
     def send_prompt(self, session_id: str, prompt: str, directory: str) -> None:
         self._require_api().send_prompt(session_id, prompt, directory)
 
-    def poll(self, session_id: str, directory: str) -> dict:  # noqa: C901 - pre-existing (#904)
+    def poll(self, session_id: str, directory: str) -> dict:
         """→ {status: running|done|failed, text, tokens, cost, tools}
 
         Status logic (empirically verified, opencode 1.19; 2.x shape is
@@ -391,14 +440,7 @@ class OpenCodeBackend:
         # Each completed assistant message is one model call (`step_finish`): the per-call
         # context size explains a run (summed prompt tokens double-count the cache).
         step_finishes = [{"tokens": opencode_tokens(m.get("info", {}).get("tokens")).as_poll()} for m in a]
-        tools = []
-        for m in a:
-            for p in m.get("parts", []):
-                if p.get("type") == "tool":
-                    try:
-                        tools.append(json.loads(p.get("text", "{}")).get("name", "tool"))
-                    except Exception:
-                        tools.append("tool")
+        tools = _poll_tools(a)
         base = {
             "tokens": tokens.as_poll(),
             "cost": cost,
@@ -437,36 +479,14 @@ class OpenCodeBackend:
                         }
             return {**base, "status": "running", "text": last_txt}
         # completed message: substance check
-        t = last_txt.strip()
-        if t:
-            # Tool-call artifact (also malformed, 3b model): text starts like
-            # a tool-call JSON → no substance
-            if t.startswith("{") and '"name"' in t[:80] and '"parameters"' in t[:160]:
-                t = ""
-            else:
-                try:
-                    j = json.loads(t)
-                    if isinstance(j, dict) and "name" in j and "parameters" in j:
-                        t = ""
-                except (json.JSONDecodeError, ValueError):
-                    pass
+        t = _poll_completed_text(last_txt)
         # Substance check (tool-status based, verified on real sessions):
         # - completed tool part anywhere → done (action executed)
         # - NO completed tool, but tool error + final text → failed
         # (model "narrates" a failed action — not trustworthy)
         # - NO tool, but real final text → done
         # - otherwise → failed (empty/wrong messages, e.g. LLM 500)
-        completed_tool = False
-        err_tool = False
-        for m2 in a:
-            for p in m2.get("parts", []):
-                if p.get("type") != "tool":
-                    continue
-                st = (p.get("state") or {}).get("status")
-                if st == "completed":
-                    completed_tool = True
-                elif st == "error":
-                    err_tool = True
+        completed_tool, err_tool = _poll_tool_states(a)
         if completed_tool:
             return {**base, "status": "done", "text": last_txt}
         if err_tool and t:

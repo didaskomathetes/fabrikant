@@ -31,6 +31,36 @@ def test_build_deep_repo_has_the_shape_of_148(tmp_path):
     assert int(_git(repo, "rev-list", "--count", "HEAD", "--", "old-0.dat")) >= 1  # it is still in the history
 
 
+def test_dir_mb_skips_a_file_that_disappears_while_counting(tmp_path, monkeypatch):
+    """A file deleted between listing and `stat()` is skipped; the others are still counted."""
+    (tmp_path / "keep.bin").write_bytes(b"x" * 1024)
+    (tmp_path / "vanish.lock").write_bytes(b"y" * 1024)
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self.name == "vanish.lock":
+            raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    assert measure._dir_mb(tmp_path) == pytest.approx(1024 / measure.MB)
+
+
+def test_dir_mb_does_not_hide_other_errors(tmp_path, monkeypatch):
+    """Errors other than a missing file still surface."""
+    (tmp_path / "file.bin").write_bytes(b"x")
+    real_stat = Path.stat
+
+    def failing_stat(self, *args, **kwargs):
+        if self.name == "file.bin":
+            raise PermissionError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    with pytest.raises(PermissionError):
+        measure._dir_mb(tmp_path)
+
+
 def test_main_measures_a_built_repository(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(measure.shutil, "which", lambda _: None)  # no Docker here: the phase is skipped
     assert measure.main(["--commits", "2", "--size", "8"]) == 0

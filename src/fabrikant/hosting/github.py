@@ -19,13 +19,20 @@ import contextlib
 import re
 import urllib.error
 import urllib.parse
+from collections.abc import Callable, Mapping
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import gitops
 from ..failures import classify_http, is_auth_rejection
+from ..i18n import t
 from ..runmodel import FailureKind
 from .base import (
+    CiConclusion,
+    CiRun,
+    CiRunner,
     Comment,
+    Commit,
     CompareResult,
     EnqueueRejected,
     FileChange,
@@ -93,6 +100,30 @@ def _labels_param(labels: list[str]) -> str:
     return ",".join(urllib.parse.quote(x, safe="") for x in labels)
 
 
+def _milestone_number(raw: dict) -> int | None:
+    """The milestone number from a GitHub issue payload; ``None`` when unset or malformed."""
+    milestone = raw.get("milestone")
+    if isinstance(milestone, dict):
+        milestone = milestone.get("number")
+    if milestone is None or isinstance(milestone, bool):
+        return None
+    try:
+        return int(milestone)
+    except (TypeError, ValueError):
+        return None
+
+
+def _issue_id(raw: dict) -> int | None:
+    """The host's database id from a GitHub issue payload; ``None`` when unset or malformed."""
+    value = raw.get("id")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _issue_from(raw: dict) -> Issue:
     # Lenient: partial responses (e.g. a body-only GET) must not crash the parse.
     return Issue(
@@ -103,6 +134,8 @@ def _issue_from(raw: dict) -> Issue:
         labels=_label_names(raw),
         url=str(raw.get("html_url", "")),
         is_pr="pull_request" in raw,
+        milestone=_milestone_number(raw),
+        id=_issue_id(raw),
         raw=raw,
     )
 
@@ -132,6 +165,20 @@ def _pr_from(raw: dict) -> PullRequest:
         from_fork=_is_from_fork(head, base),
         updated_at=str(raw.get("updated_at") or ""),
         author=str((raw.get("user") or {}).get("login", "")),
+    )
+
+
+def _commit_from(raw: dict) -> Commit:
+    """Normalize one GitHub pull-request commit payload."""
+    commit = raw.get("commit") or {}
+    committer = commit.get("committer") or {}
+    parents = [str(p["sha"]) for p in raw.get("parents") or [] if isinstance(p, dict) and p.get("sha")]
+    return Commit(
+        sha=str(raw.get("sha", "")),
+        message=str(commit.get("message") or ""),
+        parents=parents,
+        committed_at=str(committer.get("date") or ""),
+        raw=raw,
     )
 
 
@@ -233,8 +280,8 @@ query($owner: String!, $name: String!, $number: Int!) {{
       reviewThreads(first: {_REVIEW_THREADS_WINDOW}) {{ nodes {{ isResolved }} }}
       commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
         __typename
-        ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
-        ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
+        ... on CheckRun {{ name status conclusion startedAt completedAt isRequired(pullRequestNumber: $number) }}
+        ... on StatusContext {{ context state createdAt isRequired(pullRequestNumber: $number) }}
       }} }} }} }} }} }}
     }}
   }}
@@ -242,19 +289,41 @@ query($owner: String!, $name: String!, $number: Int!) {{
 """
 _CHECK_RUN_COMPLETED = "COMPLETED"  # CheckStatusState: any other status is still running
 # CheckConclusionState values that are a red result. CANCELLED is not: a superseded run (a concurrency group) is
-# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either.
+# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either. They are neutral, not green.
 _CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
 _STATUS_FAILED = frozenset({"FAILURE", "ERROR"})  # StatusState
 _STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
+_CHECK_RUN_SUCCEEDED = "SUCCESS"
+_STATUS_SUCCEEDED = "SUCCESS"
 
 
-def _check_state(node: dict) -> tuple[str, bool, bool]:
-    """(name, failed, pending) of one ``statusCheckRollup`` context (a ``CheckRun`` or a ``StatusContext``)."""
+def _check_state(node: dict) -> tuple[str, str]:
+    """(name, state) of one ``statusCheckRollup`` context: ``passed``, ``neutral``, ``failed`` or ``pending``.
+
+    ``neutral`` is a completed run that neither succeeded nor failed (CANCELLED, SKIPPED, NEUTRAL, STALE): it does
+    not block the merge, but it is not reported as green."""
     if node.get("__typename") == "StatusContext":
+        name = str(node.get("context") or "")
         state = str(node.get("state") or "")
-        return str(node.get("context") or ""), state in _STATUS_FAILED, state in _STATUS_PENDING
-    pending = str(node.get("status") or "") != _CHECK_RUN_COMPLETED
-    return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
+        if state in _STATUS_FAILED:
+            return name, "failed"
+        if state in _STATUS_PENDING:
+            return name, "pending"
+        return name, "passed" if state == _STATUS_SUCCEEDED else "neutral"
+    name = str(node.get("name") or "")
+    if str(node.get("status") or "") != _CHECK_RUN_COMPLETED:
+        return name, "pending"
+    conclusion = str(node.get("conclusion") or "")
+    if conclusion in _CHECK_RUN_FAILED:
+        return name, "failed"
+    return name, "passed" if conclusion == _CHECK_RUN_SUCCEEDED else "neutral"
+
+
+def _check_stamp(node: dict) -> str:
+    """Host timestamp of one ``statusCheckRollup`` context (ISO 8601; ``""`` when not reported)."""
+    if node.get("__typename") == "StatusContext":
+        return str(node.get("createdAt") or "")
+    return str(node.get("startedAt") or node.get("completedAt") or "")
 
 
 def _unresolved_threads_from(review_threads: Any) -> int | None:
@@ -272,7 +341,7 @@ def _unresolved_threads_from(review_threads: Any) -> int | None:
 
 
 def _required_checks_from(
-    pr: dict, required_names: Any = (), requires_conversation_resolution: bool = False
+    pr: dict, required_names: Any = (), requires_conversation_resolution: bool | None = None
 ) -> RequiredChecks:
     """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
 
@@ -284,26 +353,33 @@ def _required_checks_from(
     nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
     commit = nodes.get("commit") or {}
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
-    failed: set[str] = set()
-    pending: set[str] = set()
+    states: dict[str, str] = {}
+    ranks: dict[str, tuple[bool, str]] = {}
     present: set[str] = set()
     for node in contexts:
         if not isinstance(node, dict):
             continue
-        name, is_failed, is_pending = _check_state(node)
+        name, state = _check_state(node)
         if name:
             present.add(name)
-        if node.get("isRequired") is not True:
+        if not name or node.get("isRequired") is not True:
             continue
-        if is_failed:
-            failed.add(name)
-        if is_pending:
-            pending.add(name)
+        # A re-run check is decided by its newest run: by host timestamp when both report one; a run without a
+        # timestamp (e.g. a queued re-run) counts as newest, otherwise later in the rollup wins.
+        stamp = _check_stamp(node)
+        rank = (not stamp, stamp)
+        previous = ranks.get(name)
+        if previous is not None and rank < previous:
+            continue
+        ranks[name] = rank
+        states[name] = state
     missing = {str(name) for name in required_names or () if name} - present
     return RequiredChecks(
         head_sha=str(commit.get("oid") or ""),
-        failed=tuple(sorted(failed - pending)),
-        pending=tuple(sorted(pending)),
+        passed=tuple(sorted(name for name, state in states.items() if state == "passed")),
+        neutral=tuple(sorted(name for name, state in states.items() if state == "neutral")),
+        failed=tuple(sorted(name for name, state in states.items() if state == "failed")),
+        pending=tuple(sorted(name for name, state in states.items() if state == "pending")),
         missing=tuple(sorted(missing)),
         review_decision=str(pr.get("reviewDecision") or "").upper(),
         unresolved_threads=_unresolved_threads_from(pr.get("reviewThreads")),
@@ -443,12 +519,46 @@ def push_permissions(workflows: bool) -> dict[str, str]:
     return dict(PUSH_PERMISSIONS if workflows else PUSH_PERMISSIONS_NO_WORKFLOWS)
 
 
+# What a CI identity's token may do: start workflows, or only read their runs while waiting.
+DISPATCH_PERMISSIONS = {"actions": "write", "metadata": "read"}
+RUN_READ_PERMISSIONS = {"actions": "read", "metadata": "read"}
+# Answers to a dispatch (or to minting its token) after which certainly no run exists.
+DISPATCH_REFUSED_STATUSES = frozenset({401, 403, 404, 422})
+# The version whose dispatch response names the started run; GitHub's default version may answer without a body.
+DISPATCH_API_VERSION = "2026-03-10"
+RUN_COMPLETED = "completed"
+# Every other conclusion (timed_out, startup_failure, action_required, skipped, neutral, stale) is OTHER.
+RUN_CONCLUSIONS = {
+    "success": CiConclusion.SUCCESS,
+    "failure": CiConclusion.FAILURE,
+    "cancelled": CiConclusion.CANCELED,
+}
+# A workflow file name, not a path; GitHub resolves it below .github/workflows/.
+WORKFLOW_FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml")
+
+
 def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
     """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
     return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
 
 
-class GitHubProvider(Provider, SignedPush):
+def _is_definite_refusal(method: str, error: urllib.error.HTTPError) -> bool:
+    """Whether a failed Actions call certainly had no effect (a dispatch) or will never succeed (a read).
+
+    They differ for a rate-limited 403: it started nothing, but a later read may work."""
+    if method == "GET":
+        return error.code == HTTPStatus.NOT_FOUND or is_auth_rejection(error.code, error.headers)
+    return error.code in DISPATCH_REFUSED_STATUSES
+
+
+def _actions_error(method: str, cause: BaseException | None, message: str) -> HostingError:
+    """The port error for a failed Actions call: :class:`HostingRefused` if ``cause`` is a definite refusal."""
+    if isinstance(cause, urllib.error.HTTPError) and _is_definite_refusal(method, cause):
+        return HostingRefused(cause.code, message)
+    return HostingError(message)
+
+
+class GitHubProvider(Provider, SignedPush, CiRunner):
     """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
 
     :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
@@ -465,7 +575,7 @@ class GitHubProvider(Provider, SignedPush):
         self._role = role
         # Configured required contexts per (repo, base branch): a step holds one provider and polls
         # `required_checks` for up to its checks timeout, but the names rarely change during one step.
-        self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool]] = {}
+        self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool | None]] = {}
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -497,10 +607,12 @@ class GitHubProvider(Provider, SignedPush):
         raise HostingConfigError(f"unparseable GitHub repo ref: {ref!r}")
 
     # -- issues --------------------------------------------------------------
-    def create_issue(self, ref, title, body="", labels=None):
+    def create_issue(self, ref, title, body="", labels=None, milestone=None):
         payload: dict[str, Any] = {"title": title, "body": body}
         if labels:
             payload["labels"] = list(labels)
+        if milestone is not None:
+            payload["milestone"] = milestone
         return _issue_from(self._api("POST", f"/repos/{ref}/issues", payload))
 
     def get_issue(self, ref, number):
@@ -566,11 +678,29 @@ class GitHubProvider(Provider, SignedPush):
         items = self._api("GET", f"/repos/{ref}/pulls?{qs}")
         return _parse_list(items, _pr_from)
 
-    def merge_pr(self, ref, number, *, method="squash", sha=None):
+    def merge_pr(self, ref, number, *, method="squash", sha=None, commit_title=None, commit_message=None):
         payload: dict[str, Any] = {"merge_method": method}
         if sha:
             payload["sha"] = sha
+        if commit_title:
+            payload["commit_title"] = commit_title
+        if commit_message:
+            payload["commit_message"] = commit_message
         return _pr_from(self._api("PUT", f"/repos/{ref}/pulls/{number}/merge", payload))
+
+    def pr_commits(self, ref, number):
+        """All commits of a pull request, oldest first, with their full messages."""
+        commits: list[Commit] = []
+        page = 1
+        while True:
+            items = self._api("GET", f"/repos/{ref}/pulls/{number}/commits?per_page=100&page={page}")
+            if not isinstance(items, list) or not items:
+                break
+            commits.extend(_commit_from(item) for item in items if isinstance(item, dict))
+            if len(items) < 100:
+                break
+            page += 1
+        return commits
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         payload = {"expected_head_sha": expected_head_sha} if expected_head_sha else {}
@@ -616,11 +746,13 @@ class GitHubProvider(Provider, SignedPush):
         """The required check contexts the base ``branch`` names (see :meth:`_configured_branch_requirements`)."""
         return self._configured_branch_requirements(ref, branch)[0]
 
-    def _configured_branch_requirements(self, ref: str, branch: str) -> tuple[frozenset[str], bool]:
+    def _configured_branch_requirements(self, ref: str, branch: str) -> tuple[frozenset[str], bool | None]:
         """The required check contexts and conversation-resolution flag the base ``branch`` names — from its
         rulesets (branch rules API) and its classic branch protection, unioned. Best effort per source: a source
         the token cannot read (classic protection needs administration rights; no protection at all answers 404)
-        contributes nothing, so the caller falls back to the rollup plus ``mergeable_state``.
+        contributes nothing, so the caller falls back to the rollup plus ``mergeable_state``. The resolution flag
+        is ``None`` (unknown) when no source requires resolution and a source could not be read; a 404 protection
+        means the branch has no classic protection, so with readable rules it leaves nothing unknown.
 
         Cached per (repo, branch) on this provider instance: a step builds one provider and polls
         :meth:`required_checks` every few seconds, but the configured requirements do not change during a step —
@@ -630,7 +762,7 @@ class GitHubProvider(Provider, SignedPush):
         of pinning a possibly empty ``missing`` set for the whole wait. Permanent answers — a credential
         rejection (401/403, :class:`HostingRefused`) or e.g. 404 "no protection" — are cached as before."""
         if not branch:
-            return frozenset(), False
+            return frozenset(), None
         cache = self._configured_required_cache
         key = (ref, branch)
         if key in cache:
@@ -638,27 +770,40 @@ class GitHubProvider(Provider, SignedPush):
         quoted = urllib.parse.quote(branch, safe="")
         names: set[str] = set()
         requires_resolution = False
+        all_readable = True
         cacheable = True
         loads = (
             lambda: _requirements_from_rules(self._branch_rules(ref, branch)),
             lambda: _requirements_from_protection(self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")),
         )
         for load in loads:
-            try:
-                source_names, source_resolution = load()
-            except HostingError as e:
-                cacheable = cacheable and isinstance(e, HostingRefused)
-            except urllib.error.HTTPError as e:
-                cacheable = cacheable and not (
-                    e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT
-                )
-            else:
-                names |= source_names
-                requires_resolution = requires_resolution or source_resolution
-        result = (frozenset(names), requires_resolution)
+            source_names, source_resolution, readable, source_cacheable = self._read_branch_requirement_source(load)
+            names |= source_names
+            requires_resolution = requires_resolution or source_resolution
+            all_readable = all_readable and readable
+            cacheable = cacheable and source_cacheable
+        resolution: bool | None = True if requires_resolution else (None if not all_readable else False)
+        result = (frozenset(names), resolution)
         if cacheable:
             cache[key] = result
         return result
+
+    def _read_branch_requirement_source(
+        self, load: Callable[[], tuple[set[str], bool]]
+    ) -> tuple[set[str], bool, bool, bool]:
+        """Read one configured-requirement source of a base branch → ``(names, requires_resolution,
+        readable, cacheable)``. A 404 on classic protection means no protection (readable, nothing required);
+        a transient failure (5xx, rate limit, non-credential hosting error) is not cached so the next poll
+        retries. A credential rejection is permanent and cached."""
+        try:
+            names, resolution = load()
+        except HostingError as e:
+            return set(), False, False, isinstance(e, HostingRefused)
+        except urllib.error.HTTPError as e:
+            readable = e.code == 404  # no classic protection: nothing to require from this source
+            cacheable = not (e.code >= 500 or classify_http(e.code, e.headers).kind is FailureKind.TRANSIENT)
+            return set(), False, readable, cacheable
+        return names, resolution, True, True
 
     def _branch_rules(self, ref: str, branch: str) -> list[Any]:
         """The raw entries of ``GET /repos/{ref}/rules/branches/{branch}`` (``[]`` for a non-list answer);
@@ -750,6 +895,16 @@ class GitHubProvider(Provider, SignedPush):
     def remove_issue_dependency(self, ref, number, *, blocker_id):
         self._api("DELETE", f"/repos/{ref}/issues/{number}/dependencies/blocked_by/{blocker_id}")
 
+    # -- sub-issues and milestones (GitHub-only) -----------------------------
+    def add_sub_issue(self, ref, number, sub_issue_id):
+        self._api("POST", f"/repos/{ref}/issues/{number}/sub_issues", {"sub_issue_id": sub_issue_id})
+
+    def issue_milestone(self, ref, number):
+        return self.get_issue(ref, number).milestone
+
+    def set_issue_milestone(self, ref, number, milestone):
+        self._api("PATCH", f"/repos/{ref}/issues/{number}", {"milestone": milestone})
+
     # -- API commits (commit_via: api) ---------------------------------------
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         """Commit ``files`` to ``branch`` via the Git Data API (blobs → tree → commit → ref).
@@ -813,41 +968,88 @@ class GitHubProvider(Provider, SignedPush):
         else:
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
-    # -- signed push as a separate identity (ADR proposal 0078) -------------
+    # -- separate identities: GitHub Apps with their own tokens (ADR 0078, decision 9) ----
     def _app_identity(self, identity: str) -> ghapp.AppIdentity:
-        """The configured GitHub App of push ``identity``; :class:`HostingConfigError` names missing settings."""
+        """The configured GitHub App of ``identity``; :class:`HostingConfigError` names missing settings."""
         from .. import ghapp  # stdlib-only module, imported where used
 
         try:
             return ghapp.AppIdentity.from_env(identity)
         except LookupError as e:
-            raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+            raise HostingConfigError(f"identity {identity!r} is not configured: missing {e}") from e
 
-    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
+    def _mint_identity_token(self, identity: str, repo: str, permissions: Mapping[str, str]) -> str:
+        """A fresh token of ``identity``, narrowed to ``repo`` and ``permissions`` and masked in every log line.
+
+        :class:`HostingConfigError`: the identity is not configured; :class:`RuntimeError`: GitHub refused."""
         from .. import ghapp
         from ..secrets import register_secret
 
         app = self._app_identity(identity)
-        ref = self.parse_repo(repo)
-        permissions = push_permissions(workflows)
+        repositories = [self.parse_repo(repo).name]
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=repositories, permissions=permissions)
+        register_secret(token)
+        return token
+
+    # -- signed push as a separate identity ----------------------------------
+    def check_push_identity(self, repo: str, identity: str, *, workflows: bool = False) -> None:
         try:
-            token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
+            self._mint_identity_token(identity, repo, push_permissions(workflows))
         except RuntimeError as e:
             raise HostingError(str(e)) from e
-        register_secret(token)  # masked in every log line from here on, like the scoped push credential
 
     def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
-        from .. import ghapp
-        from ..secrets import register_secret
         from .base import current_push_workflows
 
-        app = self._app_identity(identity)
-        ref = self.parse_repo(repo)
         workflows = current_push_workflows()
         permissions = PUSH_PERMISSIONS if workflows is None else push_permissions(workflows)
-        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=permissions)
-        register_secret(token)  # masked in every log line from here on
-        return PushCredential(identity=identity, repo=ref.slug, token=token)
+        token = self._mint_identity_token(identity, repo, permissions)
+        return PushCredential(identity=identity, repo=self.parse_repo(repo).slug, token=token)
+
+    # -- CI runs (workflow_dispatch) as a separate identity ------------------
+    def _actions_api(self, method: str, repo: str, identity: str, path: str, payload: dict | None = None) -> dict:
+        """An Actions REST call with a token of ``identity`` minted for it (a wait can outlast one token).
+
+        Every HTTP failure is a :class:`HostingError` with GitHub's message, never the request; a definite refusal, of
+        the token or of the call, is a :class:`HostingRefused`."""
+        from .. import ghapp
+
+        permissions = RUN_READ_PERMISSIONS if method == "GET" else DISPATCH_PERMISSIONS
+        try:
+            token = self._mint_identity_token(identity, repo, permissions)
+            url = f"{self.API}/repos/{self.parse_repo(repo).slug}/actions/{path}"
+            return gitops._gh_api(method, url, token, payload, api_version=DISPATCH_API_VERSION)
+        except urllib.error.HTTPError as e:
+            raise _actions_error(method, e, f"HTTP {e.code}: {ghapp.http_error_message(e)}") from e
+        except RuntimeError as e:  # no token; the cause is GitHub's answer, if it gave one
+            raise _actions_error(method, e.__cause__, str(e)) from e
+
+    def workflow_error(self, workflow):
+        """GitHub starts one workflow file, so the name is required."""
+        return None if workflow and WORKFLOW_FILE_RE.fullmatch(workflow) else t("hosting.github.workflow_file")
+
+    def start_ci_run(self, repo, identity, workflow, ref, inputs):
+        if error := self.workflow_error(workflow):
+            raise HostingConfigError(error)
+        path = f"workflows/{urllib.parse.quote(str(workflow), safe='')}/dispatches"
+        raw = self._actions_api("POST", repo, identity, path, {"ref": ref, "inputs": dict(inputs)})
+        if not raw.get("workflow_run_id"):
+            raise HostingError("GitHub accepted the dispatch but named no run; look for it in the Actions tab")
+        return CiRun(id=str(raw["workflow_run_id"]), url=str(raw.get("html_url") or ""))
+
+    def ci_run(self, repo, identity, run_id):
+        raw = self._actions_api("GET", repo, identity, f"runs/{urllib.parse.quote(run_id, safe='')}")
+        url = str(raw.get("html_url") or "")
+        if raw.get("status") != RUN_COMPLETED:
+            return CiRun(id=run_id, url=url)
+        conclusion = str(raw.get("conclusion") or "")
+        return CiRun(
+            id=run_id,
+            url=url,
+            completed=True,
+            conclusion=RUN_CONCLUSIONS.get(conclusion, CiConclusion.OTHER),
+            raw_conclusion=conclusion,
+        )
 
     def push_commit(self, root, repo, branch, commit, *, base, create, credential):
         from ..apicommit import ApiPusher  # apicommit imports the hosting package

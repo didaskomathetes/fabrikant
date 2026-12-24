@@ -17,7 +17,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   There is no catch-up for the time before the server started or while the loop was paused or disabled: the first
   evaluation then counts only the current minute. For loops like `token-refresh`, combine the schedule with
   `on_start: true`; that covers the restart and the resume, catch-up covers slow ticks while the server runs.
-  Each tick evaluates the cron triggers of all projects before any polls; the polls (file, issue, PR, Slack) stop
+  Each tick evaluates the cron triggers of all projects before any polls; the polls (file, issue, PR, Datadog, Slack) stop
   20 s after the tick start, and the rest continue first in the next tick. A tick slower than 30 s logs a warning
   with its slowest trigger. `GET /api/schedule` shows per cron loop `next_due` and `last_fire` (`at`, `due`,
   `late_s`, since server start)
@@ -35,8 +35,8 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
 - **on_pr** — polls GitHub pull requests or GitLab merge requests (`repo` from spec or trigger, optional `labels` (AND semantics), `poll` in
   seconds, `states: [open|closed]` (default `[open]`)), starts the loop for new/updated PRs (updated_at change)
   and on state changes (e.g. open→closed if `closed` is in `states`; `closed` includes merged pull requests, on GitLab too). Dedup: a PR fires only on change — polling
-  the same PR again doesn't trigger a second run. Variables: `{pr_number}`, `{pr_title}`, `{pr_head_ref}`,
-  `{pr_body}`. `reconcile: true` (ADR 0011): also fires for existing PRs, but only if no previous `on_pr` run
+  the same PR again doesn't trigger a second run. Variables: `{pr_number}`, `{pr_title}`, `{pr_url}`, `{pr_author}`,
+  `{pr_head_ref}`, `{pr_head_sha}`, `{pr_updated_at}`, `{pr_body}`. `reconcile: true` (ADR 0011): also fires for existing PRs, but only if no previous `on_pr` run
   exists (status irrelevant; restart-proof; reconciling controller). `reconcile: head` (ADR 0023): like `true`,
   but per head SHA (`on_pr:#N@<sha>`) — every new push fires exactly once, a discarded trigger (lock busy,
   restart) is caught up on the next poll. `reconcile: updated`: like `head`, but per observed PR state (`updated_at` at
@@ -55,8 +55,8 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   outsiders. `forks: true` includes them; use it only for loops whose agents hold no credentials. A pull
   request whose origin the host does not report counts as a fork. Retries follow the same rule: a retry of a
   run on a fork's pull request starts nothing unless the trigger sets `forks: true`.
-- **Polling failures** — when an `on_issue` or `on_pr` poll is rejected with HTTP 401/403 (expired/invalid
-  token; a rate-limited 403 is transient and does not degrade), the scheduler logs the trigger, repo and
+- **Polling failures** — when an `on_issue`, `on_pr` or Datadog `on_alert` poll is rejected with HTTP 401/403 (expired/invalid
+  token; a rate-limited 403 is transient and does not degrade), the scheduler logs the trigger, repo (or Datadog site) and
   status, and marks the project degraded in
   `fabrikant list` and the web UI. The project stays degraded until a poll succeeds again. With `notify`
   configured, one alert is sent per outage (not per poll). Persisted state: `state/trigger-health.json` (ADR 0077).
@@ -71,10 +71,41 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
       secret_env: MYAPP_HOOK_SECRET   # env name, never the value
       map: {issue_number: issue.number, title: issue.title}
   ```
-- **on_alert** — `POST /api/alert/<project>/<loop>` (ADR 0045): Sentry/CloudWatch intake. Auth as with
+- **on_alert** (`source: sentry` or `cloudwatch`) — `POST /api/alert/<project>/<loop>` (ADR 0045): Sentry/CloudWatch intake. Auth as with
   `on_webhook` (HMAC in `X-Fabrikant-Signature`; Sentry additionally `Sentry-Hook-Signature`), otherwise `401`.
   Variables: `alert_source|title|message|level|service|url|fingerprint`. CloudWatch state ≠ `ALARM` →
   `200 ignored`, no run. Reachable via the tunnel host.
+- **on_alert** (`source: datadog`) — polls Datadog monitors (ADR 0045), so it needs no public address, and starts
+  exactly one run each time a monitor group triggers.
+  ```yaml
+  triggers:
+    - type: on_alert
+      source: datadog
+      token_env: DATADOG_TOKEN        # env name, never the value
+      site: datadoghq.eu              # optional, default datadoghq.com; the API is https://api.<site>
+      monitors: [1234567, 1234568]    # required allowlist of monitor ids
+      poll: 60                        # optional, seconds
+  ```
+  The token is a Datadog personal or service access token with permission to read monitors (scope `monitors_read`),
+  sent as `Authorization: Bearer`; no API or application key. A loop has at most one Datadog trigger.
+  - **Variables:** those of the other sources, plus `alert_monitor_id`, `alert_group` and `alert_triggered_at` (epoch
+    in seconds). `alert_title` is the monitor's name, `alert_message` its message template, `alert_service` the
+    `service:` tag, `alert_level` the group's status at the time of the poll (`OK` if it already recovered). An
+    ungrouped monitor has the group `total`, or `*` if it is a composite one. Names, messages, tags and groups are
+    untrusted: in `llm` steps only via `untrusted:`, in `shell` steps only via `env:` — never inline in `cmd` (ADR 0008).
+  - **What counts:** a new `last_triggered_ts` of the group, not its current state, so an alert that recovered before
+    the poll still starts its run. Recoveries and renotifications start none. Datadog keeps only the latest trigger
+    per group: if a group triggers several times between two polls, one run starts. The status at trigger time (alert
+    or warn) is not known, and muted monitors are not filtered out.
+  - **Dedup:** `state/datadog/` keeps the last handled trigger per group and the transitions whose run has not
+    started. A run rejected at start (limit, lock) is tried again on the next poll. After a restart or downtime the
+    first poll starts at most one run per group, for its latest trigger.
+  - **First poll, pause:** the first poll of a monitor only records what triggered so far. A paused or disabled loop
+    drops its state, so its first poll after the resume does the same: alerts that triggered during the pause, or
+    were still waiting for their run, start none. (`on_slack` instead catches up on the messages since its last
+    poll.) `FABRIKANT_TRIGGERS=paused` counts as downtime.
+  - **Errors:** a missing token or HTTP 401/403 marks the project degraded, like a failed `on_issue` poll. Everything
+    else (429, 5xx, network, a response cut off) is logged and caught up by the next poll.
 - **on_slack** — polls Slack channels (ADR 0040) and starts exactly one run per new message matching the pattern
   (dedup via `ts` in `state/slack/`). Variables: `{alert_text}`, `{alert_channel}`, `{alert_ts}`. `alert_text` is
   untrusted (any Slack user in the channel can set it): in `llm` steps only via `untrusted: [alert_text]`, in
@@ -94,11 +125,21 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   following polls (warning in the log) — no alert is lost, only the order across polls is then not
   chronological. `pattern` always checks the full text, truncation happens only afterwards.
 
+  The alert text is the message `text` plus the text of its blocks and attachments, one part per line, so
+  integration bots that post with an empty `text` (monitoring notifications, for example) count too:
+  `header`/`section`/`context` blocks (section fields and context elements included), then per attachment
+  `pretext`, `title`, `title_link`, `text` and `fields` as `title: value` (plus the attachment's own blocks),
+  or its `fallback` if all of these are empty. Empty and repeated parts are dropped; a message with only `text`
+  yields that text unchanged. A message counts as an alert when this combined text is non-empty, and `pattern`
+  matches it (`^` anchors at the first part, e.g. an attachment title like `Triggered: …`). Links from
+  attachments stay plain text and are never followed.
+
 | Trigger | Source | Mechanism | Auth |
 |---|---|---|---|
 | `on_issue` | GitHub/GitLab issues | polling | GitHub/GitLab token |
 | `on_webhook` | HTTP sender | push | HMAC-SHA256 |
 | `on_alert` | Sentry / CloudWatch | push | HMAC-SHA256 |
+| `on_alert` | Datadog monitors | polling | access token (env) |
 | `on_slack` | Slack channels/DMs | polling | bot token (env) |
 
 ## Keys per trigger type
@@ -118,7 +159,7 @@ Every trigger type takes `type`.
 | `on_issue` | — | `repo`, `labels`, `priority_labels`, `exclude_labels`, `poll`, `reconcile`, `skip_blocked`, `max_per_poll` |
 | `on_pr` | — | `repo`, `labels`, `exclude_labels`, `poll`, `reconcile`, `forks`, `states` |
 | `on_webhook` | `secret_env` | `map`, `replay_protection` |
-| `on_alert` | `source`, `secret_env` | — |
+| `on_alert` | `source` | `poll`, `secret_env`, `monitors`, `site`, `token_env` |
 | `on_slack` | `token_env`, `channels` | `poll`, `pattern`, `max_pages`, `max_alert_chars` |
 
 <!-- [[[end]]] -->
@@ -159,8 +200,8 @@ Chat: `pause|resume|disable <project> [loop]`; UI: buttons per project/loop; API
 
 ## Incident round trip
 
-Alert → triage → hotfix → verify → PR (ADR 0045). Further intake sources: `on_slack` shipped as ADR 0040;
-`on_datadog` is not implemented (Datadog as an `on_alert` source: #266). The ACP backend status is in ADR 0044 (watching).
+Alert → triage → hotfix → verify → PR (ADR 0045). Further intake sources: `on_slack` (ADR 0040)
+and Datadog monitors (`on_alert` with `source: datadog`, polled). The ACP backend status is in ADR 0044 (watching).
 
 ```yaml
 loops:
@@ -185,7 +226,7 @@ loops:
 `replay_protection` is for `on_webhook` only; on `on_alert` the spec is rejected, as alert senders sign the body
 alone.
 
-Sources: **Sentry** — internal integration/webhook to the URL, client secret as `secret_env`. **CloudWatch** —
+Push sources: **Sentry** — internal integration/webhook to the URL, client secret as `secret_env`. **CloudWatch** —
 alarm → SNS → relay (Lambda/API Gateway) that signs the body with HMAC (`X-Fabrikant-Signature: sha256=<hex>`)
 and forwards it; the SNS envelope is unpacked. The hotfix run is subject to the normal tier/approval gates.
 

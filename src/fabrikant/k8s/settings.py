@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
+from ..decisions.runlink import PUBLIC_URL_ENV
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
@@ -93,6 +94,10 @@ PROFILES = ("", EGRESS_CHAT)
 
 class SettingsError(ValueError):
     """Missing or invalid ``FABRIKANT_K8S_*`` setting."""
+
+
+class ProxyTemporarilyUnresolved(SettingsError):
+    """The egress proxy's host could not be resolved right now (``EAI_AGAIN``); a later attempt may succeed."""
 
 
 def check_profile(profile: str) -> str:
@@ -264,6 +269,7 @@ class K8sSettings:
         cluster resolves a Service name; outside the cluster configure the Service's address.
 
         Raises:
+            ProxyTemporarilyUnresolved: the name service failed temporarily.
             SettingsError: the host name does not resolve."""
         proxy_url, chat_proxy_url = _with_ip(self.proxy_url), _with_ip(self.chat_proxy_url)
         if (proxy_url, chat_proxy_url) == (self.proxy_url, self.chat_proxy_url):
@@ -291,7 +297,9 @@ def _with_ip(url: str) -> str:
     try:
         ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
     except OSError as e:
-        raise SettingsError(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+        temporary = isinstance(e, socket.gaierror) and e.errno == socket.EAI_AGAIN
+        error_type = ProxyTemporarilyUnresolved if temporary else SettingsError
+        raise error_type(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
     literal = f"[{ip}]" if ":" in str(ip) else str(ip)
     return f"http://{literal}:{port}"
 
@@ -450,15 +458,19 @@ RUN_JOB_SANDBOX_VARS = (
     WORK_SIZE_VAR,
     TMP_SIZE_VAR,
 )
+#: Host settings the run Job pod takes over for non-sandbox step behaviour: the public web UI URL for the
+#: notification links an escalation step posts (ADR 0078 decision 5).
+RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV,)
 
 
 def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of the run Job pod: the client's variables plus the sandbox settings of the runs
-    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references): the orchestrator starts the run's
-    executions like the server does, with the same selection and limits."""
+    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references) and the public UI URL
+    (:data:`RUN_JOB_SERVER_VARS`): the orchestrator starts the run's executions like the server does, with
+    the same selection and limits."""
     host = os.environ if host is None else host
     env = client_env(host)
-    for name in RUN_JOB_SANDBOX_VARS:
+    for name in (*RUN_JOB_SANDBOX_VARS, *RUN_JOB_SERVER_VARS):
         value = host.get(name, "").strip()
         if value:
             env[name] = value

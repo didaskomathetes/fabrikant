@@ -40,7 +40,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 |---|---|---|
 | `FABRIKANT_PORT` | `8321` | Port of `fabrikant serve` (`--port` wins) |
 | `FABRIKANT_HOST` | `127.0.0.1` | Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH` |
-| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id |
+| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher and as the default for `FABRIKANT_MEMORY_GATEWAY_SERVER_URL`; not used for links to the web UI |
+| `FABRIKANT_PUBLIC_URL` | — | Public base URL of the web UI; when set, links to a decision request in comments on PRs and issues (escalations), CLI output and MCP results use it, otherwise comments name the request id and chat links are relative |
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
@@ -52,6 +53,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_OIDC_ROLE_MAP` | — | `group=role,...` (required for `oidc`) |
 | `FABRIKANT_OIDC_SCOPES` | `openid profile email` | Requested OIDC scopes |
 | `FABRIKANT_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
+| `FABRIKANT_OIDC_USERNAME_CLAIM` | — | ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub` |
 | `FABRIKANT_WEBHOOK_ORIGIN` | — | Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off |
 | `FABRIKANT_MCP_HTTP` | — | Truthy: `fabrikant serve` also serves the hosted MCP endpoint `/api/mcp` (per-user API tokens, ADR 0064); refused with `FABRIKANT_AUTH=none` |
 
@@ -199,7 +201,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
-| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594) |
 | `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
@@ -428,7 +430,9 @@ If the spec lives as `.fabrikant/fabrikant.yaml` in the repo, the prompts sit ne
 the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the QA app (`REVIEWER_APP_ID`,
 `REVIEWER_APP_KEY_FILE`, `REVIEWER_INSTALLATION_ID` → `GITHUB_REVIEWER_TOKEN`). One cron line each, every 30
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
-runs.
+runs. The script also writes `<KEY>_EXPIRES_AT`: a sandboxed step with `github_identity` does not start (`transient`)
+when its token expires within 5 minutes, or, for a token that is not in the token file and so is never refreshed in the
+sandbox, within the step's `timeout` plus 5 minutes.
 
 **Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
 permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a
@@ -444,6 +448,17 @@ and what is missing. No cron job: fabrikant mints its token when a human approve
 the repository and the permissions the patch needs, and keeps it in the server process only (never in a file, an
 environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
 `SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
+
+**CI identity for `ci_run` steps:** `ci_identity: <name>` names one more GitHub App,
+configured the same way (`<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with the repository
+permissions **Actions: read and write** and **Metadata: read** only, no events, installed on the target repository
+only. It must not be the push identity: an app that can write workflow files and also run them, cancel them and delete
+their logs is more than either job needs. Fabrikant mints its token per call, narrowed to the repository
+(`actions: write` to start, `actions: read` for each poll), in the process that executes the run: the server, or the
+run Job pod, which then needs this configuration too. It keeps the token in that process only (never in a file, an
+environment variable, a sandboxed step or an agent). The token itself is not limited to one workflow, GitHub has no
+such permission: that only the workflow in the spec is started is enforced by fabrikant's code, and the app's
+installation limits which repositories it reaches.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell

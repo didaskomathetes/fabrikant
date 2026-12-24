@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from .i18n import t
-from .runmodel import FailureKind
+from ..i18n import t
+from ..runmodel import FailureKind
 
 RETRYABLE_KINDS = frozenset({FailureKind.INTERRUPTED, FailureKind.TRANSIENT})
 DEFAULT_MAX = 3

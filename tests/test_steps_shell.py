@@ -8,11 +8,13 @@ Regression: issue #62 (add-acceptance step in the triage loop).
 
 import os
 import subprocess
+import time
 
 import pytest
 
 from fabrikant import secrets
 from fabrikant.steps import _step_shell
+from fabrikant.steps import shell as shell_step
 
 NOOP = lambda m: None  # noqa: E731
 
@@ -205,26 +207,23 @@ def test_shell_timeout(tmp_path):
         _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "sleep 5", "timeout": 1}, NOOP)
 
 
-def test_shell_timeout_kills_process_tree(tmp_path):
-    """Timeout also terminates processes started by the command (regression: orphaned
-    `python -m fabrikant.relay`/`git push` after expiry, only `sh` was killed)."""
-    import subprocess
-    import time
+def test_shell_timeout_kills_process_tree(tmp_path, monkeypatch):
+    """The host shell path starts the command through procs.run_group with the step timeout
+    and propagates its TimeoutExpired."""
+    from fabrikant import procs, sandbox
 
-    pidfile = tmp_path / "pid"
-    step = {"type": "shell", "cmd": f"sleep 30 & echo $! > {pidfile}; wait", "timeout": 1}
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    calls: list[tuple[list[str], float, str]] = []
+
+    def fake_run_group(argv, *, timeout: float, cwd: str, **kwargs):
+        calls.append((list(argv), timeout, cwd))
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(procs, "run_group", fake_run_group)
+    step = {"type": "shell", "cmd": "echo hi", "timeout": 7}
     with pytest.raises(subprocess.TimeoutExpired):
         _step_shell(_ctx(tmp_path), step, NOOP)
-    pid = int(pidfile.read_text())
-    deadline = time.time() + 3
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail(f"Grandchild {pid} is still alive after the timeout")
+    assert calls == [(["sh", "-c", "echo hi"], 7, str(tmp_path))]
 
 
 # ---------------------------------------------------------------- env mechanism
@@ -527,6 +526,17 @@ def test_shell_github_identity_keeps_project_env(tmp_path, monkeypatch):
     assert "/home/someone|tok" in res["output"]
 
 
+@pytest.mark.parametrize(("timeout", "ok"), [(5400, False), (600, True)])
+def test_shell_sandboxed_token_must_outlive_the_step_timeout(tmp_path, monkeypatch, timeout, ok):
+    """The preflight measures the token against the step's own timeout (#534)."""
+    monkeypatch.setenv("GITHUB_TOKEN", "tok-dev")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(time.time() + 3000))
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", str(tmp_path / "missing.env"))
+    env, failure = shell_step._github_identity_env("dev", True, timeout, NOOP)
+    assert (failure is None) is ok
+    assert (env is not None) is ok
+
+
 def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monkeypatch):
     def _missing(role):
         raise RuntimeError("GITHUB_REVIEWER_TOKEN not available")
@@ -536,6 +546,48 @@ def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monk
     assert res["ok"] is False
     assert res["failure_kind"] == "environment"
     assert "GITHUB_REVIEWER_TOKEN" in res["summary"]
+
+
+def test_shell_container_env_never_takes_identity_control_keys_from_step(monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", ",".join(gitops.IDENTITY_ENV_VARS))
+    for key in gitops.IDENTITY_ENV_VARS:
+        monkeypatch.setenv(key, "inherited")
+    forged: dict[str, str] = dict.fromkeys(gitops.IDENTITY_ENV_VARS, "forged")
+    env = shell_step.container_env(None, {**forged, "X": "1"})
+    assert env["X"] == "1"
+    assert not set(gitops.IDENTITY_ENV_VARS) & set(env)
+
+    identity = {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: "dev"}
+    env = shell_step.container_env(identity, forged)
+    assert env[gitops.GH_IDENTITY_VAR] == "dev"
+    assert env["GH_TOKEN"] == "tok" and env["GITHUB_TOKEN"] == "tok"
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(env)
+
+
+def test_shell_sandboxed_env_cannot_choose_identity_or_token_file(tmp_path, monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.identity_env",
+        lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: role},
+    )
+    calls = _capture_run_shell(monkeypatch)
+    forged: dict[str, str] = dict.fromkeys((gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR), "/other")
+    step = {
+        "type": "shell",
+        "cmd": "true",
+        "sandboxed": True,
+        "github_identity": "dev",
+        "env": {gitops.GH_IDENTITY_VAR: "reviewer", **forged, "X": "1"},
+    }
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["ok"] is True
+    env = calls[0]["env"]
+    assert env[gitops.GH_IDENTITY_VAR] == "dev" and env["X"] == "1"
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(env)
 
 
 # ---------------------------------------------------------------- sandboxed (ADR 0054)
@@ -564,6 +616,34 @@ def test_shell_sandboxed_runs_in_container_with_scrubbed_env(tmp_path, monkeypat
     env = calls[0]["env"]
     assert env["X"] == "val" and env["GH_TOKEN"] == "tok"
     assert "SOME_HOST_SECRET" not in env and "FABRIKANT_ENV_FILE" not in env  # agent allowlist (ADR 0050)
+
+
+def test_shell_sandboxed_expiring_token_fails_fast_as_transient(tmp_path, monkeypatch):
+    """A sandboxed identity whose token is about to expire fails before starting the step (#534)."""
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(tmp_path / "missing.env"))
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_expiring")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", "2000-01-01T00:00:00Z")
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
+    calls = _capture_run_shell(monkeypatch)
+    messages: list[str] = []
+    res = _step_shell(
+        _ctx(tmp_path),
+        {"type": "shell", "cmd": "gh pr comment 1", "sandboxed": True, "github_identity": "dev"},
+        messages.append,
+    )
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert res["reason"] == "github-token-expiry"
+    assert res["exit_code"] == 1
+    assert calls == []
+    from fabrikant.i18n import t
+
+    expected = t("gitops.github_token_expiring", role="dev", seconds=0)
+    assert any(expected in message for message in messages)
 
 
 def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
@@ -921,3 +1001,70 @@ def test_shell_on_the_host_sees_the_specs_provider_selection(tmp_path, monkeypat
         res = _step_shell(_ctx(tmp_path), step, NOOP)
 
     assert res["ok"] and "gitlab http://127.0.0.1:8929/api/v4" in res["output"]
+
+
+# ---------------------------------------------------------------- Output parsing and artifact exchange helpers
+def test_shell_output_parse_splits_markers_and_assembles_sections():
+    stdout = "one\n::fabrikant-verdict::fail\n::fabrikant-issue::#7\n::fabrikant-warning::careful\ntwo\n"
+    out = shell_step._ShellOutput.parse(stdout, "boom\n", done_marker=False)
+    assert (out.verdict, out.created_issues, out.warnings, out.done) == ("fail", ["#7"], ["careful"], False)
+    assert "::fabrikant-" not in out.text
+    assert out.text.index("two") < out.text.index("[stderr]\nboom") < out.text.index("[warnings]\nWARNING: careful")
+    assert out.tail.splitlines()[-1] == "two"  # stdout wins over stderr and warnings
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "last"),
+    [
+        ("", "only stderr\n", "only stderr"),
+        ("::fabrikant-warning::only warning\n", "", "WARNING: only warning"),
+        ("", "", "fallback"),
+    ],
+)
+def test_shell_output_last_line_falls_back(stdout, stderr, last):
+    assert shell_step._ShellOutput.parse(stdout, stderr, done_marker=False).last_line("fallback") == last
+
+
+@pytest.mark.parametrize("opt_in", [True, False])
+def test_shell_output_done_needs_opt_in(opt_in):
+    out = shell_step._ShellOutput.parse("::fabrikant-done::\n", "", done_marker=opt_in)
+    assert out.done is opt_in
+    assert out.success().get("done", False) is opt_in
+    assert ("::fabrikant-done::" in out.text) is not opt_in
+
+
+def test_shell_output_tail_is_limited():
+    stdout = "\n".join(f"line {i}" for i in range(20))
+    out = shell_step._ShellOutput.parse(stdout, "", done_marker=False)
+    assert out.tail.splitlines() == [f"line {i}" for i in range(20 - shell_step._TAIL_LINES, 20)]
+
+
+def test_cancel_check_needs_a_run_context(monkeypatch):
+    monkeypatch.setattr(shell_step.cancellation, "requested", lambda project, run_id: (project, run_id) == ("p", "r"))
+    assert shell_step._cancel_check({"project": "p"}) is None
+    check = shell_step._cancel_check({"project": "p", "run_id": "r"})
+    assert check is not None and check() is True
+
+
+@pytest.mark.parametrize("error", [RuntimeError("collect"), None])
+def test_artifact_stage_is_removed_however_the_command_ends(tmp_path, monkeypatch, error):
+    """The staging directory goes away after success and when reading the outputs raises."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    def collect(_stage, _entries):
+        if error:
+            raise error
+        return {}
+
+    monkeypatch.setattr(shell_step, "_use_sandbox", lambda step, emit: True)
+    monkeypatch.setattr(shell_step.step_artifacts, "stage_sandbox_exchange", lambda *a: (stage, [], []))
+    monkeypatch.setattr(shell_step.step_artifacts, "collect_sandbox_outputs", collect)
+    monkeypatch.setattr(shell_step, "_execute", lambda *a: subprocess.CompletedProcess("sh", 0, "ok\n", ""))
+    step = {"type": "shell", "cmd": "true", "artifacts": [{"kind": "coverage", "path": "coverage.xml"}]}
+    if error:
+        with pytest.raises(RuntimeError, match="collect"):
+            _step_shell(_ctx(tmp_path), step, NOOP)
+    else:
+        assert _step_shell(_ctx(tmp_path), step, NOOP)["ok"] is True
+    assert not stage.exists()

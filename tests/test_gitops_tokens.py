@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+from datetime import UTC, datetime
+
 import pytest
 
 from fabrikant import gitops
@@ -119,3 +122,137 @@ def test_token_source_prefers_the_env_files_carried_in_the_mapping(tmp_path, mon
         str(ambient),
         gitops.GH_TOKEN_ENV["reviewer"],
     )
+
+
+# ---------------------------------------------------------------- token expiry preflight (#534)
+NOW = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+
+
+def _clear_token_env(monkeypatch, tmp_path, *, reviewer=False):
+    keys = (
+        ("GITHUB_REVIEWER_TOKEN", "GITHUB_REVIEWER_TOKEN_EXPIRES_AT")
+        if reviewer
+        else ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN_EXPIRES_AT", "GH_TOKEN_EXPIRES_AT")
+    )
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(tmp_path / ".env"))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-01-01T00:00:00Z", NOW),
+        ("2026-01-01T01:00:00+01:00", NOW),
+        ("2026-01-01T00:00:00", NOW),
+        (NOW, NOW),
+        (str(NOW), NOW),
+    ],
+)
+def test_parse_token_expiry_formats(value, expected):
+    assert gitops.parse_token_expiry(value) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("value", [None, "", "not-a-date", True, float("nan"), float("inf")])
+def test_parse_token_expiry_rejects_invalid_values(value):
+    assert gitops.parse_token_expiry(value) is None
+
+
+def test_token_expiry_from_file_explicit_metadata(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    f = tmp_path / ".env"
+    f.write_text("GITHUB_TOKEN=ghp_x\nGITHUB_TOKEN_EXPIRES_AT=2026-01-01T00:00:00Z\n")
+    assert gitops.token_expiry("dev") == pytest.approx(NOW)
+
+
+def test_token_expiry_from_installation_token_mtime_fallback(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    f = tmp_path / ".env"
+    f.write_text("GITHUB_TOKEN=ghs_install\n")
+    os.utime(f, (NOW - 3590, NOW - 3590))
+    mtime = f.stat().st_mtime
+    assert gitops.token_expiry("dev") == pytest.approx(mtime + 3600)
+
+
+def test_token_expiry_unknown_for_non_installation_token_without_metadata(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    f = tmp_path / ".env"
+    f.write_text("GITHUB_TOKEN=ghp_x\n")
+    assert gitops.token_expiry("dev") is None
+    assert gitops.token_expiry_problem("dev", now=NOW) is None
+
+
+def test_token_expiry_from_ambient_env_metadata(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", "2026-01-01T00:00:00Z")
+    assert gitops.token_expiry("dev") == pytest.approx(NOW)
+
+
+def test_token_expiry_problem_margin_boundaries(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(NOW + 60))
+    problem = gitops.token_expiry_problem("dev", now=NOW)
+    assert problem is not None and "dev" in problem and "60" in problem
+    # Already expired still names the role and clamps the countdown at 0.
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(NOW - 10))
+    expired = gitops.token_expiry_problem("dev", now=NOW)
+    assert expired is not None and "0" in expired
+    # Outside the safety margin is fine.
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(NOW + gitops.TOKEN_EXPIRY_MARGIN_S + 1))
+    assert gitops.token_expiry_problem("dev", now=NOW) is None
+
+
+def test_token_expiry_problem_covers_the_step_timeout(monkeypatch, tmp_path):
+    """A token nothing refreshes must outlive the whole step: 50 min do not cover a 1.5 h step (#534)."""
+    _clear_token_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(NOW + 3000))
+    assert gitops.token_expiry_problem("dev", timeout_s=5400, now=NOW) is not None
+    assert gitops.token_expiry_problem("dev", timeout_s=3000 - gitops.TOKEN_EXPIRY_MARGIN_S - 1, now=NOW) is None
+
+
+def test_token_expiry_problem_of_a_refreshed_token_ignores_the_timeout(monkeypatch, tmp_path):
+    """The sandbox gets rotations of the token file while the step runs (#573): only the margin counts."""
+    _clear_token_env(monkeypatch, tmp_path)
+    f = tmp_path / ".env"
+    f.write_text(f"GITHUB_TOKEN=ghs_x\nGITHUB_TOKEN_EXPIRES_AT={NOW + 3000}\n")
+    assert gitops.token_expiry_problem("dev", timeout_s=5400, now=NOW) is None
+    f.write_text(f"GITHUB_TOKEN=ghs_x\nGITHUB_TOKEN_EXPIRES_AT={NOW + 60}\n")
+    assert gitops.token_expiry_problem("dev", timeout_s=5400, now=NOW) is not None
+
+
+def test_token_expiry_prefers_own_metadata_over_the_shared_file_mtime(monkeypatch, tmp_path):
+    """Writing the builder token bumps the mtime but does not make the reviewer token look fresh (#534)."""
+    _clear_token_env(monkeypatch, tmp_path, reviewer=True)
+    f = tmp_path / ".env"
+    f.write_text(f"GITHUB_TOKEN=ghs_new\nGITHUB_REVIEWER_TOKEN=ghs_old\nGITHUB_REVIEWER_TOKEN_EXPIRES_AT={NOW - 60}\n")
+    os.utime(f, (NOW, NOW))
+    assert gitops.token_expiry_problem("reviewer", now=NOW) is not None
+
+
+def test_token_expiry_problem_ignores_unknown_or_missing_token(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    assert gitops.token_expiry_problem("dev", now=NOW) is None
+    monkeypatch.setenv("GITHUB_TOKEN", "qa-token")
+    assert gitops.token_expiry_problem("dev", now=NOW) is None
+
+
+def test_token_expiry_project_override_ignores_ambient_token(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    project = tmp_path / "project.env"
+    project.write_text("GITHUB_TOKEN=project-tok\nGITHUB_TOKEN_EXPIRES_AT=2026-01-01T00:00:00Z\n")
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient-expired")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", "1970-01-01T00:00:00Z")
+    with gitops.project_github({"github_env_file": str(project)}):
+        assert gitops.token_expiry("dev") == pytest.approx(NOW)
+
+
+def test_token_expiry_from_ambient_env_matching_file_metadata(monkeypatch, tmp_path):
+    _clear_token_env(monkeypatch, tmp_path)
+    f = tmp_path / ".env"
+    f.write_text("GITHUB_TOKEN=ghs_same\nGITHUB_TOKEN_EXPIRES_AT=2026-01-01T00:00:00Z\n")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_same")
+    assert gitops.token_expiry("dev") == pytest.approx(NOW)

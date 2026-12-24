@@ -40,8 +40,8 @@ from . import (
 from .approval import ApprovalRequest
 from .backends import agent_backend_name
 from .context import _cap, _substitute, tier_policy
+from .decisions import gate_checks, step_run
 from .decisions import service as decisions
-from .decisions import step_run
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import (
     DECISION_CTX,
@@ -174,11 +174,19 @@ from .sessionlog import SessionLog
 from .spec_env import missing_env_message, missing_env_references, run_env_names
 from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
-from .steprecords import ExtraRecord, append_extra, effective_status
+from .steprecords import (
+    EXTRA_RECORDS_KEY,
+    RUNNING_STEP_CTX,
+    ExtraRecord,
+    RunningStep,
+    append_extra,
+    effective_status,
+)
 from .steps import (
     _notify,
     _step_agent,
     _step_alert_route,
+    _step_ci_run,
     _step_escalation,
     _step_git,
     _step_http,
@@ -211,6 +219,52 @@ from .steps.pr_review import PENDING_FIX_CTX
 # launcher (serialized RunRequest); the in-process runner re-enters run_loop to execute
 # the core body, which this guard recognises instead of starting another request.
 _launcher_runner_state = threading.local()
+# Runs currently executing on this thread: an in-window wake resumes the same run from
+# inside its call and reuses the claim that call holds.
+_active_runs = threading.local()
+# Runs executing anywhere in this process (run id -> nesting depth): the nested alert_route
+# hotfix is validated on the thread that executes it, which can differ from its parent's
+# thread (e.g. the policy's main thread submits the hotfix to the worker pool). Kept
+# separate from the thread-local marker above: another thread must still take its own
+# claim when it resumes an executing run.
+_executing_runs: dict[str, int] = {}
+_executing_runs_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _active_run(run_id: str):
+    """Mark ``run_id`` as executing on this thread and process-wide for the call's duration."""
+    ids = getattr(_active_runs, "ids", None)
+    if ids is None:
+        _active_runs.ids = ids = []
+    ids.append(run_id)
+    with _executing_runs_lock:
+        _executing_runs[run_id] = _executing_runs.get(run_id, 0) + 1
+    try:
+        yield
+    finally:
+        with _executing_runs_lock:
+            depth = _executing_runs.get(run_id, 0) - 1
+            if depth > 0:
+                _executing_runs[run_id] = depth
+            else:
+                _executing_runs.pop(run_id, None)
+        ids.pop()
+
+
+def _is_active_run(run_id: str | None) -> bool:
+    """Is ``run_id`` executing on this thread right now (an in-window resume)?"""
+    return bool(run_id) and run_id in getattr(_active_runs, "ids", ())
+
+
+def _is_executing_run(run_id: str) -> bool:
+    """Is ``run_id`` executing anywhere in this process right now (nested hotfix parent)?"""
+    with _executing_runs_lock:
+        return run_id in _executing_runs
+
+
+class RunRefusedError(RuntimeError):
+    """A direct :func:`run_loop` call was refused because no run claim was available."""
 
 
 def _enter_launcher_runner() -> None:
@@ -314,6 +368,7 @@ __all__ = [
     "requeue_queued_runs",
     "restart_cron_gate",
     "run_loop",
+    "RunRefusedError",
     "set_decision_waker",
     "shutdown_launcher",
     "spawn_priority_worker",
@@ -385,6 +440,108 @@ class _Run:
 # Fields of a step result that are copied into the step's run-record entry (tracing building
 # blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
 STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
+_BASE_RECORD_KEY = "_base_record"  # step result: fields of the step's own (first) sub-execution record
+_BASE_RECORD_FIELDS = ("summary", "output", "duration_s", "usage")
+_EXISTING_EXTRAS_CTX = "_step_existing_extras"  # engine-internal ctx: stored extra records before this invocation
+
+
+def _log_extra_record(rn: _Run, extra: ExtraRecord) -> None:
+    """Emit and log one extra visible execution as its own step block in the run trace."""
+    rn.emit(f"▶ {extra.name} [{extra.type}]")
+    rn.log.event("step_start", step_name=extra.name, step_type=extra.type)
+    rn.emit(f"{'✔' if extra.status == 'pass' else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
+    data = {"usage": extra.usage} if extra.usage else {}
+    rn.log.event(
+        "step_done",
+        step_name=extra.name,
+        step_type=extra.type,
+        status=extra.status,
+        duration_s=extra.duration_s,
+        **data,
+    )
+
+
+def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
+    """Move a step result's declared extra records into ``step_record`` (append-only).
+
+    Generic ADR 0097 mechanism: the handler returns records in execution order under ``extra_records``;
+    the engine appends them (never overwriting stored ones, e.g. after a resume). Logging is deferred
+    to :func:`_log_extra_records` after the base record's trace block (or before pausing)."""
+    raw = res.pop(EXTRA_RECORDS_KEY, None)
+    records: list[ExtraRecord] = []
+    if not isinstance(raw, list):
+        return records
+    for item in raw:
+        if isinstance(item, Mapping):
+            extra = ExtraRecord.from_dict(item)
+            append_extra(step_record, extra)
+            records.append(extra)
+    return records
+
+
+def _log_extra_records(rn: _Run, records: list[ExtraRecord]) -> None:
+    for extra in records:
+        _log_extra_record(rn, extra)
+
+
+def _stored_base_record(step_record: dict, reused_waiting: bool) -> dict | None:
+    """The own-record fields captured before a pause (None for a fresh/gate-placeholder record)."""
+    if not reused_waiting or not any(key in step_record for key in _BASE_RECORD_FIELDS):
+        return None
+    return {key: step_record[key] for key in _BASE_RECORD_FIELDS if key in step_record}
+
+
+def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None = None) -> None:
+    """Apply a handler's first-execution fields to its own record (kept as stored on resume)."""
+    base = res.pop(_BASE_RECORD_KEY, None)
+    if stored_base is not None:
+        for key in _BASE_RECORD_FIELDS:
+            step_record.pop(key, None)
+        step_record.update(stored_base)
+        return
+    if not isinstance(base, dict):
+        return
+    for key in _BASE_RECORD_FIELDS:
+        if key not in base:
+            continue
+        if key == "usage" and base[key] is None:
+            step_record.pop(key, None)
+        else:
+            step_record[key] = base[key]
+
+
+def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
+    """Dispatch a step with its stored extra record kinds visible (for numbering after a resume) and with
+    :class:`RunningStep`, for a step whose output must be stored while it runs."""
+
+    def save_output(output: str) -> None:
+        step_record["output"] = output
+        STORE.update_fields(rn.project, rn.run_id, {"steps": rn.record["steps"]})
+
+    rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
+    rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
+    try:
+        return _dispatch_step(rn.ctx, eff, rn.emit)
+    finally:
+        rn.ctx.pop(_EXISTING_EXTRAS_CTX, None)
+        rn.ctx.pop(RUNNING_STEP_CTX, None)
+
+
+def _step_event_result(res: dict, stored_base: dict | None, dur: float) -> tuple[dict, float]:
+    """The base ``step_done`` event shows the own (first) execution's usage/duration, not later extras'."""
+    base = stored_base if stored_base is not None else res.get(_BASE_RECORD_KEY)
+    if not isinstance(base, dict):
+        return res, dur
+    event_res = dict(res)
+    if "usage" in base:
+        if base["usage"] is None:
+            event_res.pop("usage", None)
+        else:
+            event_res["usage"] = base["usage"]
+    if isinstance(base.get("duration_s"), (int, float)):
+        dur = base["duration_s"]
+    return event_res, dur
+
 
 # record["status"] on gate abort, per step outcome
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
@@ -525,24 +682,49 @@ def _gate_pr_number(ctx: Mapping[str, Any], link: object = "") -> str:
     return raw if raw.isdigit() else ""
 
 
-def _gate_repo(spec: dict, loop_name: str) -> str:
-    """Repository a loop's PR gate belongs to: its trigger repo, else the project's ``github``, else a step repo.
+def _gate_leads_to_merge(rn: _Run, approval: ApprovalRequest, step_index: int | None) -> bool:
+    """Whether a run gate is the gate before a merge: its waiting step or next loop step is ``pr_merge``."""
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    return gate_checks.gate_leads_to_merge(rn.spec, loop_name, approval.step, step_index)
 
-    A loop whose trigger is not ``on_pr`` (e.g. ``on_issue`` or a manually triggered loop) can still open, review
-    and merge a PR; the repo may only be configured on its triggers or repo-bearing steps (the develop template)."""
-    loop = (spec.get("loops") or {}).get(loop_name)
-    loop = loop if isinstance(loop, dict) else {}
-    triggers = [t for t in loop.get("triggers") or [] if isinstance(t, dict)]
-    for ttype in ("on_pr", ""):
-        for trig in triggers:
-            if (not ttype or trig.get("type") == ttype) and (repo := str(trig.get("repo") or "").strip()):
-                return repo
-    if repo := str(spec.get("github") or "").strip():
-        return repo
-    for step in loop.get("steps") or []:
-        if isinstance(step, dict) and (repo := str(with_default_repo(spec, step).get("repo") or "").strip()):
-            return repo
-    return ""
+
+def _gate_repo(spec: dict, loop_name: str) -> str:
+    """Repository a loop's PR gate belongs to (see :func:`~fabrikant.decisions.gate_checks.gate_repo`)."""
+    return gate_checks.gate_repo(spec, loop_name)
+
+
+def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | None) -> dict[str, Any] | None:
+    """The check snapshot of a merge gate, captured once when the request opens (``None`` for another gate).
+
+    The snapshot is bound to the reviewed head. A host that cannot report checks, or a failed read, never blocks
+    the gate: the snapshot is recorded as ``unavailable`` instead (no state is fabricated). Captured before the
+    gate's request is stored, so a later change on the host cannot rewrite it."""
+    if not _gate_leads_to_merge(rn, approval, step_index):
+        return None
+    head = str(approval.head_sha or "").strip()
+    if not head:
+        return {"unavailable": True}
+    number = _gate_pr_number(rn.ctx, approval.pr)
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    repo = _gate_repo(rn.spec, loop_name)
+    if not repo or not number.isdigit():
+        return {"head_sha": head, "unavailable": True}
+    try:
+        provider = hosting.get_provider(repo, spec=rn.spec)
+        read = getattr(provider, "required_checks", None)
+        if read is None:
+            raise hosting.HostingNotSupported(f"{repo}: required_checks")
+        checks = read(repo, int(number))
+        if checks is None or (checks.head_sha and checks.head_sha != head):
+            return {"head_sha": head, "unavailable": True}
+        return step_run.checks_snapshot(checks, head)
+    except cancellation.RunCanceled:
+        raise
+    except hosting.HostingNotSupported:
+        return {"head_sha": head, "unavailable": True}
+    except Exception as e:  # noqa: BLE001 — a failed check read must not block opening the gate
+        rn.emit(_t("engine.gate_checks_read_failed", repo=repo, number=number, error=e), Level.WARNING)
+        return {"head_sha": head, "unavailable": True}
 
 
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
@@ -645,6 +827,8 @@ def _gate_request(
     if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
         return approval
     subject = _gate_subject(rn, approval, step_index=step_index, when=when)
+    if snapshot := _gate_head_checks(rn, approval, step_index=step_index):
+        subject["head_checks"] = snapshot
     req = step_run.create_for_gate(rn.project, subject)
     return step_run.reference(req)
 
@@ -711,7 +895,7 @@ def _init_record(
         if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
     else:
-        run_id = run_id or f"{config.now_id()}-{loop_name}"
+        run_id = run_id or config.new_run_id(loop_name)
         spec_hash = ""
         with contextlib.suppress(Exception):
             spec_hash = hashlib.sha256(Path(spec["_path"]).read_bytes()).hexdigest()[:12]
@@ -1041,18 +1225,21 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     # On resume: reuse the waiting placeholder, do not duplicate. Name/type
     # from the current spec — it may have changed during the pause (PR #302).
-    if i - 1 < len(record["steps"]) and record["steps"][i - 1].get("status") == "waiting":
+    reused_waiting = i - 1 < len(record["steps"]) and record["steps"][i - 1].get("status") == "waiting"
+    if reused_waiting:
         step_record = record["steps"][i - 1]
     else:
         step_record = {}
         record["steps"].append(step_record)
+    stored_base = _stored_base_record(step_record, reused_waiting)
     step_record.update(name=sname, type=step["type"], status="running")
     t0 = time.time()
     try:
         eff = with_default_repo(rn.spec, step)
         eff = effective_step(rn.spec, eff)
-        res = _dispatch_step(rn.ctx, eff, rn.emit)
+        res = _dispatch_step_with_extras(rn, eff, step_record)
         dur = round(time.time() - t0, 2)
+        extra_records = _apply_extra_records(step_record, res)
         agent_session = res.get("agent_session")
         if agent_session and str(agent_session) not in rn.agent_sessions:
             rn.agent_sessions.append(str(agent_session))
@@ -1064,28 +1251,35 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             approval = _resolve_gate_head(rn, approval)
             if (reused := _reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
                 _apply_reused_approval(rn, reused, approval)
-                res = _dispatch_step(rn.ctx, eff, rn.emit)
+                res = _dispatch_step_with_extras(rn, eff, step_record)
                 dur = round(time.time() - t0, 2)
+                extra_records += _apply_extra_records(step_record, res)
                 agent_session = res.get("agent_session")
                 if agent_session and str(agent_session) not in rn.agent_sessions:
                     rn.agent_sessions.append(str(agent_session))
             if res.get("needs_approval"):
+                _apply_base_record(step_record, res, stored_base=stored_base)
+                _log_extra_records(rn, extra_records)
                 step_record.update(status="waiting")
                 _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
                 return "waiting"
         if (fixed := _gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
+            _log_extra_records(rn, extra_records)
             return fixed
         # Structured additional data from step results into the run record.
         for extra in STEP_RESULT_FIELDS:
             if extra in res:
                 step_record[extra] = res[extra]
         ok = res.get("ok", True)
+        event_res, event_dur = _step_event_result(res, stored_base, dur)
         if ok:
-            _step_pass(rn, step, step_record, i, res, dur)
+            _step_pass(rn, step, step_record, i, event_res, event_dur)
         else:
-            _step_fail(rn, step, step_record, res, dur)
-            if step.get("gate", True):
-                return "fail"
+            _step_fail(rn, step, step_record, event_res, event_dur)
+        _apply_base_record(step_record, res, stored_base=stored_base)
+        _log_extra_records(rn, extra_records)
+        if not ok and step.get("gate", True):
+            return "fail"
         rn.emit(f"✔ {sname} ({dur}s) {res.get('summary', '')}")
         if not ok:
             return "fail"
@@ -1614,6 +1808,41 @@ def _check_run_env(spec: dict, loop_name: str) -> None:
         raise SetupError(missing_env_message(missing_env))
 
 
+def _dispatch_run_request(
+    project_name: str,
+    loop_name: str,
+    request: dict[str, Any],
+    *,
+    claim_held: bool,
+    resume_id: str | None,
+    nested_under: str,
+    held_scope: str | None,
+) -> dict:
+    """Dispatch one run through the launcher, self-claiming its slot unless held or nested."""
+    from . import engine_worker
+
+    if nested_under:
+        request["nested_under"] = nested_under
+        return engine_worker.run_request(project_name, loop_name, **request)
+    if claim_held or _is_active_run(resume_id):
+        request["claim_held"] = True
+        return engine_worker.run_request(project_name, loop_name, **request)
+    claim = claim_run(
+        project_name,
+        loop_name,
+        request.get("initial_vars"),
+        exclude_run_id=resume_id if resume_id else None,
+    )
+    if claim is None:
+        raise RunRefusedError(_t("engine.no_free_slot"))
+    try:
+        request["held_scope"] = held_scope if held_scope is not None else claim.scope
+        request["claim_held"] = True
+        return engine_worker.run_request(project_name, loop_name, **request)
+    finally:
+        claim.release()
+
+
 def run_loop(  # nosec B107 # empty default: no lease token, not a password
     project_name: str,
     loop_name: str,
@@ -1630,6 +1859,8 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     replay_of: str = "",
     lease_token: str = "",
     record_claimed: bool = False,
+    claim_held: bool = False,
+    nested_under: str = "",
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -1652,28 +1883,42 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     (handoff: this run adopts that lease instead of releasing it itself).
     record_claimed: the dispatcher already moved the queued record to ``running`` (also
     true for a remote orchestrator that acquired its own lease).
+    claim_held: the caller already holds the run slot claim (no second claim, and the
+    entry point does not release it). When neither claim_held nor nested_under is set,
+    the entry point takes a non-blocking claim before starting and releases it when the
+    call returns; :class:`RunRefusedError` if none is available.
+    nested_under: parent run id for the deliberate nested ``alert_route`` hotfix start
+    (ADR 0045); marks the run as not taking a slot of its own. Refused unless that
+    parent run is currently executing in this process (:func:`_is_executing_run`).
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
+    if nested_under and not _is_executing_run(nested_under):
+        raise RunRefusedError(_t("engine.nested_under_not_running", parent_id=nested_under))
     if not _take_launcher_runner():
-        from .engine_worker import run_request
-
-        return run_request(
+        request: dict[str, Any] = {
+            "trigger": trigger,
+            "note": note,
+            "resume_id": resume_id,
+            "initial_vars": initial_vars,
+            "run_id": run_id,
+            "held_scope": held_scope,
+            "actor": actor,
+            "attempt": attempt,
+            "retry_of": retry_of,
+            "chain_key": chain_key,
+            "replay_of": replay_of,
+            "lease_token": lease_token,
+            "record_claimed": record_claimed,
+        }
+        return _dispatch_run_request(
             project_name,
             loop_name,
-            trigger=trigger,
-            note=note,
+            request,
+            claim_held=claim_held,
             resume_id=resume_id,
-            initial_vars=initial_vars,
-            run_id=run_id,
+            nested_under=nested_under,
             held_scope=held_scope,
-            actor=actor,
-            attempt=attempt,
-            retry_of=retry_of,
-            chain_key=chain_key,
-            replay_of=replay_of,
-            lease_token=lease_token,
-            record_claimed=record_claimed,
         )
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from
@@ -1689,11 +1934,12 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
 
     # Fix the id up front: the liveness lease must exist before the record says `running`, so a
     # starting server never reaps this run while it is alive (run_lease).
-    run_id = resume_id or run_id or f"{config.now_id()}-{loop_name}"
+    run_id = resume_id or run_id or config.new_run_id(loop_name)
     with (
         project_github(spec),  # GitHub identities
         hosting.spec_context(spec),  # hosting provider (ADR 0062)
         run_lease.held(project_name, run_id, lease_token=lease_token) as lease,
+        _active_run(run_id),
     ):
         return _run_loop(
             spec,
@@ -1910,6 +2156,7 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
         "state": _step_state,
         "verify": _step_verify,
         "alert_route": _step_alert_route,
+        "ci_run": _step_ci_run,
     }
 
 

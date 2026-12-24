@@ -118,6 +118,10 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 
 <!-- [[[end]]] -->
 
+`project add` and run worktree preparation add root-anchored `/.fabrikant-session/` and
+`/.fabrikant-harness/` entries to the target repository's common local exclude (`info/exclude`), preserving
+existing entries and never touching tracked files. Registration of a non-git directory still succeeds.
+
 ## Notes
 
 - `serve` listens on `127.0.0.1:8321` by default. `fabrikant-mcp` is the same server as `mcp` ([MCP](mcp.md)).
@@ -126,6 +130,8 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
 - `requests` lists, shows and decides decision requests, `spec_change` and `memory_change` included (ADR 0078).
+  A pending merge gate's detail (CLI `requests show` and the inbox) re-reads the PR head and required checks and marks
+  any difference from the stored snapshot (display only: the snapshot, status and waiting run stay unchanged).
 - `memory` lists and shows project memories (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`

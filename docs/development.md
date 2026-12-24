@@ -22,7 +22,7 @@ bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), ba
 
 `scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. Ruff checks
 the rule families E, W, F, I, B, UP, SIM, C4 and C90 (mccabe cyclomatic complexity, threshold 20 configured in
-`pyproject.toml`; pre-existing findings carry function-scoped `noqa: C901` comments). The spec
+`pyproject.toml`; no function is exempt). The spec
 reference is regenerated with `python scripts/generate-spec-reference.py` (check mode: `--check`).
 
 ### Running the tests on macOS
@@ -73,7 +73,8 @@ To run the suite on PostgreSQL, point `FABRIKANT_TEST_DB_URL` at a throwaway dat
 not dropped afterwards):
 
 ```bash
-docker run --rm -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres:17
+# pytest -n parallel queries need more PostgreSQL shared memory than Docker's 64 MB default.
+docker run --rm -d --shm-size 1g -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres:17
 TEST_DB_URL="postgresql+psycopg://postgres@127.0.0.1:5432/postgres"
 FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
   -m "not browser and not perf"

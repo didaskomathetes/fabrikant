@@ -78,6 +78,7 @@
   <div id="settingsbody"></div>
 </div>
 <div id="chatpanel" class="chatpanel hidden">
+  <div id="chatresize" class="chatresize" role="separator" aria-orientation="horizontal" aria-label="Resize chat panel" data-i18n-aria="chat.resizeTitle" data-i18n-title="chat.resizeTitle" title="Resize chat panel"></div>
   <div class="chatbar">
     <span><span data-i18n="chat.title">fabrikant-copilot</span> <span style="color:var(--dim);font-size:11px" data-i18n="chat.helpHint">· `help` for commands</span></span>
     <span class="chatbar-right">
@@ -105,7 +106,7 @@
   <div id="schedbody" class="schedbody"></div>
 </div>
 <footer>
-  <span id="clock"></span> · 127.0.0.1 · <a href="/api/health" id="foothealth" data-i18n="footer.api">api</a>
+  <span id="clock"></span> · <span id="fhost"></span> · <a href="/api/health" id="foothealth" data-i18n="footer.api">api</a>
 </footer>
 <div id="graphctx" class="graphctx hidden"></div>
 <script src="/vendor/cytoscape.min.js"></script>

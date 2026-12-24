@@ -8,14 +8,14 @@ import urllib.error
 
 import pytest
 
-from fabrikant import config, netretry
+from fabrikant import config, netretry, procs
 
 DNS_DOWN = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com"
 
 
 @pytest.fixture
 def fake_git(monkeypatch):
-    """Replace subprocess.run with a sequence of (returncode, stderr); record the waits."""
+    """Replace the process-group runner with a sequence of (returncode, stderr); record the waits."""
     monkeypatch.setattr(config, "NET_RETRY_DELAYS_S", (5.0, 15.0))
     results: list[tuple[int, str]] = []
     calls: list[list[str]] = []
@@ -23,10 +23,10 @@ def fake_git(monkeypatch):
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         code, err = results.pop(0)
-        stderr = err if kwargs.get("text") else err.encode()
-        return subprocess.CompletedProcess(cmd, code, "" if kwargs.get("text") else b"", stderr)
+        stderr = err if kwargs.get("text", True) else err.encode()
+        return subprocess.CompletedProcess(cmd, code, "" if kwargs.get("text", True) else b"", stderr)
 
-    monkeypatch.setattr(netretry.subprocess, "run", fake_run)
+    monkeypatch.setattr(netretry.procs, "run_group", fake_run)
     slept: list[float] = []
     return results, calls, slept
 
@@ -68,6 +68,57 @@ def test_delays_override():
     assert netretry.delays() == tuple(config.NET_RETRY_DELAYS_S)
 
 
+def test_run_git_text_and_bytes_modes_preserve_output_and_code():
+    """Behaviour: text mode returns str output, bytes mode returns bytes, exit code untouched."""
+    script = "printf out; printf err >&2; exit 3"
+    text_p = netretry.run_git(["sh", "-c", script], timeout=10)
+    assert (text_p.returncode, text_p.stdout, text_p.stderr) == (3, "out", "err")
+    bytes_p = netretry.run_git(["sh", "-c", script], timeout=10, text=False)
+    assert (bytes_p.returncode, bytes_p.stdout, bytes_p.stderr) == (3, b"out", b"err")
+
+
+def test_run_git_retries_transient_real_command_until_success(tmp_path, monkeypatch):
+    """Behaviour: a transient failure re-runs the command until it succeeds, counting attempts."""
+    monkeypatch.setattr(config, "NET_RETRY_DELAYS_S", (0.0, 0.0))
+    counter = tmp_path / "count"
+    script = (
+        f'n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{counter}"; '
+        f'if [ "$n" = 1 ]; then printf "{DNS_DOWN}" >&2; exit 128; fi; printf ok'
+    )
+    p = netretry.run_git(["sh", "-c", script], timeout=10, sleep=lambda _: None)
+    assert p.returncode == 0 and p.stdout == "ok"
+    assert counter.read_text().strip() == "2"
+
+
+def test_run_git_does_not_retry_non_transient_real_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "NET_RETRY_DELAYS_S", (0.0, 0.0))
+    counter = tmp_path / "count"
+    script = (
+        f'n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{counter}"; '
+        "printf 'fatal: Authentication failed' >&2; exit 128"
+    )
+    p = netretry.run_git(["sh", "-c", script], timeout=10, sleep=lambda _: None)
+    assert p.returncode == 128 and p.stderr == "fatal: Authentication failed"
+    assert counter.read_text().strip() == "1"
+
+
+def test_run_git_timeout_is_passed_on_and_not_retried(monkeypatch):
+    """Behaviour: a hanging command times out promptly and is not retried."""
+    calls: list[tuple[list[str], float]] = []
+
+    def fake_run_group(cmd, *, timeout: float, **kwargs):
+        calls.append((list(cmd), timeout))
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(procs, "run_group", fake_run_group)
+    slept: list[float] = []
+    cmd = ["git", "-C", "/repo", "fetch", "origin"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        netretry.run_git(cmd, timeout=7, sleep=slept.append)
+    assert calls == [(cmd, 7)]
+    assert not slept
+
+
 # ── Callers: network subcommands go through run_git, local ones do not ──
 
 
@@ -89,7 +140,7 @@ def test_git_step_retries_only_network_subcommands(monkeypatch, tmp_path):
     seen = _record_run_git(monkeypatch, git_step)
     git_step._git({}, tmp_path, "fetch", "origin")
     assert seen == [["git", "-C", str(tmp_path), "fetch", "origin"]]
-    monkeypatch.setattr(git_step.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "x", ""))
+    monkeypatch.setattr(git_step.procs, "run_group", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "x", ""))
     assert git_step._git({}, tmp_path, "status") == "x" and len(seen) == 1
 
 

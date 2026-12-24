@@ -11,12 +11,13 @@
 #     fabrikant sets HOME via `-e HOME=/home/agent`;
 #   - no network except the egress proxy (ADR 0051): nothing is installed at runtime.
 #
-# Updates: bump the versions below deliberately (`--build-arg` to try them out) and rebuild
-# the image; fabrikant starts it with `--pull never`.
+# Updates: the npm agent CLIs track package.json and package-lock.json (Dependabot opens the
+# updates). The remaining tool pins below are bumped deliberately (`--build-arg` to try them
+# out) and rebuilt; fabrikant starts the image with `--pull never`.
 
 # opencode 2.x is not on npm (only 1.x there): release binary from GitHub, verified by SHA-256.
 # Separate stage so curl does not end up in the agent image. Base pinned by digest.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS opencode
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS opencode
 
 # pipefail (hadolint DL4006): the checksum pipe below must fail the build, not pass silently.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -42,7 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 # GitHub CLI from its official release: Debian's package (2.46) predates `gh api --slurp` (2.48),
 # which project helper scripts use. Pinned version + SHA-256 per architecture.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS gh
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS gh
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -69,9 +70,6 @@ RUN apt-get update \
 # Base: Node (agent CLIs are npm packages), pinned by digest.
 FROM node:24-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9
 
-ARG CLAUDE_CODE_VERSION=2.1.322
-ARG CODEX_VERSION=0.167.0
-ARG COPILOT_VERSION=1.0.108
 # Python for target repos with `requires-python` beyond Debian's python3 (e.g. 3.13).
 ARG PYTHON_VERSION=3.13.13
 
@@ -93,10 +91,12 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
 RUN UV_PYTHON_DOWNLOADS=automatic uv python install "${PYTHON_VERSION}" \
     && chmod -R a+rX /opt/uv
 
-RUN npm install -g --omit=dev --no-fund --no-audit \
-        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-        "@openai/codex@${CODEX_VERSION}" \
-        "@github/copilot@${COPILOT_VERSION}" \
+# Install the agent CLIs globally from the committed npm lockfile.
+COPY package.json package-lock.json /opt/agent-cli/
+RUN npm ci --prefix /opt/agent-cli --omit=dev --no-fund --no-audit \
+    && ln -s /opt/agent-cli/node_modules/.bin/claude /usr/local/bin/claude \
+    && ln -s /opt/agent-cli/node_modules/.bin/codex /usr/local/bin/codex \
+    && ln -s /opt/agent-cli/node_modules/.bin/copilot /usr/local/bin/copilot \
     && npm cache clean --force
 
 # copilot unpacks about 260 MB into its cache on first run. In the sandbox HOME is a small, empty tmpfs per run,

@@ -37,12 +37,14 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 
 from ..agentenv import COPILOT_AUTH_VARS, passthrough
 from ..billing import Billing
+from ..failures import classify_agent_error
 from ..i18n import t as _t
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend, cap_tool_arg, csv_arg
+from ._oneshot import OneShotCliBackend, auth_output_tail, cap_tool_arg, csv_arg
 
 # JSONL event types of the Copilot CLI schema (read defensively — the schema is
 # not fully documented; new/older variants are ignored).
@@ -81,6 +83,42 @@ def _jsonl_events(out: str):
             yield d
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionError:
+    """Structured fields of the Copilot ``session.error`` event (1.0.108 schema, read defensively)."""
+
+    error_type: str = ""
+    error_code: str = ""
+    status_code: int | None = None
+    message: str = ""
+
+    @classmethod
+    def from_data(cls, data: dict) -> _SessionError:
+        """Parse the event data; legacy ``type``/``code`` names stay readable for older CLI versions."""
+        status = data.get("statusCode")
+        if isinstance(status, bool):
+            status = None
+        elif isinstance(status, str) and status.strip().isdigit():
+            status = int(status.strip())
+        elif not isinstance(status, int):
+            status = None
+        return cls(
+            error_type=str(data.get("errorType") or data.get("type") or "").strip(),
+            error_code=str(data.get("errorCode") or data.get("code") or "").strip(),
+            status_code=status,
+            message=str(data.get("message") or data.get("error") or data.get("reason") or "").strip(),
+        )
+
+    def reason(self) -> str:
+        """Readable ``session.error`` reason for the step output (kind plus message)."""
+        label = self.error_type or self.error_code
+        if label and self.message:
+            return f"session.error: {label} — {self.message}"
+        if label or self.message:
+            return f"session.error: {label or self.message}"
+        return "session.error"
+
+
 def _tool_input(args: object) -> dict:
     """Tool arguments for the trace: an object's values capped, free text under ``input``."""
     if isinstance(args, dict):
@@ -98,6 +136,9 @@ def _complete_call(call: dict, data: dict) -> None:
     content = result.get("content") if isinstance(result, dict) else None
     if isinstance(content, str):
         call["output_chars"] = len(content)
+        evidence = auth_output_tail(content)
+        if evidence:
+            call["output_tail"] = evidence
     shell = data.get("shellExecution")
     exit_code = shell.get("exitCode") if isinstance(shell, dict) else None
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):
@@ -249,9 +290,16 @@ class CopilotBackend(OneShotCliBackend):
         # JSONL stream (e.g. quota/HTTP 402), not in stderr — put it first,
         # so the error message shows the cause instead of just the first stdout line.
         detail = (err.strip() or out.strip() or _t("backends.copilot.copilot_no_output"))[:300]
-        reason = self._session_error_reason(out)
+        session_error = self._session_error(out)
+        reason = session_error.reason() if session_error else ""
         text = f"copilot: {reason}\n{detail}" if reason else detail
-        return {**base, "status": "failed", "text": text}
+        failure = classify_agent_error(
+            session_error.error_type if session_error else None,
+            session_error.error_code if session_error else None,
+            session_error.status_code if session_error else None,
+            text=text,
+        )
+        return {**base, "status": "failed", "text": text, **failure.fields()}
 
     @staticmethod
     def _premium_requests(out: str) -> int | None:
@@ -275,33 +323,27 @@ class CopilotBackend(OneShotCliBackend):
         return ""
 
     @staticmethod
+    def _session_error(out: str) -> _SessionError | None:
+        """First `session.error` event of the JSONL stream (structured fields), or None.
+
+        Malformed/non-JSON lines and non-object payloads are skipped."""
+        for d in _jsonl_events(out):
+            if d.get("type") != _EVENT_SESSION_ERROR:
+                continue
+            raw = d.get("data")
+            data = raw if isinstance(raw, dict) else {}
+            return _SessionError.from_data(data)
+        return None
+
+    @staticmethod
     def _session_error_reason(out: str) -> str:
         """Reason from the `session.error` event of the JSONL stream (e.g. quota/HTTP 402).
 
-        Defensive: the Copilot CLI schema is not fully documented, so
-        several plausible fields are read (`type`/`code` for the error kind,
-        `message`/`error`/`reason` for the description). Returns "" without a
+        Defensive: reads the schema fields (`errorType`/`errorCode`/`statusCode`) and legacy
+        `type`/`code`, plus `message`/`error`/`reason` for the description. Returns "" without a
         `session.error` event in the stream."""
-        for ln in out.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                d = json.loads(ln)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if not isinstance(d, dict) or d.get("type") != _EVENT_SESSION_ERROR:
-                continue
-            data = d.get("data")
-            data = data if isinstance(data, dict) else {}
-            etype = str(data.get("type") or data.get("code") or "").strip()
-            msg = str(data.get("message") or data.get("error") or data.get("reason") or "").strip()
-            if etype and msg:
-                return f"session.error: {etype} — {msg}"
-            if etype or msg:
-                return f"session.error: {etype or msg}"
-            return "session.error"
-        return ""
+        error = CopilotBackend._session_error(out)
+        return error.reason() if error else ""
 
     @staticmethod
     def _scan_result(out: str) -> tuple[str | None, str, str, bool, bool, bool]:

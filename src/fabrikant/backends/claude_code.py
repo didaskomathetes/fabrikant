@@ -33,13 +33,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 
 from ..agentenv import CLAUDE_AUTH_VARS, passthrough
 from ..billing import Billing, from_auth
+from ..failures import classify_agent_output
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend, cap_tool_arg, csv_arg
+from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend, auth_output_tail, cap_tool_arg, csv_arg
 
 
 def _opt_csv(value: object) -> str | None:
@@ -66,46 +68,78 @@ RESTRICTED_FLAGS = (
 _MANAGED_MCP_CONFLICT = re.compile(r"enterprise MCP config", re.IGNORECASE)
 
 
+def _stream_events(out: str) -> Iterator[dict]:
+    """The JSON object events of a stream-json output, one per line; other lines are skipped."""
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+def _content_blocks(event: dict) -> list[dict]:
+    """The well-formed content blocks of an event's message (empty without a content list)."""
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def _tool_call(block: dict) -> dict:
+    """A `tool_use` block as the call `{tool, input}` with capped arguments."""
+    raw_args = block.get("input")
+    args: dict = raw_args if isinstance(raw_args, dict) else {}
+    return {"tool": str(block["name"]), "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
+
+
+def _result_text(content: object) -> object:
+    """The text of a `tool_result` content list with its line breaks; any other content unchanged."""
+    if not isinstance(content, list):
+        return content
+    return "\n".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
+
+
+def _add_tool_result(call: dict, block: dict) -> None:
+    """Add the outcome of a `tool_result` block to its call: status, output size, GitHub auth evidence."""
+    call["status"] = "error" if block.get("is_error") else "completed"
+    content = block.get("content")
+    call["output_chars"] = len(str(content or ""))
+    if evidence := auth_output_tail(_result_text(content)):
+        call["output_tail"] = evidence
+
+
+def _single_result(out: str) -> dict | None:
+    """The result when the whole output is one JSON object (`--output-format json`), otherwise None."""
+    try:
+        whole = json.loads(out)
+    except ValueError:
+        return None
+    return whole if isinstance(whole, dict) and whole.get("type") in (None, "result") else None
+
+
 def parse_stream(out: str) -> tuple[dict | None, list[dict]]:
     """`claude -p` output → (`result` object, tool calls `{tool, input, status, output_chars}`).
 
     stream-json: one event per line — `assistant` events carry `tool_use` blocks, `user` events the
     matching `tool_result` blocks, the last `result` event the outcome. A single JSON object (the
     older `--output-format json`) is the result itself, without tool calls."""
-    try:
-        whole = json.loads(out)
-    except ValueError:
-        whole = None
-    if isinstance(whole, dict) and whole.get("type") in (None, "result"):
-        return whole, []
+    if (single := _single_result(out)) is not None:
+        return single, []
     result: dict | None = None
     calls: list[dict] = []
     by_id: dict[str, dict] = {}
-    for line in out.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for event in _stream_events(out):
         if event.get("type") == "result":
             result = event
             continue
-        message = event.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        for block in content if isinstance(content, list) else []:
-            if not isinstance(block, dict):
-                continue
+        for block in _content_blocks(event):
             if block.get("type") == "tool_use" and block.get("name"):
-                raw_args = block.get("input")
-                args: dict = raw_args if isinstance(raw_args, dict) else {}
-                call = {"tool": str(block["name"]), "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
+                call = _tool_call(block)
                 calls.append(call)
                 by_id[str(block.get("id"))] = call
             elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in by_id:
-                call = by_id[str(block["tool_use_id"])]
-                call["status"] = "error" if block.get("is_error") else "completed"
-                call["output_chars"] = len(str(block.get("content") or ""))
+                _add_tool_result(by_id[str(block["tool_use_id"])], block)
     return result, calls
 
 
@@ -115,19 +149,12 @@ def _stream_text(out: str) -> str:
     For the live view while running: a text block is a model output, so its first
     appearance marks the first token even before the `result` line (which carries
     the token totals) arrives."""
-    texts: list[str] = []
-    for line in out.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        message = event.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        for block in content if isinstance(content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                texts.append(block["text"])
+    texts = [
+        block["text"]
+        for event in _stream_events(out)
+        for block in _content_blocks(event)
+        if block.get("type") == "text" and isinstance(block.get("text"), str)
+    ]
     return "\n".join(texts).strip()
 
 
@@ -209,24 +236,10 @@ class ClaudeCodeBackend(OneShotCliBackend):
             "tool_calls": calls,
         }
 
-    def _parse(self, out: str, err: str, returncode: int) -> dict:
-        d, calls = parse_stream(out)
-        base = {
-            "tokens": TokenCounts().as_poll(),
-            "cost": 0.0,
-            "tools": [c["tool"] for c in calls],
-            "tool_calls": calls,
-        }
-        if not isinstance(d, dict):
-            if self._restricted() and _MANAGED_MCP_CONFLICT.search(f"{err}\n{out}"):
-                text = t("backends.claude_code.managed_mcp_conflict", detail=(err or out).strip()[:200])
-                return {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
-            return {**base, "status": "failed", "text": (err or out)[:300]}
-        if returncode != 0:
-            # JSON result despite exit ≠ 0 (e.g. usage limit): `result` is the actual
-            # message — the raw JSON beginning (duration_api_ms, …) says nothing (ADR 0035).
-            return {**base, "status": "failed", "text": str(d.get("result") or err or out)[:300]}
-        usage = d.get("usage") or {}
+    @staticmethod
+    def _result_base(d: object, calls: list[dict]) -> dict:
+        """Result envelope: token/cost usage from ``d`` (zeros without a result) plus tool calls."""
+        usage = (d.get("usage") or {}) if isinstance(d, dict) else {}
         # Anthropic: input_tokens is only the uncached remainder — cache read/write come on top.
         cache_read = int(usage.get("cache_read_input_tokens") or 0)
         cache_write = int(usage.get("cache_creation_input_tokens") or 0)
@@ -237,10 +250,55 @@ class ClaudeCodeBackend(OneShotCliBackend):
             cache_write=cache_write,
         )
         return {
+            "tokens": tokens.as_poll(),
+            "cost": float(d.get("total_cost_usd", 0.0) or 0.0) if isinstance(d, dict) else 0.0,
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+        }
+
+    def _failed_result(self, base: dict, text: str, result: dict) -> dict:
+        """Failed result, with an actionable ``auth`` classification for rejected credentials."""
+        failure = classify_agent_output(text)
+        if failure.kind is FailureKind.AUTH or result.get("api_error_status") == 401:
+            detail = str(result.get("result") or text).strip()[:300]
+            return {
+                **base,
+                "status": "failed",
+                "text": t("backends.claude_code.auth_failed", detail=detail),
+                "failure_kind": FailureKind.AUTH.value,
+            }
+        return {**base, "status": "failed", "text": text[:300]}
+
+    def _non_json_result(self, out: str, err: str, base: dict) -> dict:
+        """Failed result when the stream carries no JSON result object."""
+        if self._restricted() and _MANAGED_MCP_CONFLICT.search(f"{err}\n{out}"):
+            text = t("backends.claude_code.managed_mcp_conflict", detail=(err or out).strip()[:200])
+            return {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
+        return {**base, "status": "failed", "text": (err or out)[:300]}
+
+    def _result_failure(self, d: dict, err: str, out: str, returncode: int, base: dict) -> dict | None:
+        """Failed result for a non-zero exit or an auth-rejected result; ``None`` for a normal result."""
+        if returncode != 0:
+            # JSON result despite exit ≠ 0 (e.g. usage limit): `result` is the actual
+            # message — the raw JSON beginning (duration_api_ms, …) says nothing (ADR 0035).
+            return self._failed_result(base, str(d.get("result") or err or out), d)
+        result_text = str(d.get("result") or "")
+        if d.get("is_error") and (
+            d.get("api_error_status") == 401 or classify_agent_output(result_text).kind is FailureKind.AUTH
+        ):
+            return self._failed_result(base, result_text, d)
+        return None
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        d, calls = parse_stream(out)
+        base = self._result_base(d, calls)
+        if not isinstance(d, dict):
+            return self._non_json_result(out, err, base)
+        failure = self._result_failure(d, err, out, returncode, base)
+        if failure is not None:
+            return failure
+        return {
+            **base,
             "status": "done" if (d.get("subtype") == "success" and not d.get("is_error")) else "failed",
             "text": d.get("result", ""),
-            "tokens": tokens.as_poll(),
-            "cost": float(d.get("total_cost_usd", 0.0) or 0.0),
-            "tools": base["tools"],
-            "tool_calls": calls,
         }

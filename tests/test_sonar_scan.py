@@ -747,11 +747,13 @@ _REPORT_API = {
 }
 
 
-def _report_stub() -> type[BaseHTTPRequestHandler]:
+def _report_stub(seen: list[str] | None = None) -> type[BaseHTTPRequestHandler]:
     """SonarQube stub for the full run: Health GREEN + fixed answers per API path."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler-API
+            if seen is not None:
+                seen.append(self.path)
             path = self.path.split("?", 1)[0]
             body = json.dumps(_REPORT_API.get(path, {"health": "GREEN", "status": "UP"})).encode()
             self.send_response(200)
@@ -797,6 +799,74 @@ def test_report_file_is_written_even_when_gate_is_red(tmp_path):
     assert issue["severity"] == "HIGH"  # highest impact severity instead of legacy MINOR
     assert data["dashboard"].endswith("dashboard?id=fabrikant")
     assert "[src/x.py:3](https://github.com/o/r/blob/abc/src/x.py#L3)" in comment.read_text()
+
+
+def test_report_requests_new_cognitive_complexity(tmp_path):
+    """Main/branch scan asks SonarQube for the new-code cognitive complexity measure."""
+    report = tmp_path / "out" / "report.json"
+    seen: list[str] = []
+    uv = (
+        'case "$*" in *"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://x/api/ce/task?id=abc-123"; exit 0;; *) exit 0;; esac'
+    )
+    with _serve(_report_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            uv=uv,
+            extra_env={
+                "SONAR_REPORT_FILE": str(report),
+                "SONAR_PROJECT_KEY": "fabrikant",
+            },
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    measure_requests = [path for path in seen if path.startswith("/api/measures/component?")]
+    assert len(measure_requests) == 1
+    assert "new_cognitive_complexity" in measure_requests[0]
+
+
+def _measure_request_with_metric_list(tmp_path, monkeypatch, metric_list) -> str:
+    """Run the main/branch report against a stub whose /api/metrics/search answers `metric_list`."""
+    monkeypatch.setitem(_REPORT_API, "/api/metrics/search", metric_list)
+    seen: list[str] = []
+    uv = (
+        'case "$*" in *"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://x/api/ce/task?id=abc-123"; exit 0;; *) exit 0;; esac'
+    )
+    with _serve(_report_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            uv=uv,
+            extra_env={"SONAR_REPORT_FILE": str(tmp_path / "out" / "report.json"), "SONAR_PROJECT_KEY": "fabrikant"},
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    measure_requests = [path for path in seen if path.startswith("/api/measures/component?")]
+    assert len(measure_requests) == 1
+    return measure_requests[0]
+
+
+def test_report_requests_only_metrics_the_instance_defines(tmp_path, monkeypatch):
+    """An instance without `new_cognitive_complexity`: the measures request leaves it out (the API would
+    answer 404 for the whole request) and keeps the defined metrics."""
+    defined = ["new_coverage", "new_duplicated_lines_density", "new_violations", "new_security_hotspots", "coverage"]
+    request = _measure_request_with_metric_list(
+        tmp_path, monkeypatch, {"metrics": [{"key": k} for k in defined], "paging": {"total": len(defined)}}
+    )
+    assert "new_cognitive_complexity" not in request
+    assert (
+        "metricKeys=new_coverage,new_duplicated_lines_density,new_violations,new_security_hotspots,coverage" in request
+    )
+
+
+def test_report_requests_all_metrics_when_the_list_is_truncated(tmp_path, monkeypatch):
+    """A truncated metric list (paging total above the entries) proves nothing: every metric is requested."""
+    request = _measure_request_with_metric_list(
+        tmp_path, monkeypatch, {"metrics": [{"key": "coverage"}], "paging": {"total": 900}}
+    )
+    assert "new_cognitive_complexity" in request and "new_violations" in request
 
 
 # --- External projects (SONAR_PROJECT_DIR, SONAR_TEST_CMD, SONAR_SCANNER, SONAR_SCANNER_ARGS) ------------

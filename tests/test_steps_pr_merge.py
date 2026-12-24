@@ -262,9 +262,13 @@ def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
     assert res["ok"] is True
     upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
     merge = next(i for i, c in enumerate(calls) if c[1].endswith("/merge"))
-    # one poll finds the new head, verify it is the update merge, then straight to the merge — no check-wait polls
+    # one poll finds the new head, verify it is the update merge, then re-read the PR and its commits
+    # just before the direct squash merge — no check-wait polls
     assert calls[upd + 1] == ("GET", "/pulls/7", None)
-    assert calls[upd + 2] == ("GET", f"/commits/{NEW}", None) and merge == upd + 3
+    assert calls[upd + 2] == ("GET", f"/commits/{NEW}", None)
+    assert calls[upd + 3] == ("GET", "/pulls/7", None)
+    assert calls[merge - 1][0] == "GET" and "/pulls/7/commits" in calls[merge - 1][1]
+    assert merge == upd + 5
 
 
 def test_update_branch_checks_never_settle_merge_405_is_outcome(monkeypatch):
@@ -627,8 +631,9 @@ def test_update_branch_disabled_by_default(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)])
     pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
     # queue:auto reads the PR (already merged?), the engine reuses that read and polls the head's
-    # required checks once (nothing outstanding), then merges — still no update-branch anywhere.
-    assert [c[0] for c in calls] == ["GET", "GRAPHQL", "PUT"]
+    # required checks once (nothing outstanding), then re-reads the PR and its commits before the
+    # direct squash merge — still no update-branch anywhere.
+    assert [c[0] for c in calls] == ["GET", "GRAPHQL", "GET", "GET", "PUT"]
     assert not _updates(calls)
 
 
@@ -713,6 +718,58 @@ def test_update_branch_unsupported_merges_without_it(monkeypatch):
 
 
 # ---------------------------------------------------------------- blocker classification (issue #705)
+@pytest.mark.parametrize("review_decision", ["APPROVED", ""])
+def test_probable_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch, review_decision):
+    """Blocked + all required checks green + no review blocker (approved or no review required) + unresolved
+    threads, with no readable conversation-resolution setting: the step fails `outcome` at once naming the
+    probable blocker."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    pr = PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": "blocked"})
+    host = _ChecksHost(
+        checks=[
+            RequiredChecks(
+                head_sha=OLD,
+                passed=("test",),
+                review_decision=review_decision,
+                unresolved_threads=2,
+                requires_conversation_resolution=None,
+            )
+        ],
+        pr=pr,
+    )
+    res = _run_checks_host(monkeypatch, host, {"update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "2 unresolved review threads" in res["summary"] and "probably blocking" in res["summary"]
+    assert host.check_calls == 1 and host.merge_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("pr_state", "override"),
+    [
+        ("clean", {}),
+        ("blocked", {"requires_conversation_resolution": False}),
+        ("blocked", {"unresolved_threads": 0}),
+        ("blocked", {"unresolved_threads": None}),
+        ("blocked", {"review_decision": "COMMENTED"}),
+        ("blocked", {"passed": ()}),  # empty rollup (checks not registered yet) is not evidence of green checks
+        ("blocked", {"passed": (), "pending": ("test",)}),
+        ("blocked", {"passed": (), "missing": ("test",)}),
+        ("blocked", {"passed": (), "neutral": ("test",)}),
+        ("blocked", {"passed": (), "failed": ("test",)}),
+    ],
+)
+def test_probable_unresolved_threads_needs_all_signals(pr_state, override):
+    pr = PullRequest(7, "t", "", "open", [], "https://host/p/7", "f", OLD, "main", raw={"mergeable_state": pr_state})
+    kwargs = {
+        "head_sha": OLD,
+        "passed": ("test",),
+        "review_decision": "APPROVED",
+        "unresolved_threads": 2,
+        **override,
+    }
+    assert pr_merge._review_failure(7, RequiredChecks(**kwargs), pr) is None
+
+
 def test_unresolved_review_threads_fail_outcome_on_one_poll(monkeypatch):
     """Green required checks + unresolved threads on a base requiring conversation resolution: the step fails
     `outcome` at once with the blocker and count named in the summary."""
@@ -978,6 +1035,42 @@ def test_update_branch_host_error_without_deadline_raises_runtime_error():
     update = pr_merge._BranchUpdate(_ChecksHost(), "o/r", 7, 0)  # type: ignore[reportArgumentType]
     with pytest.raises(RuntimeError, match="without a deadline"):
         update._host_error(RuntimeError("host down"), pr_merge._HostErrorBackoff())
+
+
+def test_wait_before_merge_check_error_at_deadline_is_transient(monkeypatch):
+    """A check read that keeps failing past the deadline fails `transient` naming the host error."""
+
+    class _FlakyChecks(_ChecksHost):
+        def required_checks(self, repo, number):
+            raise http_error(503, "u", "Service Unavailable", body=b"{}")
+
+    host = _FlakyChecks()
+    failure, last_pr = pr_merge._wait_before_merge(
+        host,  # type: ignore[arg-type]
+        "o/r",
+        7,
+        time.monotonic() - 1,
+        host.pr,
+        timeout_s=1,
+    )
+    assert failure is not None and failure["failure_kind"] == "transient"
+    assert "HTTP 503" in failure["summary"] and last_pr is host.pr
+
+
+def test_update_branch_wait_check_error_at_deadline_is_transient():
+    """The post-update wait shares the same check-read host-error timeout classification."""
+
+    class _FlakyChecks(_ChecksHost):
+        def required_checks(self, repo, number):
+            raise http_error(503, "u", "Service Unavailable", body=b"{}")
+
+    host = _FlakyChecks()
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 1, deadline=time.monotonic() - 1)  # type: ignore[reportArgumentType]
+    update.head = OLD
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._wait_for_checks(host.pr)
+    assert exc.value.failure["failure_kind"] == "transient"
+    assert "HTTP 503" in exc.value.failure["summary"]
 
 
 def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):

@@ -11,6 +11,7 @@ from helpers import http_error
 from fabrikant import gitops
 from fabrikant.hosting import (
     BaseProvider,
+    Commit,
     CompareResult,
     EnqueueRejected,
     GitHubProvider,
@@ -141,6 +142,7 @@ def _run(
     emitted: list[str] | None = None,
     ctx: dict | None = None,
 ) -> dict:
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
     sink = emitted.append if emitted is not None else None
     return pr_merge._step_pr_merge(ctx or {"pr_number": "7"}, {"repo": REPO, **(step or {})}, sink)
@@ -153,7 +155,7 @@ def test_no_queue_auto_reads_the_pr_once_then_merges_directly(monkeypatch):
     host = QueueHost()
     res = _run(host, monkeypatch)
     assert res["ok"] is True and "verdict" not in res
-    assert host.calls == ["get_pr", "merge_pr"]  # one read (already merged?), no queue detection
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]  # pre-merge read, re-read just before merge
 
 
 def test_auto_confirms_a_pr_the_queue_merged_without_the_merge_api(monkeypatch):
@@ -188,7 +190,7 @@ def test_no_queue_never_merges_directly(monkeypatch):
     assert _run(host, monkeypatch, {"queue": "never"})["ok"] is True
     # `queue: never` skips the queue check and its read, but the engine still reads the PR once to
     # wait for the head's required checks before merging (this host cannot report any: no wait).
-    assert host.calls == ["get_pr", "merge_pr"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]
 
 
 def test_queue_on_another_branch_keeps_direct_merge(monkeypatch):
@@ -200,7 +202,7 @@ def test_queue_on_another_branch_keeps_direct_merge(monkeypatch):
     host.calls.clear()
     res = _run(host, monkeypatch)
     assert res["ok"] is True and "verdict" not in res
-    assert host.calls == ["get_pr", "merge_pr"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]
 
 
 # ---------------------------------------------------------------- enqueue
@@ -212,7 +214,7 @@ def test_auto_enqueues_after_queue_refusal_with_head_oid(monkeypatch):
     assert res["ok"] is True and res["verdict"] == "queued"
     assert "#7" in res["summary"] and "2" in res["summary"]
     # the PR read before the merge is reused: no second get_pr after the refusal
-    assert host.calls == ["get_pr", "merge_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
 
 
 def test_auto_refusal_after_checks_wait_enqueues_the_polled_head(monkeypatch):
@@ -253,7 +255,7 @@ def test_auto_refusal_after_checks_wait_enqueues_the_polled_head(monkeypatch):
     res = _run(host, monkeypatch)
     assert res["ok"] is True and res["verdict"] == "queued"
     assert f"enqueue_pr:{MOVED}" in host.calls  # the polled head, not the pre-wait HEAD
-    assert host.calls.count("get_pr") == 2  # queue-auto read + one wait poll; the refusal reuses that read
+    assert host.calls.count("get_pr") == 3  # queue-auto read, wait poll, and the pre-merge re-read
 
 
 def test_auto_second_run_skips_the_merge_api_and_is_idempotent(monkeypatch):
@@ -302,7 +304,7 @@ def test_push_after_the_reused_read_is_rejected_not_queued(monkeypatch):
     host.move_head_on_get = True
     res = _run(host, monkeypatch)
     assert res["ok"] is False and res["failure_kind"] == "outcome" and "Head sha" in res["summary"]
-    assert host.calls.count("get_pr") == 1 and host.entry is None
+    assert host.calls.count("get_pr") == 2 and host.entry is None
 
 
 def test_already_merged_by_the_queue_is_confirmed(monkeypatch):
@@ -328,7 +330,8 @@ def test_method_conflict_and_update_branch_are_warnings(monkeypatch):
     res = _run(host, monkeypatch, {"queue": "always", "method": "merge", "update_branch": True}, emitted)
     assert res["ok"] is True
     assert "update_branch" not in host.calls
-    assert len(emitted) == 2 and all(line.lstrip().startswith("⚠") for line in emitted)
+    warnings = [line for line in emitted if line.lstrip().startswith("⚠")]
+    assert len(warnings) == 2
     assert "'merge'" in res["summary"] and "'squash'" in res["summary"]
 
 
@@ -346,7 +349,7 @@ def test_auto_with_update_branch_and_no_queue_updates_then_merges(monkeypatch):
     monkeypatch.setattr(pr_merge, "_update_branch_if_behind", lambda *a: host.calls.append("update_branch") or "")
     res = _run(host, monkeypatch, {"update_branch": True})
     assert res["ok"] is True and "verdict" not in res and host.merged
-    assert host.calls == ["get_pr", "merge_queue", "update_branch", "merge_pr"]
+    assert host.calls == ["get_pr", "merge_queue", "update_branch", "get_pr", "merge_pr"]
 
 
 def test_auto_with_update_branch_on_a_host_without_queues_merges_directly(monkeypatch):
@@ -463,7 +466,7 @@ def test_matching_method_is_no_warning(monkeypatch):
     host = QueueHost(SQUASH_QUEUE)
     emitted: list[str] = []
     _run(host, monkeypatch, {"queue": "always", "method": "squash"}, emitted)
-    assert emitted == []
+    assert not any(line.lstrip().startswith("⚠") for line in emitted)
 
 
 # ---------------------------------------------------------------- modes and errors
@@ -511,7 +514,7 @@ def test_other_405_stays_the_old_refusal(monkeypatch):
     host.merge_pr = refuse  # type: ignore[method-assign]
     res = _run(host, monkeypatch)
     assert res["ok"] is False and res["failure_kind"] == "outcome" and "HTTP 405" in res["summary"]
-    assert host.calls == ["get_pr", "merge_pr"]
+    assert host.calls == ["get_pr", "get_pr", "merge_pr"]
 
 
 # ---------------------------------------------------------------- GitLab: no merge trains
@@ -741,3 +744,168 @@ def test_github_step_end_to_end_auto(github):
     assert res["ok"] is True and res["verdict"] == "queued"
     assert not any(path.endswith("/merge") for _, path, _ in fake.calls)
     assert not any("enqueuePullRequest" in p.get("query", "") for p in fake.graphql())
+
+
+# ---------------------------------------------------------------- breaking markers before queueing (issue #995)
+
+
+class BreakingQueueHost(QueueHost):
+    """QueueHost with PR titles/bodies and breaking-marker support for the pre-queue check."""
+
+    def __init__(self, *, title="fix: x", body="", commits=None, edit_failure=None):
+        super().__init__(SQUASH_QUEUE)
+        self.title = title
+        self.body = body
+        self.commits = list(commits or [])
+        self.edit_failure = edit_failure
+        self.edits: list[dict[str, object]] = []
+        self.commit_reads = 0
+
+    def get_pr(self, ref, number):
+        pr = super().get_pr(ref, number)
+        return dataclasses.replace(pr, title=self.title, body=self.body)
+
+    def pr_commits(self, ref, number):
+        self.commit_reads += 1
+        return self.commits
+
+    def edit_pr(self, ref, number, *, title=None, body=None, **kw):
+        self.calls.append("edit_pr")
+        if self.edit_failure is not None:
+            raise self.edit_failure
+        self.edits.append({"title": title, "body": body})
+        if title is not None:
+            self.title = title
+
+
+def _breaking(sha: str, message: str) -> Commit:
+    return Commit(sha=sha, message=message, parents=[], committed_at="")
+
+
+def test_queue_fail_mismatch_is_an_outcome_and_enqueues_nothing(monkeypatch):
+    host = BreakingQueueHost(commits=[_breaking("1" * 12, "feat!: drop")])
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "fail"}, emitted)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "1" * 12 in res["summary"] and "feat!: drop" in res["summary"]
+    assert not any(c.startswith("enqueue_pr") for c in host.calls) and host.entry is None
+    assert "1" * 12 in res["output"] and "PR text marks a breaking change: no" in res["output"]
+    assert any("breaking commits found" in line for line in emitted)
+
+
+def test_queue_pr_mode_enqueues_unchanged_and_logs_ignored_commits(monkeypatch):
+    host = BreakingQueueHost(commits=[_breaking("1" * 12, "feat!: drop")])
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "pr"}, emitted)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.head == HEAD and host.title == "fix: x" and host.edits == []
+    assert "1" * 12 in res["output"] and "feat!: drop" in res["output"]
+    assert any("ignored" in line for line in emitted)
+    assert any(c.startswith("enqueue_pr") for c in host.calls)
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [("fix: x", "fix!: x"), ("feat(api): x", "feat(api)!: x")],
+)
+def test_queue_commits_mode_edits_conventional_title_and_logs_missing_body(monkeypatch, title, expected):
+    host = BreakingQueueHost(title=title, commits=[_breaking("1" * 12, "feat!: drop")])
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "commits"}, emitted)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.title == expected
+    assert host.edits == [{"title": expected, "body": None}]
+    assert any("body" in line and "footers" in line for line in emitted)
+    assert host.calls[-1] == f"enqueue_pr:{HEAD}"
+
+
+def test_queue_commits_mode_leaves_nonconventional_title_and_logs(monkeypatch):
+    host = BreakingQueueHost(title="Update docs", commits=[_breaking("1" * 12, "fix!: api")])
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "commits"}, emitted)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.title == "Update docs" and host.edits == []
+    assert any("not a Conventional" in line for line in emitted)
+    assert any("body" in line and "footers" in line for line in emitted)
+    assert host.calls[-1] == f"enqueue_pr:{HEAD}"
+
+
+def test_queue_ask_pauses_without_enqueueing_and_resume_rechecks_reread_pr(monkeypatch):
+    host = BreakingQueueHost(title="fix: x", commits=[_breaking("1" * 12, "feat!: drop")])
+    emitted: list[str] = []
+    ctx: dict = {"pr_number": "7"}
+    step = {"queue": "always", "breaking_mismatch": "ask"}
+    paused = _run(host, monkeypatch, step, emitted, ctx)
+    assert paused["ok"] is True and paused["needs_approval"] is True
+    assert not any(c.startswith("enqueue_pr") for c in host.calls) and host.entry is None
+    what = paused["approval"]["what"]
+    assert "1" * 12 in what and "feat!: drop" in what and "fix: x" in what
+    assert paused["approval"]["pr_title"] == "fix: x"
+    assert "PR text marks a breaking change: no" in paused["output"]
+
+    host.title = "fix!: x"  # the human corrects the PR while paused
+    host.calls.clear()
+    resumed = _run(host, monkeypatch, step, emitted, ctx)
+    assert resumed["ok"] is True and resumed["verdict"] == "queued"
+    assert host.calls.count("get_pr") == 1
+    assert host.commit_reads == 2
+    assert host.edits == [] and host.calls[-1] == f"enqueue_pr:{HEAD}"
+    assert "PR text marks a breaking change: yes" in resumed["output"]
+
+
+def test_queue_ask_resume_approved_as_is_enqueues_with_note(monkeypatch):
+    host = BreakingQueueHost(commits=[_breaking("1" * 12, "feat!: drop")])
+    ctx: dict = {"pr_number": "7"}
+    step = {"queue": "always", "breaking_mismatch": "ask"}
+    assert _run(host, monkeypatch, step, ctx=ctx)["needs_approval"] is True
+    ctx["decision_note"] = "ok"
+    resumed = _run(host, monkeypatch, step, ctx=ctx)
+    assert resumed["ok"] is True and resumed["verdict"] == "queued"
+    assert "approved as-is: ok" in resumed["summary"]
+    assert host.calls[-1] == f"enqueue_pr:{HEAD}"
+
+
+def test_queue_agreement_enqueues_and_lists_check(monkeypatch):
+    host = BreakingQueueHost(title="feat!: x", commits=[_breaking("1" * 12, "feat!: drop")])
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always"}, emitted)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.edits == [] and host.calls[-1] == f"enqueue_pr:{HEAD}"
+    assert "PR text marks a breaking change: yes" in res["output"]
+    assert "1" * 12 in res["output"] and "feat!: drop" in res["output"]
+    assert any("PR text marks a breaking change: yes" in line for line in emitted)
+
+
+def test_already_queued_and_merged_skip_the_breaking_check_and_title_edit(monkeypatch):
+    host = BreakingQueueHost(commits=[_breaking("1" * 12, "feat!: drop")])
+    host.entry = MergeQueueEntry("QUEUED", position=1)
+    queued = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "commits"})
+    assert queued["ok"] is True and queued["verdict"] == "queued"
+    assert host.commit_reads == 0 and host.edits == []
+
+    host.entry = None
+    host.merged = True
+    merged = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "commits"})
+    assert merged["ok"] is True and merged["verdict"] == "merged"
+    assert host.commit_reads == 0 and host.edits == []
+
+
+def test_queue_title_edit_failure_stops_as_outcome_before_enqueue(monkeypatch):
+    host = BreakingQueueHost(
+        commits=[_breaking("1" * 12, "feat!: drop")],
+        edit_failure=HostingRefused(500, "edit failed"),
+    )
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "commits"}, emitted)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "edit failed" in res["summary"]
+    assert not any(c.startswith("enqueue_pr") for c in host.calls) and host.entry is None
+    assert "1" * 12 in res["output"] and any("could not update" in line for line in emitted)
+
+
+def test_auto_refusal_path_runs_pre_queue_breaking_check(monkeypatch):
+    host = BreakingQueueHost(commits=[_breaking("1" * 12, "feat!: drop")])
+    res = _run(host, monkeypatch, {"breaking_mismatch": "fail"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert not any(c.startswith("enqueue_pr") for c in host.calls)
+    assert host.entry is None

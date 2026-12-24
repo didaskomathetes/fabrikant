@@ -32,8 +32,9 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `github_env_file` | string | optional | Absolute path to a KEY=VALUE file with GitHub tokens (GITHUB_TOKEN, GITHUB_REVIEWER_TOKEN). |
 | `commit_via` | `git` \| `api` | optional | How commits are made: local `git` (default) or signed commits via the GitHub API (ADR 0010 amendment). |
 | `protected` | list of string | optional | Branch names the loops must not touch (legacy, informational — the engine does not enforce it; use `protected_branches`). |
-| `protected_branches` | list of string | optional | Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host; GitHub), `main`, `master` and branches the host's rulesets restrict (GitHub). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests. |
+| `protected_branches` | list of string | optional | Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host), `main`, `master` and branches the host's rulesets restrict (GitHub). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests. |
 | `protected_paths` | list of object | optional | Repository paths an agent's push may not change on its own (ADR proposal 0078): every push fabrikant makes is checked. A path is covered if it or a parent directory matches a glob. `block` refuses the push; `decide` turns it into a `git_push` decision request that a human approves in the approvals inbox, after which the patch is pushed as `push_identity`. |
+| `ci_identity` | string | optional | Code-host identity that starts CI runs for `ci_run` steps. On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID with only the permissions `Actions: read and write` and `Metadata: read`; it must not be the `push_identity`. Its token is minted per call (`actions: write` to start, `actions: read` for each poll) and never given to agents or steps. The token is not limited to one workflow: fabrikant's code starts only the step's `workflow`, and the app's installation limits the repositories. |
 | `push_identity` | string | optional | Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078). |
 | `notify` | object | optional | Alert channels for run events (run_failed, run_exhausted, run_passed). |
 | `notify_events` | list of `run_failed` \| `run_exhausted` \| `run_passed` | optional | Legacy top-level form of notify.events. |
@@ -71,7 +72,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 
 | Field | Type | Status | Description |
 |---|---|---|---|
-| `type` | string | required | Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time. |
+| `type` | string | required | Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation, ci_run) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time. |
 | `name` | string | optional | Step name (run log, insert anchors, reports). |
 | `gate` | boolean | optional | false = a failure of this step does NOT stop the run (default true). |
 | `approval` | boolean | optional | true = pause the run for human approval before this step (ADR 0015). |
@@ -85,7 +86,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `helpers` | list of string | optional | shell (sandboxed: true only): extra script paths (e.g. companions next to `cmd`'s script) mounted read-only next to the referenced scripts, resolved like `scripts/...` references in `cmd`. Entries are literal (substituted values never add mounts); absolute and `..` paths are refused. |
 | `extra_context` | list of → `context_source` | optional | Step-level prompt context sources for LLM steps (ADR 0008); false disables the project-level context for this step. |
 | `cmd` | string | optional | shell: command (sh -c in the workdir; {variables} substituted). |
-| `timeout` | → `numeric` | optional | Step timeout in seconds (>= 0; shell, http, llm, agent). |
+| `timeout` | → `numeric` | optional | Step timeout in seconds (>= 0; shell, http, llm, agent). ci_run: how long to wait for the run (>= 1, default 3600); the run itself goes on. |
 | `env` | object | optional | shell: extra environment variables for the command. |
 | `branch` | string | optional | git: branch to create/checkout (template allowed). |
 | `commit` | object | optional | git: commit the worktree changes (add = pathspecs, message = commit message). |
@@ -94,7 +95,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `track` | boolean | optional | git: track the branch. |
 | `detach` | boolean | optional | git: check out the commit of `branch` on origin as a detached HEAD instead of creating a local branch. For read-only loops (review, scan, probe): never collides with another worktree that holds the branch. Not with `commit`, `push` or `track: false`. |
 | `protected` | boolean | optional | git/pr_review: deprecated, no effect (a warning at load): protected branches are always refused; configure them with the project key `protected_branches`. |
-| `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:). |
+| `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation/ci_run: GitHub repo as owner/name (default: project-level github:). |
 | `title` | string | optional | pr: PR title. issue (create/edit): issue title. Templates allowed. |
 | `body` | string | optional | http: request body (template allowed). |
 | `head` | string | optional | pr: head branch (default: the run branch). |
@@ -116,6 +117,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `billing` | `api` \| `subscription` \| `unknown` | optional | llm/agent: billing kind (api = real cost, subscription = list-price equivalent only, unknown); overrides backend auto-detection. |
 | `github_identity` | `dev` \| `reviewer` | optional | agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps the token is readable by what runs in them; from 0.3.0 this is a validation error unless the step opts in with `allow_agent_token: true`. |
 | `result_branches` | string / list of string | optional | agent: branches (templated, e.g. ["{pr_head_ref}"]) whose head on the host (refs/remotes/origin/<name>, pinned at exchange start) the sandboxed result may descend from besides the base commit — for prompts that check out that branch in the container (#581, ADR 0054 amendment 2026-12-16). Unresolved or unknown branches are skipped. |
+| `restart_on_lost_sandbox` | boolean | optional | agent: opt in to restarting the session after a sandbox lost midway (e.g. exit 75, a lost exec session) even when the step has `github_identity` (#1016). Without it such a failure stays `unknown` so a restart or run retry cannot repeat the agent's GitHub actions (pushes, comments, reviews, replies). A sandbox proven never-started restarts regardless of this setting. When a restarted session follows one that may have acted on GitHub, its prompt warns that the earlier session was interrupted and to check remote branches, comments and replies before repeating actions. |
 | `allow_agent_token` | boolean | optional | agent/shell: opt in to the `github_identity` token being readable by the step (0.3.0, ADR 0054 amendment). Without this, a step with `github_identity` on an agent or sandboxed shell step is a validation error. Set to `true` only where the step cannot be split into a non-sandboxed part. |
 | `image` | string | optional | Sandbox image NAME the operator configured (like sandbox.image; FABRIKANT_SANDBOX_IMAGE_<NAME>) for this step's executions; overrides sandbox.image. Never an image reference (ADR 0054, ADR 0075). Only takes effect when the step runs isolated (sandbox or Kubernetes): a shell step also needs sandboxed: true, an agent step a backend (its legacy cmd runs on the host). |
 | `sandboxed` | boolean | optional | shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host. |
@@ -140,10 +142,10 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `message` | string | optional | notify: message text (template allowed). |
 | `slack` | string / object | optional | notify: Slack webhook URL (string or {url: ...}). |
 | `webhooks` | list of object | optional | notify: generic webhook targets (Datadog, CloudWatch, ...). |
-| `action` | string | optional | state: get\|set\|add on the state file. issue: create\|edit\|label\|close\|list\|block. (Other step types ignore the field; the per-type enum is enforced below.) |
+| `action` | string | optional | state: get\|set\|add on the state file. issue: create\|create_from_file\|edit\|label\|close\|list\|block. (Other step types ignore the field; the per-type enum is enforced below.) |
 | `key` | string | optional | state: state key (required). |
 | `value` | None | optional | state: value to set/add (any JSON type). |
-| `file` | string | optional | state: state file path (default: project state dir). |
+| `file` | string | optional | state: state file path (default: project state dir). issue (create_from_file): JSON issue file path relative to the step workdir (must not escape it). |
 | `checks` | list of → `step` | optional | verify: check-list of steps that must all pass. |
 | `target` | string | optional | review: review target (default: the worktree diff). |
 | `max_rounds` | → `numeric` | optional | pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039). |
@@ -156,14 +158,16 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_checks` | list of string | optional | pr_review: shell commands that must pass after a fix round. |
 | `allowed_mentions` | list of string | optional | pr_review: logins whose `@mentions` in agent text still notify (default: none; the PR author is always allowed). Other names get a zero-width space, images are not rendered. |
 | `fix_checks_sandboxed` | boolean | optional | pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host. |
+| `escalate_on_fix_failure` | boolean | optional | pr_review: when a fix_checks command is red (`outcome`), post a `fabrikant-escalate kind=exhausted` marker comment naming the check, its summary and the round's findings, and add the project's escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment/transient check failures do not escalate. |
 | `comment_only` | boolean | optional | pr_review: post every verdict as a COMMENT review instead of APPROVE / REQUEST_CHANGES (the loop never approves or blocks a PR). |
 | `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
 | `queue` | `auto` \| `always` \| `never` | optional | pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message. |
+| `breaking_mismatch` | `ask` \| `pr` \| `commits` \| `fail` | optional | pr_merge: direct squash merges pass the PR's current title and body as the squash commit title and message (re-read at merge time); before enqueueing a PR into a merge queue the step runs the same check and decision, and with commits edits the PR title to add `!` (the queue cannot take a squash body or footers, which is logged; a failed title edit fails the step without enqueueing, and ask re-checks the re-read PR on resume); the step checks the branch commits for breaking markers (subject `type!:`/`type(scope)!:` or `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer running to the end of its paragraph) against the PR text (title `!` before the colon or a body footer). When both agree the PR text is merged unchanged (including a marked PR text with or without breaking commits). On disagreement (breaking commits, unmarked PR text): ask = open a decision request listing the breaking commits (short sha, subject, footer text) and the PR's current title and pause the run instead of merging; on resume the PR is re-read: if the human corrected the PR text it is merged unchanged, if the human approved as-is the PR text is merged unchanged without a marker and the approval note is recorded with the run (the same checked mismatch — same PR, head and breaking-commit set — is not asked again, a new breaking commit asks again), and rejecting the request ends the run without merging (default); pr = merge the PR text unchanged and log the ignored breaking commits; commits = add `!` to a Conventional Commit squash title and append one deduplicated `BREAKING CHANGE:` footer per breaking commit in commit order (a `!`-only commit contributes its subject line; a non-Conventional title is left unchanged and logged); fail = fail the step as an `outcome` naming the breaking commits, without merging. A host without squash title/message support merges as today and logs that the PR text could not be passed, still running the check; if the commits cannot be read the check is skipped and the PR text is used. The step output and run log list the breaking commits (short sha and subject) and whether the PR text marks a break. |
 | `delete_branch` | boolean | optional | pr_merge: delete the run's work branch on the host (and its local branch and tracking ref) after a confirmed merge, so a later feed starts from the base (default true; a failed deletion only warns). |
-| `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds (integer >= 0) to wait for the required checks and review blockers on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). Pending or missing required checks, a branch behind its base and host errors (5xx, 401, rate limit) are retried with backoff inside the timeout; when the timeout runs out with a blocker still there the step fails `transient` (a red required check, unresolved review threads on a base requiring conversation resolution, changes requested or a missing/dismissed required review, a conflict, or a push by someone else fail `outcome` at once). A host that reports no such signals keeps the old fallback. |
-| `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
+| `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds (integer >= 0) to wait for the required checks and review blockers on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). Pending or missing required checks, a branch behind its base and host errors (5xx, 401, rate limit) are retried with backoff inside the timeout; when the timeout runs out with a blocker still there the step fails `transient`. A red required check, unresolved review threads (when the base requires conversation resolution, from rulesets or classic protection; or, when no readable source says whether resolution is required, when the PR stays `blocked` with all required checks green, no review blocker, and unresolved threads — the summary names them as the probable blocker), changes requested or a missing/dismissed required review, a conflict, or a push by someone else fail `outcome` at once. A host that reports no such signals keeps the old fallback. |
+| `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). create_from_file: parent issue number (default: the triggering issue). |
 | `remove_labels` | list of string | optional | issue: labels to remove. |
 | `inherit_labels` | list of string | optional | issue (create): whitelist of labels inherited from the referenced issue (e.g. priority). |
 | `limit` | → `numeric` | optional | issue: max items for list (integer >= 1, default 100). |
@@ -183,6 +187,10 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `adr_paths` | list of string | optional | human_gate: paths whose touch always makes the gate critical (default: docs/adr). |
 | `llm` | boolean | optional | human_gate: use an LLM critique in addition to the heuristics. |
 | `routes` | object | optional | alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic. |
+| `workflow` | string | optional | ci_run: the workflow to start (literal, no variables). The code host decides whether it is required and which names are valid. GitHub: required, a workflow file name, e.g. eval.yml. |
+| `ref` | string | optional | ci_run: branch or tag whose version of the workflow runs (literal, no variables; a name git accepts); use the protected default branch. |
+| `ci_inputs` | object | optional | ci_run: inputs of the CI run; templates allowed. An empty value is left out, an unknown variable fails the step (see `optional_inputs`). |
+| `optional_inputs` | list of string | optional | ci_run: names of `ci_inputs` that are left out when a run variable they use is not set, e.g. one that only a manual start passes. A name that is not in `ci_inputs` is refused. |
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
 | `item` | string | optional | escalation: the item to escalate (issue/PR reference, template allowed). |
 | `label` | string | optional | escalation: label to apply (default: needs human, ADR 0059). |
@@ -203,19 +211,21 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `labels` | list of string | optional | on_issue/on_pr: label filter (AND semantics). |
 | `priority_labels` | list of string | optional | on_issue: labels used to sort candidates (first match wins, ADR 0021). |
 | `exclude_labels` | list of string | optional | on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059). |
-| `poll` | → `numeric` | optional | on_issue/on_pr/on_slack: poll interval in seconds (>= 0). |
+| `poll` | → `numeric` | optional | on_issue/on_pr/on_slack, on_alert with source datadog: poll interval in seconds (>= 0). |
 | `reconcile` | boolean / `head` \| `updated` | optional | on_issue: fire for every matching open issue without a run record (ADR 0014). on_pr: true/false, 'head' (per head SHA, ADR 0023) or 'updated' (per observed PR state: one run per `updated_at` seen at poll time; several changes between two polls give one run). |
 | `forks` | boolean | optional | on_pr: also start for PRs from forks (default false). Their text and diff come from outsiders; only enable it for loops whose agents hold no credentials. |
 | `skip_blocked` | boolean | optional | on_issue with reconcile: true: skip issues with open 'blocked by' dependencies (ADR 0031). |
 | `max_per_poll` | → `numeric` | optional | on_issue with reconcile: max runs started per poll (integer >= 1). |
 | `states` | list of `open` \| `closed` | optional | on_pr: PR states to react to (default: open). |
-| `secret_env` | string | optional | on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required). |
+| `secret_env` | string | optional | on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required, except for on_alert with source datadog). |
 | `map` | object | optional | on_webhook: variable -> JSON path in the payload. |
 | `replay_protection` | boolean | optional | on_webhook: require timestamp + nonce in the signature (replay protection, ADR 0058). |
-| `source` | `sentry` \| `cloudwatch` | optional | on_alert: alert source (required). |
-| `token_env` | string | optional | on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec). |
+| `source` | `sentry` \| `cloudwatch` \| `datadog` | optional | on_alert: alert source (required). sentry and cloudwatch send alerts to the alert route (secret_env); datadog is polled (token_env, monitors). |
+| `monitors` | list of integer / string | optional | on_alert with source datadog: non-empty allowlist of Datadog monitor ids (required there). |
+| `site` | `datadoghq.com` \| `us3.datadoghq.com` \| `us5.datadoghq.com` \| `datadoghq.eu` \| `ap1.datadoghq.com` \| `ap2.datadoghq.com` \| `uk1.datadoghq.com` \| `ddog-gov.com` \| `us2.ddog-gov.com` | optional | on_alert with source datadog: Datadog site; the API is https://api.<site> (default datadoghq.com). |
+| `token_env` | string | optional | on_slack, on_alert with source datadog: name of the environment variable holding the bot token or Datadog access token (required there; the token itself never goes into the spec). |
 | `channels` | list of string | optional | on_slack: non-empty whitelist of channel IDs like C0123ABC (required). |
-| `pattern` | string | optional | on_slack: regex the alert text must match. |
+| `pattern` | string | optional | on_slack: regex the alert text (message text plus block and attachment text) must match. |
 | `max_pages` | → `numeric` | optional | on_slack: history pages per channel and poll (integer >= 1, default 20). |
 | `max_alert_chars` | → `numeric` | optional | on_slack: alert_text is truncated beyond this (integer >= 1, default 4000). |
 
@@ -278,13 +288,14 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `review` | `model` |
 | `pr_review` | `model` |
 | `alert_route` | `routes` |
+| `ci_run` | `ref`, `approval` |
 
 ## Trigger types: required fields
 
 | Type | Required fields |
 |---|---|
 | `on_webhook` | `secret_env` |
-| `on_alert` | `source`, `secret_env` |
+| `on_alert` | `source` |
 | `on_slack` | `token_env`, `channels` |
 
 _Generated from `src/fabrikant/fabrikant-spec.schema.json` — please make changes in the schema and re-run this script._

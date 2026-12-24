@@ -115,7 +115,16 @@ NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 # read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
 # startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
 # Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
-_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+_ROTATING_TOKEN_KEYS = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GITHUB_REVIEWER_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN_EXPIRES_AT",
+        "GITHUB_REVIEWER_TOKEN_EXPIRES_AT",
+        "GH_TOKEN_EXPIRES_AT",
+    }
+)
 
 
 def _load_env_file(p: Path):
@@ -306,10 +315,16 @@ STEP_TYPES = (
     "human_gate",
     "alert_route",
     "escalation",
+    "ci_run",
 )
 TRIGGER_TYPES = ("manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack")
-# Polling trigger with `poll` interval (seconds, finite number >= 0).
-POLL_TRIGGER_TYPES = ("on_issue", "on_pr", "on_slack")
+# Polling trigger with `poll` interval (seconds, finite number >= 0); on_alert: only `source: datadog` polls.
+POLL_TRIGGER_TYPES = ("on_issue", "on_pr", "on_alert", "on_slack")
+# Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
+# come first (#389): one slow repository cannot hold back the next cron evaluation. The per-poll Datadog budget
+# shares this value, not the window: its clock starts at each poll and is checked only before a monitor, so a poll
+# that starts late in a tick can overrun the tick budget by up to this value plus one HTTP request (`HTTP_TIMEOUT_S`).
+POLL_BUDGET_S = 20
 # on_slack (ADR 0040): defaults of the optional trigger fields `max_pages` and `max_alert_chars`.
 SLACK_DEFAULT_MAX_PAGES = 20  # conversations.history pages per channel and poll (HISTORY_LIMIT messages each)
 SLACK_DEFAULT_MAX_ALERT_CHARS = 4000  # longer `alert_text` is truncated with a marker
@@ -526,6 +541,15 @@ def now_id() -> str:
     return utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex
 
 
+def new_run_id(loop: str) -> str:
+    """Compose the id of a newly started run for ``loop``.
+
+    The single place defining the run-id format: timestamp, unique suffix, loop name.
+    Every start path mints new run ids through this helper.
+    """
+    return f"{now_id()}-{loop}"
+
+
 # --- Registry of environment variables (#105) ------------------------------------------------------
 # Every FABRIKANT_* variable the code reads is listed here: tests/test_env_registry.py fails otherwise,
 # and the table in docs/configuration.md is generated from this list. The registry describes; reading
@@ -614,9 +638,16 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_URL",
         _S,
-        "Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat "
-        "replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id",
+        "Base URL of the running API, used by the relay dispatcher and as the default for "
+        "`FABRIKANT_MEMORY_GATEWAY_SERVER_URL`; not used for links to the web UI",
         "`http://127.0.0.1:8321`",
+    ),
+    EnvVar(
+        "FABRIKANT_PUBLIC_URL",
+        _S,
+        "Public base URL of the web UI; when set, links to a decision request in comments on PRs and issues "
+        "(escalations), CLI output and MCP results use it, otherwise comments name the request id and chat links "
+        "are relative",
     ),
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
@@ -629,6 +660,11 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_OIDC_ROLE_MAP", _S, "`group=role,...` (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_SCOPES", _S, "Requested OIDC scopes", "`openid profile email`"),
     EnvVar("FABRIKANT_OIDC_GROUPS_CLAIM", _S, "ID token claim that holds the groups", "`groups`"),
+    EnvVar(
+        "FABRIKANT_OIDC_USERNAME_CLAIM",
+        _S,
+        "ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub`",
+    ),
     EnvVar(
         "FABRIKANT_WEBHOOK_ORIGIN",
         _S,
@@ -1061,7 +1097,9 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_GH_IDENTITY",
         _H,
         "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
-        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell "
+        "step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation "
+        "rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594)",
         internal=True,
     ),
     EnvVar(

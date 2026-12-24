@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -119,7 +121,7 @@ def test_approves_first_round(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert pr_review.VERIFIED_HEAD_CTX not in ctx  # nothing pushed: the trigger's head stays the bound one
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert len(calls["reviews"]) == 1
     token, payload = calls["reviews"][0]
     assert token == "tok-reviewer"  # reviewer identity (app), not the builder app
@@ -238,7 +240,7 @@ def test_granted_rounds_do_not_leave_review_only(monkeypatch, tmp_path):
 def test_fix_round_without_changes_pauses_for_human_decision(monkeypatch, tmp_path):
     """A no-change fix round is anomalous: pause on a run gate carrying the agent's message (issue #593)."""
     message = "I made no changes. Both findings need a human decision (ADR amendment)."
-    _patch(monkeypatch, [CHANGES], git_status="", fix_output=message)
+    calls = _patch(monkeypatch, [CHANGES], git_status="", fix_output=message)
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True and res["needs_approval"] is True
     assert "ohne Änderungen" in res["summary"]
@@ -248,6 +250,131 @@ def test_fix_round_without_changes_pauses_for_human_decision(monkeypatch, tmp_pa
         message in approval["why"] and "bug in a.py" in approval["what"]
     )  # message + findings travel with the question
     assert res["review"]["verdict"] == "changes_requested"
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+
+
+def _patch_moving_head(monkeypatch, *, before, after_fix, after_commit=None, git_status=""):
+    """``_patch`` whose built-in fake backend advances ``HEAD`` during the fix session."""
+    calls = _patch(monkeypatch, [CHANGES, APPROVED], git_status=git_status)
+    state = {"head": before}
+    orig_git = pr_review._git
+
+    def _git(ctx, base, *args):
+        if args == ("rev-parse", "HEAD"):
+            calls["git"].append(args)
+            return state["head"]
+        res = orig_git(ctx, base, *args)
+        if args and args[0] == "commit" and after_commit is not None:
+            state["head"] = after_commit
+        return res
+
+    monkeypatch.setattr(pr_review, "_git", _git)
+    inner_agent = pr_review._step_agent_backend
+
+    def _agent(ctx, step, emit, backend, prompt):
+        res = inner_agent(ctx, step, emit, backend, prompt)
+        if "You are the developer" in prompt:
+            state["head"] = after_fix
+        return res
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    return calls, state
+
+
+def test_fix_round_builder_commit_is_pushed_without_engine_commit(monkeypatch, tmp_path):
+    """A clean tree with a moved HEAD is work: push the builder's commit, no extra engine commit."""
+    calls, _state = _patch_moving_head(monkeypatch, before="0" * 40, after_fix=PUSHED_SHA)
+    ran = _fake_shell(monkeypatch, {})
+    ctx = _ctx(tmp_path)
+    step = {"repo": "o/r", "model": "m2", "fix_checks": ["lint"]}
+    res = pr_review._step_pr_review(ctx, step, lambda m: None)
+    assert res["ok"] is True
+    assert calls["fixes"] == 1 and len(calls["reviews"]) == 2
+    assert ran == [("lint", pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S)]
+    assert ("push", "origin", "dev") in calls["git"]
+    assert ("add", ":/") not in calls["git"]
+    assert not any(g[0] == "commit" for g in calls["git"])
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
+    assert calls["reviews"][1][1]["commit_id"] == PUSHED_SHA
+
+
+def test_fix_round_commits_remaining_changes_on_top_of_builder_commit(monkeypatch, tmp_path):
+    """A builder commit plus uncommitted changes: commit the rest on top, then push both."""
+    calls, _state = _patch_moving_head(
+        monkeypatch, before="0" * 40, after_fix="1" * 40, after_commit=PUSHED_SHA, git_status="M f.txt"
+    )
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert ("add", ":/") in calls["git"]
+    assert ("commit", "-m", "fabrikant: review fixes (r1)") in calls["git"]
+    assert ("push", "origin", "dev") in calls["git"]
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "Do NOT commit" in fix_prompt
+
+
+def test_fix_round_uncommitted_changes_use_canonical_commit_message(monkeypatch, tmp_path):
+    """Uncommitted changes with an unchanged HEAD keep the engine commit and canonical message."""
+    calls = _patch(monkeypatch, [CHANGES, APPROVED], git_status="M f.txt")
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert ("commit", "-m", "fabrikant: review fixes (r1)") in calls["git"]
+    assert ("push", "origin", "dev") in calls["git"]
+    assert "Do NOT commit" in next(p for p in calls["prompts"] if "You are the developer" in p)
+
+
+def test_builder_commit_not_pushed_when_fix_check_fails(monkeypatch, tmp_path):
+    """A red configured fix check stops a builder-made commit before any push."""
+    calls, _state = _patch_moving_head(monkeypatch, before="0" * 40, after_fix=PUSHED_SHA)
+    red = {"ok": False, "summary": "exit 1", "output": "FAILED test_x", "failure_kind": "outcome"}
+    _fake_shell(monkeypatch, {"test": red})
+    ctx = _ctx(tmp_path)
+    step = {"repo": "o/r", "model": "m2", "fix_checks": ["test"]}
+    res = pr_review._step_pr_review(ctx, step, lambda m: None)
+    assert res["ok"] is False
+    assert t("steps.pr_review.fix_check_failed", cmd="test", summary="exit 1", tail="FAILED test_x") in res["summary"]
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+    assert pr_review.VERIFIED_HEAD_CTX not in ctx
+
+
+@pytest.mark.parametrize("policy_result", ["refused", "decision"])
+def test_builder_commit_push_uses_push_policy(monkeypatch, tmp_path, policy_result):
+    """A builder-made commit goes through the same push policy as an engine-made one."""
+    from fabrikant import pushpolicy
+
+    calls, _state = _patch_moving_head(monkeypatch, before="0" * 40, after_fix=PUSHED_SHA)
+    if policy_result == "refused":
+
+        def _push(base, branch):
+            raise pr_review.PushRefused("protected branch", "protected branch")
+
+        seen = {}
+    else:
+        plan = pushpolicy.PushPlan(tmp_path, "dev", PUSHED_SHA, "0" * 40, False)
+        needs = pushpolicy.PushNeedsDecision(plan, (".github/workflows/x",), pushpolicy.PushPolicy())
+
+        def _push(base, branch):
+            raise needs
+
+        seen = {}
+
+        def _request(ctx, n, wait):
+            seen.update(needs=n, wait=wait)
+            return {"ok": False, "summary": "push held"}
+
+        monkeypatch.setattr(pr_review, "request_push_decision", _request)
+    monkeypatch.setattr(pr_review, "push_branch", _push)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert pr_review.VERIFIED_HEAD_CTX not in ctx
+    assert not any(g[0] == "commit" for g in calls["git"])
+    if policy_result == "decision":
+        assert seen["wait"] is False and seen["needs"] is needs
+    else:
+        assert "push" not in [g[0] for g in calls["git"]]
 
 
 def test_fix_round_without_changes_and_without_message(monkeypatch, tmp_path):
@@ -272,7 +399,7 @@ def test_unparseable_verdict_retried_then_succeeds(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, ["no json here", APPROVED])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert calls["llm_reviews"] == 2  # 1st attempt + 1 retry
 
 
@@ -394,7 +521,7 @@ def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
     monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert len(seen) == 2  # 1st attempt (prose, exit 1) + 1 retry
 
 
@@ -698,7 +825,8 @@ def test_fix_check_failure_blocks_commit_and_push(monkeypatch, tmp_path):
     step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint", "test", "never"]}
     res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
     assert res["ok"] is False
-    assert "fix check 'test' red" in res["summary"] and "FAILED test_x" in res["summary"]
+    expected = t("steps.pr_review.fix_check_failed", cmd="test", summary="exit 1: boom", tail="a\nFAILED test_x")
+    assert expected in res["summary"] and "FAILED test_x" in res["summary"]
     assert res["failure_kind"] == "outcome"
     assert [c for c, _ in ran] == ["lint", "test"]  # stops at the first red check
     assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
@@ -803,7 +931,7 @@ def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
     assert res["review"]["verdict"] == "approved"  # not this run's changes_requested
-    assert "approved" in res["summary"]
+    assert t("steps.pr_review.verdict_approved") in res["summary"]
     assert calls["reviews"] == [] and calls["fixes"] == 0
 
 
@@ -1595,6 +1723,62 @@ def test_no_verdict_fallback_summary_is_localized(monkeypatch, tmp_path):
     assert pr_review.t("steps.pr_review.unreadable_output") in res["summary"]
 
 
+def test_two_round_run_progress_and_messages_use_the_catalog(monkeypatch, tmp_path):
+    """A two-round run emits localized progress, fix-check and fix-round messages in the active language."""
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    _fake_shell(monkeypatch, {"lint": {"ok": True, "summary": "exit 0", "output": "lint ok"}})
+    emitted = []
+    step = {"name": "review", "repo": "o/r", "model": "critic", "fix_checks": ["lint"]}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, emitted.append)
+    assert res["ok"] is True
+    assert t("steps.pr_review.review_round_progress", round=1, total=3, pr_number=7, chars=18) in emitted
+    assert t("steps.pr_review.review_round_progress", round=2, total=3, pr_number=7, chars=18) in emitted
+    assert t("steps.pr_review.approved_summary", n=2) in res["summary"]
+    check_rec = res["extra_records"][1]
+    assert t("steps.pr_review.fix_check_passed") in check_rec["summary"]
+    assert t("steps.pr_review.fix_round_committed", pushed="") in res["extra_records"][0]["summary"]
+    assert [e["name"] for e in res["extra_records"]] == [
+        "review · fix 1",
+        "review · check 1",
+        "review · round 2",
+    ]
+    assert [e["kind"] for e in res["extra_records"]] == ["fix", "check", "review_round"]
+
+
+def test_fix_agent_failure_message_uses_the_catalog(monkeypatch, tmp_path):
+    """A failed fix session records its localized outcome and the step failure wraps it localized."""
+    _patch(monkeypatch, [CHANGES])
+    normal_agent = pr_review._step_agent_backend
+
+    def _agent(ctx, step, emit, backend, prompt):
+        if "You are the developer" in prompt:
+            return {"ok": False, "summary": "backend down", "failure_kind": "environment"}
+        return normal_agent(ctx, step, emit, backend, prompt)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "critic"}, lambda m: None)
+    assert res["ok"] is False
+    assert t("steps.pr_review.fix_outcome_agent_failed") in res["extra_records"][0]["output"]
+    assert t("steps.pr_review.fix_round_failed", round=1, summary="backend down") in res["summary"]
+
+
+def test_unexpected_flow_summary_is_localized():
+    res = pr_review._review_loop(
+        {},
+        {},
+        lambda m: None,
+        cast(Any, None),
+        cast(Any, None),
+        "o/r",
+        7,
+        -1,
+        False,
+        pr_review._LoopState(),
+    )
+    assert res == {"ok": False, "summary": t("steps.pr_review.unexpected_flow")}
+
+
 # ---------------------------------------------------------------- comment_only
 @pytest.mark.parametrize(("verdict", "key"), [(APPROVED, "approved"), (CHANGES, "changes_requested")])
 def test_comment_only_never_approves_or_requests_changes(monkeypatch, tmp_path, verdict, key):
@@ -1695,7 +1879,7 @@ def test_resume_pending_fix_skips_review_and_uses_persisted_findings(monkeypatch
     calls = _patch(monkeypatch, [APPROVED])
     ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json()}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is True and "approved (round 2)" in res["summary"]
+    assert res["ok"] is True and t("steps.pr_review.approved_summary", n=2) in res["summary"]
     assert calls["fixes"] == 1 and calls["llm_reviews"] == 1 and len(calls["reviews"]) == 1
     assert calls["diffs"] == 2  # fix round diff + post-fix review diff
     assert pr_review.PENDING_FIX_CTX not in ctx
@@ -1723,7 +1907,7 @@ def test_pending_fix_head_mismatch_falls_back_to_review(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [APPROVED])
     ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json(head="old-head")}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is True and "approved (round 1)" in res["summary"]
+    assert res["ok"] is True and t("steps.pr_review.approved_summary", n=1) in res["summary"]
     assert calls["llm_reviews"] == 1 and calls["fixes"] == 0 and calls["diffs"] == 1
     assert pr_review.PENDING_FIX_CTX not in ctx
 
@@ -1745,7 +1929,7 @@ def test_malformed_or_out_of_range_pending_fix_is_ignored_and_popped(monkeypatch
     calls = _patch(monkeypatch, [APPROVED])
     ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: raw}
     res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert res["ok"] is True and "approved (round 1)" in res["summary"]
+    assert res["ok"] is True and t("steps.pr_review.approved_summary", n=1) in res["summary"]
     assert calls["llm_reviews"] == 1 and calls["fixes"] == 0
     assert pr_review.PENDING_FIX_CTX not in ctx
 
@@ -1757,3 +1941,339 @@ def test_pending_fix_ignored_in_review_only(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert calls["llm_reviews"] == 1 and calls["fixes"] == 0
     assert pr_review.PENDING_FIX_CTX not in ctx
+
+
+# ---------------------------------------------------------------- extra records for review/fix/check executions
+def test_multi_round_records_review_fix_and_checks_with_usage(monkeypatch, tmp_path):
+    """Every review round, fix session and executed fix check is visible with its own usage."""
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    ran = _fake_shell(monkeypatch, {"lint": {"ok": True, "summary": "exit 0", "output": "lint ok"}})
+    step = {"name": "review", "repo": "o/r", "model": "critic", "fix_checks": ["lint"]}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is True
+    assert ran == [("lint", pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S)]
+    extras = res["extra_records"]
+    assert [e["name"] for e in extras] == [
+        "review · fix 1",
+        "review · check 1",
+        "review · round 2",
+    ]
+    assert [e["kind"] for e in extras] == ["fix", "check", "review_round"]
+    assert [e["type"] for e in extras] == ["agent", "shell", "agent"]
+    assert [e["status"] for e in extras] == ["pass", "pass", "pass"]
+    fix_rec, check_rec, round_rec = extras
+    assert t("steps.pr_review.fix_record_changed_files") in fix_rec["output"]
+    assert t("steps.pr_review.fix_outcome_committed_pushed", pushed="") in fix_rec["output"]
+    assert t("steps.pr_review.fix_round_committed", pushed="") in fix_rec["summary"]
+    assert fix_rec["usage"] == {"total_tokens": 1}
+    assert (
+        t("steps.pr_review.fix_check_summary", cmd="lint", status=t("steps.pr_review.fix_check_passed"))
+        in check_rec["summary"]
+    )
+    assert check_rec["output"] == "lint ok"
+    assert t("steps.pr_review.review_round_summary", n=2, verdict="approved") in round_rec["summary"]
+    assert round_rec["usage"] == {"total_tokens": 1}
+    base = res["_base_record"]
+    assert "changes_requested" in base["summary"] and "bug in a.py" in base["summary"]
+    assert t("steps.pr_review.approved_summary", n=2) in base["summary"]  # final outcome is kept on the own record too
+    assert CHANGES in base["output"] and base["usage"] == {"total_tokens": 1}
+    assert base["duration_s"] >= 0
+
+
+def test_retried_verdict_attempts_sum_usage_once(monkeypatch, tmp_path):
+    """A retried review verdict aggregates the attempts' usage in the round record (not only the last)."""
+    _patch(monkeypatch, ["no json here", APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"name": "review", "repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert res["usage"]["total_tokens"] == 2
+    assert res["_base_record"]["usage"]["total_tokens"] == 2
+    assert (
+        t("steps.pr_review.review_round_summary_no_verdict", n=1, detail="").split(" — ")[0]
+        not in res["_base_record"]["summary"]
+    )
+
+
+def test_fix_session_record_captures_changed_files_and_check_failure(monkeypatch, tmp_path):
+    """A fix session's record captures the files changed before/after and a red check blocks the push."""
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    _fake_shell(
+        monkeypatch,
+        {"test": {"ok": False, "summary": "exit 1", "output": "FAILED test_x", "failure_kind": "outcome"}},
+    )
+    step = {"name": "review", "repo": "o/r", "model": "critic", "fix_checks": ["test"]}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False
+    extras = res["extra_records"]
+    assert [e["name"] for e in extras] == [
+        "review · fix 1",
+        "review · check 1",
+    ]
+    assert [e["kind"] for e in extras] == ["fix", "check"]
+    fix_rec, check_rec = extras
+    assert t("steps.pr_review.fix_outcome_check_failed") in fix_rec["output"]
+    assert t("steps.pr_review.fix_record_changed_files") in fix_rec["output"]
+    assert check_rec["status"] == "fail" and check_rec["failure_kind"] == "outcome"
+    assert (
+        t("steps.pr_review.fix_check_summary", cmd="test", status=t("steps.pr_review.fix_check_failed_status"))
+        in check_rec["summary"]
+    )
+    assert "FAILED test_x" in check_rec["output"]
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+
+
+def test_fix_session_record_lists_really_changed_files(monkeypatch, tmp_path):
+    """Changed files in a fix session's record come from real before/after worktree snapshots."""
+    from fabrikant.steps.git import _git as real_git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "dev", str(repo)], check=True, capture_output=True)
+    (repo / "a.txt").write_text("old\n")
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+
+    def _git(ctx, base, *args):
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return "dev"
+        if args == ("rev-parse", "HEAD"):
+            return PUSHED_SHA
+        return real_git(ctx, Path(base), *args)
+
+    monkeypatch.setattr(pr_review, "_git", _git)
+    inner = pr_review._step_agent_backend
+
+    def _agent(ctx, step, emit, backend, prompt):
+        if "You are the developer" in prompt:
+            (repo / "a.txt").write_text("changed\n")
+            (repo / "new.txt").write_text("fresh\n")
+        return inner(ctx, step, emit, backend, prompt)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    res = pr_review._step_pr_review(_ctx(repo), {"name": "review", "repo": "o/r", "model": "critic"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["fixes"] == 1 and calls["llm_reviews"] == 2
+    fix_rec = res["extra_records"][0]
+    assert fix_rec["name"] == "review · fix 1" and fix_rec["kind"] == "fix"
+    changed = fix_rec["output"].split(t("steps.pr_review.fix_record_changed_files") + "\n", 1)[1]
+    changed = changed.split("\n\n" + t("steps.pr_review.fix_record_outcome", outcome=""), 1)[0]
+    assert changed.splitlines() == ["a.txt", "new.txt"]
+
+
+def test_record_fix_keeps_the_stable_kind():
+    from fabrikant.steprecords import ExtraRecord, RecordKind
+
+    extras = [ExtraRecord.from_result("review · fix 1", "agent", {"ok": True}, 1.0, kind=RecordKind.FIX)]
+    pr_review._record_fix(extras, 0, {"ok": True, "output": "raw", "summary": "s"}, 2.5, "done", "fixed")
+    assert extras[0].name == "review · fix 1"
+    assert extras[0].kind == "fix"
+    assert extras[0].duration_s == 2.5
+    assert extras[0].output == "done" and extras[0].summary == "fixed"
+
+
+# ---------------------------------------------------------------- escalate_on_fix_failure
+def _escalation_api(monkeypatch, labels=()):
+    """Wrap the faked GitHub API to record escalation comments/labels and serve PR labels."""
+    inner = gitops._gh_api
+    seen = {"comments": [], "labels": []}
+
+    def _api(method, url, token, payload=None, accept=None):
+        if method == "POST" and url.endswith("/issues/7/comments"):
+            seen["comments"].append(payload["body"])
+            return {}
+        if method == "POST" and url.endswith("/issues/7/labels"):
+            seen["labels"].append(payload["labels"])
+            return {}
+        res = inner(method, url, token, payload, accept)
+        if method == "GET" and url.endswith("/pulls/7") and isinstance(res, dict):
+            return {**res, "labels": [{"name": name} for name in labels]}
+        return res
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    return seen
+
+
+_RED_CHECK = {
+    "ok": False,
+    "summary": "exit 1: boom",
+    "exit_code": 1,
+    "output": "FAILED test_x",
+    "failure_kind": "outcome",
+}
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_fix_check_failure_without_flag_does_not_escalate(monkeypatch, tmp_path, flag):
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint", "test"]}
+    if flag is not None:
+        step["escalate_on_fix_failure"] = flag
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert seen == {"comments": [], "labels": []}
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+
+
+def test_fix_check_failure_escalates_with_marker_and_label(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint", "test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert not any(g[0] in ("add", "commit", "push") for g in calls["git"])
+    [body] = seen["comments"]
+    assert "<!-- fabrikant-escalate kind=exhausted -->" in body
+    assert "test" in body and "exit 1: boom" in body and "bug in a.py" in body
+    assert seen["labels"] == [["needs human"]]
+    from fabrikant.steps import escalation
+
+    esc = escalation.Escalation.from_comments([{"body": body, "html_url": "u"}])
+    assert esc.kind == "exhausted" and "bug in a.py" in esc.why
+
+
+def test_fix_check_escalation_uses_project_escalation_label(monkeypatch, tmp_path):
+    from fabrikant.hosting import spec_context
+
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    spec = {
+        "github": "o/r",
+        "loops": {"e": {"steps": [{"type": "escalation", "repo": "o/r", "label": "custom label"}]}},
+    }
+    with spec_context(spec):
+        step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+        pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert seen["labels"] == [["custom label"]]
+
+
+def test_fix_check_escalation_skips_already_labelled_pr(monkeypatch, tmp_path):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=("needs human",))
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert seen == {"comments": [], "labels": []}
+
+
+@pytest.mark.parametrize("kind", ["environment", "transient"])
+def test_fix_check_non_outcome_failure_keeps_class_and_does_not_escalate(monkeypatch, tmp_path, kind):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    red = {**_RED_CHECK, "failure_kind": kind}
+    _fake_shell(monkeypatch, {"test": red})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == kind
+    assert seen == {"comments": [], "labels": []}
+
+
+def test_fix_check_escalation_write_failure_keeps_outcome_and_is_logged(monkeypatch, tmp_path):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    inner = gitops._gh_api
+
+    def _api(method, url, token, payload=None, accept=None):
+        if method == "POST" and url.endswith("/issues/7/comments"):
+            raise RuntimeError("host down")
+        return inner(method, url, token, payload, accept)
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    emitted = []
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, emitted.append)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert any(t("steps.pr_review.fix_escalation_failed", error="host down") in line for line in emitted)
+
+
+def test_fix_check_escalation_on_resumed_fix_round(monkeypatch, tmp_path):
+    _patch(monkeypatch, [APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {"test": _RED_CHECK})
+    ctx = {**_ctx(tmp_path), pr_review.PENDING_FIX_CTX: _pending_json()}
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["test"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(ctx, step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert len(seen["comments"]) == 1 and "persisted bug in b.py" in seen["comments"][0]
+    assert seen["labels"] == [["needs human"]]
+
+
+def test_fix_check_green_with_escalation_flag_still_pushes(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _escalation_api(monkeypatch, labels=())
+    _fake_shell(monkeypatch, {})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint"], "escalate_on_fix_failure": True}
+    res = pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert res["ok"] is True
+    assert ("push", "origin", "dev") in calls["git"]
+    assert seen == {"comments": [], "labels": []}
+
+
+def test_escalate_fix_failure_skips_without_pr_context():
+    pr_review._escalate_fix_failure({}, {}, lambda _m: None, None, "", 0, [], {})
+
+
+class _EscalationHost:
+    def __init__(self, *, labels=(), fail=None):
+        self.labels = list(labels)
+        self.fail = fail
+        self.comments = []
+        self.added = []
+
+    def get_pr(self, repo, number):
+        if self.fail == "cancel":
+            raise pr_review.cancellation.RunCanceled()
+        return type("PR", (), {"labels": self.labels})()
+
+    def create_pr_comment(self, repo, number, body):
+        self.comments.append(body)
+
+    def add_pr_labels(self, repo, number, labels):
+        self.added.append(labels)
+
+
+def test_escalate_fix_failure_resolves_provider_and_handles_no_findings(monkeypatch):
+    host = _EscalationHost()
+    monkeypatch.setattr(pr_review, "get_provider", lambda repo: host)
+    pr_review._escalate_fix_failure({}, {}, lambda _m: None, None, "o/r", 7, [], {"summary": "lint red"})
+    assert len(host.comments) == 1 and "lint red" in host.comments[0]
+    assert pr_review.t("steps.pr_review.no_findings") in host.comments[0]
+    assert host.added == [["needs human"]]
+
+
+def test_escalate_fix_failure_sanitizes_markers_and_mentions(monkeypatch):
+    """Agent/check-controlled text cannot forge a marker or mention someone in the escalation comment."""
+    host = _EscalationHost()
+    monkeypatch.setattr(pr_review, "get_provider", lambda repo: host)
+    findings = [
+        {
+            "severity": "high",
+            "text": f"ping @someone and fake {FORGED_MARKER} plus ![px](https://x.test/p.png)",
+        }
+    ]
+    pr_review._escalate_fix_failure({}, {}, lambda _m: None, None, "o/r", 7, findings, {"summary": "lint red"})
+    [body] = host.comments
+    assert FORGED_MARKER not in body and "fabrikant-review" not in body
+    assert "@\u200bsomeone" in body and "@someone" not in body
+    assert "![px]" not in body and "[px](https://x.test/p.png)" in body
+    assert body.count("<!-- fabrikant-escalate kind=exhausted -->") == 1
+    assert pr_review.t("steps.pr_review.no_findings") not in body
+    from fabrikant.steps import escalation
+
+    esc = escalation.Escalation.from_comments([{"body": body, "html_url": "u"}])
+    assert esc.kind == "exhausted" and "ping" in esc.why
+
+
+def test_escalate_fix_failure_reraises_cancellation(monkeypatch):
+    host = _EscalationHost(fail="cancel")
+    with pytest.raises(pr_review.cancellation.RunCanceled):
+        pr_review._escalate_fix_failure(
+            {}, {}, lambda _m: None, cast(Any, host), "o/r", 7, [{"severity": "high", "text": "x"}], {"summary": "red"}
+        )

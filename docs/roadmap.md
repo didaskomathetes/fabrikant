@@ -108,7 +108,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Sandbox per run (Docker) — the draft's "real jump" | partial | ADR 0054 (in revision); Docker and Kubernetes runtimes shipped, also for `sandboxed: true` shell steps (ADR 0075); isolation policy: issue #139, closed with ADR 0075 stage 1 |
 | `on_webhook` with auth | shipped early | ADR 0027; replay protection shipped (ADR 0058) |
 | `on_slack` trigger (beyond draft) | shipped | ADR 0040 |
-| `on_datadog` trigger (beyond draft) | open | issue #266 (Datadog as an `on_alert` source) |
+| Datadog alerts (beyond draft) | shipped (polling) | `on_alert` with `source: datadog`, ADR 0045; push webhook: issue #266 |
 | Approval service: async with SLA + escalation | partial: decision requests (one inbox, human-only decisions for run gates, pushes, spec and memory changes, escalations) and needs-human escalation shipped; SLA and server-side decision policy open | ADR 0015, ADR 0059, ADR 0078; issues #269, #343 |
 | Auth + roles, audit who started/approved what | shipped | ADR 0030; OIDC: ADR 0046 |
 | Relay tasks — long-running work as a chain of short audited sessions | shipped (beyond draft) | ADR 0037, [relay.md](relay.md) |

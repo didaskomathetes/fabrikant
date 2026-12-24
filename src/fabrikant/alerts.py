@@ -1,4 +1,4 @@
-"""Alert intake for the incident round trip (ADR 0045): Sentry + CloudWatch.
+"""Alert intake for the incident round trip (ADR 0045): Sentry + CloudWatch (push); Datadog is polled (`datadog.py`).
 
 Pure functions without HTTP context, following the `webhook.py` pattern: trigger
 lookup (`on_alert`), HMAC auth, payload normalization to `Alert`, deterministic
@@ -18,7 +18,9 @@ from .webhook import WebhookError
 ALERT_PATH_PREFIX = "/api/alert/"
 TRIGGER_TYPE = "on_alert"
 STEP_TYPE = "alert_route"
-SOURCES = ("sentry", "cloudwatch")
+PUSH_SOURCES = ("sentry", "cloudwatch")  # sent to the alert route; the push validator accepts only these
+SOURCE_DATADOG = "datadog"  # polled by the scheduler (`datadog.py`)
+DATADOG_ONLY_KEYS = ("poll", "token_env", "monitors", "site")  # push sources must reject these
 SENTRY_SIGNATURE_HEADER = "Sentry-Hook-Signature"  # raw HMAC-SHA256 hex, without prefix
 VAR_PREFIX = "alert_"
 # Triage categories (enum in the llm schema). `unknown` is the defined catch-all class.
@@ -27,7 +29,7 @@ CATEGORIES = ("bug", "infra", "noise", CATEGORY_UNKNOWN)
 ROUTE_NONE = "none"  # no hotfix loop → run ends without a hotfix
 CLOUDWATCH_ALARM_STATE = "ALARM"
 FINGERPRINT_LEN = 16
-_MAX_FIELD = 2000
+MAX_FIELD = 2000  # characters per alert variable
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,7 @@ class Alert:
             "url": self.url,
             "fingerprint": self.fingerprint,
         }
-        return {VAR_PREFIX + k: v[:_MAX_FIELD] for k, v in fields.items()}
+        return {VAR_PREFIX + k: v[:MAX_FIELD] for k, v in fields.items()}
 
 
 def _str(val: object) -> str:
@@ -147,8 +149,13 @@ def parse_alert(source: str, body: bytes) -> Alert | None:
 
 
 def find_trigger(spec: dict | None, lname: str) -> dict | None:
-    """The loop's first `on_alert` trigger, otherwise None."""
-    return webhook.find_trigger(spec, lname, TRIGGER_TYPE)
+    """The loop's first `on_alert` trigger with a push source, otherwise None."""
+    return webhook.find_trigger(spec, lname, TRIGGER_TYPE, accept=_is_push)
+
+
+def _is_push(trig: object) -> bool:
+    """Whether a trigger may take alerts from the alert route (polled sources never do)."""
+    return isinstance(trig, dict) and trig.get("source") in PUSH_SOURCES
 
 
 def authenticate(trigger: dict | None, body: bytes, fabrikant_signature: str, sentry_signature: str = "") -> dict:
@@ -256,13 +263,18 @@ def validate_route_step(step: dict, spec: dict, where: str) -> list[str]:
 
 
 def validate_trigger(trig: dict, where: str) -> list[str]:
-    """Spec validation of an `on_alert` trigger."""
+    """Spec validation of an `on_alert` trigger with a push source (Datadog: `datadog.validate_trigger`)."""
     errs = []
-    if trig.get("source") not in SOURCES:
-        errs.append(t("alerts.on_alert_source_must_be", where=where, v2=list(SOURCES), v3=trig.get("source")))
+    if trig.get("source") not in PUSH_SOURCES:
+        errs.append(t("alerts.on_alert_source_must_be", where=where, v2=list(PUSH_SOURCES), v3=trig.get("source")))
     if not isinstance(trig.get("secret_env"), str) or not trig["secret_env"]:
         errs.append(t("alerts.on_alert_needs_secret_env", where=where))
     # Alert senders sign the body only: with the flag, `webhook.authenticate` would reject every alert.
     if trig.get(webhook.REPLAY_FLAG):
         errs.append(t("alerts.on_alert_no_replay_protection", where=where, flag=webhook.REPLAY_FLAG))
+    # Polling fields belong to the Datadog source only, symmetrical to datadog.validate_trigger rejecting push keys.
+    if trig.get("source") in PUSH_SOURCES:
+        unexpected = [key for key in DATADOG_ONLY_KEYS if key in trig]
+        if unexpected:
+            errs.append(t("alerts.on_alert_push_source_takes_no", where=where, keys=", ".join(unexpected)))
     return errs

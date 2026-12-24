@@ -455,3 +455,116 @@ def test_slack_limits_accept_vars_strings(value):
     trig = _trig(max_pages=value, max_alert_chars=value)
     assert slack.max_pages(trig) == int(value) and slack.max_alert_chars(trig) == int(value)
     assert slack.max_pages(_trig()) == slack.config.SLACK_DEFAULT_MAX_PAGES
+
+
+def _bot_alert(ts, title, body="Error count above 10 on service checkout", **kw):
+    """Integration-bot style message: empty `text`, content in one attachment (issue #933)."""
+    attachment = {
+        "title": title,
+        "title_link": "https://monitoring.example.com/monitors/42",
+        "text": body,
+        "fallback": f"{title} - {body}",
+    }
+    return {"ts": ts, "text": "", "subtype": "bot_message", "attachments": [attachment], **kw}
+
+
+def test_attachment_only_message_is_an_alert(state):
+    c = FakeSlack({"C1": [_bot_alert("200.0", "Triggered: [prod] Error Count")]})
+    trig = _trig(pattern="^Triggered:")
+    slack.poll(c, trig, state, "100.0")
+    [a] = slack.poll(c, trig, state, "300.0")
+    assert a.text == (
+        "Triggered: [prod] Error Count\n"
+        "https://monitoring.example.com/monitors/42\n"
+        "Error count above 10 on service checkout"
+    )
+
+
+def test_pattern_does_not_match_recovered_attachment(state):
+    c = FakeSlack({"C1": [_bot_alert("200.0", "Recovered: [prod] Error Count")]})
+    trig = _trig(pattern="^Triggered:")
+    slack.poll(c, trig, state, "100.0")
+    assert slack.poll(c, trig, state, "300.0") == []
+
+
+def test_attachment_text_is_capped_after_match(state):
+    c = FakeSlack({"C1": [_bot_alert("200.0", "Triggered: x", body="FIRING " + "y" * 50)]})
+    trig = _trig(pattern="FIRING", max_alert_chars=12)
+    slack.poll(c, trig, state, "100.0")
+    [a] = slack.poll(c, trig, state, "300.0")
+    assert a.text.startswith("Triggered: x") and "gekürzt" in a.text
+
+
+def test_message_text_plain_text_unchanged():
+    assert slack.message_text({"text": "  ALERT disk full  "}) == "  ALERT disk full  "
+    assert slack.message_text({"text": None}) == ""
+    assert slack.message_text({}) == ""
+
+
+def test_message_text_attachment_parts_and_fallback():
+    msg = {
+        "text": "ALERT summary",
+        "attachments": [
+            {
+                "pretext": "Monitor alert",
+                "title": "Disk",
+                "fields": [{"title": "Host", "value": "web-1"}, {"title": "Only title"}, {"value": "only value"}, "x"],
+            },
+            {"fallback": "fallback only"},
+            {"title": "", "text": "  ", "fallback": "used: parts are blank"},
+            {"title": "T", "fallback": "unused fallback"},
+            "not a dict",
+        ],
+    }
+    assert slack.message_text(msg).split("\n") == [
+        "ALERT summary",
+        "Monitor alert",
+        "Disk",
+        "Host: web-1",
+        "Only title",
+        "only value",
+        "fallback only",
+        "used: parts are blank",
+        "T",
+    ]
+
+
+def test_message_text_reads_blocks():
+    msg = {
+        "text": "Monitor fired",  # bots repeat the text in a block: kept once
+        "blocks": [
+            {"type": "header", "text": {"type": "plain_text", "text": "Triggered: queue depth"}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": "Monitor fired"}},
+            {"type": "section", "fields": [{"type": "mrkdwn", "text": "*Env* prod"}]},
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": "since 5m"}, {"type": "image"}]},
+            {"type": "rich_text", "elements": [{"type": "rich_text_section"}]},
+            {"type": "actions", "elements": [{"type": "button", "text": {"type": "plain_text", "text": "Ack"}}]},
+            {"type": "section", "text": "not an object"},
+        ],
+        "attachments": [{"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "in attachment"}}]}],
+    }
+    assert slack.message_text(msg).split("\n") == [
+        "Monitor fired",
+        "Triggered: queue depth",
+        "*Env* prod",
+        "since 5m",
+        "in attachment",
+    ]
+
+
+def test_blocks_only_message_matches_pattern(state):
+    header = {"type": "header", "text": {"type": "plain_text", "text": "Triggered: queue depth"}}
+    c = FakeSlack({"C1": [{"ts": "200.0", "subtype": "bot_message", "blocks": [header]}]})
+    trig = _trig(pattern="^Triggered:")
+    slack.poll(c, trig, state, "100.0")
+    [a] = slack.poll(c, trig, state, "300.0")
+    assert a.text == "Triggered: queue depth"
+
+
+def test_message_without_any_text_is_ignored(state):
+    empty = {"ts": "200.0", "text": "", "attachments": [{"title": " "}], "blocks": [{"type": "divider"}]}
+    c = FakeSlack({"C1": [empty]})
+    trig = _trig()
+    del trig["pattern"]
+    slack.poll(c, trig, state, "100.0")
+    assert slack.poll(c, trig, state, "300.0") == []

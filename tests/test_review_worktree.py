@@ -162,6 +162,69 @@ def test_plain_directory_runs_the_session_unguarded(tmp_path):
     assert result == APPROVED
 
 
+def test_nested_repository_without_commits_is_skipped_and_reported(ctx):
+    """A pre-existing nested `git init` without commit must not fail the snapshot (#66)."""
+    wt = Path(ctx["workdir"])
+    (wt / "scratch").mkdir()
+    _git(wt / "scratch", "init", "-q")
+    (wt / "scratch" / "x.txt").write_text("x\n")
+    before = _state(wt)
+
+    result, lines = _guarded(ctx, lambda w: (w / "a.txt").write_text("changed\n"))
+
+    assert result == APPROVED
+    assert _state(wt) == before
+    assert sum("scratch" in line for line in lines) == 1
+    assert t("review_worktree.discarded", paths="a.txt") in "\n".join(lines)
+
+
+def test_nested_repository_without_commits_created_by_the_session_is_discarded(ctx):
+    """A nested `git init` the session creates itself is removed, not silently left behind (#66)."""
+    wt = Path(ctx["workdir"])
+    before = _state(wt)
+
+    def action(w: Path) -> None:
+        (w / "scratch").mkdir()
+        _git(w / "scratch", "init", "-q")
+        (w / "scratch" / "x.txt").write_text("x\n")
+        (w / "a.txt").write_text("changed\n")
+
+    result, lines = _guarded(ctx, action)
+
+    assert result == APPROVED
+    assert _state(wt) == before
+    assert not (wt / "scratch").exists()
+    assert t("review_worktree.discarded", paths="scratch, a.txt") in lines
+
+
+def test_foreign_checkout_reports_nested_repository_without_commits(tmp_path):
+    """In a checkout the run does not own, a new nested repo is only reported (left in place)."""
+    wt = tmp_path / "foreign"
+    wt.mkdir()
+    _git(wt, "init", "-q", "-b", "main")
+    for key, value in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
+        _git(wt, "config", key, value)
+    (wt / "a.txt").write_text("one\n")
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", "init")
+
+    def action(w: Path) -> None:
+        (w / "scratch").mkdir()
+        _git(w / "scratch", "init", "-q")
+        (w / "scratch" / "x.txt").write_text("x\n")
+
+    lines: list[str] = []
+    result = discarding_changes(
+        {"workdir": str(wt), "project": "other", "run_id": "r2"},
+        lines.append,
+        _session(action, {"workdir": str(wt)}),
+    )
+
+    assert result == APPROVED
+    assert (wt / "scratch").exists()
+    assert t("review_worktree.left_in_place", paths="scratch") in lines
+
+
 def test_unrecordable_worktree_fails_before_the_session(ctx):
     wt = Path(ctx["workdir"])
     (wt / ".git" / "index").write_bytes(b"not an index")

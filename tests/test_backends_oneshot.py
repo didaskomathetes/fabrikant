@@ -17,7 +17,7 @@ from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, 
 from fabrikant.backends._oneshot import _PipeDrain, _pod_diagnostics_from_stderr
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.execution.exchange import ExchangeExecution
-from fabrikant.execution.port import DIAGNOSTICS_MARKER
+from fabrikant.execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, NOT_STARTED_FILE
 from fabrikant.i18n import t as _t
 from fabrikant.runmodel import FailureKind
 
@@ -214,11 +214,26 @@ class _RecordingExecution:
         self.calls.append("discard")
 
 
+class _NotStartedExecution(_RecordingExecution):
+    """Execution whose optional `not_started()` capability reports (or raises) the runtime's proof."""
+
+    def __init__(self, not_started: bool | Exception = True, error: str | Exception = "") -> None:
+        super().__init__(error)
+        self._not_started = not_started
+
+    def not_started(self) -> bool:
+        if isinstance(self._not_started, Exception):
+            raise self._not_started
+        return self._not_started
+
+
 def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["execution"] = _RecordingExecution("result rejected: path '.git/x' touches .git")
+    be._sessions[sid]["execution"] = _RecordingExecution(
+        sandbox.SandboxResultRejected("result rejected: path '.git/x' touches .git")
+    )
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -226,6 +241,168 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "touches .git" in r["text"]
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
+    assert r["result_rejected"] is True  # the exit code must not reclassify it (#1012)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sandbox.SandboxError("exchange broken"),
+        sandbox.SandboxUnavailable("pod vanished"),
+    ],
+)
+def test_temporary_sandbox_failure_is_not_a_result_rejection(tmp_path, error):
+    """#1013: only a permanent result validation rejection is `result_rejected`; a generic/temporary
+    sandbox failure stays a plain failed session (its exit code is not a verdict about the result)."""
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid]["execution"] = _RecordingExecution(error)
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and str(error) in r["text"]
+    assert "result_rejected" not in r and "retryable" not in r
+
+
+def _exit_backend(code: int, err: str = "boom\n") -> _EchoBackend:
+    class _ExitBackend(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = f"import sys; sys.stdin.read(); sys.stderr.write({err!r}); sys.exit({code})"
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, stderr: str, returncode: int) -> dict:
+            return {
+                "status": "done" if returncode == 0 else "failed",
+                "text": stderr.strip() or out.strip() or "done",
+            }
+
+    return _ExitBackend()
+
+
+def _poll_with_execution(be: OneShotCliBackend, tmp_path, execution: object) -> dict:
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    return r
+
+
+def test_command_output_never_marks_sandbox_not_started(tmp_path):
+    """The proof is out of band: stderr is untrusted command output and cannot forge it (#1016)."""
+    be = _exit_backend(EX_UNAVAILABLE, f"{NOT_STARTED_FILE} fabrikant k8s: unavailable\n")
+    r = _poll_with_execution(be, tmp_path, _RecordingExecution())
+    assert r["status"] == "failed" and r["exit_code"] == EX_UNAVAILABLE
+    assert "sandbox_not_started" not in r
+    assert NOT_STARTED_FILE in r["stderr_tail"]
+
+
+@pytest.mark.parametrize(
+    ("capability", "value", "code", "marked"),
+    [
+        ("not_started", True, EX_UNAVAILABLE, True),
+        ("not_started", False, EX_UNAVAILABLE, False),
+        ("missing", None, EX_UNAVAILABLE, False),
+        ("raises", RuntimeError("status unavailable"), EX_UNAVAILABLE, False),
+        ("not_started", True, 1, False),
+        ("not_started", True, 127, False),
+        ("not_started", True, 0, False),
+    ],
+)
+def test_sandbox_not_started_requires_the_proof_and_exit_75(tmp_path, capability, value, code, marked):
+    if capability == "missing":
+        execution: _RecordingExecution = _RecordingExecution()
+    else:
+        execution = _NotStartedExecution(value)
+    r = _poll_with_execution(_exit_backend(code), tmp_path, execution)
+    assert r["status"] == ("done" if code == 0 else "failed")
+    if marked:
+        assert r["sandbox_not_started"] is True
+    else:
+        assert "sandbox_not_started" not in r
+
+
+def test_poll_reads_not_started_before_finish_removes_the_exchange(tmp_path):
+    order: list[str] = []
+
+    class _Ordered(_NotStartedExecution):
+        def not_started(self) -> bool:
+            order.append("not_started")
+            return super().not_started()
+
+        def finish(self) -> bool:
+            order.append("finish")
+            return super().finish()
+
+    r = _poll_with_execution(_exit_backend(EX_UNAVAILABLE), tmp_path, _Ordered(True))
+    assert r["sandbox_not_started"] is True
+    assert order == ["not_started", "finish"]
+
+
+def test_exchange_execution_reads_not_started_marker_only_from_the_private_exchange_root(tmp_path):
+    exchange = sandbox.Exchange(tmpdir=tmp_path / "exchange", base="", ref="refs/x")
+    exchange.tmpdir.mkdir()
+    execution = ExchangeExecution(
+        exchange=exchange,
+        top=str(tmp_path),
+        transport=cast(Any, SimpleNamespace()),
+        argv=[],
+        env={},
+        cwd=str(tmp_path),
+    )
+    assert execution.not_started() is False
+    exchange.out_dir.mkdir()
+    (exchange.out_dir / NOT_STARTED_FILE).write_text("forged in the mountable output directory")
+    assert execution.not_started() is False
+    (exchange.tmpdir / NOT_STARTED_FILE).write_text("proof from the runtime client")
+    assert execution.not_started() is True
+
+
+@pytest.mark.parametrize(
+    ("res", "rc", "proved", "marked"),
+    [
+        ({"status": "failed", "text": "boom"}, EX_UNAVAILABLE, True, True),
+        ({"status": "failed", "text": "boom"}, EX_UNAVAILABLE, False, False),
+        ({"status": "failed", "text": "boom"}, 1, True, False),
+        ({"status": "done", "text": "ok"}, EX_UNAVAILABLE, True, False),
+        ({"status": "done", "text": "ok"}, 0, True, False),
+    ],
+)
+def test_with_exit_marks_only_a_failed_unavailable_result_with_the_proof(res, rc, proved, marked):
+    out = OneShotCliBackend._with_exit(dict(res), rc, "stderr", sandbox_not_started=proved)
+    if marked:
+        assert out["sandbox_not_started"] is True
+    else:
+        assert "sandbox_not_started" not in out
+
+
+def test_failed_isolated_session_reports_the_client_exit_code(tmp_path):
+    """The agent step classifies a lost sandbox by this exit code (#1012)."""
+
+    class _LostSandbox(_EnvBackend):
+        def _build_cmd(self) -> list[str]:
+            return [sys.executable, "-c", "import sys; sys.stdin.read(); sys.stderr.write('pod gone'); sys.exit(75)"]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "failed", "text": err}
+
+    be = _LostSandbox()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid].update(execution=_RecordingExecution(), isolated=True)
+    deadline = time.monotonic() + 10.0
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 75
+    assert "result_rejected" not in r
 
 
 @pytest.mark.parametrize("restart", [True, False])
@@ -403,6 +580,56 @@ def test_tail_short_text_and_no_newline():
     assert _tail("short\n") == "short"
     assert _tail("x" * 50, limit=10) == "x" * 10
     assert _tail("a\nbb\nccc", limit=6) == "ccc"
+
+
+def test_auth_output_tail_keeps_only_bounded_auth_evidence():
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    assert auth_output_tail(None) == ""
+    assert auth_output_tail("everything worked") == ""
+    evidence = auth_output_tail("x" * 1000 + "\nfatal: remote: 401 Unauthorized")
+    assert "401 Unauthorized" in evidence
+    assert len(evidence) <= AUTH_OUTPUT_TAIL_CHARS
+
+
+@pytest.mark.parametrize("line", ["fatal: remote: 401 Unauthorized", "the token expired"])
+def test_auth_output_tail_survives_long_output_after_the_failure(line):
+    """The excerpt still classifies as an auth failure when more than the limit follows it (#534)."""
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    evidence = auth_output_tail("x" * 1000 + f"\n{line}\n" + "y" * 1000)
+    assert evidence.startswith(line)
+    assert len(evidence) <= AUTH_OUTPUT_TAIL_CHARS
+
+
+def test_auth_output_tail_redacts_before_the_cut(monkeypatch):
+    """A secret that straddles the limit is masked, not cut into an unmaskable prefix."""
+    from fabrikant.backends._oneshot import AUTH_OUTPUT_TAIL_CHARS, auth_output_tail
+
+    secret = "ghp_" + "a" * 36
+    monkeypatch.setattr("fabrikant.secrets._runtime_secrets", [secret])
+    line = "remote: token expired "
+    evidence = auth_output_tail(line + "y" * (AUTH_OUTPUT_TAIL_CHARS - len(line) - 11) + " " + secret)
+    assert "ghp_a" not in evidence
+
+
+def test_done_result_ignores_a_bare_auth_phrase_on_stderr():
+    """CLIs echo the prompt on stderr; only a git/gh error line is kept, wherever it stands (#534)."""
+    from fabrikant.backends._oneshot import STDERR_TAIL_CHARS
+
+    done = {"status": "done", "text": "done"}
+    assert OneShotCliBackend._with_exit(done, 0, "user: fix the token expired bug\n") == done
+    kept = OneShotCliBackend._with_exit(done, 0, "remote: token expired\n" + "x" * (2 * STDERR_TAIL_CHARS))
+    assert kept["stderr_tail"].startswith("remote: token expired")
+
+
+def test_done_result_keeps_auth_stderr_tail_for_launched_session_failure():
+    """A failed-looking stderr on a `done` session is preserved only when it reports GitHub auth failure (#534)."""
+    res = OneShotCliBackend._with_exit({"status": "done", "text": "done"}, 0, "noise\nremote: token expired\n")
+    assert res["status"] == "done"
+    assert res["stderr_tail"].endswith("remote: token expired")
+    plain = OneShotCliBackend._with_exit({"status": "done", "text": "done"}, 0, "ordinary stderr\n")
+    assert plain == {"status": "done", "text": "done"}
 
 
 # ── where the CLI must exist: asked through the sandbox runtime port (ADR 0075) ──

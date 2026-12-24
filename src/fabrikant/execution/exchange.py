@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from .. import sandbox
-from .port import ExecutionRequest
+from .port import NOT_STARTED_FILE, ExecutionRequest
 
 # `sh -c` in the isolated execution: change into the command's subdirectory of the clone, then run it.
 _IN_SUBDIR = f'cd "$1" || exit {sandbox.EX_EXCHANGE}; shift; exec "$@"'
@@ -66,6 +66,17 @@ class ExchangeExecution:
     def discard(self) -> None:
         self.transport.stop(self.exchange.session_id)
         sandbox.discard_exchange(self.exchange, self.top)
+
+    def not_started(self) -> bool:
+        """Whether the runtime client proved the command never started (#1016).
+
+        Reads the marker file in the exchange's private root (outside the output directory mounted into
+        Docker's sandbox), so sandbox output cannot forge it. Call before :meth:`finish`, which removes
+        the exchange; a missing or unreadable marker counts as started/uncertain. Never raises."""
+        try:
+            return (self.exchange.tmpdir / NOT_STARTED_FILE).is_file()
+        except OSError:
+            return False
 
     def diagnostics(self) -> str:
         """Best-effort diagnostics of the running execution (ADR 0081), captured before discard.

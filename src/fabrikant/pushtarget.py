@@ -159,7 +159,9 @@ TRIGGER_VARS: dict[str, frozenset[str] | None] = {
     "cron": frozenset(),
     "on_file": frozenset(),
     "on_issue": frozenset({"issue_number", "issue_title", "issue_body", "issue_commit_type"}),
-    "on_pr": frozenset({"pr_number", "pr_title", "pr_url", "pr_head_ref", "pr_head_sha", "pr_updated_at", "pr_body"}),
+    "on_pr": frozenset(
+        {"pr_number", "pr_title", "pr_url", "pr_author", "pr_head_ref", "pr_head_sha", "pr_updated_at", "pr_body"}
+    ),
     "on_slack": frozenset({"alert_text", "alert_channel", "alert_ts"}),
     "on_webhook": None,
     "on_alert": None,

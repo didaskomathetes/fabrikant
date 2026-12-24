@@ -33,6 +33,7 @@ from ..approval import ApprovalRequest
 from ..i18n import t
 from ..runmodel import TIER_APPROVAL_STEP, ApprovalReason, DecisionStatus
 from ..secrets import secret_shapes
+from . import gate_checks
 from . import store as _store
 from .kinds import EffectClass, Kind, get_kind, register_kind
 from .model import Actor, DecisionRequest, RequestInvalid
@@ -63,6 +64,8 @@ URL_MAX_CHARS = 500
 WHY_MAX_CHARS = config.MAX_STEP_OUTPUT + 1_000
 PERMISSIONS_MAX = 50
 VALUES_MAX = 20
+HEAD_CHECKS_MAX = 100
+CHECK_STATES = ("green", "red", "pending", "not_started", "neutral")
 #: Scan depth when looking up the earlier decisions of a loop and trigger key (newest first).
 LOOKUP_PAGES = 5
 
@@ -80,7 +83,7 @@ _TEXT_FIELDS = {
     "pr_title": SHORT_MAX_CHARS,
     "head_sha": SHORT_MAX_CHARS,
 }
-FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier"})
+FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier", "head_checks"})
 REQUIRED = ("run_id", "loop", "step")
 
 
@@ -192,6 +195,54 @@ def _short_texts(raw: object, key: str, limit: int) -> list[str]:
     return list(raw)
 
 
+def checks_snapshot(checks: Any, head_sha: str) -> dict[str, Any]:
+    """The stored check snapshot of a merge gate: the required checks of ``head_sha`` with their latest state.
+
+    Bounded to what :func:`_head_checks` accepts (at most ``HEAD_CHECKS_MAX`` checks, names truncated to
+    ``SHORT_MAX_CHARS``), so a host answer cannot make gate creation fail."""
+    items = list(checks.check_states().items())[:HEAD_CHECKS_MAX]
+    items_out: list[dict[str, str]] = []
+    for name, state in items:
+        name = str(name)[:SHORT_MAX_CHARS]
+        if name:
+            items_out.append({"name": name, "state": state})
+    return {"head_sha": str(head_sha or ""), "checks": items_out}
+
+
+def _head_checks(raw: object) -> dict[str, Any] | None:
+    """Validate and normalize a stored ``head_checks`` snapshot (or ``None`` when absent)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or set(raw) - {"head_sha", "checks", "unavailable"}:
+        raise _invalid("head_checks")
+    head = raw.get("head_sha", "")
+    if not isinstance(head, str) or len(head) > SHORT_MAX_CHARS:
+        raise _invalid("head_checks")
+    unavailable = raw.get("unavailable", False)
+    if not isinstance(unavailable, bool):
+        raise _invalid("head_checks")
+    if unavailable:
+        if raw.get("checks") not in (None, []):
+            raise _invalid("head_checks")
+        out: dict[str, Any] = {"head_sha": head, "unavailable": True}
+        return {k: v for k, v in out.items() if v != ""}
+    if not head:
+        raise _invalid("head_checks")
+    checks_raw = raw.get("checks")
+    if not isinstance(checks_raw, list) or len(checks_raw) > HEAD_CHECKS_MAX:
+        raise _invalid("head_checks")
+    checks: list[dict[str, str]] = []
+    for item in checks_raw:
+        if not isinstance(item, Mapping) or set(item) != {"name", "state"}:
+            raise _invalid("head_checks")
+        name, state = item.get("name"), item.get("state")
+        if not isinstance(name, str) or not name or len(name) > SHORT_MAX_CHARS or state not in CHECK_STATES:
+            raise _invalid("head_checks")
+        checks.append({"name": name, "state": state})
+    out = {"head_sha": head, "checks": checks}
+    return out
+
+
 def _mapping(raw: object, key: str) -> dict[str, Any]:
     """``when`` (``{var: value | [values]}``) or ``values`` (``{var: value}``): short texts only."""
     if raw is None:
@@ -254,8 +305,11 @@ class StepRun(Kind):
         for key in ("when", "values"):
             if mapping := _mapping(subject.get(key), key):
                 stored[key] = mapping
+        if snapshot := _head_checks(subject.get("head_checks")):
+            stored["head_checks"] = snapshot
         # Decision 3: a secret-shaped value is refused, not masked (masking would hide part of what is approved).
         text = "\n".join(str(v) for k, v in stored.items() if k in _TEXT_FIELDS) + "\n" + "\n".join(permissions)
+        text += "\n" + "\n".join(c["name"] for c in (stored.get("head_checks") or {}).get("checks") or [])
         if found := secret_shapes(text):
             raise RequestInvalid(t("step_run.secret", what=", ".join(found)))
         return stored
@@ -349,6 +403,54 @@ def item_stale_reason(req: DecisionRequest) -> str:
     if pull_request and pinned and head and pr_reconciles_per_head(spec, loop) and head != pinned.group(1):
         return t("step_run.stale_head_moved", item=where, old=pinned.group(1)[:12], new=head[:12])
     return ""
+
+
+def live_check_change(req: DecisionRequest) -> dict[str, Any] | None:
+    """Display-only change marker for a pending merge gate: re-read the PR's current head and check state and
+    compare them with the stored snapshot (#924). ``None`` when the snapshot is absent or unavailable, the gate is
+    not a merge gate, the PR/repository cannot be resolved, the host does not support checks, or the read fails —
+    an unknown current state is never treated as a change. Nothing is stored."""
+    if req.kind != KIND or not req.is_open:
+        return None
+    try:
+        snapshot = _head_checks(req.subject.get("head_checks"))
+        if not snapshot or snapshot.get("unavailable") or not req.project:
+            return None
+        from .. import hosting
+        from ..specs import load_project
+
+        spec = load_project(req.project)
+        if not isinstance(spec, dict) or spec.get("_error"):
+            return None
+        loop = str(req.subject.get("loop") or "")
+        if not gate_checks.gate_leads_to_merge(
+            spec, loop, str(req.subject.get("step") or ""), req.subject.get("step_index")
+        ):
+            return None
+        repo = gate_checks.gate_repo(spec, loop)
+        if not repo:
+            from ..retry_triggers import parse_trigger_key
+
+            key = parse_trigger_key(str(req.subject.get("trigger_key") or ""))
+            if key is not None and key[0] == "pr":
+                repo = key[1]
+        number = gate_checks.gate_pr_number(req.subject, repo)
+        if not repo or not number.isdigit():
+            return None
+        provider = hosting.get_provider(repo, spec=spec)
+        read = getattr(provider, "required_checks", None)
+        if read is None:
+            return None
+        checks = read(repo, int(number))
+        if checks is None:
+            return None
+        head = str(getattr(checks, "head_sha", "") or "").strip()
+        if not head:
+            return None
+        return gate_checks.check_change(snapshot, checks_snapshot(checks, head))
+    except Exception as e:  # noqa: BLE001 — a failed/unsupported read shows no marker; the request stays as it is
+        log.info("step_run %s: current checks could not be read: %s", req.id, e)
+        return None
 
 
 def _closed_since(item: Any, requested_at: str) -> bool:

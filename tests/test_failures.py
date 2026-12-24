@@ -18,6 +18,7 @@ from fabrikant.failures import (
     GitError,
     SetupError,
     StepFailure,
+    classify_agent_error,
     classify_agent_output,
     classify_exception,
     classify_exit_code,
@@ -26,9 +27,13 @@ from fabrikant.failures import (
     describe_exit,
     failed,
     from_result,
+    github_auth_blocked,
+    github_auth_excerpt,
     is_auth_rejection,
     is_context_exhausted,
+    is_github_auth_failure,
     is_signal_exit,
+    is_strong_github_auth_failure,
     parse_kind,
     parse_retry_after,
     run_failure,
@@ -126,6 +131,7 @@ def test_describe_exit(code, text):
         (408, K.TRANSIENT),
         (401, K.ENVIRONMENT),
         (403, K.ENVIRONMENT),
+        (402, K.ENVIRONMENT),  # payment required / quota exhausted
         (404, K.UNKNOWN),
         (422, K.UNKNOWN),  # Real: PR step "HTTP Error 422: Unprocessable Entity"
     ],
@@ -168,6 +174,7 @@ def test_github_rate_limited_403_is_transient_with_reset():
     [
         (http_error(503), K.TRANSIENT),
         (http_error(401), K.ENVIRONMENT),
+        (http_error(402), K.ENVIRONMENT),
         (HostingRefused(401), K.ENVIRONMENT),
         (HostingRefused(403), K.ENVIRONMENT),
         (urllib.error.URLError("Name or service not known"), K.TRANSIENT),
@@ -228,6 +235,11 @@ def test_typed_errors_keep_their_base_types():
             K.ENVIRONMENT,
         ),
         ("fatal: unable to access '…': The requested URL returned error: 403", K.ENVIRONMENT),
+        ("remote: 401 Bad credentials", K.ENVIRONMENT),
+        ("remote: token expired", K.ENVIRONMENT),
+        ("remote: token was revoked", K.ENVIRONMENT),
+        ("the token is invalid", K.ENVIRONMENT),
+        ("remote: 401 Unauthorized", K.ENVIRONMENT),
         # TLS/proxy configuration: permanent, needs a human
         ("fatal: unable to access '…': SSL certificate problem: self-signed certificate", K.ENVIRONMENT),
         ("fatal: unable to access '…': Could not resolve proxy: proxy.local", K.ENVIRONMENT),
@@ -262,11 +274,11 @@ def test_git_output(stderr, kind):
         ("API Error: 529 overloaded_error", K.TRANSIENT),
         ("Error: 429 Too Many Requests", K.TRANSIENT),
         ("API Error: 500 Internal error", K.TRANSIENT),
-        ('API Error: 401 {"type":"error"}', K.ENVIRONMENT),
+        ('API Error: 401 {"type":"error"}', K.AUTH),
         # Real: claude_code with a revoked or invalid login
-        ("Failed to authenticate: OAuth token revoked. Please log in again...", K.ENVIRONMENT),
-        ("Failed to authenticate. API Error: 401 Invalid bearer token", K.ENVIRONMENT),
-        ("OAuth token has expired. Please run /login", K.ENVIRONMENT),
+        ("Failed to authenticate: OAuth token revoked. Please log in again...", K.AUTH),
+        ("Failed to authenticate. API Error: 401 Invalid bearer token", K.AUTH),
+        ("OAuth token has expired. Please run /login", K.AUTH),
         ("Added a test for the OAuth token refresh", K.UNKNOWN),
         # Numbers without HTTP context (e.g. in claude_code agent output) are not a status code
         ("Fixed 401 lint findings in 502 files", K.UNKNOWN),
@@ -280,6 +292,16 @@ def test_git_output(stderr, kind):
         ("429 RESOURCE_EXHAUSTED: Quota exceeded for metric requests per day", K.TRANSIENT),
         ("Quota exceeded. Upgrade your plan.", K.ENVIRONMENT),
         ("Error: 401 Unauthorized", K.ENVIRONMENT),
+        # GitHub credentials expired during a long sandbox run (#534)
+        (
+            "Blocked — push and replies not posted: the sandbox GitHub token expired during the run "
+            "(401 Bad credentials, exp passed; no refresh material in the sandbox).",
+            K.ENVIRONMENT,
+        ),
+        ("HTTP 401: Bad credentials", K.ENVIRONMENT),
+        ("remote: Invalid username or token", K.ENVIRONMENT),
+        ("remote: token expired", K.ENVIRONMENT),
+        ("fatal: Authentication failed for 'https://github.com/x/y'", K.ENVIRONMENT),
         # Technical terms in agent output are not an error pattern
         ("Refactored billing.py and the unauthorized-access handler", K.UNKNOWN),
         ("Your credit balance is too low to access the Anthropic API", K.ENVIRONMENT),
@@ -300,11 +322,153 @@ def test_agent_output(text, kind):
     assert classify_agent_output(text).kind is kind
 
 
+@pytest.mark.parametrize(
+    ("error_type", "error_code", "kind"),
+    [
+        ("quota", "", K.ENVIRONMENT),
+        ("authentication", "", K.AUTH),
+        ("authorization", "", K.ENVIRONMENT),
+        ("policy", "", K.ENVIRONMENT),
+        ("context_limit", "", K.OUTCOME),
+        ("rate_limit", "", K.TRANSIENT),
+        ("rate_limit", "user_weekly_rate_limited", K.ENVIRONMENT),
+        ("rate_limit", "user_monthly_rate_limited", K.ENVIRONMENT),
+        ("rate_limit", "user_yearly_rate_limited", K.ENVIRONMENT),
+    ],
+)
+def test_structured_agent_error_types(error_type, error_code, kind):
+    failure = classify_agent_error(error_type, error_code)
+    assert failure.kind is kind
+    assert failure.retry_after is None  # structured fields carry no reset time
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (429, K.TRANSIENT),
+        (500, K.TRANSIENT),
+        (503, K.TRANSIENT),
+        (401, K.AUTH),
+        (403, K.ENVIRONMENT),
+        (402, K.ENVIRONMENT),
+    ],
+)
+def test_structured_agent_error_status_fallback(status, kind):
+    assert classify_agent_error("query", "", status).kind is kind
+    assert classify_agent_error(None, None, str(status)).kind is kind
+
+
+def test_structured_agent_error_falls_through_to_text():
+    # `query` and unrecognised types are not usable signals; an unknown status falls through too.
+    assert classify_agent_error("query", "", 404, "You have exceeded your monthly quota").kind is K.ENVIRONMENT
+    assert classify_agent_error("nonsense", "", None, "429 Too Many Requests").kind is K.TRANSIENT
+    assert classify_agent_error(None, None, True, "context window exceeded").kind is K.OUTCOME
+    assert classify_agent_error(None, None, "nope", "unknown error").kind is K.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("You have exceeded your monthly quota", K.ENVIRONMENT),
+        ("You have exceeded your weekly quota", K.ENVIRONMENT),
+        ("You have exceeded the yearly quota", K.ENVIRONMENT),
+        ("You have exceeded your monthly quota. Limit will reset in 10 minutes.", K.TRANSIENT),
+        ("You have exceeded your monthly quota; prompt is too long", K.OUTCOME),
+    ],
+)
+def test_quota_wording_and_precedence(text, kind):
+    assert classify_agent_output(text).kind is kind
+
+
 def test_claude_usage_limit_carries_reset_time():
     reset = int((NOW + timedelta(hours=2)).timestamp())
     f = classify_agent_output(f"Claude AI usage limit reached|{reset}")
     assert f.kind is K.TRANSIENT
     assert f.retry_after == NOW + timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("Blocked: 401 Bad credentials", True),
+        ("the sandbox GitHub token expired during the run", True),
+        ("not logged into any GitHub hosts", True),
+        ("Fixed the expired token refresh test", False),
+        ("", False),
+    ],
+)
+def test_is_github_auth_failure(text, hit):
+    assert is_github_auth_failure(text) is hit
+
+
+@pytest.mark.parametrize(
+    ("text", "blocked"),
+    [
+        (
+            "Blocked — push and replies not posted: the sandbox GitHub token expired during the run (401)",
+            True,
+        ),
+        ("Push failed: 401 Unauthorized", True),
+        ("Could not push the commit: bad credentials", True),
+        ("Fixed the 401 Unauthorized handler", False),
+        ("handled the case where the token expired", False),
+        ("Added a test for an invalid token response", False),
+        ("I was unable to reproduce the token expired bug, but added a regression test", False),
+        ("Fixed the blocked queue; the test covers bad credentials", False),
+        ("The token expired test is fixed. The docs were not updated.", False),
+        ("- Fixed the token expired test\n- Docs not updated", False),
+        ("Unable to push: the token expired", True),
+        ("The replies were not posted because the\nsandbox token expired.", True),
+        ("", False),
+    ],
+)
+def test_github_auth_blocked_requires_a_failed_action_in_the_same_sentence(text, blocked):
+    result = github_auth_blocked(text)
+    assert (result is not None) is blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+        "gh: Bad credentials (HTTP 401)",
+        "pushing\nfatal: unable to access 'https://github.com/x/y/': The requested URL returned error: 401",
+        "fatal: Authentication failed for 'https://github.com/x/y/'",
+        "GraphQL: Resource not accessible by integration (addComment)",
+        '{"message": "Bad credentials", "status": "401"}',
+        "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+        "To get started with GitHub CLI, please run:  gh auth login",
+    ],
+)
+def test_is_strong_github_auth_failure_knows_the_client_errors(text):
+    assert is_strong_github_auth_failure(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '    r"bad credentials|invalid username or token"',
+        "tests/test_x.py:12:        remote: token expired",
+        '+        ("remote: token expired", K.ENVIRONMENT),',
+        "401 Unauthorized",
+        "remote: Counting objects: 100% (401/401), done.",
+    ],
+)
+def test_is_strong_github_auth_failure_ignores_quoted_phrases(text):
+    assert not is_strong_github_auth_failure(text)
+
+
+def test_github_auth_excerpt_prefers_the_error_line_over_a_bare_phrase():
+    text = "the token expired case\n" + "x" * 200 + "\nremote: Bad credentials\n" + "y" * 200
+    assert github_auth_excerpt(text, 100).startswith("remote: Bad credentials")
+    assert github_auth_excerpt("all good", 100) == ""
+
+
+def test_is_strong_github_auth_failure_distinguishes_error_form_from_prose():
+    assert is_strong_github_auth_failure("fatal: remote: 401 Unauthorized")
+    assert is_strong_github_auth_failure("remote: token expired")
+    assert not is_strong_github_auth_failure("Fixed the 401 Unauthorized handler")
+    assert not is_strong_github_auth_failure("")
 
 
 # ---------------------------------------------------------------- Reading

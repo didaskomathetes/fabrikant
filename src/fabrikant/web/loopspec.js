@@ -131,8 +131,9 @@ function formatRunMeta(meta) {
     if (!m) continue;
     const label = `#${m.number || ""} ${m.title || ""}`.trim() || m.url;
     const val = m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(label)}</a>` : esc(label);
+    const author = kind === "pr" && m.author ? ` · ${esc(m.author)}` : "";
     const files = kind === "pr" && m.url ? ` · <a href="${esc(m.url)}/files" target="_blank" rel="noopener">${esc(t("approval.prFiles"))}</a>` : "";
-    rows.push(`<div class="appr-row"><span class="appr-k">${esc(t(`approval.${kind}`))}</span><span class="appr-v">${val}${files}</span></div>`);
+    rows.push(`<div class="appr-row"><span class="appr-k">${esc(t(`approval.${kind}`))}</span><span class="appr-v">${val}${author}${files}</span></div>`);
   }
   return rows.length ? `<div class="runmetabox">${rows.join("")}</div>` : "";
 }

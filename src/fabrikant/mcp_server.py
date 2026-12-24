@@ -558,7 +558,7 @@ def start_run(
     loops = _known_project(project).get("loops", {})
     if loop not in loops:
         raise ToolError(f"unknown loop: {loop!r} (available: {', '.join(sorted(loops)) or 'none'})")
-    run_id = f"{config.now_id()}-{loop}"
+    run_id = config.new_run_id(loop)
     try:
         queued = start_priority_run(
             project,

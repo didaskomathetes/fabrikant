@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import urllib.parse
 import urllib.request
-from http.client import HTTPResponse
+from http.client import HTTPMessage, HTTPResponse
+from typing import IO
 
 from .failures import ConfigError
 from .i18n import t
@@ -22,6 +23,29 @@ def urlopen(req: urllib.request.Request | str, timeout: float) -> HTTPResponse:
     Raises:
         ConfigError: other scheme (``file:``, ``ftp:``, no scheme) — configuration error, not a network flake.
     """
+    _check_scheme(req)
+    # Attribute lookup at runtime (not `from urllib.request import urlopen`): tests patch urllib.request.urlopen.
+    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310 # scheme checked above
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Turns every redirect into an ``HTTPError`` instead of following it."""
+
+    def redirect_request(
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> None:
+        """Follow nothing."""
+
+
+def urlopen_no_redirect(req: urllib.request.Request, timeout: float) -> HTTPResponse:
+    """Like :func:`urlopen`, but a redirect is an ``HTTPError``: urllib would send the ``Authorization`` header on to
+    the redirect target, another host included."""
+    _check_scheme(req)
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
+
+def _check_scheme(req: urllib.request.Request | str) -> None:
+    """Raise ``ConfigError`` unless the URL is http(s)."""
     url = req.full_url if isinstance(req, urllib.request.Request) else req
     scheme = urllib.parse.urlsplit(url).scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
@@ -32,5 +56,3 @@ def urlopen(req: urllib.request.Request | str, timeout: float) -> HTTPResponse:
                 url=url,
             )
         )
-    # Attribute lookup at runtime (not `from urllib.request import urlopen`): tests patch urllib.request.urlopen.
-    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310 # scheme checked above

@@ -163,6 +163,7 @@ def test_on_pr_vars_include_title_and_body(monkeypatch):
         "title": "My PR",
         "body": "PR body text",
         "html_url": "https://github.com/o/r/pull/7",
+        "user": {"login": "alice"},
         "head": _head("feature/y", sha="abc123"),
         "base": _BASE,
     }
@@ -175,6 +176,7 @@ def test_on_pr_vars_include_title_and_body(monkeypatch):
         "pr_number": 7,
         "pr_title": "My PR",
         "pr_url": "https://github.com/o/r/pull/7",
+        "pr_author": "alice",
         "pr_head_ref": "feature/y",
         "pr_head_sha": "abc123",
         "pr_updated_at": "t1",
@@ -182,12 +184,13 @@ def test_on_pr_vars_include_title_and_body(monkeypatch):
     }
 
 
-def test_on_pr_body_defaults_to_empty(monkeypatch):
-    """PR without body → pr_body = empty string (no None in the ctx)."""
+def test_on_pr_body_and_author_default_to_empty(monkeypatch):
+    """PR without body or author → pr_body/pr_author = empty string (no None and no invented login)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     trig["reconcile"] = True
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert fired[0][1]["initial_vars"]["pr_body"] == ""
+    assert fired[0][1]["initial_vars"]["pr_author"] == ""
 
 
 def test_on_pr_updated_pr_fires(monkeypatch):
@@ -788,6 +791,7 @@ def _mr(iid, **extra):
         "target_branch": "main",
         "sha": "abc123",
         "updated_at": "t1",
+        "author": {"username": "gl-author"},
         "source_project_id": 1,
         "target_project_id": 1,
         **extra,
@@ -814,6 +818,7 @@ def test_on_pr_with_gitlab_merge_requests(monkeypatch):
         "pr_number": 1,
         "pr_title": "MR title",
         "pr_url": "https://gitlab.example/o/r/-/merge_requests/1",
+        "pr_author": "gl-author",
         "pr_head_ref": "feature/x",
         "pr_head_sha": "abc123",
         "pr_updated_at": "t1",
@@ -881,4 +886,6 @@ def test_retry_reloads_gitlab_merge_request(monkeypatch, state, accept_closed, e
 
     assert api_error is False
     assert (values is not None) is expected
+    if values is not None:
+        assert values["pr_author"] == "gl-author"
     assert paths == ["/projects/o%2Fr/merge_requests/7"]

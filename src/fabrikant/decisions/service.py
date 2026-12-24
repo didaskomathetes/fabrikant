@@ -33,7 +33,7 @@ from ..failures import classify_exception
 from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact, secret_shapes
-from . import staleness
+from . import staleness, step_run
 from . import store as _store
 from .kinds import CreationDeferred, EffectClass, Kind, SubjectStale, get_kind
 from .model import (
@@ -153,6 +153,8 @@ def detail(request_id: str, *, wake: Waker | None = None, settle: bool = True) -
     out["summary"] = kind.summary(req)
     out["status_label"] = kind.status_label(req.status)
     out["review"] = kind.review(req)
+    if settle and req.is_open and req.kind == step_run.KIND and (change := step_run.live_check_change(req)):
+        out["review"]["head_checks_change"] = change
     out["response_refused"] = kind.response_refused(req) if req.is_open else ""
     # Decided, but its run still waits on it: the wake was dropped (loop disabled, worker not started) — "Resume".
     out["run_waits"] = bool(req.status is S.APPLIED and req.blocks and _run_waits_on(req))
