@@ -162,6 +162,22 @@ def test_plain_directory_runs_the_session_unguarded(tmp_path):
     assert result == APPROVED
 
 
+def test_nested_repository_without_commits_is_skipped_and_reported(ctx):
+    """A pre-existing nested `git init` without commit must not fail the snapshot (#66)."""
+    wt = Path(ctx["workdir"])
+    (wt / "scratch").mkdir()
+    _git(wt / "scratch", "init", "-q")
+    (wt / "scratch" / "x.txt").write_text("x\n")
+    before = _state(wt)
+
+    result, lines = _guarded(ctx, lambda w: (w / "a.txt").write_text("changed\n"))
+
+    assert result == APPROVED
+    assert _state(wt) == before
+    assert any("scratch" in line for line in lines)
+    assert t("review_worktree.discarded", paths="a.txt") in "\n".join(lines)
+
+
 def test_unrecordable_worktree_fails_before_the_session(ctx):
     wt = Path(ctx["workdir"])
     (wt / ".git" / "index").write_bytes(b"not an index")

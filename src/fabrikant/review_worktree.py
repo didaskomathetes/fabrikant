@@ -19,10 +19,11 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import gitstage
 from .failures import failed
 from .gitenv import hardened_git_env
 from .gitops import run_worktree_path
@@ -40,9 +41,9 @@ class _GitFailed(Exception):
     """A git command on the worktree failed."""
 
 
-def _git(top: Path, *args: str, index: Path | None = None) -> str:
+def _git(top: Path, *args: str, index: Path | None = None, extra_env: Mapping[str, str] | None = None) -> str:
     """Output of a git command in ``top``; ``index`` replaces the worktree's index file."""
-    env = hardened_git_env({**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
+    env = hardened_git_env({**os.environ, "GIT_LITERAL_PATHSPECS": "1", **(extra_env or {})})
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
     p = subprocess.run(
@@ -60,14 +61,18 @@ def _git(top: Path, *args: str, index: Path | None = None) -> str:
     return p.stdout
 
 
-def _tree(top: Path, index: Path) -> str:
+def _tree(top: Path, index: Path, warn: Callable[[str], None] | None = None) -> str:
     """Tree of all files in the worktree (tracked and untracked, without ignored ones), built in a
     copy of the index so that the real one stays untouched."""
     with tempfile.TemporaryDirectory(prefix="fabrikant-review-") as tmp:
         scratch = Path(tmp) / "index"
         if index.exists():
             shutil.copy2(index, scratch)  # copy2: git needs the mtime to detect changes reliably
-        _git(top, "add", "-A", index=scratch)
+        plan = gitstage.add_all_plan(top)
+        if warn is not None:
+            for path in plan.skipped:
+                warn(t("gitstage.nested_repo_skipped", path=path))
+        _git(top, *plan.args, index=scratch, extra_env=plan.env)
         return _git(top, "write-tree", index=scratch).strip()
 
 
@@ -83,7 +88,7 @@ class _Snapshot:
     tree: str
 
     @classmethod
-    def take(cls, top: Path) -> _Snapshot:
+    def take(cls, top: Path, warn: Callable[[str], None] | None = None) -> _Snapshot:
         index_path = top / _git(top, "rev-parse", "--git-path", "index").strip()
         return cls(
             top=top,
@@ -91,12 +96,12 @@ class _Snapshot:
             branch=_branch(top),
             index_path=index_path,
             index=index_path.read_bytes(),
-            tree=_tree(top, index_path),
+            tree=_tree(top, index_path, warn),
         )
 
-    def changes(self) -> list[tuple[str, str]]:
+    def changes(self, warn: Callable[[str], None] | None = None) -> list[tuple[str, str]]:
         """``(status, path)`` of every file that differs from the snapshot (``A``, ``M``, ``D``, ``T``)."""
-        now = _tree(self.top, self.index_path)
+        now = _tree(self.top, self.index_path, warn)
         out = _git(self.top, "diff-tree", "-r", "-z", "--no-renames", "--name-status", self.tree, now)
         tokens = out.split("\0")
         return list(zip(tokens[0::2], tokens[1::2], strict=False))
@@ -104,7 +109,7 @@ class _Snapshot:
     def head_moved(self) -> bool:
         return _git(self.top, "rev-parse", "HEAD").strip() != self.head or _branch(self.top) != self.branch
 
-    def restore(self) -> list[str]:
+    def restore(self, warn: Callable[[str], None] | None = None) -> list[str]:
         """Put files, index and HEAD back. Returns the paths that had to be restored."""
         if self.head_moved():
             if self.branch:
@@ -115,7 +120,7 @@ class _Snapshot:
         restored: dict[str, None] = {}  # ordered set
         for _ in range(_RESTORE_PASSES):
             self.index_path.write_bytes(self.index)
-            changes = self.changes()
+            changes = self.changes(warn)
             if not changes:
                 return list(restored)
             # Added files first: one may sit where a deleted file or directory has to return.
@@ -171,7 +176,7 @@ def discarding_changes(ctx: dict, emit, session: Callable[[], dict]) -> dict:
     if top is None:
         return session()
     try:
-        before = _Snapshot.take(top)
+        before = _Snapshot.take(top, emit)
     except (_GitFailed, OSError, subprocess.TimeoutExpired) as e:
         return failed(t("review_worktree.cannot_record", error=e), FailureKind.ENVIRONMENT)
     own = _is_run_worktree(ctx, top)
@@ -183,9 +188,9 @@ def discarding_changes(ctx: dict, emit, session: Callable[[], dict]) -> dict:
             if own:
                 if before.head_moved():
                     emit(t("review_worktree.head_restored"))
-                if paths := before.restore():
+                if paths := before.restore(emit):
                     emit(t("review_worktree.discarded", paths=_listed(paths)))
-            elif paths := [path for _, path in before.changes()]:
+            elif paths := [path for _, path in before.changes(emit)]:
                 emit(t("review_worktree.left_in_place", paths=_listed(paths)))
         except (_GitFailed, OSError, subprocess.TimeoutExpired) as e:
             error = e
