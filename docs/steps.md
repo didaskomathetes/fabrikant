@@ -517,7 +517,7 @@ root); a glob that can never match a repository path fails validation.
   starts stay unbound). Start variables are as trusted as whoever starts runs: a manual, API or MCP start passes
   `initial_vars` and so picks the branch within the template ([security](security.md)).
 - **Protected branches** are never pushed: `protected_branches` (project key, names or globs) ∪ the repository's
-  default branch (asked from the code host, GitHub) ∪ `main`/`master` ∪ branches GitHub rulesets restrict
+  default branch (asked from the code host) ∪ `main`/`master` ∪ branches GitHub rulesets restrict
   (`pull_request` or `update` rules). The step-level `protected` key is deprecated and has no effect.
 - **The net patch decides:** the paths of the run's own change count, not those of the single commits. The own
   change is the diff to the head from the push base merged with every published commit the pending commits merge in

@@ -14,6 +14,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
+  per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
+  Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)
+  in every language; rounds stored earlier under German names keep their names and are not counted (#682).
 - `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`
   escalation marker comment and adds the project's escalation label, so the escalation step opens a `human_input`
   request; nothing is committed or pushed (#940).
@@ -25,6 +29,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
   existing installs are migrated once via `docs/sonarqube.md` (#530).
