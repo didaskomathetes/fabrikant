@@ -41,6 +41,13 @@ def stored_run(run_id: str, project: str | None = None) -> dict:
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
 
+def escalation_warnings(spec: dict) -> list[str]:
+    """``identity_warnings`` caused by ``escalate_on_fix_failure`` without a matching escalation loop."""
+    from fabrikant import specs
+
+    return [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+
+
 def load_script(filename: str, name: str, directory: Path = SCRIPTS_DIR) -> ModuleType:
     """Load the script from ``directory`` (default: ``scripts/``) as module ``name``.
 

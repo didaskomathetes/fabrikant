@@ -741,7 +741,7 @@ MESSAGES: dict[str, str] = {
     "specs.comment_only_only_for_pr_review": "{where}: comment_only gilt nur für pr_review-Steps und muss true/false sein",
     "specs.fix_checks_sandboxed_only_for_pr_review": "{where}: fix_checks_sandboxed gilt nur für pr_review-Steps und muss true/false sein",
     "specs.escalate_on_fix_failure_only_for_pr_review": "{where}: escalate_on_fix_failure gilt nur für pr_review-Steps und muss true/false sein",
-    "specs.escalate_on_fix_failure_needs_escalation": "{where}: escalate_on_fix_failure ist an, aber kein Loop des Projekts nutzt einen escalation-Step; der exhausted-Marker hätte keinen escalation-Lauf, der ihn in eine Anfrage verwandelt",
+    "specs.escalate_on_fix_failure_needs_escalation": "{where}: escalate_on_fix_failure ist an, aber für einen Pull Request mit den Labels {labels} startet kein escalation-Loop, der den Kommentar in eine Anfrage verwandelt. Sein on_pr-Trigger für {repo} muss '{escalation}' verlangen und darf sonst nur diese Labels verlangen, keines davon und keine offenen Pull Requests ausschließen; sein escalation-Step muss für {repo} gelten und das Label '{escalation}' nutzen",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed gilt nur für shell-Steps und muss true/false sein",
     "specs.github_identity_only_for_step_types": "{where}: github_identity gilt nur für {v2}-Steps",
     "specs.agent_workdir_must_be_a": "{where}: agent workdir muss String sein",

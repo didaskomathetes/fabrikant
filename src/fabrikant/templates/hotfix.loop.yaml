@@ -24,6 +24,7 @@ params:
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir may be a subpath
   review_rounds: 1  # fix rounds after the reviewer requests changes
+  escalate_on_fix_failure: false  # opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs
   fix_timeout: 900  # timeout per fix round, in seconds
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger
@@ -98,6 +99,7 @@ loop:
       # Fix rounds commit after lint/test of `ship` — same checks before every fix push.
       fix_checks: ["{autofix_cmd}", "{lint_cmd}", "{test_cmd}"]
       fix_checks_sandboxed: true  # runs repo code the fix agent changed (ADR 0054)
+      escalate_on_fix_failure: "{escalate_on_fix_failure}"  # ADR 0059: red fix check → `exhausted` marker + label
     - name: gate
       type: human_gate
       repo: "{repo}"
