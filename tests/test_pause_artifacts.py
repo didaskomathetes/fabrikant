@@ -1037,3 +1037,92 @@ def test_saved_head_syncs_a_stale_tracking_ref_before_yielding_to_the_remote(tmp
     repo, published, recommit = _published_change_repo(tmp_path)
     _git_out(repo, "update-ref", "refs/remotes/origin/work", _git_out(repo, "rev-parse", "main"))
     assert pauseartifacts._saved_head(repo, "work", recommit) == published
+
+
+def test_restore_helper_reconciles_pushed_workspace_when_no_bundle_is_restored(tmp_path, monkeypatch):
+    """With an approved push and no restored bundle, the existing worktree is reconciled to the pushed commit;
+    a tree mismatch stops the resume while another failure is only logged (#339)."""
+    from fabrikant import engine_checkpoint
+
+    monkeypatch.setattr(runartifacts, "configured_store", lambda: DirectoryStore(tmp_path / "artifacts"))
+    monkeypatch.setattr(engine_checkpoint, "_pushed_workspace_target", lambda run: ("work", "pushed", "head"))
+    calls: list[tuple[tuple, dict]] = []
+
+    def reconcile(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("git unavailable")
+
+    monkeypatch.setattr(pauseartifacts, "reconcile_pushed_workspace", reconcile)
+    messages: list[str] = []
+    rn = SimpleNamespace(
+        project="proj",
+        run_id="run-1",
+        base=tmp_path,
+        record={},
+        worktree=False,
+        spec={},
+        emit=messages.append,
+        agent_sessions=[],
+    )
+
+    assert engine._restore_pause_artifacts(rn) is False  # type: ignore[arg-type]
+    assert calls == [(("proj", "run-1", tmp_path, "work", "pushed"), {"run_head": "head"})]
+    assert t("engine.pause_artifacts_restore_failed", error="git unavailable") in messages
+    assert t("engine.pause_artifacts_restored", run_id="run-1") in messages
+
+    calls.clear()
+    messages.clear()
+    monkeypatch.setattr(
+        pauseartifacts,
+        "reconcile_pushed_workspace",
+        lambda *a, **k: (_ for _ in ()).throw(pauseartifacts.WorkspaceReconcileError("stale tree")),
+    )
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError, match="stale tree"):
+        engine._restore_pause_artifacts(rn)  # type: ignore[arg-type]
+
+
+def test_verify_pushed_tree_requires_and_reads_both_commits(tmp_path):
+    """A missing run commit or an unreadable commit stops reconciliation with a named error."""
+    pushed = "a" * 40
+    with pytest.raises(
+        pauseartifacts.WorkspaceReconcileError,
+        match=re.escape(t("pauseartifacts.workspace_commit_unknown", pushed=pushed)),
+    ):
+        pauseartifacts._verify_pushed_tree(tmp_path, pushed, "")
+    with pytest.raises(pauseartifacts.WorkspaceReconcileError) as caught:
+        pauseartifacts._verify_pushed_tree(tmp_path, pushed, "b" * 40)
+    assert str(caught.value).startswith(t("pauseartifacts.workspace_commit_unreadable", error=""))
+    assert isinstance(caught.value.__cause__, pauseartifacts.GitError)
+
+
+def test_ensure_pushed_commit_without_a_branch_fetches_origin(tmp_path):
+    """Without a branch refspec, the missing pushed commit is fetched from all origin branches."""
+    _repo, published, _recommit = _published_change_repo(tmp_path)
+    dest = tmp_path / "dest"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], check=True)
+    _git_out(dest, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git_out(dest, "fetch", "-q", "origin", "main")
+    missing = subprocess.run(["git", "-C", str(dest), "cat-file", "-e", f"{published}^{{commit}}"], capture_output=True)
+    assert missing.returncode != 0
+
+    pauseartifacts._ensure_pushed_commit(dest, published, "")
+
+    assert _git_out(dest, "cat-file", "-e", f"{published}^{{commit}}") == ""
+
+
+def test_reconcile_pushed_workspace_uses_run_head_when_head_is_unreadable(tmp_path, monkeypatch):
+    """When HEAD cannot be resolved, reconciliation verifies the pushed tree against the recorded run head."""
+    _repo, published, _recommit = _published_change_repo(tmp_path)
+    dest = _clone(tmp_path / "dest", tmp_path / "origin.git")
+    real_git = pauseartifacts.git
+
+    def fake_git(root, *args, **kwargs):
+        if args[:3] == ("rev-parse", "--verify", "HEAD^{commit}"):
+            raise pauseartifacts.GitError("unborn", "")
+        return real_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(pauseartifacts, "git", fake_git)
+
+    pauseartifacts.reconcile_pushed_workspace("proj", "run-1", dest, "work", published, run_head=published)
+
+    assert _git_out(dest, "rev-parse", "HEAD") == published
