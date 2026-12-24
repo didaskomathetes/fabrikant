@@ -825,6 +825,37 @@ def test_pr_labels_filtered_deduped(monkeypatch, tmp_path):
     assert _labels_posted(calls) == ["fabrikant", "ui"]
 
 
+@pytest.mark.parametrize(("raw", "expected"), [("bug,p1", ["bug", "p1"]), ("bug", ["bug"]), (42, ["42"])])
+def test_pr_labels_accept_string_and_scalar(monkeypatch, tmp_path, raw, expected):
+    """Issue #1071: a string label field is split at commas, not into characters; scalars count as one label."""
+    calls = _label_calls(monkeypatch)
+    pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": raw})
+    assert _labels_posted(calls) == expected
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("bug,p1", ["bug", "p1"]), (42, ["42"])])
+def test_pr_labels_string_and_scalar_on_reused_pr(monkeypatch, tmp_path, raw, expected):
+    calls = _label_calls(monkeypatch, existing={"number": 42, "html_url": "https://gh/pr/42"})
+    pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": raw})
+    assert _labels_posted(calls) == expected
+
+
+def test_normalize_labels_rejects_bare_string():
+    """Issue #1071: normalize_labels refuses a string so it cannot silently split into characters."""
+    with pytest.raises(TypeError, match="parse_labels"):
+        pr.normalize_labels("bug")
+
+
+def test_parse_labels_reads_all_field_forms():
+    assert pr.parse_labels(None) == []
+    assert pr.parse_labels("bug, p1") == ["bug", " p1"]
+    assert pr.parse_labels(["a", 1]) == ["a", 1]
+    assert pr.parse_labels(("a", 1)) == ["a", 1]
+    assert pr.parse_labels(42) == [42]
+    assert pr.parse_labels({"a": 1}) == [{"a": 1}]
+    assert pr.parse_labels(b"ab") == [b"ab"]
+
+
 def test_pr_labels_all_empty_skips_call(monkeypatch, tmp_path):
     """Only empty labels → no labels call."""
     calls = _label_calls(monkeypatch)

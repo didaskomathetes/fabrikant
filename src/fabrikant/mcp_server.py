@@ -75,6 +75,9 @@ try:
 except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
     SERVER_VERSION = "0.0.0+unknown"
 MCP_ACTOR = "mcp"
+# Fixed English tool errors (model inputs never depend on FABRIKANT_LANG).
+NO_CALLER = "{tool}: no authenticated caller for this request"
+ROLE_REFUSED = "{tool} needs the role {role} (or the server allows only reading tools: FABRIKANT_MCP_READONLY)"
 SPEC_CHANGE_KIND = "spec_change"  # audit actor for actions taken through the MCP endpoint
 READ_ONLY_ENV = "FABRIKANT_MCP_READONLY"  # truthy → mutating tools are hidden and refused
 # Former opt-in for approve_run/reject_run, removed with ADR 0078 "Stage 2: step_run": agents never decide. Still
@@ -597,7 +600,7 @@ def _acting(gate: Gate, tool: str) -> str:
     if caller is None:
         return MCP_ACTOR
     if not caller.may_use(gate):
-        raise ToolError(t("mcp.role_refused", tool=tool, role=gate.min_role))
+        raise ToolError(ROLE_REFUSED.format(tool=tool, role=gate.min_role))
     return caller.actor
 
 
@@ -801,7 +804,7 @@ def _needs_caller(tool: ToolDef) -> ToolDef:
     @functools.wraps(tool.fn)
     def guarded(*args: Any, **kwargs: Any) -> Any:
         if current_caller() is None:
-            raise ToolError(t("mcp.no_caller", tool=tool.name))
+            raise ToolError(NO_CALLER.format(tool=tool.name))
         return tool.fn(*args, **kwargs)
 
     return replace(tool, fn=guarded)

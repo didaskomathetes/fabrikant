@@ -39,13 +39,13 @@ Step def:
     head: <optional, default: current branch>
     title: <optional, {vars}-substituted>
     body: <optional, {vars}-substituted>
-    labels: <optional, list; e.g. [fabrikant] — review loops often filter by label>
+    labels: <optional, list or comma-separated string; e.g. [fabrikant] or "bug,p1" — review loops often filter by label>
 """
 
 from __future__ import annotations
 
 import urllib.error
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +89,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     validate_branch_name(head_branch)
     # Duplicate check before create: open PR with the same head branch →
     # reuse (re-runs/resumes do not create a second PR).
-    labels = normalize_labels(step.get("labels") or [])
+    labels = normalize_labels(parse_labels(step.get("labels")))
     existing = _find_open_pr(provider, repo_cfg, head_branch)
     if existing is not None:
         _export_pr(ctx, existing, with_head=False)  # list entries may carry a stale head; get_pr below is authoritative
@@ -243,13 +243,30 @@ def _label(provider: Provider, repo: str, number: int, labels: list[str]) -> Non
         provider.add_pr_labels(repo, number, labels)
 
 
+def parse_labels(value: object) -> list[Any]:
+    """Read a label config field as raw items: YAML list as-is, comma-separated string split, other scalar one label.
+
+    ``None`` yields no labels. Use :func:`normalize_labels` to turn the items into API label strings.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return value.split(",")
+    if isinstance(value, Iterable) and not isinstance(value, (Mapping, bytes)):
+        return list(value)
+    return [value]
+
+
 def normalize_labels(labels: Iterable[Any]) -> list[str]:
-    """labels config → API list: as strings, empties filtered, deduplicated.
+    """labels config items → API list: as strings, empties filtered, deduplicated.
 
     Order is preserved; non-string values (e.g. numbers, None,
     dicts from YAML) are coerced via `str()`. Empty list → no
-    labels call.
+    labels call. A bare string is rejected — read label fields with
+    :func:`parse_labels` so a comma string is not split into characters.
     """
+    if isinstance(labels, (str, bytes)):
+        raise TypeError("normalize_labels expects an iterable of labels, not a string; use parse_labels")
     seen: set[str] = set()
     out: list[str] = []
     for x in labels:
