@@ -161,7 +161,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
 | `commit_add` | `[":/"]` | repo root — workdir can be a subpath |
 | `review_rounds` | `2` | fix rounds after the reviewer requests changes |
-| `escalate_on_fix_failure` | `true` | a red check after a fix round asks a human: escalation comment and label on the PR; needs an `escalation` loop for these PRs, set false without one |
+| `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
 | `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
 | `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
 | `test_timeout` | `1800` | timeout of the test step and of each fix check of the PR review, in seconds |
@@ -240,7 +240,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
 | `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
 | `review_rounds` | `1` | fix rounds after the reviewer requests changes |
-| `escalate_on_fix_failure` | `true` | a red check after a fix round asks a human: escalation comment and label on the PR; needs an `escalation` loop for these PRs, set false without one |
+| `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |
@@ -262,8 +262,9 @@ Generated from the `params:` block of each bundled template; the comment next to
 
 <!-- [[[end]]] -->
 
-**Failed fix rounds (`develop`, `hotfix`):** when a check is red after a fix round of the review step, the run fails and
-the step also asks a human: it posts an escalation comment on the pull request and adds the project's escalation label
+**Failed fix rounds (`develop`, `hotfix`):** with the opt-in `escalate_on_fix_failure: true` (default `false`), when a
+check is red after a fix round of the review step, the run fails and the step also asks a human: it posts an escalation
+comment on the pull request and adds the project's escalation label
 ([escalations](runs.md#escalations-human_input-requests)). An `escalation` loop turns that into a request. Its
 `item_label` must match the `pr_label` of the loop that opened the pull request, and its default `fabrikant` does not:
 
@@ -278,9 +279,10 @@ loops:
 
 The answer removes the label, but no bundled loop continues a `develop` or `hotfix` pull request after it: do that by hand.
 
-Without an `escalation` loop, set `escalate_on_fix_failure: false` under `with:`; otherwise validation warns that nothing
-picks the escalation up. The label is the one the project's `escalation` loop uses (its `human_label`), or `needs human`
-without such a loop; the `human_label` of `develop` does not change it. Use the same `human_label` in all loops.
+Validation warns (naming the missing label) when `escalate_on_fix_failure` is on and no `escalation` loop for the
+same repository waits for the PR's `pr_label` and the escalation label. `escalation_label()` takes the label of the
+first escalation step for the repository in spec order, so several escalation loops must share the same
+`human_label`; the `human_label` of `develop` does not change it.
 
 **Workflow files (`develop`):** the builder identity deliberately has no GitHub `workflows` permission
 ([configuration](configuration.md#github-identity-and-commits)). A change under `.github/workflows/` therefore fails
@@ -328,7 +330,6 @@ loops:
       builder_model: llama/my-model
       reviewer_model: llama/other-model
       base: release/1.0                          # required — release branch
-      escalate_on_fix_failure: false             # true (default) needs an escalation loop
 ```
 
 The work branch starts at `origin/<base>`, so the pull request carries only the fix, whatever branch the project
@@ -355,8 +356,9 @@ loops:
 ```
 
 Deliberately minimal: one loop, no refine, no review loop, no auto-merge. Grow
-from here (`develop` + `review-pr` + `escalation` is the full dogfooding shape,
-see `projects/fabrikant.fabrikant.yaml`).
+from here (`develop` + `review-pr` + two `escalation` loops, one for `fabrikant`
+PRs and one for `fabrikant-develop` PRs, is the full dogfooding shape; see
+`projects/fabrikant.fabrikant.yaml`).
 
 ## Adding a template
 

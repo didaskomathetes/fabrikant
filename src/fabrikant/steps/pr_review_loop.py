@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 
 from ..hosting import Provider, PullRequest
-from ..steprecords import ExtraRecord
+from ..steprecords import ExtraRecord, RecordKind, review_round_record_name
 
 
 def _pr() -> ModuleType:
@@ -330,10 +330,11 @@ def _record_review(
     step_name = str(step.get("name") or step.get("type") or "pr_review")
     _pr()._extras(ctx).append(
         ExtraRecord.from_result(
-            _pr().t("steps.pr_review.round_record_name", step_name=step_name, n=round_i + 1),
+            review_round_record_name(step_name, round_i + 1),
             "agent",
             {**res, "summary": summary},
             duration,
+            kind=RecordKind.REVIEW_ROUND,
         )
     )
 
@@ -532,7 +533,7 @@ def _settle_round(
         ctx,
         step,
         emit,
-        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+        extra_name=_pr()._next_extra_name(ctx, step_name, RecordKind.FIX),
         provider=dev_provider,
         repo=str(step.get("repo") or ""),
         pr_number=pr_number,

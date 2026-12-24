@@ -96,6 +96,10 @@ class SettingsError(ValueError):
     """Missing or invalid ``FABRIKANT_K8S_*`` setting."""
 
 
+class ProxyTemporarilyUnresolved(SettingsError):
+    """The egress proxy's host could not be resolved right now (``EAI_AGAIN``); a later attempt may succeed."""
+
+
 def check_profile(profile: str) -> str:
     """``profile`` if it is one of :data:`PROFILES`; fails closed instead of falling back to the steps profile.
 
@@ -265,6 +269,7 @@ class K8sSettings:
         cluster resolves a Service name; outside the cluster configure the Service's address.
 
         Raises:
+            ProxyTemporarilyUnresolved: the name service failed temporarily.
             SettingsError: the host name does not resolve."""
         proxy_url, chat_proxy_url = _with_ip(self.proxy_url), _with_ip(self.chat_proxy_url)
         if (proxy_url, chat_proxy_url) == (self.proxy_url, self.chat_proxy_url):
@@ -292,7 +297,9 @@ def _with_ip(url: str) -> str:
     try:
         ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
     except OSError as e:
-        raise SettingsError(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+        temporary = isinstance(e, socket.gaierror) and e.errno == socket.EAI_AGAIN
+        error_type = ProxyTemporarilyUnresolved if temporary else SettingsError
+        raise error_type(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
     literal = f"[{ip}]" if ":" in str(ip) else str(ip)
     return f"http://{literal}:{port}"
 

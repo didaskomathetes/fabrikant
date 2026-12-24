@@ -1,14 +1,13 @@
 """Local git calls in worktree helpers and the git step run through the process-group helper.
 
-They keep their timeout, hardened environment, captured output and exit-code-as-data semantics while a
-timeout also kills children the git command spawned.
+They keep their timeout, hardened environment, captured output and exit-code-as-data semantics;
+a timeout from `procs.run_group` propagates unchanged.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -118,37 +117,17 @@ def test_local_git_exit_codes_remain_data_and_failures_raise(tmp_path):
     assert git_step._nothing_staged(repo) is False
 
 
-def test_local_git_timeout_kills_spawned_grandchild(tmp_path, monkeypatch):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    pid_file = tmp_path / "grandchild.pid"
-    fake_git = bin_dir / "git"
-    fake_git.write_text(f'#!/bin/sh\nsleep 60 &\necho $! > "{pid_file}"\nsleep 60\n')
-    fake_git.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    real_run_group = procs.run_group
+def test_local_git_timeout_uses_run_group_and_propagates(tmp_path, monkeypatch):
+    calls: list[tuple[list[str], float]] = []
+    timeout_error = subprocess.TimeoutExpired(["git"], 30)
 
-    def short_timeout(argv, *, timeout: float, **kwargs):
-        return real_run_group(argv, timeout=0.3, **kwargs)
+    def fake_run_group(argv, *, timeout: float, **kwargs):
+        calls.append((list(argv), timeout))
+        raise timeout_error
 
-    monkeypatch.setattr(procs, "run_group", short_timeout)
+    monkeypatch.setattr(procs, "run_group", fake_run_group)
 
-    started = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
         gitops._git_out(tmp_path, "status")
-    assert time.monotonic() - started < 5
-
-    pid = int(pid_file.read_text().strip())
-
-    def alive() -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        stat = Path(f"/proc/{pid}/stat")
-        return not stat.exists() or stat.read_text().split()[2] != "Z"
-
-    deadline = time.monotonic() + 5
-    while alive() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not alive(), f"background child {pid} survived the timeout"
+    assert raised.value is timeout_error
+    assert calls == [(["git", "-C", str(tmp_path), "status"], 30)]

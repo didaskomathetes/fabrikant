@@ -143,9 +143,11 @@ the state; the `needs human` label and a comment on the item are its notificatio
   fresh manual question ("label set by hand"), not the old one. Only such a request (fabrikant marks it in its `context`; a creator
   cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
   host, and its `repo` must be one of the project's repositories (`github`, trigger or escalation step `repo`). The
-  label is the one the project's escalation step configures. The run that asks does not wait: it is a script inside a step, may work
+  label is the one the project's first escalation step for the repository in spec order configures (several escalation
+  loops must share the same `human_label`). The run that asks does not wait: it is a script inside a step, may work
   on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts). A
-  `pr_review` step with `escalate_on_fix_failure: true` (default off; on in the `develop` and `hotfix` templates) asks on the host side when a fix round's
+  `pr_review` step with `escalate_on_fix_failure: true` (default off; also the opt-in parameter of the `develop` and
+  `hotfix` templates, default `false`) asks on the host side when a fix round's
   `fix_checks` fail with a red `outcome` check (nothing committed or pushed): it posts one `fabrikant-escalate
   kind=exhausted` marker comment naming the check, its summary and the round's findings, and sets the project's
   escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment or
@@ -365,8 +367,9 @@ restart during an attempt consumes it (`interrupted`). As long as the chain is `
 
 **One-off inventory reconciliation** (`fabrikant retry-backfill`, idempotent): creates a chain for triggers whose
 *entire* runs failed (inventory from before `retry` was introduced) — if the class of the last run is in `on` of
-the loop's policy → `pending` (starts on the next scheduler tick after the backoff; a `retry_after` of the last
-run counts, capped at `max_wait`), every other class → `exhausted` (lands in the "Shelved" list for review). The
+the loop's policy → `pending` (due after the backoff and `max_wait`-capped
+`retry_after` of the last run, and staggered per loop: the n-th pending chain is
+due at least n × 60 s after the backfill starts), every other class → `exhausted` (lands in the "Shelved" list for review). The
 old runs don't count against the budget — the first attempt is attempt 1 with the full budget. Whether the
 trigger still exists (issue closed, PR merged) is not checked by the reconciliation: the attempt queries GitHub on
 the first tick and then files the chain as `dismissed`. Existing chains and groups with non-failed runs stay

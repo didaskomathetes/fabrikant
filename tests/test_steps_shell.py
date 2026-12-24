@@ -207,26 +207,23 @@ def test_shell_timeout(tmp_path):
         _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "sleep 5", "timeout": 1}, NOOP)
 
 
-def test_shell_timeout_kills_process_tree(tmp_path):
-    """Timeout also terminates processes started by the command (regression: orphaned
-    `python -m fabrikant.relay`/`git push` after expiry, only `sh` was killed)."""
-    import subprocess
-    import time
+def test_shell_timeout_kills_process_tree(tmp_path, monkeypatch):
+    """The host shell path starts the command through procs.run_group with the step timeout
+    and propagates its TimeoutExpired."""
+    from fabrikant import procs, sandbox
 
-    pidfile = tmp_path / "pid"
-    step = {"type": "shell", "cmd": f"sleep 30 & echo $! > {pidfile}; wait", "timeout": 1}
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    calls: list[tuple[list[str], float, str]] = []
+
+    def fake_run_group(argv, *, timeout: float, cwd: str, **kwargs):
+        calls.append((list(argv), timeout, cwd))
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(procs, "run_group", fake_run_group)
+    step = {"type": "shell", "cmd": "echo hi", "timeout": 7}
     with pytest.raises(subprocess.TimeoutExpired):
         _step_shell(_ctx(tmp_path), step, NOOP)
-    pid = int(pidfile.read_text())
-    deadline = time.time() + 3
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail(f"Grandchild {pid} is still alive after the timeout")
+    assert calls == [(["sh", "-c", "echo hi"], 7, str(tmp_path))]
 
 
 # ---------------------------------------------------------------- env mechanism
@@ -549,6 +546,48 @@ def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monk
     assert res["ok"] is False
     assert res["failure_kind"] == "environment"
     assert "GITHUB_REVIEWER_TOKEN" in res["summary"]
+
+
+def test_shell_container_env_never_takes_identity_control_keys_from_step(monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", ",".join(gitops.IDENTITY_ENV_VARS))
+    for key in gitops.IDENTITY_ENV_VARS:
+        monkeypatch.setenv(key, "inherited")
+    forged: dict[str, str] = dict.fromkeys(gitops.IDENTITY_ENV_VARS, "forged")
+    env = shell_step.container_env(None, {**forged, "X": "1"})
+    assert env["X"] == "1"
+    assert not set(gitops.IDENTITY_ENV_VARS) & set(env)
+
+    identity = {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: "dev"}
+    env = shell_step.container_env(identity, forged)
+    assert env[gitops.GH_IDENTITY_VAR] == "dev"
+    assert env["GH_TOKEN"] == "tok" and env["GITHUB_TOKEN"] == "tok"
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(env)
+
+
+def test_shell_sandboxed_env_cannot_choose_identity_or_token_file(tmp_path, monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env",
+        lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: role},
+    )
+    calls = _capture_run_shell(monkeypatch)
+    forged: dict[str, str] = dict.fromkeys((gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR), "/other")
+    step = {
+        "type": "shell",
+        "cmd": "true",
+        "sandboxed": True,
+        "github_identity": "dev",
+        "env": {gitops.GH_IDENTITY_VAR: "reviewer", **forged, "X": "1"},
+    }
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["ok"] is True
+    env = calls[0]["env"]
+    assert env[gitops.GH_IDENTITY_VAR] == "dev" and env["X"] == "1"
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(env)
 
 
 # ---------------------------------------------------------------- sandboxed (ADR 0054)

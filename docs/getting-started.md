@@ -49,7 +49,6 @@ loops:
       test_cmd: "make test"
       builder_model: <builder model>
       reviewer_model: <a different model>
-      escalate_on_fix_failure: false  # true needs an escalation loop
     insert:
       - after: gate
         steps:

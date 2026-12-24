@@ -21,10 +21,12 @@ then `fabrikant validate`.
 
 Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs sandboxed before `lint` and before every review fix push: put formatter fixes and generators there.
 
-When a check is red after a review fix round, `develop` and `hotfix` also ask a human: an escalation comment and the
-project's escalation label on the pull request. This needs an `escalation` loop whose `item_label` is the `pr_label` of
-these pull requests (`fabrikant-develop`, `fabrikant-hotfix`; the default is `fabrikant`). Without one, set
-`escalate_on_fix_failure: false`.
+With the opt-in `escalate_on_fix_failure: true` (default `false`), `develop` and `hotfix` also ask a human when a
+check is red after a review fix round: an escalation comment and the project's escalation label on the pull request.
+This needs an `escalation` loop for the same repository whose `item_label` is the `pr_label` of these pull requests
+(`fabrikant-develop`, `fabrikant-hotfix`; the default is `fabrikant`); validation warns naming the missing label when
+none does. `escalation_label()` uses the first escalation step in spec order, so several escalation loops must share
+the same `human_label`.
 
 The builder identity has no GitHub `workflows` permission, so a change under `.github/workflows/` fails the agent step
 early as `outcome` (before lint/test); a push refused by the host for the missing permission is classified as
@@ -109,7 +111,6 @@ loops:
       builder_model: llama/my-model
       reviewer_model: llama/other-model
       base: release/1.0                          # required — release branch
-      escalate_on_fix_failure: false             # true (default) needs an escalation loop
 ```
 
 Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass
@@ -133,8 +134,9 @@ loops:
 ```
 
 Deliberately minimal: one loop, no refine, no review loop, no auto-merge. Grow
-from here (`develop` + `review-pr` + `escalation` is the full dogfooding shape,
-see `projects/fabrikant.fabrikant.yaml`).
+from here (`develop` + `review-pr` + two `escalation` loops, one for `fabrikant`
+PRs and one for `fabrikant-develop` PRs, is the full dogfooding shape; see
+`projects/fabrikant.fabrikant.yaml`).
 
 `docs`, `dogfood` and `hotfix` all take a `commit_add` parameter (default `[":/"]`, the
 repo root) for the paths the ship step stages; override it when the workdir is a subpath.

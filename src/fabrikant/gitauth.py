@@ -34,6 +34,12 @@ def origin_url(repo_root: Path, *, push: bool = False) -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+def project_remote(spec: Mapping[str, object]) -> str | None:
+    """The origin URL of the project's ``root``; ``None`` without such a directory or without an origin."""
+    root = spec.get("root")
+    return (origin_url(Path(root)) or None) if isinstance(root, str) and Path(root).is_dir() else None
+
+
 def with_http_headers(base: Mapping[str, str], remote: str, headers: Mapping[str, str]) -> dict[str, str]:
     """``base`` plus git config entries that send ``headers`` to the remote's host (``http.<url>.extraHeader``).
 

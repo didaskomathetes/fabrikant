@@ -3,8 +3,9 @@
 
 import pytest
 import yaml
+from helpers import escalation_warnings
 
-from fabrikant import config, pushtarget, specs, templates
+from fabrikant import config, pushtarget, templates
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
 from fabrikant.steps.escalation import escalation_label
@@ -399,27 +400,46 @@ def test_custom_autofix_cmd_reaches_step_and_fix_checks(name):
     assert steps["review"]["fix_checks"] == ["ruff format .", "L", "T"]
 
 
-def _escalation_warnings(spec: dict) -> list[str]:
-    return [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
-
-
 def _review_step(spec: dict, loop: str) -> dict:
     return next(s for s in spec["loops"][loop]["steps"] if s["type"] == "pr_review")
 
 
+def _pr_label(spec: dict, loop: str) -> str:
+    step = next(s for s in spec["loops"][loop]["steps"] if s["type"] == "pr")
+    return step["labels"][0]
+
+
 @pytest.mark.parametrize("name", ["develop", "hotfix"])
-def test_fix_failure_escalates_by_default_and_can_be_turned_off(name):
+def test_fix_failure_escalation_is_opt_in(name):
     def expand(extra, **loops):
         return expand_spec({"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name] | extra}, **loops}})
 
     default = expand({})
-    assert _review_step(default, name)["escalate_on_fix_failure"] is True
-    assert len(_escalation_warnings(default)) == 1
-    assert _escalation_warnings(expand({}, esc={"use": "escalation", "with": SAMPLE_PARAMS["escalation"]})) == []
+    assert _review_step(default, name)["escalate_on_fix_failure"] is False
+    assert escalation_warnings(default) == []
+
+    on = expand({"escalate_on_fix_failure": True})
+    assert _review_step(on, name)["escalate_on_fix_failure"] is True  # a boolean, not the text "True"
+    pr_label = _pr_label(on, name)
+    warnings = escalation_warnings(on)
+    assert len(warnings) == 1 and pr_label in warnings[0]
+
+    other = expand(
+        {"escalate_on_fix_failure": True},
+        esc={"use": "escalation", "with": SAMPLE_PARAMS["escalation"] | {"item_label": "other"}},
+    )
+    warnings = escalation_warnings(other)
+    assert len(warnings) == 1 and pr_label in warnings[0]
+
+    matching = expand(
+        {"escalate_on_fix_failure": True},
+        esc={"use": "escalation", "with": SAMPLE_PARAMS["escalation"] | {"item_label": pr_label}},
+    )
+    assert escalation_warnings(matching) == []
 
     off = expand({"escalate_on_fix_failure": False})
     assert _review_step(off, name)["escalate_on_fix_failure"] is False  # a boolean, not the text "False"
-    assert validate_spec(off) == [] and _escalation_warnings(off) == []
+    assert validate_spec(off) == [] and escalation_warnings(off) == []
 
 
 def test_review_pr_runs_no_fix_rounds_and_does_not_escalate_them():

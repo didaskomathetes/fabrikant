@@ -7,6 +7,7 @@ remaining validation error paths, so every branch of _validate_spec is covered.
 import logging
 
 import pytest
+from helpers import escalation_warnings
 
 from fabrikant import config, specs
 from fabrikant.backends import known_backends
@@ -217,9 +218,52 @@ def test_validate_shell_github_identity_unknown(tmp_path):
         )
 
 
+@pytest.mark.parametrize("key", ["FABRIKANT_GH_IDENTITY", "FABRIKANT_ENV_FILE", "FABRIKANT_PROJECT_ENV_FILE"])
+@pytest.mark.parametrize("sandboxed", [False, True])
+def test_validate_shell_env_rejects_identity_control_vars(tmp_path, key, sandboxed):
+    step = {"type": "shell", "cmd": "true", "env": {key: "x"}, "sandboxed": sandboxed}
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+    assert "loop l1 step 0" in str(exc.value) and key in str(exc.value)
+
+
+def test_validate_shell_env_ok_and_non_mapping_ignored_by_helper(tmp_path):
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "shell", "cmd": "true", "env": {"X": "1"}}))
+    assert specs._validate_step_shell({"type": "shell", "cmd": "true", "env": ["bad"]}, "w", {}) == []
+    assert specs._validate_shell_env({"env": "bad"}, "w") == []
+
+
+def test_validate_verify_shell_env_rejects_identity_control_vars(tmp_path):
+    check = {"type": "shell", "cmd": "true", "env": {"FABRIKANT_GH_IDENTITY": "reviewer"}}
+    with pytest.raises(ValueError, match="verify-Check 0.*FABRIKANT_GH_IDENTITY"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+
+
 def test_validate_github_identity_rejected_on_other_step_types(tmp_path):
     with pytest.raises(ValueError, match="github_identity gilt nur für"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "git", "github_identity": "dev"}))
+
+
+def test_validate_agent_restart_on_lost_sandbox(tmp_path):
+    step = {"type": "agent", "prompt": "x", "restart_on_lost_sandbox": True}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), {**step, "restart_on_lost_sandbox": False}))
+    with pytest.raises(ValueError, match="restart_on_lost_sandbox muss ein Boolean"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {**step, "restart_on_lost_sandbox": "yes"}))
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"type": "shell", "cmd": "true", "restart_on_lost_sandbox": True},
+        {"type": "review", "model": "m", "restart_on_lost_sandbox": True},
+        {"type": "pr_review", "repo": "o/r", "model": "m", "restart_on_lost_sandbox": True},
+        {"type": "llm", "prompt": "x", "restart_on_lost_sandbox": False},
+    ],
+)
+def test_validate_restart_on_lost_sandbox_rejected_on_other_step_types(tmp_path, step):
+    with pytest.raises(ValueError, match="restart_on_lost_sandbox gilt nur für agent-Steps"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
 
 
 def test_validate_shell_sandboxed(tmp_path):
@@ -268,15 +312,36 @@ def test_validate_escalate_on_fix_failure(tmp_path):
             specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
 
 
-def test_escalate_on_fix_failure_warns_without_escalation_step(tmp_path):
-    spec = _step(
-        _valid_spec(str(tmp_path)),
-        {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": True},
-    )
-    warnings = [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
-    assert len(warnings) == 1 and "escalation" in warnings[0]
-    spec["loops"]["l1"]["steps"].append({"type": "escalation", "repo": "o/r"})
-    assert not [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+def _escalation_spec(tmp_path, *, pr_label="bug", item_label="bug", escalate=True, escalation=True):
+    spec = _valid_spec(str(tmp_path))
+    spec["loops"]["l1"]["steps"] = [
+        {"type": "pr", "repo": "o/r", "labels": [pr_label]},
+        {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": escalate},
+    ]
+    if escalation:
+        spec["loops"]["esc"] = {
+            "triggers": [{"type": "on_pr", "repo": "o/r", "labels": [item_label, config.HUMAN_LABEL]}],
+            "steps": [{"type": "escalation", "repo": "o/r"}],
+        }
+    return spec
+
+
+def test_escalate_on_fix_failure_warns_without_escalation_loop(tmp_path):
+    warnings = escalation_warnings(_escalation_spec(tmp_path, escalation=False))
+    assert len(warnings) == 1 and "escalation" in warnings[0] and "bug" in warnings[0]
+
+
+def test_escalate_on_fix_failure_warns_for_another_label(tmp_path):
+    warnings = escalation_warnings(_escalation_spec(tmp_path, item_label="other"))
+    assert len(warnings) == 1 and "bug" in warnings[0]
+
+
+def test_escalate_on_fix_failure_accepts_matching_loop(tmp_path):
+    assert escalation_warnings(_escalation_spec(tmp_path)) == []
+
+
+def test_escalate_on_fix_failure_off_does_not_warn(tmp_path):
+    assert escalation_warnings(_escalation_spec(tmp_path, escalate=False, escalation=False)) == []
 
 
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])
@@ -392,6 +457,7 @@ def test_step_validators_map_covers_all_inline_types():
         "pr_review",
         "pr_merge",
         "alert_route",
+        "ci_run",
     }
 
 
@@ -624,6 +690,57 @@ def test_load_projects_marks_broken_spec_with_error(projects_dir, tmp_path):
     assert "broken" in projects
     assert "_error" in projects["broken"]
     assert "type" in projects["broken"]["_error"]
+
+
+def test_load_projects_reuses_parse_and_schema_and_sees_changed_content(projects_dir, tmp_path, monkeypatch):
+    """Unchanged files are neither re-parsed nor re-validated by the JSON schema; changed content is
+    picked up even when size and mtime stay identical, and mutations of returned specs do not leak."""
+    import os
+
+    from fabrikant import spec_yaml, specschema
+
+    spec_yaml._parse_yaml.cache_clear()
+    specschema._SCHEMA_CACHE.clear()
+    path = projects_dir / "cached.fabrikant.yaml"
+    text = f"name: cached\nroot: {tmp_path}\nloops:\n  l:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
+    path.write_text(text, encoding="utf-8")
+
+    parse_calls = []
+    original_parse = spec_yaml._parse_with
+
+    def parse_spy(loader_type, source):
+        parse_calls.append(source)
+        return original_parse(loader_type, source)
+
+    monkeypatch.setattr(spec_yaml, "_parse_with", parse_spy)
+    schema_calls = []
+    validator = specschema._validator()
+
+    class CountingValidator:
+        def iter_errors(self, instance):
+            schema_calls.append(instance)
+            return validator.iter_errors(instance)
+
+    monkeypatch.setattr(specschema, "_validator", CountingValidator)
+
+    first = specs.load_projects()["cached"]
+    assert len(parse_calls) == 1
+    assert len(schema_calls) == 1
+    first["loops"]["l"]["steps"][0]["cmd"] = "mutated"
+    first["loops"]["extra"] = {"steps": []}
+    second = specs.load_projects()["cached"]
+    assert len(parse_calls) == 1
+    assert len(schema_calls) == 1
+    assert second["loops"]["l"]["steps"][0]["cmd"] == "echo hi"
+    assert "extra" not in second["loops"]
+
+    stat = path.stat()
+    path.write_text(text.replace("echo hi", "echo yo"), encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    third = specs.load_projects()["cached"]
+    assert len(parse_calls) == 2
+    assert len(schema_calls) == 2
+    assert third["loops"]["l"]["steps"][0]["cmd"] == "echo yo"
 
 
 # ---------------------------------------------------------------- approval loop (ADR 0011)

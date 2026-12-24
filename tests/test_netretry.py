@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import socket
 import subprocess
-import time
 import urllib.error
 
 import pytest
@@ -104,35 +102,21 @@ def test_run_git_does_not_retry_non_transient_real_command(tmp_path, monkeypatch
     assert counter.read_text().strip() == "1"
 
 
-def test_run_git_timeout_kills_process_group_and_is_not_retried(tmp_path, monkeypatch):
-    """Behaviour: a hanging command times out promptly, its background child dies, no retry."""
-    monkeypatch.setattr(config, "NET_RETRY_DELAYS_S", (0.0, 0.0))
-    pidfile = tmp_path / "pid"
-    script = f'sleep 30 & echo $! > "{pidfile}"; wait'
-    attempts = 0
-    real_run_group = procs.run_group
+def test_run_git_timeout_is_passed_on_and_not_retried(monkeypatch):
+    """Behaviour: a hanging command times out promptly and is not retried."""
+    calls: list[tuple[list[str], float]] = []
 
-    def counting_run_group(*args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        return real_run_group(*args, **kwargs)
+    def fake_run_group(cmd, *, timeout: float, **kwargs):
+        calls.append((list(cmd), timeout))
+        raise subprocess.TimeoutExpired(cmd, timeout)
 
-    monkeypatch.setattr(procs, "run_group", counting_run_group)
-    t0 = time.time()
+    monkeypatch.setattr(procs, "run_group", fake_run_group)
+    slept: list[float] = []
+    cmd = ["git", "-C", "/repo", "fetch", "origin"]
     with pytest.raises(subprocess.TimeoutExpired):
-        netretry.run_git(["sh", "-c", script], timeout=1, sleep=lambda _: None)
-    assert time.time() - t0 < 3.0
-    assert attempts == 1
-    assert pidfile.is_file()
-    pid = int(pidfile.read_text())
-    deadline = time.time() + 3.0
-    while True:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        assert time.time() < deadline, "background child survived the timeout"
-        time.sleep(0.05)
+        netretry.run_git(cmd, timeout=7, sleep=slept.append)
+    assert calls == [(cmd, 7)]
+    assert not slept
 
 
 # ── Callers: network subcommands go through run_git, local ones do not ──

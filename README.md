@@ -148,7 +148,6 @@ loops:
       test_cmd: pytest -q
       builder_model: llama/my-model      # writes the change
       reviewer_model: llama/other-model  # reviews it: a different model
-      escalate_on_fix_failure: false  # true needs an escalation loop
 ```
 
 Bundled templates, ready to `use:`. Run `fabrikant template list` to see them all:

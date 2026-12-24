@@ -50,10 +50,11 @@ def _gh_api(
     accept: str | None = None,
     *,
     scheme: str = "token",
+    api_version: str | None = None,
 ) -> dict:
     """GitHub REST call. `accept` overrides the JSON Accept header
     (e.g. "application/vnd.github.diff" for PR diffs); `scheme` is the Authorization scheme
-    (`Bearer` for a GitHub App JWT)."""
+    (`Bearer` for a GitHub App JWT); `api_version` pins `X-GitHub-Api-Version` (default: GitHub's default)."""
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode() if payload is not None else None,
@@ -63,6 +64,7 @@ def _gh_api(
             "Accept": accept or "application/vnd.github+json",
             "User-Agent": "fabrikant",
             "Content-Type": "application/json",
+            **({"X-GitHub-Api-Version": api_version} if api_version else {}),
         },
     )
     body = _g()._gh_request(req).decode()

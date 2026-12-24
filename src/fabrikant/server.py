@@ -230,8 +230,10 @@ class FabrikantHandler(
         """A retry chain for the UI (shaping: :func:`fabrikant.server_payloads.chain_payload`)."""
         return server_payloads.chain_payload(chain)
 
-    def _run_retry_info(self, r: dict) -> dict | None:
+    def _run_retry_info(self, r: dict, spec: dict | None = None, *, spec_loaded: bool = False) -> dict | None:
         """Retry-chain info for a run (shaping: :func:`fabrikant.server_payloads.run_retry_info`)."""
+        if spec_loaded:
+            return server_payloads.run_retry_info(r, spec, spec_loaded=True)
         return server_payloads.run_retry_info(r)
 
     def _projects_payload(self):
@@ -597,8 +599,10 @@ ROUTES: tuple[Route, ...] = (
         "with a review and `changes_requested`), defect escape (proxy: an outcome failure after an earlier "
         "successful run of the same loop = escaped; runs with a red `verify`/veto/outcome failure otherwise = "
         "caught). Also per group: `failed` (status `fail`/`error`), `runtime_s` (count/sum/mean/max over all "
-        "finished runs) and `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`). Rates are "
-        "`null` without data",
+        "finished runs), `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`) and `rounds` "
+        "(fix rounds from stored gate-fix and `pr_review` extra records, with `rounds_by_step`, "
+        "`round_duration_s` and `round_duration_s_by_step`; round durations cover fix sessions in seconds, "
+        "gate re-run excluded). Rates are `null` without data",
         query="project=&from=&to=",
     ),
     Route(

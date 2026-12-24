@@ -19,10 +19,11 @@ the raw provider payload in :attr:`raw` for the rare field that has no common na
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,6 +50,8 @@ class HostingRefused(HostingError):
     translate the host's answer into this error, so callers classify an
     authentication/authorization failure without reading an HTTP status or a host
     payload. ``status`` and ``detail`` are for diagnostics only; callers use the type.
+
+    :class:`CiRunner` also raises it for the other definite refusals its methods name (e.g. HTTP 404).
     """
 
     failure_kind = FailureKind.ENVIRONMENT  # the error carries its class (no hosting import in failures)
@@ -474,7 +477,7 @@ class Provider(ABC):
     def default_branch(self, ref: str) -> str:
         """The repository's default branch, a protected branch of every project (ADR proposal 0078, decision 8).
 
-        Default: not supported (a documented gap: GitHub only so far; fabrikant then protects the configured and the
+        Default: not supported (a documented gap for some hosts; fabrikant then protects the configured and the
         built-in branches)."""
         raise HostingNotSupported(f"{self.name}: default_branch")
 
@@ -735,6 +738,58 @@ class SignedPush(ABC):
         only, never forced. ``create``: the branch must not exist yet; otherwise its remote head must still be
         ``base``. Returns the new commit sha;
         raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
+
+
+class CiConclusion(StrEnum):
+    """Result of a completed CI run, the same on every host; each adapter maps its own values to these."""
+
+    SUCCESS = "success"
+    FAILURE = "failure"  # the run's own verdict: it ran and is red
+    CANCELED = "canceled"
+    OTHER = "other"  # no verdict: timed out on the host, skipped, or a value the adapter does not know
+
+
+@dataclass(frozen=True)
+class CiRun:
+    """One CI run. ``conclusion`` is set once it is ``completed``; ``raw_conclusion`` is the host's own word for it,
+    for people to read, never to compare."""
+
+    id: str
+    url: str
+    completed: bool = False
+    conclusion: CiConclusion | None = None
+    raw_conclusion: str = ""
+
+
+class CiRunner(ABC):
+    """Code-host capability: start a CI run as a separate CI identity and read its state.
+
+    Optional like :class:`SignedPush`. The credential is minted on demand, narrowed to the repository and the one
+    permission needed, and stays in the process that executes the run: the server or the run job (ADR 0078, decision 9).
+    The identity is not the push identity: whoever can change CI definitions must not hold the right to run them or
+    delete their logs too."""
+
+    @abstractmethod
+    def workflow_error(self, workflow: str | None) -> str | None:
+        """Why this host cannot start ``workflow`` (``None``: the spec names none), or ``None`` if it can.
+
+        The host decides whether a workflow is required and what names one. Called at spec load: no network."""
+
+    @abstractmethod
+    def start_ci_run(
+        self, repo: str, identity: str, workflow: str | None, ref: str, inputs: Mapping[str, str]
+    ) -> CiRun:
+        """Start ``workflow`` (valid per :meth:`workflow_error`) at ``ref`` and return the run it started.
+
+        :class:`HostingRefused` or :class:`HostingConfigError`: certainly no run was started, so the caller may try
+        again later. Any other :class:`HostingError` or an ``OSError``: a run may exist."""
+
+    @abstractmethod
+    def ci_run(self, repo: str, identity: str, run_id: str) -> CiRun:
+        """The current state of run ``run_id``.
+
+        :class:`HostingRefused` or :class:`HostingConfigError`: asking again gives the same answer (rejected
+        credentials, no such run). Any other :class:`HostingError` or an ``OSError`` may pass."""
 
 
 class BaseProvider(Provider):

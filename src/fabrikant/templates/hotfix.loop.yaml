@@ -24,7 +24,7 @@ params:
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir may be a subpath
   review_rounds: 1  # fix rounds after the reviewer requests changes
-  escalate_on_fix_failure: true  # a red check after a fix round asks a human: escalation comment and label on the PR; needs an `escalation` loop for these PRs, set false without one
+  escalate_on_fix_failure: false  # opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs
   fix_timeout: 900  # timeout per fix round, in seconds
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger

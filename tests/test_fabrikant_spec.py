@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from helpers import escalation_warnings
 
 from fabrikant import context, gitops, spec_expand, specs
 from fabrikant.engine import _approval_condition
@@ -611,7 +612,7 @@ def test_failed_develop_fix_round_reaches_an_escalation_loop():
     spec = _spec()
     steps = {st["name"]: st for st in spec["loops"]["develop"]["steps"]}
     assert steps["review"]["escalate_on_fix_failure"] is True
-    assert not [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
+    assert escalation_warnings(spec) == []
     labels = {*steps["pr"]["labels"], escalation_label(spec, REPO)}
     waiting = [
         name
