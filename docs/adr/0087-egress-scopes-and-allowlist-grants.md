@@ -117,7 +117,10 @@ IP range and port, so it still allows every public address on 443. #938 asked fo
 instance of its own, for the reason ADR 0078 gives for the chat proxy: Tinyproxy has one filter per instance. Decision 1
 of this ADR replaces Tinyproxy with a proxy that has per-client rules, so that reason no longer applies.
 
-**Decision.** Kubernetes only, off by default.
+**Decision.** The restriction of the server side is for Kubernetes only and off by default. This limit does not concern
+sandboxes: they use the shared proxy in the Docker runtime and on Kubernetes alike, and the proxy of decision 1 replaces
+Tinyproxy in both. In a local installation the server is an ordinary process on the host. Without a network boundary
+around it, proxy variables would only be a convention, so it is left out here.
 
 1. **One proxy, one allowlist per client.** The server side (server, dispatcher, run Job pods and the unsandboxed shell
    steps they start) uses the shared proxy with an allowlist of its own. The lists are disjoint in effect: a server
