@@ -36,7 +36,12 @@ ALERT_TTL = timedelta(days=30)
 
 @dataclass(frozen=True)
 class DegradedTrigger:
-    """One trigger outage: which trigger polls which repo, and why it fails."""
+    """One trigger outage: which trigger polls which repo, and why it fails.
+
+    ``since`` is the start of the outage (shown to users); ``updated_at`` is the
+    last recorded failure and bounds the stale-state TTL. Entries written before
+    ``updated_at`` existed leave it empty and fall back to ``since`` for the TTL.
+    """
 
     project: str
     loop: str
@@ -44,6 +49,7 @@ class DegradedTrigger:
     repo: str
     status: int
     since: str
+    updated_at: str = ""
 
     def to_dict(self) -> dict:
         """JSON/API shape of the outage."""
@@ -81,10 +87,22 @@ def _load() -> dict[str, dict]:
     return _prune(data)
 
 
+def _last_update(raw: dict) -> str:
+    """Timestamp of the last recorded failure; old entries fall back to ``since``."""
+    value = raw.get("updated_at")
+    if isinstance(value, str) and value:
+        return value
+    since = raw.get("since")
+    return since if isinstance(since, str) else ""
+
+
 def _prune(data: dict[str, dict]) -> dict[str, dict]:
-    """Drop stale state (ADR 0077): entries of projects/loops that no longer exist are
-    not updated anymore and would otherwise stay degraded forever; the TTL also bounds
-    the repo-alert memory. A project's removal ends its alerts after the TTL."""
+    """Drop stale state (ADR 0077): entries not updated for the TTL are pruned.
+
+    The TTL counts from the last recorded failure, not from ``since``: an ongoing
+    outage stays one outage. The repo-alert memory is bounded by the same TTL;
+    recording a failure refreshes it, so it survives while the repo keeps failing.
+    """
     cutoff = (datetime.now(UTC) - ALERT_TTL).isoformat(timespec="seconds")
     out: dict[str, dict] = {}
     for k, v in data.items():
@@ -93,7 +111,7 @@ def _prune(data: dict[str, dict]) -> dict[str, dict]:
             # removal ends its alerts after the TTL, not the whole repo-alert memory).
             if isinstance(v, dict):
                 out[k] = {repo: t for repo, t in v.items() if isinstance(t, str) and t > cutoff}
-        elif str(v.get("since", "")) > cutoff:
+        elif _last_update(v) > cutoff:
             out[k] = v
     return out
 
@@ -118,8 +136,12 @@ def _key(project: str, loop: str, trigger: str) -> str:
     return f"{project}/{loop}/{trigger}"
 
 
-def _entry(project: str, loop: str, trigger: str, repo: str, status: int, since: str) -> DegradedTrigger:
-    return DegradedTrigger(project=project, loop=loop, trigger=trigger, repo=repo, status=status, since=since)
+def _entry(
+    project: str, loop: str, trigger: str, repo: str, status: int, since: str, updated_at: str
+) -> DegradedTrigger:
+    return DegradedTrigger(
+        project=project, loop=loop, trigger=trigger, repo=repo, status=status, since=since, updated_at=updated_at
+    )
 
 
 def record_failure(project: str, loop: str, trigger: str, repo: str, status: int) -> bool:
@@ -129,7 +151,8 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
     **per repo** — the first degraded loop of an outage returns ``True`` (one alert
     for the repo), further loops return ``False`` (ADR 0077). The per-trigger entry
     is still recorded, so the UI shows every affected trigger. Repeated failures
-    update ``status`` without a new alert.
+    update ``status``, refresh ``updated_at`` and the repo-alert memory without a
+    new alert, so an ongoing outage never expires while it keeps failing.
     """
     key = _key(project, loop, trigger)
     now = datetime.now(UTC).isoformat(timespec="seconds")
@@ -137,8 +160,7 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
         data = _load()
         alerts = data.setdefault(REPO_ALERTS_KEY, {})
         new_alert = repo not in alerts
-        if new_alert:
-            alerts[repo] = now
+        alerts[repo] = now  # keep the alert memory alive while this repo keeps failing
         raw = data.get(key)
         if raw is not None:
             try:
@@ -149,13 +171,14 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
                     repo=str(raw.get("repo", repo)),
                     status=status,
                     since=str(raw.get("since", now)),
+                    updated_at=now,
                 )
             except (TypeError, ValueError):
-                entry = _entry(project, loop, trigger, repo, status, now)
+                entry = _entry(project, loop, trigger, repo, status, now, now)
             data[key] = entry.to_dict()
             _persist(data)
             return False
-        data[key] = _entry(project, loop, trigger, repo, status, now).to_dict()
+        data[key] = _entry(project, loop, trigger, repo, status, now, now).to_dict()
         _persist(data)
         return new_alert
 
@@ -196,6 +219,7 @@ def entries(project: str | None = None) -> list[DegradedTrigger]:
                 repo=str(raw.get("repo", "")),
                 status=int(raw["status"]),
                 since=str(raw.get("since", "")),
+                updated_at=_last_update(raw),
             )
         except (KeyError, TypeError, ValueError):
             continue
