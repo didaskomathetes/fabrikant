@@ -159,12 +159,14 @@ def prompt_note() -> str:
 
 def prepare(workdir: str) -> str:
     """Before a session: remove a requests file an earlier session left (it was taken or is stale), keep the
-    exchange out of commits, and return the prompt note."""
+    exchange out of commits, and return the prompt note. Never unlinks through a symlinked component."""
     from ..gitops import exclude_dir_locally
 
-    directory = memory_dir(workdir)
-    (directory / REQUESTS_FILE).unlink(missing_ok=True)
-    exclude_dir_locally(Path(workdir), MEMORY_DIR)
+    root = Path(workdir)
+    requests = memory_dir(root) / REQUESTS_FILE
+    if _confined_to_workdir(requests, root):
+        requests.unlink(missing_ok=True)
+    exclude_dir_locally(root, MEMORY_DIR)
     return "\n\n" + prompt_note()
 
 
@@ -349,10 +351,9 @@ def _file_one(stored: StoredProposal, project: str) -> str:
 def file_run_proposals(project: str, run_id: str, emit: Emit, store: RunMemoryStore | None = None) -> FilingOutcome:
     """File the unfiled proposals of ``run_id`` and of the earlier attempts of its retry chain (safe to repeat: a
     filed or refused one is skipped, and a deterministic request id survives a crash before ``mark_filed``)."""
-    from sqlalchemy.exc import IntegrityError
-
     from ..decisions import service
     from ..decisions.model import DecisionError, RequestNotFound
+    from ..runstore_sql import InvalidRecordError
 
     store = store or run_memory_store()
     outcome = FilingOutcome()
@@ -366,7 +367,7 @@ def file_run_proposals(project: str, run_id: str, emit: Emit, store: RunMemorySt
             continue
         try:
             request_id = _file_one(stored, project)
-        except IntegrityError:
+        except InvalidRecordError:
             try:
                 existing = service.get(deterministic_id)
             except RequestNotFound:
