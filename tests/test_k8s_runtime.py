@@ -2060,3 +2060,28 @@ def test_fake_pod_waits_for_its_token_and_ignores_the_wrapper_upload():
     finally:
         uploader.join()
     assert pod.tokens() == [b"tok-1"]
+
+
+def test_stop_agent_signals_the_entrypoint_in_the_pod(monkeypatch):
+    from fabrikant import sandbox as sb
+
+    runs: list[tuple[list[str], int]] = []
+
+    class _Pod:
+        def run(self, cmd, sinks, limit):
+            runs.append((cmd, limit))
+            return 0
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(pod=lambda name, container: _Pod()))
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)
+    assert runs[0][0] == ["sh", "-c", sb.STOP_AGENT_SCRIPT]
+
+
+def test_stop_agent_failure_raises_sandbox_error(monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "runtime_api",
+        lambda s: NS(pod=lambda name, container: NS(run=lambda cmd, sinks, limit: 1)),
+    )
+    with pytest.raises(sandbox.SandboxError):
+        runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)

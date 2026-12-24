@@ -38,7 +38,8 @@ import subprocess
 import threading
 import time
 import uuid
-from typing import TypedDict, cast
+from collections.abc import Callable
+from typing import Any, TypedDict, cast
 
 from .. import egress, procs, sandbox
 from ..agentenv import build_agent_env
@@ -63,6 +64,10 @@ AUTH_OUTPUT_TAIL_CHARS = 500
 # Seconds to wait for a killed process's pipes to reach EOF when refreshing the partial
 # snapshot in `cancel()` — a grandchild holding the pipe must not stall the cancel.
 _CANCEL_DRAIN_JOIN_S = 2.0
+# Best-effort takeover of a timed-out sandbox session: signal only the agent, let the entrypoint
+# export the result bundle and wait for the client to deliver it — all bounded.
+SALVAGE_TIMEOUT_S = 15.0
+STOP_AGENT_TIMEOUT_S = 5.0
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 # Minimum effective staleness window for backends that can be silent while working
 # (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
@@ -554,13 +559,12 @@ class OneShotCliBackend:
         return {**base, **live, "status": "running", "text": str(live.get("text") or "")}
 
     def _stale_failure(self, s: dict, session_id: str, directory: str, base: dict, idle: float) -> dict:
-        """The failed result for a session that went silent past `stale_after`."""
+        """The failed result for a session that went silent past `stale_after`.
+
+        Leaves the session running for the agent step: it either restarts the session (cancel and
+        discard as before) or ends the step, which salvages a sandbox session's work (#1077)."""
         drain = s.get("drain")
         partial = drain.snapshot() if drain else self._empty_partial(idle)
-        if s.get("isolated"):  # stop the container or pod, discard the exchange
-            self.cancel(session_id, directory)
-            # cancel() captured the refreshed snapshot (incl. pod diagnostics) before discarding.
-            partial = self.partial_output(session_id) or partial
         # `retryable`: a hanging CLI is transient — a fresh session heals it (agent step retry, ADR 0035).
         # Keep the live tokens/tools counted so far (not the live text — the failure text below names the cause).
         live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
@@ -569,6 +573,7 @@ class OneShotCliBackend:
             **live,
             "status": "failed",
             "retryable": True,
+            "stale": True,
             "text": t("backends._oneshot.inactive_for_s_no_activity", v1=self.name, v2=int(idle)),
             **partial,
         }
@@ -753,6 +758,115 @@ class OneShotCliBackend:
         if stored_diag := (s.get("partial") or {}).get("execution_diagnostics"):
             snap["execution_diagnostics"] = stored_diag
         return snap
+
+    @staticmethod
+    def _bounded_call(fn: Callable[[], Any], timeout: float) -> tuple[bool, Any, BaseException | None]:
+        """Run ``fn`` in a daemon thread and wait at most ``timeout``: (finished, value, error)."""
+        values: list[Any] = []
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                values.append(fn())
+            except BaseException as e:  # noqa: BLE001 - handed back to the bounded caller
+                errors.append(e)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(max(0.0, timeout))
+        if worker.is_alive():
+            return False, None, None
+        if errors:
+            return True, None, errors[0]
+        return True, values[0] if values else None, None
+
+    @classmethod
+    def _stop_sandbox_agent(cls, execution: Execution) -> str | None:
+        """Signal the sandbox entrypoint to stop the agent, bounded; warning reason or None."""
+        stop = cast(Any, execution).stop_agent
+        finished, _, error = cls._bounded_call(lambda: stop(STOP_AGENT_TIMEOUT_S), STOP_AGENT_TIMEOUT_S)
+        if not finished:
+            return t("backends._oneshot.sandbox_stop_agent_timeout")
+        if error is not None:
+            return t("backends._oneshot.sandbox_stop_agent_failed", error=error)
+        return None
+
+    @classmethod
+    def _salvage_finish(cls, execution: Execution, timeout: float) -> str | None:
+        """Take over the exported result: bound only stopping the sandbox/copying the bundle out.
+
+        The host's check and apply (``finish_host``) run without a time limit once the sandbox part
+        (``finish_sandbox``) succeeded, so a started apply is never abandoned halfway (which would
+        race the fallback discard). Warning reason or None on success."""
+        finish_sandbox = getattr(execution, "finish_sandbox", None)
+        finish_host = getattr(execution, "finish_host", None)
+        if not callable(finish_sandbox) or not callable(finish_host):
+            return t("backends._oneshot.sandbox_result_missing")
+        finished, has_result, error = cls._bounded_call(finish_sandbox, timeout)
+        if not finished:
+            return t("backends._oneshot.sandbox_result_timeout")
+        if error is not None:
+            return str(error)
+        if not has_result:
+            return t("backends._oneshot.sandbox_result_missing")
+        try:
+            finish_host()
+        except Exception as e:  # noqa: BLE001 - best effort takeover: reason goes to the run log
+            return str(e)
+        return None
+
+    @classmethod
+    def _salvage_discard(cls, execution: Execution, proc: object, drain: object) -> None:
+        """Fallback after failed salvage: kill the client, stop the sandbox, discard the exchange."""
+        if proc is not None:
+            if cast(subprocess.Popen, proc).poll() is None:
+                procs.kill_group(cast(subprocess.Popen, proc))
+            procs.untrack(cast(subprocess.Popen, proc))
+        if drain is not None:
+            cast("_PipeDrain", drain).join(timeout=_CANCEL_DRAIN_JOIN_S)
+        cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
+
+    def salvage_timeout(self, session_id: str, directory: str) -> str | None:
+        """On a step timeout, stop only the sandbox agent and take over its work (best effort).
+
+        Unlike :meth:`cancel` (a cancelled run or a session restarted within the step, which discards
+        the exchange), an isolated agent session has its entrypoint stop the agent and its process
+        tree, export the result bundle as after a normal end, and the result is taken over with the
+        regular checks before the container or pod is removed. Returns a warning line for the run log
+        when the work could not be taken over (failures or timeouts end as before: discarded)."""
+        s = self._sessions.get(session_id)
+        if not s:
+            return None
+        execution: Execution | None = s.get("execution")
+        if not s.get("isolated") or execution is None or not callable(getattr(execution, "stop_agent", None)):
+            self.cancel(session_id, directory)
+            return None
+        # From here poll() must no longer take over the result.
+        s.pop("execution", None)
+        drain = s.get("drain")
+        if drain is not None:
+            s["partial"] = drain.snapshot()
+        proc = s["proc"]
+        deadline = time.monotonic() + SALVAGE_TIMEOUT_S
+        failure = self._stop_sandbox_agent(execution)
+        if failure is None and proc is not None:
+            while cast(subprocess.Popen, proc).poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if cast(subprocess.Popen, proc).poll() is None:
+                failure = t("backends._oneshot.sandbox_result_timeout")
+        full_err = drain.stderr_text() if drain is not None and callable(getattr(drain, "stderr_text", None)) else ""
+        diagnostics = _pod_diagnostics_from_stderr(full_err) or self._execution_diagnostics(execution)
+        if failure is None:
+            failure = self._salvage_finish(execution, deadline - time.monotonic())
+        if failure is not None:
+            self._salvage_discard(execution, proc, drain)
+        elif proc is not None:
+            procs.untrack(cast(subprocess.Popen, proc))
+        if drain is not None:
+            s["partial"] = drain.snapshot()
+        if diagnostics:
+            s["partial"] = {**(s.get("partial") or {}), "execution_diagnostics": diagnostics}
+        return failure
 
     def cancel(self, session_id: str, directory: str) -> None:
         s = self._sessions.get(session_id)

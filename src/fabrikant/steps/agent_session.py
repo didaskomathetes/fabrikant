@@ -267,6 +267,17 @@ def _flush_agent_messages(
         )
 
 
+def _refresh_stale_partial(last: dict, be: AgentBackend, sid: str) -> dict:
+    """Merge the backend's refreshed partial snapshot (tails, pod diagnostics) into a stale result."""
+    partial_fn = getattr(be, "partial_output", None)
+    if not callable(partial_fn):
+        return last
+    partial = partial_fn(sid)
+    if not isinstance(partial, dict):
+        return last
+    return {**last, **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}}}
+
+
 def _handle_failed_agent_session(
     be: AgentBackend,
     sid: str,
@@ -287,8 +298,13 @@ def _handle_failed_agent_session(
     wait,
     restart_on_lost_sandbox: bool = False,
 ) -> tuple[dict | None, dict]:
-    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result."""
-    be.cancel(sid, workdir)
+    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result.
+
+    A stale session (`_stale_failure`) is left running by the backend: a restarted attempt cancels
+    and discards it as before, a step that ends instead salvages a sandbox session's work (#1077)."""
+    stale = bool(last.get("stale"))
+    if not stale:
+        be.cancel(sid, workdir)
     messages = be.transcript(sid, workdir)
     _flush_agent_messages(emit, lg, sname, messages, state, tool_counter)
     text = str(last.get("text") or "")
@@ -305,6 +321,9 @@ def _handle_failed_agent_session(
     )
     reason = _restart_reason(last, failure)
     if reason and not exhausted and attempt < max_retries:
+        if stale:
+            be.cancel(sid, workdir)
+            last = _refresh_stale_partial(last, be, sid)
         # Flush the evidence before restarting (#427): a stale session the retry heals must still
         # leave its partial output in the run log — `_session_failed` never runs on this path.
         _emit_failure_evidence(emit, last)
@@ -322,6 +341,9 @@ def _handle_failed_agent_session(
             )
             raise
         return None, new_carry
+    if stale:
+        _salvage_or_cancel(be, sid, workdir, emit)
+        last = _refresh_stale_partial(last, be, sid)
     usage = _agent_usage(last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, last)
     result = _session_failed(
@@ -421,6 +443,22 @@ def _validate_agent_backend_config(backend_name: str, endpoint: str, model: str)
     return None
 
 
+def _salvage_or_cancel(be: AgentBackend, sid: str, workdir: str, emit) -> None:
+    """Stop a timed-out or stale session: take over a sandbox session's work if supported, else cancel."""
+    salvage = getattr(be, "salvage_timeout", None)
+    if callable(salvage):
+        try:
+            warning = salvage(sid, workdir)
+        except Exception as e:  # noqa: BLE001 - best effort takeover must not break the timeout result
+            warning = str(e)
+            with contextlib.suppress(Exception):
+                be.cancel(sid, workdir)
+        if warning:
+            emit(f"  ⚠ {warning}")
+    else:
+        be.cancel(sid, workdir)
+
+
 def _flush_agent_timeout_transcript(
     be: AgentBackend,
     sid: str,
@@ -433,7 +471,7 @@ def _flush_agent_timeout_transcript(
     tool_counter: _ToolCallCounter,
 ) -> None:
     """Cancel a timed-out session and flush its remaining transcript to the log (best effort)."""
-    be.cancel(sid, workdir)
+    _salvage_or_cancel(be, sid, workdir, emit)
     # suppress: in the timeout case the backend may be gone — a transcript error must not additionally
     # crash the (already failed) step.
     with contextlib.suppress(Exception):

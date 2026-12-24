@@ -29,7 +29,9 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   `diagnostics()` returning best-effort evidence about the still-running sandbox (Kubernetes pod
   status, ADR 0081), or `not_started()` returning whether the runtime client proved the command never
   started (#1016). Callers capture both *before* `finish()`/`discard()` delete the sandbox/exchange;
-  they never raise and a missing capability counts as unknown (started).
+  they never raise and a missing capability counts as unknown (started). A sandbox execution may also offer
+  `stop_agent(timeout)` (Docker, Kubernetes): on an agent step timeout it stops only the command inside
+  the sandbox so the entrypoint still exports the result (issue #1077); without it a timeout discards as before.
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);

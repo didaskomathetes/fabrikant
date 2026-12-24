@@ -856,6 +856,67 @@ def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
     assert evidence_line < retry_line
 
 
+def test_agent_stale_not_restarted_salvages_and_logs_warning(monkeypatch):
+    """A stale session whose step does not restart it is salvaged like a timeout (issue #1077):
+    the salvage warning reaches the run log and no cancel() discards the work."""
+
+    class _StaleSalvageBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__(
+                [
+                    [
+                        {
+                            "status": "failed",
+                            "retryable": True,
+                            "stale": True,
+                            "text": "hang inactive",
+                            "tokens": {},
+                            "cost": 0,
+                            "tools": [],
+                        }
+                    ]
+                ]
+            )
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir):
+            self.salvaged += 1
+            return "sandbox: the result did not come back in time — its work was discarded"
+
+    fake = _StaleSalvageBackend()
+    res, _, emits = _run_retry(monkeypatch, fake, {"retries": 0})
+    assert res["ok"] is False and fake.salvaged == 1 and fake.cancelled == 0
+    assert any("its work was discarded" in line for line in emits)
+
+
+def test_agent_stale_restarted_still_cancels_without_salvage(monkeypatch):
+    """A stale session the step restarts is cancelled/discarded as before: the new session starts
+    from the same base; salvage is not involved."""
+
+    class _StaleRetryBackend(_RetryFakeBackend):
+        def __init__(self):
+            failed = {
+                "status": "failed",
+                "retryable": True,
+                "stale": True,
+                "text": "hang inactive",
+                "tokens": {},
+                "cost": 0,
+                "tools": [],
+            }
+            done = {"status": "done", "text": "done", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
+            super().__init__([[failed], [done]])
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir):
+            self.salvaged += 1
+            return None
+
+    fake = _StaleRetryBackend()
+    res, _, _ = _run_retry(monkeypatch, fake, {"retries": 1})
+    assert res["ok"] is True and fake.cancelled == 1 and fake.salvaged == 0
+
+
 def test_agent_retries_exhausted_returns_failure(monkeypatch):
     """All attempts failed transiently → error after max_retries (no
     endless retry loop)."""
@@ -2321,3 +2382,40 @@ def test_agent_copilot_status_401_is_auth_without_restart(monkeypatch):
     res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
     assert res["failure_kind"] == "auth"
     assert fake.attempt == 1
+
+
+def test_agent_timeout_salvages_sandbox_work_and_logs_failure_warning(monkeypatch):
+    """The timeout path asks a one-shot backend to salvage its sandbox work; a salvage warning is
+    logged while the failure class and timeout message stay as before (issue #1077)."""
+    emits: list[str] = []
+
+    class _SalvageBackend(_FakeBackend):
+        salvaged = 0
+
+        def salvage_timeout(self, sid, workdir):
+            self.salvaged += 1
+            return "sandbox: the result did not come back in time — its work was discarded"
+
+    fake = _SalvageBackend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    assert fake.salvaged == 1 and not fake.cancelled
+    assert any("the result did not come back in time" in line for line in emits)
+    assert res["ok"] is False and res["summary"].startswith("agent timeout after 1s (session ses_fake)")

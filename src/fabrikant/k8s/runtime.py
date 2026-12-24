@@ -19,7 +19,7 @@ from ..envvars import RUN_ID_ENV
 from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
-from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
+from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, STOP_AGENT_SCRIPT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
@@ -117,6 +117,14 @@ class KubernetesRuntime:
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
         return ClientProcessEnv(client=client_env(), execution=env).to_environ()
+
+    def stop_agent(self, session_id: str, timeout: float) -> None:
+        """Signal the entrypoint in the pod to stop the agent and still export the result."""
+        kube = runtime_api(self.settings)
+        pod = kube.pod(pod_name(session_id), manifests.CONTAINER)
+        code = pod.run(["sh", "-c", STOP_AGENT_SCRIPT], {}, 4096)
+        if code != 0:
+            raise SandboxError(t("k8s.runtime.stop_agent_failed", session_id=session_id, code=code))
 
     def diagnostics(self, session_id: str) -> str:
         """Pod status (OOMKilled/restarts) of the session's pod (ADR 0081).
