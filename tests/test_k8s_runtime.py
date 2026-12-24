@@ -998,6 +998,100 @@ def test_pod_diagnostics_is_best_effort():
     assert text.startswith("p:") and "pod status unavailable" in text and "403" in text
 
 
+class _FakeExec:
+    """Minimal exec stream for the cgroup memory.events read."""
+
+    def __init__(self, output: bytes, code: int = 0):
+        self._frames = [(STDOUT_CHANNEL, output)] if output else []
+        self._code, self.open = code, True
+        self.closed = False
+
+    def next(self, timeout):
+        if self._frames:
+            return self._frames.pop(0)
+        self.open = False
+        return None
+
+    def exit_code(self):
+        return self._code
+
+    def close(self):
+        self.closed = True
+
+
+def _diag_cluster(exec_stream=None, *, exec_error=None):
+    """Cluster whose pod read succeeds and whose memory.events exec is scripted."""
+
+    class _Api:
+        def read_namespaced_pod(self, name, namespace, **kw):
+            return _pod("Failed", containers=[_st(manifests.CONTAINER, running=True)])
+
+    kube = _bound(_Api())
+
+    def fake_exec(name, container, command, *, stdin):
+        assert (name, container, command) == ("p", manifests.CONTAINER, ["cat", "/sys/fs/cgroup/memory.events"])
+        if exec_error is not None:
+            raise exec_error
+        return exec_stream
+
+    kube._exec = fake_exec  # type: ignore[method-assign]
+    return kube
+
+
+def test_pod_diagnostics_names_positive_oom_kill():
+    """A CLI-only OOM kill leaves the container running; memory.events names the count."""
+    stream = _FakeExec(b"low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\noom_group_kill 0\n")
+    text = _diag_cluster(stream).pod_diagnostics("p")
+    assert "phase=Failed" in text
+    assert "oom_kill=3: the kernel killed 3 processes in this container for memory" in text
+    assert stream.closed
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [
+        _FakeExec(b"oom_kill 0\n"),
+        _FakeExec(b"oom_kill not-a-number\n"),
+        _FakeExec(b"other 1\n"),
+        _FakeExec(b"oom_kill 2\n", code=1),
+        _FakeExec(b""),
+    ],
+)
+def test_pod_diagnostics_without_positive_oom_kill_leaves_status_unchanged(stream):
+    text = _diag_cluster(stream).pod_diagnostics("p")
+    assert text == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+
+def test_pod_diagnostics_survives_failed_or_hanging_oom_read(monkeypatch):
+    failed = _diag_cluster(exec_error=cluster.ClusterError("no such container")).pod_diagnostics("p")
+    assert failed == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+    class _Hang:
+        def next(self, timeout):
+            time.sleep(0.5)
+            return None
+
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.05)
+    started = time.monotonic()
+    hanging = _diag_cluster(_Hang()).pod_diagnostics("p")
+    assert time.monotonic() - started < 1.0
+    assert hanging == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("oom_kill 0\n", 0),
+        ("oom_kill 7\n", 7),
+        ("oom_kill x\n", None),
+        ("oom_kill 1 2\n", None),
+        ("", None),
+    ],
+)
+def test_parse_oom_kill_count(text, expected):
+    assert cluster._oom_kill_count(text) == expected
+
+
 def test_runtime_diagnostics_reads_the_session_pod(monkeypatch):
     """Server-side cancel path: diagnostics() reads the deterministic session pod
     (status) before stop() deletes it; a dead client yields an empty string."""
@@ -1005,6 +1099,10 @@ def test_runtime_diagnostics_reads_the_session_pod(monkeypatch):
     monkeypatch.setattr(runtime, "runtime_api", lambda s: fake)
     text = runtime.KubernetesRuntime(SETTINGS).diagnostics("claude_code-ABC123")
     assert "OOMKilled" in text and "fab-exec" in text
+
+    fake._read_memory_events = lambda name: "oom_kill 4\n"  # type: ignore[method-assign]
+    text = runtime.KubernetesRuntime(SETTINGS).diagnostics("claude_code-ABC123")
+    assert "oom_kill=4: the kernel killed 4 processes" in text
 
     def boom(settings):
         raise RuntimeError("cluster down")
@@ -1233,6 +1331,14 @@ def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monk
     assert code == 3
     text = err.getvalue().decode()
     assert "fabrikant pod diagnostics:" in text and "OOMKilled" in text and "restartCount=1" in text
+
+    fake_oom = _FakeCluster(b"RESULT", exit_code=3)
+    fake_oom._read_memory_events = lambda name: "oom_kill 2\n"  # type: ignore[method-assign]
+    fake_oom.install(monkeypatch)
+    err_oom = io.BytesIO()
+    assert client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO(), STDERR_CHANNEL: err_oom}) == 3
+    text_oom = err_oom.getvalue().decode()
+    assert "oom_kill=2: the kernel killed 2 processes in this container for memory" in text_oom
     kinds = [c[0] for c in fake.calls]
     assert kinds.index("read-pod") < kinds.index("delete") and kinds[-1] == "delete"
 
