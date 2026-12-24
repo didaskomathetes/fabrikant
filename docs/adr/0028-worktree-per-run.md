@@ -42,11 +42,12 @@ stateDiagram-v2
 ```
 
 - **Run start:** the lease is written first, then the worktree is added, detached at `origin/<branch>`.
-- **Pause:** agent state merge, pause artifacts saved, branch released (HEAD detached at the same commit,
-  ADR 0106), then lease released; the worktree is kept.
+- **Pause:** agent state merge with the snapshot update, pause artifacts saved, branch released (HEAD detached at the
+  same commit, ADR 0106), then lease released; the worktree is kept.
 - **Resume:** waits for an in-process pause to release the lease, takes a new lease, restores the saved
   workspace and re-attaches the branch when free, else stays detached at the saved commit (ADR 0106).
 - **Resume deferred:** if the lease wait times out, the run stays at its gate (`needs_approval`) and can be retried.
+- **Reject and cancel** of a paused run remove the worktree without another agent state merge (amendment 2026-12-24).
 
 ## Decision
 
@@ -75,11 +76,11 @@ stateDiagram-v2
   separately. Errors (`OSError`, git subprocess) and a worktree that still exists after
   removal end up as `state_merge_error` / `worktree_cleanup_error` in the
   run record and in the run log; the run status stays unchanged. If the merge
-  fails, the worktree (which holds the unmerged state) stays until the next
-  server start.
+  fails at the run end, the worktree (which holds the unmerged state) stays until the next
+  server start. A paused run that is rejected or canceled is the exception, see the amendment of 2026-12-24.
 - **Shared agent state:** `state/replied-comments.json` and
   `state/reviewed-prs.json` live canonically under `STATE_DIR/agent/<project>/`.
-  The run gets a copy in the worktree at start (a resume keeps it, see the 2026-11-28 corrections) (`<workdir>/state/`,
+  The run gets a copy in the worktree at start (a resume keeps it, see the amendment of 2026-12-24) (`<workdir>/state/`,
   agent prompts stay unchanged). At run end or on pause, only
   the **changes of the run** (new/changed/deleted keys compared with the
   snapshot) are merged into the shared state under a file lock (thread lock + `flock`)
@@ -106,7 +107,8 @@ Every run worktree has a lease file `<WORKTREES_DIR>/<project>/<run_id>.lease`
 (JSON: `pid`, `heartbeat`, `token`; outside the git tree). It is written before the
 worktree is created, renewed by a heartbeat thread every `config.WORKTREE_LEASE_HEARTBEAT_S` (30 s),
 and deleted only after agent state merge and worktree cleanup (run end, pause) or on
-worktree removal. On pause the order is: agent state merge, branch release (ADR 0106), lease release; a resume in
+worktree removal. On pause the order is: agent state merge with the snapshot update, pause artifacts, branch
+release (ADR 0106), lease release; a resume in
 the same process waits for that lease release (bounded by `config.WORKTREE_LEASE_TIMEOUT_S`) before it restores
 the worktree. The heartbeat renews only its own lease (token); if the lease is
 gone or has been taken over, it does not recreate it. Writing/renewing/deleting the lease run
@@ -235,10 +237,18 @@ written during the pause (issue #50).
 - **The baseline is the run's own state, not the merged shared state.** The worktree is still not re-seeded, so the
   run does not see values that other runs wrote meanwhile. Comparing against the shared state would make them look
   like deletions by this run.
-- **Failed merge:** the file keeps its previous snapshot, so that its changes are merged next time and are not lost.
-- **Order at a pause:** the state is merged and the snapshot updated before the workspace is stored as a pause
-  artifact (ADR 0075). A resume restores that copy; with the old order it would bring back the old snapshot.
+- **Each file on its own:** the two state files are merged independently. If one fails, the other is still merged and
+  gets its new snapshot. A failed merge does not keep the pause artifacts from being stored.
+- **Failed merge:** the file keeps its previous snapshot, so that its changes are merged at the next pause or at the
+  run end. That later merge can still overwrite a newer value of another run.
+- **Reject and cancel:** the merge is not tried again when a paused run is rejected or canceled. Its worktree is
+  removed, and changes whose merge had failed at the pause are lost. This is accepted: the run was discarded, and
+  these paths stay simple.
+- **Order at a pause:** the state is merged and the snapshot updated before the workspace is stored as the
+  `workspace-bundle` artifact (ADR 0075). A resume restores that copy; with the old order it would bring back the
+  old snapshot.
 - **Unchanged:** if this run changes a value again after the pause, its value wins over a newer one from another run.
   A deletion still does not remove a value that another run has changed.
-- **Remaining gap:** a process that dies between the merge and the update of the snapshot leaves the old snapshot
-  behind. The changes are then applied again, as before this amendment.
+- **Remaining gaps:** if the process dies between the merge and the update of the snapshot, or the update fails (for
+  example on a full disk), the old snapshot stays. The same holds once for runs that were already paused when this
+  change is deployed. Their changes are then applied again, as before this amendment.
