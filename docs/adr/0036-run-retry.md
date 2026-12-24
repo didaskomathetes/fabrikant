@@ -5,7 +5,7 @@
 **Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review);
 amendment 2026-10-26 (accepted 2026-10-28): `max_wait`, canonical trigger keys, store contract for
 uniqueness and claim — the review points that did not reach `main` with the closed amendment PR; references fixed 2026-12-02;
-amendment 2026-12-24 proposed: default retry policy of the bundled templates (#68)
+amendment 2026-12-24 (accepted 2026-12-24): default retry policy of the bundled templates (#68)
 **Implementation:** shipped (`src/fabrikant/retry.py`; blocked by ADR 0035 and ADR 0043)
 **Builds on:** ADR 0035 (failure classification).
 **Amends:** ADR 0012 (retry *within* a step), ADR 0025 (alert dedup), ADR 0034 (run model;
@@ -237,9 +237,9 @@ stateDiagram-v2
 - (−) Cron ticks are dropped while a chain is running.
 - (−) One more persistent state (chains) besides the runs; moves into the run store with the SQL store (ADR 0034).
 
-## Amendment 2026-12-24 (proposed): default retry policy of the bundled templates
+## Amendment 2026-12-24: default retry policy of the bundled templates
 
-**Status:** Proposed. It takes effect when the maintainer accepts it; #68 implements it.
+**Status:** Accepted (2026-12-24); implementation: #68.
 
 **Context.** Retry is off by default and set per loop (decision 1). No bundled template (ADR 0067) sets it, so a template
 run that ends `interrupted` or `transient` strands its issue or pull request, which is the loss this ADR was written
