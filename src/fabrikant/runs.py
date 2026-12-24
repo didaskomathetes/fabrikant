@@ -358,7 +358,9 @@ class _Uncounted:
             self.restore()
 
     def drop(self) -> None:
-        """Leave the priority count (call under `_slots_cond`); no-op if already out."""
+        """Leave the priority count (call under `_slots_cond`); no-op if already out.
+
+        No notify: no waiter depends on the count, and mutual wake-ups would spin."""
         if not self.active:
             _change_priority(self.scope, -1)
             self.active = True
@@ -373,8 +375,8 @@ class _Uncounted:
 def _await_slot(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
     """Wait (call under `_slots_cond`) until the claim can be checked. False: a non-blocking claim yields.
 
-    Waiting for a slot, a busy key or the loop's own slot is counted, also after a pause was found before;
-    only the loop-slot-only wait leaves the count."""
+    Waiting for a project slot or a busy key is counted, also after a pause was found before;
+    waiting only for the loop's own slot is not (ADR 0028)."""
     while not (request.is_free() and (request.blocking or not request.must_yield())):
         if not request.blocking:
             return False
@@ -419,7 +421,8 @@ def _read_pause(request: _ClaimRequest, retry: _StoreRetry, uncounted: _Uncounte
 def _wait_on_pause(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
     """Wait uncounted on a known pause re-check (ADR 0043); False: a non-blocking claim cannot be granted.
 
-    Stays uncounted after the wait until `_await_slot`, `_reserve` or `_take`'s `finally` restores the count."""
+    Stays uncounted after the wait until `_await_slot` or `_take` restores the count. The wait is bounded
+    because a decision (approve/reject) does not notify the condition."""
     if not request.blocking:
         return False
     with _slots_cond:
