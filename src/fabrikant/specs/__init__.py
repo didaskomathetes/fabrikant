@@ -106,8 +106,6 @@ from .core import (
 from .core import (
     _validate_alert_trigger as _validate_alert_trigger,
 )
-
-# Validation helpers moved to :mod:`fabrikant.specs.validation` (re-exported through ``core``).
 from .core import (
     _validate_approval_when as _validate_approval_when,
 )

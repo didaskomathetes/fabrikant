@@ -41,7 +41,7 @@ from ..hosting import registered_providers
 from ..hosting.select import HOSTING_KEY
 from ..i18n import t as _t
 from ..runs import LOCK_KEY_SEP
-from ..sandbox import (
+from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
     RESTART_ON_LOST_SANDBOX_KEY,
     RESULT_BRANCHES_KEY,
     STEP_IMAGE_KEY,

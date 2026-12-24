@@ -84,7 +84,7 @@ from ..hosting import registered_providers as registered_providers
 from ..hosting.select import HOSTING_KEY as HOSTING_KEY
 from ..relay.config import expand_loops as expand_relay_loops
 from ..runs import LOCK_KEY_SEP as LOCK_KEY_SEP
-from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
+from ..sandbox import (
     RESTART_ON_LOST_SANDBOX_KEY as RESTART_ON_LOST_SANDBOX_KEY,
 )
 from ..sandbox import (
