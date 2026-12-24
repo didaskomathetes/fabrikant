@@ -27,7 +27,6 @@ from mcp.types import TextContent
 
 from fabrikant import api_tokens, auth, config, mcp_hosted, mcp_server, server
 from fabrikant.decisions import service as decisions
-from fabrikant.i18n import t
 from fabrikant.mcp_asgi import FORBIDDEN, MAX_BODY_BYTES, UNAUTHORIZED, HttpResponse, only_tools
 from fabrikant.secrets import MASKED_VALUE
 
@@ -200,7 +199,7 @@ def test_the_hosted_server_refuses_a_writing_tool_without_a_bound_caller(project
 
     content = result.content[0]
     assert result.is_error and isinstance(content, TextContent)
-    assert t("mcp.no_caller", tool="start_run") in content.text
+    assert mcp_server.NO_CALLER.format(tool="start_run") in content.text
     assert started == []
 
 

@@ -16,6 +16,7 @@
 
 ## Language
 - write docs (README, ADRs), issues, PR descriptions, commit messages, comments and docstrings in English.
+- only user-facing messages are translated (`FABRIKANT_LANG`). Model prompts, system prompts, MCP instructions and prompt framing stay fixed English; prompts may quote user-facing message text but their instructions must not depend on the language. Stored identifiers and names stay English, and replay comparison must not depend on the language (compare structured statuses/verdicts, not translated summaries).
 
 ## Commits and pull request titles
 - use Conventional Commits (`type(scope): description`) for every commit subject and every PR title; the PR title becomes the squash commit on `main`, which automatic semantic versioning will read.

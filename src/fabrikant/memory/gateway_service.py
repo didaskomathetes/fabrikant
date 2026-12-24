@@ -44,6 +44,7 @@ from ..httpsafe import urlopen as _urlopen
 from ..i18n import t
 from ..mcp_asgi import (
     FORBIDDEN,
+    HOSTED_ORIGIN_REFUSED,
     INVALID_REQUEST,
     MAX_BODY_BYTES,
     UNAUTHORIZED,
@@ -76,6 +77,25 @@ TOOL_NAMES = tuple(TOOLS)
 _UNTRUSTED_TOOL = "memory_proposed_in_run"
 _TRUSTED = "trusted"
 _UNAPPROVED = "unapproved"
+
+# Fixed English MCP tool descriptions (model inputs never depend on FABRIKANT_LANG).
+_TOOL_LIST_DESCRIPTION = "List the approved project and global memories readable by this run"
+_TOOL_GET_DESCRIPTION = "Get one approved memory readable by this run by its memory_id"
+_TOOL_SEARCH_DESCRIPTION = "Search the approved memories readable by this run for words in the query"
+_TOOL_PROPOSED_DESCRIPTION = (
+    "List this run's unapproved memory proposals with their scan verdict (unapproved data, never memory)"
+)
+# Fixed English MCP/tool/registration errors (agent/model inputs never depend on FABRIKANT_LANG).
+_UNKNOWN_ROUTE = "unknown route"
+_SESSION_UNKNOWN = "the memory session is unknown or has ended"
+_BAD_REGISTRATION = "the session registration must hold session_id, run_token and an optional nonce"
+_METHOD_NOT_ALLOWED = "method not allowed"
+_UPSTREAM_ERROR = "the memory server refused the read ({status}): {error}"
+_UPSTREAM_HTTP = "the memory server answered HTTP {status}"
+_UPSTREAM_UNREACHABLE = "the fabrikant server is unreachable"
+_UPSTREAM_DISABLED = "the memory gateway route is not enabled on the fabrikant server"
+_BAD_RESPONSE = "the fabrikant server returned a malformed memory response"
+_RESPONSE_TOO_LARGE = "the memory response is larger than {limit} bytes"
 
 _SERVICE_NAME = "fabrikant-memory-gateway"
 try:
@@ -227,12 +247,12 @@ class GatewayService:
             pass
         detail = _redact(detail, session, self.config.credential)[:300]
         if status == 401:
-            return t("memory_gateway.run_token_invalid")
+            return gateway.RUN_TOKEN_INVALID
         if status == 404:
-            return t("memory_gateway_service.upstream_disabled")
+            return _UPSTREAM_DISABLED
         if detail:
-            return t("memory_gateway_service.upstream_error", status=status, error=detail)
-        return t("memory_gateway_service.upstream_http", status=status)
+            return _UPSTREAM_ERROR.format(status=status, error=detail)
+        return _UPSTREAM_HTTP.format(status=status)
 
     def forward(self, session: Session, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """Forward one allowlisted tool call to the server and add only its trust framing.
@@ -240,7 +260,7 @@ class GatewayService:
         Raises :class:`GatewayError` for an unknown tool, an HTTP error, an unreachable server or a malformed
         response. Neither the gateway credential nor the run token is ever part of a message or log line."""
         if tool not in TOOLS:
-            raise GatewayError(t("memory_gateway.unknown_tool", known=", ".join(sorted(TOOLS))), status=404)
+            raise GatewayError(gateway.UNKNOWN_TOOL.format(known=", ".join(sorted(TOOLS))), status=404)
         body = json.dumps({"tool": tool, "arguments": dict(arguments)}).encode()
         headers = {
             "Authorization": f"Bearer {self.config.credential}",
@@ -263,15 +283,15 @@ class GatewayService:
             raise GatewayError(self._upstream_message(e.code, raw_error, session), status=e.code) from None
         except (urllib.error.URLError, OSError, TimeoutError, ValueError):
             log.warning("memory gateway tool %s failed: server unreachable", tool)
-            raise GatewayError(t("memory_gateway_service.upstream_unreachable")) from None
+            raise GatewayError(_UPSTREAM_UNREACHABLE) from None
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise GatewayError(t("memory_gateway_service.response_too_large", limit=MAX_RESPONSE_BYTES))
+            raise GatewayError(_RESPONSE_TOO_LARGE.format(limit=MAX_RESPONSE_BYTES))
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, RecursionError):
-            raise GatewayError(t("memory_gateway_service.bad_response")) from None
+            raise GatewayError(_BAD_RESPONSE) from None
         if not isinstance(payload, dict) or not isinstance(payload.get("result"), dict):
-            raise GatewayError(t("memory_gateway_service.bad_response"))
+            raise GatewayError(_BAD_RESPONSE)
         result = payload["result"]
         trust = _UNAPPROVED if tool == _UNTRUSTED_TOOL else _TRUSTED
         # Keep the server's result unchanged; only add the trust frame (and never let a server field forge it).
@@ -281,7 +301,7 @@ class GatewayService:
         """Resolve ``session_id`` and run one tool call (the direct path used in tests and by the MCP app)."""
         session = self.resolve(session_id)
         if session is None:
-            raise GatewayError(t("memory_gateway_service.session_unknown"), status=401)
+            raise GatewayError(_SESSION_UNKNOWN, status=401)
         return self.forward(session, tool, arguments or {})
 
     # ------------------------------------------------------------ HTTP: session registry
@@ -289,16 +309,16 @@ class GatewayService:
     def handle_registration(self, method: str, path: str, headers: Mapping[str, str], body: bytes) -> HttpResponse:
         """``POST /api/sessions`` and ``DELETE /api/sessions/<id>`` (gateway credential required)."""
         if _header(headers, "Origin"):
-            return _json(403, {"error": t("mcp.hosted_origin")})
+            return _json(403, {"error": HOSTED_ORIGIN_REFUSED})
         if not self._authorized(headers):
-            return _json(401, {"error": t("memory_gateway.unauthorized")})
+            return _json(401, {"error": gateway.UNAUTHORIZED})
         if path == gateway.SESSIONS_PATH and method == "POST":
             try:
                 payload = json.loads(body.decode("utf-8") or "{}")
             except (ValueError, UnicodeDecodeError, RecursionError):
                 payload = None
             if not isinstance(payload, dict):
-                return _json(400, {"error": t("memory_gateway_service.bad_registration")})
+                return _json(400, {"error": _BAD_REGISTRATION})
             session_id, run_token = payload.get("session_id"), payload.get("run_token")
             nonce = payload.get("nonce", "")
             if (
@@ -308,29 +328,29 @@ class GatewayService:
                 or not run_token.strip()
                 or not isinstance(nonce, str)
             ):
-                return _json(400, {"error": t("memory_gateway_service.bad_registration")})
+                return _json(400, {"error": _BAD_REGISTRATION})
             session = self.register(session_id.strip(), run_token.strip(), nonce)
             return _json(200, {"ok": True, "session_id": session.session_id, "nonce": session.nonce})
         prefix = gateway.SESSIONS_PATH + "/"
         if path.startswith(prefix) and method == "DELETE":
             session_id = urllib.parse.unquote(path[len(prefix) :]).strip("/")
             if not session_id:
-                return _json(400, {"error": t("memory_gateway_service.bad_registration")})
+                return _json(400, {"error": _BAD_REGISTRATION})
             self.revoke(session_id)
             return _json(200, {"ok": True})
         if path == gateway.SESSIONS_PATH or path.startswith(prefix):
-            return _json(405, {"error": t("memory_gateway_service.method_not_allowed")}, {"Allow": "POST, DELETE"})
-        return _json(404, {"error": t("api.unknown_route")})
+            return _json(405, {"error": _METHOD_NOT_ALLOWED}, {"Allow": "POST, DELETE"})
+        return _json(404, {"error": _UNKNOWN_ROUTE})
 
     # ------------------------------------------------------------ HTTP: MCP endpoint
 
     def _mcp_refusal(self, headers: Mapping[str, str]) -> HttpResponse | None:
         if _header(headers, "Origin"):
-            return jsonrpc_error(403, FORBIDDEN, t("mcp.hosted_origin"))
+            return jsonrpc_error(403, FORBIDDEN, HOSTED_ORIGIN_REFUSED)
         sid = self._session_id(headers)
         session = self.resolve(sid) if sid else None
         if session is None:
-            return jsonrpc_error(401, UNAUTHORIZED, t("memory_gateway_service.session_unknown"), realm=REALM)
+            return jsonrpc_error(401, UNAUTHORIZED, _SESSION_UNKNOWN, realm=REALM)
         return None
 
     def handle_mcp(self, headers: Mapping[str, str], body: bytes) -> HttpResponse:
@@ -339,10 +359,10 @@ class GatewayService:
         if refused is not None:
             return refused
         if len(body) > MAX_BODY_BYTES:
-            return jsonrpc_error(413, INVALID_REQUEST, t("memory_gateway.body_too_large", limit=MAX_BODY_BYTES))
+            return jsonrpc_error(413, INVALID_REQUEST, gateway.BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES))
         called = tool_calls(body)
         if any(name and name not in TOOLS for name in called):
-            return jsonrpc_error(404, INVALID_REQUEST, t("memory_gateway.unknown_tool", known=", ".join(sorted(TOOLS))))
+            return jsonrpc_error(404, INVALID_REQUEST, gateway.UNKNOWN_TOOL.format(known=", ".join(sorted(TOOLS))))
         sid = self._session_id(headers)
         session = self.resolve(sid)
         assert session is not None  # checked in _mcp_refusal  # nosec B101 # internal invariant, not input validation
@@ -361,14 +381,14 @@ class GatewayService:
                     {
                         "jsonrpc": "2.0",
                         "id": None,
-                        "error": {"code": INVALID_REQUEST, "message": t("memory_gateway_service.method_not_allowed")},
+                        "error": {"code": INVALID_REQUEST, "message": _METHOD_NOT_ALLOWED},
                     },
                     {"Allow": "POST"},
                 )
             return self.handle_mcp(headers, body)
         if clean == gateway.SESSIONS_PATH or clean.startswith(gateway.SESSIONS_PATH + "/"):
             return self.handle_registration(method, clean, headers, body)
-        return _json(404, {"error": t("api.unknown_route")})
+        return _json(404, {"error": _UNKNOWN_ROUTE})
 
     # ------------------------------------------------------------ MCP app
 
@@ -379,7 +399,7 @@ class GatewayService:
         def run(tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
             session = _session_var.get()
             if session is None:
-                raise ToolError(t("memory_gateway_service.session_unknown"))
+                raise ToolError(_SESSION_UNKNOWN)
             try:
                 return service.forward(session, tool, arguments)
             except GatewayError as e:
@@ -400,10 +420,10 @@ class GatewayService:
             return run(_UNTRUSTED_TOOL, {})
 
         for fn, name, description in (
-            (memory_list, "memory_list", t("memory_gateway_service.tool_list")),
-            (memory_get, "memory_get", t("memory_gateway_service.tool_get")),
-            (memory_search, "memory_search", t("memory_gateway_service.tool_search")),
-            (memory_proposed_in_run, _UNTRUSTED_TOOL, t("memory_gateway_service.tool_proposed")),
+            (memory_list, "memory_list", _TOOL_LIST_DESCRIPTION),
+            (memory_get, "memory_get", _TOOL_GET_DESCRIPTION),
+            (memory_search, "memory_search", _TOOL_SEARCH_DESCRIPTION),
+            (memory_proposed_in_run, _UNTRUSTED_TOOL, _TOOL_PROPOSED_DESCRIPTION),
         ):
             server.add_tool(fn, name=name, description=description)
         return server
@@ -433,7 +453,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self._send(
                 _json(
                     413,
-                    {"error": t("memory_gateway.body_too_large", limit=MAX_BODY_BYTES)},
+                    {"error": gateway.BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES)},
                 )
             )
             return None

@@ -169,7 +169,7 @@ a secret manager is actually introduced (epic #114, phase 3).
 |---|---|---|
 | Step pod not scheduled or image missing | client: startup timeout, separate from the step timeout | step fails, `environment` |
 | Network isolation not in force | the isolation gate (init container, from #136) | pod fails before any untrusted code runs; step fails, `environment` |
-| Command exceeds its timeout | caller, as with Docker | `stop()` deletes the pod; exchange discarded |
+| Command exceeds its timeout | caller, as with Docker | shell step: `stop()` deletes the pod, exchange discarded; agent step: its changes are taken over first (ADR 0082) |
 | Missing or rejected result bundle | orchestrator (ADR 0054 checks) | step fails, `environment`, whatever the exit code |
 | Oversized output from the pod | client, while reading, before it holds the data | step fails, `environment` |
 | Kubernetes API unreachable | client | step fails, `transient` |
