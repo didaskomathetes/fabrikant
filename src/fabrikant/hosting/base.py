@@ -477,7 +477,7 @@ class Provider(ABC):
     def default_branch(self, ref: str) -> str:
         """The repository's default branch, a protected branch of every project (ADR proposal 0078, decision 8).
 
-        Default: not supported (a documented gap: GitHub only so far; fabrikant then protects the configured and the
+        Default: not supported (a documented gap for some hosts; fabrikant then protects the configured and the
         built-in branches)."""
         raise HostingNotSupported(f"{self.name}: default_branch")
 
