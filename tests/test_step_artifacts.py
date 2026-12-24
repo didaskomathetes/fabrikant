@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -449,6 +450,18 @@ def test_tree_hash_ignores_tracked_artifact_paths(repo):
     base = step_artifacts.tree_hash(str(repo), ["coverage.xml"])
     (repo / "coverage.xml").write_text("v2")
     assert step_artifacts.tree_hash(str(repo), ["coverage.xml"]) == base
+
+
+def test_tree_hash_ignores_nested_repo_without_commits(repo, caplog):
+    """A nested `git init` without commit is skipped and reported (#66)."""
+    base = step_artifacts.tree_hash(str(repo))
+    nested = repo / "scratch"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    (nested / "x.txt").write_text("x\n")
+    with caplog.at_level(logging.WARNING):
+        assert step_artifacts.tree_hash(str(repo)) == base
+    assert "scratch" in caplog.text
 
 
 def test_tree_hash_ignores_harness_and_step_exchange_dirs(repo):

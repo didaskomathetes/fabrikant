@@ -69,7 +69,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import config, egress
+from . import config, egress, gitstage
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -210,10 +210,42 @@ refs=$(git bundle list-heads {in_bundle}) || exit {EX_EXCHANGE}
 if printf '%s\n' "$refs" | grep -q ' {_REMOTE_REFS}'; then
   {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
 fi
+stage_all() {{
+  spec=$(mktemp) || return 1
+  git status --porcelain -z --untracked-files=all | tr '\\0' '\\n' | while IFS= read -r entry; do
+    case "$entry" in
+      '?? '*/)
+        dir=${{entry#?? }}
+        dir=${{dir%/}}
+        if ! git -C "$dir" rev-parse -q --verify 'HEAD^{{commit}}' >/dev/null 2>&1; then
+          printf 'fabrikant-sandbox: skipping nested git repository without commits: %s (its files are not carried over)\\n' "$dir" >&2
+          [ -s "$spec" ] || printf ':(top)\\0' > "$spec"
+          printf ':(top,exclude,literal)%s\\0' "$dir" >> "$spec"
+        fi
+        ;;
+    esac
+  done
+  if [ -s "$spec" ]; then
+    GIT_LITERAL_PATHSPECS=0 git add -A --pathspec-from-file="$spec" --pathspec-file-nul
+  else
+    git add -A
+  fi
+  status=$?
+  rm -f "$spec"
+  return $status
+}}
+stage_carry() {{
+  raw=$(mktemp) || return 1
+  git {listing} {dirs} >"$raw" || {{ rm -f "$raw"; return 1; }}
+  tr '\\0' '\\n' <"$raw" | {{ grep -v '/$' || true; }} | tr '\\n' '\\0' >"$carried"
+  status=$?
+  rm -f "$raw"
+  return $status
+}}
 rc=0
 "$@" || rc=$?
-{{ git add -A && git {unstage} {dirs} \\
-  && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
+{{ stage_all && git {unstage} {dirs} \\
+  && carried=$(mktemp) && stage_carry \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && {_ENTRYPOINT_GIT} \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\
@@ -741,7 +773,10 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
         return head
     index_env = {"GIT_INDEX_FILE": str(tmpdir / "index"), **_GIT_IDENTITY}
     _git(workdir, "read-tree", "HEAD", env=index_env)
-    _git(workdir, "add", "-A", env=index_env)
+    plan = gitstage.add_all_plan(workdir)
+    for path in plan.skipped:
+        log.warning(t("gitstage.nested_repo_skipped", path=path))
+    _git(workdir, *plan.args, env={**index_env, **plan.env})
     _git(workdir, *_UNSTAGE_CARRY, *carry, env=index_env)
     if carried := _carry_files(workdir, carry, env=index_env):
         listing = "\0".join(carried).encode(errors="surrogateescape")
