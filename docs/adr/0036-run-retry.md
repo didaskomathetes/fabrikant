@@ -4,7 +4,8 @@
 
 **Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review);
 amendment 2026-10-26 (accepted 2026-10-28): `max_wait`, canonical trigger keys, store contract for
-uniqueness and claim — the review points that did not reach `main` with the closed amendment PR; references fixed 2026-12-02
+uniqueness and claim — the review points that did not reach `main` with the closed amendment PR; references fixed 2026-12-02;
+amendment 2026-12-24 proposed: default retry policy of the bundled templates (#68)
 **Implementation:** shipped (`src/fabrikant/retry.py`; blocked by ADR 0035 and ADR 0043)
 **Builds on:** ADR 0035 (failure classification).
 **Amends:** ADR 0012 (retry *within* a step), ADR 0025 (alert dedup), ADR 0034 (run model;
@@ -235,3 +236,52 @@ stateDiagram-v2
   the same trigger). Keep `max` small for such loops.
 - (−) Cron ticks are dropped while a chain is running.
 - (−) One more persistent state (chains) besides the runs; moves into the run store with the SQL store (ADR 0034).
+
+## Amendment 2026-12-24 (proposed): default retry policy of the bundled templates
+
+**Status:** Proposed. It takes effect when the maintainer accepts it; #68 implements it.
+
+**Context.** Retry is off by default and set per loop (decision 1). No bundled template (ADR 0067) sets it, so a template
+run that ends `interrupted` or `transient` strands its issue or pull request, which is the loss this ADR was written
+to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what an aborted run left behind, and
+`develop` was to wait until that was clarified (#267). Since then:
+
+- ADR 0082 is implemented: a new run for the same target continues from the last checkpoint of the failed one.
+- The `pr` step returns an open pull request of the same head branch instead of creating a second one.
+
+**Decision.**
+
+1. **The bundled templates carry a default policy:**
+
+   | Template | `max` | `backoff` | `on` | `max_wait` |
+   |---|---|---|---|---|
+   | `develop`, `hotfix`, `review-pr` | 3 | `[5m, 30m, 2h]` | `interrupted`, `transient` | `24h` |
+   | `docs`, `dogfood` | 1 | `[5m]` | `interrupted`, `transient` | `24h` |
+   | `bugfix-hitm`, `escalation` | none | | | |
+
+   `docs` and `dogfood` open their pull request only after an approval, and every attempt that gets there asks again.
+   `bugfix-hitm` has three human gates and is restarted by hand; `escalation` waits for a human anyway.
+2. **Precedence:** `retry` of the loop instance, then `retry` of the project, then the template default. Exactly one
+   block applies as a whole, as in decision 1. A template default therefore never replaces a project policy, also not a
+   project-wide `max: 0`.
+3. **Cron:** the template default does not apply to a loop with a cron trigger. The interval validation of decision 2
+   could otherwise reject a spec that was valid before the upgrade.
+4. **Everything else stays opt-in.** A loop without a bundled template has no retry unless its spec sets one. #267 is no
+   longer a precondition for `develop`; it stays open for steps whose side effects are not safe to repeat.
+
+Decision 7 is unchanged: `reconcile` starts no second run for a trigger that already had one.
+
+**Consequences.**
+
+- (+) Template loops recover from restarts and short outages without any setting.
+- (−) The behaviour of existing installations changes with the upgrade: template loops start up to `max` additional runs
+  per trigger, which costs model usage. The release notes must say so and name `retry: {max: 0}` as the way back.
+- (−) An attempt starts the loop from its first step. A run that failed after opening its pull request runs the builder
+  again on the same branch.
+- (−) The run-failure alert of such a run comes only when its attempts are used up (decision 6).
+
+**Rejected alternatives.**
+
+- **Template policy as an ordinary loop `retry`:** replaces the project policy silently.
+- **Default for all loops in the engine:** also hits loops whose steps are not safe to repeat.
+- **Keep the opt-in and only document it:** the loss stays the default for everyone who starts from a template.
