@@ -9,6 +9,7 @@ secret scan, rebased onto the current base. The git step's branch start point pi
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -148,6 +149,24 @@ def test_save_stores_the_worktree_state_without_touching_the_run(tmp_path, store
     # The same state again: nothing stored (the snapshot is content-addressed).
     again = checkpoint.save(wt, PROJECT, RUN_OLD, store, last_sha=found.sha)
     assert again.outcome is checkpoint.SaveOutcome.UNCHANGED and again.sha == found.sha
+
+
+def test_save_skips_and_logs_nested_repo_without_commits(tmp_path, store, caplog):
+    """A nested `git init` without commit must not fail the checkpoint snapshot (#66)."""
+    origin = _repo(tmp_path / "origin")
+    wt = _clone(origin, tmp_path / "wt")
+    _write(wt, "file.txt", "work in progress\n")
+    nested = wt / "scratch"
+    nested.mkdir()
+    _sh(nested, "init", "-q")
+    _write(nested, "x.txt", "x\n")
+    _record(RUN_OLD)
+    with caplog.at_level(logging.WARNING):
+        res = checkpoint.save(wt, PROJECT, RUN_OLD, store)
+    assert res.saved, res
+    assert "scratch" in caplog.text
+    assert _sh(wt, "show", f"{res.sha}:file.txt") == "work in progress"
+    assert _sh(wt, "ls-tree", "-r", "--name-only", res.sha).splitlines() == ["file.txt"]
 
 
 def test_save_keeps_staging_and_merge_state(tmp_path, store):
