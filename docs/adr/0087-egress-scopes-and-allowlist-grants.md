@@ -1,7 +1,8 @@
 # ADR 0087: Egress requirements, scopes, per-run credentials and approved allowlist additions (amends ADR 0051)
 
 **Status:** Accepted (2026-12-15; planned for 0.4.x; the open questions below are still undecided, and the
-proxy choice stands only if the reconfigure test of question 3 passes)
+proxy choice stands only if the reconfigure test of question 3 passes);
+amendment 2026-12-24 proposed: the server side as a client of the shared proxy (#938)
 **Relates to:** issue #484; ADR 0051 (egress default-deny), ADR 0054 (sandbox), ADR 0075 (Kubernetes), ADR 0078
 (decision requests); issues #142, #173, #431, #443, #477, #478, #483, #485, #494, #516
 **Would amend (on acceptance):** ADR 0051
@@ -105,3 +106,53 @@ Not decided. Each has a recommendation.
 7. **A `*` entry** (all hosts, to "switch egress off" while traffic stays logged). Recommendation: not allowed.
 8. **Roles of `remove`, `deactivate` and `reactivate`**: see the ADR for #483. Deactivation by an archive is part of the
    approved archive and needs no request of its own.
+
+## Amendment 2026-12-24 (proposed): the server side as a client of the shared proxy
+
+**Status:** Proposed. It takes effect when the maintainer accepts it; #938 implements it after #484.
+
+**Context.** The server, the dispatcher and the run Job pods (ADR 0102) hold the most valuable credentials and run every
+unsandboxed shell step, but they connect to the internet directly. The optional server NetworkPolicy (#566) filters by
+IP range and port, so it still allows every public address on 443. #938 asked for a domain allowlist with a proxy
+instance of its own, for the reason ADR 0078 gives for the chat proxy: Tinyproxy has one filter per instance. Decision 1
+of this ADR replaces Tinyproxy with a proxy that has per-client rules, so that reason no longer applies.
+
+**Decision.** Kubernetes only, off by default.
+
+1. **One proxy, one allowlist per client.** The server side (server, dispatcher, run Job pods and the unsandboxed shell
+   steps they start) uses the shared proxy with an allowlist of its own. The lists are disjoint in effect: a server
+   entry never opens a host for a sandbox, and an installation or project entry never opens one for the server side.
+2. **A port of its own separates the clients.** The proxy listens on a second port for the server side and selects the
+   allowlist by the port a client connected to. NetworkPolicies admit only the server-side pods to that port;
+   execution and chat pods cannot reach it. The server side also has its own credential (open question 5). Both are
+   required: a leaked credential does not help a sandbox, and the port alone does not identify the client.
+3. **The server-side allowlist is static configuration**, a chart value, and is not stored in the database. This is an
+   exception to decision 5. The server manages the database list, so a wrong entry there could cut off the server that
+   is needed to correct it. Changing it is also meant to be an administrator's task: it decides where the installation's
+   own credentials can go, so only whoever deploys the installation can change it, and no run, spec or decision request
+   (`egress_change`) can. An invalid entry fails closed.
+4. **The proxy starts and serves the server side without the server or the database.** Only the installation and project
+   entries depend on them.
+5. **Two modes, for the server port only.** `report-only` lets requests pass and logs the domains that are not listed;
+   the direct route stays open. `enforce` refuses them and removes the public-internet rule from the NetworkPolicies of
+   the server-side pods, so that the proxy is their only way out. The database, cluster DNS, the Kubernetes API and
+   in-cluster services never go through the proxy.
+6. **The chat proxy stays as it is** (open question 6).
+
+**Consequences.**
+
+- (+) No second proxy to deploy, patch and monitor, and one log format for all denials.
+- (+) The pods with the most credentials no longer have the loosest egress rule.
+- (−) The proxy becomes a shared point of failure: when it is down or restarts, the server side loses its internet access
+  together with the sandboxes. The result of the reload test (open question 3) matters more.
+- (−) The separation of the lists rests on the proxy configuration. It needs tests against the real proxy in both
+  directions: a sandbox cannot reach the server port, and neither client gets a host of the other list.
+- (−) #938 waits for #484 and its dependencies. Until then the optional NetworkPolicy of #566 is the only restriction.
+- (−) An allowed host remains a channel (ADR 0051). The allowlist complements #477, it does not replace it.
+
+**Rejected alternatives.**
+
+- **A second Tinyproxy for the server side now:** available sooner, but #484 would make it redundant.
+- **Separation by credential only:** one leaked credential would open the server's list to a sandbox.
+- **Server entries in the database:** the server could lock itself out.
+- **Adding the server's hosts to the installation entries:** every sandbox could reach them.
