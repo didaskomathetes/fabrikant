@@ -18,6 +18,7 @@ from fabrikant import config, pause, retry_chains, specs
 from fabrikant.hosting import Issue, PullRequest
 from fabrikant.retry import RetryPolicy
 from fabrikant.retry_chains import (
+    BACKFILL_STAGGER,
     CHAIN_TRANSITIONS,
     BackfillSummary,
     ChainAction,
@@ -1838,8 +1839,38 @@ def test_backfill_retryable_last_run_is_pending(runs_dir, store, kind):
     assert backfill() == BackfillSummary(pending=1)
     chain = store.get("p", "l", ISSUE_KEY)
     assert (chain.state, chain.last_run_id) == (ChainState.PENDING, "r1")
-    # Run finished long ago → 5m backoff elapsed → due from now on.
-    assert chain.next_attempt_at == NOW.isoformat()
+    # Run finished long ago → 5m backoff elapsed → staggered one tick after now.
+    assert chain.next_attempt_at == (NOW + BACKFILL_STAGGER).isoformat()
+
+
+def test_backfill_staggers_pending_chains_per_loop(runs_dir, store):
+    """The n-th pending chain of a loop is due at least n * 60 s after now."""
+    run, backfill = _mk_backfill(runs_dir, store)
+    run("r1", 42, kind="transient", finished="2026-01-01T00:10:00+00:00")
+    run("r2", 43, kind="transient", finished="2026-01-01T00:10:00+00:00")
+    run("r3", 44, kind="transient", finished="2026-01-01T00:10:00+00:00")
+    assert backfill() == BackfillSummary(pending=3)
+    dues = sorted(store.get("p", "l", f"issue:owner/repo#{n}").next_attempt_at for n in (42, 43, 44))
+    assert dues == [(NOW + BACKFILL_STAGGER * i).isoformat() for i in (1, 2, 3)]
+
+
+def test_backfill_stagger_ignores_exhausted_and_resets_per_loop(runs_dir, store):
+    """Exhausted chains do not consume a stagger slot; every loop starts at one."""
+    spec = _spec(loop_retry={"max": 3})
+    spec["loops"]["l2"] = {
+        "triggers": [{"type": "on_issue", "repo": "owner/repo"}],
+        "retry": {"max": 3},
+    }
+    run, backfill = _mk_backfill(runs_dir, store, spec=spec)
+    run("r1", 42, kind="transient", finished="2026-01-01T00:10:00+00:00")
+    run("r2", 43, kind="environment", finished="2026-01-01T00:10:00+00:00")
+    run("r3", 44, kind="transient", finished="2026-01-01T00:10:00+00:00")
+    run("r4", 45, kind="transient", loop="l2", finished="2026-01-01T00:10:00+00:00")
+    assert backfill() == BackfillSummary(pending=3, exhausted=1)
+    l1 = sorted(store.get("p", "l", f"issue:owner/repo#{n}").next_attempt_at for n in (42, 44))
+    assert l1 == [(NOW + BACKFILL_STAGGER * i).isoformat() for i in (1, 2)]
+    assert store.get("p", "l", "issue:owner/repo#43").state is ChainState.EXHAUSTED
+    assert store.get("p", "l2", "issue:owner/repo#45").next_attempt_at == (NOW + BACKFILL_STAGGER).isoformat()
 
 
 def test_backfill_respects_backoff_for_recent_run(runs_dir, store):
@@ -1980,8 +2011,8 @@ def test_backfill_skips_error_spec(runs_dir, store):
     assert store.all() == []
 
 
-def test_backfill_pending_chain_starts_with_scheduler(due_env, runs_dir):
-    """End-to-end: the backfill creates a due chain, the first tick starts the attempt."""
+def test_backfill_pending_chain_starts_with_scheduler(due_env, runs_dir, monkeypatch):
+    """End-to-end: the backfill creates a staggered chain, a later tick starts the attempt."""
     store = due_env["store"]
     _write_run(
         runs_dir,
@@ -1995,6 +2026,9 @@ def test_backfill_pending_chain_starts_with_scheduler(due_env, runs_dir):
         },
     )
     assert backfill_chains(projects=due_env["projects"], store=store, now=NOW) == BackfillSummary(pending=1)
+    assert store.get("p", "l", ISSUE_KEY).next_attempt_at == (NOW + BACKFILL_STAGGER).isoformat()
+    assert start_due_attempts(due_env["projects"]) == []
+    monkeypatch.setattr(config, "utcnow", lambda: NOW + BACKFILL_STAGGER)
     assert len(start_due_attempts(due_env["projects"])) == 1
     assert store.get("p", "l", ISSUE_KEY).is_claimed
 
@@ -2037,6 +2071,7 @@ def test_backfill_multiple_old_runs_get_full_budget(due_env, runs_dir, monkeypat
     assert backfill_chains(projects=due_env["projects"], store=store, now=NOW) == BackfillSummary(pending=1)
     chain = store.get("p", "l", ISSUE_KEY)
     assert chain.last_run_id == "r2"
+    monkeypatch.setattr(config, "utcnow", lambda: NOW + BACKFILL_STAGGER)
     assert len(start_due_attempts(due_env["projects"])) == 1
     due_env["submitted"][0]()
     assert (started[0]["attempt"], started[0]["retry_of"]) == (1, "r2")
@@ -2060,6 +2095,7 @@ def test_backfill_pending_chain_for_gone_trigger_dismisses_on_first_tick(due_env
         },
     )
     assert backfill_chains(projects=due_env["projects"], store=store, now=NOW) == BackfillSummary(pending=1)
+    monkeypatch.setattr(config, "utcnow", lambda: NOW + BACKFILL_STAGGER)
     assert len(start_due_attempts(due_env["projects"])) == 1
     due_env["submitted"][0]()  # worker queries GitHub
     chain = store.get("p", "l", ISSUE_KEY)
