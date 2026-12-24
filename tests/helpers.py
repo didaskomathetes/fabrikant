@@ -121,7 +121,7 @@ class ProcessTreeProbe:
         self.command = [
             "sh",
             "-c",
-            f"exec 3>{write_end}; sh -c 'printf \"started\\n\" >&3; exec sleep 60' & wait",
+            f"exec 3>{write_end}; sh -c 'printf \"started\\n\" >&3; exec sleep 60' >/dev/null 2>&1 & wait",
         ]
         self._data = b""
         self._no_writer = False
