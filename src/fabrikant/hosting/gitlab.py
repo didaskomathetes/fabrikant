@@ -786,13 +786,27 @@ class GitLabProvider(Provider):
         )
 
     # -- API commits (commit_via: api) ---------------------------------------
+    def _file_exists(self, ref: str, path: str, revision: str) -> bool:
+        """Whether ``path`` exists at ``revision`` (GitLab returns 404 for a missing file or revision)."""
+        query = urllib.parse.urlencode({"ref": revision})
+        encoded = urllib.parse.quote(path, safe="")
+        try:
+            self._request("GET", f"/projects/{self._pid(ref)}/repository/files/{encoded}?{query}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            raise
+        return True
+
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         actions = []
+        revision = start_sha or start_branch or branch
         for f in files:
             if f.get("deleted"):
                 actions.append({"action": "delete", "file_path": f["path"]})
             else:
-                actions.append({"action": "create", "file_path": f["path"], "content": f["content"]})
+                action = "update" if self._file_exists(ref, f["path"], revision) else "create"
+                actions.append({"action": action, "file_path": f["path"], "content": f["content"]})
         payload: dict[str, Any] = {"branch": branch, "commit_message": message, "actions": actions}
         if start_sha:
             # branch does not exist yet — base it on the commit ``start_sha`` (GitLab creates it)

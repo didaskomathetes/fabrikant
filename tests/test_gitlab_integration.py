@@ -484,6 +484,29 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     assert listed.stdout.split() == [head, ref], f"GitLab does not serve the pushed ref back: {listed.stdout!r}"
 
 
+def test_commit_files_updates_an_existing_file_and_creates_a_new_one(instance, provider, project, repo):
+    """A target-repo spec change rewrites an existing file: GitLab must get ``update`` for it, not ``create``."""
+    main = instance.call("GET", f"/projects/{project['id']}")["default_branch"]
+    revision = instance.call("GET", f"/projects/{project['id']}/repository/branches/{main}")["commit"]["id"]
+    branch = f"files-{uuid.uuid4().hex[:6]}"
+    provider.commit_files(
+        repo,
+        branch,
+        "update spec and add a file",
+        [
+            {"path": "README.md", "content": "updated\n"},
+            {"path": "new.txt", "content": "new\n"},
+        ],
+        start_branch=main,
+        start_sha=revision,
+    )
+    files = f"/projects/{project['id']}/repository/files"
+    existing = instance.call("GET", f"{files}/README.md?ref={branch}")
+    new = instance.call("GET", f"{files}/new.txt?ref={branch}")
+    assert base64.b64decode(existing["content"]).decode() == "updated\n"
+    assert base64.b64decode(new["content"]).decode() == "new\n"
+
+
 def test_sync_tracking_ref_against_gitlab(instance, provider, project, repo, tmp_path, monkeypatch):
     """A re-triggered run asks GitLab whether its work branch exists (issue #323): an existing branch is
     fetched, a missing one is reported as absent (not as an error) and its stale tracking ref is dropped."""

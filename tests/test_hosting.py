@@ -599,6 +599,7 @@ class TestGitLabApiSurface:
     def test_commit_files_create_delete_author(self, monkeypatch):
         rec = _Recorder({"/repository/commits": {"id": "abc123"}})
         _install(monkeypatch, rec)
+        monkeypatch.setattr(GitLabProvider, "_file_exists", lambda self_, ref, path, revision: False)
         sha = GitLabProvider().commit_files(
             "o/n",
             "feat",
@@ -619,6 +620,7 @@ class TestGitLabApiSurface:
     def test_commit_files_no_author(self, monkeypatch):
         rec = _Recorder({"/repository/commits": {"id": "abc"}})
         _install(monkeypatch, rec)
+        monkeypatch.setattr(GitLabProvider, "_file_exists", lambda self_, ref, path, revision: False)
         GitLabProvider().commit_files("o/n", "feat", "m", [{"path": "a", "content": "1"}])
         payload = rec.calls[0][2]
         assert payload is not None and "author_name" not in payload
@@ -1610,11 +1612,83 @@ def test_github_delete_branch_ignores_a_branch_that_is_gone(monkeypatch):
         GitHubProvider().delete_branch("o/n", "b")
 
 
+def test_gitlab_commit_files_updates_existing_and_creates_new_path(monkeypatch):
+    """A target-repo spec change rewrites an existing spec: GitLab requires ``update``, not ``create``."""
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def request(self_, method, path, payload=None, *, raw=False):
+        calls.append((method, path, payload))
+        if method == "GET":
+            if path.startswith("/projects/o%2Fn/repository/files/docs%2Fspec.yaml?ref=s1"):
+                return {"file_path": "docs/spec.yaml"}
+            raise _http_error(404)
+        return {"id": "abc"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", request)
+    sha = GitLabProvider().commit_files(
+        "o/n",
+        "fabrikant/spec-change/dr_1",
+        "m",
+        [
+            {"path": "docs/spec.yaml", "content": "new"},
+            {"path": "docs/new.yaml", "content": "new"},
+            {"path": "old.txt", "deleted": True},
+        ],
+        start_branch="main",
+        start_sha="s1",
+    )
+    assert sha == "abc"
+    assert [path for method, path, _ in calls if method == "GET"] == [
+        "/projects/o%2Fn/repository/files/docs%2Fspec.yaml?ref=s1",
+        "/projects/o%2Fn/repository/files/docs%2Fnew.yaml?ref=s1",
+    ]
+    payload = calls[-1][2]
+    assert payload is not None
+    assert payload["actions"] == [
+        {"action": "update", "file_path": "docs/spec.yaml", "content": "new"},
+        {"action": "create", "file_path": "docs/new.yaml", "content": "new"},
+        {"action": "delete", "file_path": "old.txt"},
+    ]
+
+
+def test_gitlab_commit_files_lookup_uses_start_branch_or_branch_as_revision(monkeypatch):
+    paths: list[str] = []
+
+    def request(self_, method, path, payload=None, *, raw=False):
+        if method == "GET":
+            paths.append(path)
+            raise _http_error(404)
+        return {"id": "abc"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", request)
+    GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}], start_branch="main")
+    GitLabProvider().commit_files("o/n", "b2", "m", [{"path": "a", "content": "1"}])
+    assert [p.split("?", 1)[1] for p in paths] == ["ref=main", "ref=b2"]
+
+
+def test_gitlab_commit_files_lookup_error_propagates(monkeypatch):
+    monkeypatch.setattr(
+        GitLabProvider, "_file_exists", lambda self_, ref, path, revision: (_ for _ in ()).throw(_http_error(500))
+    )
+    with pytest.raises(Exception, match="500|x"):
+        GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}])
+
+
+def test_gitlab_file_exists_only_swallows_404(monkeypatch):
+    monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: {"file_path": "a"})
+    assert GitLabProvider()._file_exists("o/n", "dir/a.py", "s1") is True
+    monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: (_ for _ in ()).throw(_http_error(404)))
+    assert GitLabProvider()._file_exists("o/n", "dir/a.py", "s1") is False
+    monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: (_ for _ in ()).throw(_http_error(500)))
+    with pytest.raises(Exception, match="500|x"):
+        GitLabProvider()._file_exists("o/n", "dir/a.py", "s1")
+
+
 def test_gitlab_commit_files_start_sha_and_delete_branch(monkeypatch):
     rec = _Recorder({"/repository/commits": {"id": "abc"}})
     _install(monkeypatch, rec)
     GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}], start_branch="main", start_sha="s1")
-    payload = rec.calls[0][2]
+    payload = next(body for method, _, body in rec.calls if method == "POST")
     assert payload is not None and payload["start_sha"] == "s1" and "start_branch" not in payload
 
     GitLabProvider().delete_branch("o/n", "fabrikant/spec-change/dr_1")
