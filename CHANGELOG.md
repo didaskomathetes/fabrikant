@@ -25,6 +25,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
   existing installs are migrated once via `docs/sonarqube.md` (#530).

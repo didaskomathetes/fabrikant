@@ -507,6 +507,33 @@ def test_commit_files_updates_an_existing_file_and_creates_a_new_one(instance, p
     assert base64.b64decode(new["content"]).decode() == "new\n"
 
 
+def test_spec_change_opens_a_merge_request_for_an_existing_spec(instance, provider, project, repo, monkeypatch):
+    """A target-repo spec change for an existing spec opens its MR on GitLab through ``ensure_pull_request``."""
+    from fabrikant.decisions import model, spec_change
+
+    monkeypatch.setattr(spec_change, "_host", lambda req: provider)
+    main = provider.default_branch(repo)
+    revision = instance.call("GET", f"/projects/{project['id']}/repository/branches/{main}")["commit"]["id"]
+    req = model.DecisionRequest(
+        id=model.new_request_id(),
+        kind=spec_change.KIND,
+        source="mcp:1",
+        subject={
+            "spec": {"project": "p", "source": spec_change.SOURCE_TARGET_REPO, "path": "README.md", "repo": repo},
+            "source_revision": revision,
+            "content": "updated\n",
+            "changes": ["README.md changed"],
+        },
+        requested_by="mcp:1",
+        requested_at="2026-01-01T00:00:00.000000Z",
+        project="p",
+    )
+    ref = spec_change.ensure_pull_request(req)
+    assert provider.get_pr(repo, ref["number"]).head_ref == spec_change.branch_name(req)
+    files = _eventually(lambda: provider.pr_files(repo, ref["number"]))
+    assert [f.path for f in files] == ["README.md"]
+
+
 def test_sync_tracking_ref_against_gitlab(instance, provider, project, repo, tmp_path, monkeypatch):
     """A re-triggered run asks GitLab whether its work branch exists (issue #323): an existing branch is
     fetched, a missing one is reported as absent (not as an error) and its stale tracking ref is dropped."""
