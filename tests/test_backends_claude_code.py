@@ -575,7 +575,7 @@ def test_connection_secret_authenticates_and_drops_server_routing(monkeypatch, b
     ):
         assert name not in env, name
     assert env["AWS_REGION"] == "eu-central-1"  # unrelated extras stay
-    assert secret not in be._build_cmd()  # never in the argv (visible in ps / pod specs)
+    assert all(secret not in arg for arg in be._build_cmd())  # never in the argv (visible in ps / pod specs)
 
 
 def test_without_connection_secret_the_server_route_is_unchanged(monkeypatch, bedrock_server_env):
@@ -649,6 +649,22 @@ def test_parse_expired_oauth_token_is_actionable_auth_failure():
     assert "OAuth token revoked" in r["text"]
     r2 = _backend()._parse(_stream(result), "", 1)
     assert r2["failure_kind"] == "auth" and "CLAUDE_CODE_OAUTH_TOKEN" in r2["text"]
+
+
+def test_parse_401_with_connection_secret_points_to_the_connection(monkeypatch):
+    """Rejected connection secret: point to the connection's secret, not unused server auth variables."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    result = {
+        **SUCCESS_JSON,
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "api_error_status": 401,
+        "result": "Failed to authenticate: invalid token",
+    }
+    r = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)._parse(_stream(result), "", 0)
+    assert r["status"] == "failed" and r["failure_kind"] == "auth" and r["connection_auth"] is True
+    assert "connection's secret" in r["text"] and "invalid token" in r["text"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in r["text"] and "ANTHROPIC_API_KEY" not in r["text"]
 
 
 def test_parse_401_with_terse_or_empty_result_is_auth_and_keeps_usage():

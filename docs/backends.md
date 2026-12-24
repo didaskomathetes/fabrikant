@@ -137,15 +137,18 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
 - **Auth:** by default the CLI gets the server's Claude auth: `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`
   plus whatever `FABRIKANT_AGENT_ENV_EXTRA` adds (e.g. `CLAUDE_CODE_USE_BEDROCK` and AWS credentials for
-  Amazon Bedrock). An agent connection with driver `claude_code` and a **secret** gives its steps their own
-  credential instead, so one deployment can run e.g. Bedrock by default and a Claude subscription for
-  selected loops:
+  [Amazon Bedrock](#amazon-bedrock)). An agent connection with driver `claude_code` and a **secret** gives its
+  steps their own credential instead, so one deployment can run e.g. Bedrock by default and a Claude
+  subscription for selected loops (a `pr_review` fix round uses the builder step's connection, not the
+  reviewer's):
   - a secret starting with `sk-ant-api` is passed as `ANTHROPIC_API_KEY`, anything else (an OAuth token
     from `claude setup-token`, `sk-ant-oat…`) as `CLAUDE_CODE_OAUTH_TOKEN`;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
-    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
-    the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and `AWS_BEARER_TOKEN_BEDROCK`.
-    Other variables (e.g. `AWS_REGION`) are kept;
+    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides,
+    `CLAUDE_CODE_SUBAGENT_MODEL`), the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and
+    `AWS_BEARER_TOKEN_BEDROCK`. Other variables (e.g. `AWS_REGION` and AWS access keys listed in
+    `FABRIKANT_AGENT_ENV_EXTRA`, such as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) are kept and remain
+    readable by the agent process, but no longer select the route;
   - set the connection's `model` to an Anthropic API model name or alias (`sonnet`, `opus`), not a
     Bedrock/Vertex model id; billing is recorded as `api` or `subscription` accordingly;
   - the CLI talks to `api.anthropic.com`, which is on the built-in egress allowlist (Docker and Kubernetes).
@@ -182,6 +185,11 @@ forwards the variables named there from `existingSecret` to the run-Job pods). I
 `egressProxy.allowlist` on Kubernetes). Claude Code also tries the control-plane host
 `bedrock.<region>.amazonaws.com`; the proxy refuses it and the session still works, so the control plane can stay
 blocked.
+
+A `claude_code` agent connection with its own **secret** overrides this route for its steps: the connection's
+credential is sent to the Anthropic API and the Bedrock routing stays out of the step env (see the Auth bullet
+under [claude_code](#claude_code)). AWS access keys listed in `FABRIKANT_AGENT_ENV_EXTRA` remain readable by the
+agent process, but no longer select the route on such a step.
 
 Pitfalls:
 

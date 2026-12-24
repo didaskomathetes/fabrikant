@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 from http import HTTPStatus
 
 from . import httpsafe, llm, sandbox, secrets
+from .backends._oneshot import OneShotCliBackend
 from .backends.opencode_cli import CHAT_COMPLETIONS_SUFFIX, provider_base_url
 from .backends.registry import create_backend
 from .connections import DRIVER_HTTP, Connection, ConnectionKind
@@ -129,12 +130,18 @@ def _check_llm(conn: Connection) -> _Outcome:
 
 def _check_agent(conn: Connection) -> _Outcome:
     """Ask the backend for its health → a short note; raises if it is unhealthy. A backend that cannot
-    see its CLI (sandbox image) passes unverified."""
+    see its CLI (sandbox image) passes unverified, and a one-shot CLI does not test the connection's
+    secret in ``health()``, so a pass with one stays unverified too."""
     step = {"backend": conn.driver, "username": conn.username, "password": conn.secret}
     backend = create_backend(conn.driver, step, conn.endpoint, conn.model, AGENT_STALE_AFTER_S)
     if not backend.health():
         raise RuntimeError(backend.diagnose() or t("connection_check.backend_unhealthy", backend=conn.driver))
     verified = getattr(backend, "health_verified", lambda: True)()
+    secret_unchecked = isinstance(backend, OneShotCliBackend) and bool(conn.secret.strip())
+    if secret_unchecked and not verified:
+        return _Outcome(t("connection_check.backend_unverified_secret", backend=conn.driver), verified=False)
+    if secret_unchecked:
+        return _Outcome(t("connection_check.backend_secret_unverified", backend=conn.driver), verified=False)
     if not verified:
         return _Outcome(t("connection_check.backend_unverified", backend=conn.driver), verified=False)
     return _Outcome(t("connection_check.backend_healthy", backend=conn.driver))

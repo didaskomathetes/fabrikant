@@ -52,7 +52,11 @@ CLAUDE_API_KEY_PREFIX = "sk-ant-api"
 # Foundry), plus the Bedrock API key. A step authenticating with its connection's own secret drops all of
 # them from the server-wide part of its env, so the deployment's default route cannot win or leak in.
 CLAUDE_ROUTING_PREFIXES: tuple[str, ...] = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
-CLAUDE_ROUTING_VARS: tuple[str, ...] = (CLAUDE_OAUTH_TOKEN_VAR, "AWS_BEARER_TOKEN_BEDROCK")
+CLAUDE_ROUTING_VARS: tuple[str, ...] = (
+    CLAUDE_OAUTH_TOKEN_VAR,
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "AWS_BEARER_TOKEN_BEDROCK",
+)
 CODEX_AUTH_VARS: tuple[str, ...] = ("OPENAI_API_KEY",)
 COPILOT_AUTH_VARS: tuple[str, ...] = ("COPILOT_GITHUB_TOKEN",)
 

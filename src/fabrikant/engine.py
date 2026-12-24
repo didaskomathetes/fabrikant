@@ -1126,6 +1126,9 @@ def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: 
             rn.ctx["last_agent_model"] = usage["model"]
         if usage.get("provider"):
             rn.ctx["last_agent_backend"] = usage["provider"]
+        # The connection name (never its secret) lets pr_review fix rounds resolve the builder's
+        # connection instead of reusing the reviewer's.
+        rn.ctx["last_agent_connection"] = connections._connection_name_for_step(step)
         # Pass on the variant (reasoning effort) like model/backend; empty = model default.
         rn.ctx["last_agent_variant"] = str(step.get("variant") or "").strip()
         rn.ctx["last_agent_output"] = res.get("output", "")

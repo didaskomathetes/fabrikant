@@ -2153,12 +2153,19 @@ def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
     assert cancels == ["ses_fake", "ses_fake"]
 
 
-def test_auth_failure_is_logged_and_not_retried(monkeypatch):
-    """Issue #543: an auth failure names the fix and is never restarted."""
+@pytest.mark.parametrize("connection_auth", [False, True])
+def test_auth_failure_is_logged_and_not_retried(monkeypatch, connection_auth):
+    """Issue #543: an auth failure names the fix and is never restarted; a connection secret
+    failure points to the connection instead of the server's Claude variables."""
     from fabrikant.runmodel import FailureKind
 
     events = []
     calls = []
+    hint = (
+        "Claude Code authentication failed with the connection's secret; update the agent connection's secret"
+        if connection_auth
+        else "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY"
+    )
 
     class AuthBackend:
         name = "claude_code"
@@ -2179,8 +2186,9 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
         def poll(self, *a):
             return {
                 "status": "failed",
-                "text": "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY",
+                "text": hint,
                 "failure_kind": "auth",
+                **({"connection_auth": True} if connection_auth else {}),
             }
 
         def transcript(self, *a):
@@ -2189,6 +2197,7 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
         def cancel(self, *a):
             pass
 
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.setattr(agent_step, "known_backends", lambda: ["claude_code"])
     monkeypatch.setattr(agent_step, "create_backend", lambda *a: AuthBackend())
     step = {"name": "agent", "type": "agent", "backend": "claude_code", "model": "opus", "prompt": "hi", "retries": 2}
@@ -2197,10 +2206,12 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
     )
     assert res["ok"] is False and res["failure_kind"] == FailureKind.AUTH.value
     assert len(calls) == 1  # no retry
-    assert any(
-        "ANTHROPIC_API_KEY" in line and "authentication failed" in line.lower() or "authentifizierung" in line.lower()
-        for line in events
-    )
+    log = "\n".join(events)
+    if connection_auth:
+        assert "agent authentication failed with the connection's secret" in log
+        assert "ANTHROPIC_API_KEY" not in log
+    else:
+        assert "re-login Claude Code or set ANTHROPIC_API_KEY" in log
 
 
 def _agent_run(ctx: dict) -> agent_step._AgentRun:

@@ -26,6 +26,36 @@ def test_agent_step_records_builder_model_and_backend(runs_dir, projects_dir, tm
     assert seen["last_agent_model"] == "builder-m"
     assert seen["last_agent_backend"] == "claude_code"
     assert seen["last_agent_variant"] == "medium"
+    assert seen["last_agent_connection"] == ""
+
+
+def test_agent_step_records_builder_connection_name(runs_dir, projects_dir, tmp_path, monkeypatch):
+    from fabrikant import connections
+    from fabrikant.connections import Connection, ConnectionKind
+
+    connections.save_connection(
+        Connection("build-conn", ConnectionKind.AGENT, "claude_code", model="sonnet", secret="sk-ant-test")
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "btc.fabrikant.yaml").write_text(
+        f"name: btc\nroot: {root}\nloops:\n  s:\n    steps:\n"
+        "    - name: build\n      type: agent\n      connection: build-conn\n      prompt: x\n"
+        "    - name: after\n      type: shell\n      cmd: 'true'\n"
+    )
+    seen = {}
+
+    def fake_dispatch(ctx, step, emit):
+        if step["type"] == "agent":
+            return {"ok": True, "usage": {"model": "sonnet", "provider": "claude_code"}}
+        seen.update(ctx)
+        return {"ok": True}
+
+    monkeypatch.setattr(engine, "_dispatch_step", fake_dispatch)
+    engine.run_loop("btc", "s")
+    assert seen["last_agent_backend"] == "claude_code"
+    assert seen["last_agent_connection"] == "build-conn"
+    assert "sk-ant-test" not in seen.values()
 
 
 def test_default_repo_reaches_dispatched_step_and_verify_checks(runs_dir, projects_dir, tmp_path, monkeypatch):

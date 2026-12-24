@@ -220,6 +220,41 @@ def test_agent_cli_inside_the_sandbox_image_passes_unverified(monkeypatch):
     assert res.ok is True and res.verified is False and "opencode" in res.detail
 
 
+def _claude_agent() -> Connection:
+    return Connection("cc", ConnectionKind.AGENT, "claude_code", model="sonnet", secret="sk-ant-connection-secret")
+
+
+def test_oneshot_agent_connection_with_secret_passes_unverified(monkeypatch):
+    """health() only looks for the CLI: a one-shot secret is not tested there, so the pass says so."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.delenv("FABRIKANT_SANDBOX_RUNTIME", raising=False)
+    _host_path(monkeypatch, found=True)
+    res = connection_check.check_connection(_claude_agent())
+    assert res.ok is True and res.verified is False
+    assert "connection secret was not tested" in res.detail
+    assert "sk-ant-connection-secret" not in res.detail
+
+
+def test_unhealthy_oneshot_agent_connection_with_secret_still_fails(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.delenv("FABRIKANT_SANDBOX_RUNTIME", raising=False)
+    _host_path(monkeypatch, found=False)
+    res = connection_check.check_connection(_claude_agent())
+    assert res.ok is False and "claude_code backend" in res.detail
+    assert "sk-ant-connection-secret" not in res.detail
+
+
+def test_sandboxed_oneshot_agent_connection_with_secret_reports_both_unverified(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    res = connection_check.check_connection(_claude_agent())
+    assert res.ok is True and res.verified is False
+    assert "sandbox image" in res.detail and "connection secret was not tested" in res.detail
+
+
 @pytest.mark.parametrize(("has_program", "expected"), [(None, False), (True, True), (False, True)])
 def test_oneshot_health_verified_follows_the_runtime(monkeypatch, has_program, expected):
     from fabrikant.backends import _oneshot

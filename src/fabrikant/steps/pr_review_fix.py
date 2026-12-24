@@ -16,6 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from .. import connections
 from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
@@ -125,10 +126,13 @@ def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float,
 
 
 def _fix_step(ctx: dict, step: dict) -> dict:
-    """Step def of the fix round: builder backend/model instead of reviewer (ADR 0010)."""
+    """Step def of the fix round: builder backend/model/connection instead of reviewer (ADR 0010)."""
+    builder_backend = str(ctx.get("last_agent_backend") or "").strip()
+    builder_connection = str(ctx.get("last_agent_connection") or "").strip()
+    fix_backend = str(step.get("fix_backend") or "").strip()
     backend = (
-        step.get("fix_backend")
-        or ctx.get("last_agent_backend")
+        fix_backend
+        or builder_backend
         or os.environ.get("FABRIKANT_AGENT_BACKEND")
         or step.get("backend")
         or _pr().DEFAULT_REVIEW_BACKEND
@@ -136,13 +140,24 @@ def _fix_step(ctx: dict, step: dict) -> dict:
     # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
     model = step.get("fix_model") or ctx.get("last_agent_model") or ""
     variant = step.get("fix_variant") or ctx.get("last_agent_variant") or ""
-    return {
-        **step,
-        "backend": str(backend).strip(),
-        "model": str(model).strip(),
-        "variant": str(variant).strip(),
-        "timeout": int(step.get("fix_timeout") or _pr().DEFAULT_FIX_TIMEOUT_S),
-    }
+    # The resolved reviewer step carries the reviewer's connection fields; the builder's
+    # connection is resolved below instead.
+    out = {k: v for k, v in step.items() if k not in ("connection", "password", "username", "endpoint")}
+    out.update(
+        backend=str(backend).strip(),
+        model=str(model).strip(),
+        variant=str(variant).strip(),
+        timeout=int(step.get("fix_timeout") or _pr().DEFAULT_FIX_TIMEOUT_S),
+    )
+    # The builder's connection applies only while the fix step stays on the builder's backend.
+    # `fix_backend` selecting another backend resolves that backend's normal connection (default).
+    override = bool(fix_backend) and fix_backend != builder_backend
+    if builder_connection and not override:
+        out["connection"] = builder_connection
+        return connections.apply_to_step(out)
+    if override:
+        return connections.apply_to_step(out)
+    return out
 
 
 def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
@@ -353,7 +368,10 @@ def _fix_round(
         + _pr().render_extra_context(ctx, step, emit)
     )
     prompt = _pr().with_human_decision(prompt, ctx)
-    fix_step = _pr()._fix_step(ctx, step)
+    try:
+        fix_step = _pr()._fix_step(ctx, step)
+    except connections.InvalidConnection as e:
+        return _pr().failed(str(e), _pr().FailureKind.ENVIRONMENT)
     base = ctx["workdir"]
     before = _snapshot_files(ctx, base)
     head_before = _pr()._git(ctx, base, "rev-parse", "HEAD")

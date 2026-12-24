@@ -508,6 +508,42 @@ def test_apply_without_any_connection_is_noop():
     assert connections.apply_to_step(step) is step
 
 
+def test_env_agent_password_is_the_opencode_connection_secret(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "opencode-server-password")
+    env = next(c for c in connections.env_connections() if c.name == "env")
+    assert env.secret == "opencode-server-password"
+    assert connections.apply_to_step({"type": "agent"})["password"] == "opencode-server-password"
+
+
+def test_env_agent_password_is_not_a_claude_code_connection_secret(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "claude_code")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "sonnet")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "opencode-server-password")
+    env = next(c for c in connections.env_connections() if c.name == "env")
+    assert env.driver == "claude_code" and env.secret == ""
+    step = connections.apply_to_step({"type": "agent"})
+    assert step["backend"] == "claude_code" and "password" not in step
+
+
+def test_connection_name_for_step_matches_apply_resolution(monkeypatch):
+    """The recorded name follows explicit/default resolution without decrypting a secret."""
+    connections.save_connection(_agent(name="oc", driver="opencode", secret="pw"))
+    connections.save_connection(_agent(name="cc-default", driver="claude_code", model="sonnet", is_default=True))
+    assert connections._connection_name_for_step({"type": "agent", "connection": "oc"}) == "oc"
+    assert connections._connection_name_for_step({"type": "agent"}) == "cc-default"
+    assert (
+        connections._connection_name_for_step({"type": "agent", "backend": "opencode"}) == ""
+    )  # default driver mismatch
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setattr(connections, "db_connections", lambda *a, **k: [])
+    assert connections._connection_name_for_step({"type": "agent"}) == "env"
+
+
 def test_env_agent_connection_is_selectable_by_name(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
     monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")

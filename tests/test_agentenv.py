@@ -125,6 +125,7 @@ def test_claude_auth_env_routes_by_key_prefix(secret, var):
         ("ANTHROPIC_BASE_URL", True),
         ("ANTHROPIC_API_KEY", True),
         ("CLAUDE_CODE_OAUTH_TOKEN", True),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", True),
         ("AWS_REGION", False),
         ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", False),
         ("PATH", False),

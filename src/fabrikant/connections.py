@@ -409,6 +409,9 @@ def env_connections() -> list[Connection]:
     ]
     backend = os.environ.get("FABRIKANT_AGENT_BACKEND", "").strip()
     if backend:
+        # FABRIKANT_AGENT_PASSWORD is the opencode server's basic-auth password; for another driver
+        # the implicit env connection has no secret (a `claude_code` step keeps the server auth).
+        secret = os.environ.get("FABRIKANT_AGENT_PASSWORD", "").strip() if backend == DRIVER_OPENCODE else ""
         out.append(
             Connection(
                 name=ENV_AGENT_NAME,
@@ -417,7 +420,7 @@ def env_connections() -> list[Connection]:
                 endpoint=os.environ.get("FABRIKANT_AGENT_ENDPOINT", "").strip(),
                 model=os.environ.get("FABRIKANT_AGENT_MODEL", "").strip(),
                 username=os.environ.get("FABRIKANT_AGENT_USERNAME", "").strip(),
-                secret=os.environ.get("FABRIKANT_AGENT_PASSWORD", "").strip(),
+                secret=secret,
                 source=Source.ENV,
             )
         )
@@ -568,6 +571,23 @@ def unknown_references(spec: Mapping[str, Any]) -> list[str]:
 
 # ---------------------------------------------------------------- resolution in the step
 _STEP_FIELDS = (("backend", "driver"), ("endpoint", "endpoint"), ("model", "model"), ("username", "username"))
+
+
+def _connection_name_for_step(step: Mapping[str, object]) -> str:
+    """Name of the agent connection :func:`apply_to_step` resolves for ``step`` (``""`` when none).
+
+    Resolves like ``apply_to_step`` (explicit ``connection:``, else the matching default) without
+    decrypting or returning any secret — the name is recorded in the checkpointed run ctx."""
+    if step.get("type") not in AGENT_STEP_TYPES:
+        return ""
+    name = str(step.get("connection") or "").strip()
+    conn = resolve_connection(name or None, ConnectionKind.AGENT, with_secret=False)
+    if conn is None:
+        return ""
+    backend = str(step.get("backend") or "").strip()
+    if backend and backend != conn.driver:
+        return ""
+    return conn.name
 
 
 def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:

@@ -273,6 +273,15 @@ class ClaudeCodeBackend(OneShotCliBackend):
         failure = classify_agent_output(text)
         if failure.kind is FailureKind.AUTH or result.get("api_error_status") == 401:
             detail = str(result.get("result") or text).strip()[:300]
+            if self._secret:
+                message = t("backends.claude_code.connection_auth_failed", detail=detail)
+                return {
+                    **base,
+                    "status": "failed",
+                    "text": message,
+                    "failure_kind": FailureKind.AUTH.value,
+                    "connection_auth": True,
+                }
             return {
                 **base,
                 "status": "failed",
