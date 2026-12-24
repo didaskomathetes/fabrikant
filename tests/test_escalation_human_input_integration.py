@@ -416,7 +416,9 @@ def test_e_an_approved_old_run_is_not_migrated(host, monkeypatch):
         old = _escalation_run()
     from fabrikant.runstore import STORE
 
-    STORE.approve(PROJECT, old["id"], get_run(old["id"], PROJECT), "ann")  # its resume is pending
+    record = get_run(old["id"], PROJECT)
+    assert record is not None
+    STORE.approve(PROJECT, old["id"], record, "ann")  # its resume is pending
     assert escalation.migrate_waiting_runs() == []
     assert _requests() == []
 
