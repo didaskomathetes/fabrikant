@@ -401,10 +401,7 @@ vars: {repo: acme/app, builder_model: claude-sonnet-5-5, reviewer_model: gpt-5.6
 loops:
   develop:
     use: develop
-    with:
-      prompt_file: develop.prompt.md
-      lint_cmd: make lint
-      test_cmd: make test
+    with: {prompt_file: develop.prompt.md, lint_cmd: make lint, test_cmd: make test}
   review-pr: {use: review-pr, with: {prompt_file: review.prompt.md}}
 ```
 

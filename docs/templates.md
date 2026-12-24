@@ -280,9 +280,9 @@ loops:
 The answer removes the label, but no bundled loop continues a `develop` or `hotfix` pull request after it: do that by hand.
 
 Validation warns (naming the missing label) when `escalate_on_fix_failure` is on and no `escalation` loop for the
-same repository waits for the PR's `pr_label` and the escalation label. `escalation_label()` takes the label of the
-first escalation step for the repository in spec order, so several escalation loops must share the same
-`human_label`; the `human_label` of `develop` does not change it.
+same repository waits for the PR's `pr_label` and the escalation label. The escalation label is taken from the first
+escalation step for the repository in spec order, so several escalation loops must share the same `human_label`; the
+`human_label` of `develop` does not change it.
 
 **Workflow files (`develop`):** the builder identity deliberately has no GitHub `workflows` permission
 ([configuration](configuration.md#github-identity-and-commits)). A change under `.github/workflows/` therefore fails
