@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterator
 
 from ..agentenv import CLAUDE_AUTH_VARS, claude_auth_env, is_claude_routing_var, passthrough
 from ..billing import Billing, from_auth
-from ..connections import AuthMode, validate_claude_auth
+from ..connections import AuthMode, InvalidConnection, validate_claude_auth
 from ..failures import classify_agent_output
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -184,6 +184,7 @@ class ClaudeCodeBackend(OneShotCliBackend):
         self.allowed_tools = None if allowed_tools is None else allowed_tools.strip()
         # The agent connection's own Claude credential (API key or OAuth token); None = the server's auth.
         self._secret = (secret or "").strip() or None
+        self._auth_name = auth_name
         # Explicit authentication mode (ADR 0052 amendment): never derived from the secret's shape.
         self._auth_mode: AuthMode | None = (
             validate_claude_auth(self._secret, auth_mode, name=auth_name) if self._secret else None
@@ -207,7 +208,8 @@ class ClaudeCodeBackend(OneShotCliBackend):
         """The Claude Code CLI's auth (ADR 0050): the connection's secret if it has one, otherwise the
         server's own auth variables passed through explicitly."""
         if self._secret:
-            assert self._auth_mode is not None  # create/__init__ validate a secret together with its mode
+            if self._auth_mode is None:
+                raise InvalidConnection(t("connections.claude_code_auth_mode_required", name=self._auth_name))
             return claude_auth_env(self._auth_mode.value, self._secret)
         return passthrough(CLAUDE_AUTH_VARS)
 

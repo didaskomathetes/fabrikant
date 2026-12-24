@@ -627,6 +627,16 @@ def test_connection_secret_without_mode_is_refused_before_starting(bedrock_serve
     assert "sk-ant-api" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
 
 
+def test_env_rejects_a_secret_without_auth_mode_instead_of_asserting(bedrock_server_env):
+    from fabrikant.connections import InvalidConnection
+
+    be = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "subscription"}, "", "sonnet", 900)
+    be._auth_mode = None
+    with pytest.raises(InvalidConnection) as err:
+        be._env()
+    assert "auth_mode" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
+
+
 def test_stored_claude_code_connection_reaches_the_cli_but_not_the_intent(monkeypatch, bedrock_server_env):
     """End to end over the store: `connection: <name>` → step `password` → CLI auth; the display
     resolution (step intent) carries no secret, and the secret is registered for log masking."""

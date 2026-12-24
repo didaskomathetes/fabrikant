@@ -77,7 +77,7 @@ def parse_auth_mode(value: Any) -> AuthMode | None:
     try:
         return AuthMode(text)
     except ValueError:
-        raise InvalidConnection(_t("connections.auth_mode_invalid", v1=text)) from None
+        raise InvalidConnection(_t("connections.auth_mode_invalid")) from None
 
 
 def validate_claude_auth(secret: str, auth_mode: Any, *, name: str) -> AuthMode | None:
@@ -284,7 +284,7 @@ class Connection:
                 _t("connections.llm_driver_unknown_http", v1=self.driver, v2=", ".join(llm_cli.CLIS))
             )
         if self.auth_mode is not None and not isinstance(self.auth_mode, AuthMode):
-            raise InvalidConnection(_t("connections.auth_mode_invalid", v1=self.auth_mode))
+            raise InvalidConnection(_t("connections.auth_mode_invalid"))
         if self.kind is ConnectionKind.AGENT and self.driver == CLAUDE_CODE_DRIVER:
             validate_claude_auth(self.secret if secret is None else secret, self.auth_mode, name=self.name)
         elif self.auth_mode is not None:
@@ -548,7 +548,8 @@ def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models:
     ``keep_models``: keep the existing model list (a payload without ``models`` must not wipe it).
 
     One default per kind: ``is_default`` clears the mark on the others. An update keeping a stored
-    claude_code secret validates that kept secret against the submitted ``auth_mode`` too."""
+    claude_code secret validates that kept secret against the submitted ``auth_mode`` too. Changing
+    the driver cannot keep a stored secret; enter a new one or clear it."""
     values = {
         "kind": conn.kind.value,
         "driver": conn.driver,
@@ -562,9 +563,15 @@ def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models:
     }
     t = connections_table
     with _store().write_tx() as db:
-        existing = db.execute(select(t.c.kind, t.c.secret, t.c.models).where(t.c.name == conn.name)).mappings().first()
+        existing = (
+            db.execute(select(t.c.kind, t.c.driver, t.c.secret, t.c.models).where(t.c.name == conn.name))
+            .mappings()
+            .first()
+        )
         if existing and existing["kind"] != conn.kind.value:
             raise InvalidConnection(_t("connections.already_exists_as_a_connection", v1=conn.name, v2=existing["kind"]))
+        if keep_secret and existing and existing["secret"] and existing["driver"] != conn.driver:
+            raise InvalidConnection(_t("connections.driver_change_keep_secret", name=conn.name))
         effective_secret = conn.secret
         if keep_secret and existing and conn.kind is ConnectionKind.AGENT and conn.driver == CLAUDE_CODE_DRIVER:
             effective_secret = decrypt(existing["secret"]) if existing["secret"] else ""
@@ -695,11 +702,22 @@ def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
         value = getattr(conn, attr)
         if value and not out.get(step_key):
             out[step_key] = value
-    if conn.secret and not out.get("password"):
+    step_password = str(out.get("password") or "").strip()
+    if step_password:
+        out["password"] = step_password
+    else:
+        out.pop("password", None)
+    if step_password:
+        # A step's auth_mode applies only to the step's own password, never to a connection secret.
+        if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
+            validate_claude_auth(step_password, out.get("auth_mode"), name=conn.name)
+    elif conn.secret:
         out["password"] = conn.secret
-    if conn.auth_mode is not None and not out.get("auth_mode"):
+        # The connection's mode decides for its secret; never let a step auth_mode replace or supply it.
+        out["auth_mode"] = conn.auth_mode.value if conn.auth_mode is not None else ""
+        if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
+            validate_claude_auth(conn.secret, conn.auth_mode, name=conn.name)
+    elif conn.auth_mode is not None and not out.get("auth_mode"):
         out["auth_mode"] = conn.auth_mode.value
-    if with_secret and out.get("password") and out.get("backend") == CLAUDE_CODE_DRIVER:
-        validate_claude_auth(str(out["password"]), out.get("auth_mode"), name=conn.name)
-    own_target = any(step.get(field) for field in CONNECTION_FIELDS if field != "connection")
+    own_target = any(str(step.get(field) or "").strip() for field in ("endpoint", "username", "password"))
     return out, "" if own_target else conn.name

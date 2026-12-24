@@ -937,6 +937,26 @@ def test_fix_step_of_a_run_paused_before_the_connection_was_recorded_keeps_the_d
     assert kept
 
 
+def test_fix_step_without_backend_keeps_the_reviewers_default_backend_values(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
+    reviewer = connections.apply_to_step({"type": "pr_review", "model": "critic", **_OC_TARGET})
+    ctx = {"last_agent_backend": "opencode", "last_agent_model": "p/b", "last_agent_connection": ""}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert fix["backend"] == "opencode" and fix["model"] == "p/b"
+    assert _OC_TARGET.items() <= fix.items()
+
+
+def test_fix_step_without_backend_drops_reviewer_values_for_another_fix_backend(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
+    reviewer = connections.apply_to_step(
+        {"type": "pr_review", "model": "critic", "fix_backend": "claude_code", **_OC_TARGET}
+    )
+    fix = pr_review._fix_step({}, reviewer)
+    assert fix["backend"] == "claude_code"
+    assert all(k not in fix for k in ("endpoint", "password"))
+    assert _OC_REVIEWER_PW not in repr(fix)
+
+
 def test_fix_step_without_builder_on_the_env_backend_drops_the_reviewer_connection(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
     _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET)

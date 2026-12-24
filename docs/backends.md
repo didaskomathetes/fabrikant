@@ -146,7 +146,10 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
     and refuses a secret with that API key prefix. A `claude_code` connection with a secret but without
     `auth_mode` is refused when saved, and steps using such an existing connection fail as `environment`
-    before any session starts;
+    before any session starts. A step's own `auth_mode` applies only to a `password` set on the step itself
+    (a blank password counts as unset); when the secret comes from the connection, the connection's
+    `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
+    refused — enter a new secret or clear the old one;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
     lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
     `CLAUDE_CODE_SUBAGENT_MODEL`, the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and

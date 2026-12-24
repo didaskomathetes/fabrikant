@@ -6,7 +6,7 @@ import pytest
 from helpers import not_none
 
 from fabrikant import config, connections, llm, secrets
-from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
+from fabrikant.connections import AuthMode, Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
 from fabrikant.tokens import TokenCounts
 
 AGENT = ConnectionKind.AGENT
@@ -98,7 +98,15 @@ def test_from_payload_rejects_unknown_auth_mode():
                 "auth_mode": "bogus",
             },
         )
-    assert "auth_mode" in str(exc.value)
+    assert "auth_mode" in str(exc.value) and "bogus" not in str(exc.value)
+
+
+def test_invalid_auth_mode_error_never_echoes_the_submitted_value():
+    conn = _claude(secret="", auth_mode="sk-ant-api03-pasted-into-the-wrong-field")
+    with pytest.raises(InvalidConnection) as exc:
+        conn.validate()
+    message = str(exc.value)
+    assert "auth_mode" in message and "pasted-into-the-wrong-field" not in message
 
 
 def test_claude_code_secret_requires_an_explicit_auth_mode():
@@ -177,6 +185,40 @@ def test_clear_secret_allows_saving_a_claude_connection_without_auth_mode():
     connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-old", auth_mode="subscription"))
     saved = connections.save_connection(_claude(name="cc", secret="", auth_mode=None))
     assert saved.secret == "" and saved.auth_mode is None
+
+
+def test_changing_the_driver_cannot_keep_a_stored_secret():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-kept", auth_mode="subscription"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(
+            _agent(name="cc", endpoint="http://127.0.0.1:4096", model="p/m", secret=""), keep_secret=True
+        )
+    message = str(exc.value)
+    assert "cc" in message and "secret" in message.lower() and "sk-ant-oat01-kept" not in message
+    # Clearing the old secret works.
+    saved = connections.save_connection(_agent(name="cc", endpoint="http://127.0.0.1:4096", model="p/m", secret=""))
+    assert saved.driver == "opencode" and saved.secret == ""
+
+
+def test_changing_the_driver_to_claude_code_cannot_keep_an_opencode_password():
+    connections.save_connection(_agent(name="oc"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(
+            Connection(
+                "oc",
+                AGENT,
+                driver="claude_code",
+                model="sonnet",
+                secret="",
+                auth_mode=AuthMode.SUBSCRIPTION,
+            ),
+            keep_secret=True,
+        )
+    message = str(exc.value)
+    assert "oc" in message and "secret" in message.lower() and "pw-secret-123" not in message
+    # Entering a new secret works.
+    saved = connections.save_connection(_claude(name="oc", secret="sk-ant-api03-new", auth_mode="api_key"))
+    assert saved.driver == "claude_code" and saved.secret == "sk-ant-api03-new"
 
 
 def test_resolve_step_carries_auth_mode_next_to_the_password():
@@ -683,6 +725,35 @@ def test_resolve_step_names_no_connection_when_the_step_overrides_its_target(own
     step, name = connections.resolve_step({"type": "agent", "connection": "oc", **own})
     assert name == ""
     assert own.items() <= step.items()
+
+
+def test_resolve_step_auth_mode_is_not_an_own_target_and_connection_mode_wins():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-sub", auth_mode="subscription"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc", "auth_mode": "api_key"})
+    assert name == "cc"
+    assert step["auth_mode"] == "subscription" and step["password"] == "sk-ant-oat01-sub"
+
+
+def test_resolve_step_connection_without_mode_refuses_a_step_auth_mode():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode="subscription"))
+    with connections._store().write_tx() as db:
+        db.execute(
+            connections.update(connections.connections_table)
+            .where(connections.connections_table.c.name == "cc")
+            .values(auth_mode="")
+        )
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step({"type": "agent", "connection": "cc", "auth_mode": "subscription"})
+    message = str(exc.value)
+    assert "cc" in message and "auth_mode" in message and "sk-ant-oat01-legacy" not in message
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_resolve_step_blank_password_counts_as_not_set(blank):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc", "password": blank})
+    assert name == "cc"
+    assert step["password"] == "sk-ant-api03-conn" and step["auth_mode"] == "api_key"
 
 
 def test_env_agent_connection_is_selectable_by_name(monkeypatch):

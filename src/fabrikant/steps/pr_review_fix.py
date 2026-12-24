@@ -132,13 +132,9 @@ def _fix_step(ctx: dict, step: dict) -> dict:
     backend and they are not another account's: a secret never reaches a backend it was not resolved for."""
     builder_backend = str(ctx.get("last_agent_backend") or "").strip()
     builder_connection = str(ctx.get(connections.BUILDER_CONNECTION_VAR) or "").strip()
-    reviewer_backend = str(step.get("backend") or "").strip()
+    reviewer_backend = str(step.get("backend") or _pr().DEFAULT_REVIEW_BACKEND).strip()
     backend = str(
-        step.get("fix_backend")
-        or builder_backend
-        or os.environ.get("FABRIKANT_AGENT_BACKEND")
-        or reviewer_backend
-        or _pr().DEFAULT_REVIEW_BACKEND
+        step.get("fix_backend") or builder_backend or os.environ.get("FABRIKANT_AGENT_BACKEND") or reviewer_backend
     ).strip()
     # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
     model = step.get("fix_model") or ctx.get("last_agent_model") or ""

@@ -1235,7 +1235,8 @@ def test_connections_put_claude_code_secret_needs_a_matching_auth_mode(fabrikant
     error = json.loads(resp)["error"]
     assert "sk-ant-api" in error and "sk-ant-api03-key" not in error
     status, resp, _ = _put_conn(fabrikant_url, "claude", {**base, "auth_mode": "bogus"})
-    assert status == 400 and "auth_mode" in json.loads(resp)["error"]
+    error = json.loads(resp)["error"]
+    assert status == 400 and "auth_mode" in error and "bogus" not in error
 
 
 def test_connections_put_refuses_auth_mode_for_non_claude_code(fabrikant_url):
@@ -1285,6 +1286,43 @@ def test_connections_update_keeping_stored_claude_secret_checks_the_submitted_au
     assert status == 200
     assert json.loads(resp)["connection"]["auth_mode"] == "subscription"
     assert secret not in resp
+
+
+@pytest.mark.parametrize(
+    ("start", "change"),
+    [
+        (
+            {
+                "driver": "claude_code",
+                "endpoint": "",
+                "model": "sonnet",
+                "secret": "sk-ant-oat01-old",
+                "auth_mode": "subscription",
+            },
+            {"driver": "opencode", "endpoint": "http://127.0.0.1:4096", "model": "p/m", "auth_mode": ""},
+        ),
+        (
+            {"driver": "opencode", "endpoint": "http://127.0.0.1:4096", "model": "p/m", "secret": "pw-old-opencode"},
+            {"driver": "claude_code", "endpoint": "", "model": "sonnet", "auth_mode": "subscription"},
+        ),
+    ],
+    ids=["claude-to-opencode", "opencode-to-claude"],
+)
+def test_connections_put_driver_change_cannot_keep_the_stored_secret(fabrikant_url, start, change):
+    assert _put_conn(fabrikant_url, "c", {"kind": "agent", **start})[0] == 200
+    status, resp, _ = _put_conn(fabrikant_url, "c", {"kind": "agent", **change})
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "secret" in error.lower() and start["secret"] not in error
+    # Entering a new secret works.
+    new_secret = "sk-ant-api03-new" if change["driver"] == "claude_code" else "pw-new"
+    body = {"kind": "agent", **change, "secret": new_secret}
+    if change["driver"] == "claude_code":
+        body["auth_mode"] = "api_key"
+    assert _put_conn(fabrikant_url, "c", body)[0] == 200
+    # Clearing the old secret works too.
+    clear = {"kind": "agent", **change, "clear_secret": True}
+    assert _put_conn(fabrikant_url, "c", clear)[0] == 200
 
 
 def test_connections_put_roundtrips_the_models_list(fabrikant_url):
