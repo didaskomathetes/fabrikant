@@ -1037,6 +1037,42 @@ def test_update_branch_host_error_without_deadline_raises_runtime_error():
         update._host_error(RuntimeError("host down"), pr_merge._HostErrorBackoff())
 
 
+def test_wait_before_merge_check_error_at_deadline_is_transient(monkeypatch):
+    """A check read that keeps failing past the deadline fails `transient` naming the host error."""
+
+    class _FlakyChecks(_ChecksHost):
+        def required_checks(self, repo, number):
+            raise http_error(503, "u", "Service Unavailable", body=b"{}")
+
+    host = _FlakyChecks()
+    failure, last_pr = pr_merge._wait_before_merge(
+        host,  # type: ignore[arg-type]
+        "o/r",
+        7,
+        time.monotonic() - 1,
+        host.pr,
+        timeout_s=1,
+    )
+    assert failure is not None and failure["failure_kind"] == "transient"
+    assert "HTTP 503" in failure["summary"] and last_pr is host.pr
+
+
+def test_update_branch_wait_check_error_at_deadline_is_transient():
+    """The post-update wait shares the same check-read host-error timeout classification."""
+
+    class _FlakyChecks(_ChecksHost):
+        def required_checks(self, repo, number):
+            raise http_error(503, "u", "Service Unavailable", body=b"{}")
+
+    host = _FlakyChecks()
+    update = pr_merge._BranchUpdate(host, "o/r", 7, 1, deadline=time.monotonic() - 1)  # type: ignore[reportArgumentType]
+    update.head = OLD
+    with pytest.raises(pr_merge._UpdateBranchError) as exc:
+        update._wait_for_checks(host.pr)
+    assert exc.value.failure["failure_kind"] == "transient"
+    assert "HTTP 503" in exc.value.failure["summary"]
+
+
 def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     host = _ChecksHost(
