@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 
 import pytest
 from helpers import not_none, put_run, stored_run
@@ -24,7 +25,7 @@ def limit(monkeypatch):
     pool.shutdown()
 
 
-def _wait_until(predicate, timeout: float = 5.0) -> bool:
+def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
     """Poll `predicate` until it holds or `timeout` elapses, so tests wait for state instead of a fixed time."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -658,12 +659,23 @@ def test_queued_run_waits_for_paused_group_mate(limit, monkeypatch):
         target=lambda: got.append(runs.claim_run("pausegrq", "reply", {"pr_number": 5}, blocking=True))
     )
     scope = runs.lock_key("pausegrq", "reply")
+    real_conflict = runs._ClaimRequest.paused_conflict
+    lookups: list[bool] = []
+
+    def record_conflict(self):
+        result = real_conflict(self)
+        if self.blocking and self.key[0] == "pausegrq" and self.key[1] == "reply":
+            lookups.append(result)
+        return result
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", record_conflict)
     waiter.start()
-    assert _wait_until(lambda: runs.has_priority_waiter(scope))  # queued for the running review
+    assert _wait_until(lambda: runs.has_priority_waiter(scope))  # waiting for the running review
     assert waiter.is_alive() and not got
     _paused("pausegrq", "review", {"pr_number": 5}, run_id="r1")  # review pauses for approval …
     review.release()  # … and releases its claim
     assert _wait_until(lambda: not runs.has_priority_waiter(scope))  # waiter saw the pause, now uncounted
+    assert _wait_until(lambda: len(lookups) >= 3)  # several re-checks while the approval is still open
     assert waiter.is_alive() and not got  # the approval gate still holds the PR
     # While it waits on the approval, it must not hold back trigger runs of the project (ADR 0015).
     trigger = not_none(runs.claim_run("pausegrq", "other", {"pr_number": 9}))
