@@ -28,7 +28,9 @@ def _repo(spec: dict, step: dict) -> str:
 def _pr_label_sets(spec: dict, ldef: dict, repo: str) -> list[frozenset[str]]:
     """The labels a pull request of this loop can have, one set per way it gets into the loop.
 
-    A loop that creates its pull request knows one set; otherwise every ``on_pr`` trigger for ``repo`` is its own case."""
+    A loop that creates its pull request knows one set; otherwise every ``on_pr`` trigger for ``repo`` is its own case.
+    Approximations: a loop with neither (e.g. started by ``cron``) counts as having no labels, label steps after the
+    review count too, and removed labels are ignored."""
     effects = [e for st in _steps(ldef) for e in step_effects(st) if e.item is ItemKind.PR]
     added = frozenset(label for e in effects if e.op in (EffectOp.CREATE, EffectOp.LABEL) for label in e.labels)
     if any(e.op is EffectOp.CREATE for e in effects):
