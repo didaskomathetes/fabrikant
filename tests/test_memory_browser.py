@@ -149,7 +149,7 @@ def test_the_inbox_lists_memory_changes_as_their_own_kind(page, fabrikant_url, f
 
 
 def test_scopes_label_names_a_global_memory_as_global_not_the_whole_project(page, fabrikant_url, fabrikant_home):
-    mid = _create(project=None, kind="fact", title="Global fact")
+    mid = _create(project=None, kind="fact", title="Global fact", scopes=[])
     page.goto(f"{fabrikant_url}/#/memory/{mid}")
     page.wait_for_selector("#memory .memversion")
     scopes = page.locator("#memory .memversion").first.inner_text()
