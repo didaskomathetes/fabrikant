@@ -144,7 +144,7 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
 
 ## codex (OpenAI Codex CLI)
 
-One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
+One-shot: `send_prompt` starts `codex exec --json -c approval_policy="never" --sandbox … [--model …]` in the workdir (the approval policy is fixed to `never` so unattended runs never wait for or reject an approval request), prompt via stdin (no
 argument limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (the last agent message of the
 JSONL events as text), otherwise `failed` with the error event's message, else the `ERROR:` lines of stderr as the
 failure text (deduplicated; codex prints banners, warnings and the prompt before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
