@@ -1791,7 +1791,8 @@ class _FakePod:
     def __init__(self, fail: int = 0) -> None:
         self.uploads: list[tuple[str, bytes]] = []
         self.fail = fail
-        self.uploaded = threading.Event()
+        self._lock = threading.Lock()
+        self._token_uploads: dict[bytes, threading.Event] = {}
 
     def upload(self, source, size, then):
         if self.fail:
@@ -1799,11 +1800,24 @@ class _FakePod:
             raise cluster.ClusterError("exec failed")
         data = source.read()
         assert len(data) == size
-        self.uploads.append((then, data))
-        self.uploaded.set()
+        with self._lock:
+            self.uploads.append((then, data))
+            if self._is_token(then):
+                self._token_uploads.setdefault(data, threading.Event()).set()
+
+    @staticmethod
+    def _is_token(then: str) -> bool:
+        return manifests.GH_TOKEN_FILE in then and "bin" not in then
 
     def tokens(self) -> list[bytes]:
-        return [data for then, data in self.uploads if manifests.GH_TOKEN_FILE in then and "bin" not in then]
+        with self._lock:
+            return [data for then, data in self.uploads if self._is_token(then)]
+
+    def wait_for_token(self, token: bytes, timeout: float = 5.0) -> bool:
+        """Wait until ``token`` was uploaded, or ``timeout`` seconds passed."""
+        with self._lock:
+            event = self._token_uploads.setdefault(token, threading.Event())
+        return event.wait(timeout)
 
 
 def _token_file(tmp_path: Path, token: str) -> Path:
@@ -1842,10 +1856,9 @@ def test_the_thread_picks_up_a_rotation_and_survives_failed_refreshes(tmp_path, 
             client._STORE_WRAPPER,
             token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR).encode(),
         )
-        pod.uploaded.clear()
         pod.fail = 1
         path.write_text(f"{KEY}=tok-2\n")
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-2")
     finally:
         ref.stop()
     ref.stop()  # idempotent
@@ -1997,7 +2010,7 @@ def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, 
     ref = _refresher(pod, path, interval=0.01)
     ref.start()
     try:
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-1")
     finally:
         ref.stop()
     assert pod.uploads[0] == (
@@ -2023,9 +2036,27 @@ def test_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, ca
             )
         ]
         assert "UnicodeDecodeError" in capsys.readouterr().err
-        pod.uploaded.clear()
         path.write_text(f"{KEY}=tok-2\n")
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-2")
     finally:
         ref.stop()
     assert pod.tokens() == [b"tok-2"]
+
+
+def test_fake_pod_waits_for_its_token_and_ignores_the_wrapper_upload():
+    pod = _FakePod()
+    pod.upload(io.BytesIO(b"wrapper"), len(b"wrapper"), client._STORE_WRAPPER)
+    assert not pod.wait_for_token(b"tok-1", timeout=0.05)
+    assert pod.tokens() == []
+
+    def upload_later() -> None:
+        time.sleep(0.05)
+        pod.upload(io.BytesIO(b"tok-1"), len(b"tok-1"), client._STORE_TOKEN)
+
+    uploader = threading.Thread(target=upload_later)
+    uploader.start()
+    try:
+        assert pod.wait_for_token(b"tok-1")
+    finally:
+        uploader.join()
+    assert pod.tokens() == [b"tok-1"]
