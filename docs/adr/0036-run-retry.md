@@ -5,8 +5,8 @@
 **Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review);
 amendment 2026-10-26 (accepted 2026-10-28): `max_wait`, canonical trigger keys, store contract for
 uniqueness and claim — the review points that did not reach `main` with the closed amendment PR; references fixed 2026-12-02;
-amendment 2026-12-24 (accepted 2026-12-24): default retry policy of the bundled templates (#68)
-**Implementation:** shipped (`src/fabrikant/retry.py`; blocked by ADR 0035 and ADR 0043)
+amendment 2026-12-24 (accepted and revised the same day): default retry policy of the bundled templates (#68)
+**Implementation:** shipped (`src/fabrikant/retry/`; blocked by ADR 0035 and ADR 0043)
 **Builds on:** ADR 0035 (failure classification).
 **Amends:** ADR 0012 (retry *within* a step), ADR 0025 (alert dedup), ADR 0034 (run model;
 for the new fields see decision 8).
@@ -69,8 +69,8 @@ stateDiagram-v2
 
 ## Decision
 
-1. **Retry policy per loop, off by default.** Spec field `retry` at project or loop level. A
-   loop `retry` replaces the project block completely (no field merge); `max: 0` at loop level
+1. **Retry policy per loop, off by default** (bundled templates: see the amendment of 2026-12-24). Spec field `retry` at
+   project or loop level. A loop `retry` replaces the project block completely (no field merge); `max: 0` at loop level
    switches off a project policy for this loop.
 
    ```yaml
@@ -103,7 +103,7 @@ stateDiagram-v2
    **YAML trap:** PyYAML (YAML 1.1) reads the unquoted key `on` as the boolean `True`. The
    parser treats `True` as `on` as long as `on` is not additionally set; examples and
    project specs quote `"on"`. Parsing and semantics live in exactly one module
-   (`src/fabrikant/retry.py`, `RetryPolicy`), which the relay design (ADR 0037) uses as well.
+   (`src/fabrikant/retry/policy.py`, `RetryPolicy`), which the relay design (ADR 0037) uses as well.
 
 2. **Cron loops are retried like all others.** The retry follows the backoff, not the
    next tick; otherwise a weekly job would lose a week. So that retry and tick
@@ -204,6 +204,7 @@ stateDiagram-v2
   immediately. The endless loop from ADR 0014 is thus ruled out.
 - **Opt-in per loop:** not every loop is idempotent. An aborted `develop` run may have
   left behind a branch or PR; the loop has to tolerate that before it gets `retry`.
+  (Changed for bundled templates by the amendment of 2026-12-24.)
 - **Chains instead of run statuses:** retry is a property of the job, not of a run. That keeps
   the state machine from ADR 0034 small. The chain stores only what cannot be derived from the
   runs.
@@ -232,6 +233,7 @@ stateDiagram-v2
 - (+) Exhausted jobs are visible and can be kicked off again with one click.
 - (−) Loops with `retry` must be idempotent (branch/PR already exists, comment already
   posted). `develop` only gets `retry` once that is clarified (idempotency keys: issue #267).
+  (Changed for bundled templates by the amendment of 2026-12-24.)
 - (−) Loops with an approval gate make a new approval request per attempt (up to `max` + 1 for
   the same trigger). Keep `max` small for such loops.
 - (−) Cron ticks are dropped while a chain is running.
@@ -258,12 +260,16 @@ to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what 
 
    | Template | `max` | `backoff` | `on` | `max_wait` |
    |---|---|---|---|---|
-   | `develop`, `hotfix`, `review-pr` | 3 | `[5m, 30m, 2h]` | `interrupted`, `transient` | `24h` |
+   | `develop`, `hotfix` | 3 | `[5m, 30m, 2h]` | `interrupted`, `transient` | `24h` |
    | `docs`, `dogfood` | 1 | `[5m]` | `interrupted`, `transient` | `24h` |
-   | `bugfix-hitm`, `escalation` | none | | | |
+   | `review-pr`, `bugfix-hitm`, `escalation` | none | | | |
 
    `docs` and `dogfood` open their pull request only after an approval, and every attempt that gets there asks again.
    `bugfix-hitm` has three human gates and is restarted by hand; `escalation` waits for a human anyway.
+   `review-pr` gets no default for now. A run recognises only its own review, so an attempt that starts after the review was
+   posted reviews the same commit again. Two verdicts without a new commit between them can count as a stalled pull
+   request and call for a human. It can get the default once an attempt reuses the verdict of an earlier run of its
+   chain and verdicts on the same commit count as one round.
 2. **Precedence:** `retry` of the loop instance, then `retry` of the project, then the template default. Exactly one
    block applies as a whole, as in decision 1. A template default therefore never replaces a project policy, also not a
    project-wide `max: 0`: what counts is whether a block is present, not whether it results in a policy.
@@ -275,18 +281,23 @@ to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what 
    could otherwise reject a spec that was valid before the upgrade. The policy belongs to the loop, not to a trigger, so
    the issue and PR triggers of such a loop get no default either; it needs a `retry` block of its own.
 5. **Who gets it:** every loop that references a bundled template with `use:`, including existing specs after the upgrade.
-   A loop copied from a template and a user template that shadows a bundled name do not get it.
+   A loop copied from a template and a user template that shadows a bundled name do not get it. Neither does a loop that
+   adds or replaces steps (`insert:`, `steps:`): its own steps may not be safe to repeat.
 6. **Everything else stays opt-in.** A loop without a bundled template has no retry unless its spec sets one. #267 is no
    longer a precondition for `develop`; it stays open for steps whose side effects are not safe to repeat.
+7. **The trigger is checked again before every attempt**, for every loop with a policy. Besides an issue or pull request
+   that is closed (decision 4 of this ADR), its label conditions count: if they no longer hold, for example because the issue now
+   has an excluded label, the chain is `dismissed`. If the issue is blocked, the attempt waits and consumes no budget.
 
-Decision 7 is unchanged: `reconcile` starts no second run for a trigger that already had one. Triggers that failed before
+Decision 7 of this ADR itself is unchanged: `reconcile` starts no second run for a trigger that already had one. Triggers that failed before
 the upgrade are not retried by themselves either; only `fabrikant retry-backfill`, started by hand, creates chains for them.
 
 **Consequences.**
 
 - (+) Template loops recover from restarts and short outages without any setting.
 - (−) The behaviour of existing installations changes with the upgrade: template loops start up to `max` additional runs
-  per trigger, which costs model usage. The release notes must say so and name `retry: {max: 0}` as the way back.
+  per trigger, which costs model usage. Each run can itself restart its agent sessions (`retries` of the step), so one
+  trigger can cost several times a single run. The release notes must say so and name `retry: {max: 0}` as the way back.
 - (−) After the upgrade `fabrikant retry-backfill` covers template loops too: it creates chains for all their triggers
   whose runs have all failed, however old. The release notes must warn about it; running it is not part of the upgrade.
 - (−) An attempt starts the loop from its first step. A run that failed after opening its pull request runs the builder
