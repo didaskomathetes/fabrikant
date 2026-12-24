@@ -413,15 +413,15 @@ class _MergeWaitConfig:
 
     ``head_failure`` pins the head being merged (pre-merge expected/approved head, post-update own head),
     ``checks_head`` selects the head whose checks are read, ``checks_failed`` formats a red-checks failure,
-    ``merged_succeeds`` stops on an already-merged PR, and ``behind_returns`` returns a behind PR for another
-    update instead of waiting on it as a blocker."""
+    ``merged_succeeds`` stops on an already-merged PR, ``behind_returns`` returns a behind PR for another
+    update instead of waiting on it as a blocker, and ``conflict_message`` is the conflict failure text."""
 
     repo: str
     pr_number: int
     timeout_s: int | None
     deadline: float | None
     ctx: dict | None
-    conflict_key: str
+    conflict_message: str
     include_behind: bool
     behind_returns: bool
     merged_succeeds: bool
@@ -483,7 +483,7 @@ def _wait_pr_result(pr: PullRequest, config: _MergeWaitConfig) -> _MergeWaitResu
         return _MergeWaitResult(failure=head_failure, pr=pr)
     if conflicts_with_base(pr):
         return _MergeWaitResult(
-            failure=_conflict(config.repo, config.pr_number, t(config.conflict_key)),
+            failure=_conflict(config.repo, config.pr_number, config.conflict_message),
             pr=pr,
         )
     if config.behind_returns and pr.raw.get("mergeable_state") == _MERGEABLE_STATE_BEHIND:
@@ -614,7 +614,7 @@ def _wait_before_merge(
         timeout_s=timeout_s,
         deadline=deadline,
         ctx=ctx,
-        conflict_key="steps.pr_merge.conflict_with_base",
+        conflict_message=t("steps.pr_merge.conflict_with_base"),
         include_behind=True,
         behind_returns=False,
         merged_succeeds=True,
@@ -754,7 +754,7 @@ class _BranchUpdate:
             timeout_s=self.checks_timeout_s,
             deadline=self._deadline,
             ctx=self._ctx,
-            conflict_key="steps.pr_merge.not_mergeable_after_update_branch",
+            conflict_message=t("steps.pr_merge.not_mergeable_after_update_branch"),
             include_behind=False,
             behind_returns=True,
             merged_succeeds=False,
