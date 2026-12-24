@@ -99,7 +99,7 @@ def test_send_prompt_flags_and_stdin(tmp_path, monkeypatch):
     sid = be.create_task("/wd", "t")
     be.send_prompt(sid, "do the thing", "/wd")
     p = calls[0]
-    assert p.cmd[:5] == ["codex", "exec", "--json", "--sandbox", "workspace-write"]
+    assert p.cmd[:7] == ["codex", "exec", "--json", "-c", 'approval_policy="never"', "--sandbox", "workspace-write"]
     assert "--model" not in p.cmd
     assert p.stdin_buf.getvalue() == b"do the thing"
     assert p.stdin is None  # send_prompt closes stdin and sets it to None
@@ -113,6 +113,18 @@ def test_send_prompt_model_flag(tmp_path, monkeypatch):
     sid = be.create_task("/wd", "t")
     be.send_prompt(sid, "p", "/wd")
     assert calls[0].cmd[-2:] == ["--model", "gpt-5-codex"]
+
+
+@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
+@pytest.mark.parametrize("model", ["", "gpt-5-codex"])
+def test_build_cmd_always_sets_approval_policy(sandbox, model):
+    cmd = CodexBackend(model=model, sandbox=sandbox)._build_cmd()
+    assert cmd[cmd.index("-c") + 1] == 'approval_policy="never"'
+    assert cmd[cmd.index("--sandbox") + 1] == sandbox
+    if model:
+        assert cmd[cmd.index("--model") + 1] == model
+    else:
+        assert "--model" not in cmd
 
 
 def test_sandbox_env_override(tmp_path, monkeypatch):
