@@ -246,7 +246,10 @@ run that ends `interrupted` or `transient` strands its issue or pull request, wh
 to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what an aborted run left behind, and
 `develop` was to wait until that was clarified (#267). Since then:
 
-- ADR 0082 is implemented: a new run for the same target continues from the last checkpoint of the failed one.
+- ADR 0082 is implemented: a new run of a loop that produces changes continues from the last stored checkpoint of the
+  failed one, if there is a usable one. This is best effort: work of the step that was running when the run ended may be
+  missing, a checkpoint can be discarded, and read-only loops such as `review-pr` have none. The attempt then starts
+  from scratch.
 - The `pr` step returns an open pull request of the same head branch instead of creating a second one.
 
 **Decision.**
@@ -263,25 +266,38 @@ to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what 
    `bugfix-hitm` has three human gates and is restarted by hand; `escalation` waits for a human anyway.
 2. **Precedence:** `retry` of the loop instance, then `retry` of the project, then the template default. Exactly one
    block applies as a whole, as in decision 1. A template default therefore never replaces a project policy, also not a
-   project-wide `max: 0`.
-3. **Cron:** the template default does not apply to a loop with a cron trigger. The interval validation of decision 2
-   could otherwise reject a spec that was valid before the upgrade.
-4. **Everything else stays opt-in.** A loop without a bundled template has no retry unless its spec sets one. #267 is no
+   project-wide `max: 0`: what counts is whether a block is present, not whether it results in a policy.
+3. **The default is a template field of its own, not `retry` in the template's loop.** Expanding a template copies its
+   loop into the spec, where a `retry` block could not be told apart from one the loop instance sets, and would replace
+   the project policy. The field survives the expansion as a default and is only read when neither the loop instance nor
+   the project has a `retry` block.
+4. **Cron:** the template default does not apply to a loop with a cron trigger. The interval validation of decision 2
+   could otherwise reject a spec that was valid before the upgrade. The policy belongs to the loop, not to a trigger, so
+   the issue and PR triggers of such a loop get no default either; it needs a `retry` block of its own.
+5. **Who gets it:** every loop that references a bundled template with `use:`, including existing specs after the upgrade.
+   A loop copied from a template and a user template that shadows a bundled name do not get it.
+6. **Everything else stays opt-in.** A loop without a bundled template has no retry unless its spec sets one. #267 is no
    longer a precondition for `develop`; it stays open for steps whose side effects are not safe to repeat.
 
-Decision 7 is unchanged: `reconcile` starts no second run for a trigger that already had one.
+Decision 7 is unchanged: `reconcile` starts no second run for a trigger that already had one. Triggers that failed before
+the upgrade are not retried by themselves either; only `fabrikant retry-backfill`, started by hand, creates chains for them.
 
 **Consequences.**
 
 - (+) Template loops recover from restarts and short outages without any setting.
 - (−) The behaviour of existing installations changes with the upgrade: template loops start up to `max` additional runs
   per trigger, which costs model usage. The release notes must say so and name `retry: {max: 0}` as the way back.
+- (−) After the upgrade `fabrikant retry-backfill` covers template loops too: it creates chains for all their triggers
+  whose runs have all failed, however old. The release notes must warn about it; running it is not part of the upgrade.
 - (−) An attempt starts the loop from its first step. A run that failed after opening its pull request runs the builder
   again on the same branch.
+- An attempt asks for an approval again, except where ADR 0104 lets it reuse one: the gate is bound to a pull request
+  whose reviewed content has not changed. The gates of `docs` and `dogfood` come before the pull request and always ask.
 - (−) The run-failure alert of such a run comes only when its attempts are used up (decision 6).
+- #68 also updates `docs/runs.md`, which calls retry "off by default", and `docs/templates.md`.
 
 **Rejected alternatives.**
 
-- **Template policy as an ordinary loop `retry`:** replaces the project policy silently.
+- **Template policy as an ordinary loop `retry`:** replaces the project policy silently, also `max: 0` (decision 3).
 - **Default for all loops in the engine:** also hits loops whose steps are not safe to repeat.
 - **Keep the opt-in and only document it:** the loss stays the default for everyone who starts from a template.
