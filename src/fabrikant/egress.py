@@ -739,12 +739,30 @@ def _filter_patterns(text: str) -> set[str]:
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def running_filter(cfg: EgressConfig) -> set[str] | None:
-    """Filter patterns the running proxy was started with (its mounted filter file), or ``None`` if unreadable."""
+def _running_filter_path(cfg: EgressConfig) -> Path | None:
+    """Host path of the filter file mounted into the running proxy container (Docker's own mount record),
+    or ``None`` if the container has no such mount / cannot be inspected."""
+    r = _docker(
+        "inspect",
+        "-f",
+        f'{{{{range .Mounts}}}}{{{{if eq .Destination "{FILTER_PATH}"}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}',
+        cfg.profile.container,
+    )
+    src = r.stdout.strip()
+    return Path(src) if r.returncode == 0 and src else None
+
+
+def _read_filter(path: Path) -> set[str] | None:
     try:
-        return _filter_patterns((cfg.conf_dir / FILTER_NAME).read_text())
+        return _filter_patterns(path.read_text())
     except OSError:
         return None
+
+
+def running_filter(cfg: EgressConfig) -> set[str] | None:
+    """Filter patterns the running proxy was started with (its mounted filter file), or ``None`` if unreadable."""
+    path = _running_filter_path(cfg)
+    return None if path is None else _read_filter(path)
 
 
 def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
@@ -755,7 +773,8 @@ def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
     if not is_running(profile):
         return t("egress.is_not_running_fabrikant_egress", v1=profile.container)
     cfg = EgressConfig.from_env(profile=profile)
-    running = running_filter(cfg)
+    path = _running_filter_path(cfg)
+    running = None if path is None else _read_filter(path)
     if running is None:
         return t(
             "egress.running_filter_unreadable",
@@ -763,7 +782,7 @@ def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
             v2=cfg.port,
             v3=profile.egress_net,
             v4=profile.sandbox_net,
-            v5=cfg.conf_dir / FILTER_NAME,
+            v5=path if path is not None else FILTER_PATH,
             v6=len(cfg.allowlist),
         )
     text = t(

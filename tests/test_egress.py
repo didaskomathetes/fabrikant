@@ -420,6 +420,24 @@ def test_is_running_reads_container_state(monkeypatch):
     assert calls[0] == ["inspect", "-f", "{{.State.Running}}", egress.PROXY_CONTAINER]
 
 
+def _fake_filter_mount(monkeypatch, source: str, *, rc: int = 0):
+    """`_docker` answering the container-inspect of the mounted filter file with `source` as method."""
+    calls: list[list[str]] = []
+
+    class R:
+        returncode = rc
+        stdout = source
+        stderr = "" if rc == 0 else "no such container"
+
+    def run(*args):
+        calls.append(list(args))
+        assert args[:2] == ("inspect", "-f") and args[-1] == egress.PROXY_CONTAINER
+        return R()
+
+    monkeypatch.setattr(egress, "_docker", run)
+    return calls
+
+
 def _running_cfg(tmp_path, monkeypatch):
     monkeypatch.setattr(egress.config, "STATE_DIR", tmp_path)
     monkeypatch.setenv("FABRIKANT_LANG", "en")
@@ -431,14 +449,24 @@ def _running_cfg(tmp_path, monkeypatch):
     return cfg
 
 
-def test_status_reports_the_running_filter_and_flags_a_difference(tmp_path, monkeypatch):
+def test_status_reads_filter_from_the_running_containers_mount_not_the_cli_state_dir(tmp_path, monkeypatch):
     cfg = _running_cfg(tmp_path, monkeypatch)
-    running = egress.EgressConfig(allowlist=("github.com", "example.org"), conf_dir=cfg.conf_dir)
-    (cfg.conf_dir / egress.FILTER_NAME).write_text(egress.render_filter_file(running))
+    # The CLI's own installation holds a stale filter; the proxy was started from another home.
+    stale = egress.EgressConfig(allowlist=("a.example.com", "b.example.com", "c.example.com"), conf_dir=cfg.conf_dir)
+    (cfg.conf_dir / egress.FILTER_NAME).write_text(egress.render_filter_file(stale))
+    other_home = tmp_path / "other-home" / "egress"
+    other_home.mkdir(parents=True)
+    running = egress.EgressConfig(allowlist=("github.com", "example.org"), conf_dir=other_home)
+    (other_home / egress.FILTER_NAME).write_text(egress.render_filter_file(running))
+    calls = _fake_filter_mount(monkeypatch, str(other_home / egress.FILTER_NAME))
+
     out = egress.status()
+
+    assert calls[0][:2] == ["inspect", "-f"] and egress.FILTER_PATH in calls[0][2]
     assert "allowlist: 2 domains" in out
     assert f"({len(cfg.allowlist)} configured, 2 running)" in out
     assert "different allowlist" in out and "fabrikant egress start" in out
+    assert egress.running_filter(cfg) == egress._filter_patterns(egress.render_filter_file(running))
 
 
 def test_status_does_not_flag_an_equivalent_filter(tmp_path, monkeypatch):
@@ -446,6 +474,7 @@ def test_status_does_not_flag_an_equivalent_filter(tmp_path, monkeypatch):
     # Same patterns in a different order with blank lines still filter the same allowlist.
     lines = list(reversed(egress.render_filter_file(cfg).splitlines()))
     (cfg.conf_dir / egress.FILTER_NAME).write_text("\n\n" + "\n".join(lines) + "\n")
+    _fake_filter_mount(monkeypatch, str(cfg.conf_dir / egress.FILTER_NAME))
     out = egress.status()
     assert f"allowlist: {len(cfg.allowlist)} domains" in out
     assert "different allowlist" not in out
@@ -453,10 +482,24 @@ def test_status_does_not_flag_an_equivalent_filter(tmp_path, monkeypatch):
 
 def test_status_reports_an_unreadable_running_filter(tmp_path, monkeypatch):
     cfg = _running_cfg(tmp_path, monkeypatch)
+    missing = tmp_path / "other-home" / "egress" / egress.FILTER_NAME
+    _fake_filter_mount(monkeypatch, str(missing))
     out = egress.status()
     assert "filter file unreadable" in out
-    assert str(cfg.conf_dir / egress.FILTER_NAME) in out
+    assert str(missing) in out
+    assert str(cfg.conf_dir / egress.FILTER_NAME) not in out
     assert f"configured allowlist: {len(cfg.allowlist)} domains" in out
+    assert egress.running_filter(cfg) is None
+
+
+def test_status_when_the_filter_mount_cannot_be_resolved(tmp_path, monkeypatch):
+    cfg = _running_cfg(tmp_path, monkeypatch)
+    _fake_filter_mount(monkeypatch, "")
+    out = egress.status()
+    assert "filter file unreadable" in out
+    assert egress.FILTER_PATH in out
+    assert egress.running_filter(cfg) is None
+    _fake_filter_mount(monkeypatch, "/some/source", rc=1)
     assert egress.running_filter(cfg) is None
 
 
