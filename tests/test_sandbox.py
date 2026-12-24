@@ -1428,6 +1428,50 @@ def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monk
     assert stopped == ["sid"] and not gh_dir.exists()
 
 
+def test_docker_runtime_refreshes_own_identity_not_step_env_override(tmp_path, monkeypatch):
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+    from fabrikant.steps import shell as shell_step
+
+    own = tmp_path / "own.env"
+    own.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-own\n")
+    other = tmp_path / "other.env"
+    other.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-other\nGITHUB_REVIEWER_TOKEN=rev\n")
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(own))
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    identity = {"GH_TOKEN": "tok-own", "GITHUB_TOKEN": "tok-own", gitops.GH_IDENTITY_VAR: "dev"}
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(identity, forged)
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="r", session_id="sid")
+    ex.tmpdir.mkdir()
+    runtime = docker.DockerRuntime(refresh_interval=0.01)
+    try:
+        runtime.command(_cfg(proxy_url=""), "sid", ["gh", "api", "user"], ex, env)
+        gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
+        assert (gh_dir / "token").read_text() == "tok-own"
+    finally:
+        runtime.stop("sid")
+
+
+def test_docker_runtime_without_identity_gets_no_token_from_step_env(tmp_path, monkeypatch):
+    from fabrikant import gitops
+    from fabrikant.steps import shell as shell_step
+
+    other = tmp_path / "other.env"
+    other.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-other\nGITHUB_REVIEWER_TOKEN=rev\n")
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(None, forged)
+    assert gitops.token_source(env) == ("", "")
+
+
 def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, caplog):
     """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
     from fabrikant import gitops

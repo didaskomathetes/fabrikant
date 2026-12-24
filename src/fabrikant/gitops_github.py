@@ -45,6 +45,8 @@ GH_IDENTITY_VAR = "FABRIKANT_GH_IDENTITY"
 # fabrikant code in the subprocess (`fabrikant.push`, relay CLI) ignores inherited global token env values.
 PROJECT_ENV_FILE_VAR = "FABRIKANT_PROJECT_ENV_FILE"
 COMMIT_VIA_VAR = "FABRIKANT_COMMIT_VIA"
+# Identity/control keys a step's `env:` must not set: fabrikant derives them from `github_identity` (#594).
+IDENTITY_ENV_VARS = (GH_IDENTITY_VAR, ENV_FILE_VAR, PROJECT_ENV_FILE_VAR)
 # GitHub-specific spec fields (project level): token file only for this project (other
 # installation/org, PAT as reviewer) and commit path (`api` = commits signed by GitHub, see
 # `apicommit`). Implementation detail of the GitHub integration: belongs with the provider ports

@@ -721,6 +721,7 @@ MESSAGES: dict[str, str] = {
     "specs.step_artifact_duplicate_kind": "{where}: duplicate artifact kind {kind!r}",
     "specs.step_artifact_invalid_path": "{where}: artifact path must be a relative path inside the workdir (is {path!r})",
     "specs.shell_without_cmd": "{where}: shell without cmd",
+    "specs.shell_env_forbidden_key": "{where}: shell env must not set {key} (fabrikant derives it from github_identity)",
     "specs.http_without_url": "{where}: http without url",
     "specs.llm_without_prompt": "{where}: llm without prompt",
     "specs.state_action_must_be_get": "{where}: state action must be get|set|add (is {v2!r})",

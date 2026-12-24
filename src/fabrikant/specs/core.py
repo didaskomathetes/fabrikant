@@ -50,7 +50,7 @@ from ..backends.registry import BACKEND_ENV_VAR
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
 from ..gitauth import origin_url, project_remote
-from ..gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
+from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
 from ..hosting import registered_providers
 from ..hosting.select import HOSTING_KEY
 from ..relay.config import expand_loops as expand_relay_loops
@@ -840,10 +840,19 @@ def _validate_step_image(st: dict, where: str) -> list[str]:
     return []
 
 
+def _validate_shell_env(st: dict, where: str) -> list[str]:
+    """A shell step's ``env:`` must not choose the GitHub identity or token-file location (#594)."""
+    env = st.get("env")
+    if not isinstance(env, dict):
+        return []
+    return [_t("specs.shell_env_forbidden_key", where=where, key=key) for key in IDENTITY_ENV_VARS if key in env]
+
+
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
+    errs = _validate_shell_env(st, where)
     if not st.get("cmd"):
-        return [_t("specs.shell_without_cmd", where=where)]
-    return step_artifacts.validate_step_artifacts(st, where)
+        errs.append(_t("specs.shell_without_cmd", where=where))
+    return errs + step_artifacts.validate_step_artifacts(st, where)
 
 
 def _validate_step_http(st: dict, where: str, spec: dict) -> list[str]:
@@ -883,6 +892,8 @@ def _validate_verify_check(chk: object, where: str, spec: dict) -> list[str]:
         errs += _validate_step_pr_review(chk, where, spec)
     elif t == "verify":  # nested verify: validate its checks recursively
         errs += _validate_step_verify(chk, where, spec)
+    elif t == "shell":  # nested shell check: same identity env restriction (#594)
+        errs += _validate_shell_env(chk, where)
     elif t == ci_run.STEP_TYPE:  # a check has no approval gate of its own
         errs.append(_t("steps.ci_run.not_in_verify", where=where))
     elif t == "git":  # nested git: same rules as a top-level git step (detach)

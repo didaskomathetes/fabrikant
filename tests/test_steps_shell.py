@@ -551,6 +551,48 @@ def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monk
     assert "GITHUB_REVIEWER_TOKEN" in res["summary"]
 
 
+def test_shell_container_env_never_takes_identity_control_keys_from_step(monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", ",".join(gitops.IDENTITY_ENV_VARS))
+    for key in gitops.IDENTITY_ENV_VARS:
+        monkeypatch.setenv(key, "inherited")
+    forged: dict[str, str] = dict.fromkeys(gitops.IDENTITY_ENV_VARS, "forged")
+    env = shell_step.container_env(None, {**forged, "X": "1"})
+    assert env["X"] == "1"
+    assert not set(gitops.IDENTITY_ENV_VARS) & set(env)
+
+    identity = {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: "dev"}
+    env = shell_step.container_env(identity, forged)
+    assert env[gitops.GH_IDENTITY_VAR] == "dev"
+    assert env["GH_TOKEN"] == "tok" and env["GITHUB_TOKEN"] == "tok"
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(env)
+
+
+def test_shell_sandboxed_env_cannot_choose_identity_or_token_file(tmp_path, monkeypatch):
+    from fabrikant import gitops
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env",
+        lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: role},
+    )
+    calls = _capture_run_shell(monkeypatch)
+    forged: dict[str, str] = dict.fromkeys((gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR), "/other")
+    step = {
+        "type": "shell",
+        "cmd": "true",
+        "sandboxed": True,
+        "github_identity": "dev",
+        "env": {gitops.GH_IDENTITY_VAR: "reviewer", **forged, "X": "1"},
+    }
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["ok"] is True
+    env = calls[0]["env"]
+    assert env[gitops.GH_IDENTITY_VAR] == "dev" and env["X"] == "1"
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(env)
+
+
 # ---------------------------------------------------------------- sandboxed (ADR 0054)
 def _capture_run_shell(monkeypatch):
     calls = []
