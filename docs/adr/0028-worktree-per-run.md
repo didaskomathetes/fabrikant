@@ -235,12 +235,13 @@ written during the pause (issue #50).
 - **Baseline:** after a state file was merged successfully at a pause, the run's own version of that file is the new
   snapshot. At the end, or at the next pause, the run merges only what it changed since then.
 - **The baseline is the run's own state, not the merged shared state.** The worktree is still not re-seeded, so the
-  run does not see values that other runs wrote meanwhile. Comparing against the shared state would make them look
-  like deletions by this run.
+  run does not see values that other runs wrote meanwhile. Compared with the shared state, keys they added would look
+  like deletions by this run, and values they changed would look like changes by this run.
 - **Each file on its own:** the two state files are merged independently. If one fails, the other is still merged and
   gets its new snapshot. A failed merge does not keep the pause artifacts from being stored.
 - **Failed merge:** the file keeps its previous snapshot, so that its changes are merged at the next pause or at the
-  run end. That later merge can still overwrite a newer value of another run.
+  run end. That later merge can still overwrite a newer value of another run. If the merge failed because the shared
+  file is not valid JSON, the resume fails as well until someone repairs that file, and the changes can be lost.
 - **Reject and cancel:** the merge is not tried again when a paused run is rejected or canceled. Its worktree is
   removed, and changes whose merge had failed at the pause are lost. This is accepted: the run was discarded, and
   these paths stay simple.
