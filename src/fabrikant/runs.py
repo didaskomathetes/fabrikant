@@ -402,21 +402,28 @@ def _prepare_lookup(request: _ClaimRequest, uncounted: _Uncounted, known_pause: 
 def _read_pause(request: _ClaimRequest, retry: _StoreRetry, uncounted: _Uncounted) -> bool | None:
     """Read whether a paused run holds the item; None: backed off after a store error and retries.
 
-    Only the backoff sleep after a store error is uncounted (unless still re-reading a known pause);
-    the retry read itself is counted when no pause is known."""
+    Only the backoff sleep after a store error is uncounted, and it leaves the count as it found it:
+    an already uncounted claim (re-reading a known pause) stays out, a counted claim is restored afterwards."""
     try:
         return request.paused_conflict()
     except _STORE_ERRORS as e:
-        with uncounted:
-            time.sleep(retry.delay(e))
+        delay = retry.delay(e)  # re-raises for non-blocking claims, which are never counted
+        if uncounted.active:
+            time.sleep(delay)
+        else:
+            with uncounted:
+                time.sleep(delay)
         return None
 
 
 def _wait_on_pause(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
-    """Wait uncounted on a known pause re-check (ADR 0043); False: a non-blocking claim cannot be granted."""
+    """Wait uncounted on a known pause re-check (ADR 0043); False: a non-blocking claim cannot be granted.
+
+    Stays uncounted after the wait until `_await_slot`, `_reserve` or `_take`'s `finally` restores the count."""
     if not request.blocking:
         return False
-    with _slots_cond, uncounted:
+    with _slots_cond:
+        uncounted.drop()
         _slots_cond.wait(config.PAUSED_GROUP_RECHECK_SECONDS)
     return True
 

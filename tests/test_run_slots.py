@@ -719,6 +719,39 @@ def test_paused_waiter_does_not_hold_back_trigger_while_rechecking(limit, monkey
     got[0].release()
 
 
+def test_trigger_granted_right_after_pause_wait(limit, monkeypatch):
+    """Issue #63/#1043: after the wait on a known pause the queued run stays uncounted until its next
+    lookup, so a trigger claim that gets the lock right after the wait ends is granted."""
+    _group_spec(monkeypatch, "waitwindow")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.02)
+    limit["n"] = 5
+    _paused("waitwindow", "review", {"pr_number": 5}, run_id="r1")
+    real_prepare = runs._prepare_lookup
+    trigger: list[runs.RunClaim | None] = []
+    prepares = 0
+
+    def prepare(request, uncounted, known_pause):
+        nonlocal prepares
+        if request.blocking and request.key[1] == "reply":
+            prepares += 1
+            if prepares == 2:
+                trigger.append(runs.claim_run("waitwindow", "other", {"pr_number": 9}))
+        return real_prepare(request, uncounted, known_pause)
+
+    monkeypatch.setattr(runs, "_prepare_lookup", prepare)
+    got: list = []
+    waiter = _waiter("waitwindow", "reply", {"pr_number": 5}, got)
+    deadline = time.monotonic() + 5
+    while not trigger and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(trigger) == 1 and trigger[0] is not None
+    trigger[0].release()
+    _paused("waitwindow", "review", {"pr_number": 5}, run_id="r1", status="rejected")
+    waiter.join(5)
+    assert not waiter.is_alive() and got and got[0] is not None
+    got[0].release()
+
+
 def test_paused_waiter_waiting_for_full_project_stays_counted(limit, monkeypatch):
     """Issue #1043: a waiter that found a pause earlier and then meets a full project is counted while
     waiting for the slot, so a trigger run arriving after the slot became free yields to it."""
@@ -790,6 +823,73 @@ def test_store_error_without_known_pause_keeps_priority_during_retry_read(limit,
         trigger[0].release()
     assert not waiter.is_alive() and got and got[0] is not None
     assert len(trigger) == 1 and trigger[0] is None  # yielded during the retry read
+    got[0].release()
+
+
+def test_non_blocking_store_error_does_not_leak_priority(limit, monkeypatch):
+    """Issue #1043: a non-blocking claim is never in the priority count; a store error from its pause
+    lookup propagates without leaking a priority waiter that would block later trigger runs."""
+    _group_spec(monkeypatch, "nonblockerr")
+    limit["n"] = 5
+    real = runs._ClaimRequest.paused_conflict
+    scope = runs.lock_key("nonblockerr", "reply")
+
+    def broken(_self):
+        raise OSError("store down")
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", broken)
+    with pytest.raises(OSError, match="store down"):
+        runs.claim_run("nonblockerr", "reply", {"pr_number": 5})
+    assert not runs.has_priority_waiter(scope)
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", real)
+    trigger = runs.claim_run("nonblockerr", "other", {"pr_number": 9})
+    assert trigger is not None
+    trigger.release()
+
+
+def test_backoff_while_known_pause_keeps_claim_uncounted(limit, monkeypatch):
+    """Issue #1043: the backoff after a store error while re-reading a known pause leaves the claim
+    uncounted, so a trigger claim that gets the lock right after the backoff is granted."""
+    _group_spec(monkeypatch, "backoffpause")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.02)
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(config, "CLAIM_STORE_MAX_ATTEMPTS", 5)
+    limit["n"] = 5
+    _paused("backoffpause", "review", {"pr_number": 5}, run_id="r1")
+    real_lookup = runs._ClaimRequest.paused_conflict
+    real_prepare = runs._prepare_lookup
+    trigger: list[runs.RunClaim | None] = []
+    trigger_done = threading.Event()
+    lookups = 0
+    prepares = 0
+
+    def lookup(self):
+        nonlocal lookups
+        if self.blocking and self.key[1] == "reply":
+            lookups += 1
+            if lookups == 2:
+                raise OSError("store down")
+        return real_lookup(self)
+
+    def prepare(request, uncounted, known_pause):
+        nonlocal prepares
+        if request.blocking and request.key[1] == "reply":
+            prepares += 1
+            if prepares == 3:
+                trigger.append(runs.claim_run("backoffpause", "other", {"pr_number": 9}))
+                trigger_done.set()
+        return real_prepare(request, uncounted, known_pause)
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", lookup)
+    monkeypatch.setattr(runs, "_prepare_lookup", prepare)
+    got: list = []
+    waiter = _waiter("backoffpause", "reply", {"pr_number": 5}, got)
+    assert trigger_done.wait(5)
+    assert len(trigger) == 1 and trigger[0] is not None
+    trigger[0].release()
+    _paused("backoffpause", "review", {"pr_number": 5}, run_id="r1", status="rejected")
+    waiter.join(5)
+    assert not waiter.is_alive() and got and got[0] is not None
     got[0].release()
 
 
