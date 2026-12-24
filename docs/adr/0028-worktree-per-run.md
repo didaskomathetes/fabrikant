@@ -1,10 +1,11 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation; references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-20: a paused run releases its local branch and re-attaches on resume; amended 2026-12-21: startup cleanup honors the shared run-liveness lease so a run Job in another Pod keeps its worktree, #858)
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation; references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`; amended 2026-12-20: a paused run releases its local branch and re-attaches on resume; amended 2026-12-21: startup cleanup honors the shared run-liveness lease so a run Job in another Pod keeps its worktree, #858; amended 2026-12-24: the state merged at a pause is the new baseline, #50)
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
 **Amendment 2026-12-08:** loop-level `max_parallel` for loops that must not run more than n times at once across all issues/PRs (issue #387).
 **Amendment 2026-12-20:** a paused run releases its local branch and re-attaches it on resume (ADR 0106, issue #709).
 **Amendment 2026-12-21:** `cleanup_orphaned_worktrees` also keeps a worktree (or orphaned lease file) while the run's shared run-liveness lease is held by another live process — e.g. a run Job in another Pod/container whose PID namespace hides its worktree-lease PID here (#858). The worktree filesystem stays host-local (only the instance whose host has them removes them); this consults the existing store lease (ADR 0075 stage 2) without implementing the broader cross-instance design of ADR 0084.
+**Amendment 2026-12-24:** agent state merged at a pause becomes the baseline of the resumed run (issue #50).
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
 **Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
 ADR 0020 (`worktree: false` loops occupy no slot instead of having their own lock).
@@ -178,9 +179,8 @@ issue/PR (for example review and reply on one PR).
   runs is in-memory; paused runs are read from the run store.
 - **Waiting:** manual runs from the UI, API, chat and MCP, and their approved resumes, wait for a slot. CLI
   `run`, `approve`, `replay` and `eval` do not wait; they exit if no claim can be granted.
-- **Agent state on resume:** the worktree is not re-seeded. It keeps its files, and changes are merged against
-  the snapshot taken at the first start. A change made before a pause can overwrite a newer value written by
-  another run during the pause.
+- **Agent state on resume:** the worktree is not re-seeded. It keeps its files. What its changes are merged against
+  is described in the amendment of 2026-12-24.
 - **Worker pool:** `FABRIKANT_WORKERS` limits pool work (trigger runs, scheduled retries) only; priority runs
   use their own threads.
 - **Lease locking:** writing, renewing, releasing and the cleanup claim run under `gitops.lease_lock`. The final
@@ -223,3 +223,22 @@ at the same commit after the pause artifacts are saved, releasing its local bran
 commit and push the same PR branch. Resume re-attaches the branch when free (keeping a displaced local tip under a
 backup ref) or stays detached at the saved commit when another worktree holds it. A resumed merge step reports a PR
 head moved by another run as approval stale (ADR 0105).
+
+## Amendment 2026-12-24: agent state merged at a pause is the new baseline
+
+Until now a resumed run merged its agent state against the snapshot from its first start. Changes it had already
+merged at the pause were applied a second time at the end and could overwrite a newer value that another run had
+written during the pause (issue #50).
+
+- **Baseline:** after a state file was merged successfully at a pause, the run's own version of that file is the new
+  snapshot. At the end, or at the next pause, the run merges only what it changed since then.
+- **The baseline is the run's own state, not the merged shared state.** The worktree is still not re-seeded, so the
+  run does not see values that other runs wrote meanwhile. Comparing against the shared state would make them look
+  like deletions by this run.
+- **Failed merge:** the file keeps its previous snapshot, so that its changes are merged next time and are not lost.
+- **Order at a pause:** the state is merged and the snapshot updated before the workspace is stored as a pause
+  artifact (ADR 0075). A resume restores that copy; with the old order it would bring back the old snapshot.
+- **Unchanged:** if this run changes a value again after the pause, its value wins over a newer one from another run.
+  A deletion still does not remove a value that another run has changed.
+- **Remaining gap:** a process that dies between the merge and the update of the snapshot leaves the old snapshot
+  behind. The changes are then applied again, as before this amendment.
