@@ -528,20 +528,30 @@ def test_env_agent_password_is_not_a_claude_code_connection_secret(monkeypatch):
     assert step["backend"] == "claude_code" and "password" not in step
 
 
-def test_connection_name_for_step_matches_apply_resolution(monkeypatch):
-    """The recorded name follows explicit/default resolution without decrypting a secret."""
+def test_resolve_step_names_the_connection_the_step_runs_on(monkeypatch):
     connections.save_connection(_agent(name="oc", driver="opencode", secret="pw"))
     connections.save_connection(_agent(name="cc-default", driver="claude_code", model="sonnet", is_default=True))
-    assert connections._connection_name_for_step({"type": "agent", "connection": "oc"}) == "oc"
-    assert connections._connection_name_for_step({"type": "agent"}) == "cc-default"
-    assert (
-        connections._connection_name_for_step({"type": "agent", "backend": "opencode"}) == ""
-    )  # default driver mismatch
+
+    def name(**step):
+        return connections.resolve_step({"type": "agent", **step})[1]
+
+    assert name(connection="oc") == "oc"
+    assert name() == "cc-default"
+    assert name(backend="opencode") == ""  # the default connection has another driver
+    assert connections.resolve_step({"type": "shell"}) == ({"type": "shell"}, "")
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
     monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
     monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
     monkeypatch.setattr(connections, "db_connections", lambda *a, **k: [])
-    assert connections._connection_name_for_step({"type": "agent"}) == "env"
+    assert name() == "env"
+
+
+@pytest.mark.parametrize("own", [{"endpoint": "http://own:1"}, {"username": "me"}, {"password": "own-password"}])
+def test_resolve_step_names_no_connection_when_the_step_overrides_its_target(own):
+    connections.save_connection(_agent(name="oc", driver="opencode", secret="pw"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "oc", **own})
+    assert name == ""
+    assert own.items() <= step.items()
 
 
 def test_env_agent_connection_is_selectable_by_name(monkeypatch):

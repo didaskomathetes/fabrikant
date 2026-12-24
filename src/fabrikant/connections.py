@@ -573,21 +573,16 @@ def unknown_references(spec: Mapping[str, Any]) -> list[str]:
 _STEP_FIELDS = (("backend", "driver"), ("endpoint", "endpoint"), ("model", "model"), ("username", "username"))
 
 
-def _connection_name_for_step(step: Mapping[str, object]) -> str:
-    """Name of the agent connection :func:`apply_to_step` resolves for ``step`` (``""`` when none).
+#: Step fields that carry a resolved connection; a step that moves to another connection drops them together.
+CONNECTION_FIELDS = ("connection", "endpoint", "username", "password")
 
-    Resolves like ``apply_to_step`` (explicit ``connection:``, else the matching default) without
-    decrypting or returning any secret — the name is recorded in the checkpointed run ctx."""
-    if step.get("type") not in AGENT_STEP_TYPES:
-        return ""
-    name = str(step.get("connection") or "").strip()
-    conn = resolve_connection(name or None, ConnectionKind.AGENT, with_secret=False)
-    if conn is None:
-        return ""
-    backend = str(step.get("backend") or "").strip()
-    if backend and backend != conn.driver:
-        return ""
-    return conn.name
+#: Run variable with the name of the builder's connection (never its secret), set by the engine only.
+BUILDER_CONNECTION_VAR = "last_agent_connection"
+
+
+def without_connection(step: Mapping[str, Any]) -> dict:
+    """``step`` without the fields of the connection it was resolved for."""
+    return {k: v for k, v in step.items() if k not in CONNECTION_FIELDS}
 
 
 def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
@@ -596,8 +591,16 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
     ``connection: <name>`` in the step selects explicitly (unknown or differing ``backend`` → error);
     without it the default connection applies, provided its backend matches the step.
     ``with_secret=False``: display fields only (no decrypting, no ``password``) — e.g. for the step intent."""
+    return resolve_step(step, with_secret=with_secret)[0]
+
+
+def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
+    """:func:`apply_to_step` plus the name of the connection the step runs on.
+
+    The name is ``""`` without a connection, and when the step sets its own endpoint, username or password: the
+    connection alone then does not describe where and as whom the step runs."""
     if step.get("type") not in AGENT_STEP_TYPES:
-        return step
+        return step, ""
     name = str(step.get("connection") or "").strip()
     if name:
         conn = resolve_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
@@ -613,7 +616,7 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
     else:
         conn = resolve_connection(None, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None or (step.get("backend") and step["backend"] != conn.driver):
-            return step
+            return step, ""
     if conn.secret_unreadable:
         raise UndecryptableSecret(_t("connections.connection_secret_cannot_be_decrypted", v1=conn.name))
     out = dict(step)
@@ -623,4 +626,5 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
             out[step_key] = value
     if conn.secret and not out.get("password"):
         out["password"] = conn.secret
-    return out
+    own_target = any(step.get(field) for field in CONNECTION_FIELDS if field != "connection")
+    return out, "" if own_target else conn.name

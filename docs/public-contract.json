@@ -952,6 +952,7 @@
   "variable/issue_number": {},
   "variable/issue_title": {},
   "variable/labels": {},
+  "variable/last_agent_connection": {},
   "variable/log": {},
   "variable/loop": {},
   "variable/note": {},

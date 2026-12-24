@@ -139,13 +139,13 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   plus whatever `FABRIKANT_AGENT_ENV_EXTRA` adds (e.g. `CLAUDE_CODE_USE_BEDROCK` and AWS credentials for
   [Amazon Bedrock](#amazon-bedrock)). An agent connection with driver `claude_code` and a **secret** gives its
   steps their own credential instead, so one deployment can run e.g. Bedrock by default and a Claude
-  subscription for selected loops (a `pr_review` fix round uses the builder step's connection, not the
-  reviewer's):
+  subscription for selected loops (for the fix rounds of `pr_review` see
+  [Connection of a fix round](#connection-of-a-fix-round)):
   - a secret starting with `sk-ant-api` is passed as `ANTHROPIC_API_KEY`, anything else (an OAuth token
     from `claude setup-token`, `sk-ant-oat…`) as `CLAUDE_CODE_OAUTH_TOKEN`;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
-    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides,
-    `CLAUDE_CODE_SUBAGENT_MODEL`), the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and
+    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
+    `CLAUDE_CODE_SUBAGENT_MODEL`, the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and
     `AWS_BEARER_TOKEN_BEDROCK`. Other variables (e.g. `AWS_REGION` and AWS access keys listed in
     `FABRIKANT_AGENT_ENV_EXTRA`, such as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) are kept and remain
     readable by the agent process, but no longer select the route;
@@ -283,6 +283,25 @@ deny rules (keep MCP servers out of a serve process that reviews untrusted PRs);
 (read-only, sandboxed) and loads the MCP servers of the operator's `~/.codex/config.toml`. A read-only reviewer can
 still read files the CLI process can reach and put them into its review text — the per-run sandbox (ADR 0054)
 is what keeps host secrets out of reach.
+
+## Connection of a fix round
+
+A `pr_review` fix round continues the builder's work, so it runs on the connection the last `agent` step used. The run
+records only the connection's name; the fix round looks it up again. The first matching case applies:
+
+| Case | The fix round uses |
+|---|---|
+| `fix_backend` names another backend than the builder's (without an `agent` step: than the reviewer's) | the default connection of that backend, or the server's own configuration |
+| the last `agent` step ran on a connection | that connection |
+| the last `agent` step ran without a connection, and the reviewer names one or uses another backend | the server's own configuration |
+| otherwise, e.g. a loop without an `agent` step | the reviewer's connection or the values the `pr_review` step sets |
+
+- If the builder's connection was deleted or has another driver by then, the round fails as `environment`. It never
+  falls back to another account.
+- An `agent` step that sets its own `endpoint`, `username` or `password` counts as running without a connection. Set the
+  same values on the `pr_review` step.
+- Without an `agent` step, `FABRIKANT_AGENT_BACKEND` selects the backend of the fix round before the reviewer's; if the
+  two differ, the first case applies.
 
 ## Security layers for agent processes
 

@@ -19,6 +19,7 @@ All notable changes to fabrikant are documented here. The format follows
   server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
   `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the
   secret. Steps without a connection secret keep the server's auth ([docs/backends.md](docs/backends.md#claude_code)).
+  A `claude_code` connection that already has a secret starts using it with this version.
 - `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
   per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
   Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)
@@ -36,6 +37,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `pr_review` fix rounds run on the connection the last `agent` step used, no longer on the reviewer's endpoint and
+  credentials with the builder's backend. Loops without an `agent` step keep the reviewer's connection
+  ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
+- `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
+  is ignored.
 - Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
