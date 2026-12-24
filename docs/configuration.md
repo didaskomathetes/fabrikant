@@ -197,7 +197,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
-| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594) |
 | `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
@@ -433,6 +433,17 @@ and what is missing. No cron job: fabrikant mints its token when a human approve
 the repository and the permissions the patch needs, and keeps it in the server process only (never in a file, an
 environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
 `SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
+
+**CI identity for `ci_run` steps:** `ci_identity: <name>` names one more GitHub App,
+configured the same way (`<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with the repository
+permissions **Actions: read and write** and **Metadata: read** only, no events, installed on the target repository
+only. It must not be the push identity: an app that can write workflow files and also run them, cancel them and delete
+their logs is more than either job needs. Fabrikant mints its token per call, narrowed to the repository
+(`actions: write` to start, `actions: read` for each poll), in the process that executes the run: the server, or the
+run Job pod, which then needs this configuration too. It keeps the token in that process only (never in a file, an
+environment variable, a sandboxed step or an agent). The token itself is not limited to one workflow, GitHub has no
+such permission: that only the workflow in the spec is started is enforced by fabrikant's code, and the app's
+installation limits which repositories it reaches.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell

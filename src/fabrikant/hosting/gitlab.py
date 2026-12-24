@@ -19,8 +19,9 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`; issue links are used for related issues.
-- ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
-  yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
+- ``branch_rules`` (protected-branch detection, ADR proposal 0078) is not implemented
+  yet → :class:`HostingNotSupported`; the default branch (``GET /projects/:id``), the configured
+  ``protected_branches`` and the built-in ones still apply.
 - merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
   :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
   directly as before.
@@ -555,6 +556,10 @@ class GitLabProvider(Provider):
     def authenticated_login(self):
         return str((self._request("GET", "/user") or {}).get("username", ""))
 
+    def default_branch(self, ref: str) -> str:
+        """The repository's default branch, a protected branch of every project."""
+        return str((self._request("GET", f"/projects/{self._pid(ref)}") or {}).get("default_branch") or "")
+
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
         try:
@@ -786,13 +791,27 @@ class GitLabProvider(Provider):
         )
 
     # -- API commits (commit_via: api) ---------------------------------------
+    def _file_exists(self, ref: str, path: str, revision: str) -> bool:
+        """Whether ``path`` exists at ``revision`` (GitLab returns 404 for a missing file or revision)."""
+        query = urllib.parse.urlencode({"ref": revision})
+        encoded = urllib.parse.quote(path, safe="")
+        try:
+            self._request("GET", f"/projects/{self._pid(ref)}/repository/files/{encoded}?{query}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            raise
+        return True
+
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         actions = []
+        revision = start_sha or start_branch or branch
         for f in files:
             if f.get("deleted"):
                 actions.append({"action": "delete", "file_path": f["path"]})
             else:
-                actions.append({"action": "create", "file_path": f["path"], "content": f["content"]})
+                action = "update" if self._file_exists(ref, f["path"], revision) else "create"
+                actions.append({"action": action, "file_path": f["path"], "content": f["content"]})
         payload: dict[str, Any] = {"branch": branch, "commit_message": message, "actions": actions}
         if start_sha:
             # branch does not exist yet — base it on the commit ``start_sha`` (GitLab creates it)

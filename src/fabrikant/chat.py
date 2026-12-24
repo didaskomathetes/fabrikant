@@ -235,7 +235,9 @@ def _start_resume_worker(project: str, run: dict) -> bool:
                 return
             current = get_run(run_id, project)
             if current and current["status"] == "needs_approval":
-                run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope)
+                run_loop(
+                    project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope, claim_held=True
+                )
         except Exception as e:
             message = t("chat.resume_failed", error=e)
             with _resume_guard:

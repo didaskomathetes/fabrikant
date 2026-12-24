@@ -80,6 +80,7 @@ def replay_run(
     project: str | None = None,
     actor: str | None = None,
     held_scope: str | None = None,
+    claim_held: bool = False,
     original: dict | None = None,
     trigger: str = TRIGGER_REPLAY,
     allow_unknown_environment: bool = False,
@@ -126,6 +127,7 @@ def replay_run(
         initial_vars=_pinned_vars(orig, spec) or None,
         actor=actor,
         held_scope=held_scope,
+        claim_held=claim_held,
         replay_of=run_id,
     )
     return orig, rec

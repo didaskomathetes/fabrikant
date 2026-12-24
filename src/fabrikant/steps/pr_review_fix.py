@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..steprecords import ExtraRecord
+from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -41,6 +41,9 @@ PENDING_FIX_CTX = "pr_review_pending_fix"
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
+ESCALATE_ON_FIX_FAILURE_KEY = (
+    "escalate_on_fix_failure"  # step key (bool): write an exhausted escalation on red fix_checks
+)
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _EXTRAS_CTX = "_pr_review_extras"  # ctx key (list[ExtraRecord]): records of this invocation
 _BASE_CTX = "_pr_review_base"  # ctx key (dict): fields of the step's own (first) round record
@@ -51,21 +54,15 @@ def _extras(ctx: dict) -> list[ExtraRecord]:
     return ctx.setdefault(_EXTRAS_CTX, [])
 
 
-def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
-    """Next numbered record name for ``kind`` (continues stored records after a resume)."""
+def _next_extra_name(ctx: dict, step_name: str, kind: RecordKind) -> str:
+    """Next numbered English record name for ``kind`` (counts stored and current records of that kind)."""
     existing = ctx.get("_step_existing_extras") or []
-    names = [str(e.get("name") or "") if isinstance(e, dict) else str(getattr(e, "name", "")) for e in existing]
-    names += [str(e.name) for e in _extras(ctx)]
-
-    def record_name(n: int) -> str:
-        if kind == "fix":
-            return _pr().t("steps.pr_review.fix_record_name", step_name=step_name, n=n)
-        return _pr().t("steps.pr_review.check_record_name", step_name=step_name, n=n)
-
-    n = 1
-    while record_name(n) in names:
-        n += 1
-    return record_name(n)
+    stored_kinds = [
+        parse_record_kind(e.get("kind")) if isinstance(e, dict) else getattr(e, "kind", None) for e in existing
+    ]
+    kinds = stored_kinds + [e.kind for e in _extras(ctx)]
+    n = 1 + sum(record_kind == kind for record_kind in kinds)
+    return extra_record_name(step_name, kind, n)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -119,7 +116,11 @@ def _fix_record_output(output: str, changed: list[str], outcome: str) -> str:
 def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float, output: str, summary: str) -> None:
     """Replace a fix-session record once its commit/push outcome is known."""
     extras[idx] = ExtraRecord.from_result(
-        extras[idx].name, extras[idx].type, {**res, "output": output, "summary": summary}, duration
+        extras[idx].name,
+        extras[idx].type,
+        {**res, "output": output, "summary": summary},
+        duration,
+        kind=extras[idx].kind,
     )
 
 
@@ -171,10 +172,11 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
             )
         _extras(ctx).append(
             ExtraRecord.from_result(
-                _next_extra_name(ctx, step_name, "check"),
+                _next_extra_name(ctx, step_name, RecordKind.CHECK),
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
+                kind=RecordKind.CHECK,
             )
         )
         if not ok:
@@ -194,7 +196,150 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     return None
 
 
-def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, extra_name: str | None = None) -> dict:
+def _escalate_fix_failure(
+    ctx: dict,
+    step: dict,
+    emit,
+    provider: Provider | None,
+    repo: str,
+    pr_number: int,
+    findings: list[dict],
+    bad: dict,
+) -> None:
+    """Write the ``exhausted`` escalation marker comment and the project's label after a red fix check.
+
+    The step is the host side (the fix agent holds no token). Best effort: an already labelled PR gets no
+    duplicate marker, and a failed write is logged without replacing the original ``outcome`` failure.
+    The agent-controlled summary and findings are sanitized (markers, mentions, images) before the
+    engine's own ``exhausted`` marker is appended."""
+    if not repo or not pr_number:
+        return
+    label = _pr().escalation_label(_pr().current_spec(), repo)
+    try:
+        host = provider if provider is not None else _pr().get_provider(repo)
+        if label in host.get_pr(repo, pr_number).labels:
+            return
+        findings_text = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
+        why = _pr().t(
+            "steps.pr_review.fix_escalation_why",
+            summary=str(bad.get("summary") or ""),
+            findings=findings_text,
+        )
+        why = _pr()._sanitize_agent_text(why, _pr()._allowed_mentions(step))
+        body = _pr().t("steps.pr_review.fix_escalation_comment", why=why)
+        host.create_pr_comment(repo, pr_number, body)
+        host.add_pr_labels(repo, pr_number, [label])
+    except Exception as e:  # noqa: BLE001 — an escalation write must never replace the step failure
+        if isinstance(e, _pr().cancellation.RunCanceled):
+            raise
+        emit(_pr().t("steps.pr_review.fix_escalation_failed", error=str(e)))
+
+
+def _run_fix_checks_and_escalate(
+    ctx: dict,
+    step: dict,
+    emit,
+    provider: Provider | None,
+    repo: str,
+    pr_number: int,
+    findings: list[dict],
+    outcome,
+) -> dict | None:
+    """Run ``fix_checks``, record a red result, escalate an ``outcome`` failure when enabled, and return it."""
+    bad = _pr()._run_fix_checks(ctx, step, emit)
+    if not bad:
+        return None
+    outcome(_pr().t("steps.pr_review.fix_outcome_check_failed"), str(bad.get("summary") or ""))
+    if step.get(_pr().ESCALATE_ON_FIX_FAILURE_KEY) is True and bad.get("failure_kind") == _pr().FailureKind.OUTCOME:
+        _pr()._escalate_fix_failure(ctx, step, emit, provider, repo, pr_number, findings, bad)
+    return bad
+
+
+def _fix_round_no_changes(
+    res: dict,
+    findings: list[dict],
+    *,
+    dirty: bool,
+    head_after: str,
+    head_before: str,
+) -> dict | None:
+    """Pause result when the fix round changed nothing; None when the tree or HEAD moved."""
+    if dirty or head_after != head_before:
+        return None
+    # A fix round that changed nothing after changes_requested is anomalous: the agent either
+    # failed to act or is blocked on a decision only a human can make (e.g. an ADR change).
+    # Never kill the run silently — pause on a run gate that carries the agent's message.
+    from ..decisions import step_run  # loads the kind registry only when a request is made
+    from ..secrets import redact_cached
+
+    explanation = redact_cached(str(res.get("output") or "").strip())
+    why = _pr()._cap(explanation or _pr().t("steps.pr_review.pr_review_fix_round_no_message"))
+    findings_line = _pr()._cap(_pr()._summarize_findings(findings), 800)
+    what = _pr()._cap(
+        _pr().t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
+        step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
+    )
+    return {
+        "ok": True,
+        "needs_approval": True,
+        "approval": {"reason": "gate", "why": why, "what": what},
+        "summary": _pr().t("steps.pr_review.pr_review_fix_round_without"),
+    }
+
+
+def _commit_and_push_fix(
+    ctx: dict,
+    step: dict,
+    base: str,
+    dirty: bool,
+    outcome,
+) -> dict:
+    """Commit the fix round's remaining changes and push the branch through the push policy."""
+    if dirty:
+        # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
+        # A builder that committed its fix and left a clean tree needs no engine commit.
+        _pr()._git(ctx, base, "add", _pr().STAGE_ALL)
+        _pr()._git(
+            ctx,
+            base,
+            "commit",
+            "-m",
+            _pr()._substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx),
+        )
+    branch = _pr()._git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
+    try:
+        pushed = _pr().push_branch(base, branch)  # the push policy: the run's branch, never a protected one
+    except _pr().PushRefused as e:
+        out = _pr().t("steps.pr_review.fix_outcome_push_refused", reason=e)
+        outcome(out, _pr().t("steps.pr_review.fix_round_not_pushed", reason=e))
+        return _pr().failed(
+            _pr().t("steps.pr_review.pr_review_blocked_fix_push", branch=branch, reason=e),
+            _pr().FailureKind.ENVIRONMENT,
+        )
+    except _pr().PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
+        outcome(
+            _pr().t("steps.pr_review.fix_outcome_push_decision"),
+            _pr().t("steps.pr_review.fix_round_push_decision"),
+        )
+        return _pr().request_push_decision(ctx, needs, wait=False)
+    sha = _pr()._git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit
+    summary = _pr().t("steps.pr_review.fix_round_committed", pushed=pushed)
+    outcome(_pr().t("steps.pr_review.fix_outcome_committed_pushed", pushed=pushed), summary)
+    return {"ok": True, "sha": sha, "summary": summary}
+
+
+def _fix_round(
+    findings: list[dict],
+    diff: str,
+    ctx: dict,
+    step: dict,
+    emit,
+    extra_name: str | None = None,
+    *,
+    provider: Provider | None = None,
+    repo: str = "",
+    pr_number: int = 0,
+) -> dict:
     """Developer agent (builder) fixes the findings in the worktree + commit + push (→ ``sha``).
 
     Work counts when the tree is dirty or ``HEAD`` moved during the session: a builder-made commit is
@@ -228,6 +373,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
                 "summary": str(res.get("summary") or ""),
             },
             agent_duration,
+            kind=RecordKind.FIX,
         )
         extras.append(record)
         idx = len(extras) - 1
@@ -249,62 +395,13 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit, ext
     status = _pr()._git(ctx, base, "status", "--porcelain")
     head_after = _pr()._git(ctx, base, "rev-parse", "HEAD")
     dirty = bool(status.strip())
-    if not dirty and head_after == head_before:
-        # A fix round that changed nothing after changes_requested is anomalous: the agent either
-        # failed to act or is blocked on a decision only a human can make (e.g. an ADR change).
-        # Never kill the run silently — pause on a run gate that carries the agent's message.
-        from ..decisions import step_run  # loads the kind registry only when a request is made
-        from ..secrets import redact_cached
-
-        explanation = redact_cached(str(res.get("output") or "").strip())
-        why = _pr()._cap(explanation or _pr().t("steps.pr_review.pr_review_fix_round_no_message"))
-        findings_line = _pr()._cap(_pr()._summarize_findings(findings), 800)
-        what = _pr()._cap(
-            _pr().t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
-            step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
-        )
-        summary = _pr().t("steps.pr_review.pr_review_fix_round_without")
-        outcome(_pr().t("steps.pr_review.fix_outcome_no_changes"), summary)
-        return {
-            "ok": True,
-            "needs_approval": True,
-            "approval": {"reason": "gate", "why": why, "what": what},
-            "summary": summary,
-        }
-    if bad := _pr()._run_fix_checks(ctx, step, emit):
-        outcome(_pr().t("steps.pr_review.fix_outcome_check_failed"), str(bad.get("summary") or ""))
+    no_changes = _fix_round_no_changes(res, findings, dirty=dirty, head_after=head_after, head_before=head_before)
+    if no_changes:
+        outcome(_pr().t("steps.pr_review.fix_outcome_no_changes"), str(no_changes["summary"]))
+        return no_changes
+    if bad := _run_fix_checks_and_escalate(ctx, step, emit, provider, repo, pr_number, findings, outcome):
         return bad
-    if dirty:
-        # Stage repo-wide: workdir can be a monorepo subpath (`.` misses e.g. `.github/`).
-        # A builder that committed its fix and left a clean tree needs no engine commit.
-        _pr()._git(ctx, base, "add", _pr().STAGE_ALL)
-        _pr()._git(
-            ctx,
-            base,
-            "commit",
-            "-m",
-            _pr()._substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx),
-        )
-    branch = _pr()._git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-    try:
-        pushed = _pr().push_branch(base, branch)  # the push policy: the run's branch, never a protected one
-    except _pr().PushRefused as e:
-        out = _pr().t("steps.pr_review.fix_outcome_push_refused", reason=e)
-        outcome(out, _pr().t("steps.pr_review.fix_round_not_pushed", reason=e))
-        return _pr().failed(
-            _pr().t("steps.pr_review.pr_review_blocked_fix_push", branch=branch, reason=e),
-            _pr().FailureKind.ENVIRONMENT,
-        )
-    except _pr().PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
-        outcome(
-            _pr().t("steps.pr_review.fix_outcome_push_decision"),
-            _pr().t("steps.pr_review.fix_round_push_decision"),
-        )
-        return _pr().request_push_decision(ctx, needs, wait=False)
-    sha = _pr()._git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit
-    summary = _pr().t("steps.pr_review.fix_round_committed", pushed=pushed)
-    outcome(_pr().t("steps.pr_review.fix_outcome_committed_pushed", pushed=pushed), summary)
-    return {"ok": True, "sha": sha, "summary": summary}
+    return _commit_and_push_fix(ctx, step, base, dirty, outcome)
 
 
 @dataclass(frozen=True)
@@ -422,7 +519,10 @@ def _resume_pending_fix(
         ctx,
         step,
         emit,
-        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+        extra_name=_pr()._next_extra_name(ctx, step_name, RecordKind.FIX),
+        provider=dev_provider,
+        repo=repo,
+        pr_number=pr_number,
     )
     state = _pr()._LoopState()
     return state, _pr()._after_fix_round(fix, ctx, state, pending)

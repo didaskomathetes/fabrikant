@@ -106,6 +106,7 @@ class Dispatcher:
             resume_id=run_id if resume else None,
             chain_key=str(record.get("trigger_key") or ""),
             held_scope=claim.scope,
+            claim_held=True,
             lease_token=lease_token,
         )
 

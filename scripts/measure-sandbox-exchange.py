@@ -157,8 +157,19 @@ def measure_k8s(ex: sandbox.Exchange) -> None:
 
 
 def _dir_mb(path: Path) -> float:
-    """Total size of the files under `path`, in MiB."""
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / MB
+    """Total size of the files under `path`, in MiB.
+
+    A file that disappears between listing and `stat()` (e.g. git maintenance removing a lock
+    file) is skipped; any other filesystem error propagates.
+    """
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except FileNotFoundError:
+            continue
+    return total / MB
 
 
 def measure_repo(repo: Path, docker_image: str | None, k8s: bool = False) -> None:

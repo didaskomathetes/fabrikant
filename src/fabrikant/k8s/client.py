@@ -4,7 +4,8 @@ Behaves like ``docker run -i`` (the port contract in :mod:`fabrikant.execution.p
 execution's pod, streams the input in (bundle, stdin, helper files, environment), runs the command over
 an exec stream and forwards its stdout and stderr **while it runs**, copies the result bundle back,
 deletes the pod and exits with the command's code. A failure of the runtime itself exits with
-:data:`EX_RUNTIME` and writes no result bundle; when the cluster could not be reached, with
+:data:`EX_RUNTIME` and writes no result bundle; when the cluster could not be reached, the pod was lost
+or the egress proxy's name could not be resolved for the moment, with
 :data:`~fabrikant.execution.port.EX_UNAVAILABLE` (the step is ``transient``, ADR 0075).
 
 The execution environment comes from this process's environment under its own prefix
@@ -22,6 +23,7 @@ Stdin is read to its end before the pod is created (the callers write it and clo
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import shlex
@@ -37,11 +39,11 @@ from kubernetes.stream.ws_client import STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import HTTPError as Urllib3Error
 
 from .. import sandbox, token_refresh
-from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE
+from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, NOT_STARTED_FILE
 from ..i18n import t
 from . import cluster, manifests
 from .request import PodRequest, pod_name
-from .settings import ClientProcessEnv, K8sSettings, SettingsError
+from .settings import ClientProcessEnv, K8sSettings, ProxyTemporarilyUnresolved, SettingsError
 
 EX_RUNTIME = 125  # like `docker run` when the container cannot be run
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024  # stdout and stderr together; the Docker path has no tighter bound
@@ -162,50 +164,61 @@ def execute(
 ) -> int:
     """Run ``req`` in a pod, forwarding its output to ``sinks``; returns the command's exit code.
 
-    The result bundle lands in ``req.out_dir``. The pod is deleted whatever happens."""
-    settings = settings.with_proxy_ip()  # the pod has no DNS
-    name = pod_name(req.session_id)
-    env = env_file(req.env_keys, environ, manifests.container_env(settings, req.profile))
-    if len(env) > manifests.SECRETS_VOLUME_BYTES:
-        raise cluster.ClusterError(t("k8s.client.env_too_large", size=len(env), limit=manifests.SECRETS_VOLUME_BYTES))
-    # Inside the exchange's private directory: removed with the exchange even when this process is killed.
-    with tempfile.TemporaryDirectory(prefix="k8s-client-", dir=os.path.dirname(req.out_dir)) as tmp:
-        kube = cluster.cluster_client(settings, tmp)
-        pod = kube.pod(name, manifests.CONTAINER)
-        archive = Path(tmp) / "input.tar"
-        build_input(req, stdin, archive)
-        kube.create_pod(manifests.execution_pod(settings, req))
-        failed = True  # until the command finished successfully: capture diagnostics before deleting the pod
-        started = False  # only after _started succeeded can a vanished pod be an exec-session loss
-        try:
-            kube.wait_pod(name, _started, settings.startup_timeout)
-            started = True
-            with archive.open("rb") as f:
-                pod.upload(f, archive.stat().st_size, _EXTRACT)
-            archive.unlink()
-            pod.upload(io.BytesIO(env), len(env), _STORE_ENV)
-            refresher = TokenRefresher(pod, req) if req.gh_token_file and req.gh_token_key else None
-            if refresher:
-                refresher.start()
+    The result bundle lands in ``req.out_dir``. The pod is deleted whatever happens. Every exception
+    carries ``command_started``: ``False`` when the failure happened before ``pod.run`` (the command
+    certainly never started, #1016), ``True`` once the command was launched (conservative)."""
+    command_started = False
+    try:
+        settings = settings.with_proxy_ip()  # the pod has no DNS
+        name = pod_name(req.session_id)
+        env = env_file(req.env_keys, environ, manifests.container_env(settings, req.profile))
+        if len(env) > manifests.SECRETS_VOLUME_BYTES:
+            raise cluster.ClusterError(
+                t("k8s.client.env_too_large", size=len(env), limit=manifests.SECRETS_VOLUME_BYTES)
+            )
+        # Inside the exchange's private directory: removed with the exchange even when this process is killed.
+        with tempfile.TemporaryDirectory(prefix="k8s-client-", dir=os.path.dirname(req.out_dir)) as tmp:
+            kube = cluster.cluster_client(settings, tmp)
+            pod = kube.pod(name, manifests.CONTAINER)
+            archive = Path(tmp) / "input.tar"
+            build_input(req, stdin, archive)
+            kube.create_pod(manifests.execution_pod(settings, req))
+            failed = True  # until the command finished successfully: capture diagnostics before deleting the pod
+            started = False  # only after _started succeeded can a vanished pod be an exec-session loss
             try:
-                code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
-            finally:
+                kube.wait_pod(name, _started, settings.startup_timeout)
+                started = True
+                with archive.open("rb") as f:
+                    pod.upload(f, archive.stat().st_size, _EXTRACT)
+                archive.unlink()
+                pod.upload(io.BytesIO(env), len(env), _STORE_ENV)
+                refresher = TokenRefresher(pod, req) if req.gh_token_file and req.gh_token_key else None
                 if refresher:
-                    refresher.stop()
-            bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
-            dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
-            pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
-            failed = code != 0
-            return code
-        except cluster.ClusterError as e:
-            # A refusal before start (isolation gate, image/config failure) is a deterministic runtime error.
-            if started and (cause := _pod_termination(kube, name)):
-                raise cluster.ClusterExecLost(t("k8s.client.pod_terminated", cause=cause, error=e)) from e
-            raise
-        finally:
-            if failed:
-                _emit_diagnostics(kube, name, sinks)
-            kube.delete_pod(name)
+                    refresher.start()
+                command_started = True
+                try:
+                    code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+                finally:
+                    if refresher:
+                        refresher.stop()
+                bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
+                dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
+                pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
+                failed = code != 0
+                return code
+            except cluster.ClusterError as e:
+                # A refusal before start (isolation gate, image/config failure) is a deterministic runtime error.
+                if started and (cause := _pod_termination(kube, name)):
+                    raise cluster.ClusterExecLost(t("k8s.client.pod_terminated", cause=cause, error=e)) from e
+                raise
+            finally:
+                if failed:
+                    _emit_diagnostics(kube, name, sinks)
+                kube.delete_pod(name)
+    except BaseException as e:
+        with contextlib.suppress(AttributeError):
+            e.command_started = command_started  # type: ignore[attr-defined]
+        raise
 
 
 def _pod_termination(kube: cluster.Cluster, name: str) -> str | None:
@@ -258,21 +271,55 @@ def _take_environment() -> ClientProcessEnv:
     return env
 
 
+def _proved_not_started(e: BaseException, *, entered: bool) -> bool:
+    """Whether ``e`` proves the command never started (#1016).
+
+    A failure before ``execute`` was entered never started the command; inside ``execute`` the
+    ``command_started`` attribute carried by every exception decides. A missing attribute on an
+    exception out of ``execute`` counts as started: uncertain status must not trigger a restart with a
+    GitHub identity."""
+    if not entered:
+        return True
+    return not bool(getattr(e, "command_started", True))
+
+
+def _record_not_started(e: BaseException, req: PodRequest | None, *, entered: bool) -> None:
+    """Record out of band that the command never started when ``e`` proves it (#1016).
+
+    The marker goes into the exchange's private directory (the parent of ``req.out_dir``), never into
+    ``req.out_dir`` or stderr: Docker mounts ``out_dir`` writable into the sandbox and stderr is
+    untrusted command output. Best effort — a write failure must not mask the client's error."""
+    if not _proved_not_started(e, entered=entered) or req is None:
+        return
+    with contextlib.suppress(OSError):
+        (Path(req.out_dir).parent / NOT_STARTED_FILE).touch()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     sinks: dict[int, IO[bytes]] = {STDOUT_CHANNEL: sys.stdout.buffer, STDERR_CHANNEL: sys.stderr.buffer}
     env = _take_environment()
     # This process serves one execution: bound every blocking websocket operation (connect included).
     websocket.setdefaulttimeout(cluster.SOCKET_TIMEOUT_S)
+    req: PodRequest | None = None
+    entered = False
     try:
         req = PodRequest.from_json(argv[0])
         settings = K8sSettings.from_env(env.client)
-        return execute(req, settings, _read_stdin(), env.execution, sinks)
+        stdin = _read_stdin()
+        entered = True
+        return execute(req, settings, stdin, env.execution, sinks)
     except cluster.ClusterExecLost as e:
+        _record_not_started(e, req, entered=entered)
         sys.stderr.write(f"fabrikant k8s: {t('k8s.client.exec_lost', error=_describe(e))}\n")
         return EX_UNAVAILABLE
     except _UNAVAILABLE_ERRORS as e:
+        _record_not_started(e, req, entered=entered)
         sys.stderr.write(f"fabrikant k8s: {t('k8s.client.unavailable', error=_describe(e))}\n")
+        return EX_UNAVAILABLE
+    except ProxyTemporarilyUnresolved as e:
+        _record_not_started(e, req, entered=entered)
+        sys.stderr.write(f"fabrikant k8s: {e}\n")
         return EX_UNAVAILABLE
     except (cluster.ClusterError, SettingsError, OSError, ValueError, IndexError) as e:
         sys.stderr.write(f"fabrikant k8s: {e}\n")

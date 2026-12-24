@@ -175,3 +175,13 @@ def test_remote_env_for_a_push_follows_the_pushurl(tmp_path):
 
     assert env is not None
     assert "http.https://gitlab.example.org/.extraHeader" in env.values()
+
+
+def test_project_remote_is_the_origin_of_the_root(tmp_path):
+    root = _repo(tmp_path, "https://github.com/o/r.git")
+    assert gitauth.project_remote({"root": str(root)}) == "https://github.com/o/r.git"
+
+    subprocess.run(["git", "-C", str(root), "remote", "remove", "origin"], check=True)
+    assert gitauth.project_remote({"root": str(root)}) is None
+    assert gitauth.project_remote({"root": str(tmp_path / "missing")}) is None
+    assert gitauth.project_remote({}) is None

@@ -315,6 +315,7 @@ STEP_TYPES = (
     "human_gate",
     "alert_route",
     "escalation",
+    "ci_run",
 )
 TRIGGER_TYPES = ("manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack")
 # Polling trigger with `poll` interval (seconds, finite number >= 0); on_alert: only `source: datadog` polls.
@@ -1092,7 +1093,9 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_GH_IDENTITY",
         _H,
         "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
-        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell "
+        "step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation "
+        "rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594)",
         internal=True,
     ),
     EnvVar(
