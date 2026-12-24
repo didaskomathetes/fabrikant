@@ -606,7 +606,7 @@ def test_cli_approve_subprocess_killed_after_recording_the_server_resumes_the_ru
             "FABRIKANT_WORKTREES": str(config.WORKTREES_DIR),
             "FABRIKANT_NO_ENV_FILE": "1",
             "FABRIKANT_LANG": "en",
-            "PYTHONPATH": str(Path(cli.__file__).resolve().parent.parent)
+            "PYTHONPATH": str(Path(cli.__file__).resolve().parents[2])
             + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
         }
     )
