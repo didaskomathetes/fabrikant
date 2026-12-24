@@ -15,6 +15,7 @@ import base64
 import os
 import selectors
 import ssl
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,13 +26,14 @@ from typing import IO, Any, cast
 import yaml
 from kubernetes import client, config, watch
 from kubernetes.client.exceptions import ApiException
-from kubernetes.stream import stream
+from kubernetes.stream import stream, ws_client
 from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
-from websocket import ABNF, WebSocketConnectionClosedException
+from websocket import ABNF, WebSocket, WebSocketConnectionClosedException
 
 from ..i18n import t
+from .manifests import CONTAINER
 from .settings import K8sSettings
 
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
@@ -42,7 +44,11 @@ API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
 DIAGNOSE_CONNECT_TIMEOUT_S = 5.0  # server start: fail before the startup probe gives up
 DIAGNOSE_READ_TIMEOUT_S = 5.0
 DIAGNOSTICS_TIMEOUT_S = 5  # best-effort status read during a failure's teardown, which it must not delay
+_CGROUP_MEMORY_EVENTS = "/sys/fs/cgroup/memory.events"  # cgroup v2 counters; oom_kill names a CLI-only OOM kill
+_MEMORY_EVENTS_LIMIT = 4096  # bound of the cgroup memory.events file read
 SOCKET_TIMEOUT_S = 60  # one blocking websocket operation (connect, send, the rest of a started frame)
+_EXEC_CONNECT_TIMEOUT_S = threading.local()  # per-thread connect timeout for diagnostics execs
+_WS_CLASS_LOCK = threading.Lock()
 TRANSFER_TIMEOUT_S = 15 * 60  # an upload or a copy-out as a whole (up to sandbox.MAX_BUNDLE_BYTES)
 STDERR_LIMIT = 64 * 1024  # what a helper exec (upload, read) may write to stderr
 STATUS_LIMIT = 64 * 1024  # the exec status document
@@ -388,6 +394,25 @@ def _state_text(part: Any) -> str:
     return detail.text() if detail else ""
 
 
+def _oom_kill_count(memory_events: str) -> int | None:
+    """The ``oom_kill`` counter of a cgroup v2 ``memory.events`` text, or ``None`` when missing/malformed."""
+    for line in memory_events.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "oom_kill":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
+def oom_kill_line(count: int | None) -> str:
+    """Factual diagnostics line for a positive ``oom_kill`` count; ``""`` for zero/unknown."""
+    if not count or count <= 0:
+        return ""
+    return f"oom_kill={count}: the kernel killed {count} processes in this container for memory"
+
+
 def pod_status_summary(pod: Any) -> str:
     """Bounded status summary of a pod for the run log (ADR 0081): phase plus, per container,
     restart count and state/lastState — the terminated reason names an `OOMKilled` container,
@@ -404,6 +429,23 @@ def pod_status_summary(pod: Any) -> str:
         parts += [f"lastState.{kind} {part.text()}".strip() for kind, part in st.last_state.parts(_LAST_STATE_KINDS)]
         lines.append(f"{st.name}: " + "; ".join(parts))
     return "\n".join(lines)
+
+
+class _TimedWebSocket(WebSocket):
+    """WebSocket whose connect uses the per-thread timeout of a diagnostics exec, when set."""
+
+    def connect(self, url: str, **options: Any) -> Any:
+        timeout = getattr(_EXEC_CONNECT_TIMEOUT_S, "seconds", None)
+        if timeout is not None:
+            options.setdefault("timeout", timeout)
+        return super().connect(url, **options)
+
+
+def _install_timed_websocket() -> None:
+    """Make the client library use :class:`_TimedWebSocket` (installed once; ordinary streams unchanged)."""
+    with _WS_CLASS_LOCK:
+        if getattr(ws_client, "WebSocket", None) is not _TimedWebSocket:
+            setattr(ws_client, "WebSocket", _TimedWebSocket)  # noqa: B010 - private module attribute
 
 
 class Cluster:
@@ -587,15 +629,66 @@ class Cluster:
     def pod_diagnostics(self, name: str) -> str:
         """Status summary of a pod, captured before it is deleted (ADR 0081).
 
-        Not the container log: the container's main process is the hold loop, the CLI output
-        arrives over the exec stream. Best effort by design: a failed read degrades to an
-        `… unavailable: …` line instead of raising, so diagnostics never fail or mask the
-        step/failure they diagnose."""
+        Also names the sandbox container's cgroup v2 ``oom_kill`` count when positive: an OOM
+        kill of only the CLI leaves the hold-loop container running, so the pod status shows
+        no ``OOMKilled``. Not the container log: the container's main process is the hold loop,
+        the CLI output arrives over the exec stream. Best effort by design: a failed read
+        degrades to an `… unavailable: …` line (or omits the cgroup line) instead of raising,
+        so diagnostics never fail or mask the step/failure they diagnose."""
         try:
             summary = pod_status_summary(self._read(name, DIAGNOSTICS_TIMEOUT_S))
         except Exception as e:  # noqa: BLE001 - best effort, see docstring
             summary = f"pod status unavailable: {e}"
+        else:
+            if line := self._oom_kill_line(name):
+                summary = f"{summary}\n{line}"
         return f"{name}:\n{summary}"
+
+    def _oom_kill_line(self, name: str) -> str:
+        """Bounded best-effort cgroup ``oom_kill`` line of the sandbox container; ``""`` when unknown."""
+        result: list[str] = []
+
+        def read() -> None:
+            try:
+                line = oom_kill_line(_oom_kill_count(self._read_memory_events(name)))
+            except Exception:  # noqa: BLE001 - best effort: never delay or hide the original failure
+                return
+            if line:
+                result.append(line)
+
+        worker = threading.Thread(target=read, name="fabrikant-oom-events", daemon=True)
+        worker.start()
+        worker.join(DIAGNOSTICS_TIMEOUT_S)
+        return result[0] if result and not worker.is_alive() else ""
+
+    def _read_memory_events(self, name: str) -> str:
+        """Read the container's cgroup v2 ``memory.events`` over a bounded exec; raises on any failure."""
+        deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT_S
+        resp = self._exec_diagnostics(name, CONTAINER, ["cat", _CGROUP_MEMORY_EVENTS])
+        try:
+            out = _Bounded(STDOUT_CHANNEL, _MEMORY_EVENTS_LIMIT, "memory.events")
+            _pump(resp, out, deadline)
+            if resp.exit_code() != 0:
+                return ""
+            return out.data.decode(errors="replace")
+        finally:
+            resp.close()
+
+    def _exec_diagnostics(self, name: str, container: str, command: list[str]) -> ExecStream:
+        """Open a bounded diagnostics exec on a private ApiClient, never the shared cached one.
+
+        ``kubernetes.stream.stream()`` temporarily replaces ``ApiClient.call_api`` on the client it
+        is given: sharing the cached Cluster's client could hijack concurrent API calls during the
+        handshake and leave the client patched if the handshake hangs. The websocket connect also
+        gets a timeout so a peer that accepts the connection but never finishes the handshake does
+        not pin the worker thread and its socket."""
+        _install_timed_websocket()
+        _EXEC_CONNECT_TIMEOUT_S.seconds = DIAGNOSTICS_TIMEOUT_S
+        try:
+            api = client.CoreV1Api(client.ApiClient(self._api.api_client.configuration))
+            return Cluster(api, self.namespace)._exec(name, container, command, stdin=False)
+        finally:
+            _EXEC_CONNECT_TIMEOUT_S.seconds = None
 
     def _read(self, name: str, timeout: float = API_TIMEOUT_S) -> Any:
         with self._mapped("read pod"):
