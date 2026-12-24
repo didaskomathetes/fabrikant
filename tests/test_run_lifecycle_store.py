@@ -17,6 +17,7 @@ from helpers import not_none, stored_run
 from fabrikant import chat, cli, config, engine, golden, mcp_server, replay, retry_chains, runs
 from fabrikant.decisions.model import Actor
 from fabrikant.retry_chains import ChainState, ChainStore
+from fabrikant.runstore import STORE
 
 PROJECT = "life"
 CRON = "*/10 * * * *"
@@ -48,6 +49,14 @@ def _step_states(record: dict) -> list[tuple[str, str]]:
     return [(s["name"], s["status"]) for s in record["steps"]]
 
 
+def _pin_step_durations(run_id: str, duration_s: float) -> None:
+    """Set one controlled duration on every step of a stored run, independent of wall-clock time."""
+    stored = stored_run(run_id, PROJECT)
+    for step in stored["steps"]:
+        step["duration_s"] = duration_s
+    STORE.update_fields(PROJECT, run_id, {"steps": stored["steps"]})
+
+
 def _read_everywhere(run_id: str, capsys) -> None:
     """The read paths of the UI/API, CLI and MCP all find the run."""
     assert not_none(runs.find_run(run_id, PROJECT)).id == run_id
@@ -57,7 +66,37 @@ def _read_everywhere(run_id: str, capsys) -> None:
     assert run_id in capsys.readouterr().out
 
 
-def test_successful_run_golden_eval_and_replay(projects_dir, tmp_path, capsys):
+def test_run_record_stores_effective_sandbox_images(projects_dir, tmp_path, monkeypatch):
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:aaa")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "godot@sha256:bbb")
+    (projects_dir / f"{PROJECT}.fabrikant.yaml").write_text(
+        json.dumps(
+            {
+                "name": PROJECT,
+                "root": str(tmp_path),
+                "sandbox": {"image": "node"},
+                "loops": {
+                    "t": {
+                        "worktree": False,
+                        "steps": [
+                            {"type": "shell", "name": "build", "cmd": "true"},
+                            {"type": "shell", "name": "lint", "cmd": "true", "image": "godot"},
+                        ],
+                    }
+                },
+            }
+        )
+    )
+    record = engine.run_loop(PROJECT, "t")
+    assert record["status"] == "pass"
+    assert record["sandbox"]["image"] == "node@sha256:aaa"
+    assert record["sandbox"]["step_images"] == ["node@sha256:aaa", "godot@sha256:bbb"]
+    stored = stored_run(record["id"], PROJECT)
+    assert stored["sandbox"] == record["sandbox"]
+
+
+def test_successful_run_golden_eval_and_replay(projects_dir, tmp_path, capsys, monkeypatch):
     _spec(projects_dir, tmp_path, _shell("build", "echo built"), _shell("check", "true"))
 
     record = engine.run_loop(PROJECT, "t", note="first")
@@ -68,12 +107,25 @@ def test_successful_run_golden_eval_and_replay(projects_dir, tmp_path, capsys):
     assert stored["finished"] and stored["note"] == "first"
     _read_everywhere(record["id"], capsys)
 
+    # Pin durations in the run records so the vacuous-duration check cannot depend on runner load.
+    controlled_s = 60.0
+    _pin_step_durations(record["id"], controlled_s)
+    real_replay = replay.replay_run
+
+    def replay_with_controlled_durations(*args, **kwargs):
+        original, again = real_replay(*args, **kwargs)
+        _pin_step_durations(again["id"], controlled_s)
+        return original, stored_run(again["id"], PROJECT)
+
+    monkeypatch.setattr(replay, "replay_run", replay_with_controlled_durations)
+
     golden.save_golden(PROJECT, "t", golden.capture_golden(PROJECT, "t", record["id"]))
     assert golden.golden_for_run(record["id"]) == (PROJECT, "t")
 
     _, baseline, evaluated, differences = golden.run_eval(PROJECT, "t")
     assert baseline["id"] == record["id"] and differences == []
     assert stored_run(evaluated["id"], PROJECT)["replay_of"] == record["id"]
+    assert [s["duration_s"] for s in stored_run(evaluated["id"], PROJECT)["steps"]] == [controlled_s, controlled_s]
 
     original, again = replay.replay_run(record["id"], project=PROJECT)
     assert original["id"] == record["id"]

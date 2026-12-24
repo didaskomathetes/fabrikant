@@ -463,6 +463,11 @@ function graphNodeInputGe(name, el) {
   } catch (err) {
     geFieldError(el, t("graph.fieldError", { key, error: err.message }));
   }
+  // on_alert: the source decides whether secret_env is required → re-render the marker/attribute.
+  if (kind === "trigger" && key === "source") {
+    renderGraphCard(name);
+    return false;
+  }
   return true;
 }
 

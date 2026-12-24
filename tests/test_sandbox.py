@@ -98,8 +98,8 @@ def test_shell_tmp_exec_does_not_change_agent_default():
     cfg = sandbox.SandboxConfig()
     agent_cmd = sandbox.render_docker_cmd(cfg, "agent", ["true"], _EX, {})
     shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {}, sandbox.ShellOptions())
-    assert "/tmp:size=1g" in agent_cmd
-    assert "/tmp:rw,exec,mode=1777,size=1g" in shell_cmd
+    assert "/tmp:size=2g" in agent_cmd
+    assert "/tmp:rw,exec,mode=1777,size=2g" in shell_cmd
 
 
 def _cfg(proxy_url: str = "http://proxy:8888") -> sandbox.SandboxConfig:
@@ -140,7 +140,7 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     # Working clone in tmpfs (exec for build tools, size bounded), read-only root fs.
     tmpfs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--tmpfs"]
     assert tmpfs == [
-        "/tmp:size=1g",  # /tmp sized by `tmp_size` (test runners write temp files here)
+        "/tmp:size=2g",  # /tmp sized by `tmp_size` (test runners write temp files and uv cache here)
         "/home/agent:rw,mode=1777,size=256m",
         "/work:rw,exec,mode=1777,size=2g",
     ]
@@ -183,7 +183,7 @@ def test_realistic_host_env_is_stripped_and_overridden():
     assert env["XDG_CONFIG_HOME"] == "/home/agent/.config"
     assert env["XDG_CACHE_HOME"] == "/home/agent/.cache"
     assert env["TMPDIR"] == "/tmp"
-    assert env["UV_CACHE_DIR"] == "/work/.uv-cache"  # next to the clone /work/repo, not in it
+    assert env["UV_CACHE_DIR"] == "/tmp/uv-cache"  # outside /work (the worktree), never bundled
     assert env["TZ"] == "UTC" and env["USER"] == "dom"
     assert "PATH" not in env
     # No host path may end up in the effective env.
@@ -588,6 +588,70 @@ def test_embedded_repo_in_harness_dir_is_not_carried(repo):
     carried = _sh(repo, "git", "ls-tree", "-r", "--name-only", ex.base, "--", HARNESS_DIR).split()
     assert carried == [f"{HARNESS_DIR}/{HARNESS_LOCAL_FILE}", f"{HARNESS_DIR}/BRIEF.md"]
     sandbox.discard_exchange(ex, str(repo))
+
+
+def test_embedded_repo_without_commits_is_skipped_in_the_host_exchange(repo, caplog):
+    """A nested `git init` without commit must not make the host snapshot fail (#66)."""
+    nested = repo / "scratch"
+    nested.mkdir()
+    _sh(nested, "git", "init", "-q")
+    (nested / "x.txt").write_text("x\n")
+    with caplog.at_level(logging.WARNING):
+        ex = sandbox.prepare_exchange("sid-unborn", str(repo))
+    try:
+        tree = _sh(repo, "git", "ls-tree", "-r", "--name-only", ex.base).splitlines()
+        assert "a.txt" in tree
+        assert not any(path.startswith("scratch/") for path in tree)
+        assert "scratch" in caplog.text
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_embedded_repo_without_commits_is_skipped_in_the_container(repo, tmp_path):
+    """The entrypoint stages everything else and reports the skipped directory (#66)."""
+    ex = sandbox.prepare_exchange("sid-unborn-container", str(repo))
+    agent = "mkdir -p scratch && git -C scratch init -q && echo x > scratch/x && echo new > fresh.txt"
+    p = _run_container(ex, tmp_path, agent)
+    assert p.returncode == 0, p.stderr
+    assert b"scratch" in p.stderr and b"skipping nested git repository" in p.stderr
+    assert sandbox.finish_exchange(ex, str(repo)) is None
+    assert (repo / "fresh.txt").read_text() == "new\n"
+    assert not (repo / "scratch").exists()
+
+
+def test_embedded_repo_without_commits_in_harness_dir_is_not_carried(repo, tmp_path):
+    """A commit-less nested repo in the carry directory is filtered out before the force-add (#66)."""
+    h = _harness(repo)
+    ex = sandbox.prepare_exchange("sid-unborn-harness", str(repo))
+    try:
+        agent = (
+            f"mkdir -p {HARNESS_DIR}/nest && git -C {HARNESS_DIR}/nest init -q"
+            f" && echo z > {HARNESS_DIR}/nest/z.txt && echo report > {HARNESS_DIR}/report.md"
+        )
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert b"fabrikant-session/nest" in p.stderr
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (h / "report.md").read_text() == "report\n"
+        assert (h / "BRIEF.md").read_text() == "brief\n"
+        assert not (h / "nest").exists()
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_only_embedded_repo_without_commits_in_harness_dir_yields_empty_carry(repo, tmp_path):
+    """Filtering out the only carry entry leaves an empty list, which must not fail the force-add (#66)."""
+    ex = sandbox.prepare_exchange("sid-unborn-only", str(repo))
+    try:
+        agent = f"mkdir -p {HARNESS_DIR}/nest && git -C {HARNESS_DIR}/nest init -q && echo x > fresh.txt"
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert b"fabrikant-session/nest" in p.stderr
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "fresh.txt").read_text() == "x\n"
+        assert not (repo / HARNESS_DIR).exists()
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
 
 
 def test_entrypoint_without_harness_dir_still_returns_changes(repo, tmp_path):
@@ -1426,6 +1490,50 @@ def test_docker_runtime_refreshes_the_mounted_token_and_cleans_up(tmp_path, monk
     assert (gh_dir / "token").read_text() == "tok-2"
     runtime.stop("sid")
     assert stopped == ["sid"] and not gh_dir.exists()
+
+
+def test_docker_runtime_refreshes_own_identity_not_step_env_override(tmp_path, monkeypatch):
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+    from fabrikant.steps import shell as shell_step
+
+    own = tmp_path / "own.env"
+    own.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-own\n")
+    other = tmp_path / "other.env"
+    other.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-other\nGITHUB_REVIEWER_TOKEN=rev\n")
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(own))
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    identity = {"GH_TOKEN": "tok-own", "GITHUB_TOKEN": "tok-own", gitops.GH_IDENTITY_VAR: "dev"}
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(identity, forged)
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="r", session_id="sid")
+    ex.tmpdir.mkdir()
+    runtime = docker.DockerRuntime(refresh_interval=0.01)
+    try:
+        runtime.command(_cfg(proxy_url=""), "sid", ["gh", "api", "user"], ex, env)
+        gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
+        assert (gh_dir / "token").read_text() == "tok-own"
+    finally:
+        runtime.stop("sid")
+
+
+def test_docker_runtime_without_identity_gets_no_token_from_step_env(tmp_path, monkeypatch):
+    from fabrikant import gitops
+    from fabrikant.steps import shell as shell_step
+
+    other = tmp_path / "other.env"
+    other.write_text(f"{gitops.GH_TOKEN_ENV['dev']}=tok-other\nGITHUB_REVIEWER_TOKEN=rev\n")
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(None, forged)
+    assert gitops.token_source(env) == ("", "")
 
 
 def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, caplog):

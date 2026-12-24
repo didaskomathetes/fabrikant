@@ -19,10 +19,11 @@ the raw provider payload in :attr:`raw` for the rare field that has no common na
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,6 +50,8 @@ class HostingRefused(HostingError):
     translate the host's answer into this error, so callers classify an
     authentication/authorization failure without reading an HTTP status or a host
     payload. ``status`` and ``detail`` are for diagnostics only; callers use the type.
+
+    :class:`CiRunner` also raises it for the other definite refusals its methods name (e.g. HTTP 404).
     """
 
     failure_kind = FailureKind.ENVIRONMENT  # the error carries its class (no hosting import in failures)
@@ -108,6 +111,8 @@ class Issue:
     labels: list[str]
     url: str
     is_pr: bool = False
+    milestone: int | None = field(default=None, kw_only=True)
+    id: int | None = field(default=None, kw_only=True)
     raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -263,25 +268,40 @@ class MergeQueueStatus:
 class RequiredChecks:
     """The required checks on a pull request's head commit (:meth:`Provider.required_checks`).
 
-    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of required
-    checks that finished red and are not running again; ``pending``: names of required checks still running;
-    ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on the head
-    yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a required
-    check that has not started yet is in ``missing`` (when the host can list the required contexts; a host that
-    cannot reports neither, as before).
+    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``passed``: names of required
+    checks that finished green (success); ``neutral``: names of required checks that completed with a neutral
+    conclusion (neutral/skipped/cancelled/stale) — non-blocking for the merge, but not green; ``failed``: names of
+    required checks that finished red and are not running again; ``pending``: names of required checks still
+    running; ``missing``: names of required checks (from the base branch's protection/rulesets) that have no run on
+    the head yet — right after e.g. an update-branch the new head may have no check runs registered at all, so a
+    required check that has not started yet is in ``missing`` (when the host can list the required contexts; a host
+    that cannot reports neither, as before). Each name appears in at most one of the five tuples: a check that ran
+    again is reported by its newest run only.
 
     Optional structured merge signals of the same head (empty/``None`` when the host does not report them):
     ``review_decision`` is the host's review verdict (GitHub: ``APPROVED``, ``CHANGES_REQUESTED``,
     ``REVIEW_REQUIRED``); ``unresolved_threads`` is the count of unresolved review threads (``None``: not reported);
-    ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved."""
+    ``requires_conversation_resolution`` says whether the base branch requires all review threads resolved
+    (``None``: unknown — no readable source reported it; ``False``: a readable source reported it is not required)."""
 
     head_sha: str
+    passed: tuple[str, ...] = ()
+    neutral: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
     review_decision: str = ""
     unresolved_threads: int | None = None
-    requires_conversation_resolution: bool = False
+    requires_conversation_resolution: bool | None = None
+
+    def check_states(self) -> dict[str, str]:
+        """Required checks and their latest state: ``green``, ``red``, ``pending``, ``not_started`` or ``neutral``."""
+        states = dict.fromkeys(self.passed, "green")
+        states.update(dict.fromkeys(self.neutral, "neutral"))
+        states.update(dict.fromkeys(self.failed, "red"))
+        states.update(dict.fromkeys(self.pending, "pending"))
+        states.update(dict.fromkeys(self.missing, "not_started"))
+        return dict(sorted(states.items()))
 
 
 @dataclass
@@ -370,7 +390,15 @@ class Provider(ABC):
 
     # -- issues --------------------------------------------------------------
     @abstractmethod
-    def create_issue(self, ref: str, title: str, body: str = "", labels: list[str] | None = None) -> Issue: ...
+    def create_issue(
+        self,
+        ref: str,
+        title: str,
+        body: str = "",
+        labels: list[str] | None = None,
+        milestone: int | None = None,
+    ) -> Issue:
+        """Create an issue. ``milestone`` is the host's milestone number; ``None`` creates it without one."""
 
     @abstractmethod
     def get_issue(self, ref: str, number: int) -> Issue: ...
@@ -449,7 +477,7 @@ class Provider(ABC):
     def default_branch(self, ref: str) -> str:
         """The repository's default branch, a protected branch of every project (ADR proposal 0078, decision 8).
 
-        Default: not supported (a documented gap: GitHub only so far; fabrikant then protects the configured and the
+        Default: not supported (a documented gap for some hosts; fabrikant then protects the configured and the
         built-in branches)."""
         raise HostingNotSupported(f"{self.name}: default_branch")
 
@@ -501,7 +529,19 @@ class Provider(ABC):
     ) -> list[PullRequest]: ...
 
     @abstractmethod
-    def merge_pr(self, ref: str, number: int, *, method: str = "squash", sha: str | None = None) -> PullRequest: ...
+    def merge_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        method: str = "squash",
+        sha: str | None = None,
+        commit_title: str | None = None,
+        commit_message: str | None = None,
+    ) -> PullRequest:
+        """Merge a pull/merge request. ``commit_title``/``commit_message`` set the squash commit's title
+        and message when the host can (direct squash merges); adapters without support ignore the gap and
+        the step calls them without these keywords."""
 
     @abstractmethod
     def update_branch(self, ref: str, number: int, *, expected_head_sha: str | None = None) -> None: ...
@@ -577,6 +617,19 @@ class Provider(ABC):
     def remove_issue_dependency(self, ref: str, number: int, *, blocker_id: int) -> None:
         """Remove a ``blocked_by`` relation (GitHub-only)."""
         raise HostingNotSupported(f"{self.name}: remove_issue_dependency")
+
+    # -- sub-issues and milestones (GitHub-only) -----------------------------
+    def add_sub_issue(self, ref: str, number: int, sub_issue_id: int) -> None:
+        """Attach the issue with ``sub_issue_id`` as a sub-issue of ``number`` (GitHub-only)."""
+        raise HostingNotSupported(f"{self.name}: add_sub_issue")
+
+    def issue_milestone(self, ref: str, number: int) -> int | None:
+        """The milestone number of issue ``number``, or ``None`` when it has none (GitHub-only)."""
+        raise HostingNotSupported(f"{self.name}: issue_milestone")
+
+    def set_issue_milestone(self, ref: str, number: int, milestone: int | None) -> None:
+        """Set (or clear) issue ``number``'s milestone by number (GitHub-only)."""
+        raise HostingNotSupported(f"{self.name}: set_issue_milestone")
 
     # -- API commits (commit_via: api) --------------------------------------
     @abstractmethod
@@ -687,6 +740,58 @@ class SignedPush(ABC):
         raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
 
 
+class CiConclusion(StrEnum):
+    """Result of a completed CI run, the same on every host; each adapter maps its own values to these."""
+
+    SUCCESS = "success"
+    FAILURE = "failure"  # the run's own verdict: it ran and is red
+    CANCELED = "canceled"
+    OTHER = "other"  # no verdict: timed out on the host, skipped, or a value the adapter does not know
+
+
+@dataclass(frozen=True)
+class CiRun:
+    """One CI run. ``conclusion`` is set once it is ``completed``; ``raw_conclusion`` is the host's own word for it,
+    for people to read, never to compare."""
+
+    id: str
+    url: str
+    completed: bool = False
+    conclusion: CiConclusion | None = None
+    raw_conclusion: str = ""
+
+
+class CiRunner(ABC):
+    """Code-host capability: start a CI run as a separate CI identity and read its state.
+
+    Optional like :class:`SignedPush`. The credential is minted on demand, narrowed to the repository and the one
+    permission needed, and stays in the process that executes the run: the server or the run job (ADR 0078, decision 9).
+    The identity is not the push identity: whoever can change CI definitions must not hold the right to run them or
+    delete their logs too."""
+
+    @abstractmethod
+    def workflow_error(self, workflow: str | None) -> str | None:
+        """Why this host cannot start ``workflow`` (``None``: the spec names none), or ``None`` if it can.
+
+        The host decides whether a workflow is required and what names one. Called at spec load: no network."""
+
+    @abstractmethod
+    def start_ci_run(
+        self, repo: str, identity: str, workflow: str | None, ref: str, inputs: Mapping[str, str]
+    ) -> CiRun:
+        """Start ``workflow`` (valid per :meth:`workflow_error`) at ``ref`` and return the run it started.
+
+        :class:`HostingRefused` or :class:`HostingConfigError`: certainly no run was started, so the caller may try
+        again later. Any other :class:`HostingError` or an ``OSError``: a run may exist."""
+
+    @abstractmethod
+    def ci_run(self, repo: str, identity: str, run_id: str) -> CiRun:
+        """The current state of run ``run_id``.
+
+        :class:`HostingRefused` or :class:`HostingConfigError`: asking again gives the same answer (rejected
+        credentials, no such run). Any other :class:`HostingError` or an ``OSError`` may pass."""
+
+
 class BaseProvider(Provider):
     """Base class for hosting adapters (ADR 0063) — the recommended starting point.
 
@@ -785,6 +890,19 @@ class BaseProvider(Provider):
     def issue_dependencies(self, ref: str, number: int, *, kind: str = "blocked_by") -> list[Issue]:
         """No native issue dependencies on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: issue_dependencies")
+
+    # -- sub-issues and milestones (optional) --------------------------------
+    def add_sub_issue(self, ref: str, number: int, sub_issue_id: int) -> None:
+        """No sub-issues on this host (default); override to support it."""
+        raise HostingNotSupported(f"{self.name}: add_sub_issue")
+
+    def issue_milestone(self, ref: str, number: int) -> int | None:
+        """No milestones on this host (default); override to support it."""
+        raise HostingNotSupported(f"{self.name}: issue_milestone")
+
+    def set_issue_milestone(self, ref: str, number: int, milestone: int | None) -> None:
+        """No milestones on this host (default); override to support it."""
+        raise HostingNotSupported(f"{self.name}: set_issue_milestone")
 
     # -- API commits (optional) ----------------------------------------------
     def commit_files(

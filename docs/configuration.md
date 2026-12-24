@@ -32,6 +32,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LOG_LEVEL` | `INFO` | Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
 | `FABRIKANT_KILL_SWITCH` | `off` | Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back until it re-arms) or `stop` (held back until restart) |
+| `FABRIKANT_TRIGGERS` | `active` | Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are discarded; manual runs stay allowed) — useful for migrations and restores next to another instance |
 
 ### Server, authentication and API
 
@@ -39,7 +40,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 |---|---|---|
 | `FABRIKANT_PORT` | `8321` | Port of `fabrikant serve` (`--port` wins) |
 | `FABRIKANT_HOST` | `127.0.0.1` | Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH` |
-| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id |
+| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher and as the default for `FABRIKANT_MEMORY_GATEWAY_SERVER_URL`; not used for links to the web UI |
+| `FABRIKANT_PUBLIC_URL` | — | Public base URL of the web UI; when set, links to a decision request in comments on PRs and issues (escalations), CLI output and MCP results use it, otherwise comments name the request id and chat links are relative |
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
@@ -51,6 +53,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_OIDC_ROLE_MAP` | — | `group=role,...` (required for `oidc`) |
 | `FABRIKANT_OIDC_SCOPES` | `openid profile email` | Requested OIDC scopes |
 | `FABRIKANT_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
+| `FABRIKANT_OIDC_USERNAME_CLAIM` | — | ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub` |
 | `FABRIKANT_WEBHOOK_ORIGIN` | — | Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off |
 | `FABRIKANT_MCP_HTTP` | — | Truthy: `fabrikant serve` also serves the hosted MCP endpoint `/api/mcp` (per-user API tokens, ADR 0064); refused with `FABRIKANT_AUTH=none` |
 
@@ -141,13 +144,14 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUN_JOB_ENV` | — | Kubernetes run job: JSON list of `{name, value}` plain environment variables of the orchestrator pod |
 | `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |
 | `FABRIKANT_K8S_RUN_JOB_VOLUME` | — | Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod |
+| `FABRIKANT_K8S_RUN_JOB_AFFINITY` | — | Kubernetes run job: JSON label map of the server pod the orchestrator pod must share a node with (required pod affinity; empty: no affinity) |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
 | `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |
 | `FABRIKANT_SANDBOX_WORK_SIZE` | `2g` | Size of the working clone's tmpfs, counted against the memory limit |
-| `FABRIKANT_SANDBOX_TMP_SIZE` | `1g` | Size of the container's /tmp volume (test runners write temp files there) |
+| `FABRIKANT_SANDBOX_TMP_SIZE` | `2g` | Size of the container's /tmp volume (test runners write temp files there; also holds the uv cache) |
 | `FABRIKANT_SANDBOX_USER` | the host user; `10001:10001` as root | `uid:gid` inside the container |
 | `FABRIKANT_SANDBOX_NETWORK` | `fabrikant-sandbox` | Docker network of the agent containers |
 | `FABRIKANT_SANDBOX_SUBNET` | `172.28.0.0/16` | Subnet of the sandbox network |
@@ -156,6 +160,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_SUBNET` | `172.27.0.0/16` | Subnet of the egress network |
 | `FABRIKANT_EGRESS_MAX_CLIENTS` | `50` | Maximum concurrent client connections of the egress proxy (tinyproxy MaxClients) |
 | `FABRIKANT_EGRESS_IDLE_TIMEOUT` | `600` | Idle timeout in seconds per proxied connection of the egress proxies (tinyproxy Timeout, 1-86400) |
+| `FABRIKANT_EGRESS_HTTPS_ONLY` | off | Truthy: the egress proxies render only `ConnectPort 443` (no CONNECT tunnel to port 80) |
 | `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
 | `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
@@ -184,6 +189,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_RUN_ID` | Id of the current run, set by fabrikant in every shell step's env and every one-shot CLI agent step's env on the host and in the sandbox/step pod (a step's own `env:` wins; the shared `opencode serve` backend gets it in the prompt instead); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608, #623) |
 | `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
+| `FABRIKANT_NETCHECK_HTTPS_ONLY` | Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
 | `FABRIKANT_RUN_REQUEST` | Serialized run request read by `fabrikant run-job` in the orchestrator container |
@@ -191,7 +197,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
-| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594) |
 | `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
@@ -409,7 +415,9 @@ If the spec lives as `.fabrikant/fabrikant.yaml` in the repo, the prompts sit ne
 the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the QA app (`REVIEWER_APP_ID`,
 `REVIEWER_APP_KEY_FILE`, `REVIEWER_INSTALLATION_ID` → `GITHUB_REVIEWER_TOKEN`). One cron line each, every 30
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
-runs.
+runs. The script also writes `<KEY>_EXPIRES_AT`: a sandboxed step with `github_identity` does not start (`transient`)
+when its token expires within 5 minutes, or, for a token that is not in the token file and so is never refreshed in the
+sandbox, within the step's `timeout` plus 5 minutes.
 
 **Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
 permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a
@@ -425,6 +433,17 @@ and what is missing. No cron job: fabrikant mints its token when a human approve
 the repository and the permissions the patch needs, and keeps it in the server process only (never in a file, an
 environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
 `SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
+
+**CI identity for `ci_run` steps:** `ci_identity: <name>` names one more GitHub App,
+configured the same way (`<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with the repository
+permissions **Actions: read and write** and **Metadata: read** only, no events, installed on the target repository
+only. It must not be the push identity: an app that can write workflow files and also run them, cancel them and delete
+their logs is more than either job needs. Fabrikant mints its token per call, narrowed to the repository
+(`actions: write` to start, `actions: read` for each poll), in the process that executes the run: the server, or the
+run Job pod, which then needs this configuration too. It keeps the token in that process only (never in a file, an
+environment variable, a sandboxed step or an agent). The token itself is not limited to one workflow, GitHub has no
+such permission: that only the workflow in the spec is started is enforced by fabrikant's code, and the app's
+installation limits which repositories it reaches.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell

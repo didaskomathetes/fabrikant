@@ -196,6 +196,31 @@ def test_duck_typed_adapter_is_wrapped_and_deprecated(monkeypatch, caplog):
     assert caplog.text.count("DuckProvider does not subclass") == 1
 
 
+class LegacyIssueProvider(DuckProvider):
+    """Released API: ``create_issue`` without the new ``milestone`` parameter."""
+
+    def __init__(self):
+        super().__init__()
+        self.created: list[tuple[str, str, str, list[str] | None]] = []
+
+    def create_issue(self, ref, title, body="", labels=None):
+        self.created.append((ref, title, body, labels))
+        return Issue(1, title, body, "open", labels or [], "https://old.example/o/r/issues/1")
+
+
+def test_legacy_create_issue_milestone_is_a_declared_gap():
+    from fabrikant.hosting.compat import as_provider
+
+    adapter = LegacyIssueProvider()
+    provider = as_provider(adapter)
+    issue = provider.create_issue("o/r", "child", "body", ["a"])
+    assert issue.title == "child" and issue.milestone is None
+    provider.create_issue("o/r", "child", "body", ["a"], milestone=None)
+    with pytest.raises(HostingNotSupported, match="create_issue with milestone"):
+        provider.create_issue("o/r", "child", "body", ["a"], milestone=7)
+    assert adapter.created == [("o/r", "child", "body", ["a"]), ("o/r", "child", "body", ["a"])]
+
+
 class PropertyProvider(DuckProvider):
     """Port members need not be methods: a property is the adapter's own answer."""
 

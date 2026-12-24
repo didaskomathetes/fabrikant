@@ -17,7 +17,7 @@ from pg_support import sqlite_only
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 
-from fabrikant import config, observability, runs, sessionlog
+from fabrikant import config, kpis, observability, runs, sessionlog
 from fabrikant.runschema import (
     approval_permissions,
     approvals,
@@ -37,6 +37,7 @@ from fabrikant.runschema import (
 from fabrikant.runschema import runs as runs_table
 from fabrikant.runstore import STORE, LoopStateChange, PreconditionError, RunStoreError
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
+from fabrikant.steprecords import step_rounds
 
 
 @pytest.fixture
@@ -87,7 +88,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0025"
+    assert version == "0028"
 
 
 @sqlite_only
@@ -556,6 +557,68 @@ def test_no_module_outside_the_store_reads_run_json():
     assert offenders == []
 
 
+def test_migration_0028_backfills_extra_record_kinds_for_round_counts(tmp_path):
+    """0027 → 0028 backfills only English-named rows; the store counts rounds by kind for gate/pr_review."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'kind.db'}")
+    migrate(engine, "0027")
+    with engine.begin() as conn:
+        _seed_run(conn, "r1")
+        for idx, name, step_type in ((0, "gate", "shell"), (1, "review", "pr_review"), (2, "other", "shell")):
+            conn.execute(
+                text("INSERT INTO steps (run_id, idx, name, type, status) VALUES ('r1', :idx, :name, :type, 'pass')"),
+                {"idx": idx, "name": name, "type": step_type},
+            )
+        extras = [
+            (0, 0, "gate · fix 1", "agent", 1.5),
+            (0, 1, "gate · retry 1", "shell", 0.5),
+            (0, 2, "gate · Fix 1", "agent", 9.0),  # legacy German name: not backfilled
+            (0, 3, "gate · fix 1 · retry 1", "shell", 0.25),  # last suffix decides
+            (1, 0, "review · fix 1", "agent", 2.0),
+            (1, 1, "review · round 2", "agent", 1.0),
+            (1, 2, "review · check 1", "shell", 0.25),
+            (2, 0, "custom repair", "agent", 3.0),  # unmatched name: stays NULL
+        ]
+        for step_idx, seq, name, record_type, duration in extras:
+            conn.execute(
+                text(
+                    "INSERT INTO step_records (run_id, step_idx, seq, name, type, status, duration_s)"
+                    " VALUES ('r1', :step_idx, :seq, :name, :type, 'pass', :duration)"
+                ),
+                {
+                    "step_idx": step_idx,
+                    "seq": seq,
+                    "name": name,
+                    "type": record_type,
+                    "duration": duration,
+                },
+            )
+    migrate(engine)
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT step_idx, seq, name, kind FROM step_records ORDER BY step_idx, seq")).all()
+    assert [tuple(row) for row in rows] == [
+        (0, 0, "gate · fix 1", "fix"),
+        (0, 1, "gate · retry 1", "retry"),
+        (0, 2, "gate · Fix 1", None),
+        (0, 3, "gate · fix 1 · retry 1", "retry"),
+        (1, 0, "review · fix 1", "fix"),
+        (1, 1, "review · round 2", "review_round"),
+        (1, 2, "review · check 1", "check"),
+        (2, 0, "custom repair", None),
+    ]
+    store = SqlRunStore(engine)
+    record = store.get_record("r1")
+    assert record is not None
+    assert [e["name"] for s in record["steps"] for e in s["extra_records"]] == [name for _, _, name, _, _ in extras]
+    run = store.get("r1")
+    assert run is not None
+    gate, review, other = (step_rounds(step) for step in run.steps)
+    assert gate == (1, [1.5])
+    assert review == (1, [2.0])
+    assert other == (0, [])
+    assert kpis.loop_kpis([run]).rounds == 2
+    engine.dispose()
+
+
 def test_step_verdict_round_trips_and_migration_keeps_child_rows(sql, tmp_path):
     step = {"name": "audit-publish", "type": "shell", "status": "pass", "verdict": "fail"}
     sql.create("p", "v", _rec(id="v", status="pass", steps=[step]))
@@ -586,6 +649,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
             "duration_s": 1.5,
             "summary": "s",
             "output": "o",
+            "kind": "fix",
             "usage": {"model": "m", "total_tokens": 7},
         },
         {
@@ -596,6 +660,7 @@ def test_step_extra_records_round_trip_and_migration(sql, tmp_path):
             "summary": "",
             "output": "x",
             "failure_kind": "outcome",
+            "kind": "retry",
         },
     ]
     step = {"name": "test", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": extras}
@@ -931,6 +996,40 @@ def _assert_cancel_migration_children(conn, blob: bytes) -> None:
     assert conn.exec_driver_sql("SELECT data FROM spec_snapshots WHERE run_id = 'r1'").scalar() == '{"spec": 1}'
 
 
+def _seed_auth_migration_children(conn) -> None:
+    """Populate the child tables added after revision 0021 (0023/0024)."""
+    conn.execute(
+        text(
+            "INSERT INTO step_records (run_id, step_idx, seq, name, type, status) VALUES ('r1', 0, 0, 'fix', 'agent', 'pass')"
+        )
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_memory_gaps (run_id, memory_id, version, reason, noted_at)"
+            " VALUES ('r1', 'm2', 1, 'deleted', '2026-12-17T00:00:00Z')"
+        )
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_memory_proposals (run_id, seq, step, proposal, scan_verdict, scan_findings, created_at)"
+            " VALUES ('r1', 0, 'a', '{}', 'clean', '[]', '2026-12-17T00:00:00Z')"
+        )
+    )
+    conn.execute(
+        text(
+            "INSERT INTO run_memory_tokens (token_hash, run_id, created_at, expires_at)"
+            " VALUES ('hash1', 'r1', '2026-12-17T00:00:00Z', '2026-12-18T00:00:00Z')"
+        )
+    )
+
+
+def _assert_auth_migration_children(conn, blob: bytes) -> None:
+    """Every child row of ``runs``/``steps`` (incl. the 0023/0024 tables and artifact BLOB) survived."""
+    _assert_cancel_migration_children(conn, blob)
+    for table in ("step_records", "run_memory_gaps", "run_memory_proposals", "run_memory_tokens"):
+        assert conn.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar() == 1, table
+
+
 def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
     """ADR 0098: 0021 → 0022 keeps every child row (incl. a large artifact BLOB) via in-database copies; the
     downgrade maps `canceled` back to `error` and keeps the rows."""
@@ -957,6 +1056,38 @@ def test_migration_0022_preserves_children_and_downgrades_canceled(tmp_path):
         assert conn.exec_driver_sql("SELECT status FROM runs WHERE id = 'r1'").scalar() == "error"
         assert conn.exec_driver_sql("SELECT status FROM steps WHERE run_id = 'r1'").scalar() == "error"
         _assert_cancel_migration_children(conn, blob)
+    engine.dispose()
+
+
+def test_migration_0027_preserves_children_and_downgrades_auth(tmp_path):
+    """ADR 0035/#543: 0026 → 0027 keeps every child row (incl. a large artifact BLOB) via in-database copies;
+    the downgrade maps `auth` back to `environment` and keeps the rows."""
+    blob = b"\x00\x01checkpoint-bytes" * (1024 * 64)  # ~1 MiB like a real run_artifact_chunks row
+    engine = make_engine(f"sqlite:///{tmp_path / 'auth.db'}")
+    migrate(engine, "0026")
+    with engine.begin() as conn:
+        _seed_cancel_migration_children(conn, blob)
+        _seed_auth_migration_children(conn)
+    migrate(engine)
+    with engine.connect() as conn:
+        _assert_auth_migration_children(conn, blob)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE runs SET status = 'fail', failure_kind = 'auth' WHERE id = 'r1'"))
+        conn.execute(text("UPDATE steps SET status = 'fail', failure_kind = 'auth' WHERE run_id = 'r1'"))
+        conn.execute(text("UPDATE step_records SET status = 'fail', failure_kind = 'auth' WHERE run_id = 'r1'"))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT failure_kind FROM runs WHERE id = 'r1'").scalar() == "auth"
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0026")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT failure_kind FROM runs WHERE id = 'r1'").scalar() == "environment"
+        assert conn.exec_driver_sql("SELECT failure_kind FROM steps WHERE run_id = 'r1'").scalar() == "environment"
+        assert (
+            conn.exec_driver_sql("SELECT failure_kind FROM step_records WHERE run_id = 'r1'").scalar() == "environment"
+        )
+        _assert_auth_migration_children(conn, blob)
     engine.dispose()
 
 

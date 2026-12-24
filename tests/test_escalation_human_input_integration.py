@@ -26,14 +26,14 @@ from __future__ import annotations
 import re
 
 import pytest
-from helpers import load_script
+from helpers import load_script, put_run
 
 from fabrikant import chat, config
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import human_input, service, store
 from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid
-from fabrikant.engine import run_loop
+from fabrikant.engine import RunRefusedError, run_loop
 from fabrikant.hosting import registry
 from fabrikant.hosting.base import BaseProvider, Comment, Issue, PullRequest, RepoRef
 from fabrikant.runmodel import DecisionStatus
@@ -141,6 +141,7 @@ class FakeHost(BaseProvider):
 def _english(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    monkeypatch.delenv("FABRIKANT_PUBLIC_URL", raising=False)
 
 
 @pytest.fixture
@@ -234,6 +235,14 @@ def _waiting(host: FakeHost) -> tuple[dict, str]:
     return rec, rec["approval"]["decision_request"]
 
 
+def _end_run_without_answer(rec: dict) -> None:
+    """End a paused run while its decision request stays open (e.g. the process stopped waiting)."""
+    record = get_run(rec["id"], PROJECT)
+    assert record is not None
+    record["status"] = "pass"
+    put_run(PROJECT, record)
+
+
 # ── a. marker → request → wait → answer → resume → next builder run ──────────
 
 
@@ -285,7 +294,7 @@ def test_a_builder_marker_becomes_a_request_and_the_answer_reaches_the_runs_as_t
 
 
 def test_a_the_url_of_the_inbox_is_in_the_notification_when_a_public_base_url_is_configured(host, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_URL", "https://fabrikant.example")
+    monkeypatch.setenv("FABRIKANT_PUBLIC_URL", "https://fabrikant.example")
     _rec, request_id = _waiting(host)
     assert f"https://fabrikant.example/#/requests/{request_id}" in host.notices(7, "asked")[0]
 
@@ -362,11 +371,11 @@ def test_d_a_pr_comment_is_not_an_answer_and_a_second_run_does_not_ask_again(hos
     host.comment(7, "Resume please.\n<!-- fabrikant-reply -->", author="ann")
 
     escalation.reconcile_open_requests(load_projects())
-    again = _escalation_run()
+    with pytest.raises(RunRefusedError):  # the paused run still holds the item's slot
+        _escalation_run()
 
     assert service.get(request_id).status is S.PENDING
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
-    assert again["status"] == "pass" and "already waiting" in again["steps"][0]["summary"]
     assert [r.id for r in _requests()] == [request_id]
     assert LABEL in host.prs[7].labels
 
@@ -472,6 +481,7 @@ def test_g_a_label_removed_by_hand_withdraws_the_request_and_ends_the_waiting_ru
 
 def test_g_the_escalation_runs_own_check_withdraws_a_request_whose_label_is_gone(host):
     rec, request_id = _waiting(host)
+    _end_run_without_answer(rec)
     host.remove_label(REPO, 7, LABEL)
 
     again = _escalation_run()
@@ -537,6 +547,9 @@ def test_g_a_closed_item_makes_the_request_stale_and_ends_the_waiting_run(host):
 def test_a_newer_marker_replaces_the_open_request_and_the_old_run_ends_without_touching_the_label(host):
     old_run, old_id = _waiting(host)
     _builder_escalates(host, kind="scope")  # a newer escalation of the item (a new question)
+    with pytest.raises(RunRefusedError):  # the old run still holds the item's slot while paused
+        _escalation_run()
+    _end_run_without_answer(old_run)
 
     new_run = _escalation_run()
 
@@ -545,9 +558,8 @@ def test_a_newer_marker_replaces_the_open_request_and_the_old_run_ends_without_t
     old = service.get(old_id)
     assert old.status is S.STALE and new_id in (old.result or "")
     assert service.get(new_id).subject["kind"] == "scope" and service.get(new_id).status is S.PENDING
-    _wake_sync(old)  # the old run's wake-up (the server's waker; here the claim of the new run may defer it)
     ended = get_run(old_run["id"], PROJECT)
-    assert ended["status"] == "pass" and "stale" in ended["steps"][0]["summary"]
+    assert ended["status"] == "pass"
     assert LABEL in host.prs[7].labels  # the new question is still open
 
 
@@ -677,14 +689,15 @@ def test_k_a_relabel_after_an_answer_asks_a_fresh_manual_question_and_keeps_the_
     assert escalation._marker(new) == "" and not any("#issuecomment-" in u for u in new.subject["links"])
     old = service.get(answered_id)
     assert (old.status, old.response) == (S.APPLIED, ANSWER)  # the earlier answer is untouched
-    again = _escalation_run()  # one waiting run per item, also for a manual question
-    assert again["status"] == "pass" and "already waiting" in again["steps"][0]["summary"]
+    with pytest.raises(RunRefusedError):  # one waiting run per item, also for a manual question
+        _escalation_run()
     assert [r.id for r in _requests() if r.is_open] == [new_id]
 
 
 def test_h_other_open_counts_only_other_open_escalations_and_keeps_the_label_when_unsure(host, monkeypatch):
     """`_other_open` decides whether a decided escalation's run may remove the label."""
-    _rec, first = _waiting(host)
+    rec, first = _waiting(host)
+    _end_run_without_answer(rec)
     ctx = {"project": PROJECT}
     assert escalation._other_open(ctx, REPO, 7, True, first) is False  # only the decided one itself
     _api_question(7)

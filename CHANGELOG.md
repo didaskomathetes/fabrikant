@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
+  `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
+  hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
+
 ### Added
 
 - `claude_code` agent connections authenticate with their own secret: an Anthropic API key (`sk-ant-api…`)
@@ -13,6 +19,116 @@ All notable changes to fabrikant are documented here. The format follows
   server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
   `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the
   secret. Steps without a connection secret keep the server's auth ([docs/backends.md](docs/backends.md#claude_code)).
+- `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
+  per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
+  Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)
+  in every language; rounds stored earlier under German names keep their names and are not counted (#682).
+- `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`
+  escalation marker comment and adds the project's escalation label, so the escalation step opens a `human_input`
+  request; nothing is committed or pushed (#940).
+- `fabrikant validate` warns when a `review` or `pr_review` step declares the same model as the last top-level
+  `agent` step before it, which the run would refuse; the spec still loads (#71).
+- `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per
+  trigger of a monitor group, also when the alert recovered before the poll. It needs no public address, only an
+  access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
+- `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
+  post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
+
+### Fixed
+
+- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
+- `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
+  instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
+  existing installs are migrated once via `docs/sonarqube.md` (#530).
+- An agent session that ends with exit 75 and no other stated cause (e.g. a lost Kubernetes sandbox) is `transient`
+  and restarts within the step's `retries` instead of failing as `unknown`; steps with a `github_identity` are not
+  restarted for it. A temporary DNS failure of the egress proxy host now exits with 75 instead of 125 (#1012).
+- The quality reports request only metrics the SonarQube instance defines. Since the new-code cognitive
+  complexity was added, a main/branch scan on an instance without that metric failed with "report data not
+  fetchable" and the PR report lost every measure; an undefined metric now shows as not measured.
+- An agent session whose push or reply GitHub rejected (expired or invalid token) no longer passes: it is retried with
+  a fresh token and otherwise fails, and a sandboxed step does not start with a token that would expire under it (#534).
+- Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term
+  `bedrock-api-key-...`), and `AWS_BEARER_TOKEN_BEDROCK` is treated as a secret env name (#720).
+- `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
+  starts by name after a five-minute grace, without pushing a re-trigger commit (#910).
+- The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
+  pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
+  and other commands added in gh 2.48+ work in containers (#571).
+- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
+  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
+  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
+- `pr_review`: a fix round whose builder committed its fix is detected by a moved `HEAD` and pushed through the
+  push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
+  top of the builder's commit (#457).
+
+## [0.4.0] - 2026-12-21
+
+### Breaking changes
+
+These changes were not marked when 0.4.0 was released; read them before upgrading from 0.3.x.
+
+- **`fabrikant approve|reject` only records the decision** (ADR 0099, #612): the run is resumed by the
+  server's resume worker (or the dispatcher), never in the CLI process. Without a running `fabrikant serve`
+  an approved run waits until the next server start. `--wait [--timeout]` follows the run.
+- **Run logs on Kubernetes default to the database** (`FABRIKANT_RUN_LOG_STORE`, ADR 0083): logs written to
+  files before the upgrade are not migrated and no longer shown. Set `FABRIKANT_RUN_LOG_STORE=file` to keep
+  them (run Jobs then need a shared volume). A run log is capped at 64 MiB.
+- **Specs with duplicate YAML keys are refused** (#699); before, the last duplicate silently won. Run
+  `fabrikant validate` and remove the duplicates.
+- **Each run snapshots its spec** (#522): a `prompt_file` outside the spec directory, symlinks and `..`
+  references refuse the run; list extra neighbour files in `snapshot_files`.
+- **Runs whose commands reference unset env variables are refused at start** (#844): `${VAR}` / `${VAR:?}`
+  in `cmd`, `verify` or `fix_checks` must be provided by the run environment (use `${VAR:-default}`
+  otherwise; on Kubernetes list them in `FABRIKANT_K8S_RUN_JOB_SECRET_ENV` / `dispatcher.runJobSecretKeys`).
+- **`run --var` / `POST /api/runs` refuse names that are spec `vars:` keys** (ADR 0100): the CLI exits
+  non-zero, the API answers 400 (see Fixed below).
+- **Replay and golden eval refuse runs without a recorded sandbox environment** (#880): that is every run and
+  golden recorded before 0.4.0. Pass `--allow-unknown-environment` or re-capture the goldens; the eval now also
+  flags vacuous passes.
+- **No host fallback when a loop's sandbox image cannot be resolved** (#887): the run fails instead of running
+  on the host.
+- **Process logs on stderr are JSON by default** (ADR 0091): `FABRIKANT_LOG_FORMAT=text` restores text.
+- **Review markers are matched per run** (ADR 0094, #608/#610): a retry or a new run posts its own review for
+  the same head instead of passing on an earlier run's marker.
+- **Pause states, branch overrides and the active LLM move into the run store** (migrations 0018–0020): the
+  legacy `state/*` files are renamed `*.migrated`. A downgrade to 0.3.0 loses them unless they are renamed
+  back, so back up first.
+- **`pr_merge` deletes the work branch after a merge by default** (`delete_branch: true`, #558); set
+  `delete_branch: false` to keep it.
+- **A timed-out shell step keeps its declared `failure_kind`** (ADR 0101, #688), which changes retry and
+  fix-round handling.
+- **`scripts/pr-status.py` reasons, markers and verdicts are English** (#582; `rot:` became `red:`, new `code`
+  field): specs that match the old German text must switch to `code`.
+- Smaller behaviour changes: a run whose lease expired is reaped as `interrupted` at once (ADR 0099); a second
+  run on an issue starts from the default branch instead of a stale local branch (#810); a one-shot agent
+  session silent for the stale window fails (see Changed below).
+
+No env variable, API route, CLI command or flag, or Helm value was removed or renamed.
+
+### Added
+
+- Dispatcher mode (ADR 0102): `FABRIKANT_EXECUTION=dispatcher` makes the server only enqueue runs, and
+  `fabrikant dispatch` (Helm `dispatcher.*`, with RBAC) claims and executes them; in this mode `fabrikant run`
+  enqueues and exits (#820).
+- Kubernetes run Jobs (#797): `FABRIKANT_LAUNCHER=k8s-job` runs each run's orchestrator as a Job
+  (`fabrikant run-job`, the `FABRIKANT_K8S_RUN_JOB_*` settings), pinned to the server's node; runs survive a
+  server restart or pod deletion (#854), and a killed run Job books its run as interrupted (#848).
+- Cancel (ADR 0098, #627): `fabrikant cancel` and `POST /api/run/<id>/cancel` stop a running or paused run
+  and remove its run Job and pods.
+- A paused run's workspace and agent state are stored in the run-artifact store, so approval resumes it in a
+  fresh process; reject and cancel clean them up (#141).
+- Gate fix rounds (ADR 0097, #617): `fix_round:` on a lint or test gate lets the builder agent fix an
+  `outcome` failure and re-runs the gate; a retry reuses the PR gate approval (ADR 0104, #775).
+- Project memory for agents through the memory gateway (ADR 0095): `fabrikant memory-gateway serve`, spec keys
+  `memory:` and loop `access:`; agent proposals are filed as `memory_change` requests.
+- Observability (ADR 0091): event pipeline and process logging (`FABRIKANT_LOG_LEVEL`, `FABRIKANT_LOG_FORMAT`),
+  kill switch (`FABRIKANT_KILL_SWITCH`), `/api/observability/alerts`, `/api/observability/kill-switch`,
+  `/api/sessions` and `/api/run/<id>/live`.
+- Spec keys `artifacts` / `inputs` (step artifacts such as coverage reuse, #708/#807), `snapshot_files`,
+  `result_branches` and `delete_branch`.
+- Egress proxy limits `FABRIKANT_EGRESS_MAX_CLIENTS` and `FABRIKANT_EGRESS_IDLE_TIMEOUT` (chart `maxClients`,
+  `idleTimeout`), ephemeral-storage limits for the proxy and database pods, and `service.nodePort`.
 
 - CI builds the agent sandbox and its Godot derivative and checks their bundled tools on changes to either image.
   The base image sets its default home to `/home/agent` so the bundled OpenCode CLI starts under the numeric user.
@@ -60,6 +176,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Host-side git steps (`ship`, review and gate fix rounds) no longer fail with "Author identity unknown" on a
+  fresh installation, e.g. in a Kubernetes run Job pod: without `GIT_AUTHOR_*` / `GIT_COMMITTER_*` and without
+  `user.name` / `user.email` in git config they commit as fabrikant's local identity (#888).
 - Follow-ups to PR head binding (#809): a PR gate whose PR number or repository cannot be resolved fails closed too
   (a `pr_url`-only run on a spec without `github` no longer opens unbound); gate PR resolution prefers the gate's own
   PR link over the mutable `pr_number`; a cancel during the head read is no longer a transient error; `step_run` gate
@@ -99,7 +218,7 @@ All notable changes to fabrikant are documented here. The format follows
   silently kept the spec value), so the start is now refused before any claim — the CLI exits non-zero, the
   API answers 400, no run record is written and there is no `--force` (ADR 0100, amending ADR 0047). The
   `--var` help text states that spec variables can't be overridden.
-- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, proposed, amending ADR 0024):
+- The review verdict marker now carries the posting run's id (`run=`, ADR 0094, amending ADR 0024; active in 0.4.0):
   `pr-status.py review-check` (the review loops' `posted` step) and the posting idempotency of the
   `pr_review` step / `post-review` scope by run, so with two review loops on the same PR and head SHA
   each loop needs — and posts — its own review instead of passing on the other loop's (#608). Shell
@@ -1065,7 +1184,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
 [0.2.3]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.3

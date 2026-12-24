@@ -78,6 +78,43 @@ def test_register_target_requires_spec(tmp_path):
         spec_sources.register_target(tmp_path)
 
 
+def _git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout
+
+
+def test_register_target_excludes_harness_dirs_locally(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("# keep me\n/other/\n", encoding="utf-8")
+    _git(repo, "add", ".fabrikant/fabrikant.yaml")
+    _git(repo, "commit", "-q", "-m", "spec")
+    tracked_before = _git(repo, "status", "--porcelain")
+
+    spec_sources.register_target(repo)
+    spec_sources.register_target(repo)  # idempotent
+
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert lines[:2] == ["# keep me", "/other/"]
+    assert lines.count("/.fabrikant-session/") == 1
+    assert lines.count("/.fabrikant-harness/") == 1
+    for probe in (".fabrikant-session/review/in.json", ".fabrikant-harness/plan.json"):
+        _git(repo, "check-ignore", probe)
+    assert _git(repo, "status", "--porcelain") == tracked_before
+
+
+def test_register_target_non_git_creates_no_exclude(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    spec_sources.register_target(repo)
+    assert not (repo / ".git").exists()
+    assert spec_sources.registered_targets() == [repo.resolve()]
+
+
 def test_registered_targets_tolerates_broken_registry():
     assert spec_sources.registered_targets() == []
     config.REGISTRY_FILE.parent.mkdir(parents=True)
@@ -119,6 +156,99 @@ def test_cli_project_add(tmp_path, capsys):
     assert specs.load_projects()["svc"]["root"] == str(repo.resolve())
     with pytest.raises(SystemExit):
         cli.main(["project", "add", str(tmp_path / "empty")])
+
+
+def test_cli_project_add_paused(tmp_path, capsys):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    cli.main(["project", "add", str(repo), "--paused"])
+    assert "pausiert" in capsys.readouterr().out
+    assert pause.effective_state("svc", "l1") == "paused"
+    assert pause.audit_entries()[-1]["actor"].startswith("cli:")
+    # Already registered projects can be paused with the same command.
+    cli.main(["resume", "svc"])
+    cli.main(["project", "add", str(repo), "--paused"])
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_register_target_paused_rolls_back_registry_on_failure(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pause, "set_state", boom)
+    with pytest.raises(RuntimeError):
+        spec_sources.register_target(repo, paused=True, actor="t")
+    assert spec_sources.registered_targets() == []
+    assert not config.REGISTRY_FILE.exists()
+
+
+def test_register_target_paused_restores_existing_registry_on_failure(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    first, second = tmp_path / "a", tmp_path / "b"
+    for repo in (first, second):
+        _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    spec_sources.register_target(first)
+    before = config.REGISTRY_FILE.read_text()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pause, "set_state", boom)
+    with pytest.raises(RuntimeError):
+        spec_sources.register_target(second, paused=True, actor="t")
+    assert spec_sources.registered_targets() == [first.resolve()]
+    assert config.REGISTRY_FILE.read_text() == before
+
+
+def test_register_target_paused_rejects_broken_spec_without_registering(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", "loops: {l1: {steps: [{type: nope}]}}\n")
+    with pytest.raises(ValueError):
+        spec_sources.register_target(repo, paused=True)
+    assert spec_sources.registered_targets() == []
+
+
+def test_register_target_paused_persists_pause_before_registry(tmp_path, monkeypatch):
+    """A scheduler tick between registry write and pause must never see the project active."""
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    write = spec_sources._write_registry
+    seen = []
+
+    def checking_write(roots):
+        seen.append(pause.effective_state("svc", "l1"))
+        write(roots)
+
+    monkeypatch.setattr(spec_sources, "_write_registry", checking_write)
+    spec_sources.register_target(repo, paused=True, actor="t")
+    assert seen == ["paused"]
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_register_target_paused_rolls_back_pause_when_registry_write_fails(tmp_path, monkeypatch):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+
+    def boom(roots):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(spec_sources, "_write_registry", boom)
+    with pytest.raises(OSError):
+        spec_sources.register_target(repo, paused=True, actor="t")
+    assert spec_sources.registered_targets() == []
+    assert pause.effective_state("svc", "l1") == "active"
 
 
 # ---------------------------------------------------------------- Conflicts

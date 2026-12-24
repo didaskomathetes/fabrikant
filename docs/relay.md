@@ -118,7 +118,9 @@ the exit code (75 = `transient`: network, GitHub 5xx, rate limit; 78 = `environm
 - Local files per run: `.fabrikant-session/` is the exchange directory with the agent (brief, `SESSION.md`, audit
   working state); the sandbox carries it into the container and back, except `audit/work/` (listed in
   `.fabrikant-session/.fabrikant-local`). Plan, handoff snapshot and check-in live in `.fabrikant-harness/` and
-  never reach the agent in the sandbox.
+  never reach the agent in the sandbox. Both directories are locally ignored at the repository root
+  (`/.fabrikant-session/`, `/.fabrikant-harness/` in the common `info/exclude`), added on project
+  registration and worktree preparation; no tracked `.gitignore` change is required.
 - Read-only access for the auditor is provided by the project; fabrikant cannot enforce it.
 - The auditor can only check the invariants. It reports unspecified transformations; a human has to judge them.
 

@@ -203,9 +203,17 @@ def effective_state_detail(project: str, loop: str | None = None) -> dict:
     return get_state(project, loop)
 
 
+def trigger_block_reason(project: str, loop: str) -> str | None:
+    """Reason triggers must not fire for the loop (project/loop state or the server-wide switch), else None."""
+    state = effective_state(project, loop)
+    if state != ACTIVE:
+        return state
+    return PAUSED if config.triggers_paused() else None
+
+
 def trigger_blocked(project: str, loop: str) -> bool:
     """True if triggers (scheduler) must not fire for the loop."""
-    return effective_state(project, loop) != ACTIVE
+    return trigger_block_reason(project, loop) is not None
 
 
 def manual_block_reason(project: str, loop: str) -> str | None:
@@ -215,18 +223,29 @@ def manual_block_reason(project: str, loop: str) -> str | None:
     return None
 
 
-def set_state(project: str, loop: str | None, state: str, *, until: str | None = None, actor: str = "unknown") -> dict:
+def set_state(
+    project: str,
+    loop: str | None,
+    state: str,
+    *,
+    until: str | None = None,
+    actor: str = "unknown",
+    validate: bool = True,
+) -> dict:
     """Sets the state of a project (loop=None) or loop; logs the change.
 
+    ``validate=False`` skips the project/loop lookup: ``register_target`` persists the pause for a
+    spec it has already validated before the project becomes visible to the scheduler.
     Raises ValueError for unknown project/loop/state or invalid `until`.
     """
     if state not in STATES:
         raise ValueError(t("pause.state_must_be_one_of", v1=", ".join(STATES)))
-    spec = load_projects().get(project)
-    if not spec or spec.get("_error"):
-        raise UnknownTargetError(t("pause.unknown_project", project=project))
-    if loop and loop not in (spec.get("loops") or {}):
-        raise UnknownTargetError(t("pause.unknown_loop", loop=loop))
+    if validate:
+        spec = load_projects().get(project)
+        if not spec or spec.get("_error"):
+            raise UnknownTargetError(t("pause.unknown_project", project=project))
+        if loop and loop not in (spec.get("loops") or {}):
+            raise UnknownTargetError(t("pause.unknown_loop", loop=loop))
     if state == ACTIVE and until:
         raise ValueError(t("pause.until_is_only_allowed_with"))
     until_iso = parse_until(until)

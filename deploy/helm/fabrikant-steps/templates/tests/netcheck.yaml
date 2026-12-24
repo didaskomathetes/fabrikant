@@ -32,6 +32,9 @@ spec:
         - {name: FABRIKANT_HOME, value: /tmp}
         - name: FABRIKANT_NETCHECK_PROXY
           value: "$({{ $proxy | upper | replace "-" "_" }}_SERVICE_HOST):{{ .Values.egressProxy.port }}"
+        {{- if .Values.egressProxy.httpsOnly }}
+        - {name: FABRIKANT_NETCHECK_HTTPS_ONLY, value: "1"}
+        {{- end }}
       securityContext:
         {{- include "steps.containerSecurity" . | nindent 8 }}
       resources:

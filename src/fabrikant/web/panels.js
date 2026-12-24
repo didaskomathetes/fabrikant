@@ -648,6 +648,72 @@ async function schedOnetimeCancel(project, loop) {
   }
 }
 
+// ---- Chat panel height preference (localStorage, like the language choice in app.js) ----
+const CHAT_HEIGHT_KEY = "fabrikant.chatHeight";
+const CHAT_DEFAULT_HEIGHT = 340;
+const CHAT_MIN_HEIGHT = 180;
+const CHAT_MAX_VIEWPORT_RATIO = 0.8;
+
+/** Clamp a panel height to the usable range: at least the minimum, at most 80% of the viewport. */
+function clampChatHeight(height) {
+  const max = Math.max(CHAT_MIN_HEIGHT, Math.floor(window.innerHeight * CHAT_MAX_VIEWPORT_RATIO));
+  return Math.min(max, Math.max(CHAT_MIN_HEIGHT, Math.round(height)));
+}
+
+/** Apply one height value to the panel and its scroll compensation (both read `--chat-h`). */
+function applyChatHeight(height) {
+  document.documentElement.style.setProperty("--chat-h", `${height}px`);
+}
+
+/** Current rendered panel height (falls back to the default if the CSS variable is unreadable). */
+function chatHeight() {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue("--chat-h");
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) ? parsed : CHAT_DEFAULT_HEIGHT;
+}
+
+/** Restore the stored height, clamping out-of-bounds values and falling back on unreadable ones. */
+function restoreChatHeight() {
+  let stored = null;
+  try {
+    stored = localStorage.getItem(CHAT_HEIGHT_KEY);
+  } catch (e) {
+    /* private mode */
+  }
+  const parsed = stored === null || stored.trim() === "" ? Number.NaN : Number(stored);
+  applyChatHeight(clampChatHeight(Number.isFinite(parsed) ? parsed : CHAT_DEFAULT_HEIGHT));
+}
+
+function saveChatHeight(height) {
+  try {
+    localStorage.setItem(CHAT_HEIGHT_KEY, String(height));
+  } catch (e) {
+    /* private mode */
+  }
+}
+
+let chatDrag = null;
+const chatResizeHandle = $("#chatresize");
+chatResizeHandle.addEventListener("pointerdown", (e) => {
+  chatDrag = { startY: e.clientY, startHeight: $("#chatpanel").getBoundingClientRect().height };
+  chatResizeHandle.classList.add("dragging");
+  e.preventDefault();
+});
+document.addEventListener("pointermove", (e) => {
+  if (!chatDrag) return;
+  applyChatHeight(clampChatHeight(chatDrag.startHeight + (chatDrag.startY - e.clientY)));
+});
+function endChatDrag() {
+  if (!chatDrag) return;
+  chatDrag = null;
+  chatResizeHandle.classList.remove("dragging");
+  saveChatHeight(chatHeight());
+}
+document.addEventListener("pointerup", endChatDrag);
+document.addEventListener("pointercancel", endChatDrag);
+window.addEventListener("resize", () => applyChatHeight(clampChatHeight(chatHeight())));
+restoreChatHeight();
+
 function setChat(open) {
   $("#chatpanel").classList.toggle("hidden", !open);
   document.body.classList.toggle("chat-open", open);
@@ -667,6 +733,7 @@ $("#llmmodelselect").addEventListener("change", (e) => void setLlm($("#llmselect
 $("#langtoggle").addEventListener("click", toggleLang);
 
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString(i18nLocale()); }, 1000);
+$("#fhost").textContent = location.host;
 $("#runclose").addEventListener("click", closeRun);
 document.querySelectorAll("#runtabs button").forEach((b) => {
   b.addEventListener("click", () => showRunTab(b.dataset.tab));

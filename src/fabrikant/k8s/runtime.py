@@ -143,13 +143,45 @@ class KubernetesRuntime:
         return self._delete(manifests.selector(self.settings))
 
     def diagnose(self) -> str | None:
-        """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off."""
+        """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off.
+
+        Logs the endpoint and namespace before the first API request and uses the short startup
+        connect/read timeouts. Raises:
+            SandboxError: the API is unreachable or timed out at startup, so the server exits non-zero
+                with the cause in the process log instead of hanging until the startup probe kills it."""
         if not self.settings.isolated:
             log.warning(t("k8s.runtime.isolation_off", var=ISOLATION_VAR))
         try:
-            runtime_api(self.settings).can_list_pods()
+            kube = runtime_api(self.settings)
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
-            return t("k8s.runtime.unreachable", namespace=self.settings.namespace, error=e)
+            return t(
+                "k8s.runtime.unreachable",
+                endpoint="?",
+                namespace=self.settings.namespace,
+                error=e,
+            )
+        endpoint = kube.endpoint or "?"
+        log.info(t("k8s.runtime.checking_api", endpoint=endpoint, namespace=self.settings.namespace))
+        try:
+            kube.can_list_pods()
+        except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
+            if cluster.is_unreachable(e):
+                raise SandboxError(
+                    t(
+                        "k8s.runtime.startup_unreachable",
+                        endpoint=endpoint,
+                        namespace=self.settings.namespace,
+                        error=e,
+                        connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
+                        read=cluster.DIAGNOSE_READ_TIMEOUT_S,
+                    )
+                ) from e
+            return t(
+                "k8s.runtime.unreachable",
+                endpoint=endpoint,
+                namespace=self.settings.namespace,
+                error=e,
+            )
         return None
 
     def egress_allowlist_env(self) -> dict[str, str]:

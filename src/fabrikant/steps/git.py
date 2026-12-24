@@ -29,9 +29,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
-from .. import checkpoint, netretry, sandbox
+from .. import checkpoint, netretry, procs, sandbox
 from ..apicommit import push_branch
 from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
@@ -42,7 +43,7 @@ from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
-from ..pushpolicy import PushNeedsDecision, PushRefused
+from ..pushpolicy import LOCAL_IDENTITY, PushNeedsDecision, PushRefused
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -61,15 +62,47 @@ CHECKPOINT_UNCOMMITTED_SUMMARY = "uncommitted changes restored"
 
 # git subcommands with network access: retry on transient errors (netretry).
 _NET_SUBCOMMANDS = frozenset({"fetch", "push", "pull"})
+# Subcommands that write commits and so need an author and committer identity (issue #888).
+_COMMITTING_SUBCOMMANDS = frozenset({"commit", "merge", "rebase", "cherry-pick", "revert", "am"})
 # What git (in the C locale) says about a corrupt ref it skips. Other "ignoring …" warnings are about config.
 _CORRUPT_REF_WARNINGS = ("warning: ignoring broken ref ", "warning: ignoring dangling symref ")
+
+
+def _configured(base: Path, key: str, env: Mapping[str, str]) -> bool:
+    """Whether git config (repository, global or system) sets ``key`` for ``base``."""
+    p = procs.run_group(
+        ["git", "-C", str(base), "config", "--get", key],
+        timeout=60,
+        env=hardened_git_env(env),
+    )
+    return p.returncode == 0 and bool(p.stdout.strip())
+
+
+def _identity_env(base: Path, env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` plus fabrikant's local identity for each part git would not find otherwise (issue #888).
+
+    Order: the operator's ``GIT_AUTHOR_*`` / ``GIT_COMMITTER_*``, then git config (``user.name`` / ``user.email``),
+    then :data:`~fabrikant.pushpolicy.LOCAL_IDENTITY`. A fresh installation, e.g. a run Job pod on Kubernetes, has
+    neither, and ``git commit`` would fail with "Author identity unknown"."""
+    out = dict(env)
+    for part in ("name", "email"):
+        keys = (f"GIT_AUTHOR_{part.upper()}", f"GIT_COMMITTER_{part.upper()}")
+        missing = [k for k in keys if not out.get(k)]
+        if not missing or _configured(base, f"user.{part}", out):
+            continue
+        for k in missing:
+            out[k] = LOCAL_IDENTITY[k]
+    return out
 
 
 def _run_git(base: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", str(base), *args]
     if args and args[0] in _NET_SUBCOMMANDS:
         return netretry.run_git(cmd, timeout=300, env=hardened_git_env(remote_env(base)))
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=hardened_git_env(env))
+    run_env: Mapping[str, str] = os.environ if env is None else env
+    if args and args[0] in _COMMITTING_SUBCOMMANDS:
+        run_env = _identity_env(base, run_env)
+    return procs.run_group(cmd, timeout=300, env=hardened_git_env(run_env))
 
 
 def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> GitError:
@@ -243,6 +276,73 @@ def _decided_push(decided: DecisionRequest) -> dict:
     return failed(msg, FailureKind.ENVIRONMENT, output="")
 
 
+def _setup_git_branch(ctx: dict, base: Path, step: dict, summary_parts: list[str]) -> dict | None:
+    """Check out/create the step's branch; the failure result if a worktree holds it."""
+    if step.get("branch") and (missing := missing_vars(step["branch"], ctx)):
+        # Typically a manual run without trigger variables — name it clearly instead of "illegal characters".
+        hint = " ".join(f"--var {name}=…" for name in missing)
+        raise ValueError(f"Branch {step['branch']!r}: variable(s) missing: {', '.join(missing)} (manual: {hint})")
+    branch = _substitute(step["branch"], ctx) if step.get("branch") else None
+    if not branch:
+        return None
+    validate_branch_name(branch)
+    # Start point priority: origin/<branch> (track, remote ref exists) → local branch (tracking disabled or
+    # no origin remote) → NEW branch: origin/<base> if given (issue #144), else HEAD. A local-only branch
+    # with an origin remote is stale (its remote branch was deleted, issue #808): reset it from the base.
+    local_ref = f"refs/heads/{branch}"
+    local_exists = _ref_exists(base, local_ref)
+    track = step.get("track", True) is not False
+    origin_sha = _origin_head(base, branch) if track else None
+    stale_local = local_exists and track and origin_sha is None and bool(origin_url(base))
+    start_point = "HEAD"
+    if origin_sha:
+        start_point = _origin_tracking_ref(branch)
+    elif local_exists and not stale_local:
+        start_point = local_ref
+    # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
+    # git step with `branch:` never resets to it again.
+    recovered = {} if step.get("detach") else checkpoint.consume(ctx)
+    checkpoint_sha = _checkpoint_start(base, recovered, origin_sha)
+    if checkpoint_sha:
+        start_point = checkpoint_sha
+    if step.get("detach"):
+        # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
+        # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
+        # an approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
+        # Origin only: a local branch may carry another run's unpushed commits. The SHA, not the ref: it was
+        # read under the fetch's lock, the ref may have moved since.
+        if not origin_sha:
+            raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
+        _git(ctx, base, "checkout", "--detach", origin_sha)
+        summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
+        return None
+    if stale_local and (holder := _worktree_holding(ctx, base, branch)):
+        return failed(
+            t("steps.git.branch_held_by_worktree", branch=branch, worktree=holder),
+            FailureKind.ENVIRONMENT,
+            output="",
+        )
+    options: list[str] = []
+    note = CHECKPOINT_SUMMARY if checkpoint_sha else ""
+    if start_point == "HEAD" and step.get("base"):
+        start_point = _fetched_base(ctx, base, str(step["base"]))
+        options = ["--no-track"]  # the base must not become the upstream of the work branch
+    elif checkpoint_sha and not origin_sha and step.get("base"):
+        # A new branch from the loop's base: the recovered work moves onto it (the engine rebased it onto
+        # the worktree's HEAD, which need not be the base).
+        start_point, note = _checkpoint_on_base(ctx, base, checkpoint_sha, recovered, str(step["base"]))
+        options = ["--no-track"]
+    if note:
+        summary_parts.append(note)
+    _git(ctx, base, "checkout", *options, "-B", branch, start_point)
+    if note == CHECKPOINT_SUMMARY and checkpoint.unsnapshot(base):
+        # The checkpoint's snapshot commit becomes uncommitted changes again: only the run's real commits
+        # stay on the branch, the commit step commits the rest as usual.
+        summary_parts.append(CHECKPOINT_UNCOMMITTED_SUMMARY)
+    summary_parts.append(f"branch {branch}")
+    return None
+
+
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
     decided = ctx.get(DECISION_CTX)
@@ -255,67 +355,8 @@ def _step_git(ctx: dict, step: dict) -> dict:
         with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
             _git_fetch(base)
         summary_parts.append("fetch")
-    if step.get("branch") and (missing := missing_vars(step["branch"], ctx)):
-        # Typically a manual run without trigger variables — name it clearly instead of "illegal characters".
-        hint = " ".join(f"--var {name}=…" for name in missing)
-        raise ValueError(f"Branch {step['branch']!r}: variable(s) missing: {', '.join(missing)} (manual: {hint})")
-    branch = _substitute(step["branch"], ctx) if step.get("branch") else None
-    if branch:
-        validate_branch_name(branch)
-        # Start point priority: origin/<branch> (track, remote ref exists) → local branch (tracking disabled or
-        # no origin remote) → NEW branch: origin/<base> if given (issue #144), else HEAD. A local-only branch
-        # with an origin remote is stale (its remote branch was deleted, issue #808): reset it from the base.
-        local_ref = f"refs/heads/{branch}"
-        local_exists = _ref_exists(base, local_ref)
-        track = step.get("track", True) is not False
-        origin_sha = _origin_head(base, branch) if track else None
-        stale_local = local_exists and track and origin_sha is None and bool(origin_url(base))
-        start_point = "HEAD"
-        if origin_sha:
-            start_point = _origin_tracking_ref(branch)
-        elif local_exists and not stale_local:
-            start_point = local_ref
-        # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
-        # git step with `branch:` never resets to it again.
-        recovered = {} if step.get("detach") else checkpoint.consume(ctx)
-        checkpoint_sha = _checkpoint_start(base, recovered, origin_sha)
-        if checkpoint_sha:
-            start_point = checkpoint_sha
-        if step.get("detach"):
-            # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
-            # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
-            # an approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
-            # Origin only: a local branch may carry another run's unpushed commits. The SHA, not the ref: it was
-            # read under the fetch's lock, the ref may have moved since.
-            if not origin_sha:
-                raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
-            _git(ctx, base, "checkout", "--detach", origin_sha)
-            summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
-        else:
-            if stale_local and (holder := _worktree_holding(ctx, base, branch)):
-                return failed(
-                    t("steps.git.branch_held_by_worktree", branch=branch, worktree=holder),
-                    FailureKind.ENVIRONMENT,
-                    output="",
-                )
-            options: list[str] = []
-            note = CHECKPOINT_SUMMARY if checkpoint_sha else ""
-            if start_point == "HEAD" and step.get("base"):
-                start_point = _fetched_base(ctx, base, str(step["base"]))
-                options = ["--no-track"]  # the base must not become the upstream of the work branch
-            elif checkpoint_sha and not origin_sha and step.get("base"):
-                # A new branch from the loop's base: the recovered work moves onto it (the engine rebased it onto
-                # the worktree's HEAD, which need not be the base).
-                start_point, note = _checkpoint_on_base(ctx, base, checkpoint_sha, recovered, str(step["base"]))
-                options = ["--no-track"]
-            if note:
-                summary_parts.append(note)
-            _git(ctx, base, "checkout", *options, "-B", branch, start_point)
-            if note == CHECKPOINT_SUMMARY and checkpoint.unsnapshot(base):
-                # The checkpoint's snapshot commit becomes uncommitted changes again: only the run's real commits
-                # stay on the branch, the commit step commits the rest as usual.
-                summary_parts.append(CHECKPOINT_UNCOMMITTED_SUMMARY)
-            summary_parts.append(f"branch {branch}")
+    if (failure := _setup_git_branch(ctx, base, step, summary_parts)) is not None:
+        return failure
     commit = step.get("commit")
     if commit:
         for target in commit.get("add", [STAGE_ALL]):

@@ -264,6 +264,34 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
     assert "  - … 150 more — open the SonarQube link above" in body
 
 
+def test_render_findings_without_url_has_no_link_hints(mod):
+    """SONAR_PUBLIC_URL="" → truncation hints don't refer to a link that isn't there."""
+    findings = mod.FindingsSummary(
+        total=160,
+        url="",
+        areas=[
+            mod.FindingArea(
+                "fabrikant/src/a.py",
+                findings=[
+                    mod.Issue("fabrikant/src/a.py", n, "MAJOR", "BUG", "r", "m")
+                    for n in range(mod.MAX_LISTED_PER_AREA + 1)
+                ],
+                top_rule="r",
+                top_rule_count=mod.MAX_LISTED_PER_AREA + 1,
+            )
+        ],
+        more_areas=2,
+        listed=[mod.Issue("fabrikant/src/a.py", 1, "MAJOR", "BUG", "r", "m")],
+        omitted=5,
+    )
+    body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
+    assert "open the SonarQube link" not in body
+    assert "](http" not in body
+    assert "    - … 1 more in this area\n" in body
+    assert "  - … 2 more areas\n" in body
+    assert "  - … 5 more\n" in body
+
+
 def test_render_findings_without_severities_omits_the_line(mod):
     """Defensive: empty severities (summarize_findings only produces that with total=0) → total + link still render, no severity line."""
     findings = mod.FindingsSummary(total=3, url="http://sonar/x")
@@ -296,6 +324,7 @@ def test_fetch_issues_paginates_and_measures(mod, monkeypatch):
         return {"issues": [{"n": 1}, {"n": 2}] if params["p"] == 1 else [{"n": 3}]}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     assert len(mod.fetch_issues("h", "t", KEY, pull_request=7)) == 3
     assert mod.fetch_measures("h", "t", KEY, pull_request=7) == {
         "bugs": "3",
@@ -316,9 +345,98 @@ def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
         return {"issues": [], "component": {"measures": []}}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     mod.fetch_issues("h", "t", KEY, 7)
     mod.fetch_measures("h", "t", KEY, 7)
     assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
+
+
+def test_fetch_measures_requests_cognitive_complexity(mod, monkeypatch):
+    """The PR measures request asks for the new-code cognitive complexity alongside the other metrics."""
+    seen = []
+
+    def _get(host, token, path, params):
+        seen.append(params)
+        return {"issues": [], "component": {"measures": []}}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert seen == [
+        {
+            "component": KEY,
+            "metricKeys": "new_violations,new_coverage,new_duplicated_lines_density,new_cognitive_complexity,coverage",
+            "pullRequest": 7,
+        }
+    ]
+
+
+def test_fetch_measures_skips_metrics_the_instance_does_not_define(mod, monkeypatch):
+    """The measures API answers 404 for the whole request when one key is unknown: an instance without
+    `new_cognitive_complexity` is asked only for the metrics it defines, and the rest still render."""
+    seen = []
+
+    def _get(host, token, path, params):
+        seen.append((path, params))
+        if path == "/api/metrics/search":
+            return {"metrics": [{"key": k} for k in ("new_violations", "new_coverage", "coverage", "complexity")]}
+        return {"component": {"measures": [{"metric": "new_violations", "period": {"value": "2"}}]}}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    assert mod.fetch_measures("h", "t", KEY, 7) == {"new_violations": "2"}
+    assert seen[-1] == (
+        "/api/measures/component",
+        {"component": KEY, "metricKeys": "new_violations,new_coverage,coverage", "pullRequest": 7},
+    )
+
+
+def test_known_metrics_unreadable_requests_every_metric(mod, monkeypatch):
+    """When the metric list cannot be read, every metric is requested as before."""
+
+    def _get(host, token, path, params):
+        if path == "/api/metrics/search":
+            raise OSError("unreachable")
+        return {"component": {"measures": []}, "params": params}
+
+    calls = []
+    monkeypatch.setattr(mod, "sonar_get", lambda h, t, path, params: calls.append(params) or _get(h, t, path, params))
+    assert mod.known_metrics("h", "t") is None
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert calls[-1]["metricKeys"] == ",".join(mod.METRICS)
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: {"metrics": "not a list"})
+    assert mod.known_metrics("h", "t") is None
+
+
+def test_known_metrics_empty_malformed_or_truncated_means_request_all(mod, monkeypatch):
+    """An empty, malformed or truncated metric list is no evidence that a metric is undefined:
+    `known_metrics` returns None, so every metric is requested (same rules as sonar-scan.sh)."""
+    for answer in (
+        {"metrics": []},
+        {"metrics": ["new_violations", 3]},
+        {"metrics": [{"name": "no key"}]},
+        ["not", "a", "dict"],
+        {"metrics": [{"key": "new_violations"}], "paging": {"pageIndex": 1, "pageSize": 1, "total": 2}},
+    ):
+        monkeypatch.setattr(mod, "sonar_get", lambda *a, answer=answer: answer)
+        assert mod.known_metrics("h", "t") is None, answer
+    complete = {"metrics": [{"key": "new_violations"}], "paging": {"total": 1}}
+    monkeypatch.setattr(mod, "sonar_get", lambda *a: complete)
+    assert mod.known_metrics("h", "t") == frozenset({"new_violations"})
+
+
+def test_fetch_measures_requests_all_when_none_is_defined(mod, monkeypatch):
+    """A metric list disjoint from the report's metrics must not produce an empty `metricKeys`."""
+    seen = []
+
+    def _get(host, token, path, params):
+        seen.append(params)
+        if path == "/api/metrics/search":
+            return {"metrics": [{"key": "complexity"}], "paging": {"total": 1}}
+        return {"component": {"measures": []}}
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert seen[-1]["metricKeys"] == ",".join(mod.METRICS)
 
 
 def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
@@ -331,6 +449,20 @@ def test_fetch_measures_failure_returns_empty(mod, monkeypatch):
     assert mod.fetch_measures("h", "t", KEY, 7) == {}
     monkeypatch.setattr(mod, "sonar_get", lambda *a: {"component": None})
     assert mod.fetch_measures("h", "t", KEY, 7) == {}
+
+
+def test_render_cognitive_complexity_value_and_missing_placeholder(mod):
+    """The complexity row shows the PR value, or an explicit placeholder when the instance omits it."""
+    with_value = mod.QualityReport(
+        pr=7, sha=SHA, measures={"new_violations": "0", "new_cognitive_complexity": "12"}
+    ).render()
+    assert "| New violations | 0 |" in with_value
+    assert "| Cognitive complexity (new) | 12 |" in with_value
+
+    missing = mod.QualityReport(pr=7, sha=SHA, measures={"new_violations": "0"}).render()
+    assert "### Metrics (PR analysis)" in missing
+    assert f"| Cognitive complexity (new) | {mod.COGNITIVE_COMPLEXITY_NOT_MEASURED} |" in missing
+    assert missing.strip().endswith(f"<!-- fabrikant-quality sha={SHA} -->")
 
 
 def test_render_no_measures_states_it_explicitly(mod):
@@ -411,7 +543,14 @@ def test_build_report_scopes_findings_to_the_pr(mod, monkeypatch):
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     args = argparse.Namespace(
-        pr=7, base="main", project_key=KEY, coverage=Path("no-such-coverage.xml"), lint_dir=Path("no-such-lint")
+        pr=7,
+        base="main",
+        project_key=KEY,
+        coverage=Path("no-such-coverage.xml"),
+        lint_dir=Path("no-such-lint"),
+        no_lint=False,
+        no_coverage=False,
+        javascript_coverage=False,
     )
     report = mod.build_report(args, "http://sonar", "t")
     issue_params = [params for path, params in calls if path == "/api/issues/search"]
@@ -432,6 +571,9 @@ def _pr_report_namespace(**overrides) -> argparse.Namespace:
         "project_key": KEY,
         "coverage": Path("no-such-coverage.xml"),
         "lint_dir": Path("no-such-lint"),
+        "no_lint": False,
+        "no_coverage": False,
+        "javascript_coverage": False,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -556,6 +698,18 @@ def test_build_report_javascript_coverage_sets_scope_line(mod, monkeypatch, tmp_
     assert "Coverage covers Python and UI JavaScript." not in body
 
 
+@pytest.mark.parametrize("missing", ["no_lint", "no_coverage", "javascript_coverage"])
+def test_build_report_requires_every_flag_attribute(mod, monkeypatch, missing):
+    """A caller that forgets a flag fails loudly instead of silently reading as measured/off."""
+    _mock_git_and_sonar(mod, monkeypatch)
+    monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
+    monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
+    args = _pr_report_namespace()
+    delattr(args, missing)
+    with pytest.raises(AttributeError, match=missing):
+        mod.build_report(args, "http://sonar", "t")
+
+
 def test_build_report_no_lint_says_not_run(mod, monkeypatch):
     """--no-lint (analyzer stage off): the analyzer line says 'not run', the lint tools are not run."""
     _mock_git_and_sonar(mod, monkeypatch)
@@ -588,7 +742,8 @@ def test_build_report_default_unchanged(mod, monkeypatch, tmp_path):
     assert "- Coverage of changed lines: **55 %**" in body
     assert "| Coverage | 81.0 |" in body
     assert "- Analyzers on changed lines: ruff format **1**" in body
-    assert "not measured" not in body and "not run" not in body
+    assert mod.COVERAGE_NOT_MEASURED not in body and "**not run**" not in body
+    assert f"| Cognitive complexity (new) | {mod.COGNITIVE_COMPLEXITY_NOT_MEASURED} |" in body
 
 
 def test_finding_areas_group_by_file_with_top_rule(mod):
@@ -824,11 +979,11 @@ def test_main_empty_public_url_has_no_links(mod, monkeypatch, tmp_path, capsys):
 # ---------------------------------------------------------------- Source scope, gate, analyzers (#755)
 def test_load_sonar_sources_and_matching(mod, tmp_path):
     pyproject = tmp_path / "pyproject.toml"
-    pyproject.write_text('[tool.sonar]\nsources = "src, lib/**"\ntest = "tests, integration"\n')
+    pyproject.write_text('[tool.sonar]\nsources = "src, lib/**"\ntests = "tests, integration"\n')
     assert mod.load_sonar_sources(pyproject) == ("src", "lib/**", "tests", "integration")
     pyproject.write_text('[tool.sonar]\nsources = "src"\n')
     assert mod.load_sonar_sources(pyproject) == ("src",)
-    pyproject.write_text('[tool.sonar]\ntest = "tests"\n')
+    pyproject.write_text('[tool.sonar]\ntests = "tests"\n')
     assert mod.load_sonar_sources(pyproject) == ("",)  # no sources = all files
     pyproject.write_text('[tool.sonar]\nprojectKey = "x"\n')
     assert mod.load_sonar_sources(pyproject) == ("",)  # no sources = match everything
@@ -1031,6 +1186,7 @@ diff --git a/fabrikant/scripts/x.sh b/fabrikant/scripts/x.sh
         }
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     report = mod.build_report(_pr_report_namespace(coverage=tmp_path / "missing.xml"), "http://sonar", "t")
@@ -1072,6 +1228,7 @@ def test_build_report_includes_sonar_test_sources(mod, monkeypatch):
         return {"issues": [_issue("tests/test_a.py", 2, "CRITICAL")]}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
+    monkeypatch.setattr(mod, "known_metrics", lambda host, token: None)
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: mod.IssueList([], ran=False))
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     report = mod.build_report(_pr_report_namespace(no_coverage=True), "http://sonar", "t")

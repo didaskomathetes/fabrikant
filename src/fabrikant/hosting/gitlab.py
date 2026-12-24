@@ -18,9 +18,10 @@ Differences from GitHub that are documented gaps (see ADR 0062):
   and ``REQUEST_CHANGES`` to a note (GitLab has no "request changes" review state).
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
-- native issue dependencies are GitHub-only → :class:`HostingNotSupported`.
-- ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
-  yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
+- native issue dependencies are GitHub-only → :class:`HostingNotSupported`; issue links are used for related issues.
+- ``branch_rules`` (protected-branch detection, ADR proposal 0078) is not implemented
+  yet → :class:`HostingNotSupported`; the default branch (``GET /projects/:id``), the configured
+  ``protected_branches`` and the built-in ones still apply.
 - merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
   :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
   directly as before.
@@ -159,15 +160,34 @@ def _merge_status(raw: dict) -> str:
     return str(raw.get("detailed_merge_status") or raw.get("merge_status") or "")
 
 
+def _milestone_id(raw: dict) -> int | None:
+    """The GitLab milestone id of an issue payload; ``None`` when unset or malformed."""
+    milestone = raw.get("milestone")
+    if not isinstance(milestone, dict):
+        return None
+    value = milestone.get("id", milestone.get("iid"))
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _issue_from(raw: dict) -> Issue:
+    number = int(raw["iid"])
+    raw_id = raw.get("id")
+    issue_id = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else number
     return Issue(
-        number=int(raw["iid"]),
+        number=number,
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
         state=_STATE_FROM_GITLAB.get(str(raw.get("state", "")), str(raw.get("state", ""))),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         is_pr=False,
+        milestone=_milestone_id(raw),
+        id=issue_id,
         raw=raw,
     )
 
@@ -323,6 +343,8 @@ class GitLabProvider(Provider):
         self._base = (base_url or f"https://{host}/api/v4").rstrip("/")
         self._version_cache: dict | None = None
         self._capabilities: GitLabCapabilities | None = None
+        self._project_ids: dict[str, int | str] = {}
+        self._issue_iids: dict[int, int] = {}
 
     # -- version / capabilities (ADR 0062) -----------------------------------
     def _version_info(self) -> dict:
@@ -428,19 +450,43 @@ class GitLabProvider(Provider):
         return RepoRef(self._host, owner, name.removesuffix(".git"))
 
     # -- issues --------------------------------------------------------------
-    def create_issue(self, ref, title, body="", labels=None):
+    def _remember_issue(self, ref: str, raw: dict) -> Issue:
+        """Cache the project id and global-id → iid mapping of a GitLab issue payload."""
+        issue = _issue_from(raw)
+        project_id = raw.get("project_id")
+        if isinstance(project_id, (int, str)) and not isinstance(project_id, bool):
+            self._project_ids[self._pid(ref)] = project_id
+        if raw.get("id") is not None and issue.id is not None:
+            self._issue_iids[issue.id] = issue.number
+        return issue
+
+    def _project_id(self, ref: str) -> int | str:
+        """Numeric project id for issue-link payloads (falls back to the URL-encoded path)."""
+        pid = self._pid(ref)
+        cached = self._project_ids.get(pid)
+        if cached is not None:
+            return cached
+        info = self._request("GET", f"/projects/{pid}") or {}
+        project_id = info.get("id") if isinstance(info, dict) else None
+        value: int | str = project_id if isinstance(project_id, int) and not isinstance(project_id, bool) else pid
+        self._project_ids[pid] = value
+        return value
+
+    def create_issue(self, ref, title, body="", labels=None, milestone=None):
         payload: dict[str, Any] = {"title": title, "description": body}
         if labels:
             payload["labels"] = ",".join(labels)
-        return _issue_from(self._request("POST", f"/projects/{self._pid(ref)}/issues", payload))
+        if milestone is not None:
+            payload["milestone_id"] = milestone
+        return self._remember_issue(ref, self._request("POST", f"/projects/{self._pid(ref)}/issues", payload))
 
     def get_issue(self, ref, number):
-        return _issue_from(self._request("GET", f"/projects/{self._pid(ref)}/issues/{number}"))
+        return self._remember_issue(ref, self._request("GET", f"/projects/{self._pid(ref)}/issues/{number}"))
 
     def edit_issue(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
         # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
         payload = _edit_payload(title, body, state)
-        return _issue_from(self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", payload))
+        return self._remember_issue(ref, self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", payload))
 
     def add_labels(self, ref, number, labels):
         if not labels:
@@ -510,6 +556,10 @@ class GitLabProvider(Provider):
     def authenticated_login(self):
         return str((self._request("GET", "/user") or {}).get("username", ""))
 
+    def default_branch(self, ref: str) -> str:
+        """The repository's default branch, a protected branch of every project."""
+        return str((self._request("GET", f"/projects/{self._pid(ref)}") or {}).get("default_branch") or "")
+
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
         try:
@@ -534,7 +584,7 @@ class GitLabProvider(Provider):
         if labels:
             query["labels"] = ",".join(labels)
         items = self._request("GET", f"/projects/{self._pid(ref)}/issues?{urllib.parse.urlencode(query)}")
-        return [_issue_from(it) for it in (items or [])]
+        return [self._remember_issue(ref, it) for it in (items or [])]
 
     def create_comment(self, ref, number, body):
         return _comment_from(self._request("POST", f"/projects/{self._pid(ref)}/issues/{number}/notes", {"body": body}))
@@ -593,10 +643,13 @@ class GitLabProvider(Provider):
         items = self._request("GET", f"/projects/{self._pid(ref)}/merge_requests?{urllib.parse.urlencode(query)}")
         return [_pr_from(it) for it in (items or [])]
 
-    def merge_pr(self, ref, number, *, method="squash", sha=None):
+    def merge_pr(self, ref, number, *, method="squash", sha=None, commit_title=None, commit_message=None):
         # GitLab: merge method is a branch setting, not a per-merge parameter (gap). ``sha`` makes the host refuse
         # the merge if the source branch moved on, like GitHub's ``sha``.
         payload = {"sha": sha} if sha else {}
+        message = "\n\n".join(part for part in (commit_title, commit_message) if part)
+        if message:
+            payload["squash_commit_message"] = message
         self._wait_for_merge_status(ref, number)
         self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", payload)
         return self.get_pr(ref, number)
@@ -717,14 +770,48 @@ class GitLabProvider(Provider):
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
         raise HostingNotSupported("gitlab: native issue dependencies (GitHub-only, ADR 0031)")
 
+    # -- related issues and milestones ---------------------------------------
+    def add_sub_issue(self, ref, number, sub_issue_id):
+        """Link the issue as a related issue of ``number`` (GitLab has no child-issue REST relation)."""
+        target_iid = self._issue_iids.get(sub_issue_id, sub_issue_id)
+        payload = {
+            "target_project_id": self._project_id(ref),
+            "target_issue_iid": target_iid,
+            "link_type": "relates_to",
+        }
+        self._request("POST", f"/projects/{self._pid(ref)}/issues/{number}/links", payload)
+
+    def issue_milestone(self, ref, number):
+        return self.get_issue(ref, number).milestone
+
+    def set_issue_milestone(self, ref, number, milestone):
+        value = milestone if milestone is not None else 0
+        self._remember_issue(
+            ref, self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", {"milestone_id": value})
+        )
+
     # -- API commits (commit_via: api) ---------------------------------------
+    def _file_exists(self, ref: str, path: str, revision: str) -> bool:
+        """Whether ``path`` exists at ``revision`` (GitLab returns 404 for a missing file or revision)."""
+        query = urllib.parse.urlencode({"ref": revision})
+        encoded = urllib.parse.quote(path, safe="")
+        try:
+            self._request("GET", f"/projects/{self._pid(ref)}/repository/files/{encoded}?{query}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            raise
+        return True
+
     def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         actions = []
+        revision = start_sha or start_branch or branch
         for f in files:
             if f.get("deleted"):
                 actions.append({"action": "delete", "file_path": f["path"]})
             else:
-                actions.append({"action": "create", "file_path": f["path"], "content": f["content"]})
+                action = "update" if self._file_exists(ref, f["path"], revision) else "create"
+                actions.append({"action": action, "file_path": f["path"], "content": f["content"]})
         payload: dict[str, Any] = {"branch": branch, "commit_message": message, "actions": actions}
         if start_sha:
             # branch does not exist yet — base it on the commit ``start_sha`` (GitLab creates it)

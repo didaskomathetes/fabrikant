@@ -160,6 +160,7 @@ def test_map_payload_nested_list_and_non_string():
 def test_find_trigger():
     spec = {"loops": {"l": {"triggers": [{"type": "manual"}, {"type": "on_webhook", "secret_env": "X"}]}}}
     assert webhook.find_trigger(spec, "l")["secret_env"] == "X"
+    assert webhook.find_trigger(spec, "l", accept=lambda t: t.get("secret_env") == "Y") is None
     assert webhook.find_trigger(spec, "other") is None
     assert webhook.find_trigger(None, "l") is None
 

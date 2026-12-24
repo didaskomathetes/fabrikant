@@ -134,7 +134,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   label (`pr-status.py escalate`); the asker is untrusted and has no store access. The item's `escalation` run (the
   [`escalation` template](templates.md#escalation)) turns the latest marker into the request — question, why, what,
   kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
-  (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
+  (`FABRIKANT_PUBLIC_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
   the options (`what`, numbered `choices`) under "Question" and links the marker comment, so people without inbox
   access see what is asked. Quoted text is cut at 3000 characters (the rest is in the inbox) and made inert:
   `@mentions` do not ping, `#123`/`org/repo#123`/`GH-123` make no backlink, URLs are not autolinked, no link or image
@@ -144,7 +144,13 @@ the state; the `needs human` label and a comment on the item are its notificatio
   cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
   host, and its `repo` must be one of the project's repositories (`github`, trigger or escalation step `repo`). The
   label is the one the project's escalation step configures. The run that asks does not wait: it is a script inside a step, may work
-  on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts).
+  on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts). A
+  `pr_review` step with `escalate_on_fix_failure: true` (default off) asks on the host side when a fix round's
+  `fix_checks` fail with a red `outcome` check (nothing committed or pushed): it posts one `fabrikant-escalate
+  kind=exhausted` marker comment naming the check, its summary and the round's findings, and sets the project's
+  escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment or
+  transient check failures, and failed marker/label writes, do not change that failure. The escalation run turns the
+  marker into the `human_input` request as usual.
 - **Answering:** on the request's page — a choice (button) or a free-text answer, plus an optional note — or
   `fabrikant requests answer <id> --response TEXT [--note …]`. Only a human operator answers; agents, MCP sessions
   and `FABRIKANT_TOKEN` never do. A PR or issue comment is never an answer. Every text is an answer (`reject` too);
@@ -157,7 +163,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   neutralized and cut like the question — on a public repository that comment is public, so an answer that looks
   like a secret is not quoted ("answer given, see the fabrikant inbox"), and the inbox and
   `fabrikant requests answer` say that the answer is posted. The answered and given-up notices name the request
-  (linked when `FABRIKANT_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
+  (linked when `FABRIKANT_PUBLIC_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and
@@ -271,7 +277,8 @@ modal), the history filters by it.
 |---|---|---|
 | `interrupted` | aborted from outside | server restart (reaper), dead-man's switch |
 | `transient` | external dependency briefly gone | exit 75 (`EX_TEMPFAIL`), network error, HTTP 429/5xx (except 501/505), `git fetch` without network, agent backend unreachable, hanging session |
-| `environment` | environment/configuration broken — needs a human | exit 126/127/78 (`EX_CONFIG`), missing file, invalid step configuration, project/loop unknown, HTTP 401/403, token missing |
+| `environment` | environment/configuration broken — needs a human | exit 126/127/78 (`EX_CONFIG`), missing file, invalid step configuration, project/loop unknown, HTTP 403, token missing |
+| `auth` | authentication/credentials rejected — needs a human | expired/revoked OAuth token, invalid API key, HTTP 401 or another agent authentication failure |
 | `outcome` | genuine negative result | tests red (`failure_kind: outcome` on the step), review `changes_requested`, merge rejected, agent context window exhausted |
 | `unknown` | not classified (default, also legacy data) | everything else |
 
@@ -347,7 +354,7 @@ GraphQL mutation) is replayed only if it never reached the server (name resoluti
 timeout or reset may follow a committed POST, so it fails the step instead of creating a duplicate.
 
 Only classes in `on` (always a subset of `interrupted`/`transient`) trigger a retry;
-`unknown`/`outcome`/`environment` end the chain. Every attempt passes all gates again (approval, blockers) and
+`unknown`/`outcome`/`environment`/`auth` end the chain. Every attempt passes all gates again (approval, blockers) and
 fetches fresh trigger variables from GitHub. If the chain exhausts the budget, the job is listed in the UI under
 **Shelved** (class, last error, attempt count) with the actions **retry now** (run with the full budget; without
 a free slot it waits with priority like other manual runs) and **discard**. A running cron tick is skipped as long
@@ -358,8 +365,9 @@ restart during an attempt consumes it (`interrupted`). As long as the chain is `
 
 **One-off inventory reconciliation** (`fabrikant retry-backfill`, idempotent): creates a chain for triggers whose
 *entire* runs failed (inventory from before `retry` was introduced) — if the class of the last run is in `on` of
-the loop's policy → `pending` (starts on the next scheduler tick after the backoff; a `retry_after` of the last
-run counts, capped at `max_wait`), every other class → `exhausted` (lands in the "Shelved" list for review). The
+the loop's policy → `pending` (due after the backoff and `max_wait`-capped
+`retry_after` of the last run, and staggered per loop: the n-th pending chain is
+due at least n × 60 s after the backfill starts), every other class → `exhausted` (lands in the "Shelved" list for review). The
 old runs don't count against the budget — the first attempt is attempt 1 with the full budget. Whether the
 trigger still exists (issue closed, PR merged) is not checked by the reconciliation: the attempt queries GitHub on
 the first tick and then files the chain as `dismissed`. Existing chains and groups with non-failed runs stay
@@ -376,16 +384,21 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `run_artifacts`, `run_checkpoints` — written by the session-log sink of the observability pipeline, redacted
   once at emit, ADR 0091; the run record's evidence goes through the same redaction as a `run.record` event,
   and `/api/run/{id}` and `/api/runs` mask secret-looking keys of `vars`/`queued_vars`, which the store keeps for the run
-  to read back); the DB enforces status, required fields and foreign keys. The schema
+  to read back; `queued_vars` holds the trigger variables while a run is queued, and once started the run keeps them as
+  `vars` — run meta falls back to `queued_vars` while no started variables exist); the DB enforces status, required
+  fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs go through the run log port (ADR 0083): files (`runs/<project>/<id>.log`, or under
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
   Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
   `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port.
-- durable run checkpoints (ADR 0082): the run record names a checkpoint's store and sha
-  (`checkpoint_store`, `checkpoint_sha`); with `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes)
-  the bundle itself lies in `run_artifact_chunks` (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default
-  elsewhere) next to the run log as `runs/<project>/<id>.checkpoint`.
+- durable run checkpoints (ADR 0082): loops that can produce changes (a pushing step, or an agent step in a loop with
+  a push target — a git branch or `on_pr`) leave a checkpoint; a fresh run for the same target (`issue_number`, or the
+  PR head branch — `pr_head_branch`/`pr_head_ref` — for PR-branch loops) recovers it. The run record names a
+  checkpoint's store and sha (`checkpoint_store`, `checkpoint_sha`); with
+  `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes) the bundle itself lies in `run_artifact_chunks`
+  (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default elsewhere) next to the run log as
+  `runs/<project>/<id>.checkpoint`.
 
 The former JSON backend (`runs/<project>/<id>.json` plus the session log file `sessionlog.db`) was deprecated in
 0.2.0 and removed in 0.3.0. A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` is rejected at startup

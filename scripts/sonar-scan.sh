@@ -33,7 +33,9 @@
 #   SONAR_PROJECT_KEY     (default: fabrikant)
 #   SONAR_PROJECT_DIR     repo/directory to scan (default: <fabrikant>; relative = to the calling cwd)
 #   SONAR_TEST_CMD        tests + coverage, `bash -c` in the project (default: fabrikant pytest → coverage.xml,
-#                         then browser tests → coverage-js.lcov); exit 1/2 = tests red
+#                         then browser tests → coverage-js.lcov; when Playwright Chromium is missing, the browser
+#                         half is skipped with a warning and no JS LCOV is reported). Use as is when set — the
+#                         override for environments without a browser; exit 1/2 = tests red
 #   SONAR_COVERAGE_PATHS  Cobertura reports for Sonar, comma/wildcards (default: coverage.xml);
 #                         set empty = not passed (the project's sonar-project.properties applies)
 #   SONAR_COVERAGE_TREE   git tree hash the provided coverage report is stamped for (e.g. from the engine's
@@ -196,11 +198,35 @@ if [ -z "$PROJECT_KEY" ]; then
   echo "[sonar-scan] WARNING: project key not derivable from $PROJECT_DIR/pyproject.toml — falling back to 'fabrikant' (set SONAR_PROJECT_KEY)" >&2
   PROJECT_KEY="fabrikant"
 fi
-DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q && uv run pytest -m "browser and not perf" -n 4 --dist worksteal -q'
-TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
+DEFAULT_PYTHON_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q'
+DEFAULT_BROWSER_TEST_CMD='uv run pytest -m "browser and not perf" -n 4 --dist worksteal -q'
+DEFAULT_TEST_CMD="$DEFAULT_PYTHON_TEST_CMD && $DEFAULT_BROWSER_TEST_CMD"
+# Deterministic Playwright Chromium probe (does not launch a browser): the executable path the
+# installed Playwright version expects must be present and executable.
+browser_available() {
+  (cd "$PROJECT_DIR" && uv run --no-sync python -c 'from pathlib import Path
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    exe = Path(p.chromium.executable_path)
+    raise SystemExit(0 if exe.is_file() else 1)') >/dev/null 2>&1
+}
+TEST_CMD="${SONAR_TEST_CMD:-}"
+BROWSER_TESTS_SKIPPED=""
+if [ -z "$TEST_CMD" ]; then
+  if browser_available; then
+    TEST_CMD="$DEFAULT_TEST_CMD"
+  else
+    TEST_CMD="$DEFAULT_PYTHON_TEST_CMD"
+    BROWSER_TESTS_SKIPPED=1
+  fi
+fi
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
 # JavaScript coverage from the browser tests: read next to the Python report when coverage is configured.
+# When the automatic browser-test skip removed those tests, no LCOV is expected (and a stale one is not claimed).
 JS_COVERAGE_PATHS="${SONAR_JS_COVERAGE_PATHS-${COVERAGE_PATHS:+coverage-js.lcov}}"
+if [ -n "$BROWSER_TESTS_SKIPPED" ] && [ -z "${SONAR_JS_COVERAGE_PATHS+x}" ]; then
+  JS_COVERAGE_PATHS=""
+fi
 # The trusted lint.sh next to this script lints the scanned project (which may be a read-only
 # helper mount's PR checkout elsewhere); single quotes are the point: LINT_CMD's executor expands
 # $SONAR_LINT_DIR later, while SONAR_PROJECT_DIR/FABRIKANT_DIR are passed in its environment.
@@ -225,7 +251,8 @@ PR="${SONAR_PR:-}"
 AUTO=auto
 REPORT_FILE="${SONAR_REPORT_FILE:-}"
 COMMENT_FILE="${SONAR_COMMENT_FILE:-}"
-REPORT_METRICS="new_coverage,new_duplicated_lines_density,new_violations,new_security_hotspots,coverage"
+REPORT_METRICS="new_coverage,new_duplicated_lines_density,new_violations,new_cognitive_complexity,new_security_hotspots,coverage"
+REPORT_METRIC_SEARCH_PS=500  # the API's maximum page size; a truncated list means: request all metrics
 REPORT_MAX_ISSUES=100
 # Unresolved spec placeholders (`{pr_number}` in a cron run) mean "unset".
 case "$BRANCH" in "{"*) BRANCH="" ;; esac
@@ -460,6 +487,10 @@ elif [ -z "$STAMP_PROVIDED" ] && [ -n "$CLI_PR" ] && [ -f coverage.xml ] \
   log "Using existing coverage report (newer than HEAD) — tests skipped"
 fi
 if [ -z "$REUSE_COVERAGE" ]; then
+  if [ -n "$BROWSER_TESTS_SKIPPED" ]; then
+    log "WARNING: Playwright Chromium not found — skipping browser tests (Python tests + coverage.xml only;" \
+      "set SONAR_TEST_CMD to choose the tests explicitly)"
+  fi
   log "Tests + coverage report ($TEST_CMD) …"
   rc=0
   env "${SECRET_ENV_UNSET[@]}" bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?
@@ -660,8 +691,32 @@ if [ -n "$REPORT_FILE" ]; then
   RAW_DIR="$(mktemp -d)"
   TMP_PATHS+=("$RAW_DIR")
   sonar_get() { sonar_api "$HOST_URL/api/$2" --max-time 10 --output "$RAW_DIR/$1.json"; }
+  # The measures API rejects the whole request when one key is unknown to the instance (not every
+  # edition/version defines every new_* metric): request only the defined ones. Same rules as
+  # known_metrics() in scripts/sonar-pr-report.py: an unreadable, empty or truncated list -> all.
+  metrics="$REPORT_METRICS"
+  if sonar_get metrics "metrics/search?ps=$REPORT_METRIC_SEARCH_PS"; then
+    metrics="$(python3 - "$RAW_DIR/metrics.json" "$REPORT_METRICS" <<'PY' 2>/dev/null || printf '%s' "$REPORT_METRICS"
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+entries = data.get("metrics") if isinstance(data, dict) else None
+wanted = sys.argv[2]
+if not isinstance(entries, list):
+    print(wanted)
+    sys.exit()
+paging = data.get("paging") if isinstance(data.get("paging"), dict) else {}
+total = paging.get("total")
+known = {m.get("key") for m in entries if isinstance(m, dict) and m.get("key")}
+if not known or (isinstance(total, int) and total > len(entries)):
+    print(wanted)
+else:
+    print(",".join(m for m in wanted.split(",") if m in known) or wanted)  # none defined: request all
+PY
+)"
+  fi
   if ! { sonar_get gate "qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
-      && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$REPORT_METRICS" \
+      && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$metrics" \
       && sonar_get issues "issues/search?components=$PROJECT_KEY$GATE_QUERY&resolved=false&ps=$REPORT_MAX_ISSUES"; }; then
     log "ERROR: report data not fetchable"
     exit "$EX_TEMPFAIL"

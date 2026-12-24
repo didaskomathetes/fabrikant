@@ -11,6 +11,7 @@ from fabrikant import cli
 from fabrikant.k8s import manifests
 from fabrikant.k8s.request import dispatch_label, job_name, run_label
 from fabrikant.k8s.settings import (
+    RUN_JOB_AFFINITY_VAR,
     RUN_JOB_CA_VAR,
     RUN_JOB_ENV_VAR,
     RUN_JOB_NAMESPACE_VAR,
@@ -73,6 +74,15 @@ def test_golden_run_job_manifest():
     manifest = manifests.run_job(_settings(), _request(), host={})
     expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert manifest == expected
+
+
+def test_run_job_carries_the_public_ui_url_for_notification_links():
+    host = {"FABRIKANT_PUBLIC_URL": " https://fab.example/ ", "UNRELATED": "x"}
+    manifest = manifests.run_job(_settings(), _request(), host=host)
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    assert env["FABRIKANT_PUBLIC_URL"] == "https://fab.example/"
+    assert "UNRELATED" not in env
 
 
 def test_request_round_trips_through_the_manifest():
@@ -510,6 +520,77 @@ def test_manifest_mounts_the_data_claim_alongside_the_database_ca():
             "secret": {"secretName": "db-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]},
         },
     ]
+
+
+def test_settings_read_the_run_job_affinity_and_empty_means_none():
+    settings = K8sSettings.from_env(
+        {
+            "FABRIKANT_K8S_NAMESPACE": "ns",
+            "FABRIKANT_K8S_INSTALLATION": "inst",
+            "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+            RUN_JOB_AFFINITY_VAR: json.dumps({"app.kubernetes.io/name": "fabrikant", "tier": "server"}),
+        }
+    )
+    assert settings.run_job_affinity == (("app.kubernetes.io/name", "fabrikant"), ("tier", "server"))
+    for raw in ("", "  ", "{}"):
+        plain = K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_AFFINITY_VAR: raw,
+            }
+        )
+        assert plain.run_job_affinity == ()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[]",
+        '"fabrikant"',
+        '{"app": 1}',
+        '{"app": null}',
+        '{"": "fabrikant"}',
+        '{"app": ""}',
+    ],
+)
+def test_invalid_run_job_affinity_is_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_AFFINITY_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_AFFINITY_VAR: raw,
+            }
+        )
+
+
+def test_manifest_carries_a_required_pod_affinity_to_the_server_node():
+    labels = (("app.kubernetes.io/name", "fabrikant"), ("app.kubernetes.io/instance", "inst"))
+    manifest = manifests.run_job(_settings(run_job_affinity=labels), _request(), host={})
+    spec = manifest["spec"]["template"]["spec"]
+    assert spec["affinity"] == {
+        "podAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [
+                {
+                    "labelSelector": {"matchLabels": dict(labels)},
+                    "topologyKey": manifests.RUN_JOB_AFFINITY_TOPOLOGY_KEY,
+                }
+            ]
+        }
+    }
+    assert manifests.RUN_JOB_AFFINITY_TOPOLOGY_KEY == "kubernetes.io/hostname"
+    # The existing stable run Job labels stay on the pod template.
+    assert manifest["spec"]["template"]["metadata"]["labels"] == {
+        manifests.LABEL_INSTALLATION: "inst",
+        manifests.LABEL_COMPONENT: manifests.RUN_JOB_COMPONENT,
+        manifests.LABEL_RUN_ID: "2026-12-18-l",
+    }
+    plain = manifests.run_job(_settings(), _request(), host={})
+    assert "affinity" not in plain["spec"]["template"]["spec"]
 
 
 def test_invalid_run_job_ttl_is_refused():

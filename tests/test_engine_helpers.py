@@ -59,6 +59,24 @@ def test_fail_queued_record_leaves_started_run(runs_dir, monkeypatch):
     assert stored_run("r1", "p")["status"] == "running"
 
 
+def test_run_record_omits_sandbox_when_loop_image_unresolved(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """An unresolvable loop image leaves the run's sandbox unknown instead of claiming the process config."""
+    for var in (
+        "FABRIKANT_SANDBOX",
+        "FABRIKANT_SANDBOX_RUNTIME",
+        "FABRIKANT_SANDBOX_IMAGE",
+        "FABRIKANT_SANDBOX_IMAGE_NODE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE", "base:1")
+    spec = {"sandbox": {"image": "node"}, "loops": {"l": {"steps": []}}}
+    rec, run_id, _ = engine._init_record(spec, "p", {"steps": []}, "l", "manual", "", None, "r1", tmp_path)
+    assert run_id == "r1" and "sandbox" not in rec
+    assert "sandbox" not in stored_run("r1", "p")
+
+
 def test_dispatch_unknown_connection_fails_as_environment():
     """Step with an unknown `connection:` → environment error instead of a crash (ADR 0052)."""
     from fabrikant.engine import _dispatch_step

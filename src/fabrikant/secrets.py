@@ -198,6 +198,22 @@ _API_KEY_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|fbk_[A-Za-z0-9_-]{32,})"
 )
+# Amazon Bedrock API keys (bearer tokens, `AWS_BEARER_TOKEN_BEDROCK`): long-term IAM-user keys start with
+# `ABSK` followed by base64, as documented in the AWS Bedrock User Guide ("API keys",
+# https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html); short-term keys are
+# `bedrock-api-key-` + standard base64 of a SigV4-presigned URL. The short-term shape is verified against
+# the AWS SDK Bedrock token generator (`aws-bedrock-token-generator` 1.1.0,
+# https://pypi.org/project/aws-bedrock-token-generator/1.1.0/, `token_generator.py`:
+# `AUTH_PREFIX = "bedrock-api-key-"` and `base64.b64encode(presigned_url.encode("utf-8"))` of the
+# presigned `bedrock.amazonaws.com/` URL with `Action=CallWithBearerToken` and `&Version=1` appended).
+# The long-term key length is not fixed here: mask any `ABSK` + base64 run of at least 16 characters, so a
+# shorter key is still masked as a whole. The SDK encodes with standard base64 (`+/`); accept the URL-safe
+# alphabet (`-_`) as well so a key that went through a URL-safe encoder is still masked as a whole, not cut
+# at the first `-`/`_`.
+_BEDROCK_API_KEY_RE = re.compile(
+    r"(?:\bABSK[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])"
+    r"|\bbedrock-api-key-[A-Za-z0-9+/_-]{8,}={0,2}(?![A-Za-z0-9+/_=-]))"
+)
 # Pattern-based redaction for free text (e.g. alert `log_tail`); complements the
 # value-based `_redact`. Order matters: private-key blocks first.
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -210,6 +226,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1" + REDACTED),
     # AWS-Access-Key-IDs
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
+    (_BEDROCK_API_KEY_RE, REDACTED),
     (_API_KEY_RE, REDACTED),
     # Credentials embedded in URLs: scheme://user:password@host
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(@)", re.I), r"\1" + REDACTED + r"\2"),
@@ -243,6 +260,7 @@ _ALERT_TOKEN_RE = re.compile(
 _SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("Bedrock API key", _BEDROCK_API_KEY_RE),
     ("API token", _API_KEY_RE),
     ("bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
     ("URL credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@$]+:[^\s/@${}]{4,}@", re.I)),
@@ -251,14 +269,14 @@ _SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def secret_shapes(text: str) -> list[str]:
     """What looks like a credential in ``text``: a known secret value of this process or a literal of a known
-    shape (private key, AWS key, API token, bearer token, password in a URL). Empty = nothing found."""
+    shape (private key, AWS key, Bedrock API key, API token, bearer token, password in a URL). Empty = nothing found."""
     found = ["known secret value"] if _redact(text) != text else []
     found += [name for name, pattern in _SECRET_SHAPES if pattern.search(text)]
     return found
 
 
 def redact_text(text: str) -> str:
-    """Masks typical secret patterns (bearer, API/AWS keys, private-key blocks,
+    """Masks typical secret patterns (bearer, API/AWS/Bedrock keys, private-key blocks,
     key=/token= assignments) in free text with `[REDACTED]`. May produce
     false positives (better to mask too much than too little)."""
     for pat, repl in _REDACT_PATTERNS:

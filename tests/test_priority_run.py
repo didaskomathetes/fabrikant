@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -60,6 +61,7 @@ def test_start_priority_run_free_lock_runs_immediately(runs_dir, monkeypatch):
         "initial_vars": {"a": "1"},
         "run_id": "r1",
         "held_scope": "prio",
+        "claim_held": True,
         "actor": None,
     }
     assert runs.get_run("r1", "prio") is None, "no queued placeholder on immediate start"
@@ -90,18 +92,23 @@ def test_start_priority_run_busy_queues_with_priority(held, runs_dir, monkeypatc
     _wait_free("prio")
 
 
-def test_start_priority_run_failure_marks_queued_record_error(held, runs_dir, monkeypatch):
+def test_start_priority_run_failure_marks_queued_record_error(held, runs_dir, monkeypatch, caplog):
     """run_loop fails before writing (e.g. unknown loop) → queued record becomes error."""
 
     def boom(*a, **k):
         raise RuntimeError("unknown loop: l")
 
     monkeypatch.setattr(engine, "run_loop", boom)
-    engine.start_priority_run("prio", "l", "manual", run_id="r1")
-    held.release()
-    rec = _wait_status("r1", "error")
+    with caplog.at_level(logging.ERROR, logger="fabrikant.engine_worker"):
+        engine.start_priority_run("prio", "l", "manual", run_id="r1")
+        held.release()
+        rec = _wait_status("r1", "error")
     assert rec["status"] == "error"
     assert "unknown loop" in rec["error"]
+    records = [r for r in caplog.records if r.name == "fabrikant.engine_worker"]
+    assert records
+    assert records[-1].exc_info is not None
+    assert records[-1].getMessage() == "Run prio/l failed: unknown loop: l"
 
 
 def test_start_priority_run_thread_start_fails_cleans_up(held, runs_dir, monkeypatch):
@@ -143,6 +150,7 @@ def test_requeue_queued_runs(held, runs_dir, monkeypatch):
             "initial_vars": {"k": "v"},
             "run_id": "r1",
             "held_scope": "prio",
+            "claim_held": True,
             "actor": None,
         }
     ]

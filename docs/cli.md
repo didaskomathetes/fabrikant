@@ -16,16 +16,16 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `init [<dir>]` | Scaffold a project directory (specs, fabrikant.env, plugin skeleton) |
 | `list [--json]` | Show projects + loops |
 | `validate [<specs>...] [--offline]` | Validate specs |
-| `project add <path>` | Register the fabrikant spec of a target repository (ADR 0047) |
+| `project add <path> [--paused]` | Register the fabrikant spec of a target repository (ADR 0047) |
 | `template list` | List all templates (bundled + user dir) with required parameters |
 | `template create <name> [--project <PROJECT>] [--out <OUT>] [--force]` | Scaffold a new spec from a template |
 | `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
 | `run-job` | Run one serialized run request from FABRIKANT_RUN_REQUEST (orchestrator container) |
 | `dispatch` | Claim queued runs from the run store and start them (dispatcher; no HTTP) |
-| `replay <run_id> [--project <PROJECT>] [--yes]` | Re-execute a finished run with pinned inputs (ADR 0061) |
+| `replay <run_id> [--project <PROJECT>] [--yes] [--allow-unknown-environment]` | Re-execute a finished run with pinned inputs (ADR 0061) |
 | `golden capture <project> <loop> <run_id> [--name <NAME>] [--force]` | Pin a golden from a finished run |
 | `golden show <project> [<name>]` | Show goldens |
-| `eval [<project>] [<loop>] [--name <NAME>] [--golden <RUN_ID>] [--yes]` | Compare a loop against its golden baseline |
+| `eval [<project>] [<loop>] [--name <NAME>] [--golden <RUN_ID>] [--yes] [--allow-unknown-environment]` | Compare a loop against its golden baseline |
 | `runs [--project <PROJECT>] [--limit <LIMIT>]` | Run history, a single run, or its export |
 | `runs show <run_id> [--project <PROJECT>]` | Show a single run (fields, steps, session log) |
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
@@ -61,6 +61,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `validate` | `<specs>...` | Only these spec files (default: all sources) |
 | `validate` | `--offline` | Skip checks that depend on this machine, such as the root directory (for CI) |
 | `project` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |
+| `project` | `--paused` | Register the project paused (no triggers fire until resumed) |
 | `template create` | `<name>` | Template name (e.g. develop, docs, hotfix, dogfood) |
 | `template create` | `--project <PROJECT>` | Project name for the scaffolded spec (default: template name) |
 | `template create` | `--out <OUT>` | Output directory (default: the primary projects dir) |
@@ -68,6 +69,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `run` | `--var <K=V>` | Initial variable (may be repeated; spec variables cannot be overridden) |
 | `replay` | `--project <PROJECT>` | Project (otherwise derived from the run) |
 | `replay` | `--yes` | Skip confirmation (required without a TTY) |
+| `replay` | `--allow-unknown-environment` | Run even if the baseline's sandbox configuration is unknown (prints a warning; comparison is not environment-checked) |
 | `golden capture` | `<run_id>` | Id of the finished baseline run |
 | `golden capture` | `--name <NAME>` | Golden name (default: loop name) |
 | `golden capture` | `--force` | Capture even if the run is already the baseline of another golden (its mark is replaced) |
@@ -77,6 +79,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `eval` | `--name <NAME>` | Golden name (default: loop name) |
 | `eval` | `--golden <RUN_ID>` | Resolve the golden from this run's run-store mark (ADR 0068) |
 | `eval` | `--yes` | Skip the confirmation prompt (required without a TTY) |
+| `eval` | `--allow-unknown-environment` | Run even if the baseline's sandbox configuration is unknown (prints a warning; comparison is not environment-checked) |
 | `serve` | `--port <PORT>` | Port (default 8321 / FABRIKANT_PORT) |
 | `serve` | `--host <HOST>` | Bind address (default 127.0.0.1 / FABRIKANT_HOST; otherwise FABRIKANT_AUTH=local) |
 | `mcp` | `--read-only` | Hide and block start_run and the spec-write tools |
@@ -115,6 +118,10 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 
 <!-- [[[end]]] -->
 
+`project add` and run worktree preparation add root-anchored `/.fabrikant-session/` and
+`/.fabrikant-harness/` entries to the target repository's common local exclude (`info/exclude`), preserving
+existing entries and never touching tracked files. Registration of a non-git directory still succeeds.
+
 ## Notes
 
 - `serve` listens on `127.0.0.1:8321` by default. `fabrikant-mcp` is the same server as `mcp` ([MCP](mcp.md)).
@@ -123,6 +130,8 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
 - `requests` lists, shows and decides decision requests, `spec_change` and `memory_change` included (ADR 0078).
+  A pending merge gate's detail (CLI `requests show` and the inbox) re-reads the PR head and required checks and marks
+  any difference from the stored snapshot (display only: the snapshot, status and waiting run stay unchanged).
 - `memory` lists and shows project memories (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`

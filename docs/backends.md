@@ -166,9 +166,37 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   silent tool you expect (or `0` to disable) rather than below it, or the retry would repeat the same
   silent step from scratch.
 
+### Amazon Bedrock
+
+`claude_code` can run on Amazon Bedrock through Claude Code's own Bedrock support; fabrikant has no separate
+Bedrock driver (ADR 0052 lists such drivers as out of scope). Set on the server:
+
+- `CLAUDE_CODE_USE_BEDROCK=1`
+- `AWS_REGION=<region>`
+- `AWS_BEARER_TOKEN_BEDROCK=<key>` (a Secret; on Kubernetes put all three in the chart's `existingSecret`)
+
+The agent env allowlist (ADR 0050) does not pass these variables to the CLI automatically. Add them to
+`FABRIKANT_AGENT_ENV_EXTRA=CLAUDE_CODE_USE_BEDROCK,AWS_REGION,AWS_BEARER_TOKEN_BEDROCK` (on Kubernetes the chart
+forwards the variables named there from `existingSecret` to the run-Job pods). In the sandbox, add
+`bedrock-runtime.<region>.amazonaws.com` to the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST` on Docker,
+`egressProxy.allowlist` on Kubernetes). Claude Code also tries the control-plane host
+`bedrock.<region>.amazonaws.com`; the proxy refuses it and the session still works, so the control plane can stay
+blocked.
+
+Pitfalls:
+
+- **Model names:** specs use Anthropic model names (e.g. `claude-opus-5-5`), but on Bedrock Claude Code needs a
+  Bedrock inference profile ID (e.g. `eu.anthropic.claude-opus-5-5`, `global.anthropic.…`). The same spec therefore
+  cannot run on both without editing `model` / `FABRIKANT_AGENT_MODEL`.
+- **Region prefixes:** `global.` profiles may route requests outside the region group; `eu.`/`us.` profiles keep
+  them inside it — relevant when data residency matters.
+- **Short-term keys:** short-term Bedrock API keys live at most 12 h (or until the session they were created from
+  ends). The server reads the environment only at start, so renewing the key requires a restart, which ends running
+  runs. Long-term keys or workload identity (issue #439) avoid that (see also #184).
+
 ## codex (OpenAI Codex CLI)
 
-One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
+One-shot: `send_prompt` starts `codex exec --json -c approval_policy="never" --sandbox … [--model …]` in the workdir (the approval policy is fixed to `never` so unattended runs never wait for or reject an approval request), prompt via stdin (no
 argument limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (the last agent message of the
 JSONL events as text), otherwise `failed` with the error event's message, else the `ERROR:` lines of stderr as the
 failure text (deduplicated; codex prints banners, warnings and the prompt before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
@@ -301,9 +329,16 @@ Can be enabled individually; see the ADRs.
   (or cannot start: image/config) fails the step (class `environment`) independently of the step timeout; an
   unreachable Kubernetes API, a vanished/evicted execution pod or a lost exec session fails it as `transient`
   (runtime unavailable) and the summary names the pod's termination reason and kubelet message (e.g. `Evicted` and
-  the EmptyDir limit) when the pod status is readable. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
+  the EmptyDir limit) when the pod status is readable. The diagnostics captured before the pod is deleted also name a
+  positive cgroup v2 `memory.events` `oom_kill` count (`the kernel killed N processes in this container for memory`),
+  covering an OOM kill of only the agent CLI while the hold-loop container keeps running; this read is best effort and
+  bounded like the status read. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
   pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
-  namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
+  namespace) are removed at server start; a pod that no client claims ends by itself. At server start the
+  runtime logs the API endpoint and namespace before its first API call, checks pod-list access with short
+  connect/read timeouts (5 s), and exits non-zero naming the endpoint and likely causes (NetworkPolicy, missing
+  service account token, RBAC) when the API is unreachable instead of hanging silently until the startup probe
+  restarts the container. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
   server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and
@@ -349,9 +384,24 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
   `opencode serve` down/restart), the step keeps polling with backoff — **within the step timeout** — instead of
   killing the run. A persistent error until the timeout → `fail` with the backend cause.
 - Restarts a session that ended only with prose instead of a result (`prose_failure`) or with a
-  text-classified transient error (e.g. a truncated stream without `finish_reason`) — up to `retries`
+  transient error, classified by its text (e.g. a truncated stream without `finish_reason`) or, when the text names
+  no cause, by exit code 75 of a one-shot CLI (e.g. a lost sandbox pod) — up to `retries`
   (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
-  restarted.
+  restarted. With a `github_identity`, exit code 75 alone neither restarts the session nor makes it `transient`: the
+  agent may already have pushed or replied. Two cases differ (#1016): a sandbox that provably never
+  started restarts within `retries` even with a `github_identity`, because no GitHub action could have
+  happened. Only the Kubernetes runtime proves that today, out of band: its client records the proof in
+  the exchange's private directory (never in sandbox output or stderr, which the command can forge)
+  when the failure happened before the command launched. Uncertain status counts as started, and
+  Docker's pre-start failure (exit 125) is ambiguous with the command's own exit code, so Docker never
+  counts as proven never-started. A sandbox lost midway with a `github_identity` restarts only with the
+  agent step's explicit `restart_on_lost_sandbox: true`. A restarted session that follows an attempt
+  which may have acted on GitHub receives a prompt warning that the earlier session was interrupted and
+  may already have pushed commits or posted comments, reviews or replies, and to check remote branches
+  and existing comments and replies before repeating anything. The first prompt is unchanged.
+  **Risk:** with `restart_on_lost_sandbox: true`, an agent that already commented, reviewed, replied or
+  pushed before its sandbox was lost may repeat those actions despite the warning; enable it only where
+  duplicate comments, reviews, replies or pushes can be tolerated or cleaned up.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

@@ -43,8 +43,6 @@ DEFAULT_REPO = "didaskomathetes/fabrikant"
 PR_LIMIT = 200  # open PRs whose files are read
 DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
 SUBPROCESS_TIMEOUT_ENV = "CHECK_ADR_NUMBERS_TIMEOUT_S"
-# Runtime data/environments: `fix` never writes there (run transcripts remain history).
-SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", "runs", "state"})
 ADR_FILE_RE = re.compile(r"^(\d{4})-.+\.md$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 NUMBER_WIDTH = 4
@@ -224,13 +222,14 @@ def added_lines(base: str) -> dict[str, set[int] | None]:
     None = whole file is new (all lines).
 
     Includes files changed relative to the merge base (committed, staged or
-    in the working state) as well as whole untracked/ignored files (except SKIP_DIRS);
-    unchanged tracked files are left alone. ``fix`` additionally excludes existing
-    ADRs of the base.
+    in the working state) as well as whole untracked, non-ignored files; unchanged
+    tracked files and ignored files are left alone (ignored trees can be huge package
+    caches and must never be walked). ``fix`` additionally excludes existing ADRs of
+    the base.
     """
     out: dict[str, set[int] | None] = {}
     tracked = set(_git("ls-files", "--cached").splitlines())
-    for path in _working_files():
+    for path in _git("ls-files", "--others", "--exclude-standard").splitlines():
         if path not in tracked:
             out[path] = None
     for diff in _working_diffs(base, "-U0", "--no-renames"):
@@ -244,13 +243,6 @@ def added_lines(base: str) -> dict[str, set[int] | None]:
                 if lines is not None:
                     lines.update(range(start, start + count))
     return out
-
-
-def _working_files() -> set[str]:
-    """Return readable files in the working tree, including ignored files (except SKIP_DIRS)."""
-    return {
-        path.as_posix() for path in Path(".").rglob("*") if path.is_file() and not SKIP_DIRS.intersection(path.parts)
-    }
 
 
 def rewrite_text(text: str, renames: dict[str, tuple[int, int]], lines: set[int] | None, is_adr: bool) -> str:

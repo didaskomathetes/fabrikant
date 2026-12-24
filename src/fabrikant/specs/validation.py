@@ -1,347 +1,57 @@
-"""Spec loading, validation & saving (sources: spec_sources, vars/templates: spec_expand; ADR 0047).
+"""Spec validation: metadata, loop/step/trigger checks and step-walking warning helpers.
 
-Saving (:func:`save_spec`) uses ``ruamel.yaml`` in round-trip mode so that
-comments and order of the untouched file parts are preserved."""
+Extracted from :mod:`fabrikant.specs.core` (loading/saving and the public API stay there). Validation
+order, messages and warning behaviour are unchanged; :mod:`fabrikant.specs.core` re-exports every name
+from this module and forwards attribute rebinding here so existing patch seams keep reaching live code.
+"""
 
 from __future__ import annotations
 
-import hashlib
-import io
-import json
 import logging
 import math
 import os
-import shutil
 import subprocess
-import tempfile
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
-from ruamel.yaml import YAML
 
-from .i18n import t as _t
-
-try:
-    import yaml
-except ImportError:
-    yaml = None
-
-from . import (
+from .. import (
     alerts,
     billing,
-    branches,
     branchprotection,
     config,
-    filelock,
+    datadog,
     pushpolicy,
     pushtarget,
     sandbox,
     slack,
-    spec_snapshot,
-    spec_sources,
-    specschema,
     step_artifacts,
     webhook,
 )
-from .backends import agent_backend_name, known_backends
-from .backends._oneshot import csv_arg
-from .backends.registry import BACKEND_ENV_VAR
-from .failures import SPEC_FAILURE_KINDS
-from .fetch import profiles as access_profiles
-from .gitauth import origin_url
-from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
-from .hosting import registered_providers
-from .hosting.select import HOSTING_KEY
-from .relay.config import expand_loops as expand_relay_loops
-from .runs import LOCK_KEY_SEP
-from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
+from ..backends import agent_backend_name, known_backends
+from ..backends._oneshot import csv_arg
+from ..backends.registry import BACKEND_ENV_VAR
+from ..failures import SPEC_FAILURE_KINDS
+from ..fetch import profiles as access_profiles
+from ..gitauth import origin_url, project_remote
+from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
+from ..hosting import registered_providers
+from ..hosting.select import HOSTING_KEY
+from ..i18n import t as _t
+from ..runs import LOCK_KEY_SEP
+from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
+    RESTART_ON_LOST_SANDBOX_KEY,
     RESULT_BRANCHES_KEY,
     STEP_IMAGE_KEY,
 )
-from .secrets import redact_text
-from .spec_expand import expand_spec
-from .spec_yaml import load_yaml
-from .steps import extra_context
-from .steps import registry as step_registry
-from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
-
-
-class SpecConflict(ValueError):
-    """Optimistic-lock violation: the spec was changed externally since the draft was loaded
-    (``base_hash`` ≠ current file hash). The client should reload the
-    draft instead of overwriting the foreign changes (→ HTTP 409)."""
-
-
-def spec_path(name: str, projects: dict | None = None) -> Path:
-    """Return the source path for a loaded project, across all spec sources.
-
-    Callers that already hold `load_projects()` pass it as `projects` (avoids a reload)."""
-    spec = (load_projects() if projects is None else projects).get(name)
-    if spec and spec.get("_path"):
-        return Path(spec["_path"])
-    return config.PROJECTS_DIR / f"{name}.fabrikant.yaml"
-
-
-# Top-level fields editable via PUT /api/projects/<name>/spec.
-# Whitelist instead of a blank check: `name`/`root`/`loops`/`vars` & co. stay
-# untouched (name is coupled to the file name, `vars` to the expansion).
-SPEC_EDITABLE_FIELDS = ("description", "max_parallel")
-
-
-@dataclass
-class SpecUpdate:
-    """Save update for a project (``PUT /api/projects/<name>/spec``).
-
-    ``loops`` contains the loops to save (None = unchanged) — they are merged
-    per loop (unknown keys of the existing definition are kept),
-    not replacing the whole section. ``remove_loops`` names loops that are
-    deleted. ``project_fields`` updates single top-level fields from
-    :data:`SPEC_EDITABLE_FIELDS`."""
-
-    loops: dict | None = None
-    remove_loops: list[str] = field(default_factory=list)
-    project_fields: dict[str, object] = field(default_factory=dict)
-
-    @classmethod
-    def from_payload(cls, payload: dict) -> SpecUpdate:
-        """JSON request body → :class:`SpecUpdate`; structurally invalid → ``ValueError``.
-
-        Unknown fields are rejected (typo protection), so a
-        ``max_paralell`` field is not silently ignored."""
-        loops = payload.get("loops")
-        if loops is not None and not isinstance(loops, dict):
-            raise ValueError(_t("specs.loops_must_be_an_object"))
-        remove = payload.get("remove_loops") or []
-        if not isinstance(remove, list) or not all(isinstance(n, str) for n in remove):
-            raise ValueError(_t("specs.remove_loops_must_be_a"))
-        fields: dict[str, object] = {}
-        for key in SPEC_EDITABLE_FIELDS:
-            if key not in payload:
-                continue
-            value = payload[key]
-            if key == "description" and not isinstance(value, str):
-                raise ValueError(_t("specs.description_must_be_a_string"))
-            if key == "max_parallel" and (isinstance(value, bool) or not isinstance(value, int)):
-                raise ValueError(_t("specs.max_parallel_must_be_an"))
-            fields[key] = value
-        unknown = sorted(set(payload) - {"loops", "remove_loops", *SPEC_EDITABLE_FIELDS})
-        if unknown:
-            raise ValueError(
-                f"unknown fields: {', '.join(unknown)} (allowed: loops, remove_loops, "
-                f"{', '.join(SPEC_EDITABLE_FIELDS)})"
-            )
-        return cls(loops=loops, remove_loops=list(remove), project_fields=fields)
-
-
-def _roundtrip_yaml() -> YAML:
-    """ruamel YAML instance in round-trip mode (comments, order and
-    quotes of the untouched file parts are preserved).
-
-    ``width=4096`` prevents line-wrap reformatting of long lines;
-    ``indent(mapping=2, sequence=4, offset=2)`` keeps the house indentation
-    (sequences indented under the key) so untouched sections
-    stay byte-identical."""
-    yml = YAML()
-    yml.preserve_quotes = True
-    yml.width = 4096
-    yml.indent(mapping=2, sequence=4, offset=2)
-    return yml
-
-
-def load_spec_raw(path: Path) -> dict:
-    """Load a spec file as a raw (non-expanded) mapping.
-
-    Unlike :func:`load_spec`, here NO vars/templates are
-    expanded, NO relay loops generated and NO validation run —
-    the file is only parsed. This is the correct draft source for the
-    UI graph editor: ``vars`` placeholders stay literal, ``use:``/``with:``/
-    ``insert:`` loops stay un-inlined, and all loop keys (``worktree``,
-    ``retry``, ``tier``, …) are preserved."""
-    text = path.read_text(encoding="utf-8")
-    data = load_yaml(text) if yaml else json.loads(text)
-    if not isinstance(data, dict):
-        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
-    return data
-
-
-def spec_hash(path: Path) -> str:
-    """SHA-256 of the spec file bytes (optimistic lock: base hash for PUT)."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _dump_doc(path: Path, doc: dict) -> str:
-    """Keep the file's save format: YAML round trip (comments/
-    order of the untouched parts) or JSON stays JSON."""
-    if path.suffix == ".json":
-        return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-    buf = io.StringIO()
-    _roundtrip_yaml().dump(doc, buf)
-    return buf.getvalue()
-
-
-# Suffix of the one-generation backup written next to a spec by ``save_spec(..., backup=True)``.
-# It does not match ``SPEC_GLOBS``, so a backup is never loaded as a project.
-SPEC_BACKUP_SUFFIX = ".bak"
-
-
-@dataclass(frozen=True)
-class RenderedUpdate:
-    """A :class:`SpecUpdate` rendered against the spec file as it is: the file, its text and hash before, the
-    complete text after (exactly the bytes that would be written) and that text loaded and validated."""
-
-    path: Path
-    base_text: str
-    base_hash: str
-    text: str
-    spec: dict
-
-
-def _merge_update(doc: dict, update: SpecUpdate) -> None:
-    if update.loops is not None:
-        # Merge per loop (unknown keys of the existing definition
-        # are kept) instead of replacing the whole section.
-        loops = doc.setdefault("loops", {})
-        for lname, ldef in update.loops.items():
-            if isinstance(ldef, dict) and isinstance(loops.get(lname), dict):
-                loops[lname].update(ldef)
-            else:
-                loops[lname] = ldef
-    for lname in update.remove_loops:
-        doc.get("loops", {}).pop(lname, None)
-    for key, value in update.project_fields.items():
-        doc[key] = value
-
-
-def render_update(name: str, update: SpecUpdate, *, base_hash: str | None = None) -> RenderedUpdate:
-    """Apply ``update`` to the project's spec file in memory and validate the result; nothing is written.
-
-    Unknown project → ``KeyError``, broken spec or invalid result → ``ValueError``, ``base_hash`` ≠ the file's
-    hash → :class:`SpecConflict`. The file is read once: the base text, its hash and the merge come from the same
-    bytes."""
-    spec = load_project(name)
-    if not spec:
-        raise KeyError(_t("specs.unknown_project", name=name))
-    if spec.get("_error"):
-        raise ValueError(_t("specs.project_has_a_broken_spec", name=name, v2=spec["_error"]))
-    path = Path(spec["_path"]).resolve()
-    raw = path.read_bytes()
-    current = hashlib.sha256(raw).hexdigest()
-    if base_hash is not None and current != base_hash:
-        raise SpecConflict(_t("specs.spec_was_changed_externally_hash"))
-    base_text = raw.decode("utf-8")
-    doc = json.loads(base_text) if path.suffix == ".json" else _roundtrip_yaml().load(base_text)
-    if not isinstance(doc, dict):
-        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
-    _merge_update(doc, update)
-    merged = _dump_doc(path, doc)
-    saved = validate_spec_text(path, merged)
-    saved["name"] = spec["name"]
-    return RenderedUpdate(path, base_text, current, merged, saved)
-
-
-def validate_spec_text(path: Path, text: str) -> dict:
-    """Load and validate ``text`` as the spec file ``path`` (full :func:`load_spec` path: expand, relay,
-    validation) without touching ``path``: a temp file in the same folder, so relative paths such as
-    ``prompt_file`` resolve identically. Raises like :func:`load_spec`."""
-    tmp = _temp_spec(path, text)
-    try:
-        saved = load_spec(tmp)
-    finally:
-        tmp.unlink(missing_ok=True)
-    saved["_path"] = str(path)
-    return saved
-
-
-def _temp_spec(path: Path, text: str) -> Path:
-    # NamedTemporaryFile (unique name) instead of a fixed <file>.tmp: two parallel writers must not share it.
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as fd:
-        fd.write(text.encode("utf-8"))
-        tmp = Path(fd.name)
-    try:
-        os.chmod(tmp, os.stat(path).st_mode)  # preserve the original file's permissions
-    except OSError:
-        tmp.unlink(missing_ok=True)
-        raise
-    return tmp
-
-
-def write_spec_text(path: Path, text: str, *, backup: bool = False) -> dict:
-    """Write ``text`` to the spec file ``path`` atomically after validating exactly these bytes; on a validation
-    error the file stays untouched. Returns the validated spec with its new ``_hash``. The caller holds
-    :func:`spec_write_lock` if it compared the file's hash first."""
-    tmp = _temp_spec(path, text)
-    try:
-        saved = load_spec(tmp)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-    if backup:
-        shutil.copy2(path, path.with_name(path.name + SPEC_BACKUP_SUFFIX))
-    os.replace(tmp, path)  # atomic: no half-written spec after a crash
-    saved["_path"] = str(path)
-    saved["_hash"] = spec_hash(path)  # new hash → basis for the next optimistic lock
-    return saved
-
-
-def spec_write_lock(path: Path) -> AbstractContextManager[None]:
-    """Exclusive lock for a compare-and-set on the spec file ``path`` across processes (the lock file lives in
-    the state directory, never beside the spec)."""
-    key = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
-    return filelock.locked(config.STATE_DIR / "spec-locks" / key)
-
-
-def save_spec(
-    name: str, update: SpecUpdate, *, base_hash: str | None = None, dry_run: bool = False, backup: bool = False
-) -> dict:
-    """Saves a :class:`SpecUpdate` into the project's spec file.
-
-    Flow: :func:`render_update` (load project, optimistic lock on ``base_hash``, round-trip merge — loops per
-    loop + ``remove_loops`` — and the full :func:`load_spec` validation on exactly the bytes that are written),
-    then an atomic write (:func:`write_spec_text`). On validation errors the file stays untouched. Returns the
-    validated, saved spec (with corrected ``_path``).
-
-    ``dry_run``: run every check but leave the file untouched (proposal validation).
-    ``backup``: copy the previous file to ``<file>.bak`` before replacing it.
-    """
-    rendered = render_update(name, update, base_hash=base_hash)
-    if dry_run:
-        return rendered.spec
-    saved = write_spec_text(rendered.path, rendered.text, backup=backup)
-    saved["name"] = rendered.spec["name"]  # canonical name, not derived from the temp path
-    return saved
-
-
-def load_spec(path: Path, *, check_root: bool = True) -> dict:
-    """Load, expand (vars/templates) and validate a spec.
-
-    ``check_root=False`` skips the host-dependent check whether ``root`` exists
-    (CI validates specs whose project folder does not exist there)."""
-    text = path.read_text(encoding="utf-8")
-    data = load_yaml(text) if yaml else json.loads(text)
-    if not isinstance(data, dict):
-        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
-    data = expand_spec(data, path)
-    if not data.get("name"):
-        data["name"] = spec_sources.default_name(path)
-    if not data.get("root") and path.parent.name in spec_sources.TARGET_SPEC_DIR_NAMES:
-        data["root"] = str(path.parent.parent)  # Spec in the target repo: the repo is the project
-    if data.get("root"):
-        # Resolve `~` and env-var paths once here, so all consumers
-        # (engine, gitops, scheduler, server) see the absolute path.
-        # expandvars FIRST, then expanduser — `~` in the variable VALUE works.
-        # (os.path.expandvars does not know ${VAR:-default}; unset stays literal →
-        # the is_dir gate fails with an understandable message.)
-        root = Path(os.path.expandvars(str(data["root"]))).expanduser()
-        # A relative root (e.g. the `root: .` of `fabrikant init`) is relative to the fabrikant home,
-        # so a scaffolded spec stays portable.
-        data["root"] = str(root if root.is_absolute() else (config.FABRIKANT_HOME / root).resolve())
-    data["_path"] = str(path)
-    expand_relay_loops(data)  # `relay:` → generated relay loops (ADR 0037), validated normally afterwards
-    _validate_spec(data, check_root=check_root)
-    return data
+from ..secrets import redact_text
+from ..steps import ci_run, extra_context
+from ..steps import registry as step_registry
+from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+from ..steps.review import _same_model
+from . import schema, snapshot, sources
 
 
 def _validate_approval_when(st: dict, where: str) -> list[str]:
@@ -534,14 +244,14 @@ def _validate_retry_block(raw: object, where: str) -> list[str]:
     """Validate a ``retry:`` block (ADR 0036) via :meth:`RetryPolicy.parse`.
 
     ``max: 0`` is not an error (disables retry); broken blocks are reported."""
-    from .retry import RetryPolicy
+    from ..retry import RetryPolicy
 
     errs: list[str] = []
     RetryPolicy.parse(raw, where, errs)
     return errs
 
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("fabrikant.specs")
 _logged_retry_warnings: set[str] = set()
 
 
@@ -554,7 +264,7 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
     every scheduler tick and request — each warning is therefore logged only
     once per process. Logged (stderr), not printed: stdout carries the
     protocol of ``fabrikant list --json`` and ``fabrikant mcp``."""
-    from .retry_chains import policy_for, validate_retry_cron
+    from ..retry_chains import policy_for, validate_retry_cron
 
     policy = policy_for(spec, lname)
     errs, warns = validate_retry_cron(spec, lname, ldef, policy)
@@ -578,15 +288,19 @@ _logged_identity_warnings: set[str] = set()
 _checked_push_identities: set[tuple[str, str, str, str]] = set()
 
 
+def _walk_step(step: dict, where: str) -> Iterator[tuple[str, dict]]:
+    """``(location, step)`` for ``step`` and its (nested) ``verify.checks``."""
+    yield where, step
+    yield from _walk_steps(step.get("checks"), f"{where}: verify-Check")
+
+
 def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
     """``(location, step)`` for every step, including (nested) ``verify.checks``."""
     if not isinstance(steps, list):
         return
     for i, st in enumerate(steps):
         if isinstance(st, dict):
-            where = f"{prefix} {i}"
-            yield where, st
-            yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
+            yield from _walk_step(st, f"{prefix} {i}")
 
 
 def _walk_spec_steps(spec: dict) -> Iterator[tuple[str, dict]]:
@@ -687,9 +401,11 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
-    (:func:`fabrikant.spec_sources.script_drift_warnings`); a push identity whose installation does not reach the
-    project repository with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never
-    validation errors.
+    (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
+    project repository with the permissions it needs (:func:`push_identity_warnings`); a ``pr_review``
+    ``escalate_on_fix_failure`` without any ``escalation`` step in the project
+    (:func:`_fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same known model as the last
+    ``agent`` step before it (:func:`_review_model_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -706,10 +422,54 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     if not sandbox.sandbox_enabled():
         found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
     if isinstance(path := spec.get("_path"), str) and path:
-        found += spec_sources.script_drift_warnings(path)
+        found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec)
+    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec) + _review_model_warnings(spec)
+
+
+def _review_model_warnings(spec: dict) -> list[str]:
+    """``review``/``pr_review`` steps whose known model equals the last top-level ``agent`` step's known model.
+
+    Static counterpart of the runtime cold-critic check (reusing :func:`_same_model`); only warns when both
+    models are declared in the spec. An unknown model (e.g. from ``FABRIKANT_AGENT_MODEL`` or a connection)
+    stays silent, because the run-time check still catches it when the model is resolved. Like the run-time
+    tracking in :func:`fabrikant.engine._step_pass`, only top-level ``agent`` steps update the builder model;
+    review steps nested in ``verify.checks`` are still compared with the current builder.
+
+    Limit: an ``agent`` step without any backend runs its legacy ``cmd`` and leaves the run's builder model
+    unchanged, but the backend can come from the environment, so this check treats such a step like any other."""
+    found: list[str] = []
+    for lname, ldef in (spec.get("loops") or {}).items():
+        if not isinstance(ldef, dict):
+            continue
+        steps = ldef.get("steps")
+        builder_model = ""
+        for i, st in enumerate(steps if isinstance(steps, list) else []):
+            if not isinstance(st, dict):
+                continue
+            if st.get("type") == "agent":
+                builder_model = str(st.get("model") or "")
+            for where, sub in _walk_step(st, f"loop {lname} step {i}"):
+                model = str(sub.get("model") or "")
+                if sub.get("type") in ("review", "pr_review") and _same_model(model, builder_model):
+                    found.append(
+                        _t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip())
+                    )
+    return found
+
+
+def _fix_escalation_warnings(spec: dict) -> list[str]:
+    """pr_review steps with ``escalate_on_fix_failure`` when the project has no ``escalation`` step: the marker
+    would have no escalation run to turn it into a ``human_input`` request (warning only, never an error)."""
+    steps = list(_walk_spec_steps(spec))
+    if any(st.get("type") == "escalation" for _, st in steps):
+        return []
+    return [
+        _t("specs.escalate_on_fix_failure_needs_escalation", where=where)
+        for where, st in steps
+        if st.get("type") == "pr_review" and st.get("escalate_on_fix_failure") is True
+    ]
 
 
 def _host_image_warnings(spec: dict) -> list[str]:
@@ -757,6 +517,34 @@ _STEP_PUSH_GATE_KEYS = ("approval_paths", "push_identity")
 _IMAGE_STEP_TYPES = frozenset({"shell", "agent"})
 
 
+def _validate_pr_review_flags(st: dict, where: str) -> list[str]:
+    """Boolean step keys that are only valid on ``pr_review`` steps."""
+    errs = []
+    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
+        errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "escalate_on_fix_failure", "pr_review"):
+        errs.append(_t("specs.escalate_on_fix_failure_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "comment_only", "pr_review"):
+        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
+    return errs
+
+
+def _validate_github_identity(st: dict, where: str) -> list[str]:
+    """``github_identity`` (ADR 0010): a known token env name on a step type that may hold tokens, and
+    ``allow_agent_token`` opt-in when untrusted code runs in the step."""
+    gid = st.get("github_identity")
+    if gid is None:
+        return []
+    if st.get("type") not in IDENTITY_STEP_TYPES:
+        return [_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES))]
+    if gid not in GH_TOKEN_ENV:
+        return [_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid)]
+    exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+    if exposed and not st.get("allow_agent_token"):
+        return [_t("specs.github_identity_requires_opt_in", where=where)]
+    return []
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054), `result_branches` (agent only, #581) and `github_identity` (ADR 0010).
 
@@ -765,29 +553,22 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
     errs = []
     if not _is_flag_of(st, "sandboxed", "shell"):
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
-    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
-        errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
-    if not _is_flag_of(st, "comment_only", "pr_review"):
-        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
+    errs += _validate_pr_review_flags(st, where)
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
     errs += _validate_step_image(st, where)
     if RESULT_BRANCHES_KEY in st and st.get("type") != "agent":
         errs.append(_t("specs.result_branches_only_for_agent", where=where))
+    if RESTART_ON_LOST_SANDBOX_KEY in st:
+        if st.get("type") != "agent":
+            errs.append(_t("specs.restart_on_lost_sandbox_only_for_agent", where=where))
+        elif not isinstance(st[RESTART_ON_LOST_SANDBOX_KEY], bool):
+            errs.append(_t("specs.restart_on_lost_sandbox_must_be_bool", where=where))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     if "helpers" in st:
         errs += _validate_helpers(st, where)
-    gid = st.get("github_identity")
-    if gid is not None:
-        if st.get("type") not in IDENTITY_STEP_TYPES:
-            errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
-        elif gid not in GH_TOKEN_ENV:
-            errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
-        else:
-            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
-            if exposed and not st.get("allow_agent_token"):
-                errs.append(_t("specs.github_identity_requires_opt_in", where=where))
+    errs += _validate_github_identity(st, where)
     return errs
 
 
@@ -805,10 +586,19 @@ def _validate_step_image(st: dict, where: str) -> list[str]:
     return []
 
 
+def _validate_shell_env(st: dict, where: str) -> list[str]:
+    """A shell step's ``env:`` must not choose the GitHub identity or token-file location (#594)."""
+    env = st.get("env")
+    if not isinstance(env, dict):
+        return []
+    return [_t("specs.shell_env_forbidden_key", where=where, key=key) for key in IDENTITY_ENV_VARS if key in env]
+
+
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
+    errs = _validate_shell_env(st, where)
     if not st.get("cmd"):
-        return [_t("specs.shell_without_cmd", where=where)]
-    return step_artifacts.validate_step_artifacts(st, where)
+        errs.append(_t("specs.shell_without_cmd", where=where))
+    return errs + step_artifacts.validate_step_artifacts(st, where)
 
 
 def _validate_step_http(st: dict, where: str, spec: dict) -> list[str]:
@@ -832,27 +622,53 @@ def _validate_step_state(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+def _validate_verify_check(chk: object, where: str, spec: dict) -> list[str]:
+    """Errors of one ``verify`` check: a known type, the common step keys and the nested rules of its type."""
+    t = chk.get("type") if isinstance(chk, dict) else None
+    errs = []
+    if t not in step_registry.known_types():
+        errs.append(_t("specs.needs_type_in_is", cwhere=where, v2=list(step_registry.known_types()), t=t))
+    if not isinstance(chk, dict):
+        return errs
+    # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
+    if extra_context.KEY in chk:
+        errs += extra_context.validate(chk[extra_context.KEY], where, t)
+    errs += _validate_step_common(chk, where)
+    if t == "pr_review":  # nested pr_review needs repo or project github too
+        errs += _validate_step_pr_review(chk, where, spec)
+    elif t == "verify":  # nested verify: validate its checks recursively
+        errs += _validate_step_verify(chk, where, spec)
+    elif t == "shell":  # nested shell check: same identity env restriction (#594)
+        errs += _validate_shell_env(chk, where)
+    elif t == ci_run.STEP_TYPE:  # a check has no approval gate of its own
+        errs.append(_t("steps.ci_run.not_in_verify", where=where))
+    elif t == "git":  # nested git: same rules as a top-level git step (detach)
+        errs += _validate_step_git(chk, where, spec)
+    return errs
+
+
 def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
     checks = st.get("checks")
     if not isinstance(checks, list):
         return [_t("specs.verify_needs_checks_as_a", where=where)]
     errs = []
     for j, chk in enumerate(checks):
-        cwhere = f"{where}: verify-Check {j}"
-        t = chk.get("type") if isinstance(chk, dict) else None
-        if t not in step_registry.known_types():
-            errs.append(_t("specs.needs_type_in_is", cwhere=cwhere, v2=list(step_registry.known_types()), t=t))
-        # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
-        if isinstance(chk, dict) and extra_context.KEY in chk:
-            errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
-        if isinstance(chk, dict):
-            errs += _validate_step_common(chk, cwhere)
-            if t == "pr_review":  # nested pr_review needs repo or project github too
-                errs += _validate_step_pr_review(chk, cwhere, spec)
-            elif t == "verify":  # nested verify: validate its checks recursively
-                errs += _validate_step_verify(chk, cwhere, spec)
-            elif t == "git":  # nested git: same rules as a top-level git step (detach)
-                errs += _validate_step_git(chk, cwhere, spec)
+        errs += _validate_verify_check(chk, f"{where}: verify-Check {j}", spec)
+    return errs
+
+
+def _validate_agent_tool_lists(st: dict, where: str) -> list[str]:
+    """`tools` / `allowed_tools`: a string or list of strings, not empty."""
+    errs = []
+    for key in ("tools", "allowed_tools"):  # claude_code: --tools / --allowedTools (copilot: tools)
+        val = st.get(key)
+        if val is None:
+            continue
+        if not (isinstance(val, str) or (isinstance(val, list) and all(isinstance(v, str) for v in val))):
+            errs.append(_t("specs.agent_tool_list_must_be", where=where, key=key, v2=val))
+        elif not csv_arg(val):
+            # Empty would silently mean "no restriction" (no flag passed) — fail closed instead.
+            errs.append(_t("specs.agent_tool_list_empty", where=where, key=key))
     return errs
 
 
@@ -864,15 +680,7 @@ def _validate_step_agent(st: dict, where: str, spec: dict) -> list[str]:
     errs += billing.validate(st, where)
     if st.get("variant") is not None and not isinstance(st["variant"], str):
         errs.append(_t("specs.agent_variant_must_be_a", where=where, v2=st["variant"]))
-    for key in ("tools", "allowed_tools"):  # claude_code: --tools / --allowedTools (copilot: tools)
-        val = st.get(key)
-        if val is not None and not (
-            isinstance(val, str) or (isinstance(val, list) and all(isinstance(v, str) for v in val))
-        ):
-            errs.append(_t("specs.agent_tool_list_must_be", where=where, key=key, v2=val))
-        elif val is not None and not csv_arg(val):
-            # Empty would silently mean "no restriction" (no flag passed) — fail closed instead.
-            errs.append(_t("specs.agent_tool_list_empty", where=where, key=key))
+    errs += _validate_agent_tool_lists(st, where)
     if st.get("workdir") is not None and not isinstance(st["workdir"], str):
         errs.append(_t("specs.agent_workdir_must_be_a", where=where))
     if st.get("timeout") is not None:
@@ -894,7 +702,7 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
 
 
 # Step types whose `repo` defaults to the project-level `github:`.
-REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"})
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation", "ci_run"})
 
 
 def with_default_repo(spec: dict, step: dict) -> dict:
@@ -911,6 +719,10 @@ def with_default_repo(spec: dict, step: dict) -> dict:
 
 def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
+
+
+def _validate_step_ci_run(st: dict, where: str, spec: dict) -> list[str]:
+    return ci_run.validate_step(st, spec, where) + _validate_int_field(st, "timeout", where, 1)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
@@ -962,6 +774,7 @@ _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "pr_review": _validate_step_pr_review,
     "pr_merge": _validate_step_pr_merge,
     alerts.STEP_TYPE: _validate_step_alert_route,
+    ci_run.STEP_TYPE: _validate_step_ci_run,
 }
 
 
@@ -990,21 +803,46 @@ def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
     code host whose capability a `decide` rule needs, when `hosting:` does not name it."""
     if spec.get(pushpolicy.PROTECTED_PATHS_KEY) is None and spec.get(pushpolicy.PUSH_IDENTITY_KEY) is None:
         return []
-    root = spec.get("root")
-    remote = origin_url(Path(root)) if check_root and isinstance(root, str) and Path(root).is_dir() else ""
-    return pushpolicy.validate(spec, remote=remote or None)
+    return pushpolicy.validate(spec, remote=project_remote(spec) if check_root else None)
 
 
-def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
+def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:
+    """Validate the common fields and the type-specific validator of one loop step."""
     errs = []
-    # Structural schema (issue #131): types/enums/required fields from
-    # src/fabrikant/fabrikant-spec.schema.json; semantic checks follow below.
-    errs += specschema.validate_spec(spec)
-    # Lock key "project::loop" (ADR 0020) stays unique only if the separator is absent from names.
+    where = f"loop {lname} step {i}"
+    errs += _validate_approval_when(st, where)
+    if extra_context.KEY in st:
+        errs += extra_context.validate(st[extra_context.KEY], where, st.get("type"))
+    if "approval_reason" in st and not isinstance(st["approval_reason"], str):
+        errs.append(_t("specs.approval_reason_must_be_a", where=where))
+    if "failure_kind" in st:
+        errs += _validate_failure_kind(st, where)
+    if "done_marker" in st:
+        errs += _validate_done_marker(st, where)
+    if "fix_round" in st:
+        errs += _validate_fix_round(st, where)
+    stype = st.get("type")
+    errs += _validate_step_type(stype, where)
+    errs += _validate_step_common(st, where)
+    validator = _STEP_VALIDATORS.get(stype) if isinstance(stype, str) else None
+    if validator is not None:
+        errs += validator(st, where, spec)
+    errs += _validate_plugin_step(st, where)
+    return errs
 
+
+def _validate_spec_lock_keys(spec: dict) -> list[str]:
+    """Project and loop names must not contain the lock-key separator (ADR 0020)."""
+    errs = []
     for what, value in [("name", spec.get("name"))] + [("loop", ln) for ln in (spec.get("loops") or {})]:
         if isinstance(value, str) and LOCK_KEY_SEP in value:
             errs.append(_t("specs.must_not_contain_lock_key", what=what, value=value, v3=LOCK_KEY_SEP))
+    return errs
+
+
+def _validate_spec_paths(spec: dict, *, check_root: bool) -> list[str]:
+    """Check ``root`` exists (unless skipped) and ``env_file`` is a non-empty absolute path."""
+    errs = []
     if not spec.get("root") or (check_root and not Path(spec["root"]).is_dir()):
         errs.append(_t("specs.root_missing_or_does_not", v1=spec.get("root")))
     gef = spec.get(SPEC_ENV_FILE_KEY)
@@ -1013,17 +851,21 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         errs.append(_t("specs.must_be_a_path_string", v1=SPEC_ENV_FILE_KEY, gef=gef))
     elif isinstance(gef, str) and not Path(os.path.expandvars(gef)).expanduser().is_absolute():
         errs.append(_t("specs.must_be_an_absolute_path", v1=SPEC_ENV_FILE_KEY, gef=gef))
+    return errs
+
+
+def _validate_spec_hosting(spec: dict) -> list[str]:
+    """A string ``hosting`` must name a registered provider (the schema checks non-strings)."""
     hosting_name = spec.get(HOSTING_KEY)
     # The schema type-checks non-strings; only here: a string must be a registered provider.
     if isinstance(hosting_name, str) and hosting_name.strip().lower() not in registered_providers():
-        errs.append(
-            _t("specs.must_be_registered_provider", v1=HOSTING_KEY, v2=registered_providers(), name=hosting_name)
-        )
-    if extra_context.KEY in spec:
-        errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
-    errs += _validate_push_policy(spec, check_root=check_root)
-    errs += branchprotection.validate(spec)
-    errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
+        return [_t("specs.must_be_registered_provider", v1=HOSTING_KEY, v2=registered_providers(), name=hosting_name)]
+    return []
+
+
+def _validate_spec_scalars(spec: dict) -> list[str]:
+    """``max_parallel`` and the configured sandbox images (with the sandbox on)."""
+    errs = []
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
@@ -1032,63 +874,95 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     # (identity_warnings).
     if sandbox.sandbox_enabled():
         errs += [use.unconfigured(error=True) for use in _unconfigured_sandbox_images(spec)]
+    return errs
+
+
+def _validate_spec_policies(spec: dict, *, check_root: bool) -> list[str]:
+    """Project-level policies: extra_context, push policy, identity, branches and loop access."""
+    errs = []
+    if extra_context.KEY in spec:
+        errs += extra_context.validate(spec[extra_context.KEY], "project", allow_false=False)
+    errs += _validate_push_policy(spec, check_root=check_root)
+    errs += ci_run.validate_identity(spec)
+    errs += branchprotection.validate(spec)
+    errs += access_profiles.validate_loop_access(spec)  # loop access: granted/forbidden, built-ins (ADR 0060 §4a)
+    return errs
+
+
+def _validate_spec_metadata(spec: dict, *, check_root: bool) -> list[str]:
+    """Validate the spec-level fields outside the loops (names, paths, provider, policies, retry)."""
+    errs = _validate_spec_lock_keys(spec)
+    errs += _validate_spec_paths(spec, check_root=check_root)
+    errs += _validate_spec_hosting(spec)
+    errs += _validate_spec_policies(spec, check_root=check_root)
+    errs += _validate_spec_scalars(spec)
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
+    return errs
+
+
+def _validate_loop_triggers(lname: str, ldef: dict, spec: dict) -> list[str]:
+    """Webhook, trigger mapping and per-trigger rules of one loop."""
+    errs = []
+    triggers = ldef.get("triggers") or []
+    for ti, trig in enumerate(triggers):
+        if isinstance(trig, dict) and trig.get("type") == "on_webhook":
+            errs += webhook.validate_trigger(trig, f"loop {lname} trigger {ti}")
+    for i, trig in enumerate(triggers):
+        if not isinstance(trig, dict):
+            errs.append(_t("specs.loop_trigger_mapping_expected", lname=lname, i=i))
+            continue
+        errs.extend(_validate_trigger(lname, i, trig, spec))
+    return errs
+
+
+def _validate_loop(lname: str, ldef: dict, spec: dict) -> list[str]:
+    """Validate one loop definition (steps presence, triggers, loop options and steps)."""
+    steps = ldef.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return [_t("specs.loop_steps_missing", lname=lname)]
+    errs = _validate_loop_triggers(lname, ldef, spec)
+    errs += _validate_worktree(lname, ldef, steps)
+    errs += _validate_lane(lname, ldef, steps)
+    errs += pushtarget.validate_loop(lname, ldef)  # a run pushes to one branch (ADR proposal 0078)
+    if "retry" in ldef:
+        errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
+    errs += datadog.validate_loop(ldef.get("triggers") or [], f"loop {lname}")
+    group = ldef.get("exclusive_group")
+    # The schema checks the type (string); only the empty check here, so errors are not reported twice.
+    if isinstance(group, str) and not group.strip():
+        errs.append(_t("specs.loop_exclusive_group_must_be", lname=lname, group=group))
+    errs += _validate_retry_cron(spec, lname, ldef)
+    for i, st in enumerate(steps):
+        if isinstance(st, dict):
+            errs += _validate_loop_step(spec, lname, i, st)
+    return errs
+
+
+def _validate_loops(spec: dict) -> list[str]:
+    """At least one loop, each a mapping with steps (and its loop-level rules)."""
     loops = spec.get("loops")
     if not isinstance(loops, dict) or not loops:
-        errs.append(_t("specs.loops_at_least_one_loop"))
-    else:
-        for lname, ldef in loops.items():
-            if not isinstance(ldef, dict):
-                errs.append(_t("specs.loop_mapping_expected", lname=lname))
-                continue
-            steps = ldef.get("steps")
-            if not isinstance(steps, list) or not steps:
-                errs.append(_t("specs.loop_steps_missing", lname=lname))
-                continue
-            for ti, trig in enumerate(ldef.get("triggers") or []):
-                if isinstance(trig, dict) and trig.get("type") == "on_webhook":
-                    errs += webhook.validate_trigger(trig, f"loop {lname} trigger {ti}")
-            for i, trig in enumerate(ldef.get("triggers") or []):
-                if not isinstance(trig, dict):
-                    errs.append(_t("specs.loop_trigger_mapping_expected", lname=lname, i=i))
-                    continue
-                errs.extend(_validate_trigger(lname, i, trig, spec))
-            errs += _validate_worktree(lname, ldef, steps)
-            errs += _validate_lane(lname, ldef, steps)
-            errs += pushtarget.validate_loop(lname, ldef)  # a run pushes to one branch (ADR proposal 0078)
-            if "retry" in ldef:
-                errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
-            group = ldef.get("exclusive_group")
-            # The schema checks the type (string); only the empty check here, so errors are not reported twice.
-            if isinstance(group, str) and not group.strip():
-                errs.append(_t("specs.loop_exclusive_group_must_be", lname=lname, group=group))
-            errs += _validate_retry_cron(spec, lname, ldef)
-            for i, st in enumerate(steps):
-                if isinstance(st, dict):
-                    where = f"loop {lname} step {i}"
-                    errs += _validate_approval_when(st, where)
-                    if extra_context.KEY in st:
-                        errs += extra_context.validate(st[extra_context.KEY], where, st.get("type"))
-                    if "approval_reason" in st and not isinstance(st["approval_reason"], str):
-                        errs.append(_t("specs.approval_reason_must_be_a", where=where))
-                    if "failure_kind" in st:
-                        errs += _validate_failure_kind(st, where)
-                    if "done_marker" in st:
-                        errs += _validate_done_marker(st, where)
-                    if "fix_round" in st:
-                        errs += _validate_fix_round(st, where)
-                    stype = st.get("type")
-                    errs += _validate_step_type(stype, where)
-                    errs += _validate_step_common(st, where)
-                    validator = _STEP_VALIDATORS.get(stype) if isinstance(stype, str) else None
-                    if validator is not None:
-                        errs += validator(st, where, spec)
-                    errs += _validate_plugin_step(st, where)
+        return [_t("specs.loops_at_least_one_loop")]
+    errs = []
+    for lname, ldef in loops.items():
+        if not isinstance(ldef, dict):
+            errs.append(_t("specs.loop_mapping_expected", lname=lname))
+            continue
+        errs += _validate_loop(lname, ldef, spec)
+    return errs
+
+
+def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
+    # Structural schema (issue #131): types/enums/required fields from
+    # src/fabrikant/fabrikant-spec.schema.json; semantic checks follow below.
+    errs = schema.validate_spec(spec)
+    errs += _validate_spec_metadata(spec, check_root=check_root)
+    errs += _validate_loops(spec)
     # Spec snapshot (ADR 0075 stage 2): a referenced file that cannot be part of the run's snapshot
     # (missing prompt, outside the spec directory, symlink, oversized…) refuses the spec at load time
     # instead of failing as "No such file" in a pod that never had the server's spec directory.
-    errs += spec_snapshot.load_snapshot_errors(spec)
+    errs += snapshot.load_snapshot_errors(spec)
     if errs:
         raise ValueError(_t("specs.spec_invalid") + "\n  ".join(errs))
 
@@ -1127,6 +1001,69 @@ def _validate_positive_int(trig: dict, key: str, where: str) -> list[str]:
     return []
 
 
+def _validate_alert_trigger(lname: str, i: int, trig: dict) -> list[str]:
+    """`on_alert`: polled Datadog triggers and push-source triggers have separate validators."""
+    validate = datadog.validate_trigger if datadog.is_datadog(trig) else alerts.validate_trigger
+    return validate(trig, f"loop {lname} trigger {i}")
+
+
+def _validate_trigger_skip_blocked(trig: dict, ttype: object, lname: str, i: int) -> list[str]:
+    """``skip_blocked`` only with issue reconciliation (event mode would otherwise lose blocked issues)."""
+    if trig.get("skip_blocked") and not (ttype == "on_issue" and trig.get("reconcile")):
+        # Event mode fires each issue only once — a blocked issue would be
+        # lost instead of starting after the blocker is closed (ADR 0031).
+        return [_t("specs.loop_trigger_skip_blocked_only", lname=lname, i=i)]
+    return []
+
+
+def _validate_trigger_exclude_labels(trig: dict, ttype: object, lname: str, i: int) -> list[str]:
+    """``exclude_labels``: only non-empty string lists on issue/PR triggers."""
+    exclude = trig.get("exclude_labels")
+    if exclude is not None and (
+        ttype not in ("on_issue", "on_pr")
+        or not isinstance(exclude, list)
+        or not all(isinstance(x, str) and x for x in exclude)
+    ):
+        return [_t("specs.loop_trigger_exclude_labels", lname=lname, i=i, exclude=exclude)]
+    return []
+
+
+def _validate_trigger_start_forks(trig: dict, ttype: object, lname: str, i: int) -> list[str]:
+    """``on_start`` (cron only) and ``forks`` (on_pr only), both booleans."""
+    errs = []
+    on_start = trig.get("on_start")
+    if on_start is not None and (ttype != "cron" or not isinstance(on_start, bool)):
+        errs.append(_t("specs.loop_trigger_on_start_only", lname=lname, i=i, on_start=on_start))
+    forks = trig.get("forks")
+    if forks is not None and (ttype != "on_pr" or not isinstance(forks, bool)):
+        errs.append(_t("specs.loop_trigger_forks_only", lname=lname, i=i, forks=forks))
+    return errs
+
+
+def _validate_trigger_common(trig: dict, ttype: object, lname: str, i: int) -> list[str]:
+    """Trigger flags: skip_blocked, exclude_labels, on_start and forks."""
+    errs = _validate_trigger_skip_blocked(trig, ttype, lname, i)
+    errs += _validate_trigger_exclude_labels(trig, ttype, lname, i)
+    errs += _validate_trigger_start_forks(trig, ttype, lname, i)
+    return errs
+
+
+def _validate_trigger_on_pr(trig: dict, lname: str, i: int) -> list[str]:
+    """``on_pr`` filters: ``states`` and ``reconcile``."""
+    errs = []
+    states = trig.get("states")
+    if states is not None and (
+        not isinstance(states, list) or not states or any(s not in config.PR_STATES for s in states)
+    ):
+        errs.append(_t("specs.loop_trigger_on_pr_states", lname=lname, i=i, v3=list(config.PR_STATES), states=states))
+    rec = trig.get("reconcile")
+    if rec is not None and not isinstance(rec, bool) and rec not in config.RECONCILE_MODES:
+        errs.append(
+            _t("specs.loop_trigger_on_pr_reconcile", lname=lname, i=i, v3=list(config.RECONCILE_MODES), rec=rec)
+        )
+    return errs
+
+
 def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     """Validates a trigger def; returns a list of error messages.
 
@@ -1137,132 +1074,18 @@ def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     ttype = trig.get("type")
     if ttype not in config.TRIGGER_TYPES:
         return errs  # unknown type: reported by the schema (enum), no duplicate here
-
+    where = f"loop {lname} trigger {i}"
     if ttype == "on_slack":
-        errs += slack.validate_trigger(trig, f"loop {lname} trigger {i}")
+        errs += slack.validate_trigger(trig, where)
         for key in ("max_pages", "max_alert_chars"):
-            errs += _validate_positive_int(trig, key, f"loop {lname} trigger {i}")
+            errs += _validate_positive_int(trig, key, where)
     if ttype in config.POLL_TRIGGER_TYPES:
-        errs += _validate_poll(trig.get("poll"), f"loop {lname} trigger {i}")
+        errs += _validate_poll(trig.get("poll"), where)
     if ttype in ("on_issue", "on_pr") and not (trig.get("repo") or spec.get("github")):
         errs.append(_t("specs.loop_trigger_without_repo_trigger", lname=lname, i=i, ttype=ttype))
     if ttype == alerts.TRIGGER_TYPE:
-        errs += alerts.validate_trigger(trig, f"loop {lname} trigger {i}")
-    if trig.get("skip_blocked") and not (ttype == "on_issue" and trig.get("reconcile")):
-        # Event mode fires each issue only once — a blocked issue would be
-        # lost instead of starting after the blocker is closed (ADR 0031).
-        errs.append(_t("specs.loop_trigger_skip_blocked_only", lname=lname, i=i))
-    exclude = trig.get("exclude_labels")
-    if exclude is not None and (
-        ttype not in ("on_issue", "on_pr")
-        or not isinstance(exclude, list)
-        or not all(isinstance(x, str) and x for x in exclude)
-    ):
-        errs.append(_t("specs.loop_trigger_exclude_labels", lname=lname, i=i, exclude=exclude))
-    on_start = trig.get("on_start")
-    if on_start is not None and (ttype != "cron" or not isinstance(on_start, bool)):
-        errs.append(_t("specs.loop_trigger_on_start_only", lname=lname, i=i, on_start=on_start))
-    forks = trig.get("forks")
-    if forks is not None and (ttype != "on_pr" or not isinstance(forks, bool)):
-        errs.append(_t("specs.loop_trigger_forks_only", lname=lname, i=i, forks=forks))
+        errs += _validate_alert_trigger(lname, i, trig)
+    errs += _validate_trigger_common(trig, ttype, lname, i)
     if ttype == "on_pr":
-        states = trig.get("states")
-        if states is not None and (
-            not isinstance(states, list) or not states or any(s not in config.PR_STATES for s in states)
-        ):
-            errs.append(
-                _t("specs.loop_trigger_on_pr_states", lname=lname, i=i, v3=list(config.PR_STATES), states=states)
-            )
-        rec = trig.get("reconcile")
-        if rec is not None and not isinstance(rec, bool) and rec not in config.RECONCILE_MODES:
-            errs.append(
-                _t("specs.loop_trigger_on_pr_reconcile", lname=lname, i=i, v3=list(config.RECONCILE_MODES), rec=rec)
-            )
+        errs += _validate_trigger_on_pr(trig, lname, i)
     return errs
-
-
-def collect_projects(files: list[Path] | None = None, *, check_root: bool = True) -> tuple[dict[str, dict], list[str]]:
-    """Specs of all sources (spec_sources.spec_files) + name conflicts.
-
-    On equal names the source with the higher priority wins; every shadowed
-    spec produces a conflict message (``fabrikant validate`` then fails).
-    ``files`` replaces the sources (e.g. CI: only the specs in the repo); ``check_root`` like
-    :func:`load_spec`.
-    """
-    projects: dict[str, dict] = {}
-    conflicts: list[str] = []
-    for f in spec_sources.spec_files() if files is None else files:
-        try:
-            spec = load_spec(f, check_root=check_root)
-        except Exception as e:
-            spec = {"name": spec_sources.default_name(f), "_error": str(e)}
-        name = spec["name"]
-        if name in projects:
-            conflicts.append(
-                _t("specs.project_defined_more_than_once", name=name, v2=projects[name].get("_path") or "?", f=f)
-            )
-            continue
-        spec.setdefault("_path", str(f))
-        projects[name] = spec
-    return projects, conflicts
-
-
-def _declared_name(path: Path) -> str:
-    """Project name of a spec file without expanding/validating it (``name:`` or the file-derived default)."""
-    try:
-        name = load_spec_raw(path).get("name")
-    except Exception:
-        name = None
-    return str(name) if name else spec_sources.default_name(path)
-
-
-def load_project(name: str) -> dict | None:
-    """Load a single project (like ``load_projects().get(name)``) without loading every other spec.
-
-    The first source file declaring ``name`` wins (same priority as :func:`collect_projects`); a broken
-    spec is returned marked with ``_error``; unknown → ``None``."""
-    for f in spec_sources.spec_files():
-        if _declared_name(f) != name:
-            continue
-        try:
-            spec = load_spec(f)
-        except Exception as e:
-            spec = {"name": name, "_error": str(e)}
-        spec.setdefault("_path", str(f))
-        _log_identity_warnings({name: spec})
-        return branches.apply_overrides({name: spec})[name]
-    return None
-
-
-def spec_var_keys(project: str) -> set[str]:
-    """Top-level ``vars:`` keys of a project's spec — the names fixed when the spec loads, so a run
-    can never override them (:func:`run_var_conflict`).
-
-    Empty set for an unknown or broken project, or a spec without ``vars``."""
-    spec = load_project(project)
-    if not spec:
-        return set()
-    spec_vars = spec.get("vars")
-    return set(spec_vars) if isinstance(spec_vars, dict) else set()
-
-
-def run_var_conflict(project: str, run_vars: Mapping[str, str]) -> str | None:
-    """Name of the first run variable that is also a spec ``vars:`` key, else ``None``.
-
-    ``expand_spec`` substitutes spec vars into every loop when the spec loads, so a run var with
-    the same name would be silently ignored — callers refuse the run instead (no ``--force``)."""
-    if not run_vars:
-        return None
-    spec_vars = spec_var_keys(project)
-    return next((k for k in run_vars if k in spec_vars), None)
-
-
-def load_projects() -> dict[str, dict]:
-    """Loads all specs; broken specs are marked with _error.
-
-    Branch overrides (in the store, ADR 0004) are laid over them
-    at the end, so server/engine/CLI see the branch chosen at runtime.
-    """
-    projects = collect_projects()[0]
-    _log_identity_warnings(projects)
-    return branches.apply_overrides(projects)

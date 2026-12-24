@@ -231,12 +231,29 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project": selectProject(d.name); break;
+    case "add-project":
+      void addProject();
+      break;
     case "nav": break; // a link (badge → approvals inbox): the browser follows it
     case "toggle-shelved": toggleShelved(d.name); break;
     case "shelved-retry":
     case "shelved-dismiss":
       void shelvedAction(d.name, d.loop, d.key, d.act === "shelved-retry" ? "retry" : "dismiss");
       break;
+  }
+}
+
+// Register a target repository from its path; offers to start it paused so a second
+// instance does not fire reconcile triggers for every open issue/PR (ADR 0019).
+async function addProject() {
+  const path = prompt(t("projects.addPath"));
+  if (!path || !path.trim()) return;
+  const paused = confirm(t("projects.addPaused"));
+  try {
+    await postJson("/api/projects", { path: path.trim(), paused });
+    await refresh({ force: true });
+  } catch (e) {
+    alert(t("projects.addFailed", { error: e.detail || e.message }));
   }
 }
 
@@ -311,7 +328,7 @@ function badge(text, cls) {
 const FAILED_RUN_STATUSES = ["error", "fail"];
 const FAILED_STEP_STATUSES = ["error", "fail", "timeout"];
 // Failure-class hints from the i18n catalog (keys `kind.<class>`).
-const FAILURE_KINDS = ["interrupted", "transient", "environment", "outcome", "unknown"];
+const FAILURE_KINDS = ["interrupted", "transient", "environment", "auth", "outcome", "unknown"];
 const kindHint = (kind) => tOr(`kind.${kind}`, kind);
 const kindLabel = (kind) => tOr(`kind.label.${kind}`, kind);
 const stateLabel = (st) => tOr(`state.label.${st}`, st);
@@ -377,7 +394,8 @@ async function refresh(opts = {}) {
 
 function renderProjects() {
   const el = $("#projects");
-  el.innerHTML = state.projects.map((p) => {
+  const add = `<div class="padd"><button class="ghost" data-act="add-project">${esc(t("projects.add"))}</button></div>`;
+  el.innerHTML = add + state.projects.map((p) => {
     if (p.error) {
       return `<div class="project"><div class="pname">✖ ${esc(p.name)}</div>
         <div class="pdesc">${esc(p.error)}</div></div>`;

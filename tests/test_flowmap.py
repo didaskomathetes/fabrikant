@@ -1481,3 +1481,15 @@ def test_a_gate_with_fix_round_shows_its_round_budget():
     fmap = flowmap.build_flow_map(_spec(dev=_issue_loop(["a"], steps=[{"type": "shell", "cmd": "x"}, gate])))
     node = next(n for n in fmap.to_dict()["nodes"] if n["id"] == "loop:dev")
     assert [s["fix_rounds"] for s in node["steps"]] == [0, 2]
+
+
+def test_pr_review_shows_its_configured_round_bound():
+    """The drill-down shows pr_review's configured `max_rounds` (default 2; 0 = review-only)."""
+    steps = [
+        {"type": "pr_review", "name": "review1", "repo": "o/r", "model": "m", "max_rounds": 3},
+        {"type": "pr_review", "name": "review2", "repo": "o/r", "model": "m"},
+        {"type": "pr_review", "name": "review3", "repo": "o/r", "model": "m", "max_rounds": 0},
+    ]
+    fmap = flowmap.build_flow_map(_spec(dev=_issue_loop(["a"], steps=steps)))
+    node = next(n for n in fmap.to_dict()["nodes"] if n["id"] == "loop:dev")
+    assert [s["fix_rounds"] for s in node["steps"]] == [3, 2, 0]

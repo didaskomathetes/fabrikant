@@ -26,6 +26,22 @@ def test_now_id_has_uuid_suffix():
     assert len(nid.split("-")[-1]) == 32
 
 
+def test_new_run_id_format_and_uniqueness():
+    """The helper pins the run-id format: timestamp, unique suffix, then loop name."""
+    first = fabrikant.new_run_id("my-loop")
+    second = config.new_run_id("my-loop")
+    stamp, suffix, loop = first.split("-", 2)
+    assert loop == "my-loop"
+    assert len(suffix) == 32
+    assert config.utcnow().strftime("%Y%m%d") == stamp[:8]
+    assert first != second
+
+
+def test_new_run_id_uses_now_id_base(monkeypatch):
+    monkeypatch.setattr(config, "now_id", lambda: "BASE")
+    assert config.new_run_id("l") == "BASE-l"
+
+
 # ---------------------------------------------------------------- list_runs
 def _seed_runs(runs_dir):
     put_run("A", {"id": "old", "status": "pass", "started": "2020-01-01T00:00:00Z"})

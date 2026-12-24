@@ -5,6 +5,11 @@
 The chat interface (UI, `fabrikant chat "..."`, `POST /api/chat`) builds, changes and debugs loops — via commands
 or via the LLM copilot.
 
+In the web UI, the chat panel opens at the bottom of the page. Drag its top edge to resize it: the height is
+clamped to at least 180 px and at most 80% of the viewport, the scrollable columns keep enough bottom padding
+to stay clear of the panel, and the chosen height is stored in the browser's `localStorage` (key
+`fabrikant.chatHeight`) and restored on reload.
+
 **Commands:** `help`, `list`, `show <project>`, `run <project> <loop> [note]` (German alias `lauf`; start a run),
 `runs [project]`, `log <run_id>`, `approve <run_id>`, `reject <run_id>`, `pause|resume|disable <project> [loop]`,
 `alert test [project]`

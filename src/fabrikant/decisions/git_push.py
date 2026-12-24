@@ -63,6 +63,8 @@ _RENAME_HEADERS = ("rename from ", "rename to ", "copy from ", "copy to ")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 COAUTHOR_TRAILER = "Co-authored-by"
 DECISION_TRAILER = "Fabrikant-Decision"  # idempotency key of the effect commit: the request id
+#: Server-set context key holding the commit the effect pushed (the resume reconciles the restored workspace to it).
+PUSHED_SHA_CONTEXT = "pushed_sha"
 
 
 # ── the patch as files ───────────────────────────────────────────────────────
@@ -436,6 +438,7 @@ class GitPush(Kind):
     blocks = True  # default: a run that pushes waits; the pr_review fixer makes non-blocking requests
     effect = EffectClass.EXTERNAL  # reconciled by find_applied (the Fabrikant-Decision trailer)
     reconcile_stale = True  # a moved branch makes a pending request stale before anyone opens it (#378)
+    server_context = frozenset({PUSHED_SHA_CONTEXT})  # the pushed commit, server-set by the effect
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         branch = _require_str(subject, "branch")
@@ -601,6 +604,7 @@ class GitPush(Kind):
             credential=credential,
         )
         self._align_local(proj, str(s["branch"]), sha, tree)
+        self._remember_pushed_sha(req, sha)
         return t("git_push.pushed", sha=sha, branch=s["branch"], identity=proj.policy.identity)
 
     def find_applied(self, req: DecisionRequest) -> str | None:
@@ -626,8 +630,16 @@ class GitPush(Kind):
             if parents == [base, *merged_of(s)] and req.id in {v.strip() for v in trailers.split(",")}:
                 tree = git(proj.top, "rev-parse", f"{sha}^{{tree}}").strip()
                 self._align_local(proj, branch, sha, tree)
+                self._remember_pushed_sha(req, sha)
                 return t("git_push.pushed_found", sha=sha, branch=branch)
         return None
+
+    @staticmethod
+    def _remember_pushed_sha(req: DecisionRequest, sha: str) -> None:
+        """Record the pushed commit in the request's server-set context (ADR 0078: the resume reconciles to it)."""
+        from . import store as decision_store
+
+        decision_store.decision_store().add_context(req.id, {PUSHED_SHA_CONTEXT: sha})
 
     @staticmethod
     def _commit(proj: Project, subject: Mapping[str, Any], tree: str, request_id: str) -> str:

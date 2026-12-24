@@ -456,6 +456,12 @@ def test_session_error_reason_type_only():
     assert CopilotBackend._session_error_reason(out) == "session.error: quota"
 
 
+def test_session_error_reason_message_only():
+    """A payload with only the message → just the message after the prefix."""
+    out = '{"type":"session.error","data":{"message":"rate limited"}}\n'
+    assert CopilotBackend._session_error_reason(out) == "session.error: rate limited"
+
+
 def test_session_error_reason_empty_without_event():
     """No `session.error` event → empty (the caller falls back to stderr/stdout)."""
     out = '{"type":"session.start","data":{"sessionId":"x"}}\n{"type":"result","exitCode":1}\n'
@@ -689,6 +695,30 @@ def test_parse_traces_tool_calls_paired_by_call_id():
     assert r["tools"] == ["bash", "apply_patch", "view"]
 
 
+def test_parse_keeps_auth_output_evidence_on_tool_call():
+    events = [
+        {
+            "type": "tool.execution_start",
+            "data": {"toolCallId": "call_1", "toolName": "bash", "arguments": {"command": "gh pr comment 1"}},
+        },
+        {
+            "type": "tool.execution_complete",
+            "data": {
+                "toolCallId": "call_1",
+                "success": False,
+                "result": {"content": "remote: token expired"},
+            },
+        },
+        {"type": "assistant.message", "data": {"content": "done", "toolRequests": []}},
+        {"type": "result", "exitCode": 0},
+    ]
+    r = CopilotBackend()._parse(_jsonl(events), "", 0)
+    assert r["status"] == "done"
+    assert r["tool_calls"][0]["status"] == "failed"
+    assert r["tool_calls"][0]["output_chars"] == len("remote: token expired")
+    assert r["tool_calls"][0]["output_tail"] == "remote: token expired"
+
+
 def test_parse_failed_session_keeps_tool_calls():
     r = CopilotBackend()._parse(_jsonl(_TOOL_EVENTS[:3]), "boom", 1)
     assert r["status"] == "failed" and [c["tool"] for c in r["tool_calls"]] == ["bash"]
@@ -739,3 +769,116 @@ def test_parse_partial_exposes_tools_and_deltas_while_running():
     assert partial["tokens"] == {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     # The terminal parse still rejects the truncated stream (no result event).
     assert CopilotBackend._extract_result(out) == ("", False)
+
+
+# ---------------------------------------------------------------- recorded-style 1.0.108 session.error events
+# Schema-shaped fixtures from `schemas/session-events.schema.json` of Copilot CLI 1.0.108
+# (no verbatim session.error from the original run was captured).
+def _session_error_event(error_type=None, error_code=None, status_code=None, message="", **extra):
+    data = {"message": message, **extra}
+    if error_type is not None:
+        data["errorType"] = error_type
+    if error_code is not None:
+        data["errorCode"] = error_code
+    if status_code is not None:
+        data["statusCode"] = status_code
+    return json.dumps({"type": "session.error", "data": data})
+
+
+def _event_stream(*events, exit_code=1):
+    return (
+        "\n".join(
+            [
+                json.dumps({"type": "session.start", "data": {"sessionId": "s1"}}),
+                *events,
+                json.dumps({"type": "result", "exitCode": exit_code, "usage": {}}),
+            ]
+        )
+        + "\n"
+    )
+
+
+def test_session_error_reason_from_schema_fields():
+    out = _event_stream(_session_error_event("quota", message="You have exceeded your monthly quota", status_code=402))
+    assert CopilotBackend._session_error_reason(out) == ("session.error: quota — You have exceeded your monthly quota")
+
+
+@pytest.mark.parametrize(
+    ("error_type", "error_code", "kind"),
+    [
+        ("quota", None, "environment"),
+        ("authentication", None, "auth"),
+        ("authorization", None, "environment"),
+        ("policy", None, "environment"),
+        ("context_limit", None, "outcome"),
+        ("rate_limit", None, "transient"),
+        ("rate_limit", "user_weekly_rate_limited", "environment"),
+    ],
+)
+def test_parse_classifies_structured_session_error(error_type, error_code, kind):
+    out = _event_stream(_session_error_event(error_type, error_code, message="You have exceeded your monthly quota"))
+    r = CopilotBackend()._parse(out, "copilot exited with code 1", 1)
+    assert r["status"] == "failed"
+    assert r["failure_kind"] == kind
+    assert "You have exceeded your monthly quota" in r["text"]
+    if kind == "transient":
+        assert "retry_after" not in r  # structured fields carry no reset time
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (429, "transient"),
+        (500, "transient"),
+        (503, "transient"),
+        (401, "auth"),
+        (403, "environment"),
+        (402, "environment"),
+    ],
+)
+def test_parse_classifies_session_error_by_status_code(status, kind):
+    out = _event_stream(_session_error_event("query", status_code=status, message="error"))
+    r = CopilotBackend()._parse(out, "", 1)
+    assert r["status"] == "failed" and r["failure_kind"] == kind
+
+
+def test_parse_status_code_falls_through_to_text():
+    out = _event_stream(_session_error_event("query", status_code=404, message="You have exceeded your monthly quota"))
+    r = CopilotBackend()._parse(out, "", 1)
+    assert r["failure_kind"] == "environment"
+
+
+@pytest.mark.parametrize("status", ["429", True, {"code": 402}])
+def test_parse_malformed_status_code_does_not_crash(status):
+    out = _event_stream(_session_error_event("query", status_code=status, message="429 Too Many Requests"))
+    r = CopilotBackend()._parse(out, "", 1)
+    assert r["status"] == "failed" and r["failure_kind"] == "transient"
+
+
+def test_parse_malformed_stream_falls_back_and_fails_readably():
+    out = 'no json\n[1, 2]\n42\n{"type":"session.error"}\n{"type":"session.error","data":"quota"}\n'
+    r = CopilotBackend()._parse(out, "copilot exited with code 1", 1)
+    assert r["status"] == "failed"
+    assert "session.error" in r["text"]
+    assert r["failure_kind"] == "unknown"
+    # Unknown errorType falls through to statusCode and then text.
+    unknown = _event_stream(_session_error_event("mystery", status_code=429, message="x"))
+    assert CopilotBackend()._parse(unknown, "", 1)["failure_kind"] == "transient"
+    text_only = _event_stream(_session_error_event("mystery", message="You have exceeded your monthly quota"))
+    assert CopilotBackend()._parse(text_only, "", 1)["failure_kind"] == "environment"
+
+
+def test_parse_successful_recorded_stream_has_no_failure_class():
+    out = (
+        "\n".join(
+            [
+                json.dumps({"type": "session.start", "data": {"sessionId": "s1"}}),
+                json.dumps({"type": "assistant.message", "data": {"content": "all good"}}),
+                json.dumps({"type": "result", "exitCode": 0, "usage": {"premiumRequests": 1}}),
+            ]
+        )
+        + "\n"
+    )
+    r = CopilotBackend()._parse(out, "", 0)
+    assert r["status"] == "done" and r["text"] == "all good"
+    assert "failure_kind" not in r

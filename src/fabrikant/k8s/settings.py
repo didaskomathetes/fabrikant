@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
+from ..decisions.runlink import PUBLIC_URL_ENV
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
@@ -61,6 +62,8 @@ RUN_JOB_ENV_VAR = "FABRIKANT_K8S_RUN_JOB_ENV"
 RUN_JOB_CA_VAR = "FABRIKANT_K8S_RUN_JOB_CA"
 #: JSON `{claim, mountPath}`: the PersistentVolumeClaim mounted into the run Job pod (the data volume).
 RUN_JOB_VOLUME_VAR = "FABRIKANT_K8S_RUN_JOB_VOLUME"
+#: JSON label map of the server pod the run Job pod must share a node with; empty: no affinity.
+RUN_JOB_AFFINITY_VAR = "FABRIKANT_K8S_RUN_JOB_AFFINITY"
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -91,6 +94,10 @@ PROFILES = ("", EGRESS_CHAT)
 
 class SettingsError(ValueError):
     """Missing or invalid ``FABRIKANT_K8S_*`` setting."""
+
+
+class ProxyTemporarilyUnresolved(SettingsError):
+    """The egress proxy's host could not be resolved right now (``EAI_AGAIN``); a later attempt may succeed."""
 
 
 def check_profile(profile: str) -> str:
@@ -174,6 +181,8 @@ class K8sSettings:
     run_job_ca: CaCertRef | None = None
     #: PersistentVolumeClaim mounted into the run Job pod; ``None``: no data volume.
     run_job_volume: RunJobVolume | None = None
+    #: Labels of the server pod the run Job pod must share a node with; empty: no pod affinity.
+    run_job_affinity: tuple[tuple[str, str], ...] = ()
 
     @property
     def isolated(self) -> bool:
@@ -222,6 +231,7 @@ class K8sSettings:
         run_job_env = _plain_env(env.get(RUN_JOB_ENV_VAR, "").strip())
         run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
+        run_job_affinity = _run_job_affinity(env.get(RUN_JOB_AFFINITY_VAR, "").strip())
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
@@ -239,6 +249,7 @@ class K8sSettings:
             run_job_env=run_job_env,
             run_job_ca=run_job_ca,
             run_job_volume=run_job_volume,
+            run_job_affinity=run_job_affinity,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             proxy_url=proxy_url,
@@ -258,6 +269,7 @@ class K8sSettings:
         cluster resolves a Service name; outside the cluster configure the Service's address.
 
         Raises:
+            ProxyTemporarilyUnresolved: the name service failed temporarily.
             SettingsError: the host name does not resolve."""
         proxy_url, chat_proxy_url = _with_ip(self.proxy_url), _with_ip(self.chat_proxy_url)
         if (proxy_url, chat_proxy_url) == (self.proxy_url, self.chat_proxy_url):
@@ -285,7 +297,9 @@ def _with_ip(url: str) -> str:
     try:
         ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
     except OSError as e:
-        raise SettingsError(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+        temporary = isinstance(e, socket.gaierror) and e.errno == socket.EAI_AGAIN
+        error_type = ProxyTemporarilyUnresolved if temporary else SettingsError
+        raise error_type(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
     literal = f"[{ip}]" if ":" in str(ip) else str(ip)
     return f"http://{literal}:{port}"
 
@@ -404,6 +418,25 @@ def _run_job_volume(raw: str) -> RunJobVolume | None:
     return RunJobVolume(claim.strip(), mount_path)
 
 
+def _run_job_affinity(raw: str) -> tuple[tuple[str, str], ...]:
+    """Parse ``RUN_JOB_AFFINITY_VAR``: JSON label map of the server pod; empty: no affinity."""
+    if not raw:
+        return ()
+    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_AFFINITY_VAR, value=raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, dict):
+        raise invalid
+    labels: list[tuple[str, str]] = []
+    for key, value in data.items():
+        if not isinstance(key, str) or not key or not isinstance(value, str) or not value:
+            raise invalid
+        labels.append((key, value))
+    return tuple(labels)
+
+
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     """The host variables the client process needs: cluster access and the ``FABRIKANT_K8S_*`` settings."""
     host = os.environ if host is None else host
@@ -425,15 +458,19 @@ RUN_JOB_SANDBOX_VARS = (
     WORK_SIZE_VAR,
     TMP_SIZE_VAR,
 )
+#: Host settings the run Job pod takes over for non-sandbox step behaviour: the public web UI URL for the
+#: notification links an escalation step posts (ADR 0078 decision 5).
+RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV,)
 
 
 def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of the run Job pod: the client's variables plus the sandbox settings of the runs
-    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references): the orchestrator starts the run's
-    executions like the server does, with the same selection and limits."""
+    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references) and the public UI URL
+    (:data:`RUN_JOB_SERVER_VARS`): the orchestrator starts the run's executions like the server does, with
+    the same selection and limits."""
     host = os.environ if host is None else host
     env = client_env(host)
-    for name in RUN_JOB_SANDBOX_VARS:
+    for name in (*RUN_JOB_SANDBOX_VARS, *RUN_JOB_SERVER_VARS):
         value = host.get(name, "").strip()
         if value:
             env[name] = value

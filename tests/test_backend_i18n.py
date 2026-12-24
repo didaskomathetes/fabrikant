@@ -1,10 +1,11 @@
 """Backend i18n: the en/de catalogs have the same keys; fallbacks."""
 
 from fabrikant import i18n
+from fabrikant.messages import de, en
 
 
 def test_catalogs_have_identical_keys():
-    assert i18n._CATALOGS["de"].keys() == i18n._CATALOGS["en"].keys()
+    assert de.MESSAGES.keys() == en.MESSAGES.keys()
 
 
 def test_placeholders_match():
@@ -13,8 +14,8 @@ def test_placeholders_match():
     def fields(s):
         return {f for _, f, _, _ in string.Formatter().parse(s) if f}
 
-    for key, de in i18n._CATALOGS["de"].items():
-        assert fields(de) == fields(i18n._CATALOGS["en"][key]), key
+    for key, de_text in de.MESSAGES.items():
+        assert fields(de_text) == fields(en.MESSAGES[key]), key
 
 
 def test_lang_selection_and_fallback(monkeypatch):
@@ -36,20 +37,24 @@ def test_all_used_keys_exist_and_no_unused_keys():
 
     src = Path(i18n.__file__).parent
     used = set()
+    constants: list[tuple[str, str]] = []
+    texts = []
     for f in src.rglob("*.py"):
         if "messages" in f.parts:
             continue
         text = f.read_text(encoding="utf-8")
+        texts.append(text)
         used |= set(re.findall(r"\b_?t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
         used |= set(re.findall(r"\bi18n\.t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
-        constants = dict(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
-        for name, key in constants.items():
+        constants.extend(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
+    for text in texts:
+        for name, key in constants:
             if re.search(rf"\b_?t\(\s*{re.escape(name)}\b", text):
                 used.add(key)
     from fabrikant.approval import _TEXT_FIELDS
 
     used |= {f"approval.{name}" for name in _TEXT_FIELDS}  # built dynamically in approval.py
 
-    catalog = set(i18n._CATALOGS["de"])
+    catalog = set(de.MESSAGES)
     assert used - catalog == set(), "keys used but not in the catalog"
     assert catalog - used == set(), "unused catalog keys"

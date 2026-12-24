@@ -75,6 +75,7 @@ def _step_verify(ctx: dict, step: dict, emit) -> dict:
 # Which class of a red check determines the verify step: what needs a human before what a
 # retry could heal, before a real result; unknown last. Must contain every FailureKind.
 _KIND_PRIORITY = (
+    FailureKind.AUTH,
     FailureKind.ENVIRONMENT,
     FailureKind.INTERRUPTED,
     FailureKind.TRANSIENT,

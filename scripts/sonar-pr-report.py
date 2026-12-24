@@ -15,7 +15,7 @@ plugin) succeeded: the scan uploads under the main project key tagged with
   coverage conditions (`new_coverage`, `coverage`) are omitted so the gate line does not
   contradict the report's own "coverage not measured" note; if only coverage conditions failed,
   the gate line is labelled as not measuring coverage.
-- SonarQube analysis membership per changed file: `[tool.sonar] sources` and `test` of
+- SonarQube analysis membership per changed file: `[tool.sonar] sources` and `tests` of
   pyproject.toml decide which changed files SonarQube analysed; files outside them are listed as
   "not analysed by SonarQube" (a PR with no analysed file gets one line instead of the
   metrics table and findings).
@@ -27,8 +27,8 @@ plugin) succeeded: the scan uploads under the main project key tagged with
 - Analyzers on the changed lines: `ruff format` (live) plus
   `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Only
   analyzers that ran and apply to the changed files are named, each with its finding count.
-  Sonar discards the external findings for files it does not index (scripts/, Dockerfiles,
-  workflows) — the report keeps them, because the builder needs them.
+  Sonar imports the report and indexes those paths too (they are in `[tool.sonar] sources`),
+  so the findings reach SonarQube as well; the report also lists them at `file:line` for the builder.
 - PR metrics (`api/measures/component` + `pullRequest`) without coverage rows when coverage
   was not measured; if the analysis returns none of the expected metrics (or the call fails),
   the report says so explicitly instead of omitting the table.
@@ -73,15 +73,24 @@ DEFAULT_HOST = "http://127.0.0.1:9000"
 DEFAULT_BASE = "main"
 DEFAULT_LINT_DIR = Path(".fabrikant/sonar/lint")
 # PR-scoped metrics (new_* = the PR's new code) + overall coverage.
-METRICS = ("new_violations", "new_coverage", "new_duplicated_lines_density", "coverage")
+COGNITIVE_COMPLEXITY_METRIC = "new_cognitive_complexity"
+METRICS = (
+    "new_violations",
+    "new_coverage",
+    "new_duplicated_lines_density",
+    COGNITIVE_COMPLEXITY_METRIC,
+    "coverage",
+)
 METRIC_LABELS = {
     "new_violations": "New violations",
     "new_coverage": "Coverage of new code",
     "new_duplicated_lines_density": "Duplicated lines density (new)",
+    COGNITIVE_COMPLEXITY_METRIC: "Cognitive complexity (new)",
     "coverage": "Coverage",
 }
 SEVERITY_ORDER = ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")
 ISSUE_PAGE_SIZE = 500
+METRIC_SEARCH_PAGE_SIZE = 500  # the API's maximum; a longer (truncated) list means: request all metrics
 MAX_ISSUE_PAGES = 20  # upper bound: 10k issues are enough for a PR report
 HTTP_TIMEOUT_S = 30
 MAX_LISTED_ISSUES = 50
@@ -93,6 +102,8 @@ COVERAGE_NOT_MEASURED = "not measured — the PR scan does not measure coverage"
 GATE_COVERAGE_NOT_MEASURED = "coverage not measured by this scan"
 # Shown instead of the metrics table when the PR analysis returned none of the expected metrics.
 NO_MEASURES = "PR analysis computed no measures — the scan could not scope findings to the diff"
+# Shown in the complexity row when the metrics table renders but the instance does not provide the measure.
+COGNITIVE_COMPLEXITY_NOT_MEASURED = "not measured"
 LINT_NOT_RUN = "not run"
 # Metrics that are coverage readings: only meaningful when coverage was actually measured.
 COVERAGE_METRICS = frozenset({"new_coverage", "coverage"})
@@ -138,7 +149,7 @@ def _sonar_path_entries(raw: object) -> tuple[str, ...]:
 
 
 def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
-    """`[tool.sonar] sources` and `test` of pyproject.toml (comma-separated); missing config = all files."""
+    """`[tool.sonar] sources` and `tests` of pyproject.toml (comma-separated); missing config = all files."""
     path = pyproject or Path.cwd() / "pyproject.toml"
     try:
         with path.open("rb") as handle:
@@ -151,7 +162,7 @@ def load_sonar_sources(pyproject: Path | None = None) -> tuple[str, ...]:
     sources = _sonar_path_entries(sonar.get("sources", ""))
     if not sources:
         return ("",)
-    return sources + _sonar_path_entries(sonar.get("test", ""))
+    return sources + _sonar_path_entries(sonar.get("tests", ""))
 
 
 def in_sonar_sources(path: str, sources: tuple[str, ...]) -> bool:
@@ -232,7 +243,7 @@ class FindingsSummary:
 
 @dataclass(frozen=True)
 class ChangedFile:
-    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources/test)."""
+    """A changed file of the PR and whether SonarQube analysed it (in [tool.sonar] sources/tests)."""
 
     path: str
     analysed: bool
@@ -321,13 +332,17 @@ class QualityReport:
 
     def _render_metrics(self) -> list[str]:
         rows = []
+        measured = 0
         for metric in METRICS:
-            if metric not in self.measures:
-                continue
             if metric in COVERAGE_METRICS and not self.coverage_measured:
                 continue
+            if metric not in self.measures:
+                if metric == COGNITIVE_COMPLEXITY_METRIC:
+                    rows.append((METRIC_LABELS[metric], COGNITIVE_COMPLEXITY_NOT_MEASURED))
+                continue
+            measured += 1
             rows.append((METRIC_LABELS.get(metric, metric), self.measures[metric]))
-        if not rows:
+        if not measured:
             return ["", f"- {NO_MEASURES}"]
         lines = ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
         lines += [f"| {label} | {value} |" for label, value in rows]
@@ -365,6 +380,8 @@ class QualityReport:
         if not found.areas:
             return []
         lines = ["- Areas with the most findings:"]
+        # No link when SONAR_PUBLIC_URL="" → don't refer to one in the truncation hints.
+        link_hint = " — open the SonarQube link above" if found.url else ""
         for area in found.areas:
             rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
             lines.append(f"  - `{area.path}`: {area.count}{rule}:")
@@ -372,9 +389,9 @@ class QualityReport:
                 lines.append(issue.list_item("    "))
             extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
             if extra:
-                lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
+                lines.append(f"    - … {extra} more in this area{link_hint}")
         if found.more_areas:
-            lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
+            lines.append(f"  - … {found.more_areas} more areas{link_hint}")
         return lines
 
     def _render_findings(self) -> list[str]:
@@ -395,7 +412,7 @@ class QualityReport:
             for issue in found.listed:
                 lines.append(issue.list_item("  "))
             if found.omitted:
-                lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
+                lines.append(f"  - … {found.omitted} more{' — open the SonarQube link above' if found.url else ''}")
         return lines
 
     def render(self) -> str:
@@ -440,12 +457,37 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dic
     return issues
 
 
+def known_metrics(host: str, token: str) -> frozenset[str] | None:
+    """Metric keys the instance defines, or None when the list is unreadable, empty or truncated.
+
+    The measures API rejects the whole request (404) when one requested key is unknown, and not every
+    SonarQube edition or version defines every `new_*` metric (e.g. `new_cognitive_complexity`)."""
+    try:
+        data = sonar_get(host, token, "/api/metrics/search", {"ps": METRIC_SEARCH_PAGE_SIZE})
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("metrics"), list):
+        return None
+    metrics: list[object] = data["metrics"]
+    paging = data.get("paging")
+    total = paging.get("total") if isinstance(paging, dict) else None
+    if isinstance(total, int) and total > len(metrics):
+        return None  # truncated list: a defined metric could be missing from it
+    keys = frozenset(str(m.get("key")) for m in metrics if isinstance(m, dict) and m.get("key"))
+    # Same rules as the metric filter in scripts/sonar-scan.sh: empty or unreadable -> request all.
+    return keys or None
+
+
 def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
     """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
     PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values.
+    Only metrics the instance defines are requested (`known_metrics`; all of them when the list is
+    unreadable), so an unknown one is reported as not measured instead of failing the call.
     Returns `{}` when the measures call fails, so the report can state that nothing was measured."""
-    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
+    known = known_metrics(host, token)
+    requested = [m for m in METRICS if known is None or m in known] or list(METRICS)  # none defined: request all
+    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(requested), "pullRequest": pull_request}
     try:
         data = sonar_get(host, token, "/api/measures/component", params)
     except (OSError, ValueError):
@@ -658,8 +700,8 @@ def lint_issues(changed: dict[str, set[int]], prefix: str) -> list[Issue]:
 def external_issues(lint_dir: Path, changed: dict[str, set[int]], prefix: str) -> list[Issue]:
     """`external-issues.json` (pyright, shellcheck, hadolint, actionlint) → findings on changed lines.
 
-    Sonar imports the report but discards the findings for files it does not index
-    (scripts/, Dockerfiles, workflows); for the builder they stay here, with file:line.
+    Sonar imports the report and indexes scripts/, Dockerfiles and workflows too
+    ([tool.sonar] sources); the report also lists the findings at file:line for the builder.
     Severity/type come from the report's rule metadata; an unknown rule falls back to
     empty severity / CODE_SMELL. Missing or broken report → [] (advisory)."""
     try:
@@ -836,7 +878,7 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
             pr_issues,
             f"{base.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}" if base else "",
         )
-    report.lint_run = not getattr(args, "no_lint", False)
+    report.lint_run = not args.no_lint
     if report.lint_run:
         ruff_result = lint_issues(changed, prefix)
         external_result = external_issues(args.lint_dir, changed, prefix)
@@ -848,8 +890,8 @@ def build_report(args: argparse.Namespace, host: str, token: str, link_base: str
             ruff_ran=getattr(ruff_result, "ran", bool(ruff_result)),
             external_ran=_external_ran_engines(args.lint_dir),
         )
-    report.coverage_measured = not getattr(args, "no_coverage", False) and args.coverage.is_file()
-    report.javascript_coverage = bool(getattr(args, "javascript_coverage", False))
+    report.coverage_measured = not args.no_coverage and args.coverage.is_file()
+    report.javascript_coverage = bool(args.javascript_coverage)
     if report.coverage_measured:
         report.diff_coverage, report.uncovered = diff_coverage(args.coverage, merge_base)
     return report

@@ -92,11 +92,11 @@ _GATE = {"name": "test", "type": "shell", "cmd": "pytest -q", "fix_round": {"max
 
 
 def _fix(n):
-    return t("gate_fix.fix_name", gate="test", n=n)
+    return f"test · fix {n}"
 
 
 def _retry(n):
-    return t("gate_fix.retry_name", gate="test", n=n)
+    return f"test · retry {n}"
 
 
 class _Hooks:

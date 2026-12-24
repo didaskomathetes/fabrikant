@@ -230,8 +230,10 @@ class FabrikantHandler(
         """A retry chain for the UI (shaping: :func:`fabrikant.server_payloads.chain_payload`)."""
         return server_payloads.chain_payload(chain)
 
-    def _run_retry_info(self, r: dict) -> dict | None:
+    def _run_retry_info(self, r: dict, spec: dict | None = None, *, spec_loaded: bool = False) -> dict | None:
         """Retry-chain info for a run (shaping: :func:`fabrikant.server_payloads.run_retry_info`)."""
+        if spec_loaded:
+            return server_payloads.run_retry_info(r, spec, spec_loaded=True)
         return server_payloads.run_retry_info(r)
 
     def _projects_payload(self):
@@ -286,6 +288,14 @@ ROUTES: tuple[Route, ...] = (
         _H._get_projects,
         "Projects + loops + last run + github/notify; `pending_approvals` = runs awaiting a human decision, "
         "`queued_resumes` = approved runs waiting for a slot (as in `/api/schedule`)",
+    ),
+    Route(
+        "POST",
+        "/api/projects",
+        _H._post_projects,
+        "Register the fabrikant spec of a target repository (ADR 0047); `paused: true` registers it paused "
+        "(ADR 0019) so reconcile triggers do not fire on a second instance",
+        body='{"path","paused"?}',
     ),
     Route(
         "GET",
@@ -589,8 +599,10 @@ ROUTES: tuple[Route, ...] = (
         "with a review and `changes_requested`), defect escape (proxy: an outcome failure after an earlier "
         "successful run of the same loop = escaped; runs with a red `verify`/veto/outcome failure otherwise = "
         "caught). Also per group: `failed` (status `fail`/`error`), `runtime_s` (count/sum/mean/max over all "
-        "finished runs) and `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`). Rates are "
-        "`null` without data",
+        "finished runs), `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`) and `rounds` "
+        "(fix rounds from stored gate-fix and `pr_review` extra records, with `rounds_by_step`, "
+        "`round_duration_s` and `round_duration_s_by_step`; round durations cover fix sessions in seconds, "
+        "gate re-run excluded). Rates are `null` without data",
         query="project=&from=&to=",
     ),
     Route(
@@ -705,13 +717,20 @@ def _exit_on_signals() -> None:
 def _check_sandbox_runtime() -> None:
     """At start, before the first run: report why the isolated runtime cannot work, and remove its orphans.
 
-    Never fails the start: a runtime problem fails the sandboxed steps (class `environment`), not the server."""
+    A runtime problem is normally a warning: it fails the sandboxed steps (class `environment`), not the
+    server. An unreachable Kubernetes API at startup raises :class:`sandbox.SandboxError` (logged first),
+    so the process exits non-zero with the endpoint and causes in its log instead of hanging."""
     try:
         runtime = create_runtime()
     except sandbox.SandboxError as e:
         _logger.warning(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
         return
-    if problem := runtime.diagnose():
+    try:
+        problem = runtime.diagnose()
+    except sandbox.SandboxError as e:
+        _logger.error(t("server.sandbox_runtime_problem", name=runtime.name, problem=e))
+        raise
+    if problem:
         _logger.warning(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
     if n := runtime.sweep():
         _logger.info("removed %s orphaned sandbox executions", n)
@@ -736,8 +755,9 @@ def _migrate_spec_proposals() -> None:
 
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
-    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
-    ``runartifacts.ArtifactStoreError``."""
+    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; an unreachable Kubernetes API at
+    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes; a checkpoint store run jobs
+    cannot reach raises ``runartifacts.ArtifactStoreError``."""
     configure_logging()  # the server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
     secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup

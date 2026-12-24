@@ -64,6 +64,7 @@ EXPECTED_ACCESS = {
         "DELETE /api/tokens/<id>",
     ],
     OPER: [
+        "POST /api/projects",
         "PUT /api/projects/<name>/spec",
         "POST /api/projects/<name>/state",
         "POST /api/runs",

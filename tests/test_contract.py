@@ -27,12 +27,17 @@ def test_list_covers_every_kind_of_name():
     assert "env/FABRIKANT_HOME" in names
     assert "variable/issue_title" in names
     assert "spec/step-type/shell" in names and names["spec/step-type/shell/cmd"].constraint
+    assert names["spec/trigger-type/on_alert/secret_env"].required_when == {"source": ('"cloudwatch"', '"sentry"')}
     assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')  # from values.schema.json
     assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry()  # a key of values.yaml: path only
 
 
 def test_render_and_load_round_trip(tmp_path):
-    names = {"a": Entry(), "a/b": Entry(required=True, types=("string",), values=('"x"',), closed=True)}
+    names = {
+        "a": Entry(),
+        "a/b": Entry(required=True, types=("string",), values=('"x"',), closed=True),
+        "a/c": Entry(constraint=True, required_when={"source": ('"sentry"', '"cloudwatch"')}),
+    }
     path = tmp_path / "c.json"
     path.write_text(contract.render(names))
 
@@ -145,6 +150,41 @@ def test_schema_fields_rules_and_alternatives():
     assert names["spec/slack/url"].required
     assert "spec/^x-%2F" in names  # a "/" in a name must not look like nesting
     assert names["spec/step-type/shell/cmd"] == Entry(required=True, constraint=True)
+
+
+def test_schema_nested_conditional_requirements():
+    schema = {
+        "$defs": {
+            "trigger": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["on_alert"]},
+                    "source": {"enum": ["sentry", "datadog"]},
+                },
+                "allOf": [
+                    {
+                        "if": {"properties": {"type": {"const": "on_alert"}}},
+                        "then": {
+                            "required": ["source"],
+                            "if": {"required": ["source"], "properties": {"source": {"const": "datadog"}}},
+                            "then": {"required": ["token_env"]},
+                            "else": {"required": ["secret_env"]},
+                        },
+                    }
+                ],
+            }
+        }
+    }
+
+    names = contract.schema_entries(schema)
+
+    assert names["spec/trigger-type/on_alert/source"] == Entry(required=True, constraint=True)
+    assert names["spec/trigger-type/on_alert/token_env"] == Entry(
+        constraint=True, required_when={"source": ('"datadog"',)}
+    )
+    assert names["spec/trigger-type/on_alert/secret_env"] == Entry(
+        constraint=True, required_when={"source": ('"sentry"',)}
+    )
 
 
 def test_unknown_form_of_schema_rule_is_not_skipped():

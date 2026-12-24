@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from . import alerts, auth, inbox, webhook
+from . import alerts, auth, config, inbox, webhook
 from .chat import start_decision_recovery, wake_waiting_run
 from .decisions import api as decision_api
 from .decisions import kinds as decision_kinds
@@ -50,6 +50,9 @@ class DecisionEndpointsMixin(HandlerBase):
             code = e.status if isinstance(e, webhook.WebhookError) else 400
             self._json({"error": str(e)}, code)
             return
+        if config.triggers_paused():
+            self._json({"error": t("pause.triggers_paused")}, 409)
+            return
         self._json(*self._start_run(name, lname, "webhook", vars_ or None, "on_webhook", actor="webhook"))
 
     def _alert(self, path: str):
@@ -69,6 +72,9 @@ class DecisionEndpointsMixin(HandlerBase):
             return
         if alert is None:
             self._json({"ignored": True, "reason": t("api.not_an_incident")}, 200)
+            return
+        if config.triggers_paused():
+            self._json({"error": t("pause.triggers_paused")}, 409)
             return
         self._json(*self._start_run(name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert"))
 

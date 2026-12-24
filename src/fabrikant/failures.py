@@ -35,6 +35,8 @@ _EXIT_CODE_KINDS = {
 # HTTP statuses where a later attempt plausibly changes something (timeout, rate limit, server error).
 TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429})
 AUTH_HTTP_STATUSES = frozenset({401, 403})
+# Payment required: quota/billing exhausted, an operator has to intervene.
+PAYMENT_REQUIRED_HTTP_STATUS = 402
 _SERVER_ERROR_MIN = 500
 # 5xx that a retry does not heal (method or HTTP version not supported by the server).
 _PERMANENT_SERVER_STATUSES = frozenset({501, 505})
@@ -186,12 +188,12 @@ def classify_http(status: int, headers: Headers | None = None, now: datetime | N
     """HTTP status (+ headers) → class.
 
     408/425/429/5xx (except 501/505) and rate-limited 403 → ``transient`` (with ``retry_after`` from the header);
-    other 401/403 → ``environment``; the rest (404, 409, 422, 501, …) → ``unknown`` (domain-specific per step)."""
+    other 401/403/402 → ``environment``; the rest (404, 409, 422, 501, …) → ``unknown`` (domain-specific per step)."""
     now = now or datetime.now(UTC)
     server_error = status >= _SERVER_ERROR_MIN and status not in _PERMANENT_SERVER_STATUSES
     if status in TRANSIENT_HTTP_STATUSES or server_error or (status == 403 and _rate_limited(headers)):
         return Failure(_F.TRANSIENT, _retry_after_header(headers, now))
-    if status in AUTH_HTTP_STATUSES:
+    if status in AUTH_HTTP_STATUSES or status == PAYMENT_REQUIRED_HTTP_STATUS:
         return Failure(_F.ENVIRONMENT)
     return Failure(_F.UNKNOWN)
 
@@ -226,6 +228,60 @@ def classify_exception(exc: BaseException) -> Failure:
     return Failure(_F.UNKNOWN)
 
 
+# ---------------------------------------------------------------- structured agent CLI errors
+# Copilot CLI `session.error` event (`errorType`/`errorCode`/`statusCode`): structured fields win over text.
+_STRUCTURED_AGENT_ERROR_TYPES = {
+    "quota": _F.ENVIRONMENT,
+    "authentication": _F.AUTH,
+    "authorization": _F.ENVIRONMENT,
+    "policy": _F.ENVIRONMENT,
+    "context_limit": _F.OUTCOME,
+}
+# A rate limit that names a long window (e.g. `user_weekly_rate_limited`) does not heal on a short retry.
+_LONG_WINDOW_RATE_LIMIT = re.compile(r"weekly|monthly|yearly", re.IGNORECASE)
+
+
+def _parse_status_code(value: object) -> int | None:
+    """Structured HTTP status field → int; missing or malformed → None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def classify_agent_error(
+    error_type: object = None,
+    error_code: object = None,
+    status_code: object = None,
+    text: str = "",
+) -> Failure:
+    """Structured agent-CLI error fields → class, falling back to HTTP status and then text.
+
+    Recognized ``error_type`` values map directly (``rate_limit`` with a long-window ``error_code`` is
+    ``environment``); ``query`` or unknown values fall through. Without a usable type, ``status_code``
+    decides (401 → ``auth``, 402/403 → ``environment``, 429/5xx → ``transient``); other statuses fall
+    through to :func:`classify_agent_output`. Structured fields carry no reset time, so no ``retry_after``.
+    """
+    etype = str(error_type or "").strip().lower()
+    if etype == "rate_limit":
+        if _LONG_WINDOW_RATE_LIMIT.search(str(error_code or "")):
+            return Failure(_F.ENVIRONMENT)
+        return Failure(_F.TRANSIENT)
+    if (kind := _STRUCTURED_AGENT_ERROR_TYPES.get(etype)) is not None:
+        return Failure(kind)
+    status = _parse_status_code(status_code)
+    if status is not None:
+        if status == 401:
+            return Failure(_F.AUTH)
+        failure = classify_http(status)
+        if failure.kind is not _F.UNKNOWN:
+            return failure
+    return classify_agent_output(text)
+
+
 # ---------------------------------------------------------------- text fallback (foreign CLIs only)
 # Order matters (ADR 0035 no. 1): limits with announced reset → transient, before exhausted
 # quotas/auth → environment (including "usage limit reached" without reset), before the remaining transient patterns.
@@ -235,13 +291,55 @@ _AGENT_SELF_RESETTING = re.compile(
     r"limit will reset|limit reached\W{1,5}resets (?:at |in )?\d|quota exceeded\b[^\n]{0,160}?\bper (?:second|minute|hour|day)\b",
     re.IGNORECASE,
 )
-_AGENT_ENVIRONMENT = re.compile(
+_AGENT_AUTH = re.compile(
     # A dead OAuth login ("OAuth token revoked. Please log in again") carries no status code.
     r"oauth token (?:has |was )?(?:been )?(?:revoked|expired)|"
+    r"failed to authenticate|please log in again|please run /login|not logged in"
+    rf"|invalid api key|authentication_error|invalid bearer token|{_HTTP_CODE_CONTEXT}401\b|401 unauthorized",
+    re.IGNORECASE,
+)
+# A code-host credential failure (GitHub 401 "Bad credentials", expired installation token, missing login).
+# Also used for a cleanly-ended agent session whose final answer reports that its GitHub work was blocked (#534):
+# the run must not be recorded as a pass when push/reply never landed.
+_GITHUB_AUTH_PHRASE = (
+    r"bad credentials|invalid username or (?:password|token)|authentication failed"
+    r"|(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?"
+    r"(?:expired|revoked|invalid)"
+    r"|\btoken\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
+    r"|(?:expired|revoked|invalid)\s+(?:github|installation|sandbox|oauth|access|auth)\s+(?:\w+\s+){0,2}token\b"
+    r"|not logged (?:in|into) (?:to )?(?:any )?github|gh auth login|requires authentication"
+    r"|resource not accessible by integration"
+    rf"|401 unauthorized|{_HTTP_CODE_CONTEXT}401\b"
+)
+_GITHUB_AUTH_FAILURE = re.compile(_GITHUB_AUTH_PHRASE, re.IGNORECASE)
+# The same failure as git, gh or curl print it: the phrase on a line that starts with the client's own error prefix.
+# Needed where the output alone must prove the failure (a call that reports success, a CLI's stderr): source code,
+# grep hits and test output quote the bare phrases too, but not at the start of a line in this form.
+_STRONG_GITHUB_AUTH_FAILURE = re.compile(
+    rf"^[ \t]{{0,20}}(?:(?:fatal|remote|error|gh|curl|graphql):[^\n]{{0,200}}?(?:{_GITHUB_AUTH_PHRASE})"
+    r"|http 401\b|\{\s*\"message\":\s*\"bad credentials"
+    r"|you are not logged into any github|to get started with github cli)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Context kept in front of a bare auth phrase when an excerpt has to be cut around it.
+_GITHUB_AUTH_EXCERPT_LEAD = 100
+# A final answer only means the deliverable was blocked when the failed GitHub action is named in the same sentence
+# as the auth phrase (#534) — not when normal prose merely mentions "401 Unauthorized" or an expired token.
+_GITHUB_AUTH_BLOCKED = re.compile(
+    r"\bnot\s+(?:posted|pushed|created|updated|commented|replied|landed)\b"
+    r"|\bpush\s+(?:failed|rejected)\b|\b(?:reply|comment|post)\s+(?:failed|rejected)\b"
+    r"|\b(?:failed|unable)\s+to\s+(?:push|post|reply|comment|authenticate)\b"
+    r"|\b(?:could\s+not|couldn't)\s+(?:push|post|reply|comment|authenticate|land)\b"
+    r"|\bnever\s+landed\b|\bdid\s+not\s+(?:land|push|post|reply)\b",
+    re.IGNORECASE,
+)
+# Sentence ends of an agent's answer; a single line break does not end one (hard-wrapped text), a list item does.
+_SENTENCE_END = re.compile(r"[.!?;]\s+|\n\s*\n|\n\s*(?:[-*]|\d+\.)\s+")
+_AGENT_ENVIRONMENT = re.compile(
     r"insufficient_quota|check your (?:plan and )?billing|billing (?:details|issue|error|problem)"
     r"|credit balance is too low|payment required|quota exceeded|usage limit reached"
     r"|hit your usage limit|usage_limit_reached|credits_depleted"
-    rf"|invalid api key|authentication_error|{_HTTP_CODE_CONTEXT}401\b|401 unauthorized"
+    r"|\bexceeded\s+(?:(?:your|the)\s+)?(?:\w+\s+)?quota\b"
     r"|model \S+ (?:from --model flag )?is not available|model not found",
     re.IGNORECASE,
 )
@@ -271,6 +369,41 @@ def is_context_exhausted(text: str) -> bool:
     return bool(text) and _AGENT_CONTEXT_EXHAUSTED.search(text) is not None
 
 
+def is_github_auth_failure(text: str) -> bool:
+    """True if agent output reports a rejected/expired GitHub credential (401, expired token, bad login)."""
+    return bool(text) and _GITHUB_AUTH_FAILURE.search(text) is not None
+
+
+def is_strong_github_auth_failure(text: str) -> bool:
+    """True if a line of ``text`` is a git/gh/curl error about a rejected credential (not a quoted phrase)."""
+    return bool(text) and _STRONG_GITHUB_AUTH_FAILURE.search(text) is not None
+
+
+def github_auth_excerpt(text: str, limit: int) -> str:
+    """At most ``limit`` characters of ``text`` that still show its GitHub auth failure; ``""`` without one.
+
+    The excerpt starts at the failure (an error line wins over a bare phrase), so it classifies like the full text
+    however much output follows."""
+    strong = _STRONG_GITHUB_AUTH_FAILURE.search(text)
+    match = strong or _GITHUB_AUTH_FAILURE.search(text)
+    if match is None:
+        return ""
+    if len(text) <= limit:
+        return text.rstrip()
+    start = match.start()
+    if strong is None:
+        start = max(text.rfind("\n", 0, start) + 1, start - _GITHUB_AUTH_EXCERPT_LEAD)
+    return text[start : start + limit].rstrip()
+
+
+def github_auth_blocked(text: str) -> str | None:
+    """The failed GitHub action (e.g. ``not pushed``) a sentence of ``text`` blames on auth; else ``None``."""
+    for sentence in _SENTENCE_END.split(text):
+        if is_github_auth_failure(sentence) and (marker := _GITHUB_AUTH_BLOCKED.search(sentence)):
+            return marker.group(0)
+    return None
+
+
 def classify_agent_output(text: str) -> Failure:
     """Fallback for error texts of the agent/LLM CLIs (not controlled by us, ADR 0035 no. 3)."""
     if not text:
@@ -281,7 +414,12 @@ def classify_agent_output(text: str) -> Failure:
         return Failure(_F.OUTCOME)
     if _AGENT_SELF_RESETTING.search(text):
         return Failure(_F.TRANSIENT)
-    if _AGENT_ENVIRONMENT.search(text):
+    # A git/gh/curl credential error is the code host's login (#534), not the agent's own (#543).
+    if is_strong_github_auth_failure(text):
+        return Failure(_F.ENVIRONMENT)
+    if _AGENT_AUTH.search(text):
+        return Failure(_F.AUTH)
+    if _AGENT_ENVIRONMENT.search(text) or is_github_auth_failure(text):
         return Failure(_F.ENVIRONMENT)
     if _AGENT_TRANSIENT.search(text):
         return Failure(_F.TRANSIENT)
@@ -296,8 +434,9 @@ _GIT_WORKFLOW_REFUSAL = re.compile(
     re.IGNORECASE,
 )
 _GIT_ENVIRONMENT = re.compile(
-    r"authentication failed|invalid username or token|permission denied \(publickey\)"
-    r"|repository not found|could not read username|returned error: 40[13]"
+    r"authentication failed|invalid username or (?:token|password)|bad credentials|permission denied \(publickey\)"
+    r"|token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
+    r"|repository not found|could not read username|returned error: 40[13]|\b401\s+unauthorized\b"
     r"|ssl certificate problem|certificate verify failed|could not resolve proxy|proxy connect aborted"
     r"|without ['\"`]?workflows['\"`]? permission",
     re.IGNORECASE,

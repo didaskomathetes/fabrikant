@@ -31,7 +31,7 @@ from ..agentenv import CODEX_AUTH_VARS, passthrough
 from ..billing import Billing, from_auth
 from ..i18n import t
 from ..tokens import TokenCounts, as_count
-from ._oneshot import OneShotCliBackend, cap_tool_arg
+from ._oneshot import OneShotCliBackend, auth_output_tail, cap_tool_arg
 
 # ChatGPT login as env (base64 of auth.json); without it the CLI reads ~/.codex/auth.json — billing mode unknown.
 _CHATGPT_LOGIN_VAR = "CODEX_AUTH_JSON_B64"
@@ -48,8 +48,12 @@ _ITEM_AGENT_MESSAGE = "agent_message"
 
 def _command_call(item: dict) -> dict:
     call: dict = {"tool": "command_execution", "input": {"command": cap_tool_arg(str(item.get("command") or ""))}}
-    if isinstance(item.get("aggregated_output"), str):
-        call["output_chars"] = len(item["aggregated_output"])
+    output = item.get("aggregated_output")
+    if isinstance(output, str):
+        call["output_chars"] = len(output)
+        evidence = auth_output_tail(output)
+        if evidence:
+            call["output_tail"] = evidence
     if isinstance(item.get("exit_code"), int):
         call["exit_code"] = item["exit_code"]
     return call
@@ -148,7 +152,9 @@ class CodexBackend(OneShotCliBackend):
         )
 
     def _build_cmd(self) -> list[str]:
-        cmd = ["codex", "exec", "--json", "--sandbox", self.sandbox]
+        # Unattended runs must never pause for approval; from 0.174.0 `codex exec` applies the
+        # configured/default (on-request) policy unless it is set explicitly.
+        cmd = ["codex", "exec", "--json", "-c", 'approval_policy="never"', "--sandbox", self.sandbox]
         if self.model:
             cmd += ["--model", self.model]
         return cmd

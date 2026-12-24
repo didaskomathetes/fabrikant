@@ -468,6 +468,171 @@ def test_agent_done_returns_output_and_usage(monkeypatch):
     assert res["usage"]["cost_usd"] == 0.01
 
 
+def test_agent_done_with_github_auth_failure_fails_as_environment(monkeypatch):
+    """A clean session exit is not a pass when its final answer reports a GitHub auth failure (#534)."""
+    done = {
+        "status": "done",
+        "text": (
+            "Blocked — push and replies not posted: the sandbox GitHub token expired during the run "
+            "(401 Bad credentials, exp passed; no refresh material in the sandbox)."
+        ),
+        "tokens": {"input": 5, "output": 3},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+    assert "authentication failure" in res["summary"]
+    assert "401 Bad credentials" in res["output"]
+    assert res["usage"]["total_tokens"] == 8
+
+
+def test_agent_done_mentions_auth_words_in_normal_prose_still_passes(monkeypatch):
+    done = {
+        "status": "done",
+        "text": "Updated the expired-token refresh test; no GitHub errors remain.",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Fixed the 401 Unauthorized handler.",
+        "handled the case where the token expired in the test fixture",
+    ],
+)
+def test_agent_done_auth_words_in_normal_prose_variants_still_pass(monkeypatch, text):
+    done = {"status": "done", "text": text, "tokens": {}, "cost": 0, "tools": []}
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is True
+
+
+def test_agent_done_tool_call_auth_failure_with_neutral_summary_fails(monkeypatch):
+    """A tool call rejected with 401 is not a pass even when the final summary looks clean (#534)."""
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {"input": 5, "output": 3},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "status": "completed",
+                "exit_code": 0,
+                "output_tail": "fatal: remote: 401 Unauthorized",
+            }
+        ],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+    assert "authentication failure" in res["summary"]
+    assert "401 Unauthorized" in res["output"]
+
+
+_AUTH_ERROR_LINE = "remote: token expired"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"tool": "Read", "status": "completed", "output_tail": _AUTH_ERROR_LINE},
+        {"tool": "Edit", "status": "error", "output_tail": _AUTH_ERROR_LINE},
+        {
+            "tool": "bash",
+            "input": {"command": "grep -rn expired tests"},
+            "exit_code": 0,
+            "output_tail": _AUTH_ERROR_LINE,
+        },
+        {"tool": "bash", "input": {"command": "pytest -q"}, "exit_code": 1, "output_tail": "401 Unauthorized"},
+        {
+            "tool": "bash",
+            "input": {"command": "gh pr diff 1"},
+            "status": "completed",
+            "output_tail": '+ "token expired"',
+        },
+        {"tool": "bash", "input": {"command": "git push"}, "status": "completed", "output": _AUTH_ERROR_LINE},
+        {"tool": "bash", "state": {"status": "completed", "input": {"command": "cat f"}, "output": _AUTH_ERROR_LINE}},
+    ],
+)
+def test_tool_output_that_only_quotes_an_auth_failure_is_no_evidence(call):
+    """Reading, searching or testing auth code must not turn a clean session into an auth failure (#534)."""
+    assert agent_step._tool_call_auth_evidence(call) == ""
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {
+            "tool": "bash",
+            "input": {"command": "git push | tail"},
+            "status": "completed",
+            "output_tail": _AUTH_ERROR_LINE,
+        },
+        {"tool": "bash", "input": {"command": "python -m fabrikant.push"}, "exit_code": 1, "error": _AUTH_ERROR_LINE},
+        {"tool": "bash", "input": {"command": "cat <<EOF…"}, "status": "completed", "output_tail": _AUTH_ERROR_LINE},
+        {"tool": "mcp__github__add_comment", "status": "error", "output_tail": "401 Bad credentials"},
+        {"tool": "bash", "state": {"status": "error", "input": {"command": "gh pr view"}, "error": _AUTH_ERROR_LINE}},
+    ],
+)
+def test_rejected_github_call_is_auth_evidence(call):
+    assert agent_step._tool_call_auth_evidence(call)
+
+
+def test_agent_done_reading_auth_code_still_passes(monkeypatch):
+    """The transcript of a session that read `failures.py` carries the raw file content (#534)."""
+    done = {"status": "done", "text": "Done.", "tokens": {}, "cost": 0, "tools": ["read"]}
+    state = {"status": "completed", "input": {"filePath": "failures.py"}, "output": 'r"bad credentials|token expired"'}
+    res, _ = _run(monkeypatch, [done], transcript=[{"parts": [{"type": "tool", "tool": "read", "state": state}]}])
+    assert res["ok"] is True
+
+
+def test_agent_done_auth_failure_redacts_the_final_text(monkeypatch):
+    secret = "ghp_" + "a" * 36
+    monkeypatch.setattr("fabrikant.secrets._runtime_secrets", [secret])
+    done = {
+        "status": "done",
+        "text": f"Push failed: 401 Unauthorized for {secret}",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert secret not in res["output"] and secret not in res["summary"]
+
+
+def test_agent_done_transcript_tool_auth_failure_fails(monkeypatch):
+    done = {"status": "done", "text": "Done.", "tokens": {}, "cost": 0, "tools": []}
+    transcript = [{"parts": [{"type": "tool", "state": {"status": "error", "output": "remote: token expired"}}]}]
+    res, _ = _run(monkeypatch, [done], transcript=transcript)
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+    assert "token expired" in res["output"]
+
+
+def test_agent_done_stderr_auth_failure_fails(monkeypatch):
+    done = {
+        "status": "done",
+        "text": "Done.",
+        "stderr_tail": "fatal: remote: 401 Unauthorized",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+    assert "401 Unauthorized" in res["output"]
+
+
 def test_agent_failed_returns_error_text(monkeypatch):
     failed = {"status": "failed", "text": "LLM 500", "tokens": {}, "cost": 0, "tools": []}
     res, fake = _run(monkeypatch, [failed])
@@ -584,6 +749,52 @@ class _RetryFakeBackend:
 
     def cancel(self, sid, workdir):
         self.cancelled += 1
+
+
+class _OneShotRetryFake(agent_step.OneShotCliBackend):
+    """One-shot CLI fake with per-attempt poll sequences (for identity env refresh tests)."""
+
+    name = "fakecli"
+
+    def __init__(self, sequences, on_poll=None):
+        super().__init__()
+        self._sequences = [list(s) for s in sequences]
+        self.attempt = 0
+        self.cancelled = 0
+        self.on_poll = on_poll
+        self.env_at_prompt: list[dict[str, str]] = []
+        self.prompts: list[str] = []
+
+    def health(self):
+        return True
+
+    def diagnose(self):
+        return None
+
+    def create_task(self, workdir, title, permissions=None):
+        self.attempt += 1
+        return f"ses_{self.attempt}"
+
+    def send_prompt(self, sid, prompt, workdir):
+        self.env_at_prompt.append(dict(self.extra_env))
+        self.prompts.append(prompt)
+
+    def poll(self, sid, workdir):
+        if self.on_poll:
+            self.on_poll(self.attempt)
+        seq = self._sequences[self.attempt - 1]
+        if len(seq) > 1:
+            return seq.pop(0)
+        return seq[0]
+
+    def transcript(self, sid, workdir):
+        return []
+
+    def cancel(self, sid, workdir):
+        self.cancelled += 1
+
+    def partial_output(self, sid):
+        return {}
 
 
 def _run_retry(monkeypatch, fake, step_extra=None, workdir="/tmp/wd"):
@@ -770,6 +981,317 @@ def test_agent_transient_stream_error_retries_exhausted_stays_transient(monkeypa
     assert res["ok"] is False
     assert res["failure_kind"] == "transient"
     assert fake.attempt == 3
+
+
+_LOST_SANDBOX = {"status": "failed", "text": "fabrikant k8s: exec session ended", "exit_code": 75}
+
+
+def test_agent_lost_sandbox_exit_code_restarts_the_session(monkeypatch):
+    """#1012: exit 75 without another statement is transient and uses the step's session restarts."""
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[_LOST_SANDBOX], [done]]))
+    assert res["ok"] is True and fake.attempt == 2
+
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[_LOST_SANDBOX]] * 2), {"retries": 1})
+    assert res["ok"] is False and res["failure_kind"] == "transient" and res["exit_code"] == 75
+    assert fake.attempt == 2
+
+
+_NOT_STARTED_SANDBOX = {
+    "status": "failed",
+    "text": "fabrikant k8s: runtime unavailable",
+    "exit_code": 75,
+    "sandbox_not_started": True,
+}
+
+
+def _done_session() -> dict:
+    return {"status": "done", "text": "done", "tokens": {}, "cost": 0.0, "tools": []}
+
+
+def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
+    """#595/#1012: the agent may have pushed or replied; neither a session restart nor a run retry
+    (`retry.on: [transient]`) may repeat that because of the exit code alone."""
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_LOST_SANDBOX]] * 3)
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert fake.attempt == 1
+
+
+def test_agent_never_started_sandbox_restarts_with_github_identity_and_unchanged_prompt(monkeypatch):
+    """#1016: a runtime-proven never-started sandbox restarts within retries even with a github_identity;
+    no GitHub action was possible, so the prompt needs no interrupted-session warning."""
+    from fabrikant.i18n import t
+
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_done_session()]])
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is True and fake.attempt == 2
+    assert fake.prompts == ["hello", "hello"]
+    assert t("steps.agent.earlier_session_interrupted") not in fake.prompts[1]
+
+
+def test_agent_lost_sandbox_with_identity_restarts_with_setting_and_warns(monkeypatch):
+    """#1016: `restart_on_lost_sandbox: true` opts in to restarting a lost-midway sandbox with an identity;
+    the fresh prompt warns about the earlier session and the first prompt stays unchanged."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    from fabrikant.i18n import t
+
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_LOST_SANDBOX], [_done_session()]])
+    step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
+    res, _, _ = _run_retry(monkeypatch, fake, step)
+    assert res["ok"] is True and fake.attempt == 2
+    note = t("steps.agent.earlier_session_interrupted")
+    assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
+    assert fake.prompts[1] == "hello" + note
+    assert "interrupted" in note.lower()
+    assert "pushed" in note.lower()
+    assert "comments" in note.lower() and "replies" in note.lower()
+
+
+def test_restarted_prompt_omits_warning_without_identity(monkeypatch):
+    fake = _OneShotRetryFake([[_LOST_SANDBOX], [_done_session()]])
+    res, _, _ = _run_retry(monkeypatch, fake)
+    assert res["ok"] is True and fake.attempt == 2
+    assert fake.prompts == ["hello", "hello"]
+
+
+def test_restarted_prompt_warns_only_after_an_attempt_that_may_have_acted(monkeypatch):
+    """A never-started first attempt leaves no warning on the retry; once a later attempt ran, the next
+    retry gets the warning."""
+    from fabrikant.i18n import t
+
+    _set_identity_token(monkeypatch)
+    fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_LOST_SANDBOX], [_done_session()]])
+    step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
+    res, _, _ = _run_retry(monkeypatch, fake, step)
+    assert res["ok"] is True and fake.attempt == 3
+    note = t("steps.agent.earlier_session_interrupted")
+    assert fake.prompts[0] == "hello"
+    assert fake.prompts[1] == "hello"
+    assert fake.prompts[2] == "hello" + note
+
+
+def test_session_failure_never_started_overrides_github_identity():
+    for last in (
+        {"text": "x", "exit_code": 75, "sandbox_not_started": True},
+        {"text": "x", "sandbox_not_started": True, "result_rejected": True, "failure_kind": "outcome"},
+    ):
+        assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
+
+
+def test_session_failure_lost_sandbox_setting_allows_transient_with_github_identity():
+    last = {"text": "x", "exit_code": 75}
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "unknown"
+    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "transient"
+    assert (
+        agent_step._session_failure(
+            {"text": "x", "exit_code": 126}, acts_on_github=True, restart_on_lost_sandbox=True
+        ).kind
+        == "environment"
+    )
+
+
+def test_session_failed_passes_never_started_and_lost_sandbox_settings():
+    last = {"status": "failed", "text": "x", "exit_code": 75}
+    never_started = {**last, "sandbox_not_started": True}
+    assert (
+        agent_step._session_failed(never_started, "s1", {}, lambda _line: None, acts_on_github=True)["failure_kind"]
+        == "transient"
+    )
+    assert (
+        agent_step._session_failed(
+            last, "s1", {}, lambda _line: None, acts_on_github=True, restart_on_lost_sandbox=True
+        )["failure_kind"]
+        == "transient"
+    )
+    assert (
+        agent_step._session_failed(last, "s1", {}, lambda _line: None, acts_on_github=True)["failure_kind"] == "unknown"
+    )
+
+
+@pytest.mark.parametrize(
+    ("last", "kind", "restart"),
+    [
+        ({"text": "", "exit_code": 75}, "transient", "transient"),
+        ({"text": "boom", "exit_code": 127}, "environment", None),
+        ({"text": "boom", "exit_code": 1}, "unknown", None),
+        ({"text": "boom", "exit_code": 125}, "unknown", None),
+        ({"text": "boom", "exit_code": 137}, "unknown", None),  # signals are not restarted
+        ({"text": "boom", "exit_code": -9}, "unknown", None),
+        ({"text": "boom"}, "unknown", None),  # backend without exit code
+        # A more specific statement wins over the exit code.
+        ({"text": "invalid api key", "exit_code": 75}, "auth", None),
+        ({"text": "boom", "failure_kind": "outcome", "exit_code": 75}, "outcome", None),
+        ({"text": "all done", "prose_failure": True, "exit_code": 75}, "outcome", "prose"),
+        ({"text": "Sandbox: path touches .git", "result_rejected": True, "exit_code": 75}, "unknown", None),
+    ],
+)
+def test_session_failure_uses_the_exit_code_last(last, kind, restart):
+    failure = agent_step._session_failure(last)
+    assert failure.kind == kind
+    assert agent_step._restart_reason(last, failure) == restart
+
+
+def test_session_failure_exit_code_for_an_agent_acting_on_github():
+    """Only the temporary class is withheld; a text-classified transient error restarts as before."""
+    assert agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True).kind == "unknown"
+    assert agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True).kind == "environment"
+    last = {"text": "connection reset", "exit_code": 75}
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
+
+
+def _identity_retry_step(role="reviewer"):
+    return {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hello",
+        "model": "m",
+        "timeout": 100,
+        "github_identity": role,
+    }
+
+
+def _set_identity_token(monkeypatch, value="qa-token"):
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", value)
+    monkeypatch.delenv("GITHUB_REVIEWER_TOKEN_EXPIRES_AT", raising=False)
+
+
+def test_agent_failed_identity_auth_error_retries_with_fresh_token(monkeypatch):
+    """A sandbox token expiry/auth rejection with an identity is transient and retries with the current token (#534)."""
+    _set_identity_token(monkeypatch, "tok-old")
+    failed = {"status": "failed", "text": "remote: token expired", "tokens": {"input": 2, "output": 1}, "cost": 0}
+    done = {"status": "done", "text": "done", "tokens": {"input": 3, "output": 1}, "cost": 0.0, "tools": []}
+
+    def on_poll(attempt):
+        if attempt == 1:
+            monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "tok-new")
+
+    fake = _OneShotRetryFake([[failed], [done]], on_poll=on_poll)
+    res, _, emits = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is True and fake.attempt == 2
+    assert fake.env_at_prompt[1]["GH_TOKEN"] == "tok-new"
+    assert fake.env_at_prompt[1]["GITHUB_TOKEN"] == "tok-new"
+    assert fake.env_at_prompt[1]["FABRIKANT_RUN_ID"] == "r1"
+    assert res["usage"]["total_tokens"] == 7
+    assert any("retry" in line.lower() for line in emits)
+
+
+def test_agent_failed_identity_auth_error_exhausted_stays_transient(monkeypatch):
+    _set_identity_token(monkeypatch)
+    failed = {"status": "failed", "text": "remote: token expired", "tokens": {}, "cost": 0}
+    res, fake, _ = _run_retry(monkeypatch, _OneShotRetryFake([[failed]]), _identity_retry_step() | {"retries": 0})
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.TRANSIENT
+    assert fake.attempt == 1
+
+
+def test_agent_done_identity_tool_auth_failure_retries_with_fresh_token(monkeypatch):
+    """A clean-looking done session whose tool call hit 401 retries with a refreshed identity token (#534)."""
+    _set_identity_token(monkeypatch, "tok-old")
+    done_auth = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {"input": 2, "output": 1},
+        "cost": 0.0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "status": "error",
+                "output_tail": "fatal: remote: 401 Unauthorized",
+            }
+        ],
+    }
+    done = {
+        "status": "done",
+        "text": "Pushed and replied.",
+        "tokens": {"input": 3, "output": 1},
+        "cost": 0.0,
+        "tools": [],
+    }
+
+    def on_poll(attempt):
+        if attempt == 1:
+            monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "tok-new")
+
+    fake = _OneShotRetryFake([[done_auth], [done]], on_poll=on_poll)
+    res, _, emits = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is True and fake.attempt == 2
+    assert res["output"] == "Pushed and replied."
+    assert fake.env_at_prompt[1]["GH_TOKEN"] == "tok-new"
+    assert res["usage"]["total_tokens"] == 7
+    assert any("retry" in line.lower() for line in emits)
+    from fabrikant.i18n import t
+
+    note = t("steps.agent.earlier_session_interrupted")
+    assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
+    assert fake.prompts[1] == "hello" + note
+
+
+def test_agent_done_identity_auth_failure_exhausted_is_transient(monkeypatch):
+    _set_identity_token(monkeypatch)
+    done = {
+        "status": "done",
+        "text": "Blocked — push failed: 401 Unauthorized",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, fake, _ = _run_retry(monkeypatch, _OneShotRetryFake([[done]]), _identity_retry_step() | {"retries": 0})
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.TRANSIENT
+    assert fake.attempt == 1
+
+
+def test_agent_sandbox_expiring_token_fails_fast_as_transient(monkeypatch):
+    """A sandboxed identity whose token is about to expire fails before the session starts (#534)."""
+    from fabrikant import sandbox
+
+    _set_identity_token(monkeypatch)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN_EXPIRES_AT", "2000-01-01T00:00:00Z")
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    fake = _OneShotRetryFake([])
+    created: list[tuple] = []
+    fake.create_task = lambda *a, **k: created.append(a) or "ses"
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    emits: list[str] = []
+    res = agent_step._step_agent(ctx, _identity_retry_step(), emits.append)
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.TRANSIENT
+    assert res["reason"] == "github-token-expiry"
+    assert not created
+    from fabrikant.i18n import t
+
+    expected = t("gitops.github_token_expiring", role="reviewer", seconds=0)
+    assert expected in res["summary"]
+    assert any(expected in line for line in emits)
+
+
+def test_agent_sandbox_token_must_outlive_the_step_timeout(monkeypatch, tmp_path):
+    """The preflight measures the token against the step's own timeout (#534)."""
+    _set_identity_token(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN_EXPIRES_AT", str(agent_step.time.time() + 3000))
+    monkeypatch.setattr(agent_step.sandbox, "sandbox_enabled", lambda env=None: True)
+    assert agent_step._sandbox_github_token_error("reviewer", 5400, lambda _line: None)
+    assert agent_step._sandbox_github_token_error("reviewer", 600, lambda _line: None) is None
+
+
+def test_agent_sandbox_fresh_token_passes_preflight(monkeypatch):
+    from fabrikant import sandbox
+
+    _set_identity_token(monkeypatch)
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN_EXPIRES_AT", "2999-01-01T00:00:00Z")
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    fake = _FakeCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    res = agent_step._step_agent(ctx, _identity_retry_step(), print)
+    assert res["summary"] == "stop"  # reached the health gate, no expiry refusal
+    assert fake.extra_env["GH_TOKEN"] == "qa-token"
 
 
 def test_restart_reason_prefers_prose_then_transient():
@@ -1629,3 +2151,181 @@ def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
     with pytest.raises(RuntimeError, match="cancel failed"):
         agent_step._step_agent(ctx, step, lambda m: None)
     assert cancels == ["ses_fake", "ses_fake"]
+
+
+def test_auth_failure_is_logged_and_not_retried(monkeypatch):
+    """Issue #543: an auth failure names the fix and is never restarted."""
+    from fabrikant.runmodel import FailureKind
+
+    events = []
+    calls = []
+
+    class AuthBackend:
+        name = "claude_code"
+        extra_env = {}
+        result_refs = ()
+        retry_rejected_result = True
+
+        def health(self):
+            return True
+
+        def create_task(self, *a):
+            calls.append(a)
+            return "s1"
+
+        def send_prompt(self, *a):
+            pass
+
+        def poll(self, *a):
+            return {
+                "status": "failed",
+                "text": "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY",
+                "failure_kind": "auth",
+            }
+
+        def transcript(self, *a):
+            return []
+
+        def cancel(self, *a):
+            pass
+
+    monkeypatch.setattr(agent_step, "known_backends", lambda: ["claude_code"])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a: AuthBackend())
+    step = {"name": "agent", "type": "agent", "backend": "claude_code", "model": "opus", "prompt": "hi", "retries": 2}
+    res = agent_step._step_agent_backend(
+        {"project": "p", "run_id": "r", "spec_path": "/tmp"}, step, events.append, "claude_code", "hi"
+    )
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.AUTH.value
+    assert len(calls) == 1  # no retry
+    assert any(
+        "ANTHROPIC_API_KEY" in line and "authentication failed" in line.lower() or "authentifizierung" in line.lower()
+        for line in events
+    )
+
+
+def _agent_run(ctx: dict) -> agent_step._AgentRun:
+    """An `_AgentRun` for the helper tests; its backend is never called."""
+    return agent_step._AgentRun(
+        be=None,  # pyright: ignore[reportArgumentType]
+        backend_name="fake",
+        model="m",
+        ctx=ctx,
+        sname="agent",
+        permissions=None,
+        emit=lambda _line: None,
+        prompt="p",
+        billing=agent_step.Billing.UNKNOWN,
+        identity_role="",
+        stale_after=0,
+        workdir=".",
+        timeout=1,
+        max_retries=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("ctx", "cancelable", "waited_for"),
+    [
+        ({"project": "p", "run_id": "r"}, True, ("p", "r")),
+        ({"run_id": "r"}, False, (None, "r")),
+        ({}, False, (None, None)),
+    ],
+)
+def test_agent_run_cancel_needs_project_and_run(monkeypatch, ctx, cancelable, waited_for):
+    waits = []
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id: True)
+    monkeypatch.setattr(
+        agent_step.cancellation, "wait", lambda delay, *, project, run_id: waits.append((delay, project, run_id))
+    )
+    run = _agent_run(ctx)
+    assert run.cancelable is cancelable
+    assert run.cancel_requested() is cancelable
+    run.wait(3)
+    assert waits == [(3, *waited_for)]
+
+
+def test_cancel_while_waiting_flushes_the_session(monkeypatch):
+    """A cancel request between two polls stops the backend session before RunCanceled leaves the step."""
+
+    def canceled(_delay, **_kwargs):
+        raise agent_step.cancellation.RunCanceled()
+
+    flushed = []
+    monkeypatch.setattr(agent_step.cancellation, "wait", canceled)
+    monkeypatch.setattr(agent_step, "_cancel_and_flush_agent", lambda _be, sid, *_args: flushed.append(sid))
+    attempt = agent_step._AgentAttempt(
+        0, "ses_1", 0.0, agent_step._ToolCallCounter("fake", "m"), agent_step._Progress(started=0.0)
+    )
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._wait_in_attempt(_agent_run({"project": "p", "run_id": "r"}), attempt, 1)
+    assert flushed == ["ses_1"]
+
+
+# ---------------------------------------------------------------- Copilot structured session.error events
+def _copilot_event(error_type=None, error_code=None, status_code=None, message="failed"):
+    data = {"message": message}
+    if error_type is not None:
+        data["errorType"] = error_type
+    if error_code is not None:
+        data["errorCode"] = error_code
+    if status_code is not None:
+        data["statusCode"] = status_code
+    stream = (
+        json.dumps({"type": "session.start", "data": {"sessionId": "s1"}})
+        + "\n"
+        + json.dumps({"type": "session.error", "data": data})
+        + "\n"
+        + json.dumps({"type": "result", "exitCode": 1, "usage": {}})
+        + "\n"
+    )
+    from fabrikant.backends.copilot import CopilotBackend
+
+    return CopilotBackend()._parse(stream, "", 1)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "kind"),
+    [
+        ("quota", "environment"),
+        ("authentication", "auth"),
+        ("authorization", "environment"),
+        ("policy", "environment"),
+        ("context_limit", "outcome"),
+    ],
+)
+def test_agent_copilot_structured_error_kind_no_restart(monkeypatch, error_type, kind):
+    failed = _copilot_event(error_type, message="provider rejected the request")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
+    assert res["ok"] is False
+    assert res["failure_kind"] == kind
+    assert fake.attempt == 1  # environment/auth/outcome never restart
+
+
+def test_agent_copilot_quota_message_stays_visible(monkeypatch):
+    failed = _copilot_event("quota", message="You have exceeded your monthly quota")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]]))
+    assert res["failure_kind"] == "environment"
+    assert "You have exceeded your monthly quota" in res["summary"]
+    assert fake.attempt == 1
+
+
+def test_agent_copilot_short_rate_limit_restarts(monkeypatch):
+    failed = _copilot_event("rate_limit", message="You have exceeded your monthly quota")
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
+    assert res["ok"] is True and fake.attempt == 2
+    assert "Retry" in "\n".join(emits)
+
+
+def test_agent_copilot_long_window_rate_limit_does_not_restart(monkeypatch):
+    failed = _copilot_event("rate_limit", "user_weekly_rate_limited", message="Weekly limit reached")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
+    assert res["failure_kind"] == "environment"
+    assert fake.attempt == 1
+
+
+def test_agent_copilot_status_401_is_auth_without_restart(monkeypatch):
+    failed = _copilot_event("query", status_code=401, message="bad token")
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
+    assert res["failure_kind"] == "auth"
+    assert fake.attempt == 1

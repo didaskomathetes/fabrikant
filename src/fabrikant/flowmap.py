@@ -854,6 +854,20 @@ def _entry_edges(fmap: FlowMap, loop: str, ldef: Mapping[str, Any]) -> None:
         fmap.edges.append(FlowEdge(f"{nid}->{loop}", nid, loop_node_id(loop), EdgeKind.ENTRY, trigger=i))
 
 
+def _step_round_bound(step: Mapping[str, Any]) -> int:
+    """Configured repair-round bound: a shell gate's ``fix_round.max`` (ADR 0097) or a
+    ``pr_review`` step's ``max_rounds`` (ADR 0039); 0 when none."""
+    fix = parse_fix_round(dict(step))
+    if fix is not None:
+        return fix.max
+    if str(step.get("type") or "") != "pr_review":
+        return 0
+    try:
+        return max(0, int(step.get("max_rounds", 2)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _walk_steps(
     fmap: FlowMap, loop: str, ldef: Mapping[str, Any], consumers: list[Consumer], repo: str
 ) -> tuple[list[StepInfo], list[Handoff]]:
@@ -905,10 +919,14 @@ def _walk_steps(
                     f"{loop}#{i}->{HUMAN_NODE}", src, HUMAN_NODE, EdgeKind.GATE, step=i, label=str(step.get("type"))
                 )
             )
-        fix = parse_fix_round(dict(step))
         steps.append(
             StepInfo(
-                i, str(step.get("type") or "?"), str(step.get("name") or ""), gate, tuple(made), fix.max if fix else 0
+                i,
+                str(step.get("type") or "?"),
+                str(step.get("name") or ""),
+                gate,
+                tuple(made),
+                _step_round_bound(step),
             )
         )
         handoffs += made

@@ -184,3 +184,44 @@ def test_custom_thresholds(monkeypatch):
 def test_missing_repo_raises():
     with pytest.raises(ValueError, match="repo"):
         human_gate._step_human_gate(_ctx(), {}, lambda m: None)
+
+
+def test_llm_check_preserves_copilot_structured_failure_class(monkeypatch, tmp_path):
+    """The `human_gate` LLM check keeps the `environment` class of a Copilot quota failure."""
+    import json
+
+    from fabrikant import gitops, llm_cli
+    from fabrikant.steps import llm as llm_step
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(gitops, "_gh_api", lambda *a, **k: FILES_SMALL)
+    stream = (
+        "\n".join(
+            [
+                json.dumps({"type": "session.start", "data": {"sessionId": "s1"}}),
+                json.dumps(
+                    {
+                        "type": "session.error",
+                        "data": {"errorType": "quota", "message": "You have exceeded your monthly quota"},
+                    }
+                ),
+                json.dumps({"type": "result", "exitCode": 1, "usage": {}}),
+            ]
+        )
+        + "\n"
+    )
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        return backend._parse(stream, "copilot exited with code 1", 1)
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    monkeypatch.setattr(llm_cli, "_WORKDIR", tmp_path / "llm-cli")
+    monkeypatch.setattr(
+        llm_step,
+        "_resolve_provider",
+        lambda step: {"name": "copilot", "url": "", "cli": "copilot", "model": "m", "key": ""},
+    )
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r"}, lambda m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "You have exceeded your monthly quota" in res["summary"]

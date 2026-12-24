@@ -264,6 +264,22 @@ class TestGitLabBehaviour:
         with pytest.raises(HostingNotSupported):
             GitLabProvider().update_branch("o/n", 1)
 
+    def test_default_branch_reads_the_project(self, monkeypatch):
+        calls: list[str] = []
+
+        def fake_request(self_, method, path, payload=None, *, raw=False):
+            calls.append(f"{method} {path}")
+            return {"default_branch": "trunk"}
+
+        monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+        assert GitLabProvider().default_branch("o/n") == "trunk"
+        assert calls == ["GET /projects/o%2Fn"]
+
+    @pytest.mark.parametrize("raw", [{}, {"default_branch": None}, {"default_branch": ""}])
+    def test_default_branch_missing_is_empty(self, monkeypatch, raw):
+        monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: raw)
+        assert GitLabProvider().default_branch("o/n") == ""
+
     def test_issue_dependencies_not_supported(self):
         with pytest.raises(HostingNotSupported):
             GitLabProvider().issue_dependencies("o/n", 1)
@@ -412,6 +428,66 @@ class TestGitLabApiSurface:
         _install(monkeypatch, rec)
         assert GitLabProvider().get_issue("o/n", 7).number == 7
 
+    def test_issue_from_milestone_and_id(self):
+        from fabrikant.hosting.gitlab import _issue_from
+
+        out = _issue_from({"iid": 5, "id": 105, "milestone": {"id": 7, "iid": 1}})
+        assert out.milestone == 7 and out.id == 105
+        assert _issue_from({"iid": 5}).id == 5
+        assert _issue_from({"iid": 5, "milestone": {"id": True}}).milestone is None
+        assert _issue_from({"iid": 5, "milestone": {"id": "x"}}).milestone is None
+        assert _issue_from({"iid": 5, "milestone": None}).milestone is None
+
+    def test_create_issue_with_milestone(self, monkeypatch):
+        rec = _Recorder({"/issues": {"iid": 3, "id": 103, "milestone": {"id": 7}}})
+        _install(monkeypatch, rec)
+        out = GitLabProvider().create_issue("o/n", "t", milestone=7)
+        assert out.milestone == 7
+        assert rec.calls[0][2] == {"title": "t", "description": "", "milestone_id": 7}
+
+    def test_issue_milestone_and_set(self, monkeypatch):
+        rec = _Recorder({"/issues/7": {"iid": 7, "milestone": {"id": 7}}, "/issues/8": {"iid": 8, "project_id": 42}})
+        _install(monkeypatch, rec)
+        p = GitLabProvider()
+        assert p.issue_milestone("o/n", 7) == 7
+        p.set_issue_milestone("o/n", 8, 7)
+        assert rec.calls[-1][:2] == ("PUT", "/projects/o%2Fn/issues/8")
+        assert rec.calls[-1][2] == {"milestone_id": 7}
+        p.set_issue_milestone("o/n", 8, None)
+        assert rec.calls[-1][2] == {"milestone_id": 0}
+
+    def test_add_sub_issue_links_related_issue(self, monkeypatch):
+        rec = _Recorder(
+            {
+                "/issues/10": {"iid": 10, "id": 1010, "project_id": 42},
+                "/issues": {"iid": 11, "id": 1011, "project_id": 42},
+            }
+        )
+        _install(monkeypatch, rec)
+        p = GitLabProvider()
+        p.get_issue("o/n", 10)
+        child = p.create_issue("o/n", "child")
+        assert child.id is not None
+        p.add_sub_issue("o/n", 10, sub_issue_id=child.id)
+        method, path, payload = rec.calls[-1]
+        assert (method, path) == ("POST", "/projects/o%2Fn/issues/10/links")
+        assert payload == {"target_project_id": 42, "target_issue_iid": 11, "link_type": "relates_to"}
+
+    def test_add_sub_issue_fetches_project_id_and_uses_id_as_iid(self, monkeypatch):
+        rec = _Recorder({"/projects/o%2Fn": {"id": 42}})
+        _install(monkeypatch, rec)
+        GitLabProvider().add_sub_issue("o/n", 10, sub_issue_id=11)
+        assert rec.calls[0][:2] == ("GET", "/projects/o%2Fn")
+        assert rec.calls[1][2]["target_project_id"] == 42
+        assert rec.calls[1][2]["target_issue_iid"] == 11
+
+    def test_add_sub_issue_project_id_fallback(self, monkeypatch):
+        rec = _Recorder()
+        _install(monkeypatch, rec)
+        p = GitLabProvider()
+        p.add_sub_issue("o/n", 10, sub_issue_id=11)
+        assert rec.calls[-1][2]["target_project_id"] == "o%2Fn"
+
     def test_edit_issue_title_body(self, monkeypatch):
         rec = _Recorder({"/issues/7": {"iid": 7}})
         _install(monkeypatch, rec)
@@ -539,6 +615,7 @@ class TestGitLabApiSurface:
     def test_commit_files_create_delete_author(self, monkeypatch):
         rec = _Recorder({"/repository/commits": {"id": "abc123"}})
         _install(monkeypatch, rec)
+        monkeypatch.setattr(GitLabProvider, "_file_exists", lambda self_, ref, path, revision: False)
         sha = GitLabProvider().commit_files(
             "o/n",
             "feat",
@@ -559,6 +636,7 @@ class TestGitLabApiSurface:
     def test_commit_files_no_author(self, monkeypatch):
         rec = _Recorder({"/repository/commits": {"id": "abc"}})
         _install(monkeypatch, rec)
+        monkeypatch.setattr(GitLabProvider, "_file_exists", lambda self_, ref, path, revision: False)
         GitLabProvider().commit_files("o/n", "feat", "m", [{"path": "a", "content": "1"}])
         payload = rec.calls[0][2]
         assert payload is not None and "author_name" not in payload
@@ -754,6 +832,74 @@ class TestGitHubCompare:
         )
         res = GitHubProvider().compare("o/n", "main", "feat")
         assert (res.ahead_by, res.behind_by) == (3, 1)
+
+
+# --------------------------------------------------------------------------- GitHub sub-issues and milestones
+
+
+class TestGitHubSubIssuesAndMilestones:
+    def _record(self, monkeypatch, *responses):
+        """Fake ``_api`` returning ``responses`` in order and recording calls."""
+        calls: list[tuple[str, str, dict | None]] = []
+        queue = list(responses)
+
+        def fake(self_, method, path, payload=None):
+            calls.append((method, path, payload))
+            return queue.pop(0) if queue else {}
+
+        monkeypatch.setattr(GitHubProvider, "_api", fake)
+        return calls
+
+    def test_add_sub_issue_posts_child_id_to_parent(self, monkeypatch):
+        calls = self._record(monkeypatch, {})
+        GitHubProvider().add_sub_issue("o/r", 12, sub_issue_id=101)
+        assert calls == [("POST", "/repos/o/r/issues/12/sub_issues", {"sub_issue_id": 101})]
+
+    def test_issue_milestone_returns_parent_milestone_number(self, monkeypatch):
+        calls = self._record(monkeypatch, {"number": 12, "milestone": {"number": 7, "title": "v1"}})
+        assert GitHubProvider().issue_milestone("o/r", 12) == 7
+        assert calls == [("GET", "/repos/o/r/issues/12", None)]
+
+    @pytest.mark.parametrize("raw", [{}, {"milestone": None}, {"milestone": {"title": "v1"}}, {"milestone": "?"}])
+    def test_issue_milestone_absent_or_malformed_is_none(self, monkeypatch, raw):
+        self._record(monkeypatch, raw)
+        assert GitHubProvider().issue_milestone("o/r", 12) is None
+
+    def test_issue_milestone_direct_number_and_bool_is_ignored(self, monkeypatch):
+        self._record(monkeypatch, {"milestone": "9"}, {"milestone": True})
+        assert GitHubProvider().issue_milestone("o/r", 12) == 9
+        assert GitHubProvider().issue_milestone("o/r", 12) is None
+
+    def test_create_issue_carries_milestone_when_present(self, monkeypatch):
+        calls = self._record(monkeypatch, {"number": 13, "id": 113, "milestone": {"number": 7}})
+        out = GitHubProvider().create_issue("o/r", "child", "body", ["a"], milestone=7)
+        assert out.milestone == 7
+        assert out.id == 113
+        assert calls == [
+            (
+                "POST",
+                "/repos/o/r/issues",
+                {"title": "child", "body": "body", "labels": ["a"], "milestone": 7},
+            )
+        ]
+
+    def test_create_issue_without_milestone_omits_field(self, monkeypatch):
+        calls = self._record(monkeypatch, {"number": 13})
+        out = GitHubProvider().create_issue("o/r", "child")
+        assert out.milestone is None
+        assert out.id is None
+        assert calls == [("POST", "/repos/o/r/issues", {"title": "child", "body": ""})]
+
+    @pytest.mark.parametrize("raw_id", [None, True, "?", 9])
+    def test_issue_id_from_mapping_is_lenient(self, monkeypatch, raw_id):
+        self._record(monkeypatch, {"number": 13, "id": raw_id})
+        out = GitHubProvider().get_issue("o/r", 13)
+        assert out.id == (9 if raw_id == 9 else None)
+
+    def test_set_issue_milestone_patches_issue(self, monkeypatch):
+        calls = self._record(monkeypatch, {})
+        GitHubProvider().set_issue_milestone("o/r", 13, 7)
+        assert calls == [("PATCH", "/repos/o/r/issues/13", {"milestone": 7})]
 
 
 # --------------------------------------------------------------------------- GitLab errors say what was rejected
@@ -992,7 +1138,16 @@ def test_repo_ref_slug_property():
 
 def test_issue_defaults():
     i = Issue(number=1, title="t", body="", state="open", labels=[], url="")
-    assert i.is_pr is False and i.raw == {}
+    assert i.is_pr is False and i.milestone is None and i.id is None and i.raw == {}
+
+
+def test_issue_positional_raw_does_not_land_in_optional_fields():
+    raw = {"number": 1}
+    i = Issue(1, "t", "", "open", [], "", True, raw)
+    assert i.is_pr is True
+    assert i.milestone is None
+    assert i.id is None
+    assert i.raw == raw
 
 
 def test_pull_request_defaults():
@@ -1151,6 +1306,9 @@ class TestBaseProvider:
             lambda: p.post_review("o/n", 1, event="APPROVE"),
             lambda: p.compare("o/n", "a", "b"),
             lambda: p.issue_dependencies("o/n", 1),
+            lambda: p.add_sub_issue("o/n", 1, sub_issue_id=101),
+            lambda: p.issue_milestone("o/n", 1),
+            lambda: p.set_issue_milestone("o/n", 1, 7),
             lambda: p.commit_files("o/n", "b", "m", []),
         ):
             with pytest.raises(HostingNotSupported):
@@ -1374,11 +1532,9 @@ def test_gitlab_authenticated_login_and_note_order(monkeypatch):
 
 
 def test_port_defaults_for_commits():
-    from fabrikant.hosting.github import GitHubProvider
-
-    # pr_commits is not implemented by the GitHub adapter (port default → HostingNotSupported).
+    # pr_commits is optional on the port: a minimal BaseProvider keeps the documented gap.
     with pytest.raises(HostingNotSupported):
-        GitHubProvider().pr_commits("o/r", 1)
+        _MinimalProvider().pr_commits("o/r", 1)
 
 
 def test_github_commit_parents(monkeypatch):
@@ -1472,11 +1628,83 @@ def test_github_delete_branch_ignores_a_branch_that_is_gone(monkeypatch):
         GitHubProvider().delete_branch("o/n", "b")
 
 
+def test_gitlab_commit_files_updates_existing_and_creates_new_path(monkeypatch):
+    """A target-repo spec change rewrites an existing spec: GitLab requires ``update``, not ``create``."""
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def request(self_, method, path, payload=None, *, raw=False):
+        calls.append((method, path, payload))
+        if method == "GET":
+            if path.startswith("/projects/o%2Fn/repository/files/docs%2Fspec.yaml?ref=s1"):
+                return {"file_path": "docs/spec.yaml"}
+            raise _http_error(404)
+        return {"id": "abc"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", request)
+    sha = GitLabProvider().commit_files(
+        "o/n",
+        "fabrikant/spec-change/dr_1",
+        "m",
+        [
+            {"path": "docs/spec.yaml", "content": "new"},
+            {"path": "docs/new.yaml", "content": "new"},
+            {"path": "old.txt", "deleted": True},
+        ],
+        start_branch="main",
+        start_sha="s1",
+    )
+    assert sha == "abc"
+    assert [path for method, path, _ in calls if method == "GET"] == [
+        "/projects/o%2Fn/repository/files/docs%2Fspec.yaml?ref=s1",
+        "/projects/o%2Fn/repository/files/docs%2Fnew.yaml?ref=s1",
+    ]
+    payload = calls[-1][2]
+    assert payload is not None
+    assert payload["actions"] == [
+        {"action": "update", "file_path": "docs/spec.yaml", "content": "new"},
+        {"action": "create", "file_path": "docs/new.yaml", "content": "new"},
+        {"action": "delete", "file_path": "old.txt"},
+    ]
+
+
+def test_gitlab_commit_files_lookup_uses_start_branch_or_branch_as_revision(monkeypatch):
+    paths: list[str] = []
+
+    def request(self_, method, path, payload=None, *, raw=False):
+        if method == "GET":
+            paths.append(path)
+            raise _http_error(404)
+        return {"id": "abc"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", request)
+    GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}], start_branch="main")
+    GitLabProvider().commit_files("o/n", "b2", "m", [{"path": "a", "content": "1"}])
+    assert [p.split("?", 1)[1] for p in paths] == ["ref=main", "ref=b2"]
+
+
+def test_gitlab_commit_files_lookup_error_propagates(monkeypatch):
+    monkeypatch.setattr(
+        GitLabProvider, "_file_exists", lambda self_, ref, path, revision: (_ for _ in ()).throw(_http_error(500))
+    )
+    with pytest.raises(Exception, match="500|x"):
+        GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}])
+
+
+def test_gitlab_file_exists_only_swallows_404(monkeypatch):
+    monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: {"file_path": "a"})
+    assert GitLabProvider()._file_exists("o/n", "dir/a.py", "s1") is True
+    monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: (_ for _ in ()).throw(_http_error(404)))
+    assert GitLabProvider()._file_exists("o/n", "dir/a.py", "s1") is False
+    monkeypatch.setattr(GitLabProvider, "_request", lambda *a, **k: (_ for _ in ()).throw(_http_error(500)))
+    with pytest.raises(Exception, match="500|x"):
+        GitLabProvider()._file_exists("o/n", "dir/a.py", "s1")
+
+
 def test_gitlab_commit_files_start_sha_and_delete_branch(monkeypatch):
     rec = _Recorder({"/repository/commits": {"id": "abc"}})
     _install(monkeypatch, rec)
     GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}], start_branch="main", start_sha="s1")
-    payload = rec.calls[0][2]
+    payload = next(body for method, _, body in rec.calls if method == "POST")
     assert payload is not None and payload["start_sha"] == "s1" and "start_branch" not in payload
 
     GitLabProvider().delete_branch("o/n", "fabrikant/spec-change/dr_1")
@@ -1546,7 +1774,11 @@ class TestGitHubRequiredChecks:
             ),
         )
         assert checks == RequiredChecks(
-            head_sha="abc", failed=("ci/legacy", "e2e", "test"), pending=("build", "ci/deploy")
+            head_sha="abc",
+            passed=("lint",),
+            neutral=("superseded",),
+            failed=("ci/legacy", "e2e", "test"),
+            pending=("build", "ci/deploy"),
         )
         (payload,) = seen
         assert payload["variables"] == {"owner": "o", "name": "r", "number": 7}
@@ -1559,7 +1791,39 @@ class TestGitHubRequiredChecks:
                 _check_run("test", conclusion="FAILURE"), _check_run("test", status="QUEUED", conclusion=None)
             ),
         )
-        assert checks.failed == () and checks.pending == ("test",)
+        assert checks.failed == () and checks.pending == ("test",) and checks.passed == ()
+
+    def test_a_rerun_red_after_a_pending_run_is_red(self, monkeypatch):
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("test", status="IN_PROGRESS", conclusion=None),
+                _check_run("test", conclusion="FAILURE"),
+            ),
+        )
+        assert checks.passed == () and checks.failed == ("test",) and checks.pending == ()
+
+    def test_a_queued_rerun_without_a_timestamp_wins_regardless_of_order(self, monkeypatch):
+        red = _check_run("test", conclusion="FAILURE")
+        red["startedAt"] = "2026-01-01T00:00:00Z"
+        queued = _check_run("test", status="QUEUED", conclusion=None)
+        assert queued.get("startedAt") is None and queued.get("completedAt") is None
+        for contexts in ((queued, red), (red, queued)):
+            checks, _ = self._ask(monkeypatch, _rollup_answer(*contexts))
+            assert checks.passed == () and checks.failed == () and checks.pending == ("test",)
+
+    def test_neutral_conclusions_are_not_green(self, monkeypatch):
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("ok", conclusion="SUCCESS"),
+                *(_check_run(n, conclusion=n.upper()) for n in ("cancelled", "skipped", "neutral", "stale")),
+            ),
+        )
+        assert checks.passed == ("ok",)
+        assert checks.neutral == ("cancelled", "neutral", "skipped", "stale")
+        assert checks.failed == () and checks.pending == ()
+        assert checks.check_states()["cancelled"] == "neutral"
 
     def test_no_checks_yet(self, monkeypatch):
         checks, _ = self._ask(monkeypatch, {"data": {"repository": {"pullRequest": {"commits": {"nodes": []}}}}})
@@ -1605,7 +1869,13 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         checks = GitHubProvider().required_checks("o/r", 7)
-        assert checks == RequiredChecks(head_sha="abc", pending=("e2e",), missing=("build", "deploy", "docs", "test"))
+        assert checks == RequiredChecks(
+            head_sha="abc",
+            passed=("lint",),
+            pending=("e2e",),
+            missing=("build", "deploy", "docs", "test"),
+            requires_conversation_resolution=False,
+        )
         assert [url for _, url in seen] == [
             "https://api.github.com/graphql",
             "https://api.github.com/repos/o/r/rules/branches/main",
@@ -1635,7 +1905,13 @@ class TestGitHubRequiredChecks:
         provider = GitHubProvider()
         first = provider.required_checks("o/r", 7)
         second = provider.required_checks("o/r", 7)
-        assert first == second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert (
+            first
+            == second
+            == RequiredChecks(
+                head_sha="abc", passed=("lint",), missing=("deploy", "test"), requires_conversation_resolution=False
+            )
+        )
         assert seen.count("https://api.github.com/graphql") == 2  # the rollup is re-read every poll
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
         assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
@@ -1666,8 +1942,12 @@ class TestGitHubRequiredChecks:
         provider = GitHubProvider()
         first = provider.required_checks("o/r", 7)
         second = provider.required_checks("o/r", 7)
-        assert first == RequiredChecks(head_sha="abc", missing=("deploy",))  # rules read failed transiently
-        assert second == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert first == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy",), requires_conversation_resolution=None
+        )  # rules failed transiently
+        assert second == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy", "test"), requires_conversation_resolution=False
+        )
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 2  # re-read, not pinned
 
     def test_hosting_error_config_failure_is_not_cached(self, monkeypatch):
@@ -1693,8 +1973,12 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         provider = GitHubProvider()
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", missing=("test",))
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", missing=("deploy", "test"))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("test",), requires_conversation_resolution=None
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), missing=("deploy", "test"), requires_conversation_resolution=False
+        )
 
     def test_permanent_config_failure_is_cached(self, monkeypatch):
         """A credential rejection (403) and "no protection" (404) are permanent for the step:
@@ -1714,8 +1998,8 @@ class TestGitHubRequiredChecks:
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
         provider = GitHubProvider()
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
+        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc", passed=("lint",))
         assert seen.count("https://api.github.com/graphql") == 2
         assert seen.count("https://api.github.com/repos/o/r/rules/branches/main") == 1
         assert seen.count("https://api.github.com/repos/o/r/branches/main/protection") == 1
@@ -1735,7 +2019,9 @@ class TestGitHubRequiredChecks:
 
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
-        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), requires_conversation_resolution=None
+        )
 
     def test_missing_from_malformed_config_payloads(self, monkeypatch):
         """A shape-changed config answer (error dict instead of a list, no required_status_checks) yields
@@ -1752,7 +2038,9 @@ class TestGitHubRequiredChecks:
 
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
         monkeypatch.setattr(gitops, "_gh_api", api)
-        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert GitHubProvider().required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", passed=("lint",), requires_conversation_resolution=False
+        )
 
     def test_graphql_error_is_a_host_error(self, monkeypatch):
         monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -1803,6 +2091,7 @@ class TestGitHubRequiredSignals:
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(
             head_sha="abc",
+            passed=("test",),
             review_decision="CHANGES_REQUESTED",
             unresolved_threads=2,
             requires_conversation_resolution=True,
@@ -1834,7 +2123,46 @@ class TestGitHubRequiredSignals:
             rules={"message": "unexpected"},
             protection={"required_conversation_resolution": {"enabled": False}},
         )
-        assert provider.required_checks("o/r", 7) == RequiredChecks(head_sha="abc")
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", requires_conversation_resolution=False
+        )
+
+    def test_unreadable_classic_protection_leaves_resolution_unknown(self, monkeypatch):
+        from fabrikant.hosting import HostingRefused
+
+        provider = self._provider(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("test", conclusion="SUCCESS"),
+                oid="abc",
+                base="main",
+                review_decision="APPROVED",
+                review_threads={"nodes": [{"isResolved": False}, {"isResolved": False}]},
+            ),
+            rules=[],
+            protection=HostingRefused(403, "Forbidden"),
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc",
+            passed=("test",),
+            review_decision="APPROVED",
+            unresolved_threads=2,
+            requires_conversation_resolution=None,
+        )
+
+    def test_missing_classic_protection_with_readable_rules_is_known_not_required(self, monkeypatch):
+        import urllib.error
+        from email.message import Message
+
+        provider = self._provider(
+            monkeypatch,
+            _rollup_answer(oid="abc", base="main"),
+            rules=[],
+            protection=urllib.error.HTTPError("https://api.github.com/x", 404, "Not Found", Message(), None),
+        )
+        assert provider.required_checks("o/r", 7) == RequiredChecks(
+            head_sha="abc", requires_conversation_resolution=False
+        )
 
     def test_boolean_protection_flag_requires_resolution(self, monkeypatch):
         answer = _rollup_answer(
@@ -1850,7 +2178,7 @@ class TestGitHubRequiredSignals:
             protection={"required_conversation_resolution": True},
         )
         assert provider.required_checks("o/r", 7) == RequiredChecks(
-            head_sha="abc", unresolved_threads=1, requires_conversation_resolution=True
+            head_sha="abc", passed=("test",), unresolved_threads=1, requires_conversation_resolution=True
         )
 
 
@@ -1897,3 +2225,21 @@ class TestGitHubQueryConstants:
         documents = self._module_graphql_documents(github_mod)
         assert "_ENQUEUE_MUTATION" in documents, "the enqueue mutation must be scanned too"
         assert len(documents) >= 5, f"expected all GraphQL constants of the module, found {sorted(documents)}"
+
+
+def test_a_rerun_is_ordered_by_host_timestamp_when_reported():
+    from fabrikant.hosting.github import _required_checks_from
+
+    pr = _rollup_answer(
+        _check_run("test", status="IN_PROGRESS", conclusion=None),
+        _check_run("test", conclusion="FAILURE"),
+    )["data"]["repository"]["pullRequest"]
+    nodes = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+    nodes[0]["startedAt"] = "2026-01-02T00:00:00Z"  # pending re-run is newer than the red run
+    nodes[1]["startedAt"] = "2026-01-01T00:00:00Z"
+    checks = _required_checks_from(pr)
+    assert checks.passed == () and checks.failed == () and checks.pending == ("test",)
+    nodes[0]["startedAt"] = "2026-01-01T00:00:00Z"
+    nodes[1]["startedAt"] = "2026-01-02T00:00:00Z"
+    checks = _required_checks_from(pr)
+    assert checks.pending == () and checks.failed == ("test",) and checks.passed == ()

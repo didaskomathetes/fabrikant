@@ -8,6 +8,10 @@ authoritative signal. A satisfied check whose status is not ``completed`` is rep
 anomaly note. A check whose conclusion is any other terminal value fails the wait; a required
 check without a check-run on the head is still pending (missing).
 
+A PR that conflicts with its base fails at once, before waiting for checks that cannot run. A
+required check that has no run five minutes after wait-ci first observed it missing while other
+checks have started is reported by name and fails the wait.
+
 Usage:
     wait-ci.py <pr> --repo OWNER/NAME [--base BRANCH] --checks NAME[,NAME...] [--sha SHA]
                [--timeout SECONDS] [--interval SECONDS]
@@ -36,6 +40,10 @@ PAGE_SIZE = 100
 SATISFIED_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 EXIT_OK = 0
 EXIT_FAIL = 1
+MISSING_CHECK_GRACE_S = (
+    5 * 60
+)  # a required check absent this long after it was first seen missing is missing, not pending
+CONFLICTING = "CONFLICTING"
 
 
 class CheckState(StrEnum):
@@ -55,6 +63,13 @@ class CheckVerdict:
     state: CheckState
     detail: str
     anomaly: bool = False
+
+
+@dataclass(frozen=True)
+class PrState:
+    """Mergeability of the PR (as far as the host reports it)."""
+
+    mergeable: str = ""
 
 
 @dataclass(frozen=True)
@@ -97,6 +112,19 @@ def resolve_head(repo: str, pr: int, sha: str | None = None, *, gh: Callable[...
     if not head:
         raise GhError(f"PR #{pr} in {repo} has no head commit")
     return head, str(data.get("baseRefName") or "")
+
+
+def fetch_pr_state(repo: str, pr: int, *, gh: Callable[..., Any] = gh_json) -> PrState:
+    """Read the PR's mergeability."""
+    data = gh("pr", "view", str(pr), "--repo", repo, "--json", "mergeable")
+    if not isinstance(data, dict):
+        raise GhError("gh pr view returned an unexpected payload")
+    raw_mergeable = data.get("mergeable")
+    if isinstance(raw_mergeable, bool):
+        mergeable = "MERGEABLE" if raw_mergeable else CONFLICTING
+    else:
+        mergeable = str(raw_mergeable or "").strip().upper()
+    return PrState(mergeable)
 
 
 def fetch_check_runs(repo: str, sha: str, *, gh: Callable[..., Any] = gh_json) -> list[dict[str, Any]]:
@@ -177,10 +205,23 @@ def wait_ci(
     base = base or detected_base
     target = f"PR #{pr} of {repo}" + (f" (base {base})" if base else "")
     print(f"wait-ci: {target}, head {head}, required checks: {', '.join(ordered)}", file=out)
-    deadline = clock() + timeout_s
+    wait_started = clock()
+    deadline = wait_started + timeout_s
     noted: set[str] = set()
+    missing_since: dict[str, float] = {}
     while True:
-        verdicts = evaluate_checks(ordered, fetch_check_runs(repo, head, gh=run_gh))
+        pr_state = fetch_pr_state(repo, pr, gh=run_gh)
+        if pr_state.mergeable == CONFLICTING:
+            base_note = f" (base {base})" if base else ""
+            print(
+                f"wait-ci: PR #{pr} of {repo} conflicts with its base{base_note} — no pull_request checks "
+                "can run; resolve the conflict",
+                file=out,
+            )
+            return EXIT_FAIL
+        now = clock()
+        runs = fetch_check_runs(repo, head, gh=run_gh)
+        verdicts = evaluate_checks(ordered, runs)
         failed = [v for v in verdicts if v.state is CheckState.FAILED]
         for v in failed:
             print(f"wait-ci: check {v.name} failed ({v.detail})", file=out)
@@ -200,6 +241,24 @@ def wait_ci(
             extra = f" ({', '.join(anomalies)} stuck in_progress with a passing conclusion)" if anomalies else ""
             print(f"wait-ci: all {len(verdicts)} required checks satisfied{extra}", file=out)
             return EXIT_OK
+        missing = [v for v in verdicts if v.state is CheckState.MISSING]
+        others_started = bool(runs) or any(v.state is not CheckState.MISSING for v in verdicts)
+        if missing and others_started:
+            missing_names = {v.name for v in missing}
+            for name in tuple(missing_since):
+                if name not in missing_names:
+                    del missing_since[name]
+            for v in missing:
+                missing_since.setdefault(v.name, now)
+            elapsed = max(now - missing_since[v.name] for v in missing)
+            if elapsed >= MISSING_CHECK_GRACE_S:
+                names = ", ".join(f"{v.name} ({v.state.value}: {v.detail})" for v in missing)
+                print(
+                    f"wait-ci: required check(s) never started after {MISSING_CHECK_GRACE_S / 60:g} minutes: "
+                    f"{names} — other checks have started",
+                    file=out,
+                )
+                return EXIT_FAIL
         remaining = deadline - clock()
         waiting = ", ".join(f"{v.name} ({v.state.value}: {v.detail})" for v in pending)
         print(f"wait-ci: waiting for {waiting}; {max(remaining, 0.0):.0f}s left", file=out)

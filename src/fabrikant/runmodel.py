@@ -14,9 +14,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from .i18n import t
+
+if TYPE_CHECKING:
+    from .steprecords import RecordKind
 
 
 class RunStatus(StrEnum):
@@ -101,6 +104,7 @@ class FailureKind(StrEnum):
     INTERRUPTED = "interrupted"  # aborted from outside (reaper, dead-man's switch)
     TRANSIENT = "transient"  # external dependency briefly unavailable
     ENVIRONMENT = "environment"  # environment/configuration broken — needs a human
+    AUTH = "auth"  # authentication/credentials rejected — needs a human (ADR 0035 amendment needed)
     OUTCOME = "outcome"  # genuine negative outcome (tests red, quality gate, review)
     UNKNOWN = "unknown"  # not classified — never handle automatically
 
@@ -266,6 +270,7 @@ class Step:
     verdict: str = ""  # domain result of the step (e.g. audit `fail`), independent of the step status
     # Extra visible executions the step produced (ADR 0097), e.g. a gate's fix session and re-run.
     extra_records: tuple[Step, ...] = ()
+    kind: RecordKind | None = None  # stable machine-readable kind of an extra record (None otherwise)
 
 
 # Domain result of a step (verdict), separate from the technical status: a step can

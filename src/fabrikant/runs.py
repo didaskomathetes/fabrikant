@@ -207,14 +207,19 @@ def claim_item(variables: Mapping | None) -> str:
     return (variables or {}).get(CLAIM_KEY_VAR) or dedupe_key(dict(variables or {}))
 
 
+def _change_priority(scope: str, delta: int) -> None:
+    """Adjust the priority waiters of `scope` (call under `_slots_cond`); removes empty entries."""
+    n = _priority_waiters.get(scope, 0) + delta
+    if n > 0:
+        _priority_waiters[scope] = n
+    else:
+        _priority_waiters.pop(scope, None)
+
+
 def mark_priority_waiter(scope: str, delta: int) -> None:
     """Count priority waiters of a scope (:func:`lock_key`) (+1 when queueing, -1 on abort)."""
     with _slots_cond:
-        n = _priority_waiters.get(scope, 0) + delta
-        if n > 0:
-            _priority_waiters[scope] = n
-        else:
-            _priority_waiters.pop(scope, None)
+        _change_priority(scope, delta)
         _slots_cond.notify_all()
 
 
@@ -335,14 +340,107 @@ def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
             time.sleep(retry.delay(e))
 
 
-def _wait_without_priority(scope: str, seconds: float | None) -> None:
-    """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
-    can take long. No notify: no waiter depends on the count, and mutual wake-ups would spin."""
-    _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
+class _Uncounted:
+    """Keeps a blocking claim out of the priority count; restores it on exit (balanced on errors).
+
+    Scope changes happen under `_slots_cond`, while the body may sleep or wait without the lock."""
+
+    def __init__(self, scope: str):
+        self.scope, self.active = scope, False
+
+    def __enter__(self) -> _Uncounted:
+        with _slots_cond:
+            self.drop()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with _slots_cond:
+            self.restore()
+
+    def drop(self) -> None:
+        """Leave the priority count (call under `_slots_cond`); no-op if already out.
+
+        No notify: no waiter depends on the count, and mutual wake-ups would spin."""
+        if not self.active:
+            _change_priority(self.scope, -1)
+            self.active = True
+
+    def restore(self) -> None:
+        """Re-enter the priority count (call under `_slots_cond`); no-op if already counted."""
+        if self.active:
+            _change_priority(self.scope, +1)
+            self.active = False
+
+
+def _await_slot(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
+    """Wait (call under `_slots_cond`) until the claim can be checked. False: a non-blocking claim yields.
+
+    Waiting for a project slot or a busy key is counted, also after a pause was found before;
+    waiting only for the loop's own slot is not (ADR 0028)."""
+    while not (request.is_free() and (request.blocking or not request.must_yield())):
+        if not request.blocking:
+            return False
+        uncounted.restore()
+        if request.waits_for_loop_slot_only():
+            with uncounted:
+                _slots_cond.wait()
+        else:
+            _slots_cond.wait()
+    return True
+
+
+def _prepare_lookup(request: _ClaimRequest, uncounted: _Uncounted, known_pause: bool) -> int | None:
+    """Wait for a ready claim and capture the release sequence for the pause lookup. None: claim yields.
+
+    Leaves the priority count under the same lock before re-reading a known pause (#63)."""
+    with _slots_cond:
+        if not _await_slot(request, uncounted):
+            return None
+        if known_pause:
+            uncounted.drop()
+        return _release_seq
+
+
+def _read_pause(request: _ClaimRequest, retry: _StoreRetry, uncounted: _Uncounted) -> bool | None:
+    """Read whether a paused run holds the item; None: backed off after a store error and retries.
+
+    Only the backoff sleep after a store error is uncounted, and it leaves the count as it found it:
+    an already uncounted claim (re-reading a known pause) stays out, a counted claim is restored afterwards."""
     try:
-        _slots_cond.wait(seconds)
-    finally:
-        _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
+        return request.paused_conflict()
+    except _STORE_ERRORS as e:
+        delay = retry.delay(e)  # re-raises for non-blocking claims, which are never counted
+        if uncounted.active:
+            time.sleep(delay)
+        else:
+            with uncounted:
+                time.sleep(delay)
+        return None
+
+
+def _wait_on_pause(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
+    """Wait uncounted on a known pause re-check (ADR 0043); False: a non-blocking claim cannot be granted.
+
+    Stays uncounted after the wait until `_await_slot` or `_take` restores the count. The wait is bounded
+    because a decision (approve/reject) does not notify the condition."""
+    if not request.blocking:
+        return False
+    with _slots_cond:
+        uncounted.drop()
+        _slots_cond.wait(config.PAUSED_GROUP_RECHECK_SECONDS)
+    return True
+
+
+def _reserve(request: _ClaimRequest, seen: int) -> bool | None:
+    """Reserve the claim if still valid (call under `_slots_cond`). None: state changed, retry."""
+    if seen != _release_seq or not request.is_free():
+        return None
+    if not request.blocking and request.must_yield():
+        return False
+    _active_keys.add(request.key)
+    if request.limit is not None:
+        _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
+    return True
 
 
 def _take(request: _ClaimRequest) -> bool:
@@ -350,40 +448,34 @@ def _take(request: _ClaimRequest) -> bool:
 
     The store is read outside the lock, so a slow store does not stall other claims and releases.
     A pause is persisted before its claim is released, so a lookup is still valid if no release
-    happened since it started; otherwise it is repeated."""
+    happened since it started. A blocking claim is out of the priority count only while it waits on
+    or re-reads a known pause (#63), backs off after a store error, or waits for its own loop slot;
+    while it waits for a project slot or a busy key it is counted, also after finding a pause before."""
     retry = _StoreRetry(request.key[0], request.blocking)
-    while True:
-        with _slots_cond:
-            if not (request.is_free() and (request.blocking or not request.must_yield())):
-                if not request.blocking:
-                    return False
-                if request.waits_for_loop_slot_only():
-                    # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
-                    _wait_without_priority(request.scope, None)
-                else:
-                    _slots_cond.wait()
-                continue
-            seen = _release_seq
-        pause_for = 0.0
-        try:
-            held_by_pause = request.paused_conflict()
-        except _STORE_ERRORS as e:
-            held_by_pause, pause_for = True, retry.delay(e)
-        with _slots_cond:
-            if held_by_pause:
-                if not request.blocking:
-                    return False
-                # A decision (approve/reject) does not notify the condition: re-check periodically.
-                _wait_without_priority(request.scope, pause_for or config.PAUSED_GROUP_RECHECK_SECONDS)
-                continue
-            if seen != _release_seq or not request.is_free():
-                continue
-            if not request.blocking and request.must_yield():
+    uncounted = _Uncounted(request.scope)
+    known_pause = False
+    try:
+        while True:
+            seen = _prepare_lookup(request, uncounted, known_pause)
+            if seen is None:
                 return False
-            _active_keys.add(request.key)
-            if request.limit is not None:
-                _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
-            return True
+            held = _read_pause(request, retry, uncounted)
+            if held is None:
+                continue
+            if held:
+                known_pause = True
+                if _wait_on_pause(request, uncounted):
+                    continue
+                return False
+            known_pause = False
+            with _slots_cond:
+                uncounted.restore()
+                outcome = _reserve(request, seen)
+            if outcome is not None:
+                return outcome
+    finally:
+        with _slots_cond:
+            uncounted.restore()
 
 
 def claim_run(
@@ -800,6 +892,26 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
     except RunStoreError as e:
         log.warning(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
         return None
+
+
+#: How far a replay or retry chain is followed at most (guards a broken record that links in a circle).
+CHAIN_MAX = 50
+
+
+def linked_runs(run_id: str, project: str, link: str) -> list[dict]:
+    """The records linked from ``run_id`` by ``link`` (``replay_of`` or ``retry_of``), nearest first."""
+    out: list[dict] = []
+    seen = {run_id}
+    current = get_run(run_id, project)
+    while current is not None and len(out) < CHAIN_MAX:
+        target = str(current.get(link) or "")
+        if not target or target in seen:
+            break
+        seen.add(target)
+        current = get_run(target, project)
+        if current is not None:
+            out.append(current)
+    return out
 
 
 def export_run(run_id: str, project: str | None = None) -> dict | None:

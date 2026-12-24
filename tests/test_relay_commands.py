@@ -139,16 +139,16 @@ class FakeGitHub:
 
 
 def make_task(number=ISSUE, labels=(LABELS.task,), body=BODY, **kw) -> Task:
-    base = dict(
-        number=number,
-        title="Import",
-        body=body,
-        labels=frozenset(labels),
-        author="me",
-        created_at=NOW - timedelta(days=2),
-        label_actor="me",
-        label_at=NOW - timedelta(days=1),
-    )
+    base = {
+        "number": number,
+        "title": "Import",
+        "body": body,
+        "labels": frozenset(labels),
+        "author": "me",
+        "created_at": NOW - timedelta(days=2),
+        "label_actor": "me",
+        "label_at": NOW - timedelta(days=1),
+    }
     return Task(**{**base, **kw})
 
 
@@ -1190,3 +1190,18 @@ def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch,
 
     assert "no docker" in result
     assert not (tmp_path / "host-marker").exists()
+
+
+def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):
+    """The host verify path starts the command through procs.run_group with its timeout."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    calls: list[tuple[list[str], int, Path]] = []
+
+    def fake_run_group(argv, *, timeout: int, cwd: Path, **kwargs):
+        calls.append((list(argv), timeout, cwd))
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    assert commands.run_verify("echo verify", tmp_path, 7) == "timeout after 7s"
+    assert calls == [(["sh", "-c", "echo verify"], 7, tmp_path)]

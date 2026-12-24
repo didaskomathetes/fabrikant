@@ -8,9 +8,10 @@ import threading
 import pytest
 from helpers import put_run
 
-from fabrikant import cli, engine, engine_worker, replay
+from fabrikant import cli, engine, engine_worker, replay, runs
 from fabrikant.launcher import InProcessLauncher, RunHandle, RunOutcome
 from fabrikant.runrequest import RunRequest
+from fabrikant.sandbox import SandboxEnvironment
 
 
 def _write_spec(projects_dir, name="p", loop="l"):
@@ -92,6 +93,8 @@ def test_replay_run_goes_through_run_request(spy, projects_dir, runs_dir):
             "spec_hash": "h",
             "vars": {"issue_number": 7},
             "steps": [],
+            # The run recorded the environment it ran in; replay refuses an unknown one (#860).
+            "sandbox": SandboxEnvironment.current().to_dict(),
         },
     )
     _orig, rec = replay.replay_run("orig-1", project="p", actor="tester", held_scope="p")
@@ -102,6 +105,55 @@ def test_replay_run_goes_through_run_request(spy, projects_dir, runs_dir):
     assert request.actor == "tester"
     assert request.held_scope == "p"
     assert request.initial_vars == {"issue_number": 7}
+
+
+def test_run_loop_claims_self_and_marks_request_held(spy, projects_dir):
+    _write_spec(projects_dir)
+    rec = engine.run_loop("p", "l")
+    assert rec["status"] == "pass"
+    request = _assert_serialized(spy)[0]
+    assert request.held_scope == "p"
+    assert request.claim_held is True
+    assert request.nested_under == ""
+
+
+def test_nested_alert_route_marks_hotfix_request_and_bypasses_a_full_loop_limit(spy, projects_dir):
+    root = projects_dir.parent / "root-alert"
+    root.mkdir()
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        json.dumps(
+            {
+                "name": "p",
+                "root": str(root),
+                "loops": {
+                    "triage": {
+                        "worktree": False,
+                        "steps": [{"name": "route", "type": "alert_route", "routes": {"bug": "hotfix"}}],
+                    },
+                    "hotfix": {
+                        "worktree": False,
+                        "max_parallel": 1,
+                        "steps": [{"type": "report", "text": "hotfix ok"}],
+                    },
+                },
+            }
+        )
+    )
+    held = runs.claim_run("p", "hotfix", {"alert_fingerprint": "other"})
+    assert held is not None
+    try:
+        triage = engine.run_loop("p", "triage", initial_vars={"category": "bug"})
+    finally:
+        held.release()
+    assert triage["status"] == "pass", triage
+    requests = _assert_serialized(spy)
+    assert len(requests) == 2
+    outer = next(r for r in requests if r.loop == "triage")
+    hotfix = next(r for r in requests if r.loop == "hotfix")
+    assert outer.claim_held is True
+    assert outer.nested_under == ""
+    assert hotfix.nested_under == triage["id"]
+    assert hotfix.claim_held is False
 
 
 def test_run_loop_serializes_resume_and_retry_fields(spy, projects_dir):

@@ -11,12 +11,13 @@
 #     fabrikant sets HOME via `-e HOME=/home/agent`;
 #   - no network except the egress proxy (ADR 0051): nothing is installed at runtime.
 #
-# Updates: bump the versions below deliberately (`--build-arg` to try them out) and rebuild
-# the image; fabrikant starts it with `--pull never`.
+# Updates: the npm agent CLIs track package.json and package-lock.json (Dependabot opens the
+# updates). The remaining tool pins below are bumped deliberately (`--build-arg` to try them
+# out) and rebuilt; fabrikant starts the image with `--pull never`.
 
 # opencode 2.x is not on npm (only 1.x there): release binary from GitHub, verified by SHA-256.
 # Separate stage so curl does not end up in the agent image. Base pinned by digest.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS opencode
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS opencode
 
 # pipefail (hadolint DL4006): the checksum pipe below must fail the build, not pass silently.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -40,12 +41,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && mkdir /opt/opencode && tar -xzf /tmp/opencode.tar.gz -C /opt/opencode \
     && find /opt/opencode -maxdepth 2 -type f -name opencode -exec install -m 0755 {} /usr/local/bin/opencode \;
 
+# GitHub CLI from its official release: Debian's package (2.46) predates `gh api --slurp` (2.48),
+# which project helper scripts use. Pinned version + SHA-256 per architecture.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS gh
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG GH_VERSION=2.108.0
+ARG GH_AMD64_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG GH_ARM64_SHA256=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+# Deliberately unpinned (hadolint DL3008), as in the build-tool stages above.
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "$(dpkg --print-architecture)" in \
+        amd64) arch=amd64; checksum="${GH_AMD64_SHA256}" ;; \
+        arm64) arch=arm64; checksum="${GH_ARM64_SHA256}" ;; \
+        *) echo "Unsupported GitHub CLI architecture" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/gh.tar.gz \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" \
+    && echo "${checksum}  /tmp/gh.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/gh.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${arch}/bin/gh" /usr/local/bin/gh \
+    && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${arch}"
+
 # Base: Node (agent CLIs are npm packages), pinned by digest.
 FROM node:24-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9
 
-ARG CLAUDE_CODE_VERSION=2.1.322
-ARG CODEX_VERSION=0.167.0
-ARG COPILOT_VERSION=1.0.108
 # Python for target repos with `requires-python` beyond Debian's python3 (e.g. 3.13).
 ARG PYTHON_VERSION=3.13.13
 
@@ -54,7 +78,7 @@ ARG PYTHON_VERSION=3.13.13
 # Deliberately unpinned (hadolint DL3008), as in the opencode stage above.
 # hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git gh ripgrep python3 python3-venv \
+    && apt-get install -y --no-install-recommends ca-certificates git ripgrep python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 # uv (Python projects), pinned by digest.
@@ -67,10 +91,12 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
 RUN UV_PYTHON_DOWNLOADS=automatic uv python install "${PYTHON_VERSION}" \
     && chmod -R a+rX /opt/uv
 
-RUN npm install -g --omit=dev --no-fund --no-audit \
-        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-        "@openai/codex@${CODEX_VERSION}" \
-        "@github/copilot@${COPILOT_VERSION}" \
+# Install the agent CLIs globally from the committed npm lockfile.
+COPY package.json package-lock.json /opt/agent-cli/
+RUN npm ci --prefix /opt/agent-cli --omit=dev --no-fund --no-audit \
+    && ln -s /opt/agent-cli/node_modules/.bin/claude /usr/local/bin/claude \
+    && ln -s /opt/agent-cli/node_modules/.bin/codex /usr/local/bin/codex \
+    && ln -s /opt/agent-cli/node_modules/.bin/copilot /usr/local/bin/copilot \
     && npm cache clean --force
 
 # copilot unpacks about 260 MB into its cache on first run. In the sandbox HOME is a small, empty tmpfs per run,
@@ -82,6 +108,7 @@ RUN HOME=/tmp/copilot-unpack copilot --version \
     && chmod -R a+rX,go-w "$COPILOT_PKG_CACHE_HOME"
 
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+COPY --from=gh /usr/local/bin/gh /usr/local/bin/gh
 
 # Mount points (read-only root FS: docker would otherwise create them at runtime; explicit here).
 # /home/agent and /work are tmpfs with mode=1777 (render_docker_cmd), /out is 0777 on the host.
@@ -105,4 +132,4 @@ USER 10001:10001
 WORKDIR /work
 
 # fabrikant sets `--entrypoint sh` and the exchange entrypoint itself; without fabrikant: show versions.
-CMD ["sh", "-c", "git --version && claude --version && codex --version && copilot --version && opencode --version"]
+CMD ["sh", "-c", "git --version && gh --version && claude --version && codex --version && copilot --version && opencode --version"]

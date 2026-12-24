@@ -67,9 +67,9 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from . import config, egress
+from . import config, egress, gitstage
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 from .gitenv import hardened_git_env
 from .i18n import t
@@ -92,6 +92,7 @@ TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
 # the spec names an operator-configured image; the deployment maps each name to its reference
 # (ideally digest-pinned) with one env var per name — `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`.
 IMAGE_NAME_ENV_PREFIX = "FABRIKANT_SANDBOX_IMAGE_"
+_IMAGE_NAME_NOT_CONFIGURED = "sandbox.image_name_not_configured"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
 CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
 CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
@@ -108,9 +109,10 @@ DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.
 DEFAULT_WORK_SIZE = "2g"
-# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …). 256m was too
-# small for a parallel test run — on Kubernetes the emptyDir sizeLimit then evicts the whole pod.
-DEFAULT_TMP_SIZE = "1g"
+# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …) and uv keeps its
+# package cache here, outside the worktree. 256m was too small for a parallel test run — on Kubernetes the
+# emptyDir sizeLimit then evicts the whole pod; 1g is too small for a dependency sync's wheels.
+DEFAULT_TMP_SIZE = "2g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
 AGENT_LABEL = "fabrikant.agent=1"  # marker on every agent container (startup sweep)
@@ -131,6 +133,9 @@ IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
 WORK_DIR = "/work"
+# uv cache on the container's /tmp, away from the worktree: the clone and helpers walking it
+# (e.g. check-adr-numbers.py) must never see or bundle the downloaded wheels.
+UV_CACHE_DIR = "/tmp/uv-cache"  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
 # `github_identity` (#573): the host keeps a role-only token file fresh in a directory mounted read-only here;
 # the `gh` wrapper first in PATH reads it per call, so runs > 1h outlive their 1h installation token.
 DOCKER_GH_DIR = "/fabrikant-gh"
@@ -205,10 +210,42 @@ refs=$(git bundle list-heads {in_bundle}) || exit {EX_EXCHANGE}
 if printf '%s\n' "$refs" | grep -q ' {_REMOTE_REFS}'; then
   {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
 fi
+stage_all() {{
+  spec=$(mktemp) || return 1
+  git status --porcelain -z --untracked-files=all | tr '\\0' '\\n' | while IFS= read -r entry; do
+    case "$entry" in
+      '?? '*/)
+        dir=${{entry#?? }}
+        dir=${{dir%/}}
+        if ! git -C "$dir" rev-parse -q --verify 'HEAD^{{commit}}' >/dev/null 2>&1; then
+          printf 'fabrikant-sandbox: skipping nested git repository without commits: %s (its files are not carried over)\\n' "$dir" >&2
+          [ -s "$spec" ] || printf ':(top)\\0' > "$spec"
+          printf ':(top,exclude,literal)%s\\0' "$dir" >> "$spec"
+        fi
+        ;;
+    esac
+  done
+  if [ -s "$spec" ]; then
+    GIT_LITERAL_PATHSPECS=0 git add -A --pathspec-from-file="$spec" --pathspec-file-nul
+  else
+    git add -A
+  fi
+  status=$?
+  rm -f "$spec"
+  return $status
+}}
+stage_carry() {{
+  raw=$(mktemp) || return 1
+  git {listing} {dirs} >"$raw" || {{ rm -f "$raw"; return 1; }}
+  tr '\\0' '\\n' <"$raw" | {{ grep -v '/$' || true; }} | tr '\\n' '\\0' >"$carried"
+  status=$?
+  rm -f "$raw"
+  return $status
+}}
 rc=0
 "$@" || rc=$?
-{{ git add -A && git {unstage} {dirs} \\
-  && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
+{{ stage_all && git {unstage} {dirs} \\
+  && carried=$(mktemp) && stage_carry \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && {_ENTRYPOINT_GIT} \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\
@@ -243,9 +280,7 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "XDG_CACHE_HOME": "/home/agent/.cache",
     "XDG_STATE_HOME": "/home/agent/.local/state",
     "TMPDIR": "/tmp",  # NOSONAR # nosec B108 # path in the agent container (own tmpfs), not the host /tmp
-    # uv cache onto the large /work tmpfs, next to (not inside) the clone: HOME is too small for
-    # the wheels of a `uv sync`, and inside the clone it ended up in the result diff.
-    "UV_CACHE_DIR": f"{WORK_DIR}/.uv-cache",
+    "UV_CACHE_DIR": UV_CACHE_DIR,
 }
 
 _TRUTHY = ("1", "true", "yes", "on")
@@ -277,6 +312,130 @@ def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
     return env.get(ENABLE_VAR, "").strip().lower() in _TRUTHY
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxEnvironment:
+    """The sandbox/runtime configuration a process executes with (on/off, runtime, effective images).
+
+    Recorded on run records and in golden baselines so eval/replay can refuse to compare a
+    sandboxed baseline with an execution on a different environment (e.g. the host).
+    ``image`` is the resolved base image (process env plus the spec's ``sandbox.image``);
+    ``step_images`` holds each loop step's resolved effective image (step ``image:`` over the base),
+    aligned by index with the loop's steps. Older records omit ``step_images``."""
+
+    enabled: bool
+    runtime: str
+    image: str
+    step_images: tuple[str, ...] = ()
+
+    @classmethod
+    def current(cls, env: Mapping[str, str] | None = None) -> SandboxEnvironment:
+        """The configuration of the current process environment (without a spec/step override)."""
+        from .execution.registry import configured_runtime  # local: registry imports sandbox
+
+        env = os.environ if env is None else env
+        return cls(
+            enabled=sandbox_enabled(env),
+            runtime=configured_runtime(env),
+            image=(env.get(IMAGE_VAR, "") or "").strip() or DEFAULT_IMAGE,
+        )
+
+    @classmethod
+    def for_loop_or_none(
+        cls,
+        spec: Mapping[str, object] | None,
+        loop: Mapping[str, object] | None,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxEnvironment | None:
+        """The effective configuration of ``loop``, or ``None`` when an image name cannot be resolved (unknown)."""
+        try:
+            return cls.for_loop(spec, loop, env)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _resolve_image(cls, name: str, fallback: str, enabled: bool, env: Mapping[str, str]) -> str:
+        """Resolve image ``name``; unconfigured names fail closed when sandboxed, else keep ``fallback``."""
+        resolved = image_reference_for(name, env)
+        if resolved:
+            return resolved
+        if enabled:
+            raise ValueError(
+                t(_IMAGE_NAME_NOT_CONFIGURED, name=name, env_var=image_name_env_var(name)),
+            )
+        return fallback
+
+    @classmethod
+    def for_loop(
+        cls,
+        spec: Mapping[str, object] | None,
+        loop: Mapping[str, object] | None,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxEnvironment:
+        """Effective configuration of ``loop``'s executions: process env + spec ``sandbox:`` + per-step ``image:``.
+
+        Mirrors :meth:`SandboxConfig.for_run` image precedence (step ``image:`` over spec ``sandbox.image`` over
+        ``FABRIKANT_SANDBOX_IMAGE``/default). Image names are resolved through the deployment mapping; an
+        unconfigured name fails closed when the sandbox is enabled and keeps the base image when disabled
+        (where no image is used)."""
+        env = os.environ if env is None else env
+        base = cls.current(env)
+        spec_image = SandboxOverrides.from_spec(spec).image
+        base_image = cls._resolve_image(spec_image, base.image, base.enabled, env) if spec_image else base.image
+        step_images: list[str] = []
+        raw_steps = (loop or {}).get("steps")
+        for raw_step in raw_steps if isinstance(raw_steps, (list, tuple)) else []:
+            name = step_image_name(raw_step) if isinstance(raw_step, Mapping) else ""
+            step_images.append(cls._resolve_image(name, base_image, base.enabled, env) if name else base_image)
+        return replace(base, image=base_image, step_images=tuple(step_images))
+
+    @classmethod
+    def from_dict(cls, d: Any) -> SandboxEnvironment | None:
+        """Parse a recorded configuration; ``None`` when absent or malformed (unknown/old record)."""
+        if not isinstance(d, dict):
+            return None
+        enabled, runtime, image = d.get("enabled"), d.get("runtime"), d.get("image")
+        if not isinstance(enabled, bool) or not isinstance(runtime, str) or not isinstance(image, str):
+            return None
+        raw_steps = d.get("step_images", [])
+        if raw_steps is None:
+            raw_steps = []
+        if not isinstance(raw_steps, list) or not all(isinstance(s, str) for s in raw_steps):
+            return None
+        return cls(enabled, runtime, image, tuple(raw_steps))
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize to the recorded shape (``step_images`` only when recorded)."""
+        out: dict[str, object] = {"enabled": self.enabled, "runtime": self.runtime, "image": self.image}
+        if self.step_images:
+            out["step_images"] = list(self.step_images)
+        return out
+
+    def matches(self, other: SandboxEnvironment) -> bool:
+        """Whether two configurations execute a loop like-for-like (runtime/images matter only when enabled).
+
+        A legacy record without ``step_images`` compares the base image/runtime only."""
+        if self.enabled != other.enabled:
+            return False
+        if not self.enabled:
+            return True
+        if self.runtime != other.runtime or self.image != other.image:
+            return False
+        return not self.step_images or self.step_images == other.step_images
+
+    def describe(self) -> str:
+        """Human-readable description naming the configuration."""
+        if not self.enabled:
+            return t("sandbox.environment_off")
+        if self.step_images:
+            return t(
+                "sandbox.environment_on_steps",
+                runtime=self.runtime,
+                image=self.image,
+                steps=", ".join(self.step_images),
+            )
+        return t("sandbox.environment_on", runtime=self.runtime, image=self.image)
 
 
 def _helper_script_dirs() -> tuple[str, ...]:
@@ -383,6 +542,8 @@ _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
 
 # Agent-step key naming branches an isolated result may descend from besides the base (#581, `Exchange.anchors`).
 RESULT_BRANCHES_KEY = "result_branches"
+# Agent-step opt-in (#1016): also restart after a sandbox that stopped midway with a GitHub identity.
+RESTART_ON_LOST_SANDBOX_KEY = "restart_on_lost_sandbox"
 
 
 def step_image_name(step: Mapping[str, object]) -> str:
@@ -455,9 +616,7 @@ class SandboxOverrides:
         if image:
             image = image_reference_for(image, env)
             if not image:
-                raise ValueError(
-                    t("sandbox.image_name_not_configured", name=self.image, env_var=image_name_env_var(self.image))
-                )
+                raise ValueError(t(_IMAGE_NAME_NOT_CONFIGURED, name=self.image, env_var=image_name_env_var(self.image)))
         return replace(
             cfg,
             image=image or cfg.image,
@@ -614,7 +773,10 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
         return head
     index_env = {"GIT_INDEX_FILE": str(tmpdir / "index"), **_GIT_IDENTITY}
     _git(workdir, "read-tree", "HEAD", env=index_env)
-    _git(workdir, "add", "-A", env=index_env)
+    plan = gitstage.add_all_plan(workdir)
+    for path in plan.skipped:
+        log.warning(t("gitstage.nested_repo_skipped", path=path))
+    _git(workdir, *plan.args, env={**index_env, **plan.env})
     _git(workdir, *_UNSTAGE_CARRY, *carry, env=index_env)
     if carried := _carry_files(workdir, carry, env=index_env):
         listing = "\0".join(carried).encode(errors="surrogateescape")
@@ -778,9 +940,9 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
     No path under the private harness directory: the agent must not forge state there."""
     for path in paths:
         if any(part.lower() == ".git" for part in path.split("/")):
-            raise SandboxError(t("sandbox.result_rejected_path_touches_git", path=path))
+            raise SandboxResultRejected(t("sandbox.result_rejected_path_touches_git", path=path))
         if path.split("/", 1)[0] == HARNESS_PRIVATE_DIR:
-            raise SandboxError(f"result rejected: path {path!r} is in the private harness directory")
+            raise SandboxResultRejected(f"result rejected: path {path!r} is in the private harness directory")
 
 
 def _parse_raw_diff(raw: str) -> list[tuple[str, str]]:
@@ -801,7 +963,7 @@ def _reject_unsafe_entries(entries: list[tuple[str, str]]) -> None:
     for mode, path in entries:
         if mode in _FORBIDDEN_MODES:
             kind = "Symlink" if mode == "120000" else "Submodule"
-            raise SandboxError(f"result rejected: {kind} {path!r} (mode {mode})")
+            raise SandboxResultRejected(f"result rejected: {kind} {path!r} (mode {mode})")
 
 
 def _resolve_anchors(workdir: str, refs: tuple[str, ...]) -> tuple[str, ...]:
@@ -898,17 +1060,18 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     the merge parents instead of squashing the merged-in commits into the run's own changes.
 
     Raises:
-        SandboxError: bundle invalid/not a regular file, result descends neither from the base
-            commit nor from an anchor, unsafe path or the diff cannot be applied."""
+        SandboxError: bundle invalid/not a regular file, unsafe path or the diff cannot be applied.
+        SandboxResultRejected: the result failed validation (a permanent rejection when ``retryable``
+            is false; a history rewrite is ``retryable``)."""
     _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
     bundle = ex.result_bundle
     if not os.path.lexists(bundle):
         return False
     st = os.lstat(bundle)
     if not stat.S_ISREG(st.st_mode):  # no symlink to host files
-        raise SandboxError(t("sandbox.result_rejected_result_bundle_is"))
+        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_is"))
     if st.st_size > MAX_BUNDLE_BYTES:
-        raise SandboxError(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
+        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
     _git(
         workdir,
         "-c",
@@ -929,7 +1092,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     _reject_unsafe_entries(_parse_raw_diff(raw))
     patch = _git(workdir, "diff", "--binary", *diff_args).stdout
     if len(patch) > MAX_PATCH_BYTES:
-        raise SandboxError(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
+        raise SandboxResultRejected(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
     if patch:
         _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
     _record_merges(workdir, _result_merge_parents(ex, workdir))

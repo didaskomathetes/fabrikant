@@ -115,7 +115,16 @@ NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 # read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
 # startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
 # Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
-_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+_ROTATING_TOKEN_KEYS = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GITHUB_REVIEWER_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN_EXPIRES_AT",
+        "GITHUB_REVIEWER_TOKEN_EXPIRES_AT",
+        "GH_TOKEN_EXPIRES_AT",
+    }
+)
 
 
 def _load_env_file(p: Path):
@@ -306,10 +315,16 @@ STEP_TYPES = (
     "human_gate",
     "alert_route",
     "escalation",
+    "ci_run",
 )
 TRIGGER_TYPES = ("manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack")
-# Polling trigger with `poll` interval (seconds, finite number >= 0).
-POLL_TRIGGER_TYPES = ("on_issue", "on_pr", "on_slack")
+# Polling trigger with `poll` interval (seconds, finite number >= 0); on_alert: only `source: datadog` polls.
+POLL_TRIGGER_TYPES = ("on_issue", "on_pr", "on_alert", "on_slack")
+# Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
+# come first (#389): one slow repository cannot hold back the next cron evaluation. The per-poll Datadog budget
+# shares this value, not the window: its clock starts at each poll and is checked only before a monitor, so a poll
+# that starts late in a tick can overrun the tick budget by up to this value plus one HTTP request (`HTTP_TIMEOUT_S`).
+POLL_BUDGET_S = 20
 # on_slack (ADR 0040): defaults of the optional trigger fields `max_pages` and `max_alert_chars`.
 SLACK_DEFAULT_MAX_PAGES = 20  # conversations.history pages per channel and poll (HISTORY_LIMIT messages each)
 SLACK_DEFAULT_MAX_ALERT_CHARS = 4000  # longer `alert_text` is truncated with a marker
@@ -461,6 +476,32 @@ def execution_is_dispatcher() -> bool:
     return configured_execution() == EXECUTION_DISPATCHER
 
 
+TRIGGERS_ENV = "FABRIKANT_TRIGGERS"
+TRIGGERS_ACTIVE = "active"  # scheduler triggers fire and poll as usual (default)
+TRIGGERS_PAUSED = "paused"  # server-wide: no trigger fires or polls; manual runs stay allowed
+DEFAULT_TRIGGERS = TRIGGERS_ACTIVE
+TRIGGER_MODES = frozenset({TRIGGERS_ACTIVE, TRIGGERS_PAUSED})
+
+
+def configured_triggers(environ: Mapping[str, str] | None = None) -> str:
+    """Server-wide trigger switch (FABRIKANT_TRIGGERS, default :data:`DEFAULT_TRIGGERS`).
+
+    ``paused`` keeps the scheduler from firing or polling any trigger (and discards queued trigger runs),
+    while manual runs stay allowed — useful for migrations and restores next to another instance. Empty/unset
+    counts as the default; any other value raises :class:`ValueError`."""
+    raw = (os.environ if environ is None else environ).get(TRIGGERS_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_TRIGGERS
+    if raw not in TRIGGER_MODES:
+        raise ValueError(t("config.triggers_invalid", env=TRIGGERS_ENV, value=raw))
+    return raw
+
+
+def triggers_paused() -> bool:
+    """True when all triggers are paused server-wide (``FABRIKANT_TRIGGERS=paused``)."""
+    return configured_triggers() == TRIGGERS_PAUSED
+
+
 DISPATCH_POLL_INTERVAL_ENV = "FABRIKANT_DISPATCH_POLL_INTERVAL"
 DEFAULT_DISPATCH_POLL_INTERVAL_S = 5.0
 
@@ -498,6 +539,15 @@ def now_id() -> str:
     # run file. 6 hex digits were not enough (birthday paradox:
     # ~11 % collision at 2000 calls).
     return utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex
+
+
+def new_run_id(loop: str) -> str:
+    """Compose the id of a newly started run for ``loop``.
+
+    The single place defining the run-id format: timestamp, unique suffix, loop name.
+    Every start path mints new run ids through this helper.
+    """
+    return f"{now_id()}-{loop}"
 
 
 # --- Registry of environment variables (#105) ------------------------------------------------------
@@ -571,6 +621,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "until it re-arms) or `stop` (held back until restart)",
         "`off`",
     ),
+    EnvVar(
+        "FABRIKANT_TRIGGERS",
+        _G,
+        "Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are "
+        "discarded; manual runs stay allowed) — useful for migrations and restores next to another instance",
+        "`active`",
+    ),
     EnvVar("FABRIKANT_PORT", _S, "Port of `fabrikant serve` (`--port` wins)", "`8321`"),
     EnvVar(
         "FABRIKANT_HOST",
@@ -581,9 +638,16 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_URL",
         _S,
-        "Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat "
-        "replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id",
+        "Base URL of the running API, used by the relay dispatcher and as the default for "
+        "`FABRIKANT_MEMORY_GATEWAY_SERVER_URL`; not used for links to the web UI",
         "`http://127.0.0.1:8321`",
+    ),
+    EnvVar(
+        "FABRIKANT_PUBLIC_URL",
+        _S,
+        "Public base URL of the web UI; when set, links to a decision request in comments on PRs and issues "
+        "(escalations), CLI output and MCP results use it, otherwise comments name the request id and chat links "
+        "are relative",
     ),
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
@@ -596,6 +660,11 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_OIDC_ROLE_MAP", _S, "`group=role,...` (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_SCOPES", _S, "Requested OIDC scopes", "`openid profile email`"),
     EnvVar("FABRIKANT_OIDC_GROUPS_CLAIM", _S, "ID token claim that holds the groups", "`groups`"),
+    EnvVar(
+        "FABRIKANT_OIDC_USERNAME_CLAIM",
+        _S,
+        "ID token claim used as the user name first (e.g. `cognito:username`); unset: `preferred_username`, `email`, `sub`",
+    ),
     EnvVar(
         "FABRIKANT_WEBHOOK_ORIGIN",
         _S,
@@ -812,6 +881,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar(
+        "FABRIKANT_NETCHECK_HTTPS_ONLY",
+        _X,
+        "Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_K8S_CHAT_PROXY_URL",
         _X,
         "Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods)",
@@ -894,6 +969,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod",
     ),
     EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_AFFINITY",
+        _X,
+        "Kubernetes run job: JSON label map of the server pod the orchestrator pod must share a node with "
+        "(required pod affinity; empty: no affinity)",
+    ),
+    EnvVar(
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",
@@ -916,8 +997,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_SANDBOX_TMP_SIZE",
         _X,
-        "Size of the container's /tmp volume (test runners write temp files there)",
-        "`1g`",
+        "Size of the container's /tmp volume (test runners write temp files there; also holds the uv cache)",
+        "`2g`",
     ),
     EnvVar("FABRIKANT_SANDBOX_USER", _X, "`uid:gid` inside the container", "the host user; `10001:10001` as root"),
     EnvVar("FABRIKANT_SANDBOX_NETWORK", _X, "Docker network of the agent containers", "`fabrikant-sandbox`"),
@@ -936,6 +1017,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Idle timeout in seconds per proxied connection of the egress proxies (tinyproxy Timeout, 1-86400)",
         "`600`",
+    ),
+    EnvVar(
+        "FABRIKANT_EGRESS_HTTPS_ONLY",
+        _X,
+        "Truthy: the egress proxies render only `ConnectPort 443` (no CONNECT tunnel to port 80)",
+        "off",
     ),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
@@ -1006,7 +1093,9 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_GH_IDENTITY",
         _H,
         "The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated "
-        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573)",
+        "runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell "
+        "step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation "
+        "rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594)",
         internal=True,
     ),
     EnvVar(

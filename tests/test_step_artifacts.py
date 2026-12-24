@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -14,7 +15,6 @@ from fabrikant.steps import _step_shell
 
 PROJECT = "proj"
 RUN_ID = "run-1"
-NOOP = lambda m: None  # noqa: E731
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -173,6 +173,17 @@ def test_artifacts_need_run_context_warns(tmp_path, monkeypatch):
     assert any(t("steps.shell.artifact_needs_run_context") in line for line in logs)
 
 
+def test_artifacts_need_run_context_warns_without_sandbox(tmp_path):
+    logs: list[str] = []
+    res = _step_shell(
+        {"workdir": str(tmp_path)},
+        {"type": "shell", "cmd": "true", "inputs": [{"kind": "a", "path": "a.txt"}]},
+        logs.append,
+    )
+    assert res["ok"] is True
+    assert any(t("steps.shell.artifact_needs_run_context") in line for line in logs)
+
+
 def test_sandboxed_producer_captures_ignored_artifact(repo, monkeypatch):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     seen: list[str] = []
@@ -243,6 +254,8 @@ def test_sandboxed_failure_cleans_stage(repo, monkeypatch):
     )
     res, logs = _consume(repo, sandboxed=True)
     assert res["ok"] is False
+    exchange = repo / config.HARNESS_DIR / "step-exchange"
+    assert not exchange.exists() or not list(exchange.glob("*"))
 
 
 def test_sandbox_command_without_outputs_and_inputs():
@@ -314,11 +327,40 @@ def test_load_inputs_store_failure_and_write_error(repo, monkeypatch):
     (repo / "coverage.xml").unlink()
     entries = [StepArtifact(kind="coverage", path="coverage.xml")]
     store = runartifacts.configured_store()
-    monkeypatch.setattr(store, "get", lambda *a, **k: b"bad")  # malformed payload path
+    original_get = store.get
+    monkeypatch.setattr(
+        store, "get", lambda *a, **k: (_ for _ in ()).throw(runartifacts.ArtifactStoreError("store down"))
+    )
     monkeypatch.setattr(runartifacts, "configured_store", lambda *a, **k: store)
     logs: list[str] = []
     assert step_artifacts.load_inputs(PROJECT, RUN_ID, str(repo), entries, logs.append) == []
+    assert any(t("steps.shell.input_absent", kind="coverage", reason="")[:15] in line for line in logs)
+    monkeypatch.setattr(store, "get", original_get)
+    logs.clear()
+    (repo / "coverage.xml").mkdir()  # destination is a directory, so write_bytes fails
+    assert step_artifacts.load_inputs(PROJECT, RUN_ID, str(repo), entries, logs.append) == []
     assert logs
+
+
+def test_stage_sandbox_exchange_cleans_up_partial_stage_on_error(repo, monkeypatch):
+    original = Path.write_bytes
+    calls = 0
+
+    def fail_second(self, data):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("disk full")
+        return original(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_second)
+    stage = repo / config.HARNESS_DIR / "step-exchange" / "tok"
+    with pytest.raises(OSError, match="disk full"):
+        step_artifacts.stage_sandbox_exchange(
+            str(repo), [("a.txt", b"a"), ("b.txt", b"b")], [StepArtifact(kind="x", path="x")], "tok"
+        )
+    assert not stage.exists()
+    assert calls == 2
 
 
 def test_collect_outputs_ignores_missing_file(tmp_path):
@@ -330,9 +372,10 @@ def test_collect_outputs_ignores_missing_file(tmp_path):
 
 
 def test_validation_rejects_git_path():
-    errs = step_artifacts.validate_step_artifacts({"artifacts": [{"kind": "cfg", "path": ".git/config"}]}, "w")
-    assert len(errs) == 1
-    assert step_artifacts.parse({"inputs": [{"kind": "cfg", "path": "sub/.git/config"}]}, "inputs") == []
+    for path in (".git/config", "sub/.git/config", ".GIT/config", "sub/.Git/config"):
+        errs = step_artifacts.validate_step_artifacts({"artifacts": [{"kind": "cfg", "path": path}]}, "w")
+        assert len(errs) == 1
+        assert step_artifacts.parse({"inputs": [{"kind": "cfg", "path": path}]}, "inputs") == []
 
 
 def test_artifact_paths_cannot_escape_through_symlinked_parent(repo, tmp_path):
@@ -398,6 +441,27 @@ def test_sandboxed_producer_with_empty_stage_ignores_host_file(repo, monkeypatch
     assert res["ok"] is True
     assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
     assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def test_tree_hash_ignores_tracked_artifact_paths(repo):
+    (repo / "coverage.xml").write_text("v1")
+    _git(repo, "add", "-f", "coverage.xml")
+    _git(repo, "commit", "-q", "-m", "track coverage")
+    base = step_artifacts.tree_hash(str(repo), ["coverage.xml"])
+    (repo / "coverage.xml").write_text("v2")
+    assert step_artifacts.tree_hash(str(repo), ["coverage.xml"]) == base
+
+
+def test_tree_hash_ignores_nested_repo_without_commits(repo, caplog):
+    """A nested `git init` without commit is skipped and reported (#66)."""
+    base = step_artifacts.tree_hash(str(repo))
+    nested = repo / "scratch"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    (nested / "x.txt").write_text("x\n")
+    with caplog.at_level(logging.WARNING):
+        assert step_artifacts.tree_hash(str(repo)) == base
+    assert "scratch" in caplog.text
 
 
 def test_tree_hash_ignores_harness_and_step_exchange_dirs(repo):

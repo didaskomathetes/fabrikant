@@ -106,6 +106,19 @@ def _agent_spec(tmp_path, connection: str):
     return spec
 
 
+def test_cmd_validate_warns_about_same_review_model(tmp_path, capsys):
+    spec = tmp_path / "r.fabrikant.yaml"
+    spec.write_text(
+        f"name: r\nroot: {tmp_path}\nloops:\n  l:\n    steps:\n"
+        "      - {type: agent, prompt: x, model: m1}\n"
+        "      - {type: review, model: m1}\n"
+    )
+    with pytest.raises(SystemExit) as e:
+        cli.main(["validate", "--offline", str(spec)])
+    assert e.value.code == 0
+    assert "⚠ r: loop l step 1" in capsys.readouterr().out
+
+
 def test_cmd_validate_warns_on_unknown_connection(tmp_path, capsys):
     """An unknown `connection:` is host state → warning, no error exit (ADR 0052)."""
     with pytest.raises(SystemExit) as e:
@@ -252,8 +265,8 @@ def test_cmd_run_enqueues_in_dispatcher_mode(projects_dir, tmp_path, runs_dir, m
 
 
 def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
-    """A failing enqueue (worker start, store write) is a CLI error with exit 1 — never a queued
-    record and never a traceback; programming errors stay visible (next test)."""
+    """A failure before any write (worker start, store write) is a CLI error with exit 1 and no
+    traceback; programming errors stay visible (next test)."""
     _write_spec(projects_dir, "p", root=tmp_path / "proj")
     monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
 
@@ -269,7 +282,6 @@ def test_cmd_run_enqueue_failure_is_a_cli_error(projects_dir, tmp_path, runs_dir
 
     attempt(EnqueueError("worker start failed"))
     attempt(RunStoreError("store down"))
-    assert runs_mod.list_runs("p", limit=None) == []  # the CLI itself persisted nothing
 
 
 def _store_that_fails_after_write(monkeypatch, after=None):
@@ -326,6 +338,28 @@ def test_cmd_run_enqueue_partial_failure_reports_actual_status(projects_dir, tmp
     assert rec["status"] == "running"
     assert rec["id"] in out
     assert "running" in out
+
+
+def test_cmd_run_enqueue_partial_failure_reports_failed_record(projects_dir, tmp_path, runs_dir, monkeypatch, capsys):
+    """A persisted record that ends up failed before the CLI reads it back is reported with its
+    id and failed status, exits non-zero, and stays failed in the store (never left queued)."""
+    _write_spec(projects_dir, "p", root=tmp_path / "proj")
+    monkeypatch.setenv(config.EXECUTION_ENV, config.EXECUTION_DISPATCHER)
+
+    def fail(project, run_id, _record):
+        rec = stored_run(run_id, project)
+        put_run(project, {**rec, "status": "error"})
+
+    _store_that_fails_after_write(monkeypatch, after=fail)
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
+    assert e.value.code != 0
+    out = capsys.readouterr().out
+    [rec] = runs_mod.list_runs("p", limit=None)
+    assert rec["status"] == "error"
+    assert rec["id"] in out
+    assert "error" in out
+    assert "Warteschlange" not in out
 
 
 def test_report_enqueue_error_failed_record_exits_1(projects_dir, runs_dir, capsys):
@@ -546,9 +580,15 @@ def test_cmd_approve_wait_skips_when_nothing_was_recorded(runs_dir, monkeypatch,
 
 # ---------------------------------------------------------------- chat / alert / import
 def test_cmd_chat(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_chat", lambda msg, who=None: f"echo: {msg}")
+    seen = {}
+
+    def fake(msg, **kw):
+        seen.update(kw)
+        return f"echo: {msg}"
+
+    monkeypatch.setattr(cli, "_chat", fake)
     cli.cmd_chat(type("A", (), {"message": ["hello", "world"]})())
-    assert "echo: hello world" in capsys.readouterr().out
+    assert "echo: hello world" in capsys.readouterr().out and seen["external_links"] is True
 
 
 def test_cmd_alert(monkeypatch, capsys):
@@ -596,7 +636,7 @@ def test_main_runs(runs_dir, capsys):
 
 
 def test_main_chat(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_chat", lambda msg, who=None: "chat-ans")
+    monkeypatch.setattr(cli, "_chat", lambda msg, who=None, **_: "chat-ans")
     cli.main(["chat", "hi"])
     assert "chat-ans" in capsys.readouterr().out
 
@@ -644,7 +684,7 @@ def test_main_chat_passes_cli_actor(monkeypatch, capsys):
     """Chat commands from the CLI carry the caller (cli:<os-user>) into the audit (ADR 0030)."""
     seen = {}
     monkeypatch.setattr(cli, "_cli_actor", lambda: "cli:anna")
-    monkeypatch.setattr(cli, "_chat", lambda msg, who=None: seen.update(who=who) or "ok")
+    monkeypatch.setattr(cli, "_chat", lambda msg, who=None, **_: seen.update(who=who) or "ok")
     cli.main(["chat", "hi"])
     assert seen["who"].name == "cli:anna"
     assert seen["who"].allows(cli.auth.ADMIN)

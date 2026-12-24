@@ -15,6 +15,7 @@ the artifact itself never invalidates the binding. Artifacts are limited by the 
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import shlex
@@ -25,9 +26,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import runartifacts
+from . import gitstage, runartifacts
 from .config import HARNESS_DIR, HARNESS_PRIVATE_DIR
 from .i18n import t
+
+log = logging.getLogger(__name__)
 
 ARTIFACTS_KEY = "artifacts"
 INPUTS_KEY = "inputs"
@@ -88,11 +91,13 @@ def parse(step: Mapping[str, object], key: str) -> list[StepArtifact]:
 
 
 def _safe_relative(path: str) -> bool:
-    """A non-empty relative POSIX path that stays inside its workdir and never touches ``.git``."""
+    """A non-empty relative POSIX path that stays inside its workdir and never touches ``.git``.
+
+    The ``.git`` check is case-insensitive (case-insensitive filesystems treat ``.GIT`` alike)."""
     if not path or "\\" in path or "\x00" in path:
         return False
     pure = PurePosixPath(path)
-    return not (pure.is_absolute() or any(part in ("", ".", "..", ".git") for part in pure.parts))
+    return not (pure.is_absolute() or any(part in ("", ".", "..") or part.lower() == ".git" for part in pure.parts))
 
 
 def _checked_target(workdir: str, path: str) -> Path:
@@ -154,7 +159,10 @@ def tree_hash(workdir: str, exclude_paths: Iterable[str] = ()) -> str:
     with tempfile.TemporaryDirectory(prefix="fabrikant-tree-") as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         _git(top, "read-tree", "HEAD", env=env)
-        _git(top, "add", "-A", env=env)
+        plan = gitstage.add_all_plan(top)
+        for path in plan.skipped:
+            log.warning(t("gitstage.nested_repo_skipped", path=path))
+        _git(top, *plan.args, env={**env, **plan.env})
         for path in excluded:
             subprocess.run(
                 ["git", "-C", top, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", path],
@@ -289,15 +297,19 @@ def stage_sandbox_exchange(
     ``stage_dir`` lives under the exchange's carried harness directory, so git-ignored artifacts travel."""
     stage = _harness_root(workdir) / "step-exchange" / token
     input_pairs: list[tuple[str, str]] = []
-    for i, (path, data) in enumerate(inputs):
-        staged = stage / "in" / str(i)
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_bytes(data)
-        input_pairs.append((f"in/{i}", path))
     output_pairs: list[tuple[str, str]] = []
-    for i, entry in enumerate(outputs):
-        (stage / "out").mkdir(parents=True, exist_ok=True)
-        output_pairs.append((f"out/{i}", entry.path))
+    try:
+        for i, (path, data) in enumerate(inputs):
+            staged = stage / "in" / str(i)
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(data)
+            input_pairs.append((f"in/{i}", path))
+        for i, entry in enumerate(outputs):
+            (stage / "out").mkdir(parents=True, exist_ok=True)
+            output_pairs.append((f"out/{i}", entry.path))
+    except OSError:
+        cleanup_stage(stage)  # a partial stage must not survive as stale exchange state
+        raise
     return stage, input_pairs, output_pairs
 
 

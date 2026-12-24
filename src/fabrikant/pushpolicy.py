@@ -259,12 +259,12 @@ def subprocess_env(spec: Mapping[str, object] | None = None) -> dict[str, str]:
 # ── validation ───────────────────────────────────────────────────────────────
 
 
-def identity_name_error(name: object) -> str:
-    """Validation message for a ``push_identity`` value ("" if valid)."""
+def identity_name_error(name: object, *, key: str = PUSH_IDENTITY_KEY) -> str:
+    """Validation message for the identity name in spec key ``key`` ("" if valid)."""
     if not isinstance(name, str) or not IDENTITY_NAME_RE.match(name):
-        return t("pushpolicy.identity_name_invalid", name=name, pattern=IDENTITY_NAME_RE.pattern)
+        return t("pushpolicy.identity_name_invalid", key=key, name=name, pattern=IDENTITY_NAME_RE.pattern)
     if name in RESERVED_IDENTITIES:
-        return t("pushpolicy.identity_reserved", name=name, reserved=", ".join(sorted(RESERVED_IDENTITIES)))
+        return t("pushpolicy.identity_reserved", key=key, name=name, reserved=", ".join(sorted(RESERVED_IDENTITIES)))
     return ""
 
 

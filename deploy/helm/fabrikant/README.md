@@ -97,9 +97,9 @@ After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restar
 
 ## Upgrading from 0.3.x (0.4.0)
 
-0.4.0 adds the top-level `dispatcher` and `chatMcp` values sections (both off by default). Helm's
-`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so those
-sections are missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
+0.4.0 adds the top-level `dispatcher` values section (off by default). Helm's
+`--reuse-values` keeps only the release's stored values and ignores the new chart's defaults, so that
+section is missing after upgrading from 0.3.x; the templates treat a missing section as off, but the
 values defaults are absent too. Across chart versions, prefer
 [`--reset-then-reuse-values`](https://helm.sh/docs/helm/helm_upgrade/#options) (Helm 3.14+), which merges
 the stored values over the new chart's defaults, over `--reuse-values`:
@@ -164,6 +164,48 @@ system's CAs. Do not weaken it with `sslmode` in the URL.
 The chart does not move run records of an installation that used SQLite on the volume before (#85); state files
 under `/data/state` stay on the volume until #86.
 
+## NetworkPolicy for the server
+
+The server pod runs the scheduler, the API and every **unsandboxed** shell step and check. With
+`networkPolicy.enabled: true` the chart renders a `NetworkPolicy` for the server pod only (the dispatcher keeps its
+own ingress-deny policy and step pods are isolated by `deploy/helm/fabrikant-steps`):
+
+- **Ingress** on `containerPort` only from pods in the release namespace and, when `vpcCidr` is set, from the VPC.
+- **Egress** to pods in the release namespace (the database), cluster DNS (`networkPolicy.dns`), the VPC and the
+  Kubernetes API server addresses on `allowedPorts` (default `443`), `extraAllowedCidrs` on `allowedPorts`, and
+  `0.0.0.0/0` on `allowedPorts` except `blockedCidrs` (RFC 1918, link-local / cloud metadata `169.254.0.0/16`,
+  CGNAT and other special-purpose ranges). That blocks the instance metadata service and private networks unless
+  you explicitly allow a CIDR.
+
+### Kubernetes API and the pre-DNAT ClusterIP pitfall
+
+`networkPolicy.apiServerAddresses` lists the control-plane addresses (the API server's ENIs or their VPC prefix,
+e.g. `10.0.0.0/16`) and, on AWS VPC CNI with `enableNetworkPolicy`, the **`kubernetes` Service ClusterIP**
+(e.g. `172.20.0.1/32`). VPC CNI's eBPF policy agent matches egress rules against the **pre-DNAT** destination:
+allowing only the API server's ENIs is not enough, because the server connects to the `kubernetes` Service
+ClusterIP and the rule is evaluated before kube-proxy translates it. Without the ClusterIP rule startup hangs
+(#565, with empty logs and a restarting pod).
+
+When `apiServerAddresses` is empty, the chart tries to discover both values from the cluster at install/upgrade
+time via Helm's `lookup` (the `kubernetes` Service's `clusterIP` in the `default` namespace and its Endpoints
+addresses). `helm template` and `--dry-run` have no cluster access, so set `apiServerAddresses` explicitly there
+and whenever the API endpoint is not visible to Helm. A typical EKS setup:
+
+```yaml
+networkPolicy:
+  enabled: true
+  vpcCidr: 10.0.0.0/16                  # the VPC; allows the API server ENIs and VPC ingress
+  apiServerAddresses:
+    - 172.20.0.1/32                     # kubernetes Service ClusterIP (pre-DNAT guard)
+  extraAllowedCidrs: []
+  allowedPorts: [443]
+```
+
+`helm upgrade` re-renders the policy; re-run it (or pass the ClusterIP explicitly) if the cluster's Service
+ClusterIP changes. The policy needs a network plugin that enforces NetworkPolicies (e.g. VPC CNI with
+`enableNetworkPolicy=true`, Calico or Cilium). With `chatMcp.enabled` its separate additive NetworkPolicy still
+admits the chat proxy on the chat MCP port.
+
 ## Kubernetes sandbox runtime
 
 With `sandbox.kubernetes.enabled` the server creates one pod per agent session and per `sandboxed: true` shell step in
@@ -225,8 +267,23 @@ chart's `imagePullSecrets`). Their pods run under their own
 ServiceAccount (`dispatcher.runJobServiceAccount.*`), mount the chart's data volume at
 `persistence.mountPath` as their `FABRIKANT_HOME`, and create the execution pods in the step namespace —
 bind them there with the fabrikant-steps chart's `executor.serviceAccounts`. With an external database they
-verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well). The
-data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node.
+verify its certificate like the dispatcher does (the CA Secret is mounted into the run Job pods as well).
+
+The data volume is ReadWriteOnce, so the server, dispatcher and run Job pods must land on one node. The chart
+makes that happen: the dispatcher has a required pod affinity to the server pod (the chart sets
+`FABRIKANT_K8S_RUN_JOB_AFFINITY` to the server's pod labels, so every run Job pod also requires the server's
+node), and the server has preferred pod affinities to the release's running run Job pods (labelled
+`fabrikant.dev/component: run-orchestrator` and `fabrikant.dev/installation: <sandbox.kubernetes.installation>`)
+and to the dispatcher pod, so a restarted server (`Recreate`, node drain) returns to the node where they still
+hold the claim instead of hanging in Multi-Attach. On multi-node clusters the run Jobs therefore share the
+server's node, while the execution pods in the step namespace still spread across nodes. A user-set `affinity`
+value is kept: the chart appends its terms to the user's terms. Fallbacks are a one-node cluster, or
+ReadWriteMany storage at the operator's own choice (not supported by the chart).
+
+Multi-node check: on a kind cluster with two workers, deploy the chart with `dispatcher.enabled` and the
+Kubernetes sandbox runtime, start a run, and compare the `nodeName` of the server, dispatcher and run Job pods
+(`kubectl get pods -o wide -l fabrikant.dev/component=run-orchestrator` for the run Job): the server, dispatcher
+and run Job must be on one node, while the execution pod in the step namespace may be on either worker.
 
 The run Job pods resolve the runs' LLM connections from the store, and the connection secrets are
 Fernet-encrypted with `FABRIKANT_SECRET_KEY` — without that key the runs cannot decrypt them. Host steps
@@ -238,6 +295,11 @@ should also carry in `dispatcher.runJobSecretKeys` (e.g. `["FABRIKANT_SECRET_KEY
 "FABRIKANT_REVIEWER_LOGIN"]`); each becomes a pod `secretKeyRef` under its own name, never a Secret value or
 an RBAC Secret rule. The default is empty, so the run Job pods carry only the database URL. The keys must be
 valid env names and `FABRIKANT_DB_URL` is reserved for the database reference (the schema rejects both).
+
+Commits that host steps make (`ship`, review and gate fix rounds) use the identity in `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` if the run Job pods carry them (add the keys
+to `existingSecret` and `dispatcher.runJobSecretKeys`), else the checkout's `user.name` / `user.email`, else
+fabrikant's own local identity (`fabrikant <fabrikant@localhost>`).
 
 Trust note: the run Job pods are the runs' own orchestrators. Listing `FABRIKANT_SECRET_KEY` lets them
 decrypt every connection secret in the store — the same master key the dispatcher and server carry, and

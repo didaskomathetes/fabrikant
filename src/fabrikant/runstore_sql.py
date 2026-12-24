@@ -32,10 +32,9 @@ import json
 import math
 import sqlite3
 import threading
-from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -75,16 +74,11 @@ from .observability import redact_run_record
 from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
-    ACTIVE_LLM_ROW_ID,
     RECORD_CHILD_TABLES,
     VarScope,
     VarType,
-    active_llm,
     approval_permissions,
     approvals,
-    branch_overrides,
-    loop_state_changes,
-    loop_states,
     review_acceptance,
     review_findings,
     review_results,
@@ -121,6 +115,7 @@ from .runstore import (
     valid_project,
     valid_run_id,
 )
+from .runstore_state import SqlRunState
 from .steprecords import EXTRA_RECORDS_KEY
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
@@ -184,6 +179,7 @@ _RUN_FIELDS: Mapping[str, str] = {
     "cancel_requested_note": _OPT_TEXT,
 }
 _RUN_NESTED = ("steps", "approval", *VarScope)
+_RUN_JSON = ("sandbox",)  # opaque JSON text columns decoded at the boundary
 _RUN_IGNORED = frozenset({"id", "project", "steps_output"})
 _ALWAYS_PRESENT = ("started_by", "approved_by", "rejected_by")  # read also as None
 
@@ -201,7 +197,8 @@ _STEP_FIELDS: Mapping[str, str] = {
 _STEP_NESTED = ("usage", "review", "verify", EXTRA_RECORDS_KEY)
 # Columns of an extra step record (ADR 0097): its own scalar fields; usage is stored inline in the same row.
 _EXTRA_RECORD_FIELDS: Mapping[str, str] = {
-    k: _STEP_FIELDS[k] for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind")
+    **{k: _STEP_FIELDS[k] for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind")},
+    "kind": _TEXT,
 }
 
 _USAGE_FIELDS: Mapping[str, str] = {
@@ -373,32 +370,35 @@ def _encode_extra_record(rows: RecordRows, key: Mapping[str, Any], extra: Any, w
     )
 
 
-def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> RecordRows:
-    """Run record → :class:`RecordRows`; :class:`InvalidRecordError` on unknown fields/wrong types.
+def _encode_sandbox(sandbox: Any) -> str | None:
+    """Serialized ``run.sandbox`` JSON column, or ``None`` when not recorded."""
+    if sandbox is None:
+        return None
+    if not isinstance(sandbox, Mapping):
+        raise InvalidRecordError(f"run.sandbox: object expected, got {type(sandbox).__name__}")
+    return json.dumps(dict(sandbox), sort_keys=True, separators=(",", ":"))
 
-    ``project``/``run_id`` come from the operation (storage location); a deviating ``id`` in the record is rejected."""
-    if record.get("id") not in (None, run_id):
-        raise InvalidRecordError(f"record id {record.get('id')!r} ≠ run id {run_id!r}")
-    _reject_unknown(record, (*_RUN_FIELDS, *_RUN_NESTED, *_RUN_IGNORED), "run")
-    cols = _scalar_columns(record, _RUN_FIELDS, "run")
-    cols["started"] = cols["started"] or ""
-    cols["started_utc"] = utc_sort_text(cols["started"])
-    rows = RecordRows({"id": run_id, "project": project, **cols})
-    for idx, step in enumerate(_as_list(record.get("steps"), "steps")):
-        _encode_step(rows, run_id, idx, step)
+
+def _encode_approval(rows: RecordRows, run_id: str, record: Mapping[str, Any]) -> None:
+    """The run's optional approval block, its status and permissions → child rows."""
     approval = _as_mapping(record.get("approval"), "approval")
-    if approval is not None:
-        _reject_unknown(approval, (*_APPROVAL_FIELDS, "permissions"), "approval")
-        status = _approval_status(_run_status(record), record)
-        rows.children[approvals].append(
-            {"run_id": run_id, "status": status.value, **_scalar_columns(approval, _APPROVAL_FIELDS, "approval")}
-        )
-        for seq, perm in enumerate(_as_list(approval.get("permissions"), "approval.permissions")):
-            if not isinstance(perm, str):
-                raise InvalidRecordError(
-                    _t("runstore_sql.approval_permissions_text_expected_is", seq=seq, v2=type(perm).__name__)
-                )
-            rows.children[approval_permissions].append({"run_id": run_id, "seq": seq, "permission": perm})
+    if approval is None:
+        return
+    _reject_unknown(approval, (*_APPROVAL_FIELDS, "permissions"), "approval")
+    status = _approval_status(_run_status(record), record)
+    rows.children[approvals].append(
+        {"run_id": run_id, "status": status.value, **_scalar_columns(approval, _APPROVAL_FIELDS, "approval")}
+    )
+    for seq, perm in enumerate(_as_list(approval.get("permissions"), "approval.permissions")):
+        if not isinstance(perm, str):
+            raise InvalidRecordError(
+                _t("runstore_sql.approval_permissions_text_expected_is", seq=seq, v2=type(perm).__name__)
+            )
+        rows.children[approval_permissions].append({"run_id": run_id, "seq": seq, "permission": perm})
+
+
+def _encode_vars(rows: RecordRows, run_id: str, record: Mapping[str, Any]) -> None:
+    """Run variables of every scope → ``run_vars`` child rows."""
     for scope in VarScope:
         variables = _as_mapping(record.get(scope.value), scope.value) or {}
         for name, value in variables.items():
@@ -406,6 +406,24 @@ def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> Recor
             rows.children[run_vars].append(
                 {"run_id": run_id, "scope": scope.value, "name": name, "type": var_type.value, "value": text}
             )
+
+
+def encode_record(record: Mapping[str, Any], project: str, run_id: str) -> RecordRows:
+    """Run record → :class:`RecordRows`; :class:`InvalidRecordError` on unknown fields/wrong types.
+
+    ``project``/``run_id`` come from the operation (storage location); a deviating ``id`` in the record is rejected."""
+    if record.get("id") not in (None, run_id):
+        raise InvalidRecordError(f"record id {record.get('id')!r} ≠ run id {run_id!r}")
+    _reject_unknown(record, (*_RUN_FIELDS, *_RUN_NESTED, *_RUN_JSON, *_RUN_IGNORED), "run")
+    cols = _scalar_columns(record, _RUN_FIELDS, "run")
+    cols["sandbox"] = _encode_sandbox(record.get("sandbox"))
+    cols["started"] = cols["started"] or ""
+    cols["started_utc"] = utc_sort_text(cols["started"])
+    rows = RecordRows({"id": run_id, "project": project, **cols})
+    for idx, step in enumerate(_as_list(record.get("steps"), "steps")):
+        _encode_step(rows, run_id, idx, step)
+    _encode_approval(rows, run_id, record)
+    _encode_vars(rows, run_id, record)
     return rows
 
 
@@ -421,7 +439,7 @@ def _run_status(record: Mapping[str, Any]) -> RunStatus:
 def _decode_extra_record(row: Mapping[str, Any]) -> dict[str, Any]:
     """A ``step_records`` row → extra step record dict (ADR 0097); ``usage`` only when a session reported one."""
     out = {"name": row["name"], "type": row["type"], "status": row["status"]}
-    out |= _present(row, ("duration_s", "summary", "output", "failure_kind"))
+    out |= _present(row, ("duration_s", "summary", "output", "failure_kind", "kind"))
     if usage := _present(row, tuple(_USAGE_FIELDS)):
         out["usage"] = usage
     return out
@@ -500,6 +518,8 @@ class _Children:
         run_id = row["id"]
         rec: dict[str, Any] = {"id": run_id, "project": row["project"]}
         rec |= _present(row, tuple(_RUN_FIELDS))
+        if row["sandbox"] is not None:
+            rec["sandbox"] = json.loads(row["sandbox"])
         rec |= {name: row[name] for name in _ALWAYS_PRESENT}
         rec["started"] = row["started"]
         if row["resumed"] is not None:
@@ -606,6 +626,7 @@ class SqlRunStore(BaseRunStore):
     def __init__(self, engine: Engine):
         self.engine = engine
         self.session_log = SqlSessionLog(self)
+        self.state = SqlRunState(self)
 
     @contextlib.contextmanager
     def write_tx(self) -> Iterator[Connection]:
@@ -819,234 +840,46 @@ class SqlRunStore(BaseRunStore):
             )
         return (row["owner"], float(row["heartbeat"])) if row is not None else None
 
-    # ------------------------------------------------------------ Loop states (pause, ADR 0019)
-    @staticmethod
-    def _until_expired(until: str | None, now: datetime) -> bool:
-        """Expired ``until`` (ISO text) at ``now`` — mirrors ``pause._expired``: no ``until`` or a
-        broken one (wrong type/format) never expires (safer than auto-resume); naive counts as UTC."""
-        if not until:
-            return False
-        try:
-            dt = datetime.fromisoformat(until)
-        except (TypeError, ValueError):
-            return False
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        return dt <= now
-
-    @staticmethod
-    def _loop_key(project: str, loop: str) -> str:
-        return f"{project}/{loop}" if loop else project
-
-    @staticmethod
-    def _audit_row(
-        conn: Connection, *, ts: str, actor: str, project: str, loop: str | None, old: str, new: str, until: str | None
-    ) -> None:
-        conn.execute(
-            insert(loop_state_changes).values(
-                ts=ts, actor=actor, project=project, loop=loop, from_state=old, to_state=new, until=until
-            )
-        )
+    # ------------------------------------------------------------ Loop states, overrides, active LLM
+    # Persistence lives in :class:`~fabrikant.runstore_state.SqlRunState` (issue #761); these
+    # methods keep the public store API and delegate with the same signatures.
 
     def loop_states(self) -> dict[str, LoopState]:
-        with self.read_tx() as conn:
-            rows = conn.execute(select(loop_states)).mappings().all()
-        return {self._loop_key(r["project"], r["loop"]): LoopState(r["state"], r["until"]) for r in rows}
+        return self.state.loop_states()
 
     def loop_state_change(
         self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
     ) -> str:
-        loop_col = loop or ""
-        with self.write_tx() as conn:
-            row = (
-                conn.execute(
-                    select(loop_states)
-                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
-                    .with_for_update()
-                )
-                .mappings()
-                .first()
-            )
-            old = row["state"] if row is not None and not self._until_expired(row["until"], now) else "active"
-            if state == "active":
-                conn.execute(
-                    delete(loop_states).where(loop_states.c.project == project, loop_states.c.loop == loop_col)
-                )
-            elif row is None:
-                conn.execute(insert(loop_states).values(project=project, loop=loop_col, state=state, until=until))
-            else:
-                conn.execute(
-                    update(loop_states)
-                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
-                    .values(state=state, until=until)
-                )
-            self._audit_row(
-                conn, ts=now.isoformat(), actor=actor, project=project, loop=loop, old=old, new=state, until=until
-            )
-        return old
+        return self.state.loop_state_change(project, loop, state, until=until, now=now, actor=actor)
 
     def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[ResumedState]:
-        with self.write_tx() as conn:
-            # Locked like :meth:`loop_state_change`: two instances must not both resume (and audit) a row.
-            rows = conn.execute(select(loop_states).with_for_update()).mappings().all()
-            due = [r for r in rows if self._until_expired(r["until"], now)]
-            for r in due:
-                conn.execute(
-                    delete(loop_states).where(loop_states.c.project == r["project"], loop_states.c.loop == r["loop"])
-                )
-                self._audit_row(
-                    conn,
-                    ts=now.isoformat(),
-                    actor=actor,
-                    project=r["project"],
-                    loop=r["loop"] or None,
-                    old=r["state"],
-                    new="active",
-                    until=None,
-                )
-        return [ResumedState(self._loop_key(r["project"], r["loop"]), r["state"]) for r in due]
+        return self.state.loop_state_resume_expired(now=now, actor=actor)
 
     def loop_state_put(
         self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
     ) -> bool:
-        loop_col = loop or ""
-        with self.write_tx() as conn:
-            # Atomic upsert: two concurrent importers cannot both insert (check-then-insert could
-            # raise on the PK); ``if_absent`` keeps the existing row (the legacy import's rule).
-            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
-            stmt = dialect_insert(loop_states).values(project=project, loop=loop_col, state=state, until=until)
-            index = [loop_states.c.project, loop_states.c.loop]
-            if if_absent:
-                stmt = stmt.on_conflict_do_nothing(index_elements=index)
-            else:
-                stmt = stmt.on_conflict_do_update(index_elements=index, set_={"state": state, "until": until})
-            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
-            return conn.execute(stmt.returning(loop_states.c.project)).first() is not None
+        return self.state.loop_state_put(project, loop, state, until, if_absent=if_absent)
 
     def loop_state_changes(self) -> list[LoopStateChange]:
-        with self.read_tx() as conn:
-            rows = conn.execute(select(loop_state_changes).order_by(loop_state_changes.c.id)).mappings().all()
-        return [
-            LoopStateChange(
-                ts=r["ts"],
-                actor=r["actor"],
-                project=r["project"],
-                loop=r["loop"],
-                from_state=r["from_state"],
-                to_state=r["to_state"],
-                until=r["until"],
-            )
-            for r in rows
-        ]
+        return self.state.loop_state_changes()
 
     def loop_state_changes_import(self, records: list[LoopStateChange]) -> None:
-        """Append legacy audit records idempotently: a record whose full key
-        (ts, actor, project, loop, from, to, until) is already stored is not
-        inserted again — a second instance (or a restart after a failed rename
-        of the legacy file) re-importing the same file adds no duplicates,
-        while legitimately identical records inside one import keep their
-        multiplicity (counted against the stored rows). Concurrent imports are
-        serialised (PostgreSQL advisory xact lock; SQLite BEGIN IMMEDIATE), so
-        two instances starting together cannot both pass the check. The records
-        are stored verbatim: validating them (no invented states) is the caller's job."""
-        rows = [
-            {
-                "ts": rec.ts,
-                "actor": rec.actor,
-                "project": rec.project,
-                "loop": rec.loop or None,
-                "from_state": rec.from_state,
-                "to_state": rec.to_state,
-                "until": rec.until,
-            }
-            for rec in records
-        ]
-        if not rows:
-            return
+        self.state.loop_state_changes_import(records)
 
-        def _key(row: Mapping[Any, Any]) -> tuple[Any, ...]:
-            return (
-                row["ts"],
-                row["actor"],
-                row["project"],
-                row["loop"],
-                row["from_state"],
-                row["to_state"],
-                row["until"],
-            )
-
-        with self.write_tx() as conn:
-            if conn.dialect.name == "postgresql":
-                # Serialise concurrent importers across instances: on READ COMMITTED two instances
-                # could both read "nothing stored" and both insert. The xact advisory lock is held
-                # until commit, so the second importer reads the first one's rows. (SQLite writers
-                # are already serialised by BEGIN IMMEDIATE; ``hashtext`` is stable per database.)
-                conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('fabrikant.loop_state_changes_import'))"))
-            stored: Counter[tuple[Any, ...]] = Counter(
-                _key(r)
-                for r in conn.execute(
-                    select(
-                        loop_state_changes.c.ts,
-                        loop_state_changes.c.actor,
-                        loop_state_changes.c.project,
-                        loop_state_changes.c.loop,
-                        loop_state_changes.c.from_state,
-                        loop_state_changes.c.to_state,
-                        loop_state_changes.c.until,
-                    )
-                ).mappings()
-            )
-            fresh = []
-            for row in rows:
-                key = _key(row)
-                if stored[key] > 0:  # already imported (e.g. by a second instance)
-                    stored[key] -= 1
-                    continue
-                fresh.append(row)
-            if fresh:
-                conn.execute(insert(loop_state_changes), fresh)
-
-    # ------------------------------------------------------------ Branch overrides (ADR 0004)
     def branch_overrides(self) -> dict[str, str]:
-        with self.read_tx() as conn:
-            rows = conn.execute(select(branch_overrides)).mappings().all()
-        return {r["project"]: r["branch"] for r in rows}
+        return self.state.branch_overrides()
 
     def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
-        with self.write_tx() as conn:
-            # Atomic upsert (as in :meth:`loop_state_put`): concurrent importers cannot race the PK.
-            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
-            stmt = dialect_insert(branch_overrides).values(project=project, branch=branch)
-            if if_absent:
-                stmt = stmt.on_conflict_do_nothing(index_elements=[branch_overrides.c.project])
-            else:
-                stmt = stmt.on_conflict_do_update(index_elements=[branch_overrides.c.project], set_={"branch": branch})
-            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
-            return conn.execute(stmt.returning(branch_overrides.c.project)).first() is not None
+        return self.state.branch_override_put(project, branch, if_absent=if_absent)
 
     def branch_override_delete(self, project: str) -> bool:
-        with self.write_tx() as conn:
-            result = conn.execute(delete(branch_overrides).where(branch_overrides.c.project == project))
-            return result.rowcount > 0
+        return self.state.branch_override_delete(project)
 
-    # ------------------------------------------------------------ Active LLM (ADR 0052)
     def active_llm(self) -> ActiveLlm | None:
-        with self.read_tx() as conn:
-            row = conn.execute(select(active_llm.c.provider, active_llm.c.model)).first()
-        return ActiveLlm(row.provider, row.model) if row else None
+        return self.state.active_llm()
 
     def active_llm_put(self, choice: ActiveLlm, *, if_absent: bool = False) -> bool:
-        with self.write_tx() as conn:
-            # Atomic upsert (as in :meth:`branch_override_put`): concurrent instances cannot race the PK.
-            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
-            stmt = dialect_insert(active_llm).values(id=ACTIVE_LLM_ROW_ID, provider=choice.provider, model=choice.model)
-            if if_absent:
-                stmt = stmt.on_conflict_do_nothing(index_elements=[active_llm.c.id])
-            else:
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=[active_llm.c.id], set_={"provider": choice.provider, "model": choice.model}
-                )
-            return conn.execute(stmt.returning(active_llm.c.id)).first() is not None
+        return self.state.active_llm_put(choice, if_absent=if_absent)
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.

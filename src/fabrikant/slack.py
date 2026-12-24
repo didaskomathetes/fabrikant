@@ -5,8 +5,11 @@ then starts the run via the same function as `on_issue` (`_safe_run` with
 initial variables) — no separate run path. The bot token comes only from the
 env variable `token_env`; it appears neither in spec, state nor logs.
 
-`alert_text` is untrusted (arbitrary Slack users): in `llm` steps use it only via
-`untrusted: [alert_text]`, in `shell` steps only via `env:` (ADR 0008).
+`alert_text` is the message text plus the text of its blocks and attachments
+(`message_text`), because integration bots often post with an empty `text`.
+It is untrusted (arbitrary Slack users and bots): in `llm` steps use it only via
+`untrusted: [alert_text]`, in `shell` steps only via `env:` (ADR 0008). Links in
+attachments stay plain text; nothing follows them.
 `alert_channel` (whitelist) and `alert_ts` (format-checked) are uncritical."""
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlencode
 
-from . import config, httpsafe
+from . import config, httpsafe, jsonstate
 from .i18n import t
 
 SLACK_API = "https://slack.com/api"
@@ -36,6 +39,11 @@ VAR_TEXT, VAR_CHANNEL, VAR_TS = "alert_text", "alert_channel", "alert_ts"
 ALERT_VARS = (VAR_TEXT, VAR_CHANNEL, VAR_TS)  # runtime variables of an on_slack run
 SLACK_TS_RE = re.compile(r"^\d{1,12}\.\d{1,9}$")  # Slack `ts`, e.g. "1729650000.000100"
 CHANNEL_ID_RE = re.compile(r"^[A-Z0-9]{2,32}$")  # Channel/DM ID, e.g. "C0123ALERTS"
+# Text-bearing parts of a legacy attachment, in display order; `fallback` only if all are empty.
+ATTACHMENT_TEXT_KEYS = ("pretext", "title", "title_link", "text")
+# Block Kit blocks whose text is read (rich_text repeats a user's `text`, actions/images carry none).
+TEXT_BLOCK_TYPES = frozenset({"header", "section", "context"})
+PART_SEPARATOR = "\n"
 
 # Scheduler thread (poll) and worker threads (mark_started) write the same
 # state file; without a lock updates are lost (→ double run of a pending alert).
@@ -154,8 +162,61 @@ def cap_text(text: str, limit: int) -> str:
     return text[:limit] + t("slack.truncation_marker", total=len(text))
 
 
-def _is_alert(msg: dict) -> bool:
-    return msg.get("subtype") in ACCEPTED_SUBTYPES and isinstance(msg.get("text"), str) and bool(msg["text"])
+def _str(value: object) -> str:
+    """`value` stripped if it is a string, else empty."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _dicts(value: object) -> list[dict]:
+    """The dict items of `value` if it is a list (Slack payloads are not trusted to be well-formed)."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _text_object(obj: object) -> str:
+    """Text of a Block Kit text object (`{"type": "mrkdwn", "text": ...}`); other objects → empty."""
+    return _str(obj.get("text")) if isinstance(obj, dict) else ""
+
+
+def _block_parts(blocks: object) -> list[str]:
+    """Texts of `header`/`section`/`context` blocks (section fields and context elements included)."""
+    parts: list[str] = []
+    for block in _dicts(blocks):
+        if block.get("type") not in TEXT_BLOCK_TYPES:
+            continue
+        parts.append(_text_object(block.get("text")))
+        parts.extend(_text_object(item) for item in _dicts(block.get("fields")))
+        parts.extend(_text_object(item) for item in _dicts(block.get("elements")))
+    return parts
+
+
+def _attachment_parts(attachment: dict) -> list[str]:
+    """Texts of a legacy attachment: pretext, title, link, text, `title: value` fields, blocks;
+    `fallback` only when all of these are empty."""
+    parts = [_str(attachment.get(key)) for key in ATTACHMENT_TEXT_KEYS]
+    for fld in _dicts(attachment.get("fields")):
+        title, value = _str(fld.get("title")), _str(fld.get("value"))
+        parts.append(f"{title}: {value}" if title and value else title or value)
+    parts.extend(_block_parts(attachment.get("blocks")))
+    if not any(parts):
+        parts.append(_str(attachment.get("fallback")))
+    return parts
+
+
+def message_text(msg: dict) -> str:
+    """Alert text of a message: `text`, then its blocks, then its attachments, one part per line.
+
+    Empty and repeated parts are dropped (bots often repeat `text` in a block). A message
+    with only a `text` yields exactly that `text`, unchanged."""
+    text = msg.get("text") if isinstance(msg.get("text"), str) else ""
+    parts = [text, *_block_parts(msg.get("blocks"))]
+    for attachment in _dicts(msg.get("attachments")):
+        parts.extend(_attachment_parts(attachment))
+    unique = dict.fromkeys(p for p in parts if p)
+    return PART_SEPARATOR.join(unique)
+
+
+def _is_alert(msg: dict, text: str) -> bool:
+    return msg.get("subtype") in ACCEPTED_SUBTYPES and bool(text)
 
 
 def validate_trigger(trig: dict, where: str) -> list[str]:
@@ -188,21 +249,6 @@ def state_path(project: str, loop: str) -> Path:
     return config.STATE_DIR / "slack" / f"{project}__{loop}.json"
 
 
-def _load(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _save(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data))
-    tmp.replace(path)
-
-
 def poll(
     client: SlackClient,
     trig: dict,
@@ -232,7 +278,7 @@ def poll(
     state so parallel `mark_started` updates are not lost."""
     channels = list(dict.fromkeys(str(c) for c in trig.get("channels") or []))
     with _state_lock:
-        state = _load(path)
+        state = jsonstate.load(path)
         ranges: dict[str, tuple[str, str | None]] = {}
         for channel in channels:
             st = _channel_state(state, channel)
@@ -240,7 +286,7 @@ def poll(
                 st["cursor"] = now_ts
             else:
                 ranges[channel] = (st["cursor"], st.get("gap_latest"))
-        _save(path, state)
+        jsonstate.save(path, state)
     pages = max_pages(trig)
     fetched: dict[str, History] = {}
     for channel, (oldest, latest) in ranges.items():
@@ -253,7 +299,7 @@ def poll(
     rules = _MatchRules(pattern=trig.get("pattern"), max_chars=max_alert_chars(trig), defer_seen=defer_seen)
     alerts: list[Alert] = []
     with _state_lock:
-        state = _load(path)
+        state = jsonstate.load(path)
         for channel in ranges:
             st = _channel_state(state, channel)
             pending = _pending_alerts(st, channel)
@@ -262,7 +308,7 @@ def poll(
             if channel not in fetched:
                 continue
             alerts.extend(_merge_history(st, channel, fetched[channel], pending, rules))
-        _save(path, state)
+        jsonstate.save(path, state)
     return alerts
 
 
@@ -335,11 +381,14 @@ def _merge_history(
 def _accept(st: dict, channel: str, msg: dict, pending: dict[str, Alert], rules: _MatchRules) -> Alert | None:
     """Check a message and record it as an alert in `pending` or `seen` (otherwise None)."""
     ts = msg["ts"]
-    if ts in st["seen"] or ts in pending or not _is_alert(msg) or not matches(msg["text"], rules.pattern):
+    if ts in st["seen"] or ts in pending:
         return None
-    text = cap_text(msg["text"], rules.max_chars)
-    if text != msg["text"]:
-        log.debug(t("slack.on_slack_s_s_alert"), channel, ts, len(msg["text"]), rules.max_chars)
+    full = message_text(msg)
+    if not _is_alert(msg, full) or not matches(full, rules.pattern):
+        return None
+    text = cap_text(full, rules.max_chars)
+    if text != full:
+        log.debug(t("slack.on_slack_s_s_alert"), channel, ts, len(full), rules.max_chars)
     alert = Alert(text=text, channel=channel, ts=ts)
     if rules.defer_seen:
         pending[ts] = alert
@@ -352,7 +401,7 @@ def _accept(st: dict, channel: str, msg: dict, pending: dict[str, Alert], rules:
 def mark_started(path: Path, alert: Alert) -> None:
     """Move a claimed alert from `pending` to `seen` (persistent dedup)."""
     with _state_lock:
-        state = _load(path)
+        state = jsonstate.load(path)
         st = state.get(alert.channel)
         if not isinstance(st, dict):
             return
@@ -363,4 +412,4 @@ def mark_started(path: Path, alert: Alert) -> None:
         if alert.ts not in seen:
             seen.append(alert.ts)
         st["seen"] = seen[-SEEN_MAX:]
-        _save(path, state)
+        jsonstate.save(path, state)

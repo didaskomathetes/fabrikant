@@ -60,6 +60,7 @@ flowchart LR
         SBX["Sandbox<br/>per-run container"]
     end
     EGR["Egress proxy<br/>default-deny allowlist"]
+    GW["Tool gateway<br/>memory · fetch · preview"]
     ST[("Run store<br/>+ session logs")]
     HOST["Code host<br/>GitHub · GitLab"]
     NET(("Internet<br/>LLM APIs"))
@@ -71,6 +72,7 @@ flowchart LR
     RUN --> AG
     AG --- SBX
     SBX --> EGR --> NET
+    SBX -.-> GW -. via server .-> ST
     RUN --> HOST
     ENG <--> ST
     RUN --> ST
@@ -89,6 +91,7 @@ The components map to code as follows:
 | Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`), ADR 0054 exchange | `sandbox.py` |
 | Sandbox runtime port | where an execution runs: host, Docker or Kubernetes (`FABRIKANT_SANDBOX_RUNTIME`, ADR 0075); the core imports no adapter | `execution/`, `k8s/` |
 | Egress proxy | default-deny allowlist for agent traffic (ADR 0051) | `egress.py` |
+| Tool gateway (preview) | MCP tools for sandboxed agents in the egress network, forwarding to the server: memory reads now (ADR 0095), the fetcher and further providers later (#724); the sandbox holds only an opaque session id, the run token stays with the gateway | `memory/gateway_service.py`, `memory/gateway.py`, `fetch/` |
 | Run store | SQL store (SQLite or PostgreSQL), session log | `runstore.py`, `runstore_sql.py` |
 | Code host (port) | GitHub, GitLab or registered provider | `hosting/` |
 

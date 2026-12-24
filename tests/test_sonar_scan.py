@@ -38,6 +38,17 @@ EX_CONFIG = 78
 EX_NOTFOUND = 127
 
 
+# The script's built-in SonarQube address (`SONAR_HOST_URL` unset): `http://127.0.0.1:9000`.
+DEFAULT_HOST = ("127.0.0.1", 9000)
+
+
+def _default_host_listening() -> bool:
+    """Whether something answers on the script's default address (e.g. a developer's local SonarQube)."""
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(DEFAULT_HOST) == 0
+
+
 def _closed_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -166,6 +177,9 @@ def test_docker_start_failure_is_config(tmp_path):
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
 
 
+@pytest.mark.skipif(
+    _default_host_listening(), reason="a SonarQube listens on the default 127.0.0.1:9000, so the default is reachable"
+)
 def test_missing_docker_cli_without_host_url_is_config_with_hint(tmp_path):
     """No docker in the sandbox (k8s runner, #529), default name, no SONAR_HOST_URL: clear config error."""
     p = _run(tmp_path, token="tok", docker_on_path=False, extra_env={"SONAR_HOST_URL": None})
@@ -733,11 +747,13 @@ _REPORT_API = {
 }
 
 
-def _report_stub() -> type[BaseHTTPRequestHandler]:
+def _report_stub(seen: list[str] | None = None) -> type[BaseHTTPRequestHandler]:
     """SonarQube stub for the full run: Health GREEN + fixed answers per API path."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler-API
+            if seen is not None:
+                seen.append(self.path)
             path = self.path.split("?", 1)[0]
             body = json.dumps(_REPORT_API.get(path, {"health": "GREEN", "status": "UP"})).encode()
             self.send_response(200)
@@ -783,6 +799,74 @@ def test_report_file_is_written_even_when_gate_is_red(tmp_path):
     assert issue["severity"] == "HIGH"  # highest impact severity instead of legacy MINOR
     assert data["dashboard"].endswith("dashboard?id=fabrikant")
     assert "[src/x.py:3](https://github.com/o/r/blob/abc/src/x.py#L3)" in comment.read_text()
+
+
+def test_report_requests_new_cognitive_complexity(tmp_path):
+    """Main/branch scan asks SonarQube for the new-code cognitive complexity measure."""
+    report = tmp_path / "out" / "report.json"
+    seen: list[str] = []
+    uv = (
+        'case "$*" in *"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://x/api/ce/task?id=abc-123"; exit 0;; *) exit 0;; esac'
+    )
+    with _serve(_report_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            uv=uv,
+            extra_env={
+                "SONAR_REPORT_FILE": str(report),
+                "SONAR_PROJECT_KEY": "fabrikant",
+            },
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    measure_requests = [path for path in seen if path.startswith("/api/measures/component?")]
+    assert len(measure_requests) == 1
+    assert "new_cognitive_complexity" in measure_requests[0]
+
+
+def _measure_request_with_metric_list(tmp_path, monkeypatch, metric_list) -> str:
+    """Run the main/branch report against a stub whose /api/metrics/search answers `metric_list`."""
+    monkeypatch.setitem(_REPORT_API, "/api/metrics/search", metric_list)
+    seen: list[str] = []
+    uv = (
+        'case "$*" in *"command -v pysonar"*) exit 0;; '
+        '*pysonar*) echo "INFO: http://x/api/ce/task?id=abc-123"; exit 0;; *) exit 0;; esac'
+    )
+    with _serve(_report_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token="tok",
+            host_url=url,
+            uv=uv,
+            extra_env={"SONAR_REPORT_FILE": str(tmp_path / "out" / "report.json"), "SONAR_PROJECT_KEY": "fabrikant"},
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    measure_requests = [path for path in seen if path.startswith("/api/measures/component?")]
+    assert len(measure_requests) == 1
+    return measure_requests[0]
+
+
+def test_report_requests_only_metrics_the_instance_defines(tmp_path, monkeypatch):
+    """An instance without `new_cognitive_complexity`: the measures request leaves it out (the API would
+    answer 404 for the whole request) and keeps the defined metrics."""
+    defined = ["new_coverage", "new_duplicated_lines_density", "new_violations", "new_security_hotspots", "coverage"]
+    request = _measure_request_with_metric_list(
+        tmp_path, monkeypatch, {"metrics": [{"key": k} for k in defined], "paging": {"total": len(defined)}}
+    )
+    assert "new_cognitive_complexity" not in request
+    assert (
+        "metricKeys=new_coverage,new_duplicated_lines_density,new_violations,new_security_hotspots,coverage" in request
+    )
+
+
+def test_report_requests_all_metrics_when_the_list_is_truncated(tmp_path, monkeypatch):
+    """A truncated metric list (paging total above the entries) proves nothing: every metric is requested."""
+    request = _measure_request_with_metric_list(
+        tmp_path, monkeypatch, {"metrics": [{"key": "coverage"}], "paging": {"total": 900}}
+    )
+    assert "new_cognitive_complexity" in request and "new_violations" in request
 
 
 # --- External projects (SONAR_PROJECT_DIR, SONAR_TEST_CMD, SONAR_SCANNER, SONAR_SCANNER_ARGS) ------------
@@ -935,12 +1019,91 @@ def test_cli_pr_report_script_gets_javascript_coverage_flag(tmp_path, js_lcov, e
 
 def test_default_test_cmd_runs_python_and_browser_tests(tmp_path, green_server):
     calls = tmp_path / "pytest-calls"
-    uv = f'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    uv = (
+        'case "$*" in '
+        f'*playwright.sync_api*) echo PROBE >> "{calls}"; exit 0;; '
+        '*"command -v pysonar"*) exit 0;; '
+        "*pysonar*) exit 1;; "
+        f'*) echo "$*" >> "{calls}"; exit 0;; esac'
+    )
     p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     logged = calls.read_text()
+    assert "PROBE" in logged
     assert "not browser and not perf" in logged and "coverage.xml" in logged
-    assert "browser and not perf" in logged
+    assert "--dist worksteal" in logged
+    assert "skipping browser tests" not in p.stdout
+
+
+def test_default_test_cmd_skips_browser_tests_without_chromium(tmp_path, green_server):
+    """No Playwright Chromium: skip only the browser half, keep coverage.xml, claim no JS LCOV."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    # A stale LCOV from an earlier run must not be passed on / reported as this run's coverage.
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    calls = tmp_path / "pytest-calls"
+    args_file = tmp_path / "scan-args"
+    bindir = _bindir_with(tmp_path, scanner=f'printf "%s\\n" "$@" > "{args_file}"; exit 1')
+    uv = f'case "$*" in *playwright.sync_api*) exit 1;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=uv,
+        bindir=bindir,
+        extra_env={"SONAR_PROJECT_DIR": str(project), "SONAR_SCANNER": "scanner"},
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "--dist worksteal" not in logged
+    assert "WARNING: Playwright Chromium not found — skipping browser tests" in p.stdout
+    assert "no JavaScript coverage report" not in p.stdout
+    assert "sonar.javascript.lcov.reportPaths" not in args_file.read_text()
+
+
+def test_default_test_cmd_runs_browser_tests_with_chromium_and_js_lcov(tmp_path, green_server):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "coverage-js.lcov").write_text("SF:src/fabrikant/web/app.js\nend_of_record\n")
+    calls = tmp_path / "pytest-calls"
+    args_file = tmp_path / "scan-args"
+    bindir = _bindir_with(tmp_path, scanner=f'printf "%s\\n" "$@" > "{args_file}"; exit 1')
+    uv = f'case "$*" in *playwright.sync_api*) exit 0;; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=uv,
+        bindir=bindir,
+        extra_env={"SONAR_PROJECT_DIR": str(project), "SONAR_SCANNER": "scanner"},
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    logged = calls.read_text()
+    assert "not browser and not perf" in logged and "coverage.xml" in logged
+    assert "--dist worksteal" in logged
+    assert "skipping browser tests" not in p.stdout
+    assert "-Dsonar.javascript.lcov.reportPaths=coverage-js.lcov" in args_file.read_text()
+
+
+def test_explicit_test_cmd_skips_browser_detection(tmp_path, green_server):
+    """An explicit SONAR_TEST_CMD is used as is, with no Chromium probe and no skip."""
+    calls = tmp_path / "calls"
+    bindir = _bindir_with(tmp_path, scanner="exit 1")
+    uv = f'case "$*" in *playwright.sync_api*) echo PROBE >> "{calls}"; exit 1;; *) exit 0;; esac'
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=uv,
+        bindir=bindir,
+        extra_env={"SONAR_TEST_CMD": f'echo CUSTOM >> "{calls}"', "SONAR_SCANNER": "scanner"},
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    content = calls.read_text()
+    assert "CUSTOM" in content
+    assert "PROBE" not in content
+    assert "skipping browser tests" not in p.stdout
 
 
 def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):

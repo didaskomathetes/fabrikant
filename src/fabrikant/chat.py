@@ -28,7 +28,7 @@ from .decisions.model import (
     RequestForbidden,
     valid_request_id,
 )
-from .decisions.runlink import REQUEST_ROUTE, request_link, waiting_on
+from .decisions.runlink import REQUEST_ROUTE, external_page_route, external_request_link, request_link, waiting_on
 from .decisions.store import MAX_PAGE, Query
 from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
@@ -90,7 +90,7 @@ def _chat_start_run(name: str, lname: str, note: str, actor: str | None = None) 
     blocked = pause.manual_block_reason(name, lname)
     if blocked:
         return f"⊘ {blocked}"
-    run_id = f"{config.now_id()}-{lname}"
+    run_id = config.new_run_id(lname)
     try:
         queued = start_priority_run(name, lname, "chat", run_id=run_id, note=note, actor=actor)
     except RuntimeError as e:
@@ -235,7 +235,9 @@ def _start_resume_worker(project: str, run: dict) -> bool:
                 return
             current = get_run(run_id, project)
             if current and current["status"] == "needs_approval":
-                run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope)
+                run_loop(
+                    project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope, claim_held=True
+                )
         except Exception as e:
             message = t("chat.resume_failed", error=e)
             with _resume_guard:
@@ -267,7 +269,7 @@ def _start_resume_worker(project: str, run: dict) -> bool:
 
 
 def _chat_resume(
-    project: str, run_id: str, approve: bool, actor: str | None = None, note: str = ""
+    project: str, run_id: str, approve: bool, actor: str | None = None, note: str = "", *, external_links: bool = False
 ) -> tuple[str, bool]:
     """Approve/reject a ``needs_approval`` run that has no decision request of its own (a run gate from before the
     migration of ADR 0078 stage 2); a run that waits on a request is decided on the request
@@ -299,7 +301,8 @@ def _chat_resume(
             return _resume_decided(project, run, decided)
         # The run waits on a decision request (ADR proposal 0078): only the request's response wakes it, given on
         # the request's page (or `fabrikant requests`), where what is decided is shown.
-        return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id)), False
+        link = external_request_link(request_id) if external_links else request_link(request_id)
+        return t("chat.run_waits_on_request", run_id=run["id"], link=link), False
     if not approve:
         note = (note or "").strip()
         if not note:
@@ -346,6 +349,7 @@ def decide_run_gate(
     *,
     actor: Actor,
     wake: decisions.Waker | None = None,
+    external_links: bool = False,
 ) -> tuple[str, bool]:
     """``POST /api/approve|reject`` and ``fabrikant approve|reject <run>`` (ADR 0078, "Stage 2: ``step_run``", 7): a
     thin wrapper over the decision request the run waits on.
@@ -368,9 +372,10 @@ def decide_run_gate(
     run = get_run(run_id, project)
     pending = pending_request(run) if run else None
     if pending is None:
-        return _chat_resume(project, run_id, approve, actor=actor.name, note=text)
+        return _chat_resume(project, run_id, approve, actor=actor.name, note=text, external_links=external_links)
     if pending.kind != step_run.KIND:
-        raise RequestConflict(t("chat.run_waits_on_request", run_id=run_id, link=request_link(pending.id)))
+        link = external_request_link(pending.id) if external_links else request_link(pending.id)
+        raise RequestConflict(t("chat.run_waits_on_request", run_id=run_id, link=link))
     response = "approve" if approve else "reject"
     req = decisions.respond(pending.id, response, text or None, actor=actor, wake=wake or wake_waiting_run)
     if approve and step_run.ends_run(req):  # the approval found the gate no longer current (stale) or failed
@@ -422,7 +427,7 @@ def _arg(parts: list[str]) -> str:
     return parts[1] if len(parts) > 1 else ""
 
 
-def _gate_link(run_id: str, project_hint: str) -> str:
+def _gate_link(run_id: str, project_hint: str, *, external_links: bool = False) -> str:
     """Chat ``approve|reject <run>``: never a decision (ADR 0078 decision 5) — the link to where it is decided: the
     request the run waits on, else the run gate's inbox page (a pre-stage-2 run)."""
     run = get_run(run_id, None) or (get_run(run_id, project_hint) if project_hint else None)
@@ -432,10 +437,10 @@ def _gate_link(run_id: str, project_hint: str) -> str:
         return t("chat.not_needs_approval", run_id=run["id"], status=run.get("status"))
     request_id = waiting_on(run)
     if request_id:
-        return t("chat.gate_needs_page", run_id=run["id"], link=request_link(request_id))
-    from .relay.config import fabrikant_url
-
-    return t("chat.gate_needs_page", run_id=run["id"], link=f"{fabrikant_url()}/{REQUEST_ROUTE}run:{run['id']}")
+        link = external_request_link(request_id) if external_links else request_link(request_id)
+        return t("chat.gate_needs_page", run_id=run["id"], link=link)
+    route = f"{REQUEST_ROUTE}run:{run['id']}"
+    return t("chat.gate_needs_page", run_id=run["id"], link=external_page_route(route) if external_links else route)
 
 
 def wake_waiting_run(req: DecisionRequest) -> None:
@@ -752,15 +757,29 @@ def _llm_chat(
     return text.strip() + note
 
 
+def _chat_projects_list(projects: dict[str, dict]) -> str:
+    """Chat answer for the ``list`` command: every project with its loops."""
+    lines = []
+    for name, spec in projects.items():
+        if spec.get("_error"):
+            lines.append(f"✖ {name}: {spec['_error']}")
+            continue
+        loops = ", ".join(spec["loops"])
+        lines.append(f"● {name} — {loops}")
+    return "\n".join(lines) or t("chat.no_projects")
+
+
 def _chat(
     message: str,
     project_hint: str = "",
     req_id: str = "",
     who: Principal | None = None,
     tool_user: Principal | None = None,
+    external_links: bool = False,
 ) -> str:
     """A chat message: a command, or the copilot. ``who`` audits commands; ``tool_user`` is the logged-in user whose
-    session gives the copilot its tools (see :func:`_llm_chat`)."""
+    session gives the copilot its tools (see :func:`_llm_chat`). ``external_links`` makes request links usable
+    outside the browser (the CLI chat)."""
     m = message.strip()
     low = m.lower()
     parts = m.split()
@@ -770,14 +789,7 @@ def _chat(
     if low in ("help", "hilfe", "?"):
         return t("chat.help")
     if low in ("list", "liste", "projekte"):
-        lines = []
-        for name, spec in projects.items():
-            if spec.get("_error"):
-                lines.append(f"✖ {name}: {spec['_error']}")
-                continue
-            loops = ", ".join(spec["loops"])
-            lines.append(f"● {name} — {loops}")
-        return "\n".join(lines) or t("chat.no_projects")
+        return _chat_projects_list(projects)
     if low.startswith(("show ", "spec ")):
         name = parts[1] if len(parts) > 1 else project_hint
         p = spec_path(name, projects)
@@ -811,8 +823,9 @@ def _chat(
         # Nothing is decided by a chat message (ADR proposal 0078, decision 5): the chat links where it is decided.
         rid = _arg(parts)
         if valid_request_id(rid):
-            return t("chat.request_needs_page", id=rid, link=request_link(rid))
-        return _gate_link(rid, project_hint)
+            link = external_request_link(rid) if external_links else request_link(rid)
+            return t("chat.request_needs_page", id=rid, link=link)
+        return _gate_link(rid, project_hint, external_links=external_links)
     if low.startswith(_STATE_VERBS):
         return _chat_set_state(parts, actor=actor)
     if low.startswith("alert test"):

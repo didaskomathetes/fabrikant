@@ -48,6 +48,8 @@ class Entry:
     types: tuple[str, ...] | None = None  # accepted JSON types; None = not restricted
     values: tuple[str, ...] | None = None  # accepted values; None = not restricted
     closed: bool = False  # an object that rejects unknown fields
+    #: Required only when these fields hold one of the listed JSON values, e.g. ``{"source": ['"sentry"', ...]}``.
+    required_when: dict[str, tuple[str, ...]] | None = None
 
     def to_json(self) -> dict[str, Any]:
         """Only what differs from the default, so the committed file stays readable."""
@@ -58,7 +60,14 @@ class Entry:
     def from_json(cls, data: dict[str, Any]) -> Entry:
         """Inverse of :meth:`to_json`; unknown keys (from a newer format) are ignored."""
         known = {f.name for f in fields(cls)}
-        values: dict[str, Any] = {k: tuple(v) if isinstance(v, list) else v for k, v in data.items() if k in known}
+        values: dict[str, Any] = {k: v for k, v in data.items() if k in known}
+        for name in ("types", "values"):
+            if isinstance(values.get(name), list):
+                values[name] = tuple(values[name])
+        if isinstance(values.get("required_when"), dict):
+            values["required_when"] = {
+                str(name): tuple(field_values) for name, field_values in values["required_when"].items()
+            }
         return cls(**values)
 
 
@@ -160,21 +169,120 @@ def _walk_schema(key: str, node: dict, required: bool, out: Contract) -> None:
         _walk_schema(f"{key}/{ARRAY}", node["items"], False, out)
 
 
+def _rule_condition(
+    kind: str,
+    rule: dict,
+    base_type: str | None,
+    parent_when: dict[str, tuple[str, ...]],
+) -> tuple[str, dict[str, tuple[str, ...]]]:
+    """Read one ``if`` of a schema rule: its type (inherited when nested) and any field conditions."""
+    condition = rule.get("if")
+    props = condition.get("properties") if isinstance(condition, dict) else None
+    if not isinstance(props, dict):
+        raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py: {rule}")
+    type_name = base_type
+    when = dict(parent_when)
+    for name, child in props.items():
+        values = _values(child) if isinstance(child, dict) else None
+        if values is None:
+            raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py: {rule}")
+        if name == "type":
+            if len(values) != 1:
+                raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py: {rule}")
+            type_name = json.loads(values[0])
+        else:
+            when[name] = values
+    if type_name is None:
+        raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py: {rule}")
+    return type_name, when
+
+
+def _else_condition(
+    kind: str,
+    node: dict,
+    parent_when: dict[str, tuple[str, ...]],
+    when: dict[str, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    """Complement of the single enum condition added in ``when`` (for the sibling ``else`` branch)."""
+    added = {name: values for name, values in when.items() if name not in parent_when}
+    if len(added) != 1:
+        raise ValueError(
+            f"schema rule of an unknown form in {kind!r}; teach contract.py (else needs one field): {node}"
+        )
+    name, values = next(iter(added.items()))
+    enum = ((node.get("properties") or {}).get(name) or {}).get("enum")
+    if not isinstance(enum, list):
+        raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py (else needs an enum): {node}")
+    complement = tuple(sorted({json.dumps(value) for value in enum} - set(values)))
+    if not complement:
+        raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py (empty else): {node}")
+    return {**parent_when, name: complement}
+
+
+def _add_type_fields(
+    kind: str,
+    type_name: str,
+    fields: dict,
+    when: dict[str, tuple[str, ...]],
+    out: Contract,
+) -> None:
+    """Add the required/restricted fields of one rule branch under ``spec/<kind>-type/<type>``."""
+    needed = set(fields.get("required", []))
+    properties = fields.get("properties", {})
+    for name in needed | set(properties):
+        key = f"spec/{kind}-type/{type_name}/{name}"
+        required = name in needed
+        conditional = when if required and when else None
+        out[key] = Entry(
+            required=required and conditional is None,
+            constraint=True,
+            values=_values(properties.get(name, {})),
+            required_when=conditional,
+        )
+
+
+def _add_branch(
+    kind: str,
+    node: dict,
+    branch: object,
+    type_name: str,
+    when: dict[str, tuple[str, ...]],
+    parent_when: dict[str, tuple[str, ...]],
+    out: Contract,
+) -> None:
+    """Add the fields of a ``then``/``else`` branch, including a nested ``if``/``then``/``else`` inside it."""
+    if not isinstance(branch, dict):
+        raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py: {branch}")
+    _add_type_fields(kind, type_name, branch, when, out)
+    if "if" in branch:
+        nested_type, nested_when = _rule_condition(kind, {"if": branch["if"]}, type_name, when)
+        _add_branch(kind, node, branch.get("then"), nested_type, nested_when, when, out)
+        if "else" in branch:
+            else_when = _else_condition(kind, node, when, nested_when)
+            _add_branch(kind, node, branch["else"], nested_type, else_when, when, out)
+
+
+def _walk_rule(
+    kind: str,
+    node: dict,
+    rule: dict,
+    base_type: str | None,
+    parent_when: dict[str, tuple[str, ...]],
+    out: Contract,
+) -> None:
+    """Walk one ``allOf`` rule, including nested ``if``/``then``/``else`` branches."""
+    type_name, when = _rule_condition(kind, rule, base_type, parent_when)
+    _add_branch(kind, node, rule.get("then"), type_name, when, parent_when, out)
+    if "else" in rule:
+        _add_branch(
+            kind, node, rule["else"], type_name, _else_condition(kind, node, parent_when, when), parent_when, out
+        )
+
+
 def _type_rules(kind: str, node: dict, out: Contract) -> None:
     """``allOf`` rules of the form "if type is X": listed under that step or trigger type."""
     for rule in node.get("allOf", []):
-        try:
-            type_name = rule["if"]["properties"]["type"]["const"]
-        except KeyError as e:
-            raise ValueError(f"schema rule of an unknown form in {kind!r}; teach contract.py: {rule}") from e
-        then = rule["then"]
-        needed = set(then.get("required", []))
-        for name in needed | set(then.get("properties", {})):
-            out[f"spec/{kind}-type/{type_name}/{name}"] = Entry(
-                required=name in needed,
-                constraint=True,
-                values=_values(then.get("properties", {}).get(name, {})),
-            )
+        _walk_rule(kind, node, rule, None, {}, out)
 
 
 def schema_entries(schema: dict) -> Contract:
