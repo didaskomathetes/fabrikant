@@ -420,6 +420,51 @@ def test_is_running_reads_container_state(monkeypatch):
     assert calls[0] == ["inspect", "-f", "{{.State.Running}}", egress.PROXY_CONTAINER]
 
 
+def _running_cfg(tmp_path, monkeypatch):
+    monkeypatch.setattr(egress.config, "STATE_DIR", tmp_path)
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
+    monkeypatch.delenv(egress.ALLOWLIST_FILE_VAR, raising=False)
+    monkeypatch.setattr(egress, "is_running", lambda *_: True)
+    cfg = egress.EgressConfig.from_env()
+    cfg.conf_dir.mkdir(parents=True)
+    return cfg
+
+
+def test_status_reports_the_running_filter_and_flags_a_difference(tmp_path, monkeypatch):
+    cfg = _running_cfg(tmp_path, monkeypatch)
+    running = egress.EgressConfig(allowlist=("github.com", "example.org"), conf_dir=cfg.conf_dir)
+    (cfg.conf_dir / egress.FILTER_NAME).write_text(egress.render_filter_file(running))
+    out = egress.status()
+    assert "allowlist: 2 domains" in out
+    assert f"({len(cfg.allowlist)} configured, 2 running)" in out
+    assert "different allowlist" in out and "fabrikant egress start" in out
+
+
+def test_status_does_not_flag_an_equivalent_filter(tmp_path, monkeypatch):
+    cfg = _running_cfg(tmp_path, monkeypatch)
+    # Same patterns in a different order with blank lines still filter the same allowlist.
+    lines = list(reversed(egress.render_filter_file(cfg).splitlines()))
+    (cfg.conf_dir / egress.FILTER_NAME).write_text("\n\n" + "\n".join(lines) + "\n")
+    out = egress.status()
+    assert f"allowlist: {len(cfg.allowlist)} domains" in out
+    assert "different allowlist" not in out
+
+
+def test_status_reports_an_unreadable_running_filter(tmp_path, monkeypatch):
+    cfg = _running_cfg(tmp_path, monkeypatch)
+    out = egress.status()
+    assert "filter file unreadable" in out
+    assert str(cfg.conf_dir / egress.FILTER_NAME) in out
+    assert f"configured allowlist: {len(cfg.allowlist)} domains" in out
+    assert egress.running_filter(cfg) is None
+
+
+def test_status_when_not_running_names_the_container(monkeypatch):
+    monkeypatch.setattr(egress, "is_running", lambda *_: False)
+    assert egress.PROXY_CONTAINER in egress.status()
+
+
 # ---------------------------------------------------------------- Denied-Log
 # Lines from a real run of tinyproxy 1.11.0 (source IP = bridge gateway with a published port).
 _LOG = [
