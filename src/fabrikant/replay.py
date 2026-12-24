@@ -165,7 +165,9 @@ def _step_label(step: dict) -> str:
 
 def diff_runs(original: dict, replay: dict) -> str:
     """Text diff report of original vs. replay: spec hash, status, per-step
-    status/summary/verdict (matched by index — step order is pinned by the spec)."""
+    status/verdict comparison (matched by index — step order is pinned by the spec).
+    Summary differences are shown but do not mark a step as different, since translated
+    summaries depend on FABRIKANT_LANG."""
     lines: list[str] = []
     lines.append(f"replay diff: {original.get('id', '?')} → {replay.get('id', '?')}")
 
@@ -192,11 +194,7 @@ def diff_runs(original: dict, replay: dict) -> str:
         if r is None:
             lines.append(f"step {i}: {_step_label(o)}  <missing in replay>")
             continue
-        same = (
-            o.get("status") == r.get("status")
-            and o.get("summary", "") == r.get("summary", "")
-            and o.get("verdict", "") == r.get("verdict", "")
-        )
+        same = o.get("status") == r.get("status") and o.get("verdict", "") == r.get("verdict", "")
         lines.append(
             f"step {i} {o['name']} [{o['type']}]: {o.get('status')} {'==' if same else '!='} {r.get('status')}"
         )

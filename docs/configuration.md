@@ -27,7 +27,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_DATA` | `FABRIKANT_HOME` | Data directory for own specs and templates |
 | `FABRIKANT_PROJECTS_PATH` | — | Extra spec search path, colon-separated |
 | `FABRIKANT_WORKTREES` | `$XDG_STATE_HOME/fabrikant/worktrees/<installation>` | Root of the run worktrees |
-| `FABRIKANT_LANG` | `en` | Language of CLI and server messages: `en` or `de` |
+| `FABRIKANT_LANG` | `en` | Language of user-facing CLI and server messages: `en` or `de` (model prompts, system prompts and MCP instructions stay English) |
 | `FABRIKANT_PROFILE` | `homelab` | Deployment profile: `homelab` or `cloud` (`--profile` wins) |
 | `FABRIKANT_LOG_LEVEL` | `INFO` | Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
