@@ -216,7 +216,8 @@ def handle(headers: Mapping[str, str], body: bytes, store: RunMemoryStore | None
     """One call of the gateway: ``{"tool": "<name>", "arguments": {...}}`` → ``(status, payload)``.
 
     404 without a configured gateway; 401 for a wrong gateway credential or an invalid run token (unknown, revoked,
-    expired, or its run no longer running); 400 for a malformed body; 404 for a tool not offered."""
+    expired, or its run no longer running); 413 for an oversized body; 400 for a malformed body; 404 for a tool not
+    offered."""
     credential = _credential()
     if not credential:
         return 404, {"error": t("api.unknown_route")}
@@ -229,7 +230,7 @@ def handle(headers: Mapping[str, str], body: bytes, store: RunMemoryStore | None
     if scope is None:
         return 401, {"error": t("memory_gateway.run_token_invalid")}
     if len(body) > MAX_BODY_BYTES:
-        return 400, {"error": t("memory_gateway.body_too_large", limit=MAX_BODY_BYTES)}
+        return 413, {"error": t("memory_gateway.body_too_large", limit=MAX_BODY_BYTES)}
     try:
         call = json.loads(body or b"{}")
     except (ValueError, RecursionError):
