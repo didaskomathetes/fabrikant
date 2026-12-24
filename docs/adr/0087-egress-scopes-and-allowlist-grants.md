@@ -127,20 +127,32 @@ around it, proxy variables would only be a convention, so it is left out here.
    entry never opens a host for a sandbox, and an installation or project entry never opens one for the server side.
 2. **A port of its own separates the clients.** The proxy listens on a second port for the server side and selects the
    allowlist by the port a client connected to. NetworkPolicies admit only the server-side pods to that port;
-   execution and chat pods cannot reach it. The server side also has its own credential (open question 5). Both are
-   required: a leaked credential does not help a sandbox, and the port alone does not identify the client.
+   execution and chat pods cannot reach it. The server side also has a credential of its own. It is valid only on this
+   port and only for the server-side list, and it is a static Kubernetes Secret that the proxy reads without the database.
+   This settles open question 5 for the server side. Both are required: a leaked credential does not help a sandbox, and
+   the port alone does not identify the client. This adds a requirement to decision 1: several listening ports with
+   separate rule sets, and static rules that work without the database.
 3. **The server-side allowlist is static configuration**, a chart value, and is not stored in the database. This is an
    exception to decision 5. The server manages the database list, so a wrong entry there could cut off the server that
    is needed to correct it. Changing it is also meant to be an administrator's task: it decides where the installation's
    own credentials can go, so only whoever deploys the installation can change it, and no run, spec or decision request
-   (`egress_change`) can. An invalid entry fails closed.
+   (`egress_change`) can. The list and the mode are values of the chart that deploys the proxy. The mode of the server's
+   chart must match, and a `helm test` checks that. An invalid entry fails the Helm render, so the running proxy keeps its
+   last valid configuration and the sandboxes are not affected. An invalid installation or project entry never affects
+   the server port.
 4. **The proxy starts and serves the server side without the server or the database.** Only the installation and project
    entries depend on them.
 5. **Two modes, for the server port only.** `report-only` lets requests pass and logs the domains that are not listed;
-   the direct route stays open. `enforce` refuses them and removes the public-internet rule from the NetworkPolicies of
-   the server-side pods, so that the proxy is their only way out. The database, cluster DNS, the Kubernetes API and
-   in-cluster services never go through the proxy.
-6. **The chat proxy stays as it is** (open question 6).
+   the direct route stays open. `enforce` refuses them and gives the server, the dispatcher and the run Job pods an egress
+   policy without a public-internet rule, whether or not `networkPolicy.enabled` is set. The proxy is then their only route
+   to public hosts, apart from the address ranges the operator allows explicitly (`extraAllowedCidrs`, `vpcCidr`). The
+   database, cluster DNS, the Kubernetes API and in-cluster services never go through the proxy.
+6. **`enforce` also closes the way around the proxy through the Kubernetes API.** The server-side accounts may create pods,
+   so they could create one that has internet access. `enforce` therefore requires an admission policy that keeps the
+   accounts that create execution pods from giving a pod the proxy's labels and from running commands in the proxy pods,
+   and an egress policy for every pod the dispatcher can create in the release namespace. Until both exist, this is a
+   documented residual risk.
+7. **The chat proxy stays as it is** (open question 6).
 
 **Consequences.**
 
@@ -150,7 +162,9 @@ around it, proxy variables would only be a convention, so it is left out here.
   together with the sandboxes. The result of the reload test (open question 3) matters more.
 - (−) The separation of the lists rests on the proxy configuration. It needs tests against the real proxy in both
   directions: a sandbox cannot reach the server port, and neither client gets a host of the other list.
-- (−) #938 waits for #484 and its dependencies. Until then the optional NetworkPolicy of #566 is the only restriction.
+- (−) #938 waits for #484 and its dependencies. Until then the optional NetworkPolicy of #566 restricts the server pod
+  only; the dispatcher and the run Job pods have no egress restriction.
+- (−) Cluster DNS stays reachable. If it resolves external names, it remains a possible exfiltration channel (ADR 0051).
 - (−) An allowed host remains a channel (ADR 0051). The allowlist complements #477, it does not replace it.
 
 **Rejected alternatives.**
