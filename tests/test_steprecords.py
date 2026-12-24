@@ -5,10 +5,12 @@ import pytest
 from fabrikant.steprecords import (
     EXTRA_RECORDS_KEY,
     ExtraRecord,
+    RecordKind,
     check_record_name,
     effective_status,
     effective_summary,
     fix_record_name,
+    parse_record_kind,
     retry_record_name,
     review_round_record_name,
 )
@@ -30,9 +32,16 @@ def test_extra_record_from_result_maps_terminal_status(res, status, kind):
 
 
 def test_extra_record_round_trips_its_stable_kind():
-    rec = ExtraRecord.from_result("test · fix 1", "agent", {"ok": True}, 1.0, kind="fix")
+    rec = ExtraRecord.from_result("test · fix 1", "agent", {"ok": True}, 1.0, kind=RecordKind.FIX)
     assert rec.to_dict()["kind"] == "fix"
     assert "kind" not in ExtraRecord.from_result("x", "agent", {"ok": True}, 1.0).to_dict()
+
+
+def test_unknown_or_missing_kind_loads_without_a_kind():
+    for raw in (None, "", "bogus"):
+        rec = ExtraRecord.from_dict({"name": "legacy", "type": "agent", "status": "pass", "kind": raw})
+        assert rec.name == "legacy" and rec.kind is None
+    assert parse_record_kind("fix") is RecordKind.FIX and parse_record_kind("bogus") is None
 
 
 def test_extra_record_from_dict_round_trips_to_dict():
@@ -48,7 +57,7 @@ def test_extra_record_from_dict_round_trips_to_dict():
             "usage": {"total_tokens": 7},
         },
         1.239,
-        kind="fix",
+        kind=RecordKind.FIX,
     )
     stored = rec.to_dict()
     assert ExtraRecord.from_dict(stored) == rec

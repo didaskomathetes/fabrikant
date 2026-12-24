@@ -572,6 +572,7 @@ def test_migration_0028_backfills_extra_record_kinds_for_round_counts(tmp_path):
             (0, 0, "gate · fix 1", "agent", 1.5),
             (0, 1, "gate · retry 1", "shell", 0.5),
             (0, 2, "gate · Fix 1", "agent", 9.0),  # legacy German name: not backfilled
+            (0, 3, "gate · fix 1 · retry 1", "shell", 0.25),  # last suffix decides
             (1, 0, "review · fix 1", "agent", 2.0),
             (1, 1, "review · round 2", "agent", 1.0),
             (1, 2, "review · check 1", "shell", 0.25),
@@ -598,6 +599,7 @@ def test_migration_0028_backfills_extra_record_kinds_for_round_counts(tmp_path):
         (0, 0, "gate · fix 1", "fix"),
         (0, 1, "gate · retry 1", "retry"),
         (0, 2, "gate · Fix 1", None),
+        (0, 3, "gate · fix 1 · retry 1", "retry"),
         (1, 0, "review · fix 1", "fix"),
         (1, 1, "review · round 2", "review_round"),
         (1, 2, "review · check 1", "check"),

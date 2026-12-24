@@ -5,6 +5,7 @@ from helpers import put_run
 
 from fabrikant import kpis, metrics
 from fabrikant.runmodel import FailureKind, ReviewResult, Run, RunStatus, Step, StepStatus, VerifyCheck
+from fabrikant.steprecords import RecordKind
 
 # The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
@@ -251,7 +252,7 @@ def test_prometheus_text_is_cached_within_ttl(monkeypatch):
     kpis.reset_prometheus_cache()
 
 
-def _extra(name, type="agent", duration=None, status=StepStatus.PASS, kind=""):
+def _extra(name, type="agent", duration=None, status=StepStatus.PASS, kind=None):
     return Step(name=name, type=type, status=status, duration_s=duration, kind=kind)
 
 
@@ -263,10 +264,10 @@ def test_gate_fix_rounds_reported_per_step_and_loop_without_summary_parsing():
         duration_s=5.0,
         summary="FAIL: invisible summary (round 99)",
         extra_records=(
-            _extra("test · fix 1", duration=4.0, kind="fix"),
-            _extra("test · retry 1", type="shell", duration=1.0, kind="retry"),
-            _extra("test · fix 2", duration=6.0, kind="fix"),
-            _extra("test · retry 2", type="shell", duration=1.0, kind="retry"),
+            _extra("test · fix 1", duration=4.0, kind=RecordKind.FIX),
+            _extra("test · retry 1", type="shell", duration=1.0, kind=RecordKind.RETRY),
+            _extra("test · fix 2", duration=6.0, kind=RecordKind.FIX),
+            _extra("test · retry 2", type="shell", duration=1.0, kind=RecordKind.RETRY),
         ),
     )
     plain = Step(name="lint", type="shell", status=StepStatus.PASS, summary="needed 5 rounds")
@@ -285,17 +286,17 @@ def test_pr_review_rounds_from_extra_records_only():
         status=StepStatus.FAIL,
         summary="approved (round 3)",
         extra_records=(
-            _extra("review · fix 1", duration=3.0, kind="fix"),
-            _extra("review · round 2", duration=1.0, kind="review_round"),
-            _extra("review · fix 2", duration=5.0, kind="fix"),
-            _extra("review · check 1", type="shell", duration=0.5, kind="check"),
+            _extra("review · fix 1", duration=3.0, kind=RecordKind.FIX),
+            _extra("review · round 2", duration=1.0, kind=RecordKind.REVIEW_ROUND),
+            _extra("review · fix 2", duration=5.0, kind=RecordKind.FIX),
+            _extra("review · check 1", type="shell", duration=0.5, kind=RecordKind.CHECK),
         ),
     )
     review_only = Step(
         name="review2",
         type="pr_review",
         status=StepStatus.PASS,
-        extra_records=(_extra("review2 · round 2", duration=2.0, kind="review_round"),),
+        extra_records=(_extra("review2 · round 2", duration=2.0, kind=RecordKind.REVIEW_ROUND),),
     )
     out = kpis.kpi_report([_run("1", RunStatus.FAIL, steps=[review, review_only])])
     loop = out["projects"]["p"]["loops"]["l"]
@@ -303,40 +304,69 @@ def test_pr_review_rounds_from_extra_records_only():
     assert loop["round_duration_s"]["total"] == 8.0
 
 
-def test_rounds_count_by_kind_only_and_ignore_invalid_durations():
-    """Only agent records with kind fix count; record names and other kinds do not matter."""
-    review = Step(
-        name="review",
-        type="pr_review",
-        status=StepStatus.PASS,
-        extra_records=(
-            _extra("review · Fix 1", duration=float("nan")),  # German name without kind: not a round
-            _extra("review · fix 2", duration=-1.0),  # English name without kind: not a round
-            _extra("arbitrary name", duration=float("nan"), kind="fix"),  # counted, invalid duration omitted
-            _extra("arbitrary name", duration=-1.0, kind="fix"),  # counted, negative duration omitted
-            _extra("arbitrary name", duration=2.0, kind="fix"),
-            _extra("review · round 3", duration=4.0, kind="review_round"),
-            _extra("review · check 1", type="shell", duration=0.5, kind="check"),
+@pytest.mark.parametrize(
+    ("step_name", "step_type", "extra_records", "expected"),
+    [
+        pytest.param(
+            "review",
+            "pr_review",
+            (
+                _extra("review · Fix 1", duration=float("nan")),  # German name without kind: not a round
+                _extra("review · fix 2", duration=-1.0),  # English name without kind: not a round
+                _extra("arbitrary name", duration=float("nan"), kind=RecordKind.FIX),  # invalid duration omitted
+                _extra("arbitrary name", duration=-1.0, kind=RecordKind.FIX),  # negative duration omitted
+                _extra("arbitrary name", duration=2.0, kind=RecordKind.FIX),
+                _extra("review · round 3", duration=4.0, kind=RecordKind.REVIEW_ROUND),
+                _extra("review · check 1", type="shell", duration=0.5, kind=RecordKind.CHECK),
+            ),
+            (3, [2.0]),
+            id="kind-only-ignores-invalid-durations-and-other-kinds",
         ),
-    )
-    assert kpis.step_rounds(review) == (3, [2.0])
-    # A shell gate's fix records count by kind too, even when their names are not a known template.
-    gate = Step(
-        name="test",
-        type="shell",
-        status=StepStatus.PASS,
-        extra_records=(
-            _extra("custom repair", duration=None, kind="fix"),
-            _extra("retry", type="shell", duration=1.0, kind="retry"),
+        pytest.param(
+            "review",
+            "pr_review",
+            (
+                _extra("renamed later", duration=2.0, kind=RecordKind.FIX),
+                _extra("also renamed", duration=1.0, kind=RecordKind.REVIEW_ROUND),
+            ),
+            (1, [2.0]),
+            id="stable-kind-independent-of-names",
         ),
-    )
-    assert kpis.step_rounds(gate) == (1, [])
-    assert kpis.loop_kpis([_run("1", steps=[review, gate])]).rounds == 4
+        pytest.param(
+            "review",
+            "pr_review",
+            (
+                _extra("review · fix 1", duration=1.5),
+                _extra("review · Fix 1", duration=2.5),
+                _extra("review · round 2", duration=3.0),
+                _extra("review · check 1", type="shell", duration=0.5),
+            ),
+            (0, []),
+            id="missing-kind-not-counted-for-english-or-german-names",
+        ),
+        pytest.param(
+            "test",
+            "shell",
+            (
+                _extra("custom repair", duration=None, kind=RecordKind.FIX),
+                _extra("retry", type="shell", duration=1.0, kind=RecordKind.RETRY),
+            ),
+            (1, []),
+            id="shell-gate-fix-and-retry-by-kind",
+        ),
+    ],
+)
+def test_rounds_count_by_kind_only(step_name, step_type, extra_records, expected):
+    """Only agent records with kind fix count; names, other kinds and invalid durations do not matter."""
+    step = Step(name=step_name, type=step_type, status=StepStatus.PASS, extra_records=extra_records)
+    assert kpis.step_rounds(step) == expected
+    assert kpis.loop_kpis([_run("1", steps=[step])]).rounds == expected[0]
     merged = kpis.KpiTotals()
-    merged.merge(kpis.loop_kpis([_run("1", steps=[review])]))
-    merged.merge(kpis.loop_kpis([_run("2", steps=[review])]))
-    assert merged.rounds == 6 and merged.rounds_by_step == {"review": 6}
-    assert merged.round_durations_by_step["review"] == [2.0, 2.0]
+    merged.merge(kpis.loop_kpis([_run("1", steps=[step])]))
+    merged.merge(kpis.loop_kpis([_run("2", steps=[step])]))
+    assert merged.rounds == expected[0] * 2
+    assert merged.rounds_by_step == ({step_name: expected[0] * 2} if expected[0] else {})
+    assert merged.round_durations_by_step.get(step_name, []) == expected[1] * 2
 
 
 def test_prometheus_rounds_and_duration_series():
@@ -345,9 +375,9 @@ def test_prometheus_rounds_and_duration_series():
         type="shell",
         status=StepStatus.FAIL,
         extra_records=(
-            _extra("test · fix 1", duration=4.0, kind="fix"),
-            _extra("test · retry 1", type="shell", duration=1.0, kind="retry"),
-            _extra("test · fix 2", duration=6.0, kind="fix"),
+            _extra("test · fix 1", duration=4.0, kind=RecordKind.FIX),
+            _extra("test · retry 1", type="shell", duration=1.0, kind=RecordKind.RETRY),
+            _extra("test · fix 2", duration=6.0, kind=RecordKind.FIX),
         ),
     )
     text = kpis.render_prometheus([_run("1", steps=[gate])])
@@ -362,26 +392,3 @@ def test_prometheus_rounds_and_duration_series():
     # Steps without fix rounds emit no per-step rounds series.
     other = kpis.render_prometheus([_run("1", steps=[Step(name="test", type="shell", status=StepStatus.PASS)])])
     assert "fabrikant_step_rounds_total{" not in other
-
-
-def test_fix_rounds_use_stable_kind_independent_of_names():
-    """A stored fix record counts by its stable kind regardless of its name or later wording changes."""
-    fix = Step(name="renamed later", type="agent", status=StepStatus.PASS, duration_s=2.0, kind="fix")
-    review_round = Step(name="also renamed", type="agent", status=StepStatus.PASS, duration_s=1.0, kind="review_round")
-    review = Step(name="review", type="pr_review", status=StepStatus.PASS, extra_records=(fix, review_round))
-    assert kpis.step_rounds(review) == (1, [2.0])
-
-
-def test_records_without_kind_are_not_counted_even_with_english_or_german_names():
-    review = Step(
-        name="review",
-        type="pr_review",
-        status=StepStatus.PASS,
-        extra_records=(
-            _extra("review · fix 1", duration=1.5),
-            _extra("review · Fix 1", duration=2.5),
-            _extra("review · round 2", duration=3.0),
-            _extra("review · check 1", type="shell", duration=0.5),
-        ),
-    )
-    assert kpis.step_rounds(review) == (0, [])

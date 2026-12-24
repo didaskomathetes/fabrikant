@@ -41,26 +41,26 @@ def _kind_for(record_type: str, name: str) -> str | None:
 def upgrade() -> None:
     op.add_column("step_records", sa.Column("kind", sa.Text(), nullable=True))
     bind = op.get_bind()
-    rows = (
-        bind.execute(sa.text("SELECT run_id, step_idx, seq, name, type FROM step_records WHERE kind IS NULL"))
-        .mappings()
-        .all()
-    )
+    rows = bind.execute(sa.text("SELECT run_id, step_idx, seq, name, type FROM step_records")).mappings().all()
+    updates = []
     for row in rows:
         kind = _kind_for(str(row["type"] or ""), str(row["name"] or ""))
         if kind is None:
             continue
-        bind.execute(
-            sa.text(
-                "UPDATE step_records SET kind = :kind"
-                " WHERE run_id = :run_id AND step_idx = :step_idx AND seq = :seq AND kind IS NULL"
-            ),
+        updates.append(
             {
                 "kind": kind,
                 "run_id": row["run_id"],
                 "step_idx": row["step_idx"],
                 "seq": row["seq"],
-            },
+            }
+        )
+    if updates:
+        bind.execute(
+            sa.text(
+                "UPDATE step_records SET kind = :kind WHERE run_id = :run_id AND step_idx = :step_idx AND seq = :seq"
+            ),
+            updates,
         )
 
 

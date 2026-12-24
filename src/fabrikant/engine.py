@@ -511,7 +511,7 @@ def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None
 
 
 def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
-    """Dispatch a step with its stored extra record names visible (for numbering after a resume) and with
+    """Dispatch a step with its stored extra record kinds visible (for numbering after a resume) and with
     :class:`RunningStep`, for a step whose output must be stored while it runs."""
 
     def save_output(output: str) -> None:

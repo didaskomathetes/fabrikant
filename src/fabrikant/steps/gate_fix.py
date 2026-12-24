@@ -32,7 +32,7 @@ from .. import sandbox
 from ..context import _cap, _substitute, step_workdir
 from ..failures import FailureKind, failed, from_result
 from ..i18n import t
-from ..steprecords import FIX_RECORD_KIND, RETRY_RECORD_KIND, ExtraRecord, fix_record_name, retry_record_name
+from ..steprecords import ExtraRecord, RecordKind, fix_record_name, retry_record_name
 from .git import _git
 
 FIX_ROUND_KEY = "fix_round"  # shell step key (dict): opt-in gate-fix round (ADR 0097)
@@ -304,7 +304,7 @@ def _fix_record(name: str, res: dict, duration_s: float, changed: list[str], com
     if committed:
         summary = t("gate_fix.committed", summary=summary, n=len(changed))
     return ExtraRecord.from_result(
-        name, AGENT_TYPE, {**res, "output": output, "summary": summary}, duration_s, kind=FIX_RECORD_KIND
+        name, AGENT_TYPE, {**res, "output": output, "summary": summary}, duration_s, kind=RecordKind.FIX
     )
 
 
@@ -340,7 +340,7 @@ def run_rounds(ctx: dict, step: dict, failing: dict, emit, hooks: RoundHooks) ->
         hooks.start(retry_name, gate_type)
         t0 = time.time()
         res = hooks.rerun(gate_step)
-        hooks.record(ExtraRecord.from_result(retry_name, gate_type, res, time.time() - t0, kind=RETRY_RECORD_KIND))
+        hooks.record(ExtraRecord.from_result(retry_name, gate_type, res, time.time() - t0, kind=RecordKind.RETRY))
         if res.get("ok", True) or not applies(res):
             return res  # green, or an infrastructure failure: never fixed, stop at once
     return res

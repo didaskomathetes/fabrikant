@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..steprecords import CHECK_RECORD_KIND, FIX_RECORD_KIND, ExtraRecord, check_record_name, fix_record_name
+from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -54,15 +54,15 @@ def _extras(ctx: dict) -> list[ExtraRecord]:
     return ctx.setdefault(_EXTRAS_CTX, [])
 
 
-def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
+def _next_extra_name(ctx: dict, step_name: str, kind: RecordKind) -> str:
     """Next numbered English record name for ``kind`` (counts stored and current records of that kind)."""
     existing = ctx.get("_step_existing_extras") or []
-    stored_kinds = [str(e.get("kind") or "") if isinstance(e, dict) else str(getattr(e, "kind", "")) for e in existing]
+    stored_kinds = [
+        parse_record_kind(e.get("kind")) if isinstance(e, dict) else getattr(e, "kind", None) for e in existing
+    ]
     kinds = stored_kinds + [e.kind for e in _extras(ctx)]
     n = 1 + sum(record_kind == kind for record_kind in kinds)
-    if kind == FIX_RECORD_KIND:
-        return fix_record_name(step_name, n)
-    return check_record_name(step_name, n)
+    return extra_record_name(step_name, kind, n)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -172,11 +172,11 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
             )
         _extras(ctx).append(
             ExtraRecord.from_result(
-                _next_extra_name(ctx, step_name, CHECK_RECORD_KIND),
+                _next_extra_name(ctx, step_name, RecordKind.CHECK),
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
-                kind=CHECK_RECORD_KIND,
+                kind=RecordKind.CHECK,
             )
         )
         if not ok:
@@ -373,7 +373,7 @@ def _fix_round(
                 "summary": str(res.get("summary") or ""),
             },
             agent_duration,
-            kind=FIX_RECORD_KIND,
+            kind=RecordKind.FIX,
         )
         extras.append(record)
         idx = len(extras) - 1
@@ -519,7 +519,7 @@ def _resume_pending_fix(
         ctx,
         step,
         emit,
-        extra_name=_pr()._next_extra_name(ctx, step_name, FIX_RECORD_KIND),
+        extra_name=_pr()._next_extra_name(ctx, step_name, RecordKind.FIX),
         provider=dev_provider,
         repo=repo,
         pr_number=pr_number,

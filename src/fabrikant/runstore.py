@@ -77,7 +77,7 @@ from .runmodel import (
     VerifyCheck,
 )
 from .runquery import RunQuery
-from .steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary
+from .steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary, parse_record_kind
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -284,7 +284,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         retry_after=_text(d.get("retry_after")),
         verdict=_text(d.get("verdict")),
         extra_records=extras,
-        kind=_text(d.get("kind")),
+        kind=parse_record_kind(d.get("kind")),
     )
 
 

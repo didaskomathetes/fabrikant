@@ -2064,9 +2064,9 @@ def test_fix_session_record_lists_really_changed_files(monkeypatch, tmp_path):
 
 
 def test_record_fix_keeps_the_stable_kind():
-    from fabrikant.steprecords import ExtraRecord
+    from fabrikant.steprecords import ExtraRecord, RecordKind
 
-    extras = [ExtraRecord.from_result("review · fix 1", "agent", {"ok": True}, 1.0, kind="fix")]
+    extras = [ExtraRecord.from_result("review · fix 1", "agent", {"ok": True}, 1.0, kind=RecordKind.FIX)]
     pr_review._record_fix(extras, 0, {"ok": True, "output": "raw", "summary": "s"}, 2.5, "done", "fixed")
     assert extras[0].name == "review · fix 1"
     assert extras[0].kind == "fix"
