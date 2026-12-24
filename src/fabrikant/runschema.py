@@ -249,6 +249,7 @@ step_records = Table(
     Column("summary", Text),
     Column("output", Text),
     Column("failure_kind", Text),
+    Column("kind", Text),  # stable extra-record kind (migration 0028)
     *_usage_columns(),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),

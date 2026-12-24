@@ -425,25 +425,40 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
 
 
 def _review_model_warnings(spec: dict) -> list[str]:
-    """``review``/``pr_review`` steps whose known model equals the last ``agent`` step's known model (ADR 0003).
+    """``review``/``pr_review`` steps whose known model equals the last top-level ``agent`` step's known model.
 
     Static counterpart of the runtime cold-critic check (reusing :func:`_same_model`); only warns when both
     models are declared in the spec. An unknown model (e.g. from ``FABRIKANT_AGENT_MODEL`` or a connection)
-    stays silent, because the run-time check still catches it when the model is resolved."""
+    stays silent, because the run-time check still catches it when the model is resolved. Like the run-time
+    tracking in :func:`fabrikant.engine._step_pass`, only top-level ``agent`` steps update the builder model;
+    review steps nested in ``verify.checks`` are still compared with the current builder."""
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         if not isinstance(ldef, dict):
             continue
+        steps = ldef.get("steps")
         builder_model = ""
-        for where, st in _walk_steps(ldef.get("steps"), f"loop {lname} step"):
+        for i, st in enumerate(steps if isinstance(steps, list) else []):
+            if not isinstance(st, dict):
+                continue
             if st.get("type") == "agent":
                 builder_model = str(st.get("model") or "")
-            elif st.get("type") in ("review", "pr_review"):
-                model = str(st.get("model") or "")
-                if _same_model(model, builder_model):
-                    found.append(
-                        _t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip())
-                    )
+            found += _review_warnings_for_nested(st, f"loop {lname} step {i}", builder_model)
+    return found
+
+
+def _review_warnings_for_nested(step: dict, where: str, builder_model: str) -> list[str]:
+    """Same-model warnings for a step (if ``review``/``pr_review``) and its nested ``verify.checks``."""
+    found: list[str] = []
+    if step.get("type") in ("review", "pr_review"):
+        model = str(step.get("model") or "")
+        if _same_model(model, builder_model):
+            found.append(_t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip()))
+    checks = step.get("checks")
+    if isinstance(checks, list):
+        for j, chk in enumerate(checks):
+            if isinstance(chk, dict):
+                found += _review_warnings_for_nested(chk, f"{where}: verify-Check {j}", builder_model)
     return found
 
 
