@@ -462,7 +462,7 @@ def backfill_chains(
                 groups_by_key.setdefault(key, []).append(r)
         for lname, groups_by_key in groups.items():
             policy = policies[lname]
-            pending_count = 0
+            pending: list[tuple[datetime, str, str, FailureKind]] = []
             for key, group in groups_by_key.items():
                 if store.get(name, lname, key) is not None:
                     summary.skipped += 1
@@ -477,24 +477,7 @@ def backfill_chains(
                 if policy.allows(kind):
                     finished = _parse_iso(str(last.get("finished") or "")) or now
                     due = policy.next_attempt_at(1, finished, parse_retry_after(last.get("retry_after")))
-                    pending_count += 1
-                    staggered = now + BACKFILL_STAGGER * pending_count
-                    store.create(
-                        name,
-                        lname,
-                        key,
-                        next_attempt_at=max(due, staggered),
-                        last_run_id=str(last.get("id") or ""),
-                        now=now,
-                    )
-                    summary.pending += 1
-                    log.info(
-                        "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
-                        name,
-                        lname,
-                        key,
-                        kind.value,
-                    )
+                    pending.append((due, key, str(last.get("id") or ""), kind))
                 else:
                     store.create(
                         name,
@@ -513,6 +496,21 @@ def backfill_chains(
                         key,
                         kind.value if kind else "none",
                     )
+            # Space each chain from the previously assigned due time, in order of
+            # the lower bound, so one far-future retry_after does not delay the rest.
+            slot = now + BACKFILL_STAGGER
+            for due, key, last_run_id, kind in sorted(pending, key=lambda p: p[0]):
+                at = max(due, slot)
+                store.create(name, lname, key, next_attempt_at=at, last_run_id=last_run_id, now=now)
+                slot = at + BACKFILL_STAGGER
+                summary.pending += 1
+                log.info(
+                    "[fabrikant] Reconciliation %s/%s %s: chain pending (class %s)",
+                    name,
+                    lname,
+                    key,
+                    kind.value,
+                )
     return summary
 
 

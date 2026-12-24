@@ -1854,6 +1854,40 @@ def test_backfill_staggers_pending_chains_per_loop(runs_dir, store):
     assert dues == [(NOW + BACKFILL_STAGGER * i).isoformat() for i in (1, 2, 3)]
 
 
+def test_backfill_staggers_pending_chains_with_shared_future_retry_after(runs_dir, store):
+    """Chains sharing a future `retry_after` are still spaced apart, not due together."""
+    run, backfill = _mk_backfill(runs_dir, store)
+    retry_after = NOW + timedelta(hours=1)
+    finished = (NOW - timedelta(hours=1)).isoformat()
+    for i, num in enumerate((42, 43, 44), start=1):
+        run(
+            f"r{i}",
+            num,
+            kind="transient",
+            finished=finished,
+            retry_after=retry_after.isoformat(),
+        )
+    assert backfill() == BackfillSummary(pending=3)
+    dues = sorted(
+        datetime.fromisoformat(store.get("p", "l", f"issue:owner/repo#{n}").next_attempt_at) for n in (42, 43, 44)
+    )
+    assert all(due >= retry_after for due in dues)
+    assert all(b - a >= BACKFILL_STAGGER for a, b in zip(dues, dues[1:], strict=False))
+
+
+def test_backfill_stagger_ignores_far_future_chain_for_others(runs_dir, store):
+    """Sorting by lower bound keeps a far-future chain from delaying the rest."""
+    run, backfill = _mk_backfill(runs_dir, store)
+    finished = (NOW - timedelta(hours=1)).isoformat()
+    run("r1", 42, kind="transient", finished=finished, retry_after=(NOW + timedelta(hours=6)).isoformat())
+    run("r2", 43, kind="transient", finished=finished)
+    run("r3", 44, kind="transient", finished=finished)
+    assert backfill() == BackfillSummary(pending=3)
+    assert store.get("p", "l", "issue:owner/repo#43").next_attempt_at == (NOW + BACKFILL_STAGGER).isoformat()
+    assert store.get("p", "l", "issue:owner/repo#44").next_attempt_at == (NOW + BACKFILL_STAGGER * 2).isoformat()
+    assert store.get("p", "l", "issue:owner/repo#42").next_attempt_at == (NOW + timedelta(hours=6)).isoformat()
+
+
 def test_backfill_stagger_ignores_exhausted_and_resets_per_loop(runs_dir, store):
     """Exhausted chains do not consume a stagger slot; every loop starts at one."""
     spec = _spec(loop_retry={"max": 3})
