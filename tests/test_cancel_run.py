@@ -20,7 +20,7 @@ from fabrikant.hosting import PullRequest, RequiredChecks
 from fabrikant.launcher import InProcessLauncher
 from fabrikant.retry import RetryPolicy
 from fabrikant.runmodel import DecisionStatus, FailureKind, Run, RunStatus
-from fabrikant.runstore import STORE, RunStoreError
+from fabrikant.runstore import STORE, RunStoreError, sql_store
 from fabrikant.steps import agent as agent_step
 from fabrikant.steps import notify as notify_step
 from fabrikant.steps import pr_merge as pr_merge_step
@@ -549,7 +549,7 @@ def test_runstore_cancel_ops_reject_corrupt_status(runs_dir, monkeypatch):
     def fake_modify(self, project, run_id, mutate):
         return mutate({"id": run_id, "project": project, "status": "weird"})
 
-    monkeypatch.setattr(type(STORE.backend()), "_modify", fake_modify)
+    monkeypatch.setattr(type(sql_store()), "_modify", fake_modify)
     with pytest.raises(RunStoreError, match="corrupt run record"):
         STORE.request_cancel("p", "r1", actor="ann")
     with pytest.raises(RunStoreError, match="corrupt run record"):
