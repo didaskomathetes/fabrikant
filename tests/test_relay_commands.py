@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import subprocess
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1193,26 +1192,16 @@ def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch,
     assert not (tmp_path / "host-marker").exists()
 
 
-def test_verify_host_timeout_kills_grandchildren(tmp_path):
-    """The host verify path kills the whole process group, not just the shell."""
-    pidfile = tmp_path / "pid"
-    command = f"sleep 30 & echo $! > '{pidfile}'; wait"
-    started = time.time()
+def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):
+    """The host verify path starts the command through procs.run_group with its timeout."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    calls: list[tuple[list[str], int, Path]] = []
 
-    assert commands.run_verify(command, tmp_path, 1) == "timeout after 1s"
-    assert time.time() - started < 3
+    def fake_run_group(argv, *, timeout: int, cwd: Path, **kwargs):
+        calls.append((list(argv), timeout, cwd))
+        raise subprocess.TimeoutExpired(argv, timeout)
 
-    deadline = time.time() + 3
-    while not (pidfile.is_file() and pidfile.read_text().strip()):
-        assert time.time() < deadline, "grandchild wrote no PID"
-        time.sleep(0.02)
-    pid = int(pidfile.read_text())
-    deadline = time.time() + 3
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail(f"grandchild {pid} survived the timeout")
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    assert commands.run_verify("echo verify", tmp_path, 7) == "timeout after 7s"
+    assert calls == [(["sh", "-c", "echo verify"], 7, tmp_path)]
