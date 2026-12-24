@@ -171,6 +171,9 @@ from .validation import (
     _unconfigured_sandbox_images as _unconfigured_sandbox_images,
 )
 from .validation import (
+    _validate_agent_tool_lists as _validate_agent_tool_lists,
+)
+from .validation import (
     _validate_alert_trigger as _validate_alert_trigger,
 )
 from .validation import (
@@ -342,6 +345,9 @@ from .validation import (
     _worktree_types as _worktree_types,
 )
 from .validation import (
+    access_profiles as access_profiles,
+)
+from .validation import (
     identity_warnings as identity_warnings,
 )
 from .validation import (
@@ -349,6 +355,9 @@ from .validation import (
 )
 from .validation import (
     push_identity_warnings as push_identity_warnings,
+)
+from .validation import (
+    step_registry as step_registry,
 )
 from .validation import (
     with_default_repo as with_default_repo,

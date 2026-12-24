@@ -69,7 +69,7 @@ TRIGGER_MODULES = (
     "specs.validation",
     "webhook",
 )
-_STEP_NAMES = {"step", "st"}  # st: the step-dict parameter name used in specs/core.py validation
+_STEP_NAMES = {"step", "st"}  # st: the step-dict parameter name used in specs/validation.py validation
 _TRIGGER_NAMES = {"trig", "trigger", "t"}
 
 

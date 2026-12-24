@@ -1,12 +1,13 @@
 """Spec family (ADR 0047): the public surface for spec loading, validation & saving.
 
-The implementation lives in focused modules: :mod:`fabrikant.specs.core` (loading, validation, saving
-and the public API re-exported here), :mod:`fabrikant.specs.expand` (vars/templates),
-:mod:`fabrikant.specs.snapshot` (per-run snapshots), :mod:`fabrikant.specs.sources` (search path,
-targets, path resolution), :mod:`fabrikant.specs.proposals` (legacy proposal migration),
-:mod:`fabrikant.specs.schema` (JSON-schema validation) and :mod:`fabrikant.specs.yaml` (strict YAML
-loading). The legacy top-level ``fabrikant.spec_*``/``specschema``/``spec_yaml`` paths are thin
-compatibility aliases for those modules; ``fabrikant.specs`` keeps the former ``specs.py`` API.
+The implementation lives in focused modules: :mod:`fabrikant.specs.core` (loading, saving and the public
+API re-exported here), :mod:`fabrikant.specs.validation` (metadata, loop, step and trigger checks,
+warnings), :mod:`fabrikant.specs.expand` (vars/templates), :mod:`fabrikant.specs.snapshot` (per-run
+snapshots), :mod:`fabrikant.specs.sources` (search path, targets, path resolution),
+:mod:`fabrikant.specs.proposals` (legacy proposal migration), :mod:`fabrikant.specs.schema`
+(JSON-schema validation) and :mod:`fabrikant.specs.yaml` (strict YAML loading). The legacy top-level
+``fabrikant.spec_*``/``specschema``/``spec_yaml`` paths are thin compatibility aliases for those
+modules; ``fabrikant.specs`` keeps the former ``specs.py`` API.
 """
 
 from __future__ import annotations
@@ -98,6 +99,9 @@ from .core import (
 )
 from .core import (
     _unconfigured_sandbox_images as _unconfigured_sandbox_images,
+)
+from .core import (
+    _validate_agent_tool_lists as _validate_agent_tool_lists,
 )
 from .core import (
     _validate_alert_trigger as _validate_alert_trigger,

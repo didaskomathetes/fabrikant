@@ -620,6 +620,21 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+def _validate_agent_tool_lists(st: dict, where: str) -> list[str]:
+    """`tools` / `allowed_tools`: a string or list of strings, not empty."""
+    errs = []
+    for key in ("tools", "allowed_tools"):  # claude_code: --tools / --allowedTools (copilot: tools)
+        val = st.get(key)
+        if val is None:
+            continue
+        if not (isinstance(val, str) or (isinstance(val, list) and all(isinstance(v, str) for v in val))):
+            errs.append(_t("specs.agent_tool_list_must_be", where=where, key=key, v2=val))
+        elif not csv_arg(val):
+            # Empty would silently mean "no restriction" (no flag passed) — fail closed instead.
+            errs.append(_t("specs.agent_tool_list_empty", where=where, key=key))
+    return errs
+
+
 def _validate_step_agent(st: dict, where: str, spec: dict) -> list[str]:
     errs = []
     if not (st.get("prompt") or st.get("prompt_file")):
@@ -628,15 +643,7 @@ def _validate_step_agent(st: dict, where: str, spec: dict) -> list[str]:
     errs += billing.validate(st, where)
     if st.get("variant") is not None and not isinstance(st["variant"], str):
         errs.append(_t("specs.agent_variant_must_be_a", where=where, v2=st["variant"]))
-    for key in ("tools", "allowed_tools"):  # claude_code: --tools / --allowedTools (copilot: tools)
-        val = st.get(key)
-        if val is not None and not (
-            isinstance(val, str) or (isinstance(val, list) and all(isinstance(v, str) for v in val))
-        ):
-            errs.append(_t("specs.agent_tool_list_must_be", where=where, key=key, v2=val))
-        elif val is not None and not csv_arg(val):
-            # Empty would silently mean "no restriction" (no flag passed) — fail closed instead.
-            errs.append(_t("specs.agent_tool_list_empty", where=where, key=key))
+    errs += _validate_agent_tool_lists(st, where)
     if st.get("workdir") is not None and not isinstance(st["workdir"], str):
         errs.append(_t("specs.agent_workdir_must_be_a", where=where))
     if st.get("timeout") is not None:
