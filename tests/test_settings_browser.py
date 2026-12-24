@@ -127,6 +127,7 @@ def test_claude_code_connection_form_shows_auth_mode_only_for_claude_code(page):
     page.click("#settingstoggle")
     page.wait_for_selector("text=no connections yet")
     page.click("#connadd")
+    page.select_option("#cf-driver", "opencode")
     assert page.is_hidden("#cf-auth-mode-row")
     assert page.is_hidden("#cf-auth-mode")
     page.select_option("#cf-driver", "claude_code")
