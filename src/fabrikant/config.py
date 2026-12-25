@@ -931,6 +931,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
+    EnvVar(
+        "FABRIKANT_K8S_API_REQUIRED",
+        _X,
+        "Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, "
+        "`false` = it logs a warning and starts",
+        "`true`",
+    ),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_K8S_RUN_JOB_IMAGE", _X, "Kubernetes run job: image of the orchestrator container"),
     EnvVar(

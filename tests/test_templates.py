@@ -74,12 +74,18 @@ def test_at_least_five_templates():
     assert set(SAMPLE_PARAMS) == names
 
 
-def test_hotfix_always_asks_once_before_the_merge():
-    """Hotfix gate uses always: true and tier 1, so a critical change asks once before the merge."""
-    loop = yaml.safe_load((config.PACKAGE_DIR / "templates" / "hotfix.loop.yaml").read_text())["loop"]
+@pytest.mark.parametrize(
+    ("extra", "loop_keys", "always", "tier"),
+    [({}, {}, True, 1), ({"gate_always": True}, {}, True, 1), ({"gate_always": False}, {"tier": 2}, False, 2)],
+)
+def test_hotfix_gate_asks_for_every_merge_unless_switched_off(extra, loop_keys, always, tier):
+    """Default: always ask, tier 1, so a critical change asks once before the merge."""
+    params = {**SAMPLE_PARAMS["hotfix"], **extra}
+    spec = {"name": "t", "loops": {"hotfix": {"use": "hotfix", "with": params, **loop_keys}}}
+    loop = expand_spec(spec)["loops"]["hotfix"]
     steps = {s["name"]: s for s in loop["steps"]}
-    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is True
-    assert loop["tier"] == 1
+    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is always
+    assert loop["tier"] == tier
     assert [s["name"] for s in loop["steps"]].index("gate") < [s["name"] for s in loop["steps"]].index("merge")
 
 

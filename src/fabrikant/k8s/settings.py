@@ -39,6 +39,7 @@ RUNTIME_CLASS_VAR = "FABRIKANT_K8S_RUNTIME_CLASS"
 PULL_POLICY_VAR = "FABRIKANT_K8S_PULL_POLICY"
 ISOLATION_VAR = "FABRIKANT_K8S_NETWORK_ISOLATION"
 GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
+API_REQUIRED_VAR = "FABRIKANT_K8S_API_REQUIRED"
 #: The chat egress proxy (ADR 0078 "Chat copilot"): chat execution pods use it instead of the step proxy.
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
 #: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
@@ -83,6 +84,7 @@ DEFAULT_RUN_JOB_MEMORY_LIMIT = "1Gi"
 PULL_POLICIES = ("Always", "IfNotPresent", "Never")
 ISOLATION_REQUIRED = "required"
 ISOLATION_OFF = "off"
+API_REQUIRED_VALUES = {"": True, "true": True, "false": False}
 ISOLATION_MODES = (ISOLATION_REQUIRED, ISOLATION_OFF)
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
 #: A namespace name: a DNS-1123 label (lowercase), as the Kubernetes API server requires it.
@@ -156,6 +158,7 @@ class K8sSettings:
     runtime_class: str = ""
     pull_policy: str = DEFAULT_PULL_POLICY
     isolation: str = ISOLATION_REQUIRED  # "off" only for clusters without a policy-enforcing network plugin
+    api_required: bool = True  # an unreachable API ends the server start; False: only a warning
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
@@ -212,6 +215,9 @@ class K8sSettings:
         isolation = env.get(ISOLATION_VAR, "").strip().lower() or ISOLATION_REQUIRED
         if isolation not in ISOLATION_MODES:
             raise SettingsError(t("k8s.settings.invalid_value", var=ISOLATION_VAR, value=isolation))
+        api_required = env.get(API_REQUIRED_VAR, "").strip().lower()
+        if api_required not in API_REQUIRED_VALUES:
+            raise SettingsError(t("k8s.settings.invalid_value", var=API_REQUIRED_VAR, value=api_required))
         proxy_url, gate_image = env.get(PROXY_URL_VAR, "").strip(), env.get(GATE_IMAGE_VAR, "").strip()
         if isolation == ISOLATION_REQUIRED:
             for var, value in ((PROXY_URL_VAR, proxy_url), (GATE_IMAGE_VAR, gate_image)):
@@ -252,6 +258,7 @@ class K8sSettings:
             run_job_affinity=run_job_affinity,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
+            api_required=API_REQUIRED_VALUES[api_required],
             proxy_url=proxy_url,
             startup_timeout=_positive_int(env, STARTUP_TIMEOUT_VAR, DEFAULT_STARTUP_TIMEOUT_S),
             max_seconds=_positive_int(env, MAX_SECONDS_VAR, DEFAULT_MAX_SECONDS),

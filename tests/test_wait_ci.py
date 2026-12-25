@@ -310,6 +310,7 @@ def test_parse_args_flags_and_positional_forms(mod):
         ([REPO, "7"], "at least one required check is required"),
         ([REPO, "7", "--checks", "ci", "--timeout", "-1"], "--timeout must be >= 0"),
         ([REPO, "7", "--checks", "ci", "--interval", "-1"], "--interval must be >= 0"),
+        ([REPO, "7", "--checks", "ci", "--missing-grace", "-1"], "--missing-grace must be >= 0"),
     ],
 )
 def test_parse_args_rejects_invalid_input(mod, argv, message, capsys):
@@ -327,7 +328,26 @@ def test_main_passes_parsed_args_to_wait_ci(mod, monkeypatch):
         return 0
 
     monkeypatch.setattr(mod, "wait_ci", fake_wait)
-    assert mod.main(["7", "--repo", REPO, "--checks", "ci", "--sha", HEAD, "--timeout", "5", "--interval", "1"]) == 0
+    assert (
+        mod.main(
+            [
+                "7",
+                "--repo",
+                REPO,
+                "--checks",
+                "ci",
+                "--sha",
+                HEAD,
+                "--timeout",
+                "5",
+                "--interval",
+                "1",
+                "--missing-grace",
+                "60",
+            ]
+        )
+        == 0
+    )
     assert seen == {
         "repo": REPO,
         "pr": 7,
@@ -336,6 +356,7 @@ def test_main_passes_parsed_args_to_wait_ci(mod, monkeypatch):
         "sha": HEAD,
         "timeout_s": 5.0,
         "interval_s": 1.0,
+        "missing_grace_s": 60.0,
     }
 
 
@@ -399,7 +420,40 @@ def test_conflicting_pr_fails_at_once_without_waiting_for_checks(mod, mergeable)
     text = out.getvalue()
     assert f"PR #{PR} of {REPO} conflicts with its base (base main)" in text
     assert "resolve the conflict" in text
-    assert not any("/check-runs?" in call[1] for call in gh.calls if len(call) > 1)
+
+
+def test_conflicting_pr_with_all_checks_satisfied_passes(mod):
+    gh = RouteGh(
+        pr={"headRefOid": HEAD, "baseRefName": "main", "mergeable": "CONFLICTING"},
+        check_runs={HEAD: _runs(_run("completed", "success", name="ci"))},
+    )
+    assert mod.wait_ci(REPO, PR, ["ci"], gh=gh, clock=lambda: 0.0, out=io.StringIO()) == 0
+
+
+def test_missing_check_uses_the_whole_timeout_without_a_grace(mod):
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    gh = RouteGh(pr=_mergeable_pr(), check_runs={HEAD: _runs(_run("completed", "success", name="other"))})
+    out = io.StringIO()
+    rc = mod.wait_ci(
+        REPO,
+        PR,
+        ["other", "CodeQL"],
+        timeout_s=900.0,
+        interval_s=150.0,
+        missing_grace_s=0.0,
+        gh=gh,
+        clock=lambda: now[0],
+        sleep=sleep,
+        out=out,
+    )
+    text = out.getvalue()
+    assert rc == 1 and now[0] == 900.0
+    assert "required checks not green after 15 minutes" in text
+    assert "never started" not in text
 
 
 def test_fetch_pr_state_reads_mergeability(mod):

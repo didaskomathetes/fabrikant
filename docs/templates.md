@@ -30,7 +30,7 @@ then `fabrikant validate`.
 | `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | yes (after `human_gate` for critical changes) |
 | `review-pr` | cross-model review of labeled PRs (ADR 0003) | n/a (no merge step) |
 | `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | yes (after a `human_gate` that always pauses, before the merge) |
+| `hotfix` | fast fix onto a release branch | yes (after a `human_gate` that always pauses; `gate_always: false`: only for critical changes) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
@@ -269,6 +269,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |
+| `gate_always` | `true` | a person approves every merge; false = only critical ones |
 
 ### `review-pr`
 
@@ -362,9 +363,10 @@ The work branch starts at `origin/<base>`, so the pull request carries only the 
 runs on.
 
 Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate` runs its criticality check and
-uses `always: true`, so a person approves every merge before it happens: a critical change names its reasons in
-the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no second approval
-after the merge.
+always asks (`gate_always`, default `true`), so a person approves every merge before it happens: a critical change
+names its reasons in the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no
+second approval after the merge. For the behaviour of 0.4.x, where only a critical change waits before the merge,
+set `gate_always: false` under `with:` and `tier: 2` on the loop.
 
 ### dogfood — the on-ramp for new projects
 

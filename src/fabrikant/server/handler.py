@@ -721,7 +721,8 @@ def _check_sandbox_runtime() -> None:
 
     A runtime problem is normally a warning: it fails the sandboxed steps (class `environment`), not the
     server. An unreachable Kubernetes API at startup raises :class:`sandbox.SandboxError` (logged first),
-    so the process exits non-zero with the endpoint and causes in its log instead of hanging."""
+    so the process exits non-zero with the endpoint and causes in its log, unless
+    ``FABRIKANT_K8S_API_REQUIRED=false``."""
     try:
         runtime = create_runtime()
     except sandbox.SandboxError as e:
@@ -758,7 +759,7 @@ def _migrate_spec_proposals() -> None:
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; an unreachable Kubernetes API at
-    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes; a checkpoint store run jobs
+    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes if it is required; a checkpoint store run jobs
     cannot reach raises ``runartifacts.ArtifactStoreError``."""
     configure_logging()  # the server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
     secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)

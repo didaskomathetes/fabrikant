@@ -534,6 +534,7 @@ MESSAGES: dict[str, str] = {
     "relay.config.relay_repo_or_github_at": "relay.repo (or github: at spec level) required as owner/name",
     "relay.config.relay_allowed_at_least_one": "relay.allowed: at least one GitHub login (briefs are agent instructions)",
     "relay.config.relay_bot_login_required_status": "relay.bot_login: required (status comments only from the pinned identity)",
+    "relay.config.relay_verify_host_tokens_must_be_true": "relay.verify_host_tokens must be true/false",
     "relay.config.relay_audit_must_be_true": "relay.audit must be true/false",
     "relay.github.bot_login_is_required_status": "bot_login is required (status comments only from the pinned identity)",
     "relay.github.issue_not_found_in": "Issue #{number} not found in {v2}",

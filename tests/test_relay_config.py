@@ -68,6 +68,7 @@ def test_full_block_is_parsed():
         ({"builder": {"model": "m", "x": 1}}, "relay.builder"),
         ({"max_session_minutes": 0}, "max_session_minutes"),
         ({"verify_timeout": True}, "verify_timeout"),
+        ({"verify_host_tokens": "no"}, "verify_host_tokens"),
         ({"audit": "yes"}, "relay.audit"),
     ],
 )

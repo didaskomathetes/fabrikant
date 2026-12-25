@@ -1266,6 +1266,13 @@ def test_verify_on_host_gets_no_hosting_credentials_also_with_github_env_file(tm
     assert env["FABRIKANT_HOSTING"] == hosting
 
 
+def test_verify_on_host_keeps_the_whole_environment_with_host_tokens(tmp_path, monkeypatch):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "dev-token-1234")
+    assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5, host_tokens=True).returncode == 0
+    assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5).returncode == 1
+
+
 def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):
     """The host verify path starts the command through procs.run_group with its timeout."""
     monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
