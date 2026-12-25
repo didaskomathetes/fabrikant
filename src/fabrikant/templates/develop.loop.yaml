@@ -17,6 +17,7 @@ params:
   builder_backend: claude_code  # agent backend that writes the change
   reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
+  gate_timeout: 180  # timeout of the human_gate LLM criticality check, in seconds
   base: main  # base branch of the pull request
   branch_prefix: fabrikant/auto  # work branch is <prefix>/<issue number>
   title_prefix: fabrikant  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
@@ -133,6 +134,7 @@ loop:
       type: human_gate
       repo: "{repo}"
       provider: "{gate_provider}"
+      timeout: "{gate_timeout}"
       adr_paths: "{adr_paths}"
     - name: merge
       type: pr_merge

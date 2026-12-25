@@ -174,6 +174,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `builder_backend` | `"claude_code"` | agent backend that writes the change |
 | `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
+| `gate_timeout` | `180` | timeout of the human_gate LLM criticality check, in seconds |
 | `base` | `"main"` | base branch of the pull request |
 | `branch_prefix` | `"fabrikant/auto"` | work branch is <prefix>/<issue number> |
 | `title_prefix` | `"fabrikant"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
@@ -253,6 +254,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `reviewer_model` | **required** | cross-model reviewer ≠ builder (ADR 0001) |
 | `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
+| `gate_timeout` | `180` | timeout of the human_gate LLM criticality check, in seconds |
 | `base` | **required** | release branch — hotfixes rarely target main |
 | `branch_prefix` | `"fabrikant/hotfix"` | work branch is <prefix>/<issue number> |
 | `title_prefix` | `"hotfix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |

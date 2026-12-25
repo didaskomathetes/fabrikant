@@ -507,6 +507,14 @@ def test_autofix_step_runs_sandboxed_right_before_lint(name):
 
 
 @pytest.mark.parametrize("name", ["develop", "hotfix"])
+@pytest.mark.parametrize(("extra", "expected"), [({}, 180), ({"gate_timeout": 900}, 900)])
+def test_gate_timeout_param_reaches_human_gate_step(name, extra, expected):
+    """Issue #57: `gate_timeout` (default 180 s) is passed to the human_gate step timeout."""
+    gate = next(s for s in _expanded_steps(name, **extra) if s["type"] == "human_gate")
+    assert gate["timeout"] == expected
+
+
+@pytest.mark.parametrize("name", ["develop", "hotfix"])
 def test_autofix_cmd_defaults_to_noop(name):
     steps = {s["name"]: s for s in _expanded_steps(name)}
     assert steps["autofix"]["cmd"] == "true"

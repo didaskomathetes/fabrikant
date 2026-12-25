@@ -16,6 +16,7 @@ params:
   reviewer_model: null  # cross-model reviewer ≠ builder (ADR 0001)
   reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
+  gate_timeout: 180  # timeout of the human_gate LLM criticality check, in seconds
   base: null  # release branch — hotfixes rarely target main
   branch_prefix: fabrikant/hotfix  # work branch is <prefix>/<issue number>
   title_prefix: hotfix  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
@@ -111,6 +112,7 @@ loop:
       type: human_gate
       repo: "{repo}"
       provider: "{gate_provider}"
+      timeout: "{gate_timeout}"
       adr_paths: "{adr_paths}"
       always: true  # a person approves every hotfix merge (ADR 0067)
     - name: merge
