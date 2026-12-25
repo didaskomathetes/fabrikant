@@ -1063,7 +1063,6 @@ def test_agent_lost_sandbox_with_context_like_text_still_restarts(monkeypatch):
     restarts instead of being treated as context exhaustion."""
     lost = {
         "status": "failed",
-        "retryable": True,
         "text": "Prompt is too long",
         "exit_code": 75,
         "sandbox_lost": True,
@@ -1351,6 +1350,7 @@ def test_session_failed_lost_sandbox_does_not_warn_about_context(monkeypatch):
     res = agent_step._session_failed(last, "s1", {}, lines.append)
     assert not any("Kontextfenster" in line for line in lines)
     assert "sandbox lost" in res["summary"]
+    assert res["failure_kind"] == "transient"
 
 
 def test_session_failed_lost_sandbox_uses_terminated_container_reason(monkeypatch):

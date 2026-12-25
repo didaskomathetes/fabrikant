@@ -361,7 +361,10 @@ def _session_failure(
         return Failure(FailureKind.OUTCOME)
     if auth_evidence and not is_github_auth_failure(text):
         return Failure(FailureKind.ENVIRONMENT)
-    failure = classify_agent_output(text)
+    # A lost sandbox's text is never treated as context exhaustion: the loss is the cause, so
+    # classify from the exit code (keeping `retry_blocked` for a step acting on GitHub).
+    lost_context_text = bool(last.get("sandbox_lost")) and is_context_exhausted(text)
+    failure = Failure() if lost_context_text else classify_agent_output(text)
     if failure.kind is FailureKind.UNKNOWN:
         return _exit_code_failure(last, acts_on_github=acts_on_github, restart_on_lost_sandbox=restart_on_lost_sandbox)
     return failure
