@@ -26,8 +26,8 @@ from fabrikant.hosting import (
     resolve_kind,
     spec_context,
 )
-from fabrikant.hosting import github as github_mod
 from fabrikant.hosting import base as hosting_base
+from fabrikant.hosting import github as github_mod
 from fabrikant.hosting import gitlab as gitlab_mod
 from fabrikant.hosting import registry as registry_mod
 
