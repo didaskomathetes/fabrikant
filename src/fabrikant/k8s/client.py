@@ -202,15 +202,20 @@ def execute(
                     refresher.start()
                 command_started = True
                 try:
-                    code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
-                finally:
-                    if refresher:
-                        refresher.stop()
-                bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
-                dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
-                pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
-                failed = code != 0
-                return code
+                    try:
+                        code = pod.run(manifests.run_command(req), sinks, MAX_OUTPUT_BYTES)
+                    finally:
+                        if refresher:
+                            refresher.stop()
+                    bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
+                    dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
+                    pod.read_file(bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
+                    failed = code != 0
+                    return code
+                except _UNAVAILABLE_ERRORS as e:
+                    if isinstance(e, cluster.ClusterExecLost):
+                        raise
+                    raise _lost_exec(e) from e
             except cluster.ClusterError as e:
                 # A refusal before start (isolation gate, image/config failure) is a deterministic runtime error.
                 # A lost exec session gets a short bounded wait for the kubelet's status update (e.g. Evicted).
@@ -223,9 +228,18 @@ def execute(
                     _emit_diagnostics(kube, name, sinks)
                 kube.delete_pod(name)
     except BaseException as e:
+        if command_started and isinstance(e, _UNAVAILABLE_ERRORS) and not isinstance(e, cluster.ClusterExecLost):
+            raise _lost_exec(e) from e
         with contextlib.suppress(AttributeError):
             e.command_started = command_started  # type: ignore[attr-defined]
         raise
+
+
+def _lost_exec(e: BaseException) -> cluster.ClusterExecLost:
+    """A connection loss after the command started, reported as a lost exec session (#1098)."""
+    lost = cluster.ClusterExecLost(_describe(e))
+    lost.command_started = True  # type: ignore[attr-defined]
+    return lost
 
 
 def _pod_termination(kube: cluster.Cluster, name: str, *, wait_s: float = 0.0) -> str | None:

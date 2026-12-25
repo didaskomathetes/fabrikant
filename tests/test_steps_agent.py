@@ -1632,15 +1632,19 @@ def test_session_failure_uses_the_exit_code_last(last, kind, restart):
 
 def test_session_failure_exit_code_for_an_agent_acting_on_github():
     """An exit-code-derived transient keeps its class but blocks retries; a text-classified
-    transient error restarts as before."""
+    transient error restarts as before, while a lost sandbox ignores its text (#1098)."""
     blocked = agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True)
     assert blocked.kind == "transient" and blocked.retry_blocked is True
     env = agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True)
     assert env.kind == "environment" and env.retry_blocked is False
-    last = {"text": "connection reset", "exit_code": 75}
-    transient = agent_step._session_failure(last, acts_on_github=True)
+    text_transient = {"text": "API overloaded, retrying", "exit_code": 1}
+    transient = agent_step._session_failure(text_transient, acts_on_github=True)
     assert transient.kind == "transient" and transient.retry_blocked is False
-    assert agent_step._restart_reason(last, transient) == "transient"
+    assert agent_step._restart_reason(text_transient, transient) == "transient"
+    lost = {"text": "connection reset", "exit_code": 75, "sandbox_lost": True}
+    lost_failure = agent_step._session_failure(lost, acts_on_github=True)
+    assert lost_failure.kind == "transient" and lost_failure.retry_blocked is True
+    assert agent_step._restart_reason(lost, lost_failure) is None
 
 
 def _identity_retry_step(role="reviewer"):

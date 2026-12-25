@@ -1588,6 +1588,54 @@ def test_execute_reports_a_lost_exec_session_with_unknown_reason_when_pod_stays_
     assert "phase=Running" in err.getvalue().decode() and "Evicted" not in err.getvalue().decode()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError("connection reset by peer"),
+        websocket.WebSocketTimeoutException("timed out"),
+        MaxRetryError(None, "/api", "Connection refused"),  # type: ignore[arg-type]
+        cluster.ClusterUnavailable("API server unavailable"),
+    ],
+)
+def test_execute_treats_a_connection_loss_after_start_as_a_lost_exec_session(tmp_path, monkeypatch, error):
+    """#1098: a raw connection error after pod.run started is a lost sandbox; the bounded wait
+    for the pod's terminal status still names its reason (e.g. Evicted)."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _LateEvicted(_FakeCluster):
+        def __init__(self):
+            super().__init__(None)
+            self.reads = 0
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.reads += 1
+            self.calls.append(("read-pod", name))
+            if self.reads < 2:
+                return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+            pod = _pod("Failed", reason="Evicted")
+            pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+            return pod
+
+    fake = _LateEvicted()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 1.0)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr(fake, "run", broken)
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost) as exc:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert "Evicted" in str(exc.value) and "EmptyDir" in str(exc.value)
+    assert exc.value.command_started is True  # type: ignore[attr-defined]
+    assert fake.reads >= 2 and fake.calls[-1][0] == "delete"
+
+
 def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatch, capsys):
     """A vanishing pod during exec is classified as runtime-unavailable and names Evicted + kubelet message."""
     bundle = tmp_path / "base.bundle"
@@ -1881,6 +1929,32 @@ def test_main_does_not_mark_a_failure_after_pod_run_as_not_started(tmp_path, mon
     err = capsys.readouterr().err
     assert "ConnectionError" in err and not (out_dir.parent / NOT_STARTED_FILE).exists()
     assert any(c[0] == "run" for c in fake.calls)
+
+
+def test_main_reports_a_connection_reset_after_pod_run_as_a_lost_sandbox(tmp_path, monkeypatch, capsys):
+    """#1098: a raw ConnectionResetError from pod.run reaches main as a lost exec session (exit 75)
+    with the marker that marks `sandbox_lost` for the backend, not as a plain unavailable error."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def run_lost(command, sinks, limit):
+        fake.calls.append(("run", command[-1]))
+        raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr(fake, "run", run_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ClusterExecLost" in err and "ConnectionResetError" in err
+    assert "OOMKilled" in err and fake.calls[-1][0] == "delete"
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()
 
 
 # ── #573: a fresh GitHub token for `github_identity` runs > 1h (two-phase, simulated rotation) ──

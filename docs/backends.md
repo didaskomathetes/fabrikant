@@ -428,9 +428,9 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
   no cause, by exit code 75 of a one-shot CLI (e.g. a lost sandbox pod) — up to `retries`
   (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
   restarted (a lost sandbox's text is never treated as context exhaustion). With a `github_identity`, a
-  sandbox lost midway and reported only by exit code 75 keeps its class (usually `transient`) but is marked
-  `retry_blocked`: the agent may already have pushed or replied, so neither the session restarts nor a run
-  retry repeats that; text/backend errors are still classified normally. Two cases differ (#1016): a sandbox
+  sandbox lost midway is classified from the loss itself, never from the agent's text or a backend text
+  classification; its `transient` class is marked `retry_blocked`: the agent may already have pushed or
+  replied, so neither the session restarts nor a run retry repeats that. Two cases differ (#1016): a sandbox
   that provably never started restarts within `retries` even with a `github_identity`, because no GitHub
   action could have happened. Only the Kubernetes runtime proves that today, out of band: its client records
   the proof in the exchange's private directory (never in sandbox output or stderr, which the command can
