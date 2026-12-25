@@ -15,6 +15,7 @@ from helpers import http_error, not_none
 from fabrikant import runs, sandbox
 from fabrikant.config import HARNESS_LOCAL_FILE
 from fabrikant.failures import EX_CONFIG, EX_TEMPFAIL, ConfigError
+from fabrikant.gitops import project_github
 from fabrikant.relay import __main__ as relay_main
 from fabrikant.relay import commands
 from fabrikant.relay import workspace as workspace_mod
@@ -1220,6 +1221,46 @@ def test_verify_on_host_clears_gitlab_role_tokens(tmp_path, monkeypatch):
     assert commands._execute_verify("echo ok", tmp_path, 5).returncode == 0
     assert not captured[0].get("FABRIKANT_GITLAB_BUILDER_TOKEN")
     assert not captured[0].get("FABRIKANT_GITLAB_REVIEWER_TOKEN")
+
+
+def test_verify_on_host_gets_no_hosting_credentials_also_with_github_env_file(tmp_path, monkeypatch):
+    """The host path stays credential-free like the sandbox, even with a project token file, and keeps PATH/HOME."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    token_file = tmp_path / "project-tokens.env"
+    token_file.write_text("GITHUB_TOKEN=project-token-1234\n")
+    dropped = {
+        "GH_TOKEN": "cli-token-1234",
+        "GITHUB_TOKEN": "dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "gitlab-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "gitlab-builder-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "gitlab-reviewer-1234",
+        "FABRIKANT_ENV_FILE": str(tmp_path / "global.env"),
+        "FABRIKANT_PROJECT_ENV_FILE": str(token_file),
+        "FABRIKANT_GITLAB_TOKEN_FILE": str(tmp_path / "gitlab.token"),
+        "FABRIKANT_GH_IDENTITY": "dev",
+    }
+    for name, value in dropped.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PATH", "/test/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FABRIKANT_HOSTING", "gitlab")
+    captured: list[dict[str, str]] = []
+
+    def fake_run_group(argv, *, timeout: int, cwd: Path, env=None, **kwargs):
+        captured.append(dict(os.environ if env is None else env))
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    with project_github({"github_env_file": str(token_file)}):
+        assert commands._execute_verify("echo ok", tmp_path, 5).returncode == 0
+
+    [env] = captured
+    assert not set(dropped) & set(env)
+    assert env["PATH"] == "/test/bin"
+    assert env["HOME"] == str(tmp_path)
+    assert env["FABRIKANT_HOSTING"] == "gitlab"
 
 
 def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):
