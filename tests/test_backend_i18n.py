@@ -49,7 +49,7 @@ def test_all_used_keys_exist_and_no_unused_keys():
         constants.extend(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
     for text in texts:
         for name, key in constants:
-            if re.search(rf"\b_?t\(\s*{re.escape(name)}\b", text):
+            if re.search(rf"\b_?t\(\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\(\))?\.)*{re.escape(name)}\b", text):
                 used.add(key)
     from fabrikant.approval import _TEXT_FIELDS
 
