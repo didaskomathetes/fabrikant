@@ -375,10 +375,12 @@ def test_api_run_start_records_user(local_url, monkeypatch):
 
 def test_init_record_stores_started_by(runs_dir, projects_dir):
     spec = {"_path": str(projects_dir / "none.yaml")}
-    rec, _, _ = engine._init_record(spec, "p", {}, "l", "manual", "", None, "r1", runs_dir, "anna")
+    from fabrikant.engine import RunStart
+
+    rec, _, _ = engine._init_record(spec, {}, RunStart("p", "l", run_id="r1", actor="anna"), runs_dir)
     assert rec["started_by"] == "anna"
     assert rec["approved_by"] is None and rec["rejected_by"] is None
-    rec, _, _ = engine._init_record(spec, "p", {}, "l", "cron", "", None, "r2", runs_dir)
+    rec, _, _ = engine._init_record(spec, {}, RunStart("p", "l", trigger="cron", run_id="r2"), runs_dir)
     assert rec["started_by"] is None
     assert rec["approved_by"] is None and rec["rejected_by"] is None
 

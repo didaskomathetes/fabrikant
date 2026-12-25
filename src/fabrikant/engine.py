@@ -441,6 +441,29 @@ def _persist_vars(record: dict, ctx: dict) -> None:
         record["vars"][CLAIM_KEY_VAR] = claim_key
 
 
+@dataclass(frozen=True, slots=True)
+class RunStart:
+    """The values a caller gives to start a run; defaults match :func:`run_loop`."""
+
+    project_name: str
+    loop_name: str
+    trigger: str = "manual"
+    note: str = ""
+    resume_id: str | None = None
+    initial_vars: dict[str, Any] | None = None
+    run_id: str | None = None
+    held_scope: str | None = None
+    actor: str | None = None
+    attempt: int = 0
+    retry_of: str = ""
+    chain_key: str = ""
+    replay_of: str = ""
+    lease_token: str = field(default="", repr=False)
+    record_claimed: bool = False
+    claim_held: bool = False
+    nested_under: str = ""
+
+
 @dataclass
 class _Run:
     """Runtime bundle of a run_loop call (record, log, emit, paths)."""
@@ -596,39 +619,41 @@ _decision_waker: decisions.Waker | None = None
 
 def _init_record(
     spec: dict,
-    project_name: str,
     loop: dict,
-    loop_name: str,
-    trigger: str,
-    note: str,
-    resume_id,
-    run_id,
+    start: RunStart,
     run_dir,
-    actor: str | None = None,
-    attempt: int = 0,
-    retry_of: str = "",
-    chain_key: str = "",
-    replay_of: str = "",
-    initial_vars: dict | None = None,
+    *,
     spec_snapshot: dict | None = None,
-    record_claimed: bool = False,
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
 
-    ``record_claimed``: the dispatcher already moved the queued record to ``running`` (and
+    ``start.record_claimed``: the dispatcher already moved the queued record to ``running`` (and
     either handed its run lease to this process via the request's lease token or marked the
     request as claimed for a remote orchestrator), so the fresh record write is expected to
     replace exactly that claimed ``running`` record.
 
-    ``attempt``/``retry_of``/``trigger_key`` (ADR 0036) are set only on new
+    ``start.attempt``/``start.retry_of``/``trigger_key`` (ADR 0036) are set only on new
     records; a resume already carries the values of the original run.
     ``trigger_key`` is the canonical chain key: for retry attempts the key of
-    the claiming chain (``chain_key``), otherwise computed from the trigger string
+    the claiming chain (``start.chain_key``), otherwise computed from the trigger string
     — the run end books the chain via the record field, not via the (meanwhile
     changed) spec.
-    ``replay_of`` (ADR 0061) links a replay run to the original.
+    ``start.replay_of`` (ADR 0061) links a replay run to the original.
     ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
     record in the same store transaction, so the run never exists as ``running`` without it."""
+    project_name = start.project_name
+    loop_name = start.loop_name
+    trigger = start.trigger
+    note = start.note
+    resume_id = start.resume_id
+    run_id = start.run_id
+    initial_vars = start.initial_vars
+    actor = start.actor
+    attempt = start.attempt
+    retry_of = start.retry_of
+    chain_key = start.chain_key
+    replay_of = start.replay_of
+    record_claimed = start.record_claimed
     start_i = 0
     expected_status = RunStatus.NEEDS_APPROVAL
     if resume_id:
@@ -1532,52 +1557,55 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
         run_lease.held(project_name, run_id, lease_token=lease_token) as lease,
         _active_run(run_id),
     ):
+        start = RunStart(
+            project_name=project_name,
+            loop_name=loop_name,
+            trigger=trigger,
+            note=note,
+            resume_id=resume_id,
+            initial_vars=initial_vars,
+            run_id=run_id,
+            held_scope=held_scope,
+            actor=actor,
+            attempt=attempt,
+            retry_of=retry_of,
+            chain_key=chain_key,
+            replay_of=replay_of,
+            lease_token=lease_token,
+            record_claimed=lease.adopted or record_claimed,
+            claim_held=claim_held,
+            nested_under=nested_under,
+        )
         return _run_loop(
             spec,
             loop,
-            project_name,
-            loop_name,
-            trigger,
-            note,
-            resume_id,
-            initial_vars,
-            run_id,
+            start,
             uses_worktree(loop),
             _scope_note(project_name, loop_name, loop, held_scope)
             + ([_t("engine.spec_snapshot_restored")] if restored_snapshot else []),
-            actor,
-            attempt,
-            retry_of,
-            chain_key,
-            replay_of,
             snapshot=snapshot,
-            record_claimed=lease.adopted or record_claimed,
         )
 
 
 def _run_loop(
     spec: dict,
     loop: dict,
-    project_name: str,
-    loop_name: str,
-    trigger: str,
-    note: str,
-    resume_id: str | None,
-    initial_vars: dict | None,
-    run_id: str | None,
+    start: RunStart,
     with_worktree: bool,
     notes: list[str],
-    actor: str | None = None,
-    attempt: int = 0,
-    retry_of: str = "",
-    chain_key: str = "",
-    replay_of: str = "",
+    *,
     snapshot: dict | None = None,
-    record_claimed: bool = False,
 ) -> dict:
     """Body of :func:`run_loop` with an already resolved spec snapshot (``snapshot``: the per-run spec
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
     :mod:`fabrikant.spec_snapshot`)."""
+    project_name = start.project_name
+    loop_name = start.loop_name
+    trigger = start.trigger
+    note = start.note
+    resume_id = start.resume_id
+    initial_vars = start.initial_vars
+    run_id = start.run_id
     run_dir = runs_dir_for(project_name)
     if run_id:
         with contextlib.suppress(RunStoreError):
@@ -1595,25 +1623,7 @@ def _run_loop(
                 )
             ):
                 return STORE.book_canceled(project_name, run_id)
-    record, run_id, start_i = _init_record(
-        spec,
-        project_name,
-        loop,
-        loop_name,
-        trigger,
-        note,
-        resume_id,
-        run_id,
-        run_dir,
-        actor,
-        attempt,
-        retry_of,
-        chain_key,
-        replay_of,
-        initial_vars,
-        spec_snapshot=snapshot,
-        record_claimed=record_claimed,
-    )
+    record, run_id, start_i = _init_record(spec, loop, start, run_dir, spec_snapshot=snapshot)
     if not resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
 
