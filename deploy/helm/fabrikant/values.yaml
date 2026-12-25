@@ -145,8 +145,17 @@ dispatcher:
   # Fernet-encrypted with `FABRIKANT_SECRET_KEY` — and host steps (merge, push) resolve the GitHub tokens
   # from the env file `FABRIKANT_ENV_FILE` names; the reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`.
   # A dispatcher deployment that runs these steps names the keys it needs, e.g.
-  # ["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE", "FABRIKANT_REVIEWER_LOGIN"]. Empty: the run Job pods
-  # carry only the database URL. The keys must exist in `existingSecret` (Helm cannot check the Secret's
+  # ["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE", "FABRIKANT_REVIEWER_LOGIN"]. On GitLab, list the general
+  # `FABRIKANT_GITLAB_TOKEN` and both role tokens `FABRIKANT_GITLAB_BUILDER_TOKEN` and
+  # `FABRIKANT_GITLAB_REVIEWER_TOKEN` as needed: the pods do not inherit the server's environment, so with only
+  # `FABRIKANT_GITLAB_TOKEN` listed both roles silently fall back to it (while `fabrikant validate` on the
+  # server sees both role tokens and does not warn). For a self-hosted GitLab, set `gitlab_host` or
+  # `gitlab_base_url` in the spec: `FABRIKANT_GITLAB_HOST` does not reach these pods unless listed too, and without a host in
+  # the spec they use gitlab.com and send the token there. Do not route these keys through
+  # `FABRIKANT_AGENT_ENV_EXTRA`: role tokens are cleared, but on a GitHub project the general
+  # `FABRIKANT_GITLAB_TOKEN` still reaches `agent` steps through that list: every one on the host, and in the
+  # sandbox those with `github_identity`. Empty: the run Job pods carry only the database URL. The keys must
+  # exist in `existingSecret` (Helm cannot check the Secret's
   # contents; a missing key leaves the run Job pod in CreateContainerConfigError). Trust note: the run
   # Job pods are the runs' own orchestrators — listing `FABRIKANT_SECRET_KEY` lets them decrypt every
   # connection secret in the store (the same key the dispatcher/server carry), which is what the agent

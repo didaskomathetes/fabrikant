@@ -3,7 +3,7 @@
 Owns backend validation, GitHub identity/result-anchor/run-id setup, billing detection,
 the multi-attempt session loop with polling and backoff, transient-error restart decisions,
 timeout/liveness classification and cancel/orphan cleanup. Collaborators that tests patch on
-:mod:`fabrikant.steps.agent` (``create_backend``, ``OneShotCliBackend``, ``github_env``,
+:mod:`fabrikant.steps.agent` (``create_backend``, ``OneShotCliBackend``, ``identity_env``,
 ``_cancel_and_flush_agent``) are resolved through that facade at call time.
 """
 
@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any
 
-from .. import cancellation, metrics, pushpolicy, sandbox
+from .. import cancellation, hosting, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -31,6 +31,7 @@ from ..failures import (
     is_github_auth_failure,
 )
 from ..gitops import cleared_tokens, subprocess_env, token_expiry_problem, token_overrides
+from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..i18n import t as _t
 from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
@@ -99,28 +100,45 @@ def _emit_agent_retry(
 
 
 def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
-    """`github_identity: dev|reviewer` → `gh` in the agent process runs as this identity (ADR 0010).
+    """`github_identity: dev|reviewer` → `gh`/`git` in the agent process runs as this identity (ADR 0010).
 
-    One-shot CLI backends only: `opencode serve` is a foreign process whose env
-    the step cannot set. Without an identity, one-shot agents on the host still get the
-    project settings (token file, `commit_via` for `python -m fabrikant.push`). In the
-    sandbox (ADR 0054), by contrast, NO token: without `github_identity` all token variables are empty —
-    otherwise every container would silently carry the project's builder token (GitHub is reachable
-    via the egress proxy). With an identity a rejected sandbox result fails the step instead of
-    restarting the session (#595). Returns an error message or None."""
+    The role selects the code-host identity on both hosts (ADR 0062 amendment decision 5): GitHub
+    sets the role's token and identity marker, GitLab sets the role's token as
+    ``FABRIKANT_GITLAB_TOKEN`` and clears all other code-host tokens. One-shot CLI backends only:
+    `opencode serve` is a foreign process whose env the step cannot set. Without an identity,
+    one-shot agents on the host still get the project settings (token file, `commit_via` for
+    `python -m fabrikant.push`); on GitHub only the GitLab role tokens are cleared, on GitLab all
+    code-host tokens are cleared (no mixing of hosts, ADR 0062 amendment decision 6). In the
+    sandbox (ADR 0054), by contrast, NO token: without `github_identity` all token variables are
+    empty — otherwise every container would silently carry the project's builder token (GitHub is
+    reachable via the egress proxy). All paths name the resolved host in the env (decision 4). With
+    an identity a rejected sandbox result fails the step instead of restarting the session (#595).
+    Returns an error message or None."""
     role = str(step.get("github_identity") or "").strip()
+    hosting_env = hosting.subprocess_env()
     if not role:
         if isinstance(be, _oneshot()) and sandbox.sandbox_enabled():
-            be.extra_env = cleared_tokens()
+            be.extra_env = {**cleared_tokens(), **hosting_env}
         elif isinstance(be, _oneshot()):
             # Override inherited global tokens (empty = `gh` ignores them), otherwise `gh` runs as the wrong identity.
-            # The push policy travels along: `python -m fabrikant.push` enforces it (ADR proposal 0078).
-            be.extra_env = {**token_overrides(), **subprocess_env(), **pushpolicy.subprocess_env()}
+            # GitLab role tokens never reach a host agent without an identity, on any project. The push policy
+            # travels along: `python -m fabrikant.push` enforces it (ADR proposal 0078). On a GitLab project no
+            # token of either host is inherited (no mixing of hosts, ADR 0062 amendment decision 6).
+            if hosting.resolve_kind() == "gitlab":
+                be.extra_env = {**cleared_tokens(), **subprocess_env(), **hosting_env, **pushpolicy.subprocess_env()}
+            else:
+                be.extra_env = {
+                    **token_overrides(),
+                    **subprocess_env(),
+                    **hosting_env,
+                    **pushpolicy.subprocess_env(),
+                    **dict.fromkeys(GITLAB_ROLE_TOKEN_ENV.values(), ""),
+                }
         return None
     if not isinstance(be, _oneshot()):
         return _t("steps.agent.github_identity_only_for_cli", v1=be.name)
     try:
-        be.extra_env = _a().github_env(role)
+        be.extra_env = _a().identity_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
     # With a GitHub identity the agent pushes and posts itself: a rejected result is not restarted (#595),
@@ -230,7 +248,7 @@ def _refresh_identity_env(be: AgentBackend, role: str) -> str | None:
     if not role or not isinstance(be, _oneshot()):
         return None
     try:
-        fresh = _a().github_env(role)
+        fresh = _a().identity_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
     be.extra_env = {**be.extra_env, **fresh}

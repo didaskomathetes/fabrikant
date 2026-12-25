@@ -22,6 +22,7 @@ from typing import Protocol
 
 from .. import httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
+from ..gitops import process_env
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
 from ..secrets import _redact
@@ -383,7 +384,7 @@ def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.Complet
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout)
+    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=process_env())
 
 
 def run_verify(command: str, cwd: Path, timeout: int) -> str:

@@ -36,11 +36,13 @@ then `fabrikant validate`.
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
-`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
-ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and token instead (the spec needs
-`hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image); it reads the
+`{fabrikant_scripts}/pr-status.py` as the reviewer identity (`github_identity: reviewer`), the account that posted
+the review. On GitHub that requires the reviewer app token (`GITHUB_REVIEWER_TOKEN`) and an authenticated `gh` on
+`PATH` (the server Docker image ships `gh`); on GitLab it uses the reviewer project access token (the spec needs
+`hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image). It reads the
 verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
-non-gating, so look for it in the run log if PRs are never escalated.
+non-gating, so look for it in the run log if PRs are never escalated. Roles and tokens:
+[GitLab](configuration.md#gitlab).
 
 The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0071 s.2): the agent holds no host
 token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict

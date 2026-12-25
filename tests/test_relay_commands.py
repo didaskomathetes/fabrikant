@@ -1204,6 +1204,24 @@ def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch,
     assert not (tmp_path / "host-marker").exists()
 
 
+def test_verify_on_host_clears_gitlab_role_tokens(tmp_path, monkeypatch):
+    """`_execute_verify` on the host runs with `process_env()`, so files the agent changed see no role token."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv("FABRIKANT_GITLAB_BUILDER_TOKEN", "builder-token-1234")
+    monkeypatch.setenv("FABRIKANT_GITLAB_REVIEWER_TOKEN", "reviewer-token-1234")
+    captured: list[dict[str, str]] = []
+
+    def fake_run_group(argv, *, timeout: int, cwd: Path, env=None, **kwargs):
+        captured.append(dict(os.environ if env is None else env))
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    assert commands._execute_verify("echo ok", tmp_path, 5).returncode == 0
+    assert not captured[0].get("FABRIKANT_GITLAB_BUILDER_TOKEN")
+    assert not captured[0].get("FABRIKANT_GITLAB_REVIEWER_TOKEN")
+
+
 def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):
     """The host verify path starts the command through procs.run_group with its timeout."""
     monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)

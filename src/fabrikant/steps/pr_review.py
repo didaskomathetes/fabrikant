@@ -398,7 +398,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
         raise ConfigError(t("steps.pr_review.pr_review_repo_owner_name"))
     _reviewer_step(step, _resolve_backend(step))  # fail closed before any host call: no read-only reviewer
     # Dual identity (ADR 0010): dev provider for diff/head polling, reviewer provider
-    # for posting the review (self-approval is forbidden). GitLab: both use the same token.
+    # for posting the review (self-approval is forbidden). GitLab: `dev` reads, `reviewer` posts.
     dev_provider = get_provider(repo, role="dev")
     reviewer_provider = get_provider(repo, role="reviewer")
     pr_number = _resolve_pr_number(ctx, step, repo, dev_provider)

@@ -135,6 +135,9 @@ from .validation import (
     _fix_round_int as _fix_round_int,
 )
 from .validation import (
+    _gitlab_identity_warnings as _gitlab_identity_warnings,
+)
+from .validation import (
     _host_image_warnings as _host_image_warnings,
 )
 from .validation import (

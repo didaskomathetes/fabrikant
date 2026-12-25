@@ -716,6 +716,28 @@ def test_validate_on_pr_repo_from_spec_github(tmp_path):
     specs._validate_spec(_trigger_spec(str(tmp_path), {"type": "on_pr"}, github="o/r"))  # no raise
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://gitlab.example.org:port/g/p",
+        "https://bot:pa/ss@gitlab.example.org/g/p",
+        "https://[::1/g/p",
+    ],
+)
+def test_validate_github_url_without_readable_host_is_an_error_without_the_value(tmp_path, url):
+    spec = _trigger_spec(str(tmp_path), {"type": "on_pr"}, github=url)
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(spec)
+    rendered = str(exc.value)
+    assert "keinen lesbaren Host" in rendered
+    assert url not in rendered and "pa/ss" not in rendered and "/g/p" not in rendered
+
+
+def test_validate_github_url_ssh_host_is_ok(tmp_path):
+    spec = _trigger_spec(str(tmp_path), {"type": "on_pr"}, github="ssh://git@gitlab.example.org/g/p")
+    specs._validate_spec(spec)  # no raise
+
+
 def test_validate_on_pr_no_repo(tmp_path):
     """on_pr without repo (trigger AND spec level) → config error (no silent no-op)."""
     with pytest.raises(ValueError, match="on_pr ohne repo"):
@@ -1082,3 +1104,9 @@ def test_pr_review_fix_commit_is_a_message(tmp_path):
     specs._validate_spec(_step(s, step))  # no raise
     with pytest.raises(ValueError, match="fix_commit.*is not of type 'string'"):
         specs._validate_spec(_step(s, {**step, "fix_commit": True}))
+
+
+def test_warnings_of_a_spec_with_an_unreadable_github_url_do_not_crash():
+    from fabrikant.specs import validation
+
+    assert validation._gitlab_identity_warnings({"github": "https://gitlab.example.org:port/g/p"}) == []
