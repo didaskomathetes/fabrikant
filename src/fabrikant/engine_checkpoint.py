@@ -32,6 +32,11 @@ from .runstore import STORE, RunStoreError
 if TYPE_CHECKING:
     from .engine import _Run
 
+_MSG_CHECKPOINT_FAILED = "engine.checkpoint_failed"
+_MSG_PAUSE_ARTIFACTS_FAILED = "engine.pause_artifacts_failed"
+_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED = "engine.pause_artifacts_restore_failed"
+_MSG_PAUSE_ARTIFACTS_CLEANUP_FAILED = "engine.pause_artifacts_cleanup_failed"
+
 
 def _eng() -> Any:
     """The engine module, resolved lazily (it imports this module; tests patch ``engine.*``)."""
@@ -107,7 +112,7 @@ def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
             STORE.update_fields(rn.project, rn.run_id, fields)
             rn.record.update(fields)
     except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
-        rn.emit(_t("engine.checkpoint_failed", e=e))
+        rn.emit(_t(_MSG_CHECKPOINT_FAILED, e=e))
         return None
     if result.saved:
         rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
@@ -131,7 +136,7 @@ def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[
     try:
         STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
     except RunStoreError as e:
-        emit(_t("engine.checkpoint_failed", e=e))
+        emit(_t(_MSG_CHECKPOINT_FAILED, e=e))
         return False
     emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
     return True
@@ -182,7 +187,7 @@ def _record_pause_fields(rn: _Run, store: runartifacts.ArtifactStore, fields: di
         STORE.update_fields(rn.project, rn.run_id, fields)
         rn.record.update(fields)
     except Exception as e:  # noqa: BLE001 - best effort: recording must never fail the run
-        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_FAILED, error=e))
         return False
     return True
 
@@ -194,7 +199,7 @@ def _save_pause_artifacts(rn: _Run) -> bool:
     try:
         store = runartifacts.configured_store()
     except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
-        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_FAILED, error=e))
         return False
     fields: dict[str, str] = {}
     try:
@@ -208,11 +213,11 @@ def _save_pause_artifacts(rn: _Run) -> bool:
                 checkpoints=pauseartifacts.checkpoint_strings(getattr(rn, "ctx", None) or {}),
             ),
             emit=rn.emit,
-            messages=(_t("engine.pause_artifacts_saved"), _t("engine.pause_artifacts_failed")),
+            messages=(_t("engine.pause_artifacts_saved"), _t(_MSG_PAUSE_ARTIFACTS_FAILED)),
             fields=fields,
         )
     except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
-        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_FAILED, error=e))
         return False
     recorded = _record_pause_fields(rn, store, fields)
     return saved and recorded
@@ -251,7 +256,7 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
         recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
         store = runartifacts.store_for(recorded) if recorded else runartifacts.configured_store()
     except Exception as e:  # noqa: BLE001 - best effort: restore problems never fail the resume
-        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED, error=e))
         return False
     workspace_digest = str(record.get(pauseartifacts.DIGEST_FIELD) or "")
     agent_digest = str(record.get(pauseartifacts.AGENT_DIGEST_FIELD) or "")
@@ -274,7 +279,7 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
         except pauseartifacts.WorkspaceReconcileError:
             raise  # a pushed tree mismatch stops the resume; never continue on a stale base
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
-            rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+            rn.emit(_t(_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED, error=e))
         if target and not restored:
             pauseartifacts.reconcile_pushed_workspace(
                 rn.project, rn.run_id, rn.base, pushed_branch, pushed_sha, run_head=run_head
@@ -283,7 +288,7 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     try:
         state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store, expected_digest=agent_digest)
     except Exception as e:  # noqa: BLE001 - best effort: agent state restore never fails the resume
-        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED, error=e))
     if state is not None:
         rn.agent_sessions = list(state.session_ids)
         rn.restored_checkpoints = pauseartifacts.checkpoint_vars(state.checkpoints)
@@ -364,7 +369,7 @@ def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: 
         store = runartifacts.store_for(recorded) if recorded else runartifacts.configured_store()
         pauseartifacts.delete_pause_artifacts(project, run_id, store)
     except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
-        emit(_t("engine.pause_artifacts_cleanup_failed", run_id=run_id, e=e))
+        emit(_t(_MSG_PAUSE_ARTIFACTS_CLEANUP_FAILED, run_id=run_id, e=e))
         return
     if current is None or not any(current.get(field) for field in pauseartifacts.ARTIFACT_FIELDS):
         return
@@ -373,7 +378,7 @@ def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: 
         STORE.update_fields(project, run_id, cleared)
         current.update(cleared)
     except RunStoreError as e:
-        emit(_t("engine.pause_artifacts_cleanup_failed", run_id=run_id, e=e))
+        emit(_t(_MSG_PAUSE_ARTIFACTS_CLEANUP_FAILED, run_id=run_id, e=e))
 
 
 def cleanup_rejected_run(
