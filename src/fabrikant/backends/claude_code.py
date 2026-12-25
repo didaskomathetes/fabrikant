@@ -37,7 +37,14 @@ from collections.abc import Callable, Iterator
 
 from ..agentenv import CLAUDE_AUTH_VARS, claude_auth_env, is_claude_routing_var, passthrough
 from ..billing import Billing, from_auth
-from ..connections import AuthMode, InvalidConnection, validate_claude_auth
+from ..connections import (
+    CLAUDE_CODE_DRIVER,
+    AuthMode,
+    InvalidConnection,
+    claude_connection_subject,
+    claude_step_subject,
+    validate_claude_auth,
+)
 from ..failures import classify_agent_output
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -175,7 +182,7 @@ class ClaudeCodeBackend(OneShotCliBackend):
         allowed_tools: str | None = None,
         secret: str | None = None,
         auth_mode: str | AuthMode | None = None,
-        auth_name: str = "claude_code",
+        auth_subject: str | None = None,
     ):
         # opencode uses `provider/model`; `claude --model` wants only the model.
         super().__init__(endpoint, model.removeprefix("anthropic/"), stale_after)
@@ -184,14 +191,20 @@ class ClaudeCodeBackend(OneShotCliBackend):
         self.allowed_tools = None if allowed_tools is None else allowed_tools.strip()
         # The agent connection's own Claude credential (API key or OAuth token); None = the server's auth.
         self._secret = (secret or "").strip() or None
-        self._auth_name = auth_name
+        self._auth_subject = auth_subject or claude_step_subject(CLAUDE_CODE_DRIVER)
         # Explicit authentication mode (ADR 0052 amendment): never derived from the secret's shape.
         self._auth_mode: AuthMode | None = (
-            validate_claude_auth(self._secret, auth_mode, name=auth_name) if self._secret else None
+            validate_claude_auth(self._secret, auth_mode, subject=self._auth_subject) if self._secret else None
         )
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> ClaudeCodeBackend:
+        connection = str(step.get("connection") or "").strip()
+        if connection:
+            auth_subject = claude_connection_subject(connection)
+        else:
+            step_name = str(step.get("name") or step.get("type") or CLAUDE_CODE_DRIVER).strip() or CLAUDE_CODE_DRIVER
+            auth_subject = claude_step_subject(step_name)
         return cls(
             endpoint,
             model,
@@ -200,7 +213,7 @@ class ClaudeCodeBackend(OneShotCliBackend):
             allowed_tools=_opt_csv(step.get("allowed_tools")),
             secret=str(step.get("password") or ""),
             auth_mode=step.get("auth_mode"),
-            auth_name=str(step.get("connection") or step.get("name") or "claude_code"),
+            auth_subject=auth_subject,
         )
 
     # ------------------------------------------------------------------ Hooks
@@ -209,7 +222,7 @@ class ClaudeCodeBackend(OneShotCliBackend):
         server's own auth variables passed through explicitly."""
         if self._secret:
             if self._auth_mode is None:
-                raise InvalidConnection(t("connections.claude_code_auth_mode_required", name=self._auth_name))
+                raise InvalidConnection(t("connections.claude_code_auth_mode_required", subject=self._auth_subject))
             return claude_auth_env(self._auth_mode.value, self._secret)
         return passthrough(CLAUDE_AUTH_VARS)
 

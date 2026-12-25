@@ -305,8 +305,8 @@ records only the connection's name; the fix round looks it up again. The first m
 
 - If the builder's connection was deleted or has another driver by then, the round fails as `environment`. It never
   falls back to another account.
-- An `agent` step that sets its own `endpoint`, `username` or `password` counts as running without a connection. Set the
-  same values on the `pr_review` step.
+- An `agent` step that sets its own `endpoint`, `username` or `password` counts as running without a connection (for
+  `claude_code` only `password` counts; it ignores the other two). Set the same values on the `pr_review` step.
 - Without an `agent` step, `FABRIKANT_AGENT_BACKEND` selects the backend of the fix round before the reviewer's; if the
   two differ, the first case applies.
 

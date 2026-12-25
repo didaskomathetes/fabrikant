@@ -80,29 +80,37 @@ def parse_auth_mode(value: Any) -> AuthMode | None:
         raise InvalidConnection(_t("connections.auth_mode_invalid")) from None
 
 
-def validate_claude_auth(secret: str, auth_mode: Any, *, name: str, step: bool = False) -> AuthMode | None:
+def claude_connection_subject(name: str) -> str:
+    """Localized message subject naming a connection, e.g. ``Connection 'cc'``."""
+    return _t("connections.claude_code_subject_connection", name=name)
+
+
+def claude_step_subject(name: str) -> str:
+    """Localized message subject naming a step, e.g. ``Step 'build'``."""
+    return _t("connections.claude_code_subject_step", name=name)
+
+
+def validate_claude_auth(secret: str, auth_mode: Any, *, subject: str) -> AuthMode | None:
     """Check a claude_code secret against its explicit authentication mode.
 
     A secret requires a mode; ``api_key`` needs the Anthropic API-key prefix and ``subscription``
-    must not carry it. The error names the connection (or the step for a step's own password) and the
-    ``auth_mode`` setting, never the secret."""
+    must not carry it. Every error starts with ``subject`` (the connection or the step owning the
+    password) and names the ``auth_mode`` setting, never the secret or a submitted mode value."""
     try:
         mode = parse_auth_mode(auth_mode)
     except InvalidConnection:
-        if step:
-            raise InvalidConnection(_t("connections.claude_code_step_auth_mode_required")) from None
-        raise
+        raise InvalidConnection(_t("connections.claude_code_auth_mode_invalid", subject=subject)) from None
     if not secret:
         return mode
     if mode is None:
-        if step:
-            raise InvalidConnection(_t("connections.claude_code_step_auth_mode_required"))
-        raise InvalidConnection(_t("connections.claude_code_auth_mode_required", name=name))
+        raise InvalidConnection(_t("connections.claude_code_auth_mode_required", subject=subject))
     if mode is AuthMode.API_KEY and not secret.startswith(CLAUDE_API_KEY_PREFIX):
-        raise InvalidConnection(_t("connections.claude_code_api_key_prefix", name=name, prefix=CLAUDE_API_KEY_PREFIX))
+        raise InvalidConnection(
+            _t("connections.claude_code_api_key_prefix", subject=subject, prefix=CLAUDE_API_KEY_PREFIX)
+        )
     if mode is AuthMode.SUBSCRIPTION and secret.startswith(CLAUDE_API_KEY_PREFIX):
         raise InvalidConnection(
-            _t("connections.claude_code_subscription_prefix", name=name, prefix=CLAUDE_API_KEY_PREFIX)
+            _t("connections.claude_code_subscription_prefix", subject=subject, prefix=CLAUDE_API_KEY_PREFIX)
         )
     return mode
 
@@ -294,7 +302,9 @@ class Connection:
         if self.auth_mode is not None and not isinstance(self.auth_mode, AuthMode):
             raise InvalidConnection(_t("connections.auth_mode_invalid"))
         if self.kind is ConnectionKind.AGENT and self.driver == CLAUDE_CODE_DRIVER:
-            validate_claude_auth(self.secret if secret is None else secret, self.auth_mode, name=self.name)
+            validate_claude_auth(
+                self.secret if secret is None else secret, self.auth_mode, subject=claude_connection_subject(self.name)
+            )
         elif self.auth_mode is not None:
             raise InvalidConnection(_t("connections.auth_mode_only_claude_code", name=self.name))
 
@@ -683,8 +693,9 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
 def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
     """:func:`apply_to_step` plus the name of the connection the step runs on.
 
-    The name is ``""`` without a connection, and when the step sets its own endpoint, username or password: the
-    connection alone then does not describe where and as whom the step runs."""
+    The name is ``""`` without a connection, and when the step sets its own endpoint, username or password (for
+    claude_code, which ignores the other two, only the password): the connection alone then does not describe
+    where and as whom the step runs."""
     if step.get("type") not in AGENT_STEP_TYPES:
         return step, ""
     name = str(step.get("connection") or "").strip()
@@ -715,7 +726,8 @@ def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
         out["password"] = step_password
         # A step's auth_mode applies only to the step's own password, never to a connection secret.
         if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
-            validate_claude_auth(step_password, out.get("auth_mode"), name=conn.name, step=True)
+            step_name = str(step.get("name") or step.get("type") or "step").strip() or "step"
+            validate_claude_auth(step_password, out.get("auth_mode"), subject=claude_step_subject(step_name))
     else:
         out.pop("password", None)
         if conn.secret:
@@ -723,7 +735,7 @@ def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
             # The connection's mode decides for its secret; never let a step auth_mode replace or supply it.
             out["auth_mode"] = conn.auth_mode.value if conn.auth_mode is not None else ""
             if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
-                validate_claude_auth(conn.secret, conn.auth_mode, name=conn.name)
+                validate_claude_auth(conn.secret, conn.auth_mode, subject=claude_connection_subject(conn.name))
         elif conn.auth_mode is not None and not out.get("auth_mode"):
             out["auth_mode"] = conn.auth_mode.value
     own_fields = ("password",) if out.get("backend") == CLAUDE_CODE_DRIVER else ("endpoint", "username", "password")

@@ -755,10 +755,46 @@ def test_resolve_step_claude_code_step_password_wins_over_the_connection():
 def test_resolve_step_claude_code_step_password_without_auth_mode_names_the_step():
     connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
     with pytest.raises(InvalidConnection) as exc:
-        connections.resolve_step({"type": "agent", "connection": "cc", "password": "sk-ant-oat01-own"})
+        connections.resolve_step({"type": "agent", "name": "build", "connection": "cc", "password": "sk-ant-oat01-own"})
     message = str(exc.value)
-    assert "step" in message.lower() and "auth_mode" in message
-    assert "connection" not in message.lower() and "cc" not in message and "sk-ant-oat01-own" not in message
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "connection" not in message.lower() and "verbindung" not in message.lower()
+    assert "cc" not in message and "sk-ant-oat01-own" not in message
+
+
+@pytest.mark.parametrize(
+    ("mode", "secret"),
+    [("api_key", "sk-ant-oat01-own"), ("subscription", "sk-ant-api03-own")],
+)
+def test_resolve_step_claude_code_step_password_prefix_error_names_the_step(mode, secret):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step(
+            {"type": "agent", "name": "build", "connection": "cc", "password": secret, "auth_mode": mode}
+        )
+    message = str(exc.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'cc'" not in message and "Verbindung 'cc'" not in message
+    assert secret not in message
+
+
+def test_resolve_step_claude_code_step_password_invalid_auth_mode_names_the_step_without_echo():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    wrong_mode = "sk-ant-api03-pasted-into-auth_mode"
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step(
+            {
+                "type": "agent",
+                "name": "build",
+                "connection": "cc",
+                "password": "sk-ant-oat01-own",
+                "auth_mode": wrong_mode,
+            }
+        )
+    message = str(exc.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'cc'" not in message and "Verbindung 'cc'" not in message
+    assert wrong_mode not in message and "sk-ant-oat01-own" not in message
 
 
 def test_resolve_step_auth_mode_is_not_an_own_target_and_connection_mode_wins():

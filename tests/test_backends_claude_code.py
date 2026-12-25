@@ -627,6 +627,35 @@ def test_connection_secret_without_mode_is_refused_before_starting(bedrock_serve
     assert "sk-ant-api" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
 
 
+@pytest.mark.parametrize(
+    ("mode", "secret"),
+    [("api_key", _OAUTH_TOKEN), ("subscription", _API_KEY)],
+)
+def test_step_password_prefix_error_without_a_connection_names_the_step(mode, secret, bedrock_server_env):
+    from fabrikant.connections import InvalidConnection
+
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create({"name": "build", "password": secret, "auth_mode": mode}, "", "sonnet", 900)
+    message = str(err.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'build'" not in message and "Verbindung 'build'" not in message
+    assert secret not in message
+
+
+def test_step_password_invalid_auth_mode_without_a_connection_names_the_step(bedrock_server_env):
+    from fabrikant.connections import InvalidConnection
+
+    wrong_mode = "sk-ant-api03-pasted-into-auth_mode"
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create(
+            {"name": "build", "password": _OAUTH_TOKEN, "auth_mode": wrong_mode}, "", "sonnet", 900
+        )
+    message = str(err.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'build'" not in message and "Verbindung 'build'" not in message
+    assert wrong_mode not in message and _OAUTH_TOKEN not in message
+
+
 def test_env_rejects_a_secret_without_auth_mode_instead_of_asserting(bedrock_server_env):
     from fabrikant.connections import InvalidConnection
 
