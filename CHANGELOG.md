@@ -103,7 +103,29 @@ All notable changes to fabrikant are documented here. The format follows
   push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
   top of the builder's commit (#457).
 
+## [0.4.2] - 2026-12-25
+
+0.4.1 changed the behaviour of existing setups in four places. This release makes each change optional: the 0.4.0
+behaviour is the default again, a warning says what 0.5.0 changes, and a setting chooses either behaviour now.
+
+### Changed
+
+- `hotfix` template: a person is asked before the merge only for a critical change again, and the loop is tier 2.
+  `gate_always: true` (with `tier: 1` on the loop) asks before every merge
+  ([docs/templates.md](docs/templates.md#hotfix)).
+- Kubernetes sandbox: an unreachable Kubernetes API at startup is logged as a warning and the server starts, without
+  the long wait of 0.4.0. `FABRIKANT_K8S_API_REQUIRED=true` makes the server exit instead.
+- `wait-ci` waits the whole timeout for a required check that has not started and warns after five minutes.
+  `--missing-grace SECONDS` fails after that time instead. A pull request that conflicts with its base fails at once
+  only while required checks are outstanding.
+- Relay's verify command on the host (without the sandbox) gets the host environment including hosting tokens again.
+  `relay.verify_host_tokens: false` removes them and is recommended ([docs/relay.md](docs/relay.md)).
+
 ## [0.4.1] - 2026-12-25
+
+Four entries below change the behaviour of existing setups: the server exit without the Kubernetes API (#565), the
+`hotfix` gate, the five-minute grace of `wait-ci` (#910) and the verify command without tokens (#1106). 0.4.2 makes
+them optional.
 
 ### Changed
 
@@ -1265,7 +1287,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.2
 [0.4.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.1
 [0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
