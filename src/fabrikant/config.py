@@ -667,7 +667,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_COOKIE_NAME",
         _S,
-        "Name of the session cookie (cookie-token characters only; a `__Host-` name needs `FABRIKANT_COOKIE_SECURE=1`)",
+        "Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`)",
         "`fabrikant_session`",
     ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),

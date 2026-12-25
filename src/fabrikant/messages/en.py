@@ -277,7 +277,7 @@ MESSAGES: dict[str, str] = {
     "auth.fabrikant_auth_unknown_allowed": "FABRIKANT_AUTH={value!r} unknown (allowed: {v2})",
     "auth.bind_to_refused_non_loopback": "Bind to {host} refused: non-loopback requires FABRIKANT_AUTH=local|oidc (create a user: `fabrikant user add <name>`).",
     "auth.cookie_name_invalid": "FABRIKANT_COOKIE_NAME={name!r} is not a valid cookie name (only letters, digits and !#$%&'*+-.^_`|~ are allowed)",
-    "auth.cookie_name_host_prefix_needs_secure": "FABRIKANT_COOKIE_NAME={name!r} uses the `__Host-` prefix; it requires FABRIKANT_COOKIE_SECURE=1",
+    "auth.cookie_name_host_prefix_needs_secure": "FABRIKANT_COOKIE_NAME={name!r} uses the `{prefix}` prefix; it requires FABRIKANT_COOKIE_SECURE=1",
     "auth.role_unknown_allowed": "Role '{role}' unknown (allowed: {v2})",
     "auth.password_too_short_at_least": "Password too short (at least {v1} characters)",  # NOSONAR # i18n message text, not a credential
     "auth.invalid_username_empty_spaces_and": "Invalid username (empty; spaces, ':' and '/' are forbidden)",

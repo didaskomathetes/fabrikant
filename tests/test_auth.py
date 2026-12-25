@@ -217,6 +217,31 @@ def test_session_cookie_name_rejects_invalid(monkeypatch, name):
         auth.session_cookie_name()
 
 
+@pytest.mark.parametrize(
+    ("name", "prefix"),
+    [
+        ("__host-fab", "__Host-"),
+        ("__HOST-fab", "__Host-"),
+        ("__Secure-fab", "__Secure-"),
+        ("__secure-fab", "__Secure-"),
+    ],
+)
+def test_session_cookie_name_rejects_browser_prefix_without_secure(monkeypatch, name, prefix):
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", name)
+    monkeypatch.delenv("FABRIKANT_COOKIE_SECURE", raising=False)
+    with pytest.raises(auth.AuthError, match="FABRIKANT_COOKIE_NAME") as exc:
+        auth.session_cookie_name()
+    assert prefix in str(exc.value) and "FABRIKANT_COOKIE_SECURE=1" in str(exc.value)
+
+
+def test_session_cookie_name_handles_browser_prefix_case_insensitively_with_secure(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__hOsT-fab")
+    assert auth.session_cookie_name() == "__hOsT-fab"
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__Secure-fab")
+    assert auth.session_cookie_name() == "__Host-__Secure-fab"
+
+
 def test_session_cookie_two_installations_isolated(monkeypatch):
     monkeypatch.delenv("FABRIKANT_COOKIE_SECURE", raising=False)
     monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_one")

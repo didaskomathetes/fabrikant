@@ -32,6 +32,8 @@ MODES = (MODE_NONE, MODE_LOCAL, MODE_OIDC)
 
 COOKIE_NAME = "fabrikant_session"
 HOST_COOKIE_PREFIX = "__Host-"
+SECURE_COOKIE_PREFIX = "__Secure-"
+_BROWSER_PREFIXES = (HOST_COOKIE_PREFIX, SECURE_COOKIE_PREFIX)
 COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
 CSRF_HEADER = "X-CSRF-Token"
 DEFAULT_SESSION_TTL_S = 8 * 3600
@@ -88,17 +90,20 @@ def _cookie_secure() -> bool:
 def session_cookie_name() -> str:
     """Effective session cookie name (``FABRIKANT_COOKIE_NAME``, default ``fabrikant_session``).
 
-    Rejects names outside cookie-token characters and a ``__Host-`` prefix without
+    Rejects names outside cookie-token characters and browser-enforced prefixes
+    (``__Host-``, ``__Secure-``; matched case-insensitively) without
     ``FABRIKANT_COOKIE_SECURE=1`` (``AuthError``). With secure cookies, adds the ``__Host-``
     prefix unless the configured name already carries it."""
     name = os.environ.get("FABRIKANT_COOKIE_NAME", "") or COOKIE_NAME
     if not COOKIE_NAME_RE.fullmatch(name):
         raise AuthError(t("auth.cookie_name_invalid", name=name))
-    if name.startswith(HOST_COOKIE_PREFIX):
-        if not _cookie_secure():
-            raise AuthError(t("auth.cookie_name_host_prefix_needs_secure", name=name))
-        return name
-    return f"{HOST_COOKIE_PREFIX}{name}" if _cookie_secure() else name
+    secure = _cookie_secure()
+    prefix = next((p for p in _BROWSER_PREFIXES if name.lower().startswith(p.lower())), None)
+    if prefix is not None and not secure:
+        raise AuthError(t("auth.cookie_name_host_prefix_needs_secure", name=name, prefix=prefix))
+    if secure and prefix != HOST_COOKIE_PREFIX:
+        return f"{HOST_COOKIE_PREFIX}{name}"
+    return name
 
 
 def session_ttl() -> int:
