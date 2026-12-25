@@ -28,6 +28,22 @@ One observation per stored step with a recorded, finite, non-negative `duration_
 Answers *which step dominates the cycle time* (e.g. a test step that runs long, a lint step
 that re-runs). Steps without a recorded duration (skipped/waiting) are excluded.
 
+## Live shell-step progress
+
+Opt-in with `FABRIKANT_STEP_PROGRESS_INTERVAL` (default `0`, disabled). While a shell step runs,
+samples every interval update two live gauges (`step.progress` events through the observability
+pipeline, ADR 0088/0091); both series are removed when the step ends:
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_last_output_age_seconds` | gauge | `project`, `run_id`, `step` | seconds since the last stdout/stderr output of a running shell step |
+| `fabrikant_step_cpu_rate` | gauge | `project`, `run_id`, `step` | CPU seconds per wall second of a running shell step; absent when the CPU source is unknown |
+
+**Kubernetes run Jobs (`FABRIKANT_LAUNCHER=k8s-job`):** the interval is forwarded to the run Job pod,
+so the orchestrator samples its shell steps, but the gauges live in the memory of that run Job process.
+`/api/metrics` renders the server process's registry, and `RunLogSink` only persists `log` events, so
+in this execution mode the live per-step gauges are not exposed by the server.
+
 ## Fix rounds
 
 Derived from stored extra step records by their stable `kind` (ADR 0097, ADR 0039): one round per

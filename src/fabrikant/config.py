@@ -9,6 +9,7 @@ via `monkeypatch.setattr(fabrikant.config, "RUNS_DIR", …)`.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -21,6 +22,8 @@ from enum import StrEnum
 from pathlib import Path
 
 from .i18n import t
+
+_logger = logging.getLogger(__name__)
 
 # The canonical GitHub host (provider selection, git authentication).
 GITHUB_HOST = "github.com"
@@ -303,6 +306,29 @@ LOG_LEVEL_ENV = "FABRIKANT_LOG_LEVEL"
 LOG_FORMAT_ENV = "FABRIKANT_LOG_FORMAT"
 # Orchestrator kill-switch (fabrikant.observability_live, ADR 0091 decision 5): `off`, `pause` or `stop`.
 KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
+# Shell-step progress sampling (fabrikant.step_progress, #673): seconds between samples; 0 = disabled (default).
+STEP_PROGRESS_INTERVAL_ENV = "FABRIKANT_STEP_PROGRESS_INTERVAL"
+DEFAULT_STEP_PROGRESS_INTERVAL_S = 0.0
+
+
+def configured_step_progress_interval(environ: Mapping[str, str] | None = None) -> float:
+    """Sampling interval in seconds of shell-step progress (``FABRIKANT_STEP_PROGRESS_INTERVAL``).
+
+    Unset/empty or ``0`` disables sampling (the default, unchanged behaviour). An invalid value logs a
+    warning naming the setting and keeps sampling off instead of failing a run."""
+    raw = (os.environ if environ is None else environ).get(STEP_PROGRESS_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_STEP_PROGRESS_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s", t("config.step_progress_interval_invalid", env=STEP_PROGRESS_INTERVAL_ENV, value=raw))
+        return DEFAULT_STEP_PROGRESS_INTERVAL_S
+    return value
+
+
 STEP_TYPES = (
     "shell",
     "git",
@@ -632,6 +658,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back "
         "until it re-arms) or `stop` (held back until restart)",
         "`off`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_PROGRESS_INTERVAL",
+        _G,
+        "Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); "
+        "`0` disables sampling",
+        "`0`",
     ),
     EnvVar(
         "FABRIKANT_TRIGGERS",

@@ -20,6 +20,7 @@ def run(
     timeout: float,
     stdin: int | None = None,
     cancel: Callable[[], bool] | None = None,
+    progress=None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``request`` on ``runtime`` and return the command's exit code and output.
 
@@ -36,6 +37,10 @@ def run(
 
     execution = runtime.start(request)
     try:
+        options = {}
+        if progress is not None:
+            _bind_cpu_source(progress, runtime, request)
+            options["activity"] = progress
         proc = run_group(
             execution.argv,
             timeout=timeout,
@@ -43,6 +48,7 @@ def run(
             cwd=execution.cwd,
             stdin=stdin,
             cancel=cancel,
+            **options,
         )
     except BaseException:
         execution.discard()
@@ -53,6 +59,22 @@ def run(
             raise SandboxUnavailable(_with_detail(t("sandbox.runtime_unavailable", code=proc.returncode), detail))
         raise SandboxError(_with_detail(t("sandbox.shell_result_missing", code=proc.returncode), detail))
     return proc
+
+
+def _bind_cpu_source(progress, runtime: SandboxRuntime, request: ExecutionRequest) -> None:
+    """Select the runner's CPU source: cgroup for isolated runtimes that offer one, host tree otherwise."""
+    from ..step_progress import ProcessTreeCpuSource
+
+    factory = getattr(runtime, "cpu_source", None)
+    if callable(factory):
+        try:
+            progress.set_cpu_source(factory(request.session_id))
+            return
+        except Exception:  # noqa: BLE001 - a runner without a usable source reports unknown CPU
+            progress.set_cpu_source(None)
+            return
+    if not getattr(runtime, "isolated", False):
+        progress.set_cpu_source(ProcessTreeCpuSource())
 
 
 def _client_detail(proc: subprocess.CompletedProcess[str], max_bytes: int = 8192) -> str:

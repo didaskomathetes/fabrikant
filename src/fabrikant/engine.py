@@ -972,7 +972,7 @@ def _existing_run_result(project_name: str, run_id: str) -> dict | None:
 
 def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, record: dict):
     """Build the one observability pipeline / session log and its ``emit`` function (ADR 0091)."""
-    from .observability import Correlation, EventPipeline, RunLogSink, log_event
+    from .observability import Correlation, Event, EventPipeline, RunLogSink, log_event
     from .observability_live import live_sinks
 
     events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
@@ -983,6 +983,11 @@ def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, recor
     def emit(msg: str, level: Level = Level.INFO):
         events.emit(log_event(msg, correlation, level))
 
+    def emit_event(kind: str, attributes: dict | None = None, step: str = "", level: Level = Level.INFO):
+        event_correlation = Correlation(project=project_name, run_id=run_id, step=step)
+        events.emit(Event(kind=kind, level=level, correlation=event_correlation, attributes=dict(attributes or {})))
+
+    emit.event = emit_event  # type: ignore[attr-defined]
     return log, emit
 
 
