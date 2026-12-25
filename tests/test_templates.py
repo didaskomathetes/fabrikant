@@ -7,7 +7,7 @@ import pytest
 import yaml
 from helpers import escalation_warnings
 
-from fabrikant import config, pushtarget, templates
+from fabrikant import config, pushtarget, specs, templates
 from fabrikant.retry import RetryPolicy
 from fabrikant.retry_chains import policy_for
 from fabrikant.runmodel import FailureKind
@@ -87,6 +87,26 @@ def test_hotfix_gate_asks_for_every_merge_unless_switched_off(extra, loop_keys, 
     assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is always
     assert loop["tier"] == tier
     assert [s["name"] for s in loop["steps"]].index("gate") < [s["name"] for s in loop["steps"]].index("merge")
+
+
+@pytest.mark.parametrize(
+    ("extra", "spec_vars", "loop_keys", "warned"),
+    [
+        ({"gate_always": False}, {}, {}, True),
+        ({}, {"gate_always": False}, {}, True),
+        ({"gate_always": False}, {}, {"tier": 2}, False),
+        ({"gate_always": False}, {}, {"tier": 1}, False),
+        ({}, {}, {}, False),
+    ],
+)
+def test_hotfix_without_any_approval_warns(tmp_path, monkeypatch, extra, spec_vars, loop_keys, warned):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    path = tmp_path / "t.fabrikant.yaml"
+    (tmp_path / "p.md").write_text("fix it")
+    loop = {"use": "hotfix", "with": {**SAMPLE_PARAMS["hotfix"], **extra}, **loop_keys}
+    path.write_text(yaml.safe_dump({"name": "t", "root": str(tmp_path), "vars": spec_vars, "loops": {"fast": loop}}))
+    warnings = specs.identity_warnings(specs.load_spec(path), check_push=False)
+    assert any("loop fast" in w and "tier: 2" in w for w in warnings) is warned
 
 
 def test_list_templates_reports_required_params():

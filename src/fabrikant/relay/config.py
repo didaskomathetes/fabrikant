@@ -124,7 +124,7 @@ class RelayConfig:
     max_session_minutes: int = DEFAULT_MAX_SESSION_MINUTES
     verify_timeout: int = DEFAULT_VERIFY_TIMEOUT
     audit_timeout: int = DEFAULT_AUDIT_TIMEOUT
-    # True: verify on the host (no sandbox) gets the whole host environment including hosting tokens.
+    # True: verify on the host (no sandbox) gets the general hosting tokens and token-file variables.
     verify_host_tokens: bool = False
     # Required (from_spec validates); `""` only as dataclass default for partial construction in tests.
     bot_login: str = ""

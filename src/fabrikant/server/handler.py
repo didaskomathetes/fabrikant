@@ -759,8 +759,8 @@ def _migrate_spec_proposals() -> None:
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; an unreachable Kubernetes API at
-    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes if it is required; a checkpoint store run jobs
-    cannot reach raises ``runartifacts.ArtifactStoreError``."""
+    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes if it is required; a
+    checkpoint store run jobs cannot reach raises ``runartifacts.ArtifactStoreError``."""
     configure_logging()  # the server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
     secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup

@@ -393,14 +393,14 @@ def _execute_verify(
 
     With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
     hosting token; otherwise on the host, like the agent itself. ``host_tokens`` (``relay.verify_host_tokens``)
-    passes the whole host environment on; without it the command gets `PATH`, `HOME` and the hosting
+    passes the host environment on, except the GitLab role tokens; without it the command gets `PATH`, `HOME` and the hosting
     selection but no GitHub/GitLab token and no token-file variable (also not the project's `github_env_file`).
     The host path runs in its own process group (`procs.run_group`), so a timeout kills the whole
     command tree."""
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    host_env = None if host_tokens else _verify_host_env()
+    host_env = process_env() if host_tokens else _verify_host_env()
     return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=host_env)
 
 

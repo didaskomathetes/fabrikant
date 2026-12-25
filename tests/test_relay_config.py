@@ -34,6 +34,11 @@ def test_defaults_come_from_spec_level():
     assert cfg.session_timeout == cfg.max_session_minutes * 60 + relay_config.AGENT_TIMEOUT_GRACE_S
 
 
+@pytest.mark.parametrize(("block", "expected"), [({}, False), ({"verify_host_tokens": True}, True)])
+def test_verify_host_tokens_is_parsed(block, expected):
+    assert RelayConfig.from_spec(spec(**block)).verify_host_tokens is expected
+
+
 def test_full_block_is_parsed():
     cfg = RelayConfig.from_spec(
         spec(

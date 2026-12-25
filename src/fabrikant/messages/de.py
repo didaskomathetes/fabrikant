@@ -788,6 +788,7 @@ MESSAGES: dict[str, str] = {
     "specs.step_image_not_configured": "{where}: image '{name}': das Deployment konfiguriert diesen Namen nicht — setze {env_var} auf seine Referenz",
     "specs.step_image_unconfigured_warning": "{where}: image '{name}': in dieser Umgebung nicht konfiguriert ({env_var} fehlt) — mit eingeschalteter Sandbox ist das ein Spec-Fehler",
     "specs.step_image_on_host": "{where}: image gilt nur für isolierte Ausführungen, dieser shell-Step läuft aber auf dem Host — sandboxed: true ergänzen oder image entfernen",
+    "specs.hotfix_without_approval": "Loop {loop}: gate_always ist false und der Loop setzt kein tier, daher wird ein unkritischer Hotfix ohne jede Freigabe gemergt. tier: 2 am Loop setzen für die Freigabe wie in 0.4.x, oder tier: 1, um es so zu lassen und diese Warnung zu beenden",
     "specs.step_image_on_host_warning": "{where}: image wird ignoriert: dieser shell-Step läuft auf dem Host (kein sandboxed: true) — mit eingeschalteter Sandbox ist das ein Spec-Fehler",
     "specs.step_image_legacy_agent_warning": "{where}: image wird ignoriert, falls dieser agent-Step sein Legacy-cmd auf dem Host ausführt — ein Backend angeben (oder {env_var} setzen), damit er in der Sandbox läuft",
     "specs.step_image_agent_sandbox_off_warning": "{where}: image wird ignoriert: die Sandbox ist aus (FABRIKANT_SANDBOX), dieser agent-Step führt sein Backend also auf dem Host aus",

@@ -366,7 +366,9 @@ Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate`
 always asks (`gate_always`, default `true`), so a person approves every merge before it happens: a critical change
 names its reasons in the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no
 second approval after the merge. For the behaviour of 0.4.x, where only a critical change waits before the merge,
-set `gate_always: false` under `with:` and `tier: 2` on the loop.
+set `gate_always: false` under `with:` and `tier: 2` on the loop. A loop that set only `gate_always: false` for
+0.4.2 must add `tier: 2`: otherwise nobody approves a non-critical hotfix, and `fabrikant validate` and the server
+log warn about it. An explicit `tier: 1` keeps it that way without the warning.
 
 ### dogfood — the on-ramp for new projects
 

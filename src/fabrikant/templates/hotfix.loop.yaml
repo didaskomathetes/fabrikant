@@ -38,7 +38,8 @@ default_retry:
   max_wait: 24h
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
-  # Tier 1: the human_gate asks before the merge (`gate_always`); a tier-2 gate would add a redundant pause after it.
+  # Tier 1: with `gate_always: true` a person approves before every merge, so a tier-2 gate would only ask again after it.
+  # With `gate_always: false` set `tier: 2` on the loop, otherwise nobody approves a non-critical change.
   tier: 1
   triggers:
     - type: on_issue

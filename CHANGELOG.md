@@ -21,6 +21,8 @@ All notable changes to fabrikant are documented here. The format follows
 - Four defaults that 0.4.2 announced with a warning now change; the setting in brackets keeps the old behaviour:
   - `hotfix` template: a person approves every merge, not only a critical change, and the loop is tier 1
     (`gate_always: false` with `tier: 2` on the loop; [docs/templates.md](docs/templates.md#hotfix)).
+    **Loops that already set `gate_always: false` for 0.4.2 must add `tier: 2`**: without it nobody approves a
+    non-critical hotfix. `fabrikant validate` and the server log warn about such a loop.
   - Kubernetes sandbox: the server exits when the Kubernetes API is unreachable at startup
     (`FABRIKANT_K8S_API_REQUIRED=false`).
   - `wait-ci` fails when a required check has not started five minutes after the others (`--missing-grace 0`).

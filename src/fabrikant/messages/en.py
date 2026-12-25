@@ -788,6 +788,7 @@ MESSAGES: dict[str, str] = {
     "specs.step_image_not_configured": "{where}: image '{name}': the deployment does not configure this image name — set {env_var} to its reference",
     "specs.step_image_unconfigured_warning": "{where}: image '{name}': not configured in this environment ({env_var} is not set) — a spec error once the sandbox is on",
     "specs.step_image_on_host": "{where}: image applies only to isolated executions, but this shell step runs on the host — add sandboxed: true or remove image",
+    "specs.hotfix_without_approval": "loop {loop}: gate_always is false and the loop sets no tier, so a non-critical hotfix is merged without any approval. Set tier: 2 on the loop for the approval of 0.4.x, or tier: 1 to keep it this way and end this warning",
     "specs.step_image_on_host_warning": "{where}: image is ignored: this shell step runs on the host (no sandboxed: true) — a spec error once the sandbox is on",
     "specs.step_image_legacy_agent_warning": "{where}: image is ignored if this agent step runs its legacy cmd on the host — name a backend (or set {env_var}) so it runs in the sandbox",
     "specs.step_image_agent_sandbox_off_warning": "{where}: image is ignored: the sandbox is off (FABRIKANT_SANDBOX), so this agent step runs its backend on the host",
