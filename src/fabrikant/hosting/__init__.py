@@ -48,7 +48,15 @@ from .base import (
 from .github import GitHubProvider
 from .gitlab import GitLabProvider, gitlab_token
 from .registry import ENTRY_POINT_GROUP, get_factory, load_entry_points, register_provider, registered_providers
-from .select import ci_runner_host, current_spec, get_provider, signed_push_host, spec_context, subprocess_env
+from .select import (
+    ci_runner_host,
+    current_spec,
+    get_provider,
+    resolve_kind,
+    signed_push_host,
+    spec_context,
+    subprocess_env,
+)
 
 # Discover third-party providers (``fabrikant.hosting_provider`` entry point). Built-ins
 # already self-registered at import above; this adds any installed plugins.
@@ -94,6 +102,7 @@ __all__ = [
     "register_provider",
     "registered_providers",
     "repo_host",
+    "resolve_kind",
     "spec_context",
     "subprocess_env",
 ]

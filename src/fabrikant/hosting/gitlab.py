@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .. import httpsafe, netretry
+from .. import httpsafe, netretry, secrets
 from ..failures import is_auth_rejection
 from ..gitenv import basic_auth_headers
 from .base import (
@@ -136,11 +136,13 @@ def gitlab_token(role: str = "dev") -> str:
     for key in (env_key, TOKEN_ENV):
         tok = os.environ.get(key, "").strip()
         if tok:
+            secrets.register_secret(tok)
             return tok
     path = Path(os.environ.get(TOKEN_FILE_ENV, DEFAULT_TOKEN_FILE)).expanduser()
     if path.is_file():
         tok = path.read_text().strip()
         if tok:
+            secrets.register_secret(tok)
             return tok
     raise HostingError(f"no GitLab token for role {role!r} (set {env_key} or {TOKEN_ENV}, or write {path})")
 

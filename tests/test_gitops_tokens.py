@@ -71,6 +71,21 @@ def test_identity_env_gitlab_uses_role_token(monkeypatch):
     assert env["GITHUB_TOKEN"] == "" and env["GH_TOKEN"] == ""
 
 
+def test_identity_env_gitlab_host_follows_from_github_url(monkeypatch):
+    from fabrikant.hosting.select import spec_context
+
+    monkeypatch.setenv("FABRIKANT_GITLAB_REVIEWER_TOKEN", "rev-token-123456")
+    monkeypatch.setenv("FABRIKANT_HOSTING", "github")  # server env must not override the project's host
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-dev")
+    spec = {"github": "https://gitlab.example.org/group/proj", "repo": {"branch": "main", "subpath": "src"}}
+    with spec_context(spec):
+        env = gitops.identity_env("reviewer")
+    assert env["FABRIKANT_GITLAB_TOKEN"] == "rev-token-123456"
+    assert env["FABRIKANT_HOSTING"] == "gitlab"
+    assert env["FABRIKANT_GITLAB_HOST"] == "gitlab.example.org"
+    assert env["GITHUB_TOKEN"] == "" and env["GH_TOKEN"] == ""
+
+
 def test_identity_env_gitlab_missing_token_raises(monkeypatch):
     from fabrikant.hosting.select import spec_context
 

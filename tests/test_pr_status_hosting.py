@@ -9,7 +9,7 @@ import pytest
 from helpers import load_script
 
 from fabrikant import config
-from fabrikant.hosting import Comment, Commit, PullRequest
+from fabrikant.hosting import Comment, Commit, PullRequest, resolve_kind, subprocess_env
 
 SCRIPT = config.SCRIPTS_DIR / "pr-status.py"
 REPO = "group/proj"
@@ -164,6 +164,28 @@ def test_hosting_kind(mod, monkeypatch, repo, hosting, kind):
     monkeypatch.setenv(mod.HOSTING_ENV, hosting)
 
     assert mod.hosting_kind(repo) == kind
+
+
+@pytest.mark.parametrize(
+    ("repo", "spec"),
+    [
+        ("o/r", {"hosting": "github"}),
+        ("o/r", {"hosting": "gitlab"}),
+        ("https://github.com/o/r", {}),
+        ("https://gitlab.example.org/g/p", {}),
+        ("https://gitlab.example.org:8443/g/p", {}),
+        ("o/r", {}),
+        ("o/r", {"github": "https://gitlab.example.org:8443/g/p"}),
+        ("https://gitlab.example.org/g/p", {"hosting": "github"}),
+    ],
+)
+def test_hosting_kind_agrees_with_resolve_kind(mod, monkeypatch, repo, spec):
+    for key in (mod.HOSTING_ENV, mod.GITLAB_HOST_ENV, mod.GITLAB_BASE_URL_ENV):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in subprocess_env(spec).items():
+        monkeypatch.setenv(key, value)
+
+    assert mod.hosting_kind(repo) == resolve_kind(repo, spec)
 
 
 def test_github_needs_no_provider(mod, monkeypatch):

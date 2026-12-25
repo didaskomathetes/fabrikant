@@ -372,25 +372,16 @@ def github_env(role: str) -> dict[str, str]:
 def identity_env(role: str) -> dict[str, str]:
     """Process env under which a `github_identity:` step runs as identity ``role``.
 
-    GitHub: :func:`github_env` (`gh` as the role). GitLab (active spec's ``hosting:``
-    or ``repo`` host, or ``FABRIKANT_HOSTING``): ``FABRIKANT_GITLAB_TOKEN`` set to the
-    role's project access token, GitHub token variables cleared, and the provider
+    GitHub: :func:`github_env` (`gh` as the role). GitLab (selected by
+    :func:`fabrikant.hosting.select.resolve_kind`): ``FABRIKANT_GITLAB_TOKEN`` set to
+    the role's project access token, GitHub token variables cleared, and the provider
     selection handed down so helpers pick the same host. RuntimeError if the role's
     token is missing (the single-token fallback counts)."""
     from .hosting import select as hosting_select
     from .hosting.gitlab import gitlab_token
 
     spec = hosting_select.current_spec()
-    kind = (
-        str(spec.get(hosting_select.HOSTING_KEY) or os.environ.get(hosting_select.HOSTING_ENV, "") or "")
-        .strip()
-        .lower()
-    )
-    if not kind and spec.get("repo"):
-        from .hosting.base import GITHUB_HOST, repo_host
-
-        host = repo_host(str(spec["repo"]))
-        kind = "github" if host == GITHUB_HOST else ("gitlab" if host else "")
+    kind = hosting_select.resolve_kind(None)
     if kind != "gitlab":
         return _g().github_env(role)
     try:
