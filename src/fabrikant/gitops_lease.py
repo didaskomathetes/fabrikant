@@ -21,6 +21,7 @@ from types import ModuleType
 from typing import TypeGuard
 
 from . import config
+from .atomicfile import write_atomic
 from .filelock import locked
 from .i18n import t
 
@@ -108,9 +109,7 @@ def write_lease(wt: Path, token: str | None = None) -> str:
     path = _g().lease_path(wt)
     path.parent.mkdir(parents=True, exist_ok=True)
     lease = LeaseInfo(os.getpid(), time.time(), token or uuid.uuid4().hex)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(lease.to_json(), encoding="utf-8")
-    tmp.replace(path)
+    write_atomic(path, lease.to_json())
     return lease.token
 
 
