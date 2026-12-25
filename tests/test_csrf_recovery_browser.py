@@ -147,6 +147,61 @@ def test_different_user_shows_translated_reload_message_without_retry(open_page,
         assert pg.evaluate("auth.user") == "bob"
 
 
+def test_concurrent_writes_after_user_change_do_not_retry(open_page):
+    """Two writes in flight from ada when the cookie moved to bob: neither retries as bob."""
+    with open_page() as pg:
+        pg.evaluate(
+            """async (pw) => {
+              await fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({user: 'bob', password: pw})});
+            }""",
+            PASSWORD,
+        )
+        writes = _track_writes(pg)
+        results = pg.evaluate(
+            """async ({url, body}) => {
+              const realFetch = window.fetch;
+              let posts = 0;
+              window.fetch = async (path, opts) => {
+                const res = await realFetch(path, opts);
+                const method = ((opts && opts.method) || "GET").toUpperCase();
+                if (method === "POST" && String(path) === url) {
+                  posts += 1;
+                  if (posts === 2) {
+                    // Hold the second 403 until the first write refreshed auth.user to bob.
+                    const deadline = Date.now() + 2000;
+                    while (auth.user !== "bob" && Date.now() < deadline) {
+                      await new Promise((r) => setTimeout(r, 5));
+                    }
+                  }
+                }
+                return res;
+              };
+              const write = async () => {
+                try {
+                  await api(url, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body,
+                  });
+                  return {ok: true};
+                } catch (e) {
+                  return {ok: false, error: e.message, detail: e.detail, status: e.status};
+                }
+              };
+              return Promise.all([write(), write()]);
+            }""",
+            {"url": STATE_URL, "body": STATE_BODY},
+        )
+        assert len(writes) == 2
+        expected = pg.evaluate("t('session.changedReload')")
+        for res in results:
+            assert not res["ok"]
+            assert res["error"] == expected and res["detail"] == expected
+            assert "403" not in res["error"] and "csrf" not in res["error"].lower()
+        assert pg.evaluate("auth.user") == "bob"
+
+
 def test_signed_out_session_shows_reload_message_without_retry(open_page):
     """The refreshed session belongs to no user: reload message, no retry."""
     with open_page() as pg:

@@ -173,13 +173,13 @@ async function refreshSession() {
 async function api(path, opts = {}) {
   const method = (opts.method || "GET").toUpperCase();
   const write = method !== "GET";
+  const before = auth.user; // user on whose behalf the request is sent
   let r = await fetch(path, write ? withCsrf(opts) : opts);
   if (write && r.status === 403) {
     const detail = await errorDetail(r);
     if (!isCsrfInvalid(detail)) throw apiError(path, r.status, detail);
     // A stale CSRF token (e.g. after a re-login in another tab): refresh the session and
     // retry once if it still belongs to the same user.
-    const before = auth.user;
     const session = await refreshSession();
     if (!session || !before || session.user !== before) throw sessionChangedError();
     r = await fetch(path, withCsrf(opts));
