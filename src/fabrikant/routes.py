@@ -1,6 +1,6 @@
 """HTTP routes as data: what the server dispatches on and what ``docs/api.md`` is generated from (issue #105).
 
-The table itself is ``fabrikant.server.ROUTES``. A route says nothing about authorization: the minimum role
+The table itself is ``fabrikant.server.handler.ROUTES``. A route says nothing about authorization: the minimum role
 comes from ``auth.required_role``, the only exceptions being :attr:`Route.signed` and :attr:`Route.bearer`.
 """
 

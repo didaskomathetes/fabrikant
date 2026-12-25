@@ -1,8 +1,8 @@
 """Unit tests for the payload/streaming modules extracted from the god handler.
 
-The handler in ``fabrikant.server`` keeps thin delegates; the shaping and
-serving logic itself lives in ``fabrikant.server_payloads`` and
-``fabrikant.server_streaming`` and is tested here directly (no HTTP server),
+The handler in ``fabrikant.server.handler`` keeps thin delegates; the shaping and
+serving logic itself lives in ``fabrikant.server.payloads`` and
+``fabrikant.server.streaming`` and is tested here directly (no HTTP server),
 including the error/edge branches.
 """
 
@@ -14,11 +14,11 @@ from typing import Any
 
 import pytest
 
-from fabrikant import server_payloads as sp
-from fabrikant import server_streaming as ss
 from fabrikant.decisions.model import DecisionError
 from fabrikant.retry_chains import ChainState, RetryChain
 from fabrikant.secrets import MASKED_VALUE
+from fabrikant.server import payloads as sp
+from fabrikant.server import streaming as ss
 
 
 def _chain(**kw):

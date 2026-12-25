@@ -657,7 +657,7 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 
 
 def test_post_chat(fabrikant_url, monkeypatch):
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "answer")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hello"})
@@ -721,7 +721,7 @@ def test_post_run_cancel_terminal_refused(fabrikant_url):
 
 
 def test_post_approve(fabrikant_url, monkeypatch):
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
@@ -733,7 +733,7 @@ def test_post_approve(fabrikant_url, monkeypatch):
 
 def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock busy → resumed=False, the UI should not poll but show the reason."""
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(
         srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest is already running.", False)
@@ -749,7 +749,7 @@ def test_post_reject_missing(fabrikant_url):
 
 
 def test_post_reject(fabrikant_url, monkeypatch):
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     seen = {}
 
