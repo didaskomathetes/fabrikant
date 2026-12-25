@@ -19,7 +19,8 @@ next to your deployment, not here.
 - **Bound the parallelism** (e.g. three executing runs). A run paused at a gate does not occupy a slot.
 - **Never escalate to a more expensive model** without asking. Default to a cheap builder and one cheap reviewer
   per head; use a small local model only for small, well-specified issues.
-- **ADRs stay Proposed** until the maintainer decides; spec changes in the repository need the maintainer too.
+- **Never merge a pull request that touches an ADR** without the maintainer's decision: merging it accepts the ADR, unless
+  its text says that a decision is pending. Spec changes in the repository need the maintainer too.
 - **Secrets never appear** in output, issues or notes: no tokens, no env files, no database URLs (mask them).
 - **Structured signals, not prose:** decide from statuses, exit codes, verdict markers and API fields, never from
   log wording.

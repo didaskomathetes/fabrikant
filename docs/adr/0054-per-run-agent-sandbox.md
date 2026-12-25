@@ -20,6 +20,8 @@ Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent st
 backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
 Amendment 2026-12-16: the result check accepts descent from caller-named anchors as well as from the base commit (#581); see the amendment below.
 Amendment 2026-12-20: merges in the result are preserved as `MERGE_HEAD` for the next host commit (#832); see the amendment below.
+Clarified 2026-12-24: after an agent timeout the sandbox still hands over its result, and the container is stopped before
+the host reads it, as after a normal end (ADR 0082, #1077).
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 

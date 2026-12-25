@@ -253,8 +253,8 @@ After every run whose status is in `events`:
   with a port like `gpu01:8080`, names under a self-hosted suffix like `*.duckdns.org`, `*.ts.net`,
   `*.internal`, private/loopback/CGNAT IPs incl. IPv6 unique-local, email addresses and `user@host`)
   to `[REDACTED]` — in the log tail (issue body, slack, webhook) and in the issue title (switch
-  `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
-  warning). Bare hostnames without port and everything else you want scrubbed (e.g. your subdomain):
+  `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: the original text is
+  withheld and a short fixed text is sent + a warning is logged without the text). Bare hostnames without port and everything else you want scrubbed (e.g. your subdomain):
   `FABRIKANT_REDACT_PATTERNS`, one regex per line.
   Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
 

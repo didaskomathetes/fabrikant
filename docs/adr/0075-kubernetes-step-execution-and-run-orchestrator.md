@@ -4,6 +4,7 @@
 on isolation, step images, run log, run Job dispatch, shell steps and database deployment; accepted as a whole on
 2026-12-01. The follow-up amendments listed below still need their own approval.
 Open question 1 (image mapping, `image:` on agent steps) answered 2026-12-11 (ADR 0054 amendment).
+Clarified 2026-12-24: taking over the work of an agent step that timed out (ADR 0082, #1077).
 **Replaces:** the design proposed in PR #136 ("Remote run execution", numbered 0073 there; not on `main`).
 **Affects:** ADR 0034 (run store), ADR 0035/0036 (failure classes, retry), ADR 0047 (spec sources),
 ADR 0050 (agent env), ADR 0051 (egress), ADR 0054 (sandbox exchange), ADR 0056 (deployment profile),
@@ -115,7 +116,7 @@ suite in `tests/` that every adapter must pass; adapters for Kubernetes run it a
 
 | Port | Today | Contract | Local adapter(s) | Kubernetes adapter | Stage |
 |---|---|---|---|---|---|
-| **Sandbox runtime** (`execution.port.SandboxRuntime`) | missing: the Docker calls are hard-wired in `sandbox.py` and `backends/_oneshot.py` | Run this command on this workspace with this environment and these step options (decision 12): return the argv of a **client process** that behaves like `docker run -i`: stdin is the command's stdin, stdout/stderr and exit code are the command's, and the command's changes are applied to the workspace (isolated adapters: through the ADR 0054 exchange); stdout and stderr are forwarded while the command runs, and output produced before a timeout or `stop` is kept; `stop(session)` is idempotent and leaves nothing running; `sweep()` removes orphans of the installation; `diagnose()` says why the runtime cannot work. Secret values never appear in the argv. | host (works directly in the worktree); Docker (today's code) | a client that creates one hardened pod, streams the input in, waits for the command and copies stdout, stderr and the result bundle back | 1 |
+| **Sandbox runtime** (`execution.port.SandboxRuntime`) | missing: the Docker calls are hard-wired in `sandbox.py` and `backends/_oneshot.py` | Run this command on this workspace with this environment and these step options (decision 12): return the argv of a **client process** that behaves like `docker run -i`: stdin is the command's stdin, stdout/stderr and exit code are the command's, and the command's changes are applied to the workspace (isolated adapters: through the ADR 0054 exchange); stdout and stderr are forwarded while the command runs, and output produced before a timeout or `stop` is kept; `stop(session)` is idempotent and leaves nothing running; stopping only the agent, so that the sandbox still finishes and hands over its result, is a separate operation (agent timeout, ADR 0082); `sweep()` removes orphans of the installation; `diagnose()` says why the runtime cannot work. Secret values never appear in the argv. | host (works directly in the worktree); Docker (today's code) | a client that creates one hardened pod, streams the input in, waits for the command and copies stdout, stderr and the result bundle back | 1 |
 | **Agent backend** (`backends.port`, exists) | bent: the sandbox decision sits inside `OneShotCliBackend` | unchanged; one-shot backends ask the runtime registry instead of calling Docker | as today | as today | 1 |
 | **Run store** (`runstore.RunStore`, ADR 0034, exists) | JSON and SQL backends; PostgreSQL works but is unsupported (#85) | transitions with preconditions; one source of truth | SQLite | PostgreSQL (in or next to the cluster) | 2 |
 | **State in the store** (no new port) | files under `state/`: pause states, branch overrides, retry chains, one-off schedules, users, agent state, Slack cursors, spec proposals (#86) | the same `RunStore` database, one table group per kind, transitions with preconditions | SQLite | PostgreSQL | 2 |
@@ -170,7 +171,7 @@ a secret manager is actually introduced (epic #114, phase 3).
 | Step pod not scheduled or image missing | client: startup timeout, separate from the step timeout | step fails, `environment` |
 | Network isolation not in force | the isolation gate (init container, from #136) | pod fails before any untrusted code runs; step fails, `environment` |
 | Command exceeds its timeout | caller, as with Docker | shell step: `stop()` deletes the pod, exchange discarded; agent step: its changes are taken over first (ADR 0082) |
-| Missing or rejected result bundle | orchestrator (ADR 0054 checks) | step fails, `environment`, whatever the exit code |
+| Missing or rejected result bundle | orchestrator (ADR 0054 checks) | step fails, `environment`, whatever the exit code; after an agent timeout the step stays a timeout (ADR 0082) |
 | Oversized output from the pod | client, while reading, before it holds the data | step fails, `environment` |
 | Kubernetes API unreachable | client | step fails, `transient` |
 | Database unreachable (stage 2/3) | store | run aborted, as `RunStoreError` today |

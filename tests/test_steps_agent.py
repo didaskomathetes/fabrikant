@@ -71,7 +71,7 @@ class _FakeBackend:
         self.cancelled = True
 
 
-def _run(monkeypatch, polls, timeout=1, transcript=None):
+def _run(monkeypatch, polls, timeout=1, transcript=None, emits=None):
     fake = _FakeBackend(polls, transcript=transcript)
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
@@ -93,7 +93,7 @@ def _run(monkeypatch, polls, timeout=1, transcript=None):
         "model": "ollama/m",
         "timeout": timeout,
     }
-    res = agent_step._step_agent(ctx, step, lambda m: None)
+    res = agent_step._step_agent(ctx, step, emits.append if emits is not None else lambda m: None)
     return res, fake
 
 
@@ -490,6 +490,98 @@ def test_agent_done_with_github_auth_failure_fails_as_environment(monkeypatch):
     assert res["usage"]["total_tokens"] == 8
 
 
+_GH_LOGIN_MESSAGE = "To get started with GitHub CLI, please run:  gh auth login"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {
+            "tool": "bash",
+            "input": {"command": "timeout 15 gh issue view 1077 2>&1 | head -100"},
+            "status": "completed",
+            "exit_code": 0,
+            "output_tail": _GH_LOGIN_MESSAGE,
+        },
+        {
+            "tool": "bash",
+            "input": {"command": "gh issue view 1077"},
+            "status": "error",
+            "exit_code": 1,
+            "output_tail": _GH_LOGIN_MESSAGE,
+        },
+    ],
+)
+def test_agent_done_sandbox_without_identity_ignores_github_login_attempt(monkeypatch, call):
+    """#1082: a sandbox without a GitHub credential notes an unimportant gh call and lets the run go on."""
+    from fabrikant import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [call],
+    }
+    emits: list[str] = []
+    res, _ = _run(monkeypatch, [done], emits=emits)
+    assert res["ok"] is True
+    from fabrikant.i18n import t
+
+    prefix = t("steps.agent.agent_tried_github_without_login", sid="ses_fake", text="").rstrip()
+    assert any(prefix in line and _GH_LOGIN_MESSAGE in line for line in emits)
+
+
+@pytest.mark.parametrize("runtime", ["docker", "kubernetes"])
+def test_agent_done_sandbox_without_identity_login_ignored_on_each_runtime(monkeypatch, runtime):
+    """#1082: both sandbox runtimes use the same rule for a finished session without an identity."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", runtime)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "gh issue view 1077"},
+                "status": "error",
+                "exit_code": 1,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    emits: list[str] = []
+    res, _ = _run(monkeypatch, [done], emits=emits)
+    assert res["ok"] is True
+    assert any("ses_fake" in line and _GH_LOGIN_MESSAGE in line for line in emits)
+
+
+def test_agent_done_sandbox_without_identity_ignores_github_login_in_final_answer(monkeypatch):
+    """#1082: the same applies when the final answer itself mentions the blocked push or reply."""
+    from fabrikant import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    done = {
+        "status": "done",
+        "text": "Blocked — push failed: 401 Unauthorized",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    emits: list[str] = []
+    res, _ = _run(monkeypatch, [done], emits=emits)
+    assert res["ok"] is True
+    from fabrikant.i18n import t
+
+    prefix = t("steps.agent.agent_tried_github_without_login", sid="ses_fake", text="").rstrip()
+    assert any(prefix in line and done["text"] in line for line in emits)
+
+
 def test_agent_done_mentions_auth_words_in_normal_prose_still_passes(monkeypatch):
     done = {
         "status": "done",
@@ -633,6 +725,86 @@ def test_agent_done_stderr_auth_failure_fails(monkeypatch):
     assert res["ok"] is False
     assert res["failure_kind"] == FailureKind.ENVIRONMENT
     assert "401 Unauthorized" in res["output"]
+
+
+def test_agent_done_sandbox_with_identity_still_fails_on_github_login_attempt(monkeypatch):
+    """#1082: a sandboxed step with `github_identity` still fails as transient when its token is rejected."""
+    from fabrikant import sandbox
+
+    _set_identity_token(monkeypatch)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "gh issue view 1077"},
+                "status": "error",
+                "exit_code": 1,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    res, fake, _ = _run_retry(monkeypatch, _OneShotRetryFake([[done]]), _identity_retry_step() | {"retries": 0})
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.TRANSIENT
+    assert fake.attempt == 1
+
+
+def test_agent_done_without_sandbox_still_fails_on_github_login_attempt(monkeypatch):
+    """#1082: on the host the agent can use the host login, so the same transcript still fails."""
+    from fabrikant import sandbox
+
+    _set_identity_token(monkeypatch)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: False)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "timeout 15 gh issue view 1077 2>&1 | head -100"},
+                "status": "completed",
+                "exit_code": 0,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+
+
+def test_agent_failed_sandbox_without_identity_keeps_auth_classification(monkeypatch):
+    """#1082: the sandbox relaxation covers finished sessions only; a failed session keeps its class."""
+    from fabrikant import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    failed = {
+        "status": "failed",
+        "text": "LLM 500",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "gh issue view 1077"},
+                "status": "error",
+                "exit_code": 1,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    res, _ = _run(monkeypatch, [failed])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
 
 
 def test_agent_failed_returns_error_text(monkeypatch):
