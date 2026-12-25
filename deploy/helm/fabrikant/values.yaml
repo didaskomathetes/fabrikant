@@ -145,7 +145,12 @@ dispatcher:
   # Fernet-encrypted with `FABRIKANT_SECRET_KEY` — and host steps (merge, push) resolve the GitHub tokens
   # from the env file `FABRIKANT_ENV_FILE` names; the reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`.
   # A dispatcher deployment that runs these steps names the keys it needs, e.g.
-  # ["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE", "FABRIKANT_REVIEWER_LOGIN"]. Empty: the run Job pods
+  # ["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE", "FABRIKANT_REVIEWER_LOGIN"]. On GitLab, list the general
+  # `FABRIKANT_GITLAB_TOKEN` and both role tokens `FABRIKANT_GITLAB_BUILDER_TOKEN` and
+  # `FABRIKANT_GITLAB_REVIEWER_TOKEN` as needed: the pods do not inherit the server's environment, so with only
+  # `FABRIKANT_GITLAB_TOKEN` listed both roles silently fall back to it (while `fabrikant validate` on the server
+  # sees both role tokens and does not warn). Do not route these keys through `FABRIKANT_AGENT_ENV_EXTRA`, which
+  # also delivers them to steps without an identity. Empty: the run Job pods
   # carry only the database URL. The keys must exist in `existingSecret` (Helm cannot check the Secret's
   # contents; a missing key leaves the run Job pod in CreateContainerConfigError). Trust note: the run
   # Job pods are the runs' own orchestrators — listing `FABRIKANT_SECRET_KEY` lets them decrypt every

@@ -252,6 +252,11 @@ class TestResolveKind:
         assert resolve_kind("o/n", {"github": "https://gitlab.example.org/o/n"}) == "gitlab"
         assert resolve_kind("o/n", {"github": "https://gitlab.example.org:8443/o/n"}) == "gitlab"
         assert resolve_kind("o/n", {"github": "https://github.com/o/n"}) == "github"
+        assert resolve_kind("o/n", {"github": "https://github.com:8443/o/n"}) == "github"
+
+    def test_repo_url_with_github_port_is_github(self):
+        assert resolve_kind("https://github.com:8443/o/n") == "github"
+        assert resolve_kind("https://gitlab.example.org:8443/o/n") == "gitlab"
 
     def test_github_field_slug_and_default_are_github(self):
         assert resolve_kind("o/n", {"github": "o/n"}) == "github"
@@ -271,7 +276,9 @@ class TestResolveKind:
         monkeypatch.setenv("FABRIKANT_HOSTING", "github")
         with spec_context({"github": "https://gitlab.example.org/o/n"}):
             assert resolve_kind("o/n") == "gitlab"
-            assert isinstance(get_provider("o/n"), GitLabProvider)
+            provider = get_provider("o/n")
+            assert isinstance(provider, GitLabProvider)
+            assert provider.parse_repo("o/n").host == "gitlab.example.org"
 
 
 # --------------------------------------------------------------------------- GitLab token
@@ -1747,18 +1754,40 @@ def test_gitlab_commit_parents(monkeypatch):
     assert seen == ["/projects/o%2Fr/repository/commits/new"]
 
 
-def test_subprocess_env_hands_the_provider_selection_on():
+def test_subprocess_env_hands_the_provider_selection_on(monkeypatch):
     from fabrikant.hosting import subprocess_env
 
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
     spec = {"hosting": "gitlab", "gitlab_host": "gl.example", "gitlab_base_url": " ", "github": "o/r"}
 
     assert subprocess_env(spec) == {"FABRIKANT_HOSTING": "gitlab", "FABRIKANT_GITLAB_HOST": "gl.example"}
+    assert subprocess_env({"hosting": "gitlab"}) == {
+        "FABRIKANT_HOSTING": "gitlab",
+        "FABRIKANT_GITLAB_HOST": "gitlab.com",
+    }
+    assert subprocess_env({"hosting": "gitlab", "gitlab_base_url": "http://127.0.0.1:8929/api/v4"}) == {
+        "FABRIKANT_HOSTING": "gitlab",
+        "FABRIKANT_GITLAB_HOST": "gitlab.com",
+        "FABRIKANT_GITLAB_BASE_URL": "http://127.0.0.1:8929/api/v4",
+    }
+    assert subprocess_env(
+        {"hosting": "gitlab", "gitlab_host": "gl.example", "gitlab_base_url": "http://127.0.0.1:8929/api/v4"}
+    ) == {
+        "FABRIKANT_HOSTING": "gitlab",
+        "FABRIKANT_GITLAB_HOST": "gl.example",
+        "FABRIKANT_GITLAB_BASE_URL": "http://127.0.0.1:8929/api/v4",
+    }
+    assert subprocess_env({"hosting": "gitlab", "github": "https://gitlab.example.org/o/r"}) == {
+        "FABRIKANT_HOSTING": "gitlab",
+        "FABRIKANT_GITLAB_HOST": "gitlab.example.org",
+    }
     assert subprocess_env({}) == {}
 
 
-def test_subprocess_env_exports_host_inferred_from_the_github_url():
+def test_subprocess_env_exports_host_inferred_from_the_github_url(monkeypatch):
     from fabrikant.hosting import subprocess_env
 
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
     assert subprocess_env({"github": "https://gitlab.example.org:8443/o/r"}) == {
         "FABRIKANT_HOSTING": "gitlab",
         "FABRIKANT_GITLAB_HOST": "gitlab.example.org:8443",
@@ -1771,9 +1800,76 @@ def test_subprocess_env_exports_host_inferred_from_the_github_url():
     assert subprocess_env({"github": "o/r"}) == {}
 
 
-def test_subprocess_env_never_exports_url_credentials():
+@pytest.mark.parametrize(
+    ("spec", "server"),
+    [
+        ({"github": "https://gitlab.example.org/o/r"}, "https://gitlab.example.org/api/v4"),
+        ({"hosting": "gitlab", "github": "https://gitlab.example.org/o/r"}, "https://gitlab.example.org/api/v4"),
+        ({"hosting": "gitlab", "gitlab_host": "gl.example"}, "https://gl.example/api/v4"),
+        (
+            {"hosting": "gitlab", "gitlab_host": "gl.example", "gitlab_base_url": "http://127.0.0.1:8929/api/v4"},
+            "http://127.0.0.1:8929/api/v4",
+        ),
+        ({"github": "https://gitlab.example.org:8443/o/r"}, "https://gitlab.example.org:8443/api/v4"),
+        (
+            {"hosting": "gitlab", "github": "https://gitlab.example.org:8443/o/r"},
+            "https://gitlab.example.org:8443/api/v4",
+        ),
+    ],
+)
+def test_subprocess_env_and_provider_use_the_same_server(monkeypatch, spec, server):
+    import io
+
     from fabrikant.hosting import subprocess_env
 
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
+    monkeypatch.delenv(gitlab_mod.TOKEN_ENV, raising=False)
+    for key in gitlab_mod.GITLAB_ROLE_TOKEN_ENV.values():
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "provider-selection-token")
+    env = subprocess_env(spec)
+    env_server = env.get("FABRIKANT_GITLAB_BASE_URL") or f"https://{env['FABRIKANT_GITLAB_HOST']}/api/v4"
+    assert env_server == server
+
+    seen: list[str] = []
+
+    def fake_urlopen(req, timeout):
+        seen.append(req.full_url)
+        return io.BytesIO(b'{"default_branch": "main"}')
+
+    monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake_urlopen)
+    provider = get_provider("o/n", spec=spec)
+    assert isinstance(provider, GitLabProvider)
+    assert provider.default_branch("o/n") == "main"
+    assert seen == [f"{env_server}/projects/o%2Fn"]
+
+
+def test_url_credentials_never_reach_host_provider_or_error(monkeypatch):
+    from fabrikant.hosting import repo_host, subprocess_env
+
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
+    username, password = "alice", "super-secret-pass"
+    url = f"https://{username}:{password}@gitlab.example.org/group/project"
+    spec = {"github": url}
+
+    env = subprocess_env(spec)
+    assert env == {"FABRIKANT_HOSTING": "gitlab", "FABRIKANT_GITLAB_HOST": "gitlab.example.org"}
+    assert repo_host(url) == "gitlab.example.org"
+    provider = get_provider("o/n", spec=spec)
+    assert isinstance(provider, GitLabProvider)
+    assert provider._host == "gitlab.example.org"
+    assert provider._base == "https://gitlab.example.org/api/v4"
+    assert provider.parse_repo(url).host == "gitlab.example.org"
+    with pytest.raises(HostingConfigError) as exc:
+        provider.parse_repo(f"https://{username}:{password}@gitlab.example.org/onlyowner")
+    for rendered in (str(env), provider._host, provider._base, str(exc.value)):
+        assert username not in rendered and password not in rendered
+
+
+def test_subprocess_env_never_exports_url_credentials(monkeypatch):
+    from fabrikant.hosting import subprocess_env
+
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
     env = subprocess_env({"github": "https://user:super-secret-pass@gitlab.example.org/o/r"})
 
     assert env == {"FABRIKANT_HOSTING": "gitlab", "FABRIKANT_GITLAB_HOST": "gitlab.example.org"}

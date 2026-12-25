@@ -36,7 +36,9 @@ All notable changes to fabrikant are documented here. The format follows
   token; `pr_review` and `pr-status.py` use the reviewer role, the other in-process steps the builder role;
   `pr_merge` still runs as the builder, so Developers need GitLab's "Allowed to merge" for the default branch.
   `fabrikant validate` warns when only one role token is set or a sandboxed step opts into the static GitLab token.
-  `review-pr`'s `escalation-check` now runs as the reviewer identity on both GitHub and GitLab
+  `review-pr`'s `escalation-check` now runs as the reviewer identity on both GitHub and GitLab; without a
+  token for the reviewer role (on GitHub `GITHUB_REVIEWER_TOKEN`; on GitLab the reviewer role token or its
+  general fallback) it fails before the command runs (non-gating), so a stalled PR is no longer escalated
   ([docs/configuration.md](docs/configuration.md#gitlab)) (#928).
 - `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
   per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.

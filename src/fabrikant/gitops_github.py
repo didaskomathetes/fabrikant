@@ -398,18 +398,22 @@ def identity_env(role: str) -> dict[str, str]:
     role's token is missing (the single-token fallback counts)."""
     from .hosting import select as hosting_select
     from .hosting.base import HostingError
-    from .hosting.gitlab import gitlab_token
+    from .hosting.gitlab import GITLAB_ROLE_TOKEN_ENV, TOKEN_ENV, gitlab_token
 
     spec = hosting_select.current_spec()
     kind = hosting_select.resolve_kind(None)
+    hosting_env = hosting_select.subprocess_env(spec)
     if kind != "gitlab":
-        return _g().github_env(role)
+        env = {**_g().github_env(role), **hosting_env}
+        for key in GITLAB_ROLE_TOKEN_ENV.values():
+            env[key] = ""
+        return env
     try:
         tok = gitlab_token(role)
     except (HostingError, OSError) as e:  # surface as a step error, not a crash; never include a token
         raise RuntimeError(f"no GitLab token for identity {role!r}: {e}") from e
-    env = {**_g().cleared_tokens(), **hosting_select.subprocess_env(spec), **_g().subprocess_env()}
-    env["FABRIKANT_GITLAB_TOKEN"] = tok
+    env = {**_g().cleared_tokens(), **hosting_env, **_g().subprocess_env()}
+    env[TOKEN_ENV] = tok
     return env
 
 

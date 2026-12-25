@@ -322,9 +322,10 @@ class WebhookEvent:
 
 
 def repo_host(ref: str | None) -> str | None:
-    """The host of a repo reference, or ``None`` for a bare ``owner/name`` slug.
+    """The host (and port, if any) of a repo reference, or ``None`` for a bare ``owner/name`` slug.
 
-    Understands ``http(s)://`` URLs and ``git@host:owner/name`` SSH refs. Shared by
+    Understands ``http(s)://`` URLs and ``git@host:owner/name`` SSH refs. User name and
+    password embedded in an HTTP URL are never part of the returned host. Shared by
     provider selection and the adapters' own host resolution (so a factory can resolve
     its host without importing :mod:`fabrikant.hosting.select`).
     """
@@ -332,10 +333,25 @@ def repo_host(ref: str | None) -> str | None:
         return None
     ref = ref.strip()
     if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-        return urlsplit(ref).netloc.lower() or None
+        parts = urlsplit(ref)
+        try:
+            host = parts.hostname
+            port = parts.port
+        except ValueError:
+            return None
+        if not host:
+            return None
+        return f"{host}:{port}" if port is not None else host
     if ref.startswith("git@"):
         return ref.partition("@")[2].partition(":")[0].lower() or None
     return None
+
+
+def is_github_host(host: str | None) -> bool:
+    """Whether ``host`` (as :func:`repo_host` returns it, with an optional port) names GitHub."""
+    if not host:
+        return False
+    return host.split(":", 1)[0].lower() == GITHUB_HOST
 
 
 # --------------------------------------------------------------------------- the port

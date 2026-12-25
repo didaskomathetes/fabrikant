@@ -293,8 +293,13 @@ reviewer identity comes from `FABRIKANT_REVIEWER_LOGIN`. The chart names `existi
 List further fixed keys of `existingSecret` the run Job pods
 should also carry in `dispatcher.runJobSecretKeys` (e.g. `["FABRIKANT_SECRET_KEY", "FABRIKANT_ENV_FILE",
 "FABRIKANT_REVIEWER_LOGIN"]`); each becomes a pod `secretKeyRef` under its own name, never a Secret value or
-an RBAC Secret rule. The default is empty, so the run Job pods carry only the database URL. The keys must be
-valid env names and `FABRIKANT_DB_URL` is reserved for the database reference (the schema rejects both).
+an RBAC Secret rule. On GitLab, name the general `FABRIKANT_GITLAB_TOKEN` and both role tokens
+`FABRIKANT_GITLAB_BUILDER_TOKEN` and `FABRIKANT_GITLAB_REVIEWER_TOKEN` as needed: the run Job pods do not
+inherit the server's environment, so with only `FABRIKANT_GITLAB_TOKEN` listed both roles silently fall back to
+it (while `fabrikant validate` on the server sees both role tokens and does not warn). Do not route these keys
+through `FABRIKANT_AGENT_ENV_EXTRA`, which also delivers them to steps without an identity. The default is
+empty, so the run Job pods carry only the database URL. The keys must be valid env names and `FABRIKANT_DB_URL`
+is reserved for the database reference (the schema rejects both).
 
 Commits that host steps make (`ship`, review and gate fix rounds) use the identity in `GIT_AUTHOR_NAME`,
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` if the run Job pods carry them (add the keys

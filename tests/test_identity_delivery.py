@@ -75,20 +75,28 @@ def _nonempty(env: dict[str, str]) -> set[str]:
     return {name for name in TOKEN_VARS if env.get(name)}
 
 
+def _project_spec(host: str, source: str) -> dict[str, str]:
+    """The spec form selecting the project host: explicit, or only via the ``github`` URL field."""
+    if source == "hosting":
+        return {"hosting": host} | ({"gitlab_host": "gitlab.example.org"} if host == "gitlab" else {})
+    url = "https://github.com/o/r" if host == "github" else "https://gitlab.example.org/o/r"
+    return {"github": url}
+
+
 class _ShellCapture:
     def __init__(self, tmp_path, monkeypatch):
         self.tmp_path = tmp_path
         self.monkeypatch = monkeypatch
         self.calls: list[dict[str, str]] = []
 
-    def run(self, host: str, step: dict, sandboxed: bool) -> dict[str, str]:
+    def run(self, host: str, step: dict, sandboxed: bool, source: str = "hosting") -> dict[str, str]:
         def fake_execute(cmd, workdir, env, *args, **kwargs):
             self.calls.append(dict(env))
             return subprocess.CompletedProcess("sh", 0, "ok\n", "")
 
         self.monkeypatch.setattr(shell_step, "_execute", fake_execute)
         self.monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: sandboxed)
-        spec = {"hosting": host}
+        spec = _project_spec(host, source)
         with spec_context(spec), gitops.project_github(spec):
             res = shell_step._step_shell(
                 {"workdir": str(self.tmp_path)},
@@ -143,11 +151,11 @@ class _AgentCapture:
         self.monkeypatch = monkeypatch
         self.captured: list[dict[str, str]] = []
 
-    def run(self, host: str, step: dict, sandboxed: bool) -> dict[str, str]:
+    def run(self, host: str, step: dict, sandboxed: bool, source: str = "hosting") -> dict[str, str]:
         runtime = _CaptureRuntime(sandboxed, self.captured)
         self.monkeypatch.setattr("fabrikant.backends._oneshot.runtime_for", lambda isolated: runtime)
         self.monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: sandboxed)
-        spec = {"hosting": host}
+        spec = _project_spec(host, source)
         with spec_context(spec), gitops.project_github(spec):
             be = _DeliveryBackend()
             assert agent_session._apply_github_identity(cast(Any, be), step) is None
@@ -194,14 +202,18 @@ def _check_role_token(env: dict[str, str], host: str, kind: str, role: str) -> N
 
 @pytest.mark.parametrize("kind", ["host_shell", "sandbox_shell", "host_agent", "sandbox_agent"])
 @pytest.mark.parametrize("host", ["github", "gitlab"])
+@pytest.mark.parametrize("source", ["hosting", "github_url"])
 @pytest.mark.parametrize("role", ["", "dev", "reviewer"])
-def test_identity_delivery_matrix(tmp_path, monkeypatch, kind, host, role):
+def test_identity_delivery_matrix(tmp_path, monkeypatch, kind, host, source, role):
     """Each step kind gets exactly the code-host tokens of its provider and identity (no mixing)."""
     step = _role_env(role)
     sandboxed = kind.startswith("sandbox_")
     capture = _ShellCapture(tmp_path, monkeypatch) if kind.endswith("_shell") else _AgentCapture(tmp_path, monkeypatch)
-    env = capture.run(host, step, sandboxed)
-    assert env.get("FABRIKANT_HOSTING") == host
+    env = capture.run(host, step, sandboxed, source)
+    expected_marker = host if host == "gitlab" or source == "hosting" else None
+    assert env.get("FABRIKANT_HOSTING") == expected_marker
+    if host == "gitlab":
+        assert env.get("FABRIKANT_GITLAB_HOST") == "gitlab.example.org"
     assert _nonempty(env) == _expected_nonempty(host, kind, role)
     _check_role_token(env, host, kind, role)
 

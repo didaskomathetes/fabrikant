@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -1252,6 +1253,70 @@ def test_gitlab_idempotency_skips_a_marked_note_for_the_same_sha(monkeypatch):
     )
     assert result["posted"] is False and result["verdict"] == "approved"
     assert state["posts"] == []
+
+
+def test_gitlab_pr_review_reads_with_builder_and_posts_with_reviewer_token(monkeypatch, tmp_path):
+    from fabrikant.hosting import gitlab as gitlab_mod
+    from fabrikant.hosting import spec_context
+
+    builder_token, reviewer_token = "glpat-builder-read-1234", "glpat-reviewer-post-5678"
+    monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["dev"], builder_token)
+    monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["reviewer"], reviewer_token)
+    monkeypatch.delenv(gitlab_mod.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(gitlab_mod.TOKEN_FILE_ENV, "/nonexistent/gitlab-token")
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
+    monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
+    _patch(monkeypatch, [APPROVED])
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    def fake_urlopen(req, timeout):
+        method = req.get_method()
+        path = req.full_url.split("/api/v4", 1)[1].split("?", 1)[0]
+        calls.append((method, path, req.get_header("Private-token")))
+        if method == "GET" and path == "/version":
+            payload: object = {"version": "17.0.0"}
+        elif method == "GET" and path == "/user":
+            payload = {"username": "reviewer"}
+        elif method == "GET" and path == "/projects/o%2Fr/merge_requests/7/versions":
+            payload = [{"id": 1}]
+        elif method == "GET" and path == "/projects/o%2Fr/merge_request_diffs/1":
+            payload = {"diffs": [{"new_path": "f.py", "old_path": "f.py", "diff": "@@ -1 +1 @@\n-a\n+b\n"}]}
+        elif method == "GET" and path.endswith("/merge_requests/7/notes"):
+            payload = []
+        elif method == "GET" and path == "/projects/o%2Fr/merge_requests/7":
+            payload = {
+                "iid": 7,
+                "title": "MR",
+                "state": "opened",
+                "web_url": "https://gitlab.example.org/o/r/-/merge_requests/7",
+                "source_branch": "feat",
+                "target_branch": "main",
+                "sha": "a" * 40,
+                "author": {"username": "author"},
+            }
+        elif method == "POST" and path in (
+            "/projects/o%2Fr/merge_requests/7/approve",
+            "/projects/o%2Fr/merge_requests/7/notes",
+        ):
+            payload = {}
+        else:
+            raise AssertionError(f"unexpected GitLab request: {method} {path}")
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake_urlopen)
+    with spec_context({"hosting": "gitlab", "gitlab_host": "gitlab.example.org"}):
+        res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+
+    assert res["ok"] is True
+    reads = [(path, token) for method, path, token in calls if method == "GET" and path != "/user"]
+    assert reads and all(token == builder_token for _, token in reads)
+    assert ("/projects/o%2Fr/merge_request_diffs/1", builder_token) in reads
+    user_calls = [token for method, path, token in calls if method == "GET" and path == "/user"]
+    assert user_calls == [reviewer_token]
+    posts = [(path, token) for method, path, token in calls if method == "POST"]
+    assert {path.rsplit("/", 1)[-1] for path, _ in posts} == {"approve", "notes"}
+    assert all(token == reviewer_token for _, token in posts)
 
 
 def test_inline_comments_from_findings(monkeypatch, tmp_path):

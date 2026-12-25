@@ -30,11 +30,10 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from urllib.parse import urlsplit
 
-from .base import GITHUB_HOST, CiRunner, Provider, SignedPush, repo_host
+from .base import CiRunner, Provider, SignedPush, is_github_host, repo_host
 from .compat import as_provider
-from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
+from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY, gitlab_host
 from .registry import get_factory
 
 HOSTING_KEY = "hosting"
@@ -70,29 +69,6 @@ def current_spec() -> dict:
     return _spec.get() or {}
 
 
-def _ref_host(ref: str | None) -> str | None:
-    """Host (and port, if any) of a repo reference or URL; ``None`` for a bare ``owner/name``.
-
-    User name and password embedded in a URL are never part of the returned host.
-    """
-    if not ref:
-        return None
-    ref = ref.strip()
-    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-        return urlsplit(ref).netloc.rsplit("@", 1)[-1].lower() or None
-    if ref.startswith("git@"):
-        return ref.partition("@")[2].partition(":")[0].lower() or None
-    return None
-
-
-def _infer_kind(repo: str | None, spec: dict) -> str:
-    """Infer the provider name from the repo host (or default to GitHub)."""
-    host = repo_host(repo)
-    if host is not None:
-        return "github" if host == GITHUB_HOST else "gitlab"
-    return "github"
-
-
 def resolve_kind(repo: str | None = None, spec: dict | None = None) -> str:
     """Provider name for ``repo``/``spec`` (ADR 0062 amendment decision 4).
 
@@ -113,9 +89,9 @@ def resolve_kind(repo: str | None = None, spec: dict | None = None) -> str:
         if env_kind:
             return env_kind
     for ref in (repo, spec.get("github")):
-        host = _ref_host(str(ref) if ref is not None else None)
+        host = repo_host(str(ref) if ref is not None else None)
         if host is not None:
-            return "github" if host == GITHUB_HOST else "gitlab"
+            return "github" if is_github_host(host) else "gitlab"
     return "github"
 
 
@@ -141,7 +117,7 @@ def provider_for_remote(remote: str, spec: dict | None = None) -> Provider:
     """The project's provider for a git remote: its kind from ``hosting:`` or the remote's host, its host from the
     configuration alone (``repo`` is not passed), so that credentials go only to a host the project names."""
     spec = spec if spec is not None else current_spec()
-    kind = str(spec.get(HOSTING_KEY) or "").strip().lower() or _infer_kind(remote, spec)
+    kind = resolve_kind(remote, spec)
     return as_provider(get_factory(kind)(None, spec, "dev"))
 
 
@@ -167,15 +143,15 @@ def ci_runner_host(spec: dict | None = None, remote: str | None = None) -> CiRun
 def subprocess_env(spec: dict | None = None) -> dict[str, str]:
     """The spec's provider selection (``hosting``, ``gitlab_host``, ``gitlab_base_url``) as environment variables.
 
-    For helper scripts a shell step runs (``pr-status.py``): they choose the same provider as the run. When the
-    host is not set explicitly but follows from a non-GitHub URL in the spec's ``github`` field, the resolved kind
-    and host (name and port only, never URL credentials) are exported as well. Empty for a GitHub project without
-    these keys, so its subprocesses see no change."""
-    spec = spec if spec is not None else current_spec()
+    For helper scripts a shell step runs (``pr-status.py``): they choose the same provider as the run. Whenever
+    the resolved kind is GitLab (explicit ``hosting: gitlab`` or a non-GitHub URL in the spec's ``github``
+    field), the resolved host (name and port only, never URL credentials) is exported as well, keeping an
+    explicit ``gitlab_base_url``. Empty for a GitHub project without these keys, so its subprocesses see no
+    change."""
+    raw_spec = _spec.get() if spec is None else spec
+    spec = raw_spec or {}
     env = {var: str(spec[key]).strip() for key, var in _SUBPROCESS_VARS.items() if str(spec.get(key) or "").strip()}
-    if HOSTING_ENV not in env:
-        host = _ref_host(str(spec.get("github") or ""))
-        if host is not None and host != GITHUB_HOST:
-            env[HOSTING_ENV] = "gitlab"
-            env.setdefault(GITLAB_HOST_ENV, host)
+    if resolve_kind(None, raw_spec) == "gitlab":
+        env.setdefault(HOSTING_ENV, "gitlab")
+        env.setdefault(GITLAB_HOST_ENV, gitlab_host(None, spec))
     return env

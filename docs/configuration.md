@@ -278,7 +278,7 @@ What a step receives on a GitLab project:
 
 | Step | GitLab token in its environment |
 |---|---|
-| in-process step (`pr`, `pr_review`, `pr_merge`, `issue`, `git`) | none; the provider uses the role's token (`pr_review` as `reviewer`, the others as `dev`) |
+| in-process step (`pr`, `pr_review`, `pr_merge`, `issue`, `git`) | none; the provider uses the role's token (`pr_review` reads as `dev` and posts as `reviewer`, the others use `dev`) |
 | host `shell` step with `github_identity` | the token of that role, as `FABRIKANT_GITLAB_TOKEN` |
 | `agent` step, or `shell` with `sandboxed: true`, with `github_identity` and `allow_agent_token: true` (ADR 0054) | the token of that role, as `FABRIKANT_GITLAB_TOKEN` |
 | host `shell` step without a `github_identity` | never a role token; the general token as before |

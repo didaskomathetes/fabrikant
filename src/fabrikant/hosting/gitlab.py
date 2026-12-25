@@ -49,7 +49,6 @@ from .. import httpsafe, netretry, secrets
 from ..failures import is_auth_rejection
 from ..gitenv import basic_auth_headers
 from .base import (
-    GITHUB_HOST,
     Comment,
     Commit,
     CompareResult,
@@ -64,6 +63,7 @@ from .base import (
     RepoRef,
     Review,
     WebhookEvent,
+    is_github_host,
     repo_host,
 )
 from .registry import register_provider
@@ -77,11 +77,11 @@ TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"  # nosec B105 # token path or env
 # without `write_repository` (Developer). Every write still needs the indivisible
 # `api` scope. Only roles with an actual caller have a token here (ADR 0062 amendment
 # 2026-12-24, decision 3).
-GITLAB_ROLES = ("dev", "reviewer")
 GITLAB_ROLE_TOKEN_ENV = {  # nosec B105 # env var names, not secrets
     "dev": "FABRIKANT_GITLAB_BUILDER_TOKEN",
     "reviewer": "FABRIKANT_GITLAB_REVIEWER_TOKEN",
 }
+GITLAB_ROLES = tuple(GITLAB_ROLE_TOKEN_ENV)
 
 # Host / base-URL resolution for the registry factory (ADR 0063).
 GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
@@ -459,9 +459,10 @@ class GitLabProvider(Provider):
             parts = urllib.parse.urlsplit(ref)
             path = parts.path.strip("/")
             owner, _, name = path.partition("/")
-            if not owner or not name:
-                raise HostingConfigError(f"unparseable GitLab repo URL: {ref!r}")
-            return RepoRef(parts.netloc, owner, name.removesuffix(".git"))
+            host = repo_host(ref)
+            if not host or not owner or not name:
+                raise HostingConfigError(f"unparseable GitLab repo URL on {host or '?'}: {path!r}")
+            return RepoRef(host, owner, name.removesuffix(".git"))
         if ref.startswith("git@"):
             host = ref[len("git@") :].partition(":")[0]  # strip the ``git@`` prefix
             _, _, path = ref.partition(":")
@@ -901,18 +902,26 @@ class GitLabProvider(Provider):
         )
 
 
-def _gitlab_host(repo: str | None, spec: dict) -> str:
-    """Resolve the GitLab host: the repo URL's host (if not github.com), else the
-    ``gitlab_host`` spec field, else ``FABRIKANT_GITLAB_HOST``, else ``gitlab.com``."""
+def gitlab_host(repo: str | None, spec: dict | None = None) -> str:
+    """Resolve the GitLab host (first match): ``repo``'s URL host if not GitHub; the
+    ``gitlab_host`` spec field; the spec's ``github`` URL host if not GitHub;
+    ``FABRIKANT_GITLAB_HOST``; ``gitlab.com``. URL credentials never become the host."""
+    spec = spec or {}
     host = repo_host(repo)
-    if host and host != GITHUB_HOST:
+    if host and not is_github_host(host):
         return host
-    return str(spec.get(GITLAB_HOST_KEY) or os.environ.get(GITLAB_HOST_ENV, "") or DEFAULT_GITLAB_HOST).strip()
+    configured = str(spec.get(GITLAB_HOST_KEY) or "").strip()
+    if configured:
+        return configured
+    host = repo_host(str(spec.get("github") or ""))
+    if host and not is_github_host(host):
+        return host
+    return str(os.environ.get(GITLAB_HOST_ENV) or "").strip() or DEFAULT_GITLAB_HOST
 
 
 def _gitlab_factory(repo: str | None, spec: dict, role: str) -> Provider:
     """Build a :class:`GitLabProvider` for ``role`` (its project access token)."""
-    host = _gitlab_host(repo, spec)
+    host = gitlab_host(repo, spec)
     base_url = str(spec.get(GITLAB_BASE_URL_KEY) or "").strip() or None
     return GitLabProvider(host=host, base_url=base_url, role=role)
 
