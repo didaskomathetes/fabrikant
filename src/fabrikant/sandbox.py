@@ -305,7 +305,13 @@ stop_agent() {{
 trap 'stop_agent' TERM INT
 printf '%s\n' "$$" > {out_dir}/{ENTRYPOINT_PID_NAME} || true
 exec 3<&0
-{AGENT_MARKER_VAR}="$nonce" "$@" <&3 &
+# A non-interactive shell starts background commands with SIGINT/SIGQUIT ignored. GNU env can restore
+# both before replacing itself with the command (same PID); custom images without the option start it raw.
+if env --default-signal=INT,QUIT true 2>/dev/null; then
+  {AGENT_MARKER_VAR}="$nonce" env --default-signal=INT,QUIT "$@" <&3 &
+else
+  {AGENT_MARKER_VAR}="$nonce" "$@" <&3 &
+fi
 agent_pid=$!
 if [ "$stop_requested" = 1 ]; then stop_agent; fi
 exec 3<&-

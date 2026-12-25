@@ -1,6 +1,7 @@
 """OneShotCliBackend: pipe mechanics against a REAL subprocess (no fake)."""
 
 import io
+import logging
 import shutil
 import subprocess
 import sys
@@ -1341,6 +1342,69 @@ def test_salvage_timeout_failure_discards_with_warning(
         proc.wait()
 
 
+def test_salvage_timeout_skips_stop_when_client_already_exited(tmp_path):
+    execution = _SalvageExecution(stop=lambda: pytest.fail("stop_agent must be skipped for an exited client"))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    proc.kill()
+    proc.wait()
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_salvage_timeout_takes_over_result_when_client_exits_while_stop_fails(tmp_path):
+    def stop():
+        proc.kill()
+        proc.wait()
+        raise sandbox.SandboxError("exec failed")
+
+    execution = _SalvageExecution(stop=stop)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_salvage_timeout_exception_after_removal_discards_and_reraises(tmp_path):
+    def cancel_requested():
+        raise OSError("cancel store down")
+
+    execution = _SalvageExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        with pytest.raises(OSError, match="cancel store down"):
+            be.salvage_timeout(sid, str(tmp_path), cancel_requested=cancel_requested)
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+        assert "execution" not in be._sessions[sid]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_salvage_timeout_failed_stop_with_running_client_discards(tmp_path):
+    execution = _SalvageExecution(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        warning = be.salvage_timeout(sid, str(tmp_path))
+        assert warning is not None and "exec failed" in warning
+        assert execution.calls == ["stop_agent", "discard"]
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_salvage_timeout_stop_agent_taking_too_long_falls_back(tmp_path, monkeypatch):
     from fabrikant.backends import _oneshot
 
@@ -1489,7 +1553,7 @@ def test_salvage_timeout_execution_without_split_finish_discards(tmp_path):
         proc.wait()
 
 
-def test_salvage_timeout_discard_taking_too_long_is_bounded(tmp_path, monkeypatch):
+def test_salvage_timeout_discard_taking_too_long_is_bounded(tmp_path, monkeypatch, caplog):
     from fabrikant.backends import _oneshot
 
     class _SlowDiscard(_SalvageExecution):
@@ -1502,10 +1566,12 @@ def test_salvage_timeout_discard_taking_too_long_is_bounded(tmp_path, monkeypatc
     be, sid, proc = _salvage_session(tmp_path, execution)
     try:
         started = time.monotonic()
-        warning = be.salvage_timeout(sid, str(tmp_path))
+        with caplog.at_level(logging.WARNING):
+            warning = be.salvage_timeout(sid, str(tmp_path))
         assert warning is not None and "exec failed" in warning
         assert time.monotonic() - started < 0.4
         assert execution.calls == ["stop_agent", "discard"]
+        assert _t("backends._oneshot.sandbox_discard_timeout") in caplog.text
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1592,7 +1658,7 @@ def test_salvage_timeout_unknown_session_and_missing_execution(tmp_path):
         proc.wait()
 
 
-def test_salvage_timeout_swallows_discard_errors(tmp_path):
+def test_salvage_timeout_swallows_discard_errors(tmp_path, caplog):
     class _BadDiscard(_SalvageExecution):
         def discard(self) -> None:
             self.calls.append("discard")
@@ -1601,9 +1667,12 @@ def test_salvage_timeout_swallows_discard_errors(tmp_path):
     execution = _BadDiscard(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
     be, sid, proc = _salvage_session(tmp_path, execution)
     try:
-        warning = be.salvage_timeout(sid, str(tmp_path))
+        with caplog.at_level(logging.WARNING):
+            warning = be.salvage_timeout(sid, str(tmp_path))
         assert warning is not None and "exec failed" in warning
         assert execution.calls == ["stop_agent", "discard"]
+        assert _t("backends._oneshot.sandbox_discard_failed", error="gone") in caplog.text
+        assert "gone" in caplog.text
     finally:
         if proc.poll() is None:
             proc.kill()

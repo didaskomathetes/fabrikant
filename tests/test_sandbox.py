@@ -1243,6 +1243,56 @@ def _local_container(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sandbox, "docker_cli_env", lambda env: {**os.environ, **env, "GIT_CONFIG_NOSYSTEM": "1"})
 
 
+def test_entrypoint_restores_sigint_and_sigquit_for_the_agent(repo, tmp_path):
+    """A background command in a non-interactive shell inherits SIG_IGN for INT/QUIT; the agent must
+    see the default handlers instead so Ctrl+C-style signals and `kill -INT` work inside the sandbox."""
+    ex = sandbox.prepare_exchange("sid-signals", str(repo))
+    agent = (
+        "python3 -c 'import signal; "
+        "print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, "
+        "signal.getsignal(signal.SIGQUIT) is signal.SIG_DFL)'"
+    )
+    try:
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert p.stdout.strip() == b"True True"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_entrypoint_starts_agent_without_default_signal_when_env_lacks_it(repo, tmp_path):
+    """Images with an older env (no --default-signal) still run the command and keep its exit code."""
+    real_env = shutil.which("env")
+    assert real_env is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_env = bin_dir / "env"
+    fake_env.write_text(
+        f'#!/bin/sh\ncase "$1" in --default-signal=*) exit 125 ;; esac\nexec {shlex.quote(real_env)} "$@"\n'
+    )
+    fake_env.chmod(0o755)
+    ex = sandbox.prepare_exchange("sid-old-env", str(repo))
+    script = sandbox.entrypoint_script(
+        work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    try:
+        p = subprocess.run(
+            ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", "printf 'ran'; exit 7"],
+            env=env,
+            capture_output=True,
+        )
+        assert p.returncode == 7, p.stderr
+        assert p.stdout == b"ran"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
 def test_entrypoint_ref_writing_commands_carry_an_identity():
     """Without one, git blocks about 5 s per ref update in a sandbox without network. Only the rendered text
     can show it: on a host whose name resolves, a missing identity goes unnoticed."""

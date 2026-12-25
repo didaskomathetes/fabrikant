@@ -289,6 +289,8 @@ MESSAGES: dict[str, str] = {
     "backends._oneshot.sandbox_stop_agent_failed": "Sandbox: Stoppen des Agenten fehlgeschlagen — seine Änderungen wurden verworfen: {error}",
     "backends._oneshot.sandbox_result_timeout": "Sandbox: Das Ergebnis kam nicht rechtzeitig zurück — seine Änderungen wurden verworfen",
     "backends._oneshot.sandbox_result_missing": "Sandbox: Kein Ergebnis-Bundle zurückgekommen — seine Änderungen wurden verworfen",
+    "backends._oneshot.sandbox_discard_timeout": "Sandbox: Verwerfen der Ausführung dauerte zu lange — ein Container oder Pod kann zurückbleiben",
+    "backends._oneshot.sandbox_discard_failed": "Sandbox: Verwerfen der Ausführung fehlgeschlagen — ein Container oder Pod kann zurückbleiben: {error}",
     "backends.claude_code.auth_failed": "Claude-Code-Authentifizierung fehlgeschlagen ({detail}) — CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY prüfen: neu in Claude Code einloggen (claude setup-token) oder ANTHROPIC_API_KEY setzen",
     "steps.agent.agent_auth_failed": "  ⚠ Agent-Authentifizierung fehlgeschlagen: {detail} — neu in Claude Code einloggen oder ANTHROPIC_API_KEY setzen (kein Retry: Zugangsdaten müssen zuerst korrigiert werden)",
     "backends.claude_code.managed_mcp_conflict": "claude_code: eingeschränkte Steps (tools/allowed_tools) brauchen --strict-mcp-config, das Claude Code verweigert, solange auf diesem Host eine Enterprise-managed-mcp.json liegt — auf einem Host ohne diese Datei ausführen ({detail})",

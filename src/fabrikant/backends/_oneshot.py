@@ -34,6 +34,7 @@ writing and discard the rest on shutdown (copilot:
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import threading
 import time
@@ -68,6 +69,10 @@ _CANCEL_DRAIN_JOIN_S = 2.0
 # export the result bundle and wait for the client to deliver it — all bounded.
 SALVAGE_TIMEOUT_S = 15.0
 STOP_AGENT_TIMEOUT_S = 5.0
+# When stop_agent fails or times out, a client that finished on its own may still deliver its result:
+# wait this briefly (within the salvage deadline) before discarding.
+_SALVAGE_STOP_SETTLE_S = 0.2
+log = logging.getLogger(__name__)
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 # Minimum effective staleness window for backends that can be silent while working
 # (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
@@ -796,6 +801,26 @@ class OneShotCliBackend:
         return None
 
     @classmethod
+    def _salvage_stop_and_wait(cls, execution: Execution, proc: object, deadline: float) -> str | None:
+        """Stop the sandbox agent unless the client already finished, then wait for the client.
+
+        A client that exited on its own has its result ready: skip ``stop_agent`` and take it over.
+        When stopping fails or times out, wait briefly within the salvage deadline for a client that
+        exits anyway. Returns the warning reason, or None when the client delivered its result."""
+        if proc is None:
+            return cls._stop_sandbox_agent(execution)
+        client = cast(subprocess.Popen, proc)
+        if client.poll() is not None:
+            return None
+        failure = cls._stop_sandbox_agent(execution)
+        wait_until = deadline if failure is None else min(deadline, time.monotonic() + _SALVAGE_STOP_SETTLE_S)
+        while client.poll() is None and time.monotonic() < wait_until:
+            time.sleep(0.05)
+        if client.poll() is None:
+            return failure or t("backends._oneshot.sandbox_result_timeout")
+        return None
+
+    @classmethod
     def _salvage_finish(
         cls,
         execution: Execution,
@@ -836,7 +861,70 @@ class OneShotCliBackend:
             procs.untrack(cast(subprocess.Popen, proc))
         if drain is not None:
             cast("_PipeDrain", drain).join(timeout=_CANCEL_DRAIN_JOIN_S)
-        cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
+        finished, _, error = cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
+        if not finished:
+            log.warning(t("backends._oneshot.sandbox_discard_timeout"))
+        elif error is not None:
+            log.warning(t("backends._oneshot.sandbox_discard_failed", error=error))
+
+    @classmethod
+    def _salvage_diagnostics(cls, execution: Execution, drain: object) -> str:
+        """Pod/execution diagnostics captured before the sandbox is discarded (ADR 0081)."""
+        stderr_text = getattr(drain, "stderr_text", None) if drain is not None else None
+        full_err = str(stderr_text() or "") if callable(stderr_text) else ""
+        return _pod_diagnostics_from_stderr(full_err) or cls._execution_diagnostics(execution)
+
+    @classmethod
+    def _salvage_cleanup(
+        cls,
+        session: dict,
+        execution: Execution,
+        proc: object,
+        drain: object,
+        failure: str | None,
+        canceled: bool,
+        diagnostics: str,
+    ) -> None:
+        """Discard a failed/canceled takeover or untrack the delivered client; keep the diagnostics."""
+        if failure is not None or canceled:
+            cls._salvage_discard(execution, proc, drain)
+        elif proc is not None:
+            procs.untrack(cast(subprocess.Popen, proc))
+        if drain is not None:
+            session["partial"] = cast("_PipeDrain", drain).snapshot()
+        if diagnostics:
+            session["partial"] = {**(session.get("partial") or {}), "execution_diagnostics": diagnostics}
+
+    @classmethod
+    def _salvage_takeover(
+        cls,
+        session: dict,
+        execution: Execution,
+        proc: object,
+        drain: object,
+        cancel_requested: Callable[[], bool] | None,
+    ) -> str | None:
+        """Stop the agent, take over its result and clean up; unexpected errors still discard."""
+        discarded = False
+        try:
+            if drain is not None:
+                session["partial"] = cast("_PipeDrain", drain).snapshot()
+            deadline = time.monotonic() + SALVAGE_TIMEOUT_S
+            failure = cls._salvage_stop_and_wait(execution, proc, deadline)
+            diagnostics = cls._salvage_diagnostics(execution, drain)
+            canceled = False
+            if failure is None:
+                try:
+                    failure = cls._salvage_finish(execution, deadline - time.monotonic(), cancel_requested)
+                except _SalvageCanceled:
+                    canceled = True
+            discarded = failure is not None or canceled
+            cls._salvage_cleanup(session, execution, proc, drain, failure, canceled, diagnostics)
+            return failure
+        except BaseException:
+            if not discarded:
+                cls._salvage_discard(execution, proc, drain)
+            raise
 
     def salvage_timeout(
         self,
@@ -861,34 +949,7 @@ class OneShotCliBackend:
             return None
         # From here poll() must no longer take over the result.
         s.pop("execution", None)
-        drain = s.get("drain")
-        if drain is not None:
-            s["partial"] = drain.snapshot()
-        proc = s["proc"]
-        deadline = time.monotonic() + SALVAGE_TIMEOUT_S
-        failure = self._stop_sandbox_agent(execution)
-        if failure is None and proc is not None:
-            while cast(subprocess.Popen, proc).poll() is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if cast(subprocess.Popen, proc).poll() is None:
-                failure = t("backends._oneshot.sandbox_result_timeout")
-        full_err = drain.stderr_text() if drain is not None and callable(getattr(drain, "stderr_text", None)) else ""
-        diagnostics = _pod_diagnostics_from_stderr(full_err) or self._execution_diagnostics(execution)
-        canceled = False
-        if failure is None:
-            try:
-                failure = self._salvage_finish(execution, deadline - time.monotonic(), cancel_requested)
-            except _SalvageCanceled:
-                canceled = True
-        if failure is not None or canceled:
-            self._salvage_discard(execution, proc, drain)
-        elif proc is not None:
-            procs.untrack(cast(subprocess.Popen, proc))
-        if drain is not None:
-            s["partial"] = drain.snapshot()
-        if diagnostics:
-            s["partial"] = {**(s.get("partial") or {}), "execution_diagnostics": diagnostics}
-        return failure
+        return self._salvage_takeover(s, execution, s.get("proc"), s.get("drain"), cancel_requested)
 
     def cancel(self, session_id: str, directory: str) -> None:
         s = self._sessions.get(session_id)
