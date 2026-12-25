@@ -1,6 +1,6 @@
 # ADR 0092: Flow map — how work items travel between a project's loops
 
-**Status:** Accepted (2026-12-16, #562)
+**Status:** Accepted (2026-12-16, #562); amendment proposed 2026-12-22 by ADR 0109 (pending the maintainer's decision: §7 live traversal)
 **Relates to:** ADR 0018 (`issue` step), ADR 0010 (develop pipeline, human gate), ADR 0037 (relay), ADR 0047
 (templates), ADR 0059 (escalation), ADR 0069 (step plugins), ADR 0085 (specs as database versions)
 
@@ -141,6 +141,10 @@ the issues a run created (`created_issues`, #509), gates hit, where it stopped, 
 with that issue (decision 6). It reuses node and edge ids of the static map, which is why edges are keyed by producer
 step and consumer trigger rather than by position. It gets its own ADR once the run store's per-item index is
 settled.
+
+[ADR 0109](0109-flow-map-live-traversal.md) (Proposed) would settle it: the primary view becomes a per-item timeline of
+runs with their spec versions; the overlay on this map stays optional. It would also settle what counts as an item's
+history, how a PR is joined to its issue, what runs and producer steps record for the index, and retention.
 
 ## Consequences
 
